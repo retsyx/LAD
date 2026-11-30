@@ -49,7 +49,7 @@ You can also open `Package.swift` in Xcode to work on the native target. `LAD_BU
 
 The release machine needs Apple Silicon, Xcode command-line tools, an unlocked keychain containing a **Developer ID Application** certificate and private key, and a `notarytool` keychain profile. Configure credentials through Apple's `xcrun notarytool store-credentials` command before invoking the release script. Credentials are not stored in this repository or passed to the app.
 
-From a clean, committed checkout with reviewed release notes:
+From a clean, committed checkout:
 
 ```sh
 LAD_RUN_ENGINE_TESTS=1 LAD_RUN_SANDBOX_TESTS=1 Scripts/test.sh
@@ -59,7 +59,7 @@ Scripts/release.sh --version 0.3.0 --build-number 100 \
   --notary-profile LAD-release
 ```
 
-`--identity` and `--notary-profile` can also come from `LAD_SIGNING_IDENTITY` and `LAD_NOTARY_PROFILE`. Production builds use a private snapshot of the committed source and verify that the prepared runtime matches its exact recipes and artifact locks. Version/build metadata is injected into the packaged app without changing the source plist. The output directory defaults to `dist/releases/<version>+<build>` and must not already exist; `--output` selects another new directory. It contains the arm64 DMG, `SHA256SUMS`, `release-notes.md`, and `release.json` with source revision, runtime inventory, verification results, and notarization IDs. Nothing is placed there until all required checks pass. Complete notarization logs remain under `.build/releases`; failed builds preserve their staging workspace for diagnosis.
+`--notes` is optional. `--identity` and `--notary-profile` can also come from `LAD_SIGNING_IDENTITY` and `LAD_NOTARY_PROFILE`. Production builds use a private snapshot of the committed source and verify that the prepared runtime matches its exact recipes and artifact locks. Version/build metadata is injected into the packaged app without changing the source plist. The output directory defaults to `dist/releases/<version>+<build>` and must not already exist; `--output` selects another new directory. It contains the arm64 DMG, `SHA256SUMS`, `release-notes.md` when notes were given, and `release.json` with source revision, runtime inventory, verification results, and notarization IDs. Nothing is placed there until all required checks pass. Complete notarization logs remain under `.build/releases`; failed builds preserve their staging workspace for diagnosis.
 
 Before signing, packaging saves UUID-matched dSYM bundles for LAD and its thumbnail extension, strips their debug records, and rejects personal home or checkout paths remaining in either executable. Resource lookup no longer embeds the checkout's source path. The signed app and the actual copy from the DMG are checked again. Keep the symbols private for crash diagnosis: releases retain them under their `.build/releases/<workspace>/symbols` directory, separately from the distributable artifacts. Copy them to private storage before cleaning the checkout; `.build` is disposable, and a later CI checkout can remove it. Ordinary release-configuration app builds retain symbols under a unique `.build/app-symbols/release.<suffix>` directory; `LAD_APP_SYMBOLS_OUTPUT` can select another private destination.
 
@@ -68,13 +68,12 @@ The release process signs each of the runtime's native images individually with 
 To validate packaging without release credentials:
 
 ```sh
-Scripts/release.sh --local --version 0.3.0 --build-number 100 \
-  --notes path/to/release-notes.md
+Scripts/release.sh --local --version 0.3.0 --build-number 100
 ```
 
 Local outputs have a `-local` suffix and `distributable: false` metadata. They are ad-hoc signed and are never submitted for notarization. They validate packaging and runtime behavior; Developer ID, Gatekeeper and stapling checks run only in the production path. Local Python may require an ad-hoc-only library-validation exception because ad-hoc signatures have no signing team; that exception is excluded from production signing.
 
-Pushing an annotated `v<major>.<minor>.<patch>` tag runs the [release workflow](.github/workflows/release.yml) on a GitHub-hosted Apple Silicon runner. It runs the CI build and tests, then `Scripts/release.sh`, and attaches the verified artifacts to a **draft** GitHub release. The tag message is the release notes and the workflow run number is the build number. Git strips lines beginning with `#` from tag messages by default, so keep Markdown headings with:
+Pushing a `v<major>.<minor>.<patch>` tag runs the [release workflow](.github/workflows/release.yml) on a GitHub-hosted Apple Silicon runner. It runs the CI build and tests, then `Scripts/release.sh`, and attaches the verified artifacts to a **draft** GitHub release. The workflow run number is the build number. An annotated tag's message becomes the release notes; a lightweight tag releases without notes. Git strips lines beginning with `#` from tag messages by default, so keep Markdown headings with:
 
 ```sh
 git tag -a v0.3.0 --cleanup=verbatim -F path/to/release-notes.md

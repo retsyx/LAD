@@ -281,15 +281,17 @@ def release(args):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ReleaseError("LAD releases require an Apple Silicon Mac.")
     root, payload = args.root.resolve(), args.payload.resolve()
-    notes = args.notes.resolve()
-    if not notes.is_file():
-        raise ReleaseError("Provide a nonempty release notes file with --notes.")
-    with notes.open("rb") as stream:
-        notes_data = stream.read(1_048_577)
-    if len(notes_data) > 1_048_576:
-        raise ReleaseError("Release notes must be smaller than 1 MiB.")
-    if not notes_data.decode("utf-8").strip():
-        raise ReleaseError("Provide a nonempty release notes file with --notes.")
+    notes_data = None
+    if args.notes:
+        notes = args.notes.resolve()
+        if not notes.is_file():
+            raise ReleaseError(f"The release notes file does not exist: {notes}")
+        with notes.open("rb") as stream:
+            notes_data = stream.read(1_048_577)
+        if len(notes_data) > 1_048_576:
+            raise ReleaseError("Release notes must be smaller than 1 MiB.")
+        if not notes_data.decode("utf-8").strip():
+            raise ReleaseError("The release notes file is empty. Omit --notes to release without notes.")
     output = args.output or root / "dist/releases" / f"{args.version}+{args.build_number}{'-local' if args.local else ''}"
     output = output.absolute()
     if output.exists() or output.is_symlink():
@@ -318,7 +320,8 @@ def release(args):
     symbols = work / "symbols"
     try:
         frozen_notes = work / "release-notes.md"
-        frozen_notes.write_bytes(notes_data)
+        if notes_data is not None:
+            frozen_notes.write_bytes(notes_data)
         source_root = snapshot_source(root, revision, work / "source") if production else root
         expanded = work / "expanded-runtime"
         source_manifest = unpack_payload(payload, expanded)
@@ -375,7 +378,10 @@ def release(args):
             staple(dmg)
             run(["/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature", dmg], capture=True)
         verification = verify_dmg(dmg, work, args.version, args.build_number, production)
-        shutil.copyfile(frozen_notes, artifacts / "release-notes.md")
+        published = [filename, "release.json"]
+        if notes_data is not None:
+            shutil.copyfile(frozen_notes, artifacts / "release-notes.md")
+            published.insert(1, "release-notes.md")
         record = {"formatVersion": 1, "version": args.version, "buildNumber": args.build_number,
                   "architecture": "arm64", "minimumMacOS": "14.0", "distributable": production,
                   "createdAt": datetime.now(timezone.utc).isoformat(), "sourceRevision": revision,
@@ -383,7 +389,7 @@ def release(args):
                   "runtime": manifest, "runtimeSigning": signing, "appNativeAudit": app_audit, "notarization": notarization,
                   "verification": verification, "files": {filename: {"sha256": file_hash(dmg), "bytes": dmg.stat().st_size}}}
         (artifacts / "release.json").write_text(json.dumps(record, indent=2) + "\n")
-        checksums = "".join(f"{file_hash(artifacts / name)}  {name}\n" for name in [filename, "release-notes.md", "release.json"])
+        checksums = "".join(f"{file_hash(artifacts / name)}  {name}\n" for name in published)
         (artifacts / "SHA256SUMS").write_text(checksums)
         output.parent.mkdir(parents=True, exist_ok=True)
         # Artifacts become visible only after every required check has passed.
@@ -423,7 +429,7 @@ def main():
     parser.add_argument("--payload", required=True, type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--version", required=True)
     parser.add_argument("--build-number", required=True)
-    parser.add_argument("--notes", required=True, type=Path)
+    parser.add_argument("--notes", type=Path, help="Optional release notes file")
     parser.add_argument("--identity", default=os.environ.get("LAD_SIGNING_IDENTITY", ""))
     parser.add_argument("--notary-profile", default=os.environ.get("LAD_NOTARY_PROFILE", ""))
     parser.add_argument("--output", type=Path)

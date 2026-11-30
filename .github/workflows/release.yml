@@ -55,21 +55,26 @@ jobs:
             exit 1
           }
           version="${BASH_REMATCH[1]}"
-          # The checkout may hold the tag as a lightweight ref, so read the
-          # annotated tag object, whose message is the release notes, from the API.
+          # The checkout may hold an annotated tag as a lightweight ref, so read
+          # the tag from the API. An annotated tag's message is the release notes.
           ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')"
-          [[ "${ref%% *}" == tag ]] || {
-            echo '::error::Create an annotated tag whose message holds the release notes.'
-            exit 1
-          }
-          gh api "repos/$GITHUB_REPOSITORY/git/tags/${ref#* }" > "$RUNNER_TEMP/tag.json"
-          [[ "$(jq -r '.object.sha' "$RUNNER_TEMP/tag.json")" == "$GITHUB_SHA" ]] || {
+          type="${ref%% *}"
+          target="${ref#* }"
+          notes=''
+          if [[ "$type" == tag ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/$target" > "$RUNNER_TEMP/tag.json"
+            target="$(jq -r '.object.sha' "$RUNNER_TEMP/tag.json")"
+            jq -r '.message' "$RUNNER_TEMP/tag.json" |
+              awk '/^-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$/ { exit } { print }' \
+              > "$RUNNER_TEMP/release-notes.md"
+            if grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+              notes="$RUNNER_TEMP/release-notes.md"
+            fi
+          fi
+          [[ "$target" == "$GITHUB_SHA" ]] || {
             echo '::error::The tag no longer points to the commit that triggered this run.'
             exit 1
           }
-          notes="$RUNNER_TEMP/release-notes.md"
-          jq -r '.message' "$RUNNER_TEMP/tag.json" |
-            awk '/^-----BEGIN (PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----$/ { exit } { print }' > "$notes"
           release_directory="$RUNNER_TEMP/release"
           {
             printf 'LAD_RELEASE_VERSION=%s\n' "$version"
@@ -134,13 +139,17 @@ jobs:
       - name: Build, sign, notarize, and verify the DMG
         run: |
           set -euo pipefail
-          Scripts/release.sh \
-            --version "$LAD_RELEASE_VERSION" \
-            --build-number "$LAD_RELEASE_BUILD" \
-            --notes "$LAD_RELEASE_NOTES" \
-            --identity "$LAD_SIGNING_IDENTITY" \
-            --notary-profile "$LAD_NOTARY_PROFILE" \
+          arguments=(
+            --version "$LAD_RELEASE_VERSION"
+            --build-number "$LAD_RELEASE_BUILD"
+            --identity "$LAD_SIGNING_IDENTITY"
+            --notary-profile "$LAD_NOTARY_PROFILE"
             --output "$LAD_RELEASE_DIRECTORY"
+          )
+          if [[ -n "$LAD_RELEASE_NOTES" ]]; then
+            arguments+=(--notes "$LAD_RELEASE_NOTES")
+          fi
+          Scripts/release.sh "${arguments[@]}"
 
       - name: Remove the temporary keychain
         if: always()
@@ -198,10 +207,14 @@ jobs:
           set -euo pipefail
           cd "$LAD_RELEASE_ARTIFACTS"
           sha256sum -c SHA256SUMS
-          gh release create "$TAG" \
-            "LAD-$LAD_RELEASE_VERSION-$LAD_RELEASE_BUILD-arm64.dmg" \
-            SHA256SUMS release-notes.md release.json \
+          files=("LAD-$LAD_RELEASE_VERSION-$LAD_RELEASE_BUILD-arm64.dmg" SHA256SUMS release.json)
+          notes=(--notes '')
+          if [[ -f release-notes.md ]]; then
+            files+=(release-notes.md)
+            notes=(--notes-file release-notes.md)
+          fi
+          gh release create "$TAG" "${files[@]}" \
             --verify-tag \
             --title "LAD $LAD_RELEASE_VERSION (build $LAD_RELEASE_BUILD)" \
-            --notes-file release-notes.md \
+            "${notes[@]}" \
             --draft
