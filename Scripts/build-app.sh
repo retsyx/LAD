@@ -19,6 +19,14 @@ export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/lad-clang-cache}
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-/tmp/lad-swift-cache}"
 swift build --disable-sandbox --arch arm64 -c "$CONFIG"
 BIN="$(swift build --disable-sandbox --arch arm64 -c "$CONFIG" --show-bin-path)"
+BUILD_PYTHON="${LAD_BUILD_PYTHON:-$RUNTIME_PAYLOAD/expanded/python/bin/python3}"
+if [[ "$CONFIG" == release ]]; then
+    # Retained debug symbols need every precompiled module that objects refer
+    # to. Compile objects again whose modules left the build cache.
+    STALE_OBJECTS="$("$BUILD_PYTHON" "$ROOT/Scripts/prepare_app_binaries.py" --build-directory "$ROOT/.build" \
+        --remove-stale-objects "$BIN/LAD" "$BIN/LADThumbnailExtension")"
+    if [[ "$STALE_OBJECTS" != 0 ]]; then swift build --disable-sandbox --arch arm64 -c "$CONFIG"; fi
+fi
 mkdir -p "$ASSEMBLED/Contents/MacOS" "$ASSEMBLED/Contents/Resources"
 cp "$BIN/LAD" "$ASSEMBLED/Contents/MacOS/LAD"
 THUMBNAIL_EXTENSION="$ASSEMBLED/Contents/PlugIns/LADThumbnailExtension.appex"
@@ -31,7 +39,6 @@ if [[ "$CONFIG" == release ]]; then
         mkdir -p "$ROOT/.build/app-symbols"
         SYMBOLS="$(mktemp -d "$ROOT/.build/app-symbols/release.XXXXXX")"
     fi
-    BUILD_PYTHON="${LAD_BUILD_PYTHON:-$RUNTIME_PAYLOAD/expanded/python/bin/python3}"
     "$BUILD_PYTHON" "$ROOT/Scripts/prepare_app_binaries.py" \
         --app "$ASSEMBLED" --symbols "$SYMBOLS" --build-root "$ROOT"
 fi
