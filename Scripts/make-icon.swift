@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 
@@ -52,10 +53,19 @@ func writeIcon(named name: String, draw: () -> Void) throws {
     guard process.terminationStatus == 0 else { exit(1) }
 }
 
-try writeIcon(named: "LAD") { logo.draw(in: canvas) }
-// Document icons use the same artwork as the application, with no alternate mark.
-try Data(contentsOf: root.appendingPathComponent("LAD.icns"))
-    .write(to: root.appendingPathComponent("LADDocument.icns"))
+// The application icon fills the macOS app icon grid with a graphite rounded
+// square, so the system shows it as drawn rather than in a gray backdrop.
+let appIconShape = NSBezierPath(cgPath: RoundedRectangle(cornerRadius: 185.4, style: .continuous)
+    .path(in: CGRect(x: 100, y: 100, width: 824, height: 824)).cgPath)
+let graphite = NSGradient(starting: NSColor(srgbRed: 0.086, green: 0.090, blue: 0.102, alpha: 1),
+                          ending: NSColor(srgbRed: 0.204, green: 0.212, blue: 0.235, alpha: 1))!
+try writeIcon(named: "LAD") {
+    graphite.draw(in: appIconShape, angle: 90)
+    let side = canvas.width * 500 / 880
+    logo.draw(in: NSRect(x: (canvas.width - side) / 2, y: (canvas.height - side) / 2, width: side, height: side))
+}
+// Design files use the bare logo.
+try writeIcon(named: "LADDocument") { logo.draw(in: canvas) }
 
 guard let folder = NSImage(named: NSImage.folderName) else { fatalError("Could not load the system folder icon") }
 try writeIcon(named: "LADFolder") {

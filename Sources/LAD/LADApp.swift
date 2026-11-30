@@ -243,11 +243,6 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = false
         ExternalAgentServer.shared.configure(coordinator: projectWindows)
-        if let iconURL = Bundle.main.url(forResource: "LAD", withExtension: "icns"),
-           let data = try? Data(contentsOf: iconURL), let icon = NSImage(data: data) {
-            NSApp.applicationIconImage = icon
-            NSApp.dockTile.display()
-        }
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { AgentVendorChoicePrompt.presentIfNeeded() }
     }
