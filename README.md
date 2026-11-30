@@ -74,7 +74,14 @@ Scripts/release.sh --local --version 0.3.0 --build-number 100 \
 
 Local outputs have a `-local` suffix and `distributable: false` metadata. They are ad-hoc signed and are never submitted for notarization. They validate packaging and runtime behavior; Developer ID, Gatekeeper and stapling checks run only in the production path. Local Python may require an ad-hoc-only library-validation exception because ad-hoc signatures have no signing team; that exception is excluded from production signing.
 
-The manually dispatched [release workflow](.github/workflows/release.yml) runs on a dedicated Apple Silicon macOS runner labeled `lad-release`. Configure the repository variables `LAD_SIGNING_IDENTITY` and `LAD_NOTARY_PROFILE` to reference its preconfigured keychain. Restrict the runner group to this workflow on the protected default branch. The workflow runs native tests, builds the verified artifacts and retains them; its optional final job creates a **draft** GitHub release. Review that draft and the remaining real-machine acceptance checks before publishing. The workflow never publishes a public release automatically.
+Pushing an annotated `v<major>.<minor>.<patch>` tag runs the [release workflow](.github/workflows/release.yml) on a GitHub-hosted Apple Silicon runner. It runs the CI build and tests, then `Scripts/release.sh`, and attaches the verified artifacts to a **draft** GitHub release. The tag message is the release notes and the workflow run number is the build number. Git strips lines beginning with `#` from tag messages by default, so keep Markdown headings with:
+
+```sh
+git tag -a v0.3.0 --cleanup=verbatim -F path/to/release-notes.md
+git push origin v0.3.0
+```
+
+Signing credentials are secrets of the repository's `release` environment, which must only admit `v*` tags: `DEVELOPER_ID_P12_BASE64` and `DEVELOPER_ID_P12_PASSWORD` hold the Developer ID Application certificate and private key exported as a base64-encoded `.p12`, and `NOTARY_API_KEY` (the `.p8` contents), `NOTARY_API_KEY_ID` and `NOTARY_API_ISSUER_ID` hold an App Store Connect API key for notarization. Only the signing job receives them, in a temporary keychain. The runtime payload is prepared from its pinned sources rather than the Actions cache. Notarization logs and the runner's debugging symbols are retained as a separate workflow artifact. Review the draft and the remaining real-machine acceptance checks before publishing. The workflow never publishes a public release automatically.
 
 Before publication, also test a browser-downloaded, quarantined DMG on a clean standard-user Mac: install, eject, launch from Finder, connect the user's Codex, generate/save/reopen/export, and exercise offline use and failed saves. Automated package verification does not replace this live clean-machine check. Normal opening supports only the current directory-package format; the development archive converter is an explicit one-time tool.
 
