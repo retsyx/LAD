@@ -10,7 +10,7 @@
 - Identify the actual invariant before “fixing” a race. Not every possible ordering is a bug.
 - Do not put internal protocol or build-profile terminology or descriptions into the UI or the top README.md.
 - When restarting LAD, do not save open designs. Files are autosaved already.
-- Do not byline commits with co-authorship claims.
+- Do not byline commits with co-authorship claims. Don't talk about it.
 - When asked to make a change, make the change in a new temporary workspace, and commit the change to the current branch when done.
 - Code must compile cleanly without errors or warnings.
 
@@ -32,5 +32,3 @@
 - CadQuery/OCP Python programs are the only design-construction interface. Do not reintroduce feature-node graph generation, schema fields, validation, or execution. Programs assign their final geometry to `result`.
 - Never inline source or design file contents in a Codex prompt. This includes attached files, historical source snapshots, and the current model's saved program.
 - Send file references and brief metadata instead.
-
-
