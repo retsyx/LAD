@@ -80,6 +80,8 @@ struct CADViewport: NSViewRepresentable {
     var selectedSolids: Set<Int>
     var hiddenSolids: Set<Int>
     var solidColors: [Int: PartColor] = [:]
+    /// Parts whose color is being edited show it rather than the selection fill.
+    var colorEditedSolids: Set<Int> = []
     var selectedFeatures: [CADFeatureID] = []
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
@@ -125,7 +127,8 @@ struct CADViewport: NSViewRepresentable {
         view.assemblyGrabbingEnabled = assemblyGrabbingEnabled
         view.update(mesh: mesh, mode: displayMode, grid: showGrid, command: command,
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
-                    solidColors: solidColors, selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
+                    solidColors: solidColors, colorEditedSolids: colorEditedSolids,
+                    selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
                     cameraKey: cameraKey, sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
@@ -225,6 +228,7 @@ final class CADSceneView: NSView {
     private var hoveredSolid: Int?
     private var hiddenSolids = Set<Int>() { didSet { resumeCaptureWaitersIfReady() } }
     private var solidColors: [Int: PartColor] = [:]
+    private var colorEditedSolids = Set<Int>()
     /// How far opaque depth copies sit behind their surfaces in partial opacity passes.
     private var depthRecess: Float = 0.01
     private var ownedEdgeSolids = Set<Int>()
@@ -306,23 +310,28 @@ final class CADSceneView: NSView {
         let hovered: Int?
         let hidden: Set<Int>
         let colors: [Int: PartColor]
+        /// Selected solids drawn in their color rather than the selection fill.
+        let untinted: Set<Int>
         /// Solids whose color alpha is below 1. Shaded and edge displays draw
         /// them over the opaque scene; the other displays ignore alpha.
         let partialSolids: Set<Int>
         /// Whether a visible solid is partially opaque.
         let composesPartialOpacity: Bool
 
-        init(mode: ViewportDisplayMode, selected: Set<Int>, hovered: Int?, hidden: Set<Int>, colors: [Int: PartColor]) {
+        init(mode: ViewportDisplayMode, selected: Set<Int>, hovered: Int?, hidden: Set<Int>, colors: [Int: PartColor],
+             colorEdited: Set<Int>) {
             self.mode = mode
             self.selected = selected
             self.hovered = hovered.flatMap { selected.contains($0) || hidden.contains($0) ? nil : $0 }
             self.hidden = hidden
             self.colors = colors
+            untinted = selected.intersection(colorEdited)
             partialSolids = mode == .shaded || mode == .edges ? Set(colors.compactMap { $0.value.alpha < 1 ? $0.key : nil }) : []
             composesPartialOpacity = !partialSolids.subtracting(hidden).isEmpty
         }
 
         func opacity(of solid: Int) -> Double { colors[solid]?.alpha ?? 1 }
+        func tintsSelection(of solid: Int) -> Bool { selected.contains(solid) && !untinted.contains(solid) }
     }
     private var appliedStyle: RenderStyle?
     private var resourcePreparationID = UUID()
@@ -559,7 +568,7 @@ final class CADSceneView: NSView {
 
     func update(mesh: PreviewMesh?, mode: ViewportDisplayMode, grid: Bool, command: ViewportCommand?,
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
-                solidColors: [Int: PartColor] = [:], selectedFeatures: [CADFeatureID] = [],
+                solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil, sectionEnabled: Bool = false) {
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
@@ -594,6 +603,7 @@ final class CADSceneView: NSView {
         finishes.merge(solidColors.filter { (0..<4_096).contains($0.key) && $0.value.isValid },
                        uniquingKeysWith: { _, override in override })
         self.solidColors = finishes
+        self.colorEditedSolids = colorEditedSolids
         let sectionOwnersChanged = updateSectionPartOwners(mesh?.parts)
         let requestedPoseChanged = requestedSolidTransforms != solidTransforms
         requestedSolidTransforms = solidTransforms
@@ -1377,7 +1387,8 @@ final class CADSceneView: NSView {
 
     @discardableResult
     private func applyStyle() -> Bool {
-        let style = RenderStyle(mode: mode, selected: selectedSolids, hovered: hoveredSolid, hidden: hiddenSolids, colors: solidColors)
+        let style = RenderStyle(mode: mode, selected: selectedSolids, hovered: hoveredSolid, hidden: hiddenSolids, colors: solidColors,
+                                colorEdited: colorEditedSolids)
         guard appliedStyle != style else { return false }
         let previous = appliedStyle
         appliedStyle = style
@@ -1413,12 +1424,12 @@ final class CADSceneView: NSView {
         var restyled = Set<Int>()
         for node in modelNode.childNodes {
             guard let solid = solidIndex(of: node) else { continue }
-            let selected = selectedSolids.contains(solid)
+            let selected = style.tintsSelection(of: solid)
             let hovered = style.hovered == solid
             let highlight = partHighlight(selected: selected, hovered: hovered)
             let partial = partialSolids.contains(solid)
             if let previous, previous.mode == mode,
-               previous.selected.contains(solid) == selected,
+               previous.tintsSelection(of: solid) == selected,
                previous.hidden.contains(solid) == hiddenSolids.contains(solid),
                previousPartial.contains(solid) == partial, previousLayered == layered,
                previous.colors[solid] == solidColors[solid] || ((selected || hovered || previous.hovered == solid)

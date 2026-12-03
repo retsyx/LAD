@@ -303,7 +303,8 @@ private struct WorkspaceViewer: View {
         ZStack(alignment: .topLeading) {
             CADViewport(mesh: state.displayedMesh, displayMode: state.displayMode, projectionMode: state.projectionMode, showGrid: state.showGrid,
                         command: state.viewportCommand,
-                        selectedSolids: state.selectedSolids, hiddenSolids: state.hiddenSolids, solidColors: state.solidColors,
+                        selectedSolids: state.selectedSolids, hiddenSolids: state.hiddenSolids, solidColors: state.viewportSolidColors,
+                        colorEditedSolids: state.partColorEditorSolids,
                         selectedFeatures: state.selectedFeatures,
                         solidTransforms: state.displayedSolidTransforms, cameraKey: state.viewportCameraKey,
                         sectionEnabled: sectionControl.isEnabled, canSection: canSection,
