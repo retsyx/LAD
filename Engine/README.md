@@ -488,8 +488,8 @@ embedded user paths.
 The native process runner enforces a 10-minute deadline and cancellation with
 a hard-kill fallback. It also stops a program whose build directory grows by
 more than 8 GB or 10,000 entries beyond what the app staged there, plus room
-for each imported input's copy, or whose memory footprint exceeds the Mac's
-physical memory. Python model files, including stderr logs, have a hard
+for each imported input's copy, or whose memory footprint exceeds three quarters of
+the Mac's physical memory. Python model files, including stderr logs, have a hard
 512 MB (512,000,000-byte) per-file limit. Geometry inputs, STEP verification,
 exports and native BREP artifacts share that limit. On completion the app accepts only bounded regular
 output files, rejects symbolic links and hardlinks, verifies private native
