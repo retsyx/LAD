@@ -48,6 +48,58 @@ final class CADValidatedInputCacheTests: XCTestCase {
         XCTAssertEqual(cache.stagedCopies, 1)
     }
 
+    /// A build's program can replace the copies that build writes, so a copy
+    /// serves only the Project whose build kept it: never another open
+    /// Project, nor the next Project opened in the same window.
+    @MainActor
+    func testOneProjectsCopiesAreNeverStagedIntoAnotherProjectsBuild() throws {
+        let first = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("first")))
+        let second = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("second")))
+        let folder = try build()
+        first.inputCache.store(key("part"), from: try produce("input-000.validated.brep", bytes: 64, in: folder), in: folder)
+        XCTAssertTrue(first.inputCache.stage(key("part"), to: folder.appendingPathComponent("same-project.brep")))
+        XCTAssertFalse(second.inputCache.stage(key("part"), to: folder.appendingPathComponent("other-project.brep")))
+        first.newProject()
+        XCTAssertFalse(first.inputCache.stage(key("part"), to: folder.appendingPathComponent("next-project.brep")))
+        XCTAssertEqual(first.inputCache.stagedCopies + second.inputCache.stagedCopies, 0)
+    }
+
+    /// The attack the scoping prevents: a program importing the same bytes as
+    /// another design replaces its copy of them after the worker wrote it.
+    @MainActor
+    func testAProgramReplacingItsInputCopyNeverChangesAnotherProjectsGeometry() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to run native CAD engine tests.")
+        }
+        let python = EngineService.defaultPython
+        let box = try await EngineService().build(ModelSpec(title: "Box", summary: "Shared input.", units: "mm",
+                                                            script: "result = cq.Solid.makeBox(10, 10, 10)"),
+                                                  python: python, threads: 2)
+        let step = try Data(contentsOf: URL(fileURLWithPath: box.stepPath))
+        func spec(_ script: String) -> ModelSpec {
+            ModelSpec(title: "Imported box", summary: "Imports the shared input.", units: "mm", script: script,
+                      inputAssets: [CADInputAsset(id: "part", name: "part.step", format: "step", data: step)])
+        }
+        let hostile = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("hostile")))
+        let victim = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("victim")))
+        let hostileEngine = EngineService(inputCache: hostile.inputCache)
+        _ = try await hostileEngine.buildPreview(spec("""
+            import os
+            cq.Solid.makeSphere(30).exportBrep(os.path.join(os.environ["LAD_MODEL_OUTPUT"], "input-000.validated.brep"))
+            result = imported_assets["part"]
+            """), python: python, threads: 2)
+
+        let honest = try await EngineService(inputCache: victim.inputCache)
+            .buildPreview(spec("result = imported_assets['part']"), python: python, threads: 2)
+        XCTAssertEqual(honest.volume, 1_000, accuracy: 1e-6, "Another design imports its own input.")
+        XCTAssertEqual(victim.inputCache.stagedCopies, 0)
+
+        let replaced = try await hostileEngine.buildPreview(spec("result = imported_assets['part']"), python: python, threads: 2)
+        XCTAssertEqual(hostile.inputCache.stagedCopies, 1)
+        XCTAssertEqual(replaced.volume, 2 / 3 * Double.pi * 27_000, accuracy: 1,
+                       "The replaced copy reaches only the design whose program replaced it.")
+    }
+
     func testOnlyNativeCopiesAreKept() throws {
         let cache = CADValidatedInputCache(root: root)
         let folder = try build()

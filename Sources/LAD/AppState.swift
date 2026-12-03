@@ -258,6 +258,9 @@ final class AppState {
     /// A new design uses the agent for new designs until one is chosen for it.
     @ObservationIgnored private var agentFollowsNewDesignPreference = false
     private let engine = EngineService()
+    /// Validated copies of this Project's imported inputs, which its engines
+    /// and agent tasks share.
+    var inputCache: CADValidatedInputCache { engine.inputCache }
     /// Displayed versions' validated geometry kept across launches.
     private let geometryCache: CADGeometryCache?
     private var operation: Task<Void, Never>?
@@ -309,7 +312,9 @@ final class AppState {
     /// part of the saved design.
     static let retainedRevisionPreviews = 4
     private var recentPreviewRevisionIDs: [UUID] = []
-    private var projectSessionID = UUID()
+    private var projectSessionID = UUID() {
+        didSet { startInputCache() }
+    }
     /// Receipts earned after display by replays whose saved receipt no longer
     /// matched, by native solid path. The displayed preview keeps its value.
     private var verifiedReplayReceipts: [String: String] = [:]
@@ -395,6 +400,16 @@ final class AppState {
         projectActivity.onSaveRequested = { [weak self] in self?.autosave() }
         agentPreferenceSubscription = NotificationCenter.default.publisher(for: AgentVendorPreference.changed)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.adoptPreferredAgentIfUnused() } }
+        startInputCache()
+    }
+
+    /// Each Project session starts its own validated input copies. A build's
+    /// program can replace the copies that build writes, so they must never
+    /// reach another Project's builds.
+    private func startInputCache() {
+        let cache = CADValidatedInputCache()
+        engine.inputCache = cache
+        printEngine.inputCache = cache
     }
 
     /// The agent for new designs can change after a new window opened, at the

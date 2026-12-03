@@ -312,7 +312,9 @@ copy of every input it imported (`source` for `sourceAsset`, `input-000` and so
 on). The app keeps these for the session, keyed by the input's exact bytes,
 format and runtime, and stages a copy beside the unchanged original
 (`validatedBREP` per input, `sourceValidatedBREP`) so later builds do not
-translate that input again. A validating build ignores staged copies. An
+translate that input again. The program can replace the copies its build
+wrote, so each open design keeps its own: one design's copies never reach
+another design's builds. A validating build ignores staged copies. An
 unreadable copy falls back to the original. Copies are never saved.
 
 ## Agent tool interface
@@ -480,7 +482,10 @@ system fonts. Runtime paths are provided as profile parameters rather than
 embedded user paths.
 
 The native process runner enforces a 10-minute deadline and cancellation with
-a hard-kill fallback. Python model files, including stderr logs, have a hard
+a hard-kill fallback. It also stops a program whose build directory grows by
+more than 8 GB or 10,000 entries beyond what the app staged there, plus room
+for each imported input's copy, or whose memory footprint exceeds the Mac's
+physical memory. Python model files, including stderr logs, have a hard
 512 MB (512,000,000-byte) per-file limit. Geometry inputs, STEP verification,
 exports and native BREP artifacts share that limit. On completion the app accepts only bounded regular
 output files, rejects symbolic links and hardlinks, verifies private native
