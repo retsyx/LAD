@@ -149,7 +149,8 @@ private final class ValidatedInputCopies: @unchecked Sendable {
 }
 
 /// A separate process keeps the UI responsive and contains native-kernel failures.
-/// Generated CAD programs run under a restricted macOS sandbox.
+/// Generated CAD programs, and native operations on the solids they write, run
+/// under a restricted macOS sandbox.
 @MainActor
 final class EngineService {
     private var job: EngineProcessJob?
@@ -168,7 +169,7 @@ final class EngineService {
     }
 
     /// Measurements, clearance checks, exports and runtime inspection share
-    /// one long-lived worker; builds keep their own sandboxed process.
+    /// one long-lived sandboxed worker; builds keep their own process.
     let native: CADNativeWorker
     /// Verifies previews that deferred their exact checks, so measurements
     /// and exports never wait behind a verification.
@@ -732,19 +733,25 @@ final class EngineService {
                            designFailures: Bool = false,
                            prepare: @escaping @Sendable (URL) throws -> Void) async throws -> RunResult {
         try Task.checkCancellation()
-        let artifacts = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID(), containsSTEP: false)
+        let worker = worker ?? native
+        let artifacts = try await worker.requestFolder()
         let folder = artifacts.folder
         try await Task.detached(priority: .userInitiated) { try prepare(folder) }.value
         try Task.checkCancellation()
         let python = try await CADRuntimeManager.resolvePython(python)
         let reply: CADNativeWorker.Reply
-        do { reply = try await (worker ?? native).perform(folder: folder, threads: max(1, min(256, threads)), python: python) }
+        do { reply = try await worker.perform(folder: folder, threads: max(1, min(256, threads)), python: python) }
         catch is CancellationError { throw CancellationError() }
-        catch { throw LADError.message("The CAD engine could not \(action).\n\n\(error.localizedDescription)") }
+        catch {
+            // A worker the sandbox could not start fails as a build would.
+            let failure = EngineBuildFailure(action: action, sandboxed: true, diagnostic: .init(text: error.localizedDescription))
+            if failure.kind == .sandbox { throw failure }
+            throw LADError.message("The CAD engine could not \(action).\n\n\(error.localizedDescription)")
+        }
         try Task.checkCancellation()
         guard reply.status == "complete" else {
             if designFailures {
-                throw EngineBuildFailure(action: action, sandboxed: false,
+                throw EngineBuildFailure(action: action, sandboxed: true,
                                          diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: reply.message ?? ""))
             }
             let diagnostic = EngineFailureDiagnostic.message(in: folder, stderr: reply.message ?? "")
@@ -863,29 +870,37 @@ final class EngineService {
                                   artifacts: EngineBuildArtifacts) throws -> EngineProcessJob {
         let folder = artifacts.folder
         let launch = try workerLaunch(python: python)
-        let worker = launch.worker, runtime = launch.runtime, actualRuntime = launch.actualRuntime, interpreter = launch.interpreter
         let executable: URL
         let launchArguments: [String]
         if sandboxed {
-            executable = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-            let profile = worker.deletingLastPathComponent().appendingPathComponent("script.sb")
-            guard FileManager.default.isExecutableFile(atPath: executable.path), FileManager.default.fileExists(atPath: profile.path) else {
-                throw LADError.message("LAD could not start its CAD execution sandbox. Reinstall LAD and try again.")
-            }
-            let parameters = [
-                ("RUNTIME", runtime.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path),
-                ("PYTHON_BASE", pythonBaseDirectory(runtime: runtime, actualRuntime: actualRuntime).path),
-                ("WORKER", worker.deletingLastPathComponent().path),
-                ("OUTPUT", folder.path),
-                ("PYTHON", interpreter.path), ("ENTRY_PYTHON", runtime.path)
-            ]
-            launchArguments = parameters.flatMap { ["-D", "\($0.0)=\($0.1)"] } + ["-f", profile.path, interpreter.path, worker.path] + arguments
+            (executable, launchArguments) = try sandboxedCommand(launch, output: folder, arguments: arguments)
         } else {
-            executable = runtime
-            launchArguments = [worker.path] + arguments
+            executable = launch.runtime
+            launchArguments = [launch.worker.path] + arguments
         }
         let environment = try workerEnvironment(folder: folder, launch: launch)
         return try EngineProcessJob(executable: executable, arguments: launchArguments, artifacts: artifacts, environment: environment)
+    }
+
+    /// `worker.py` with `arguments` in the program sandbox, which lets it write
+    /// only `output`.
+    nonisolated static func sandboxedCommand(_ launch: WorkerLaunch, output: URL,
+                                             arguments: [String]) throws -> (executable: URL, arguments: [String]) {
+        let executable = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        let profile = launch.worker.deletingLastPathComponent().appendingPathComponent("script.sb")
+        guard FileManager.default.isExecutableFile(atPath: executable.path), FileManager.default.fileExists(atPath: profile.path) else {
+            throw LADError.message("LAD could not start its CAD execution sandbox. Reinstall LAD and try again.")
+        }
+        let runtime = launch.runtime
+        let parameters = [
+            ("RUNTIME", runtime.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path),
+            ("PYTHON_BASE", pythonBaseDirectory(runtime: runtime, actualRuntime: launch.actualRuntime).path),
+            ("WORKER", launch.worker.deletingLastPathComponent().path),
+            ("OUTPUT", output.path),
+            ("PYTHON", launch.interpreter.path), ("ENTRY_PYTHON", runtime.path)
+        ]
+        return (executable, parameters.flatMap { ["-D", "\($0.0)=\($0.1)"] }
+                    + ["-f", profile.path, launch.interpreter.path, launch.worker.path] + arguments)
     }
 
     /// Start a sandboxed worker for this engine's next deferred-STEP build, so
@@ -1046,7 +1061,7 @@ final class EngineService {
         return environment
     }
 
-    private static func pythonBaseDirectory(runtime: URL, actualRuntime: URL) -> URL {
+    nonisolated private static func pythonBaseDirectory(runtime: URL, actualRuntime: URL) -> URL {
         let environment = runtime.deletingLastPathComponent().deletingLastPathComponent()
         if let configuration = try? String(contentsOf: environment.appendingPathComponent("pyvenv.cfg"), encoding: .utf8),
            let home = configuration.components(separatedBy: .newlines).first(where: { $0.hasPrefix("home = ") }) {

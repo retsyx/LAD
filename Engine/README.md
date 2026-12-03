@@ -232,9 +232,12 @@ one JSON line on stdout. It loads CadQuery once and keeps the two most recently
 read solids, keyed by the app-supplied `nativeIdentity` (the build's unique
 `model.brep` path). A solid marked `validatedNative` was validated when built and
 is checked only for closed solids when read again. The serving process refuses
-generated programs, which always run in their own sandboxed process. The app
-stages each solid as an APFS clone, stops the server after two idle minutes, and
-stops it when a canceled request is still running two seconds later.
+generated programs, which always run in their own sandboxed process. Because the
+solids it reads were written by those programs, it runs under the same sandbox
+profile with `OUTPUT` set to its own scratch root, which holds its scratch
+folder and a folder per request. The app stages each solid there as an APFS
+clone, stops the server after two idle minutes, and stops it when a canceled
+request is still running two seconds later.
 
 Preview builds usually run in a sandboxed worker started before they are
 requested. `worker.py --await-build <fifo> --output <folder>` loads CadQuery,
@@ -474,9 +477,10 @@ no separate 20,000-face cap; file-size and preview resource limits still apply.
 The macOS app starts CAD programs through `sandbox-exec` using `script.sb`.
 This denies networking and process creation, allows reads only from the
 installed runtime, worker, system libraries/fonts and build directory, and
-allows writes only within that build directory. The worker receives a small
-environment allowlist without ambient API keys. The interpreter and dependencies
-come from LAD’s managed runtime, provisioned offline from the bundled payload.
+allows writes only within that build directory. File metadata is visible only
+for those paths and their ancestors, and symbolic links cannot be created. The
+worker receives a small environment allowlist without ambient API keys. The
+interpreter and dependencies come from LAD’s managed runtime, provisioned offline from the bundled payload.
 Font construction is supported using installed
 system fonts. Runtime paths are provided as profile parameters rather than
 embedded user paths.
@@ -510,9 +514,9 @@ STEP conversion before publishing previews, and remove temporary STEP files.
 Deferred-export checks ensure native session artifacts omit display triangulations, export never reruns the program
 or mesher, and fast mesh extraction matches CadQuery's vertex data and winding.
 
-Two opt-in macOS integration tests check text/font construction inside the
-real native sandbox and verify denial of external reads/writes, sockets and
-subprocesses. Run these outside another sandbox:
+Opt-in macOS integration tests check text/font construction inside the
+real native sandbox and verify denial of external reads/writes, metadata,
+symbolic links, sockets and subprocesses. Run these outside another sandbox:
 
 ```sh
 LAD_RUN_SANDBOX_TESTS=1 .build/cad-runtime/arm64/expanded/python/bin/python3 -m unittest discover -s Engine/tests -v

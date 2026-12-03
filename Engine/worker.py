@@ -4009,7 +4009,7 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         raise ModelError("CAD request exceeds the 16 MiB size limit.")
     spec = json.loads(request.read_text())
     if native_only and not (isinstance(spec, dict) and spec.get("operation") in NATIVE_OPERATIONS):
-        # The serving worker runs outside the program sandbox.
+        # The serving worker outlives requests; each program gets its own process.
         raise ModelError("This worker performs only native geometry operations.")
     if isinstance(spec, dict) and str(spec.get("operation", "")).startswith("mesh_"):
         from mesh_tools import execute, envelope, diagnostic, canonical

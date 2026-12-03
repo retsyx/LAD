@@ -47,6 +47,19 @@ final class EngineBuildArtifactsTests: XCTestCase {
         XCTAssertEqual(decoded.brepPath, folder.appendingPathComponent("model.brep").path)
     }
 
+    func testNestedFolderKeepsItsParentUntilReleased() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var parent: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        let outer = try XCTUnwrap(parent?.folder)
+        var child: EngineBuildArtifacts? = try .create(inside: try XCTUnwrap(parent), token: UUID())
+        XCTAssertEqual(try XCTUnwrap(child).folder.deletingLastPathComponent().path, outer.path)
+        parent = nil
+        XCTAssertEqual(EngineBuildArtifacts.removeAbandoned(in: root), 0, "A request folder keeps its worker's scratch root.")
+        child = nil
+        try await waitForRemoval(outer)
+    }
+
     func testWorkerInheritedLeasePreventsCleanupAfterHostOwnerIsReleased() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

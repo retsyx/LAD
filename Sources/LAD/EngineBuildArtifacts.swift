@@ -20,13 +20,27 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         cleanupQueue.async { _ = removeAbandoned(in: root) }
     }()
 
-    private init(folder: URL, containsSTEP: Bool, lease: FileHandle) {
+    /// The folder this one was made inside, kept until this one is released.
+    private let parent: EngineBuildArtifacts?
+
+    private init(folder: URL, containsSTEP: Bool, lease: FileHandle, parent: EngineBuildArtifacts?) {
         self.folder = folder
         self.containsSTEP = containsSTEP
         self.lease = lease
+        self.parent = parent
     }
 
     static func create(in root: URL, token: UUID, containsSTEP: Bool) throws -> EngineBuildArtifacts {
+        try create(in: root, token: token, containsSTEP: containsSTEP, parent: nil)
+    }
+
+    /// A folder inside `parent`'s, which stays until this one is released.
+    static func create(inside parent: EngineBuildArtifacts, token: UUID) throws -> EngineBuildArtifacts {
+        try create(in: parent.folder, token: token, containsSTEP: false, parent: parent)
+    }
+
+    private static func create(in root: URL, token: UUID, containsSTEP: Bool,
+                               parent: EngineBuildArtifacts?) throws -> EngineBuildArtifacts {
         _ = initialCleanup
         let scratch = root.appendingPathComponent("LAD-build-\(token.uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
@@ -48,7 +62,7 @@ final class EngineBuildArtifacts: @unchecked Sendable {
             throw error
         }
         succeeded = true
-        return EngineBuildArtifacts(folder: folder, containsSTEP: containsSTEP, lease: lease)
+        return EngineBuildArtifacts(folder: folder, containsSTEP: containsSTEP, lease: lease, parent: parent)
     }
 
     /// stdin carries an otherwise unused duplicate of the lease into the
