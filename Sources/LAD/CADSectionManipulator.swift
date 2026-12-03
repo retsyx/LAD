@@ -255,7 +255,8 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         }
         // Tracking spans the viewport, including locations covered by its
         // controls. Highlight a handle only when it would receive the click.
-        if let content = window?.contentView, content.hitTest(convert(point, to: content.superview)) !== self {
+        if let window, let content = window.contentView,
+           content.hitTest(convert(point, to: content.superview)) !== self || !window.receivesPointer(at: pointInWindow) {
             setHoveredHandle(nil)
             return
         }
