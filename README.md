@@ -2,7 +2,7 @@
 
 Language Aided Design
 
-LAD eschews traditional CAD in favor of a pure agent chat designed around a fast design review loop. Tell the agent what you want, review the design efficiently, request changes, and export STEP files.
+LAD moves beyond traditional CAD in favor of a pure agent chat designed around a fast design review loop. Tell the agent what you want, review the design efficiently, request changes, and export STEP files.
 
 LAD requires that ChatGPT/Codex or Claude Code be already installed for the built-in chat. A LAD MCP server, for use by the agent of your choice, can be enabled in LAD Settings.
 
