@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 import zlib
 
 /// Incremental directory storage. Only project.json publishes a save. Every
@@ -9,6 +10,8 @@ import zlib
 /// Calls are coordinated by the document writer. In-process package locks also
 /// protect direct readers and multiple writers without blocking other designs.
 enum ProjectPackage {
+    /// The `.lad` package type exported in Info.plist.
+    static let contentType = UTType(exportedAs: "studio.lad.project", conformingTo: .package)
     /// Version 7 encodes every section as typed records through one sorted-key
     /// JSONEncoder. Versions 5 and 6 contain the same records written by
     /// JSONSerialization; version 5 also inlines its asset catalog in

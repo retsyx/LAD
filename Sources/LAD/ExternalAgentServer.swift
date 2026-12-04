@@ -392,7 +392,7 @@ final class ExternalAgentServer: ObservableObject {
             guard current.projectIDs == nil, let coordinator else { throw ProjectAgentError.denied }
             let panel = NSOpenPanel()
             panel.title = "Open Design for \(current.name)"
-            panel.allowedContentTypes = [UTType(filenameExtension: "lad") ?? .package]
+            panel.allowedContentTypes = [ProjectPackage.contentType]
             panel.allowsMultipleSelection = false
             panel.canChooseDirectories = false
             let accepted = await withTaskCancellationHandler {

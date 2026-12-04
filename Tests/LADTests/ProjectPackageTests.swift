@@ -94,6 +94,18 @@ final class ProjectPackageTests: XCTestCase {
         }
     }
 
+    /// File panels filter on this type. Designs are directories, so it must be
+    /// the exported package type rather than a data type for the extension.
+    func testContentTypeIsTheExportedPackageType() throws {
+        let plistURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Scripts/Info.plist")
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), format: nil) as? [String: Any])
+        let exported = try XCTUnwrap((plist["UTExportedTypeDeclarations"] as? [[String: Any]])?.first)
+        XCTAssertEqual(exported["UTTypeIdentifier"] as? String, ProjectPackage.contentType.identifier)
+        XCTAssertTrue(ProjectPackage.contentType.conforms(to: .package))
+        XCTAssertFalse(ProjectPackage.contentType.conforms(to: .data))
+    }
+
     func testBusyPackageDoesNotBlockOtherDesignsAndSamePackageOperationsWait() throws {
         let firstURL = try temporaryPackage(), secondURL = try temporaryPackage()
         let first = project(), second = project()

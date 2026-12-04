@@ -54,7 +54,7 @@ enum ProjectSaveConflictPrompt {
         guard response == .alertSecondButtonReturn else { return .cancel }
         let panel = NSSavePanel()
         panel.title = "Save Design with Different Name"
-        panel.allowedContentTypes = [UTType(filenameExtension: "lad") ?? .package]
+        panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.directoryURL = conflict.file.url.deletingLastPathComponent()
         panel.nameFieldStringValue = conflict.file.url.deletingPathExtension().lastPathComponent + " copy.lad"
         let result = await panel.beginSheetModal(for: window)

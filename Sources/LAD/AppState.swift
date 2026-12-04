@@ -2633,7 +2633,7 @@ final class AppState {
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveNewProject")
         panel.title = "Save New"
         panel.prompt = "Save New"
-        panel.allowedContentTypes = [UTType(filenameExtension: "lad") ?? .package]
+        panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.directoryURL = projectURL?.deletingLastPathComponent() ?? ProjectAutosaveStore.defaultDirectory
         panel.nameFieldStringValue = "\(safeName(title)) copy.lad"
         guard SavePanelPresentation.runModal(panel) == .OK, let target = panel.url,
@@ -2668,7 +2668,7 @@ final class AppState {
         let panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveProject")
         panel.title = "Save LAD design"
-        panel.allowedContentTypes = [UTType(filenameExtension: "lad") ?? .package]
+        panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.nameFieldStringValue = "\(safeName(title)).lad"
         guard SavePanelPresentation.runModal(panel) == .OK, let target = panel.url else { return }
         let snapshot = projectSnapshot(), sessionID = projectSessionID
