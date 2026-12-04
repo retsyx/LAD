@@ -27,6 +27,8 @@ Download the latest [LAD release](https://github.com/retsyx/LAD/releases/latest)
 
 <div align="center">
 
+<a href="images/screenshot5.png"><img src="images/screenshot5.png" alt="Screenshot" style="vertical-align: middle; padding: 10px; width: 400px"></a>
+
 <a href="images/screenshot2.png"><img src="images/screenshot2.png" alt="Screenshot" style="vertical-align: middle; padding: 10px; width: 400px"></a>
 
 <a href="images/screenshot1.png"><img src="images/screenshot1.png" alt="Screenshot" style="vertical-align: middle; padding: 10px; width: 400px"></a>
