@@ -2,9 +2,9 @@ import CoreGraphics
 
 /// Logical screen-point sizes used by the highlight overlay and its captures.
 enum CADHighlightStyle {
-    static let hoverEdgeWidth: CGFloat = 2.5
+    static let hoverEdgeWidth: CGFloat = 2
     static let selectedEdgeWidth: CGFloat = 4
-    static let hoverEdgeHaloWidth: CGFloat = 4
+    static let hoverEdgeHaloWidth: CGFloat = 3
     static let selectedEdgeHaloWidth: CGFloat = 5.5
     static let hoverVertexDiameter: CGFloat = 6
     static let selectedVertexDiameter: CGFloat = 9
