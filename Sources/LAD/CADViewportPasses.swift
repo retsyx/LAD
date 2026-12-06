@@ -99,13 +99,17 @@ struct CADHighlightPalette: Sendable {
     var hoverHalo: SIMD4<Float>
     var ink: SIMD4<Float>
     var background: SIMD4<Float>
+    /// The agent highlight, drawn in the selected style beneath the user's highlights.
+    var agent: SIMD4<Float>
 
-    init(selected: NSColor, hover: NSColor, hoverHalo: NSColor, ink: NSColor, background: NSColor) {
+    init(selected: NSColor, hover: NSColor, hoverHalo: NSColor, ink: NSColor, background: NSColor,
+         agent: NSColor = CADAgentHighlight.color) {
         self.selected = Self.linear(selected)
         self.hover = Self.linear(hover)
         self.hoverHalo = Self.linear(hoverHalo)
         self.ink = Self.linear(ink)
         self.background = Self.linear(background)
+        self.agent = Self.linear(agent)
     }
 
     static func linear(_ color: NSColor) -> SIMD4<Float> {
@@ -217,6 +221,10 @@ struct CADViewportFrame: @unchecked Sendable {
     var palette: CADHighlightPalette
     var seeds: [Seeds] = []
     var batches: [Batch] = []
+    /// The agent highlight, a layer of its own beneath the user's. Its edge
+    /// and vertex seeds use the selected channels; its masks are selected.
+    var agentSeeds: [Seeds] = []
+    var agentBatches: [Batch] = []
     /// Projected bounds of every seed and mask, before the highlight kernel.
     var highlightBounds: CADSilhouetteBatching.Rect?
     var verticesEnabled = false
@@ -227,7 +235,9 @@ struct CADViewportFrame: @unchecked Sendable {
     var partialOpacity = false
     var partialEdges = false
 
-    var hasHighlights: Bool { !seeds.isEmpty || !batches.isEmpty }
+    var hasUserHighlights: Bool { !seeds.isEmpty || !batches.isEmpty }
+    var hasAgentHighlights: Bool { !agentSeeds.isEmpty || !agentBatches.isEmpty }
+    var hasHighlights: Bool { hasUserHighlights || hasAgentHighlights }
 
     /// Screen-point scale of output pixels, matching the compositing shaders.
     var pixelScale: Double { min(8, max(0.125, Double(height) / max(referenceHeight, 1))) }
@@ -449,13 +459,20 @@ final class CADViewportPasses: @unchecked Sendable {
         }
         let viewProjection = source.probe.take()
         var uniforms = HighlightUniforms(frame: frame)
-        var horizontal: (any MTLTexture)?
+        var horizontal: (any MTLTexture)?, agentHorizontal: (any MTLTexture)?
         if frame.hasHighlights, let viewProjection, let area = highlightArea(frame) {
             uniforms.highlightArea = area
-            uniforms.hasHighlights = 1
-            horizontal = encodeHighlights(frame, viewProjection: viewProjection, area: area, uniforms: uniforms,
-                                          targets: targets, commandBuffer: commandBuffer)
-            if horizontal == nil { uniforms.hasHighlights = 0 }
+            if frame.hasAgentHighlights {
+                agentHorizontal = encodeHighlights(seeds: frame.agentSeeds, batches: frame.agentBatches, layer: "agent", frame: frame,
+                    viewProjection: viewProjection, area: area, uniforms: uniforms, targets: targets, commandBuffer: commandBuffer)
+            }
+            if frame.hasUserHighlights {
+                horizontal = encodeHighlights(seeds: frame.seeds, batches: frame.batches, layer: "user", frame: frame,
+                    viewProjection: viewProjection, area: area, uniforms: uniforms, targets: targets, commandBuffer: commandBuffer)
+            }
+            uniforms.userHighlights = horizontal == nil ? 0 : 1
+            uniforms.agentHighlights = agentHorizontal == nil ? 0 : 1
+            uniforms.hasHighlights = horizontal == nil && agentHorizontal == nil ? 0 : 1
         }
         if let translucentTargets {
             let pass = MTLRenderPassDescriptor()
@@ -471,6 +488,7 @@ final class CADViewportPasses: @unchecked Sendable {
             encoder.setFragmentTexture(translucentTargets.revealage, index: 1)
             encoder.setFragmentTexture(translucentTargets.decorations, index: 2)
             encoder.setFragmentTexture(horizontal ?? pipelines.empty, index: 3)
+            encoder.setFragmentTexture(agentHorizontal ?? pipelines.empty, index: 4)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HighlightUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
@@ -488,12 +506,13 @@ final class CADViewportPasses: @unchecked Sendable {
             encoder.setFragmentTexture(partialTargets.revealage, index: 1)
             encoder.setFragmentTexture(partialTargets.decorations ?? pipelines.empty, index: 2)
             encoder.setFragmentTexture(horizontal ?? pipelines.empty, index: 3)
+            encoder.setFragmentTexture(agentHorizontal ?? pipelines.empty, index: 4)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HighlightUniforms>.stride, index: 0)
             var decorated: UInt32 = partialTargets.decorations == nil ? 0 : 1
             encoder.setFragmentBytes(&decorated, length: MemoryLayout<UInt32>.stride, index: 1)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
-        } else if let horizontal {
+        } else if horizontal != nil || agentHorizontal != nil {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target
             pass.colorAttachments[0].loadAction = .load
@@ -504,7 +523,8 @@ final class CADViewportPasses: @unchecked Sendable {
             encoder.setScissorRect(scissor(uniforms.highlightArea))
             var rect = SIMD4<Float>(-1, -1, 1, 1)
             encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.setFragmentTexture(horizontal, index: 0)
+            encoder.setFragmentTexture(horizontal ?? pipelines.empty, index: 0)
+            encoder.setFragmentTexture(agentHorizontal ?? pipelines.empty, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HighlightUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
@@ -586,26 +606,28 @@ final class CADViewportPasses: @unchecked Sendable {
         return pass
     }
 
-    /// Seeds and contours, then the horizontal distance pass. Every texture
-    /// here covers only the highlight area, whose origin maps to texel zero.
-    /// Returns the horizontal distances read by the final compositor.
-    private func encodeHighlights(_ frame: CADViewportFrame, viewProjection: simd_float4x4, area: SIMD4<Int32>,
+    /// One highlight layer's seeds and contours, then its horizontal distance
+    /// pass. Every texture here covers only the highlight area, whose origin
+    /// maps to texel zero; each layer has its own. Returns the horizontal
+    /// distances read by the final compositor.
+    private func encodeHighlights(seeds: [CADViewportFrame.Seeds], batches: [CADViewportFrame.Batch], layer: String,
+                                  frame: CADViewportFrame, viewProjection: simd_float4x4, area: SIMD4<Int32>,
                                   uniforms: HighlightUniforms, targets: Targets,
                                   commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
         let areaX = Int(area.x), areaY = Int(area.y)
         let areaWidth = Int(area.z - area.x) + 1, areaHeight = Int(area.w - area.y) + 1
         guard let multisampleMask = targets.multisampleMask(),
-              let seedMask = targets.areaTexture("seeds", .rgba8Unorm, width: areaWidth, height: areaHeight),
-              let horizontal = targets.areaTexture("horizontal", .rgba16Float, width: areaWidth, height: areaHeight)
+              let seedMask = targets.areaTexture("\(layer).seeds", .rgba8Unorm, width: areaWidth, height: areaHeight),
+              let horizontal = targets.areaTexture("\(layer).horizontal", .rgba16Float, width: areaWidth, height: areaHeight)
         else { return nil }
         let areaViewport = MTLViewport(originX: 0, originY: 0, width: Double(areaWidth), height: Double(areaHeight),
                                        znear: 0, zfar: 1)
         let areaRemap = remap(x: areaX, y: areaY, width: areaWidth, height: areaHeight, frame: frame)
         guard let seedEncoder = commandBuffer.makeRenderCommandEncoder(descriptor:
                 restrictedPass(seedMask, width: areaWidth, height: areaHeight, multisample: multisampleMask)) else { return nil }
-        seedEncoder.label = "LAD highlight seeds"
+        seedEncoder.label = "LAD \(layer) highlight seeds"
         seedEncoder.setViewport(areaViewport)
-        for item in frame.seeds {
+        for item in seeds {
             let points = item.buffer.primitive == .point
             seedEncoder.setRenderPipelineState(points ? pipelines.seedPoints : pipelines.seedLines)
             var mask = MaskUniforms(modelViewProjection: viewProjection * item.model, remap: areaRemap,
@@ -618,7 +640,7 @@ final class CADViewportPasses: @unchecked Sendable {
         }
         seedEncoder.endEncoding()
 
-        for batch in frame.batches {
+        for batch in batches {
             let pixels = pixelRect(batch.rect, width: frame.width, height: frame.height)
             guard pixels.width > 0, pixels.height > 0,
                   let scratch = targets.areaTexture("mask", .rgba8Unorm, width: pixels.width, height: pixels.height),
@@ -674,7 +696,7 @@ final class CADViewportPasses: @unchecked Sendable {
         distances.renderTargetWidth = areaWidth
         distances.renderTargetHeight = areaHeight
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: distances) else { return nil }
-        encoder.label = "LAD highlight distances"
+        encoder.label = "LAD \(layer) highlight distances"
         encoder.setViewport(areaViewport)
         encoder.setRenderPipelineState(pipelines.horizontal)
         var rect = SIMD4<Float>(-1, -1, 1, 1)
@@ -804,6 +826,10 @@ final class CADViewportPasses: @unchecked Sendable {
         var frameHeight: Float
         /// Frame pixels (x0, y0, x1, y1 inclusive) covered by the area targets.
         var highlightArea = SIMD4<Int32>(0, 0, -1, -1)
+        var agent: SIMD4<Float>
+        /// Which layers' distance textures hold highlights.
+        var userHighlights: Float = 0
+        var agentHighlights: Float = 0
 
         init(frame: CADViewportFrame) {
             selected = frame.palette.selected
@@ -811,6 +837,7 @@ final class CADViewportPasses: @unchecked Sendable {
             hoverHalo = frame.palette.hoverHalo
             ink = frame.palette.ink
             background = frame.palette.background
+            agent = frame.palette.agent
             referenceHeight = Float(max(1, frame.referenceHeight))
             verticesEnabled = frame.verticesEnabled ? 1 : 0
             frameHeight = Float(frame.height)
@@ -918,6 +945,9 @@ final class CADViewportPasses: @unchecked Sendable {
         float hasHighlights;
         float frameHeight;
         int4 highlightArea;
+        float4 agentColor;
+        float userHighlights;
+        float agentHighlights;
     };
 
     constant float cadEdgeHoverRadius = \(Float(CADHighlightStyle.hoverEdgeWidth / 2))f;
@@ -1054,14 +1084,28 @@ final class CADViewportPasses: @unchecked Sendable {
         transmittance *= 1.0f - alpha;
     }
 
-    static float4 cad_highlight(float4 distance, float scale, constant CADHighlightUniforms &u) {
+    // The user's and the agent's distances at a pixel of the highlight area;
+    // a layer without highlights is out of reach.
+    static float4 cad_layer_distances(int2 local, texture2d<float, access::read> horizontal, float enabled, float scale,
+                                      constant CADHighlightUniforms &u) {
+        return enabled > 0.5f ? cad_distances(local, horizontal, scale, u) : float4(65504.0f);
+    }
+
+    static float4 cad_highlight(float4 distance, float4 agent, float scale, constant CADHighlightUniforms &u) {
         float3 color = float3(0.0f);
         float transmittance = 1.0f;
+        bool verticesEnabled = u.verticesEnabled > 0.5f;
+        // The agent highlight lies beneath everything the user highlights.
+        cad_layer(color, transmittance, u.inkColor, saturate(cadEdgeSelectedHaloRadius * scale + 0.5f - agent.r));
+        cad_layer(color, transmittance, u.agentColor, saturate(cadEdgeSelectedRadius * scale + 0.5f - agent.r));
+        if (verticesEnabled) {
+            cad_layer(color, transmittance, u.inkColor, saturate(cadVertexSelectedHaloRadius * scale + 0.5f - agent.b));
+            cad_layer(color, transmittance, u.agentColor, saturate(cadVertexSelectedRadius * scale + 0.5f - agent.b));
+        }
         // A one-pixel transition preserves the same logical widths on Retina
         // and independent agent captures, without changing the seed geometry.
         cad_layer(color, transmittance, u.hoverHaloColor, saturate(cadEdgeHoverHaloRadius * scale + 0.5f - distance.g));
         cad_layer(color, transmittance, u.hoverColor, saturate(cadEdgeHoverRadius * scale + 0.5f - distance.g));
-        bool verticesEnabled = u.verticesEnabled > 0.5f;
         if (verticesEnabled) {
             cad_layer(color, transmittance, u.hoverHaloColor, saturate(cadVertexHoverHaloRadius * scale + 0.5f - distance.a));
             cad_layer(color, transmittance, u.hoverColor, saturate(cadVertexHoverRadius * scale + 0.5f - distance.a));
@@ -1078,10 +1122,12 @@ final class CADViewportPasses: @unchecked Sendable {
     }
 
     fragment float4 cad_highlight_overlay(CADQuadOut in [[stage_in]], texture2d<float, access::read> horizontal [[texture(0)]],
+                                          texture2d<float, access::read> agent [[texture(1)]],
                                           constant CADHighlightUniforms &u [[buffer(0)]]) {
         int2 local = int2(in.position.xy) - u.highlightArea.xy;
         float scale = cad_scale(u);
-        return cad_highlight(cad_distances(local, horizontal, scale, u), scale, u);
+        return cad_highlight(cad_layer_distances(local, horizontal, u.userHighlights, scale, u),
+                             cad_layer_distances(local, agent, u.agentHighlights, scale, u), scale, u);
     }
 
     fragment float4 cad_translucent_composite(CADQuadOut in [[stage_in]],
@@ -1089,6 +1135,7 @@ final class CADViewportPasses: @unchecked Sendable {
                                               texture2d<float, access::read> revealage [[texture(1)]],
                                               texture2d<float, access::read> decorations [[texture(2)]],
                                               texture2d<float, access::read> horizontal [[texture(3)]],
+                                              texture2d<float, access::read> agent [[texture(4)]],
                                               constant CADHighlightUniforms &u [[buffer(0)]]) {
         int2 center = int2(in.position.xy);
         float4 sum = accumulated.read(uint2(center));
@@ -1101,7 +1148,9 @@ final class CADViewportPasses: @unchecked Sendable {
         result = decoration + result * (1.0f - saturate(decoration.a));
         if (u.hasHighlights > 0.5f && all(center >= u.highlightArea.xy) && all(center <= u.highlightArea.zw)) {
             float scale = cad_scale(u);
-            float4 highlight = cad_highlight(cad_distances(center - u.highlightArea.xy, horizontal, scale, u), scale, u);
+            int2 local = center - u.highlightArea.xy;
+            float4 highlight = cad_highlight(cad_layer_distances(local, horizontal, u.userHighlights, scale, u),
+                                             cad_layer_distances(local, agent, u.agentHighlights, scale, u), scale, u);
             result = float4(highlight.rgb + result.rgb * (1.0f - highlight.a), result.a);
         }
         return result;
@@ -1114,6 +1163,7 @@ final class CADViewportPasses: @unchecked Sendable {
                                           texture2d<float, access::read> revealage [[texture(1)]],
                                           texture2d<float, access::read> decorations [[texture(2)]],
                                           texture2d<float, access::read> horizontal [[texture(3)]],
+                                          texture2d<float, access::read> agent [[texture(4)]],
                                           constant CADHighlightUniforms &u [[buffer(0)]],
                                           constant uint &decorated [[buffer(1)]]) {
         int2 center = int2(in.position.xy);
@@ -1126,7 +1176,9 @@ final class CADViewportPasses: @unchecked Sendable {
         }
         if (u.hasHighlights > 0.5f && all(center >= u.highlightArea.xy) && all(center <= u.highlightArea.zw)) {
             float scale = cad_scale(u);
-            float4 highlight = cad_highlight(cad_distances(center - u.highlightArea.xy, horizontal, scale, u), scale, u);
+            int2 local = center - u.highlightArea.xy;
+            float4 highlight = cad_highlight(cad_layer_distances(local, horizontal, u.userHighlights, scale, u),
+                                             cad_layer_distances(local, agent, u.agentHighlights, scale, u), scale, u);
             result = highlight + result * (1.0f - highlight.a);
         }
         return result;

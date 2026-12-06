@@ -83,6 +83,10 @@ struct CADViewport: NSViewRepresentable {
     /// Parts whose color is being edited show it rather than the selection fill.
     var colorEditedSolids: Set<Int> = []
     var selectedFeatures: [CADFeatureID] = []
+    /// Drawn in the agent color under the user's selection.
+    var agentHighlight = CADAgentHighlight()
+    /// Solids drawn temporarily translucent, whatever their color.
+    var ghostedSolids: Set<Int> = []
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
     var cameraKey: String? = nil
@@ -134,8 +138,8 @@ struct CADViewport: NSViewRepresentable {
         view.update(mesh: mesh, mode: displayMode, grid: showGrid, command: command,
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
-                    selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
-                    cameraKey: cameraKey, sectionEnabled: sectionEnabled)
+                    selectedFeatures: selectedFeatures, agentHighlight: agentHighlight, ghostedSolids: ghostedSolids,
+                    solidTransforms: solidTransforms, cameraKey: cameraKey, sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
 }
@@ -176,13 +180,17 @@ final class CADSceneView: NSView {
     private static let visibilityCopyName = "visibility"
     private static let revealageCopyName = "revealage"
     private static let selectionColor = NSColor(srgbRed: 0.92, green: 0.61, blue: 0.24, alpha: 1)
+    private static let selectionEmission = NSColor(srgbRed: 0.12, green: 0.05, blue: 0.005, alpha: 1)
+    private static let agentEmission = NSColor(srgbRed: 0.01, green: 0.07, blue: 0.09, alpha: 1)
+    /// The opacity of ghosted parts in shaded and edge displays.
+    static let ghostOpacity = 0.25
     private static let edgeInk = NSColor(srgbRed: 0.025, green: 0.035, blue: 0.05, alpha: 1)
     private static let hoveredFeatureColor = selectionColor.blended(withFraction: 0.25, of: .white) ?? selectionColor
     private static let hoveredFeatureHalo = selectionColor.blended(withFraction: 0.70, of: .white) ?? selectionColor
     /// The viewport's constant background, also composited under translucent faces.
     static let sceneBackgroundColor = NSColor(srgbRed: 0.071, green: 0.086, blue: 0.106, alpha: 1)
     static let highlightPalette = CADHighlightPalette(selected: selectionColor, hover: hoveredFeatureColor,
-        hoverHalo: hoveredFeatureHalo, ink: edgeInk, background: sceneBackgroundColor)
+        hoverHalo: hoveredFeatureHalo, ink: edgeInk, background: sceneBackgroundColor, agent: CADAgentHighlight.color)
 
     let scene = SCNScene()
     private let cameraNode = SCNNode()
@@ -229,6 +237,8 @@ final class CADSceneView: NSView {
     private var needsInitialFit = false
     private var selectedSolids = Set<Int>()
     private var selectedFeatures = [CADFeatureID]()
+    private var agentHighlight = CADAgentHighlight()
+    private var ghostedSolids = Set<Int>()
     private var hoveredFeature: CADFeatureID?
     /// The part an Option-click would toggle, previewed while Option is held.
     private var hoveredSolid: Int?
@@ -304,11 +314,15 @@ final class CADSceneView: NSView {
     private var featureCreationOrder = [CADFeatureID]()
     /// Retained highlight resources, active or cached. Regression tests compare it.
     var cachedFeatureHighlightCount: Int { featureCreationOrder.count }
-    private var featureSelectionStyles = [CADFeatureID: Bool]()
+    private enum FeatureStyle { case selected, hovered, agent }
+    private var featureStyles = [CADFeatureID: FeatureStyle]()
     private var preparedFeatures = Set<CADFeatureID>() { didSet { resumeCaptureWaitersIfReady() } }
     private var featurePreparationID = UUID()
     private var highlightedFeatures = [CADFeatureID]() { didSet { resumeCaptureWaitersIfReady() } }
     private var highlightedSelection = Set<CADFeatureID>()
+    /// Highlighted agent features, apart from those on selected parts.
+    private var highlightedAgentFeatures = Set<CADFeatureID>()
+    private var calloutView: CADAgentCalloutView?
     private struct ProjectedFeatures {
         var vertices: [ViewportFeaturePicking.Vertex]
         var edges: [ViewportFeaturePicking.Edge]
@@ -324,6 +338,8 @@ final class CADSceneView: NSView {
         let colors: [Int: PartColor]
         /// Selected solids drawn in their color rather than the selection fill.
         let untinted: Set<Int>
+        /// Agent-highlighted solids the user has not selected.
+        let agent: Set<Int>
         /// Solids whose color alpha is below 1. Shaded and edge displays draw
         /// them over the opaque scene; the other displays ignore alpha.
         let partialSolids: Set<Int>
@@ -331,19 +347,21 @@ final class CADSceneView: NSView {
         let composesPartialOpacity: Bool
 
         init(mode: ViewportDisplayMode, selected: Set<Int>, hovered: Int?, hidden: Set<Int>, colors: [Int: PartColor],
-             colorEdited: Set<Int>) {
+             colorEdited: Set<Int>, agent: Set<Int> = []) {
             self.mode = mode
             self.selected = selected
             self.hovered = hovered.flatMap { selected.contains($0) || hidden.contains($0) ? nil : $0 }
             self.hidden = hidden
             self.colors = colors
             untinted = selected.intersection(colorEdited)
+            self.agent = agent.subtracting(selected)
             partialSolids = mode == .shaded || mode == .edges ? Set(colors.compactMap { $0.value.alpha < 1 ? $0.key : nil }) : []
             composesPartialOpacity = !partialSolids.subtracting(hidden).isEmpty
         }
 
         func opacity(of solid: Int) -> Double { colors[solid]?.alpha ?? 1 }
         func tintsSelection(of solid: Int) -> Bool { selected.contains(solid) && !untinted.contains(solid) }
+        func tintsAgent(of solid: Int) -> Bool { agent.contains(solid) }
     }
     private var appliedStyle: RenderStyle?
     private var resourcePreparationID = UUID()
@@ -611,6 +629,7 @@ final class CADSceneView: NSView {
     func update(mesh: PreviewMesh?, mode: ViewportDisplayMode, grid: Bool, command: ViewportCommand?,
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
                 solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
+                agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
                 sectionEnabled: Bool = false) {
         let orthographic = projection == .isometric
@@ -646,8 +665,17 @@ final class CADSceneView: NSView {
         var finishes = PartColorState.solidColors(in: mesh?.parts ?? [], overrides: [:])
         finishes.merge(solidColors.filter { (0..<4_096).contains($0.key) && $0.value.isValid },
                        uniquingKeysWith: { _, override in override })
+        // Ghosting is a display-only opacity; part colors stay the user's.
+        for solid in ghostedSolids where (0..<4_096).contains(solid) {
+            var color = finishes[solid] ?? PartColorState.defaultFinish
+            color.alpha = min(color.alpha, Self.ghostOpacity)
+            finishes[solid] = color
+        }
         self.solidColors = finishes
         self.colorEditedSolids = colorEditedSolids
+        let calloutsChanged = self.agentHighlight != agentHighlight || visibilityChanged
+        self.agentHighlight = agentHighlight
+        self.ghostedSolids = ghostedSolids
         let sectionOwnersChanged = updateSectionPartOwners(mesh?.parts)
         let requestedPoseChanged = requestedSolidTransforms != solidTransforms
         requestedSolidTransforms = solidTransforms
@@ -715,6 +743,7 @@ final class CADSceneView: NSView {
             updateSectionCaps(replacingInputs: visibilityChanged || sectionStyleChanged || sectionOwnersChanged)
         }
         if meshChanged || poseChanged || styleChanged || featuresChanged || gridChanged { requestRedraw() }
+        if calloutsChanged || meshChanged || poseChanged { updateCallouts() }
     }
 
     private func openSectionIfRequested() {
@@ -772,6 +801,7 @@ final class CADSceneView: NSView {
             clearHover()
         }
         sectionCaps.show(cap)
+        updateCallouts()
         if changed {
             for node in edgeNode.childNodes {
                 if let geometry = node.geometry { CADStrokeGeometry.setSectionPlane(plane, on: geometry) }
@@ -878,6 +908,7 @@ final class CADSceneView: NSView {
         for (feature, node) in featureNodes { apply(node, solid: feature.solidIndex) }
         SCNTransaction.commit()
         meshBounds = bounds(for: pose)
+        updateCallouts()
         if reinstalling, !pose.transforms.isEmpty {
             if installKeepsCamera { rig.adoptBounds(meshBounds) }
             else { rig.fit(bounds: meshBounds, width: bounds.width, height: bounds.height) }
@@ -974,6 +1005,7 @@ final class CADSceneView: NSView {
         solidMatrices.removeAll()
         appliedStyle = nil
         updateModelVisibility()
+        updateCallouts()
     }
 
     /// A depth-only or transmittance copy of a solid's faces, sharing its
@@ -1178,10 +1210,11 @@ final class CADSceneView: NSView {
         partMasks.removeAll()
         meshPositions = nil
         featureCreationOrder.removeAll()
-        featureSelectionStyles.removeAll()
+        featureStyles.removeAll()
         preparedFeatures.removeAll()
         highlightedFeatures.removeAll()
         highlightedSelection.removeAll()
+        highlightedAgentFeatures.removeAll()
         faceIDsBySolid.removeAll()
         faceIndices.removeAll()
         faceBounds.removeAll()
@@ -1193,12 +1226,19 @@ final class CADSceneView: NSView {
     private func updateFeatureHighlights() -> Bool {
         let selected = Set(selectedFeatures)
         var active = selectedFeatures
-        if let hoveredFeature, !selected.contains(hoveredFeature), !selectedSolids.contains(hoveredFeature.solidIndex) {
+        // The user's selection wins: agent features on selected parts show
+        // in its color, not their own.
+        let agent = agentHighlight.features.filter { !selected.contains($0) && !selectedSolids.contains($0.solidIndex) }
+        active += agent
+        let agentSet = Set(agent)
+        if let hoveredFeature, !selected.contains(hoveredFeature), !agentSet.contains(hoveredFeature),
+           !selectedSolids.contains(hoveredFeature.solidIndex) {
             active.append(hoveredFeature)
         }
-        var changed = highlightedFeatures != active || highlightedSelection != selected
+        var changed = highlightedFeatures != active || highlightedSelection != selected || highlightedAgentFeatures != agentSet
         highlightedFeatures = active
         highlightedSelection = selected
+        highlightedAgentFeatures = agentSet
         var newNodes = [(CADFeatureID, SCNNode)]()
         for feature in active where featureNodes[feature] == nil && featureSeeds[feature] == nil {
             switch feature.kind {
@@ -1244,7 +1284,7 @@ final class CADSceneView: NSView {
                 featureNodes.removeValue(forKey: feature)?.removeFromParentNode()
                 featureSeeds.removeValue(forKey: feature)
                 featureMasks.removeValue(forKey: feature)
-                featureSelectionStyles.removeValue(forKey: feature)
+                featureStyles.removeValue(forKey: feature)
                 preparedFeatures.remove(feature)
                 evicted.insert(feature)
                 excess -= 1
@@ -1252,12 +1292,18 @@ final class CADSceneView: NSView {
             featureCreationOrder.removeAll { evicted.contains($0) }
         }
         for (feature, node) in featureNodes {
-            let isSelected = selected.contains(feature)
-            if featureSelectionStyles[feature] != isSelected {
-                let color = isSelected ? Self.selectionColor : Self.hoveredFeatureColor
-                node.geometry?.firstMaterial?.diffuse.contents = color
-                node.childNode(withName: Self.translucentFillName, recursively: false)?.geometry?.firstMaterial?.diffuse.contents = color
-                featureSelectionStyles[feature] = isSelected
+            let style: FeatureStyle = selected.contains(feature) ? .selected
+                : feature == hoveredFeature || !agentSet.contains(feature) ? .hovered : .agent
+            if featureStyles[feature] != style {
+                let color = style == .selected ? Self.selectionColor : style == .hovered ? Self.hoveredFeatureColor
+                    : CADAgentHighlight.color
+                let emission = style == .agent ? Self.agentEmission : Self.selectionEmission
+                for material in [node.geometry?.firstMaterial,
+                                 node.childNode(withName: Self.translucentFillName, recursively: false)?.geometry?.firstMaterial] {
+                    material?.diffuse.contents = color
+                    material?.emission.contents = emission
+                }
+                featureStyles[feature] = style
                 changed = true
             }
             let hidden = !activeSet.contains(feature) || hiddenSolids.contains(feature.solidIndex) || !preparedFeatures.contains(feature)
@@ -1294,7 +1340,7 @@ final class CADSceneView: NSView {
         material.transparencyMode = .singleLayer
         material.metalness.contents = 0.28
         material.roughness.contents = 0.42
-        material.emission.contents = NSColor(srgbRed: 0.12, green: 0.05, blue: 0.005, alpha: 1)
+        material.emission.contents = Self.selectionEmission
         material.isDoubleSided = false
         material.readsFromDepthBuffer = true
         material.writesToDepthBuffer = false
@@ -1376,12 +1422,19 @@ final class CADSceneView: NSView {
             guard let projection else { return .full }
             return CADSilhouetteBatching.project(bounds: bounds, transform: transform, projection: projection, pixels: pixels)
         }
-        let selected = highlightedSelection
+        let selected = highlightedSelection, agent = highlightedAgentFeatures
+        // Agent features draw in their own layer, beneath the user's. A
+        // hovered agent feature also takes the hover style above it.
         for feature in highlightedFeatures where feature.kind != .face && !hiddenSolids.contains(feature.solidIndex) {
             guard preparedFeatures.contains(feature), let seeds = featureSeeds[feature] else { continue }
             let transform = model(feature.solidIndex)
             guard let rect = project(seeds.bounds, transform) else { continue }
             include(rect)
+            if agent.contains(feature) {
+                frame.agentSeeds.append(.init(buffer: seeds, channel: feature.kind == .edge ? .selectedEdge : .selectedVertex,
+                                              model: transform))
+                if feature != hoveredFeature { continue }
+            }
             let isSelected = selected.contains(feature)
             let channel: CADViewportFrame.SeedChannel = feature.kind == .edge
                 ? (isSelected ? .selectedEdge : .hoveredEdge)
@@ -1389,6 +1442,7 @@ final class CADSceneView: NSView {
             frame.seeds.append(.init(buffer: seeds, channel: channel, model: transform))
         }
         var masks = [CADViewportFrame.Mask](), rectangles = [CADSilhouetteBatching.Rect?]()
+        var agentMasks = [CADViewportFrame.Mask](), agentRectangles = [CADSilhouetteBatching.Rect?]()
         let hoveredPart = hoveredSolid.flatMap { selectedSolids.contains($0) ? nil : [$0] } ?? []
         for solid in selectedSolids.sorted() + hoveredPart where !hiddenSolids.contains(solid) {
             guard let mask = partMask(solid) else { continue }
@@ -1396,17 +1450,33 @@ final class CADSceneView: NSView {
             masks.append(.init(buffer: mask, selected: selectedSolids.contains(solid), model: transform))
             rectangles.append(project(solidBounds[solid] ?? originalMeshBounds, transform))
         }
+        for solid in agentHighlight.solids.subtracting(selectedSolids).sorted() where !hiddenSolids.contains(solid) {
+            guard let mask = partMask(solid) else { continue }
+            let transform = model(solid)
+            agentMasks.append(.init(buffer: mask, selected: true, model: transform))
+            agentRectangles.append(project(solidBounds[solid] ?? originalMeshBounds, transform))
+        }
         for feature in highlightedFeatures where feature.kind == .face && !hiddenSolids.contains(feature.solidIndex) {
             guard preparedFeatures.contains(feature), let mask = featureMasks[feature] else { continue }
             let transform = model(feature.solidIndex)
+            let rect = project(faceBounds[feature]?.values ?? solidBounds[feature.solidIndex] ?? originalMeshBounds, transform)
+            if agent.contains(feature) {
+                agentMasks.append(.init(buffer: mask, selected: true, model: transform))
+                agentRectangles.append(rect)
+                if feature != hoveredFeature { continue }
+            }
             masks.append(.init(buffer: mask, selected: selected.contains(feature), model: transform))
-            rectangles.append(project(faceBounds[feature]?.values ?? solidBounds[feature.solidIndex] ?? originalMeshBounds, transform))
+            rectangles.append(rect)
         }
         // Disjoint masks share one projection and contour pass; overlapping
         // masks keep separate passes so nested parts keep their own outline.
         for batch in CADSilhouetteBatching.make(rectangles) {
             include(batch.rect)
             frame.batches.append(.init(rect: batch.rect, masks: batch.items.map { masks[$0] }))
+        }
+        for batch in CADSilhouetteBatching.make(agentRectangles) {
+            include(batch.rect)
+            frame.agentBatches.append(.init(rect: batch.rect, masks: batch.items.map { agentMasks[$0] }))
         }
         frame.highlightBounds = area
         frame.verticesEnabled = highlightedFeatures.contains { $0.kind == .vertex && !hiddenSolids.contains($0.solidIndex) }
@@ -1415,6 +1485,56 @@ final class CADSceneView: NSView {
 
     private func validFeaturePoint(_ point: [Double]) -> Bool {
         point.count == 3 && point.allSatisfy { $0.isFinite && abs($0) < 1e12 }
+    }
+
+    /// Callouts of labelled agent highlight groups in a `width`×`height`
+    /// pixel image of this view. Each sits at the mean of its group's visible
+    /// part centroids and feature centers in their current pose; an anchor
+    /// the section removes moves onto the cut.
+    func agentCalloutPlacements(width: Double, height: Double) -> [CADAgentCallout.Placement] {
+        let labelled = agentHighlight.groups.filter { !($0.label ?? "").isEmpty }
+        guard !labelled.isEmpty, hasModel, let topology,
+              let projection = assemblyGrabProjection(viewportSize: CGSize(width: width, height: height)) else { return [] }
+        let centroids = Dictionary(topology.parts.map { ($0.solidIndex, $0.centroid) }, uniquingKeysWith: { first, _ in first })
+        return labelled.compactMap { group in
+            var points = [SIMD3<Double>]()
+            func add(_ value: [Double]?, solid: Int) {
+                guard let value, validFeaturePoint(value), !hiddenSolids.contains(solid) else { return }
+                let point = (solidMatrices[solid] ?? matrix_identity_double4x4) * SIMD4(value[0], value[1], value[2], 1)
+                points.append(SIMD3(point.x, point.y, point.z))
+            }
+            for solid in group.solids.sorted() { add(centroids[solid], solid: solid) }
+            for feature in group.features {
+                switch feature.kind {
+                case .face: add(topology.face(for: feature)?.center, solid: feature.solidIndex)
+                case .edge:
+                    let polyline = topology.edge(for: feature)?.polyline ?? []
+                    add(polyline.isEmpty ? nil : polyline[polyline.count / 2], solid: feature.solidIndex)
+                case .vertex: add(topology.vertex(for: feature)?.position, solid: feature.solidIndex)
+                }
+            }
+            guard let label = group.label, !points.isEmpty else { return nil }
+            var anchor = points.reduce(SIMD3<Double>.zero, +) / Double(points.count)
+            if let plane = presentedSectionPlane, !plane.contains(anchor) { anchor -= plane.normal * plane.signedDistance(to: anchor) }
+            guard let screen = projection.screen(anchor) else { return nil }
+            return CADAgentCallout.Placement(label: label, anchor: CGPoint(x: screen.x, y: screen.y))
+        }
+    }
+
+    private func updateCallouts() {
+        let placements = agentCalloutPlacements(width: Double(bounds.width), height: Double(bounds.height))
+        guard !placements.isEmpty else {
+            calloutView?.removeFromSuperview()
+            calloutView = nil
+            return
+        }
+        if calloutView == nil {
+            let view = CADAgentCalloutView(frame: bounds)
+            view.autoresizingMask = [.width, .height]
+            addSubview(view, positioned: .below, relativeTo: sectionManipulator)
+            calloutView = view
+        }
+        calloutView?.placements = placements
     }
 
     private func installEdges(_ prepared: CADViewportPreparedMesh) {
@@ -1438,7 +1558,7 @@ final class CADSceneView: NSView {
     @discardableResult
     private func applyStyle() -> Bool {
         let style = RenderStyle(mode: mode, selected: selectedSolids, hovered: hoveredSolid, hidden: hiddenSolids, colors: solidColors,
-                                colorEdited: colorEditedSolids)
+                                colorEdited: colorEditedSolids, agent: agentHighlight.solids)
         guard appliedStyle != style else { return false }
         let previous = appliedStyle
         appliedStyle = style
@@ -1476,17 +1596,18 @@ final class CADSceneView: NSView {
             guard let solid = solidIndex(of: node) else { continue }
             let selected = style.tintsSelection(of: solid)
             let hovered = style.hovered == solid
-            let highlight = partHighlight(selected: selected, hovered: hovered)
+            let agent = style.tintsAgent(of: solid)
+            let highlight = partHighlight(selected: selected, hovered: hovered, agent: agent)
             let partial = partialSolids.contains(solid)
             if let previous, previous.mode == mode,
                previous.tintsSelection(of: solid) == selected,
                previous.hidden.contains(solid) == hiddenSolids.contains(solid),
                previousPartial.contains(solid) == partial, previousLayered == layered,
-               previous.colors[solid] == solidColors[solid] || ((selected || hovered || previous.hovered == solid)
-                    && previous.opacity(of: solid) == style.opacity(of: solid)),
+               previous.colors[solid] == solidColors[solid] || ((selected || hovered || previous.hovered == solid
+                    || agent || previous.tintsAgent(of: solid)) && previous.opacity(of: solid) == style.opacity(of: solid)),
                hasOwnedEdges || (previous.hidden.isEmpty == hiddenSolids.isEmpty && previous.colors.isEmpty == solidColors.isEmpty) {
-                // A part hover only retints the existing material.
-                if partHighlight(selected: selected, hovered: previous.hovered == solid) != highlight
+                // A part hover or agent highlight only retints the existing material.
+                if partHighlight(selected: selected, hovered: previous.hovered == solid, agent: previous.tintsAgent(of: solid)) != highlight
                     || (highlight == nil && previous.colors[solid] != solidColors[solid]) {
                     tint(node.geometry?.firstMaterial, solid: solid, highlight: highlight)
                     restyled.insert(solid)
@@ -1525,16 +1646,19 @@ final class CADSceneView: NSView {
         return true
     }
 
-    /// A selected or hovered part's color in place of its finish. Wireframe
-    /// outlines highlighted parts only.
-    private func partHighlight(selected: Bool, hovered: Bool) -> NSColor? {
-        mode == .wireframe ? nil : selected ? Self.selectionColor : hovered ? Self.hoveredFeatureColor : nil
+    /// A selected, hovered or agent-highlighted part's color in place of its
+    /// finish, in that order of precedence. Wireframe outlines highlighted
+    /// parts only.
+    private func partHighlight(selected: Bool, hovered: Bool, agent: Bool = false) -> NSColor? {
+        mode == .wireframe ? nil : selected ? Self.selectionColor : hovered ? Self.hoveredFeatureColor
+            : agent ? CADAgentHighlight.color : nil
     }
 
     private func tint(_ material: SCNMaterial?, solid: Int, highlight: NSColor?) {
         material?.diffuse.contents = highlight
             ?? assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
-        material?.emission.contents = highlight != nil ? NSColor(srgbRed: 0.12, green: 0.05, blue: 0.005, alpha: 1) : NSColor.black
+        material?.emission.contents = highlight == nil ? NSColor.black
+            : highlight == CADAgentHighlight.color ? Self.agentEmission : Self.selectionEmission
     }
 
     /// Translucent mode fills highlighted faces in the accumulation pass;
@@ -1778,6 +1902,7 @@ final class CADSceneView: NSView {
         SCNTransaction.commit()
         notifyCameraOrientation()
         updateSectionManipulator()
+        updateCallouts()
         requestRedraw()
     }
 
@@ -1806,6 +1931,7 @@ final class CADSceneView: NSView {
         SCNTransaction.commit()
         notifyCameraOrientation()
         updateSectionManipulator()
+        updateCallouts()
         requestRedraw()
     }
 
@@ -1828,6 +1954,7 @@ final class CADSceneView: NSView {
         }
         if sizeChanged {
             updateSectionManipulator()
+            updateCallouts()
             requestRedraw()
         }
     }

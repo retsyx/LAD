@@ -10,6 +10,8 @@ import SceneKit
 final class CADViewportCapture: @unchecked Sendable {
     let source: CADViewportSceneSource
     let frame: CADViewportFrame
+    /// The agent highlight's callouts, in output pixels.
+    let callouts: [CADAgentCallout.Placement]
 
     @MainActor
     init(view: CADSceneView, width: Int, height: Int) throws {
@@ -18,12 +20,18 @@ final class CADViewportCapture: @unchecked Sendable {
         }
         source = try Self.isolatedCopy(of: view.scene, camera: camera)
         frame = view.makeFrame(width: width, height: height)
+        callouts = view.agentCalloutPlacements(width: Double(width), height: Double(height))
     }
 
     /// Renders on the calling thread and waits for the GPU. Cancellation of
     /// the calling task stops preparation before any frame is encoded.
     func image() throws -> CGImage {
-        try Self.image(of: frame, source: source)
+        let image = try Self.image(of: frame, source: source)
+        guard !callouts.isEmpty else { return image }
+        guard let labelled = CADAgentCallout.drawing(callouts, scale: CGFloat(frame.pixelScale), over: image) else {
+            throw LADError.message("LAD could not encode the design image.")
+        }
+        return labelled
     }
 
     /// Renders a frame of any scene source offscreen through the viewport's

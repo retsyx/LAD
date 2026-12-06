@@ -45,13 +45,15 @@ enum CADAgentRenderer {
         return captured.png
     }
 
-    /// Render the detached camera and optional section with their effective parameters.
+    /// Render the detached camera and optional section with their effective
+    /// parameters. The agent highlight and ghosted parts draw as in the viewport.
     static func renderWithMetadata(preview: PreviewMesh, view: String = "isometric",
                                    projection: ViewportProjectionMode = .isometric,
                                    display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
                                    solidColors: [Int: PartColor] = [:], width: Int = 1_024, height: Int = 768,
                                    camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil,
                                    grid: Bool = false, selectedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
+                                   agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
                                    fitsVisibleParts: Bool = true) async throws
         -> (png: Data, metadata: [String: Any]) {
         try validateDimensions(width: width, height: height)
@@ -76,7 +78,7 @@ enum CADAgentRenderer {
         }
         surface.update(mesh: fittingPreview, mode: display, grid: grid, command: nil,
                        selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projection, solidColors: solidColors,
-                       selectedFeatures: selectedFeatures,
+                       selectedFeatures: selectedFeatures, agentHighlight: agentHighlight, ghostedSolids: ghostedSolids,
                        solidTransforms: preview.assemblyPose?.solidTransforms ?? [:])
         try await waitForPreparation(surface)
         guard surface.hasRenderableGeometry else { throw LADError.message("The design has no renderable geometry.") }
