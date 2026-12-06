@@ -113,6 +113,21 @@ final class ViewportNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testControlScrollPansWithoutChangingCameraOrientation() async throws {
+        let view = try await readyView()
+        let before = try XCTUnwrap(view.pointOfView).simdTransform
+        let projected = try projectedOrigin(in: view)
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                          wheel1: 20, wheel2: 40, wheel3: 0))
+        scroll.flags = .maskControl
+        view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: scroll)))
+        assertCameraBasisEqual(try XCTUnwrap(view.pointOfView).simdTransform, before)
+        let moved = try projectedOrigin(in: view)
+        XCTAssertEqual(abs(moved.x - projected.x), 40, accuracy: 0.02)
+        XCTAssertEqual(abs(moved.y - projected.y), 20, accuracy: 0.02)
+    }
+
+    @MainActor
     func testZeroDeltaMiddleDragPansWithConsecutivePointerPositions() async throws {
         let view = try await readyView()
         let before = try XCTUnwrap(view.pointOfView).simdTransform

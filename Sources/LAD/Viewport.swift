@@ -2678,7 +2678,7 @@ final class CADSceneView: NSView {
         cancelAssemblyGrab()
         cancelCameraTransition()
         let point = convert(event.locationInWindow, from: nil)
-        if event.modifierFlags.contains(.shift) {
+        if event.modifierFlags.contains(.control) {
             rig.pan(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, height: bounds.height)
         } else {
             let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.008 : 0.055)
