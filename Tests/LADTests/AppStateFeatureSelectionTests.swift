@@ -176,6 +176,24 @@ final class AppStateFeatureSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoringVisibilityDeselectsOnlyNewlyHiddenParts() throws {
+        let state = try fixture()
+        let vertex = feature(.vertex, 0, 0)
+        state.selectFeatures([vertex])
+        state.selectParts([2])
+        state.setHiddenSolids([1, 7])
+        XCTAssertEqual(state.hiddenSolids, [1])
+        XCTAssertEqual(state.selectedSolids, [2])
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+        state.setHiddenSolids([0, 1])
+        XCTAssertTrue(state.selectedFeatures.isEmpty)
+        XCTAssertEqual(state.selectedSolids, [2])
+        state.setHiddenSolids([])
+        XCTAssertTrue(state.hiddenSolids.isEmpty)
+        XCTAssertEqual(state.revisions.first?.hiddenSolids, [])
+    }
+
+    @MainActor
     func testHidingPartsKeepsTheRestOfTheSelection() throws {
         let state = try fixture()
         let vertex = feature(.vertex, 0, 0)

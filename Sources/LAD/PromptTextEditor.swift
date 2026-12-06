@@ -151,6 +151,12 @@ struct PromptTextEditor: NSViewRepresentable {
         var writeText: ((String) -> Void)?
         var wantsFocus = false
         private var focusScheduled = false
+        /// The window undoes a focused text view with the manager its
+        /// delegate supplies, keeping typing apart from the window's own
+        /// manager, which logs the viewport's part visibility changes.
+        private let textUndoManager = UndoManager()
+
+        func undoManager(for view: NSTextView) -> UndoManager? { textUndoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let editor = notification.object as? NSTextView else { return }

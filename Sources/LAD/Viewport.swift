@@ -96,6 +96,7 @@ struct CADViewport: NSViewRepresentable {
     var onHidePart: ((Int) -> Void)? = nil
     var onHideOthers: ((Set<Int>) -> Void)? = nil
     var onShowAll: (() -> Void)? = nil
+    var onSetHiddenSolids: ((Set<Int>) -> Void)? = nil
     var canExport = false
     var onExportSelectedPartsSTEP: (() -> Void)? = nil
     var onExportFaceDXF: ((CADFeatureID) -> Void)? = nil
@@ -118,6 +119,7 @@ struct CADViewport: NSViewRepresentable {
         view.onHidePart = onHidePart
         view.onHideOthers = onHideOthers
         view.onShowAll = onShowAll
+        view.onSetHiddenSolids = onSetHiddenSolids
         view.canSection = canSection
         view.onSectionFromFace = onSectionFromFace
         view.canExport = canExport
@@ -469,6 +471,12 @@ final class CADSceneView: NSView {
     var onHidePart: ((Int) -> Void)?
     var onHideOthers: ((Set<Int>) -> Void)?
     var onShowAll: (() -> Void)?
+    /// Undo and redo restore a logged part visibility.
+    var onSetHiddenSolids: ((Set<Int>) -> Void)?
+    /// The window's undo manager logs part visibility changes while one mesh
+    /// is shown; another mesh starts a new log.
+    private var visibilityLogMesh: [String?]?
+    private var loggedHiddenSolids = Set<Int>()
     var canSection = true
     var onSectionFromFace: (() -> Void)?
     /// Whether the design can currently be exported; menu state only.
@@ -612,6 +620,7 @@ final class CADSceneView: NSView {
         self.selectedSolids = selectedSolids
         var seenFeatures = Set<CADFeatureID>()
         self.selectedFeatures = selectedFeatures.filter { seenFeatures.insert($0).inserted }
+        logVisibility(hiddenSolids, mesh: mesh)
         self.hiddenSolids = hiddenSolids
         if visibilityChanged {
             projectedFeatures = nil
@@ -1892,6 +1901,7 @@ final class CADSceneView: NSView {
         return resigned
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window { window?.undoManager?.removeAllActions(withTarget: self) }
         sectionManipulator?.cancelInteraction()
         if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
         modifierMonitor = nil
@@ -2375,6 +2385,37 @@ final class CADSceneView: NSView {
         }
         if !hiddenSolids.isEmpty { add("Show All Parts", #selector(menuShowAll)) }
         return items
+    }
+
+    private func logVisibility(_ hidden: Set<Int>, mesh: PreviewMesh?) {
+        let key = [mesh?.stepPath, mesh?.brepPath]
+        if key != visibilityLogMesh {
+            visibilityLogMesh = key
+            window?.undoManager?.removeAllActions(withTarget: self)
+        } else if hidden != loggedHiddenSolids {
+            let name = Self.visibilityActionName(from: loggedHiddenSolids, to: hidden)
+            registerVisibilityUndo(restoring: loggedHiddenSolids, replacing: hidden, name: name)
+        }
+        loggedHiddenSolids = hidden
+    }
+
+    /// Registered while undoing, the inverse becomes the redo action.
+    private func registerVisibilityUndo(restoring previous: Set<Int>, replacing current: Set<Int>, name: String) {
+        guard let manager = window?.undoManager else { return }
+        manager.registerUndo(withTarget: self) { view in
+            MainActor.assumeIsolated {
+                view.loggedHiddenSolids = previous
+                view.registerVisibilityUndo(restoring: current, replacing: previous, name: name)
+                view.onSetHiddenSolids?(previous)
+            }
+        }
+        manager.setActionName(name)
+    }
+
+    private static func visibilityActionName(from old: Set<Int>, to new: Set<Int>) -> String {
+        if new.isSuperset(of: old) { return new.count - old.count == 1 ? "Hide Part" : "Hide Parts" }
+        if new.isSubset(of: old) { return old.count - new.count == 1 ? "Show Part" : "Show Parts" }
+        return "Part Visibility"
     }
 
     @objc private func menuHideSelected() { onHideSelected?() }

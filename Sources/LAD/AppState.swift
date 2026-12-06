@@ -2389,6 +2389,16 @@ final class AppState {
         persistPartVisibility()
     }
 
+    /// Parts this hides leave the selection.
+    func setHiddenSolids(_ solids: Set<Int>) {
+        let hidden = solids.intersection(Set(0..<currentSolidCount))
+        guard hidden != hiddenSolids else { return }
+        let newlyHidden = hidden.subtracting(hiddenSolids)
+        hiddenSolids = hidden
+        if !newlyHidden.isDisjoint(with: selectedPartSolids) { deselectParts(newlyHidden) }
+        persistPartVisibility()
+    }
+
     private func deselectParts(_ solids: Set<Int>) {
         selectedSolids.subtract(solids)
         featureSelectionOrigin?.features.removeAll { solids.contains($0.solidIndex) }

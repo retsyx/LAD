@@ -313,6 +313,7 @@ private struct WorkspaceViewer: View {
                         onFeatureSelectionChanged: { state.selectFeatures($0) }, onDeselectAll: { state.clearSelections() },
                         onHideSelected: { state.hideSelectedParts() }, onHidePart: { state.hideParts([$0]) },
                         onHideOthers: { state.hideParts(otherThan: $0) }, onShowAll: { state.showAllParts() },
+                        onSetHiddenSolids: { state.setHiddenSolids($0) },
                         canExport: state.canExport, onExportSelectedPartsSTEP: { state.exportSelectedPartsSTEP() },
                         onExportFaceDXF: { state.exportFaceDXF($0) },
                         onViewReady: { view in
