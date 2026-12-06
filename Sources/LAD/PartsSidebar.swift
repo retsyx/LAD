@@ -362,8 +362,12 @@ private struct PartActionsMenu: View {
         }
         Section {
             if !targetSolids.isEmpty {
-                Button("Hide Selected Parts") {
-                    if let rowTarget { state.hideParts(rowTarget) } else { state.hideSelectedParts() }
+                Group {
+                    if let rowTarget {
+                        Button("Hide") { state.hideParts(rowTarget) }
+                    } else {
+                        Button("Hide Selected Parts") { state.hideSelectedParts() }
+                    }
                 }
                 .disabled(targetSolids.isSubset(of: state.hiddenSolids))
                 Button("Hide Other Parts") { state.hideParts(otherThan: targetSolids) }

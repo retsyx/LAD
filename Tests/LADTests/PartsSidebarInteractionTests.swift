@@ -307,11 +307,12 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
         // An unselected row stands for its own parts and leaves the selection alone.
         state.selectPartNodes(["base"])
-        try await perform("Hide Selected Parts", onRow: "board", in: host)
+        let rowMenu = try await perform("Hide", onRow: "board", in: host)
+        XCTAssertNil(rowMenu.item(withTitle: "Hide Selected Parts"))
         XCTAssertEqual(state.hiddenSolids, [2])
         XCTAssertEqual(state.selectedSolids, [0])
         XCTAssertEqual(state.selectedPartNodeIDs, ["base"])
-        try await perform("Hide Selected Parts", onRow: "board", in: host, enabled: false)
+        try await perform("Hide", onRow: "board", in: host, enabled: false)
         state.showAllParts()
         try await perform("Hide Other Parts", onRow: "lid", in: host)
         XCTAssertEqual(state.hiddenSolids, [0, 2])
@@ -320,15 +321,16 @@ final class PartsSidebarInteractionTests: XCTestCase {
         // A row in the selection stands for the whole selection.
         state.showAllParts()
         state.selectPartNodes(["base", "board"])
-        try await perform("Hide Selected Parts", onRow: "board", in: host)
+        let selectionMenu = try await perform("Hide Selected Parts", onRow: "board", in: host)
+        XCTAssertNil(selectionMenu.item(withTitle: "Hide"))
         XCTAssertEqual(state.hiddenSolids, [0, 2])
         XCTAssertTrue(state.selectedSolids.isEmpty)
         try await perform("Hide Other Parts", onRow: "lid", in: host, enabled: false)
         XCTAssertEqual(state.revisions.first?.hiddenSolids, [0, 2])
     }
 
-    @MainActor
-    private func perform(_ title: String, onRow id: String, in host: NSView, enabled: Bool = true) async throws {
+    @MainActor @discardableResult
+    private func perform(_ title: String, onRow id: String, in host: NSView, enabled: Bool = true) async throws -> NSMenu {
         let deadline = ContinuousClock.now + .seconds(2)
         var item: NSMenuItem?
         var menu: NSMenu?
@@ -349,8 +351,10 @@ final class PartsSidebarInteractionTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         } while ContinuousClock.now < deadline
         let found = try XCTUnwrap(item, "\(title) on \(id)")
+        let shown = try XCTUnwrap(menu)
         XCTAssertEqual(found.isEnabled, enabled, "\(title) on \(id)")
-        if enabled, let menu { menu.performActionForItem(at: menu.index(of: found)) }
+        if enabled { shown.performActionForItem(at: shown.index(of: found)) }
+        return shown
     }
 
     @MainActor
