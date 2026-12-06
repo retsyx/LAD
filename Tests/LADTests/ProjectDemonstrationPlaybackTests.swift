@@ -278,6 +278,45 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
                           "Without Reduce Motion the camera flies between steps.")
     }
 
+    @MainActor
+    func testARequestRecordsTheShownDemonstrationApartFromTheSelection() async throws {
+        let fixture = try Fixture(motion: true)
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.selectedSolids = [1]
+        XCTAssertNil(state.capturedRequestView()?.demonstration)
+
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        state.pauseDemonstration()
+        state.showDemonstrationStep(1)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while state.demonstrationDisplay?.pose == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        let shown = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertNoThrow(try shown.validate())
+        XCTAssertEqual(shown.demonstration, ProjectRequestDemonstration(responseMessageID: fixture.multipleID, step: 1))
+        XCTAssertEqual(shown.hiddenSolids, [0], "The request records the parts the demonstration hides.")
+        XCTAssertEqual(shown.hiddenPartIDs, ["base"])
+        XCTAssertEqual(shown.jointPositions?["slide"] ?? .nan, 3, accuracy: 1e-9, "The request records the shown pose.")
+        XCTAssertEqual(shown.parts.map(\.partID), ["lid"], "The user's selection stays the user's.")
+        XCTAssertEqual(state.hiddenSolids, [])
+
+        state.showDemonstrationStep(2)
+        let highlighted = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertNoThrow(try highlighted.validate())
+        XCTAssertEqual(highlighted.demonstration?.step, 2)
+        XCTAssertEqual(highlighted.demonstration?.highlight?.map(\.label), ["A"])
+        XCTAssertEqual(highlighted.demonstration?.highlight?.first?.parts.map(\.partID), ["lid"])
+        XCTAssertEqual(highlighted.parts.map(\.partID), ["lid"], "The agent highlight is kept apart from the selection.")
+
+        state.prompt = "Why is the lid there?"
+        state.isWorking = true
+        state.submit()
+        XCTAssertEqual(state.queuedRequests.last?.requestView?.demonstration?.responseMessageID, fixture.multipleID,
+                       "A request sent while a demonstration shows records it.")
+        state.cancel()
+        await state.prepareToQuit()
+    }
+
     // MARK: Viewport
 
     @MainActor

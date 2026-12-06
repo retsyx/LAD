@@ -944,11 +944,23 @@ final class AppState {
                 hiddenSolids: hiddenSolids, hiddenPartIDs: hiddenPartIDs, colorOverrides: partColorPreviewOverrides,
                 viewport: viewport)
         }
-        let positions = mesh?.assemblyMotion.map { $0.independentPositions(assemblyPose?.positions ?? [:]) } ?? [:]
-        return ProjectRequestView.capture(revisionID: revisionID, preview: mesh, nodes: partTree,
+        // A shown demonstration's pose and hidden parts are what the request
+        // saw, like its camera and section in the viewport; its highlight is
+        // recorded apart from the user's selection.
+        let display = demonstrationDisplay
+        let pose = display?.pose ?? assemblyPose
+        let hidden = viewportDemonstrationHiddenSolids ?? hiddenSolids
+        let positions = mesh?.assemblyMotion.map { $0.independentPositions(pose?.positions ?? [:]) } ?? [:]
+        var view = ProjectRequestView.capture(revisionID: revisionID, preview: mesh, nodes: partTree,
             selectedSolids: selectedSolids, selectedNodeIDs: selectedPartNodeIDs, selectedFeatures: selectedFeatures,
-            assemblyPose: assemblyPose, jointPositions: positions, hiddenSolids: hiddenSolids, hiddenPartIDs: hiddenPartIDs,
+            assemblyPose: pose, jointPositions: positions, hiddenSolids: hidden, hiddenPartIDs: partIDs(hiddenBy: hidden),
             colorOverrides: partColorPreviewOverrides, viewport: viewport)
+        if let display {
+            view.demonstration = ProjectRequestDemonstration(responseMessageID: display.responseMessageID, step: display.frame.step,
+                highlight: display.frame.highlight.isEmpty ? nil : display.frame.highlight,
+                ghostedPartIDs: display.frame.ghostedPartIDs.flatMap { $0.isEmpty ? nil : $0 })
+        }
+        return view
     }
 
     var canBeginEditingQueuedRequests: Bool { !isReadingDraftAttachments }
@@ -1721,8 +1733,10 @@ final class AppState {
 
     var collapsedPartFolderIDs: Set<String> { Set(selectedPartLayout.collapsedNodeIDs) }
 
-    private var hiddenPartIDs: Set<String> {
-        Set(partTree.flatMap(\.flattened).filter { !$0.solidIndices.isEmpty && Set($0.solidIndices).isSubset(of: hiddenSolids) }.map(\.id))
+    private var hiddenPartIDs: Set<String> { partIDs(hiddenBy: hiddenSolids) }
+
+    private func partIDs(hiddenBy solids: Set<Int>) -> Set<String> {
+        Set(partTree.flatMap(\.flattened).filter { !$0.solidIndices.isEmpty && Set($0.solidIndices).isSubset(of: solids) }.map(\.id))
     }
 
     func selectParts(_ solids: Set<Int>, extending: Bool = false) {
