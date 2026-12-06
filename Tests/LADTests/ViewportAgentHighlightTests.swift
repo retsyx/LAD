@@ -147,6 +147,7 @@ final class ViewportAgentHighlightTests: XCTestCase {
         let overlay = try XCTUnwrap(view.subviews.compactMap { $0 as? CADAgentCalloutView }.first)
         XCTAssertEqual(overlay.dimensions, placements)
         XCTAssertNil(overlay.hitTest(placements[0].start), "Dimensions must never take the pointer from the viewport.")
+        XCTAssertEqual(overlay.accessibilityValue() as? String, "Gap 4 mm", "VoiceOver reads what the overlay shows.")
 
         let moved: [Double] = [1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],

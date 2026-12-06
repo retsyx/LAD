@@ -919,7 +919,10 @@
     },
     "host": {
       "capability": "read",
-      "returnsImage": true
+      "returnsImage": true,
+      "nativeOnlyArguments": [
+        "demonstration"
+      ]
     }
   },
   {
@@ -1211,7 +1214,10 @@
       "openWorldHint": false
     },
     "host": {
-      "capability": "read"
+      "capability": "read",
+      "nativeOnlyArguments": [
+        "demonstration"
+      ]
     }
   },
   {

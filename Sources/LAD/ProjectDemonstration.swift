@@ -238,6 +238,20 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
 
     func scripts(_ aspect: ProjectDemonstrationAspect) -> Bool { scriptedAspects.contains(aspect) }
 
+    /// The demonstration framed for a `width`×`height` viewport. Scripted
+    /// cameras are fitted at 4:3, which frames the design within the height
+    /// of any view at least as wide as it is tall; a narrower view moves each
+    /// camera back so the same framing fits its width.
+    func framed(width: Double, height: Double) -> ProjectDemonstration {
+        let aspect = width / height
+        guard scripts(.camera), aspect.isFinite, aspect > 0, aspect < 1 else { return self }
+        let tangent = CameraRig().tangent
+        let scale = sin(atan(tangent)) / sin(atan(tangent * aspect))
+        var framed = self
+        for index in framed.steps.indices { framed.steps[index].camera?.distance *= scale }
+        return framed
+    }
+
     // MARK: Resolution
 
     /// Resolves staged steps into saved ones: values carry forward, each

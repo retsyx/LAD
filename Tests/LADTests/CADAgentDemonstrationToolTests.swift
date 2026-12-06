@@ -149,6 +149,15 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertTrue(native.host.returnsImage)
         XCTAssertNil(try AgentToolCatalog.external()["lad_demonstrate"])
         XCTAssertEqual(try AgentToolCatalog.native().tools.filter(\.host.nativeOnly).map(\.name), ["lad_demonstrate"])
+        for name in ["lad_render", "lad_pick"] {
+            let native = try XCTUnwrap(try AgentToolCatalog.native()[name])
+            let external = try XCTUnwrap(try AgentToolCatalog.external()[name])
+            XCTAssertNotNil((native.inputSchema["properties"] as? [String: Any])?["demonstration"], name)
+            XCTAssertNil((external.inputSchema["properties"] as? [String: Any])?["demonstration"],
+                         "External clients cannot stage a demonstration, so they never see its step argument.")
+            XCTAssertFalse(external.description.contains("demonstration"), name)
+            XCTAssertNotNil((external.inputSchema["properties"] as? [String: Any])?["highlight"], name)
+        }
     }
 
     @MainActor

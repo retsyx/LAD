@@ -27,12 +27,15 @@ struct AgentTool: @unchecked Sendable {
         var exportPath: String?
         /// Only LAD's own design agent has the tool; external clients never see it.
         var nativeOnly = false
+        /// Arguments only LAD's own design agent sees, such as a staged
+        /// demonstration's step, which external clients cannot stage.
+        var nativeOnlyArguments: [String] = []
 
         init(capability: ExternalAgentCapability) { self.capability = capability }
 
         private enum CodingKeys: String, CodingKey {
             case capability, returnsImage, requestsPermission, reconstruction, programs, sources, sourceDocuments,
-                 resultProgram, references, exportPath, nativeOnly
+                 resultProgram, references, exportPath, nativeOnly, nativeOnlyArguments
         }
 
         init(from decoder: Decoder) throws {
@@ -48,6 +51,7 @@ struct AgentTool: @unchecked Sendable {
             references = try values.decodeIfPresent([String].self, forKey: .references) ?? []
             exportPath = try values.decodeIfPresent(String.self, forKey: .exportPath)
             nativeOnly = try values.decodeIfPresent(Bool.self, forKey: .nativeOnly) ?? false
+            nativeOnlyArguments = try values.decodeIfPresent([String].self, forKey: .nativeOnlyArguments) ?? []
         }
 
         /// Every argument a property names.
@@ -116,7 +120,7 @@ enum AgentToolCatalog {
                   let schema = object["inputSchema"] as? [String: Any],
                   let properties = schema["properties"] as? [String: Any],
                   let annotations = object["annotations"] as? [String: Any],
-                  Set(entry.host.arguments).isSubset(of: properties.keys) else { throw invalid }
+                  Set(entry.host.arguments + entry.host.nativeOnlyArguments).isSubset(of: properties.keys) else { throw invalid }
             return AgentTool(name: entry.name, description: description, inputSchema: schema,
                              annotations: annotations, host: entry.host)
         }
@@ -137,6 +141,10 @@ enum AgentToolCatalog {
             properties.removeValue(forKey: output)
             required.removeAll { $0 == output }
         }
+        for argument in native.host.nativeOnlyArguments {
+            properties.removeValue(forKey: argument)
+            required.removeAll { $0 == argument }
+        }
         for key in properties.keys where key == "path" || key.hasSuffix("Path") || key.hasSuffix("Paths") || key == "programID" {
             guard var property = properties[key] as? [String: Any] else { continue }
             property["description"] = "Opaque file ID returned by a task upload or a previous tool result; filesystem paths are not accepted."
@@ -151,6 +159,7 @@ enum AgentToolCatalog {
             .replacingOccurrences(of: "workspace path", with: "task file ID")
             .replacingOccurrences(of: "successful final response", with: "successful lad_commit")
             .replacingOccurrences(of: "final response", with: "lad_commit")
+            .replacingOccurrences(of: "including requestView or demonstration", with: "including requestView")
             + " External task files use opaque upload/download IDs. Builds and color edits are speculative until lad_commit."
         return AgentTool(name: native.name, description: description, inputSchema: schema,
                          annotations: native.annotations, host: native.host)

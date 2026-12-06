@@ -142,6 +142,21 @@ final class ProjectDemonstrationTests: XCTestCase {
 
     // MARK: Timing
 
+    func testCamerasMoveBackToFrameTheDesignInANarrowViewport() throws {
+        let demonstration = try resolve([ProjectDemonstrationStepSpec(caption: "Fitted."),
+                                         ProjectDemonstrationStepSpec(camera: camera(yaw: 1))])
+        XCTAssertEqual(demonstration.framed(width: 1_600, height: 900), demonstration, "A wide view keeps the fitted framing.")
+        XCTAssertEqual(demonstration.framed(width: 600, height: 600), demonstration)
+        let narrow = demonstration.framed(width: 400, height: 800)
+        let tangent = CameraRig().tangent, scale = sin(atan(tangent)) / sin(atan(tangent * 0.5))
+        XCTAssertEqual(narrow.steps[0].camera?.distance ?? 0, neutralCamera.distance * scale, accuracy: 1e-9,
+                       "The fitted design fills the narrow view's width as it fills a wide view's height.")
+        XCTAssertEqual(narrow.steps[1].camera?.distance ?? 0, 120 * scale, accuracy: 1e-9)
+        XCTAssertEqual(narrow.steps.map { $0.camera?.yaw }, demonstration.steps.map { $0.camera?.yaw })
+        let overlay = try resolve([ProjectDemonstrationStepSpec(caption: "Overlay.")])
+        XCTAssertEqual(overlay.framed(width: 400, height: 800), overlay)
+    }
+
     func testStepTimesAndDuration() throws {
         let demonstration = try resolve([
             ProjectDemonstrationStepSpec(transition: 1.4, hold: 3.2),

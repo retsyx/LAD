@@ -339,7 +339,9 @@ adapter and LAD's native external-agent interface. Each tool's `host` object
 tells the native app how to authorize, route and audit its calls: the external
 capability it requires, image results, permission prompts, recorded source
 files, original-reference arguments and assigned export paths; `nativeOnly`
-keeps a tool such as `lad_demonstrate` out of the external interface. Agents
+keeps a tool such as `lad_demonstrate` out of the external interface, and
+`nativeOnlyArguments` keeps arguments such as `lad_render`'s staged
+`demonstration` step out of its schema there. Agents
 never see it. When enabled in Settings,
 the app also serves MCP Streamable HTTP at `http://127.0.0.1:<port>/mcp`
 (default port 47512). The external interface uses per-client credentials,

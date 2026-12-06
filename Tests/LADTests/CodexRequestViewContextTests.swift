@@ -160,7 +160,8 @@ final class CodexRequestViewContextTests: XCTestCase {
         _ = try await CodexService().generate(prompt: "Why is that part clear?", current: nil, history: [],
             executable: fixture.executable.path, model: "", onProgress: { _ in }, requestView: view, requestViewModel: .bracket)
         let request = try text(try fixture.turnRequest())
-        XCTAssertTrue(request.contains("while step 2 of the demonstration saved with response \(response.uuidString) was shown"))
+        XCTAssertTrue(request.contains("while step 2 of the demonstration saved with response \(response.uuidString) was shown (step 3 as the user counts)"),
+                      "Tools count steps from 0; the user sees them counted from 1.")
         XCTAssertTrue(request.contains("lad_screenshot and lad_render with this request view draw them too"))
         let path = try reference("REQUEST VIEW FILE:", in: request)
         XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)

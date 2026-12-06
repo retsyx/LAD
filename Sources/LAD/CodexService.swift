@@ -489,7 +489,7 @@ final class CodexService {
         if view.printLayout == true { shown += ", in the 3D printing layout view" }
         if view.viewport?.section != nil { shown += ", with a section view" }
         if let demonstration = view.demonstration {
-            shown += ", while step \(demonstration.step) of the demonstration saved with response \(demonstration.responseMessageID.uuidString) was shown"
+            shown += ", while step \(demonstration.step) of the demonstration saved with response \(demonstration.responseMessageID.uuidString) was shown (step \(demonstration.step + 1) as the user counts)"
         }
         request += "Captured when the user made this request: request view \(view.id.uuidString) of version \(view.revisionID.uuidString), \(shown). Read this immutable local JSON for the exact view and selection: the shown version and pose, hidden parts, viewport camera, section cut, stable part identities, compact geometric anchors, and referenced origin recipe/input files. Contents are not embedded in this prompt. Pass this request view ID as requestView to lad_screenshot to see what the user saw, or with an artifactID to lad_render to view that artifact the same way.\n"
         if view.demonstration != nil {

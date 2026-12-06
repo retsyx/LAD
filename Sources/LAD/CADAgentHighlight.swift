@@ -203,4 +203,9 @@ final class CADAgentCalloutView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         CADAgentCallout.draw(placements, dimensions: dimensions, in: context, scale: 1)
     }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? { "Demonstration labels" }
+    override func accessibilityValue() -> Any? { (placements.map(\.label) + dimensions.map(\.text)).joined(separator: ", ") }
 }

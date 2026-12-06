@@ -2053,8 +2053,11 @@ final class AppState {
     @discardableResult
     func showDemonstration(responseMessageID: UUID, at time: Double = 0) -> Bool {
         guard canShowDemonstration(responseMessageID: responseMessageID),
-              let demonstration = demonstration(forResponse: responseMessageID) else { return false }
+              var demonstration = demonstration(forResponse: responseMessageID) else { return false }
         if demonstrationDisplay != nil { endDemonstration() }
+        if let size = viewportView?.bounds.size {
+            demonstration = demonstration.framed(width: Double(size.width), height: Double(size.height))
+        }
         demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.userCameraRig,
             section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
             jointPositions: assemblyPose?.positions ?? [:])
