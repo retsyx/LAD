@@ -771,7 +771,7 @@
   },
   {
     "name": "lad_screenshot",
-    "description": "Capture the current LAD viewport as a PNG image attachment. Uses an explicitly disclosed offscreen fallback if no live viewport is attached.",
+    "description": "Capture the current LAD viewport as a PNG image attachment. While the viewport shows a section view, the metadata sectionPlane gives its cut in lad_render's sectionPlane form. Uses an explicitly disclosed offscreen fallback if no live viewport is attached.",
     "inputSchema": {
       "type": "object",
       "properties": {},

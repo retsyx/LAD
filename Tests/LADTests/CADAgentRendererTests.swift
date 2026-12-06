@@ -175,6 +175,43 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
+    func testCaptureMetadataReportsTheDisplayedSectionInRenderForm() async throws {
+        let view = try makeView()
+        let preview = box()
+        view.update(mesh: preview, mode: .shaded, grid: false, command: ViewportCommand(.top),
+                    selectedSolids: [], hiddenSolids: [], projection: .isometric)
+        try await ready(view)
+        XCTAssertNil(view.agentCaptureMetadata["sectionPlane"])
+
+        view.update(mesh: preview, mode: .shaded, grid: false, command: nil,
+                    selectedSolids: [], hiddenSolids: [], projection: .isometric, sectionEnabled: true)
+        try await ready(view)
+        let opened = try XCTUnwrap(view.sectionPlane)
+        let openedPoint = [opened.origin.x, opened.origin.y, opened.origin.z]
+
+        // A moved cut leads the image until its cap is ready. The metadata
+        // describes the image.
+        let plane = try XCTUnwrap(CADSectionPlane(point: SIMD3(0.25, 0, 0), normal: SIMD3(2, 0, 0),
+                                                  cameraRight: SIMD3(1, 0, 0)))
+        view.configureAgentSection(plane)
+        XCTAssertEqual(view.sectionPlane, plane)
+        let leading = try XCTUnwrap(view.agentCaptureMetadata["sectionPlane"] as? [String: [Double]])
+        XCTAssertEqual(leading["point"], openedPoint)
+        XCTAssertNotEqual(openedPoint, [0.25, 0, 0])
+
+        let captured = try await CADAgentRenderer.captureWithMetadata(view: view)
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: captured.metadata))
+        let section = try XCTUnwrap(captured.metadata["sectionPlane"] as? [String: [Double]])
+        XCTAssertEqual(section["point"], [0.25, 0, 0])
+        XCTAssertEqual(section["normal"], [1, 0, 0])
+
+        view.update(mesh: preview, mode: .shaded, grid: false, command: nil,
+                    selectedSolids: [], hiddenSolids: [], projection: .isometric)
+        try await ready(view)
+        XCTAssertNil(view.agentCaptureMetadata["sectionPlane"])
+    }
+
+    @MainActor
     func testRenderingHonorsPartVisibilityAndDisplayColors() async throws {
         let preview = twoParts()
         let colors = [0: PartColor(red: 0.85, green: 0.08, blue: 0.08),

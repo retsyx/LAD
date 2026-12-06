@@ -426,14 +426,14 @@ final class CADSceneView: NSView {
         for waiter in waiters { waiter.resume() }
     }
 
-    /// Public capture facts, read directly from the camera node that will be
-    /// cloned by the renderer. Reading them never changes the user's view.
+    /// Public capture facts, read directly from the camera node and section
+    /// that will be cloned by the renderer. Reading them never changes the user's view.
     var agentCaptureMetadata: [String: Any] {
         let pointOfView = cameraNode
         let transform = pointOfView.simdWorldTransform
         let values = (0..<4).flatMap { column in (0..<4).map { row in Double(transform[column][row]) } }
         let camera = pointOfView.camera
-        return [
+        var metadata: [String: Any] = [
             "cameraTransform": values,
             "cameraTransformLayout": "column-major",
             "cameraPosition": [Double(pointOfView.simdWorldPosition.x), Double(pointOfView.simdWorldPosition.y), Double(pointOfView.simdWorldPosition.z)],
@@ -454,6 +454,13 @@ final class CADSceneView: NSView {
                 ["id": $0.id, "kind": $0.kind.rawValue, "solidIndex": $0.solidIndex, "localIndex": $0.localIndex] as [String: Any]
             }
         ]
+        // The cut the scene's materials clip to, which a manipulator drag can
+        // lead, in the form lad_render accepts.
+        if let plane = presentedSectionPlane {
+            metadata["sectionPlane"] = ["point": [plane.origin.x, plane.origin.y, plane.origin.z],
+                                        "normal": [plane.normal.x, plane.normal.y, plane.normal.z]]
+        }
+        return metadata
     }
     var onSelectionChanged: ((Set<Int>) -> Void)?
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?

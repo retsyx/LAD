@@ -66,14 +66,7 @@ enum CADAgentRenderer {
         surface.layout()
         if let sectionPlane { surface.configureAgentSection(sectionPlane) }
         try await waitForPreparation(surface)
-        var captured = try await snapshotWithMetadata(of: surface, width: width, height: height)
-        if let sectionPlane {
-            captured.metadata["sectionPlane"] = [
-                "point": [sectionPlane.origin.x, sectionPlane.origin.y, sectionPlane.origin.z],
-                "normal": [sectionPlane.normal.x, sectionPlane.normal.y, sectionPlane.normal.z]
-            ]
-        }
-        return captured
+        return try await snapshotWithMetadata(of: surface, width: width, height: height)
     }
 
     static func capturePNG(view: CADSceneView) async throws -> Data {
