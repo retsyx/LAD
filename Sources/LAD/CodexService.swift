@@ -90,7 +90,7 @@ final class CodexService {
         onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in },
         python: String? = nil, threads: Int = 0, engine: EngineService? = nil,
         currentPreview: PreviewMesh? = nil, viewport: CADSceneView? = nil,
-        hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
+        screenshot: CADAgentScreenshotSource = .live, hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
         onSteeringAvailability: @escaping @Sendable (Bool) -> Void = { _ in },
         selection: ProjectSelectionContext? = nil, selectionModel: ModelSpec? = nil,
         selectionModelsByRevision: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
@@ -133,7 +133,7 @@ final class CodexService {
                 bridge = try CADAgentBridge(workspace: directory, python: taskRuntime,
                     threads: threads > 0 ? threads : ProcessInfo.processInfo.activeProcessorCount,
                     current: current, currentPreview: currentPreview, engine: engine ?? EngineService(),
-                    viewport: viewport, hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
+                    viewport: viewport, screenshot: screenshot, hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: selectionModel?.inputAssets ?? [], versions: versions,
                     partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController)
             } catch {

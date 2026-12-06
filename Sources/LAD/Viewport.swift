@@ -71,6 +71,20 @@ enum ViewportFeaturePicking {
     }
 }
 
+/// What the workspace displays beyond the viewport's rendering state.
+/// Agent captures report it so the agent can reconstruct the user's view.
+struct ViewportCaptureContext: Equatable {
+    /// The saved version whose geometry is displayed.
+    var revisionID: UUID? = nil
+    /// The printing version, in its built coordinates: parts stay where the
+    /// program built them, regardless of joint positions.
+    var printVersion = false
+    /// The displayed parts oriented and packed on the build plate.
+    var printLayout = false
+    /// The displayed assembly pose by independent joint. Followers derive theirs.
+    var jointPositions: [String: Double] = [:]
+}
+
 struct CADViewport: NSViewRepresentable {
     var mesh: PreviewMesh?
     var displayMode: ViewportDisplayMode
@@ -86,9 +100,8 @@ struct CADViewport: NSViewRepresentable {
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
     var cameraKey: String? = nil
-    /// The 3D printing views `mesh` and `solidTransforms` belong to.
-    var printVersion = false
-    var printLayout = false
+    /// What `mesh` and `solidTransforms` show.
+    var captureContext: ViewportCaptureContext? = nil
     var sectionEnabled = false
     var canSection = true
     var onSectionFromFace: (() -> Void)? = nil
@@ -138,8 +151,7 @@ struct CADViewport: NSViewRepresentable {
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
                     selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
-                    cameraKey: cameraKey, printVersion: printVersion, printLayout: printLayout,
-                    sectionEnabled: sectionEnabled)
+                    cameraKey: cameraKey, captureContext: captureContext, sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
 }
@@ -278,9 +290,9 @@ final class CADSceneView: NSView {
     private var solidMatrices: [Int: simd_double4x4] = [:]
     private var solidBounds: [Int: [Double]] = [:]
     private var originalMeshBounds: [Double] = []
-    /// The 3D printing views the displayed geometry belongs to. Captures report them.
-    private var showsPrintVersion = false
-    private var showsPrintLayout = false
+    /// What the displayed geometry shows, for agent captures. Offscreen tool
+    /// views have none.
+    private var captureContext: ViewportCaptureContext?
     private var sectionEnabled = false
     /// The manipulator can lead the cut while the matching cap is prepared.
     private(set) var sectionPlane: CADSectionPlane?
@@ -463,17 +475,46 @@ final class CADSceneView: NSView {
                 ["id": $0.id, "kind": $0.kind.rawValue, "solidIndex": $0.solidIndex, "localIndex": $0.localIndex] as [String: Any]
             }
         ]
-        // The cut the scene's materials clip to, which a manipulator drag can
-        // lead, in the form lad_render accepts.
-        if let plane = presentedSectionPlane {
-            metadata["sectionPlane"] = ["point": [plane.origin.x, plane.origin.y, plane.origin.z],
-                                        "normal": [plane.normal.x, plane.normal.y, plane.normal.z]]
+        if let section = presentedSectionArgument { metadata["sectionPlane"] = section }
+        if let context = captureContext {
+            if let id = context.revisionID { metadata["revisionID"] = id.uuidString }
+            // The image, solid transforms and section then belong to the
+            // printing version in built coordinates, or to the printing layout.
+            if context.printVersion { metadata["printVersion"] = true }
+            if context.printLayout { metadata["printLayout"] = true }
+            if !context.jointPositions.isEmpty { metadata["jointPositions"] = context.jointPositions }
+            if hasModel { metadata["renderArguments"] = agentRenderArguments(context) }
         }
-        // With these, the image, solid transforms and section belong to the
-        // printing version in built coordinates, or to the printing layout.
-        if showsPrintVersion { metadata["printVersion"] = true }
-        if showsPrintLayout { metadata["printLayout"] = true }
         return metadata
+    }
+
+    /// The cut the scene's materials clip to, which a manipulator drag can
+    /// lead, in the form lad_render accepts.
+    private var presentedSectionArgument: [String: [Double]]? {
+        presentedSectionPlane.map { plane in
+            ["point": [plane.origin.x, plane.origin.y, plane.origin.z],
+             "normal": [plane.normal.x, plane.normal.y, plane.normal.z]]
+        }
+    }
+
+    /// The lad_render arguments that reproduce this view of the displayed
+    /// geometry, apart from the artifact. They describe the same capture.
+    private func agentRenderArguments(_ context: ViewportCaptureContext) -> [String: Any] {
+        let scale = Double(window?.backingScaleFactor ?? 1)
+        let size = CADAgentRenderer.renderSize(width: Double(bounds.width) * scale, height: Double(bounds.height) * scale)
+        var arguments = CADAgentCamera.reproducing(rig).renderArguments
+        arguments["projection"] = rig.usesOrthographicProjection ? ViewportProjectionMode.isometric.rawValue
+            : ViewportProjectionMode.perspective.rawValue
+        arguments["display"] = mode.rawValue
+        arguments["width"] = size.width
+        arguments["height"] = size.height
+        if !hiddenSolids.isDisjoint(with: solidNodes.keys) {
+            arguments["solidIndices"] = solidNodes.keys.filter { !hiddenSolids.contains($0) }.sorted()
+        }
+        if let section = presentedSectionArgument { arguments["sectionPlane"] = section }
+        if context.printLayout { arguments["printLayout"] = true }
+        else if !context.jointPositions.isEmpty { arguments["jointPositions"] = context.jointPositions }
+        return arguments
     }
     var onSelectionChanged: ((Set<Int>) -> Void)?
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?
@@ -608,9 +649,8 @@ final class CADSceneView: NSView {
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
                 solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
-                printVersion: Bool = false, printLayout: Bool = false, sectionEnabled: Bool = false) {
-        showsPrintVersion = printVersion
-        showsPrintLayout = printLayout
+                captureContext: ViewportCaptureContext? = nil, sectionEnabled: Bool = false) {
+        self.captureContext = captureContext
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
         let gridChanged = gridVisible != grid

@@ -294,6 +294,9 @@ final class AppState {
     private var steeringTask: Task<Void, Never>?
     private var queueSourceTasks: [UUID: Task<Void, Never>] = [:]
     private var queueSourceTokens: [UUID: UUID] = [:]
+    /// The viewport when each queued or starting request was made, for its
+    /// lad_screenshot. It enters the design file only in that tool's activity.
+    @ObservationIgnored private var requestViews: [UUID: Task<CADAgentViewCapture, Error>] = [:]
     private var queueCanAdvance = false
     private var steeringAvailable = false
     private struct QueuedRequestComposerDraft {
@@ -461,6 +464,16 @@ final class AppState {
     var displayedSolidTransforms: [Int: [Double]] {
         guard showsPrintView else { return assemblyPose?.solidTransforms ?? [:] }
         return displayedMesh == nil ? [:] : printViewGeometry?.transforms ?? [:]
+    }
+
+    /// What `displayedMesh` and `displayedSolidTransforms` show, for agent captures.
+    var viewportCaptureContext: ViewportCaptureContext {
+        var context = ViewportCaptureContext(revisionID: displayedMesh == nil ? nil : builtRevisionID,
+                                             printVersion: printVersionView, printLayout: printLayoutView)
+        if !showsPrintView, let motion = mesh?.assemblyMotion, let positions = assemblyPose?.positions {
+            context.jointPositions = motion.independentPositions(positions)
+        }
+        return context
     }
 
     var current: ModelSpec? { revisions.first(where: { $0.id == selectedRevisionID })?.model }
@@ -867,6 +880,7 @@ final class AppState {
         let request = ProjectQueuedRequest(content: enteredText, attachments: pendingAttachments.isEmpty ? nil : pendingAttachments,
                                            codexSettings: settings, selection: selection,
                                            originRevisionID: selection?.revisionID ?? selectedRevisionID)
+        if let viewportView { requestViews[request.id] = CADAgentRenderer.capture(view: viewportView) }
         // A submitted request starts persistence, even if it is later canceled
         // or fails. Drafts and settings alone must not create an empty file.
         projectSavingEnabled = true
@@ -1002,6 +1016,7 @@ final class AppState {
         preparingQueuedRequestIDs.remove(id)
         queuedRequestErrors.removeValue(forKey: id)
         queuedRequests.removeAll { $0.id == id }
+        requestViews.removeValue(forKey: id)?.cancel()
         if editingQueuedRequestID == id { restoreQueuedRequestComposerDraft() }
         refreshSteeringAvailability()
         autosave()
@@ -1055,6 +1070,7 @@ final class AppState {
                 self.projectActivity.acknowledgeSteering(taskID: auditID, requestID: id, messageID: message.id,
                                                         content: content, turn: turn)
                 self.queuedRequests.removeAll { $0.id == id }
+                self.requestViews.removeValue(forKey: id)?.cancel()
                 self.queuedRequestErrors.removeValue(forKey: id)
                 self.isSendingQueuedRequestID = nil
                 self.steeringTask = nil
@@ -1208,6 +1224,8 @@ final class AppState {
         steeringTask?.cancel(); steeringTask = nil
         for task in queueSourceTasks.values { task.cancel() }
         queueSourceTasks.removeAll(); queueSourceTokens.removeAll(); preparingQueuedRequestIDs = []
+        for task in requestViews.values { task.cancel() }
+        requestViews.removeAll()
         isSendingQueuedRequestID = nil; editingQueuedRequestID = nil
         cancelQueuedAttachmentRead()
         queuedRequestComposerDraft = nil
@@ -1225,6 +1243,7 @@ final class AppState {
 
     private func startRequest(_ request: ProjectQueuedRequest) {
         guard !isWorking else { return }
+        let requestView = requestViews.removeValue(forKey: request.id)
         queueCanAdvance = false
         setSteeringAvailable(false)
         let hasImages = (request.attachments ?? []).contains(where: \.isImage)
@@ -1305,7 +1324,8 @@ final class AppState {
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,
-                                                    viewport: viewportView, hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
+                                                    viewport: viewportView, screenshot: .request(requestView),
+                                                    hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
                                                     onSteeringAvailability: { [weak self] available in
                     Task { @MainActor in
                         guard let self, self.operationID == token else { return }

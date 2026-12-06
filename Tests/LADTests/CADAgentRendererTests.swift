@@ -212,31 +212,56 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
-    func testCaptureMetadataReportsThePrintingViews() async throws {
+    func testRenderSizeKeepsTheViewAspectWithinRenderLimits() {
+        for (width, height, expected) in [(800.0, 600.0, (800, 600)), (5120, 2880, (2048, 1152)),
+                                          (200, 100, (512, 256)), (100, 4000, (256, 2048))] {
+            let size = CADAgentRenderer.renderSize(width: width, height: height)
+            XCTAssertEqual(size.width, expected.0, "\(width)×\(height)")
+            XCTAssertEqual(size.height, expected.1, "\(width)×\(height)")
+        }
+    }
+
+    @MainActor
+    func testCaptureMetadataReportsTheWorkspaceContext() async throws {
         let view = try makeView()
         let preview = box()
-        func metadata(version: Bool, layout: Bool, section: Bool = false) async throws -> [String: Any] {
+        func metadata(_ context: ViewportCaptureContext?, section: Bool = false) async throws -> [String: Any] {
             view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
-                        printVersion: version, printLayout: layout, sectionEnabled: section)
+                        captureContext: context, sectionEnabled: section)
             return try await CADAgentRenderer.captureWithMetadata(view: view).metadata
         }
-        let design = try await metadata(version: false, layout: false)
+        // Offscreen tool views describe only their rendering.
+        let offscreen = try await metadata(nil)
+        for key in ["revisionID", "printVersion", "printLayout", "jointPositions", "renderArguments"] {
+            XCTAssertNil(offscreen[key], key)
+        }
+
+        let revision = UUID()
+        let design = try await metadata(ViewportCaptureContext(revisionID: revision, jointPositions: ["slide": 2.5]))
+        XCTAssertEqual(design["revisionID"] as? String, revision.uuidString)
         XCTAssertNil(design["printVersion"])
         XCTAssertNil(design["printLayout"])
-        let version = try await metadata(version: true, layout: false)
-        XCTAssertEqual(version["printVersion"] as? Bool, true)
-        XCTAssertNil(version["printLayout"])
-        let layout = try await metadata(version: false, layout: true)
-        XCTAssertNil(layout["printVersion"])
-        XCTAssertEqual(layout["printLayout"] as? Bool, true)
-        let both = try await metadata(version: true, layout: true)
-        XCTAssertEqual(both["printVersion"] as? Bool, true)
-        XCTAssertEqual(both["printLayout"] as? Bool, true)
-        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: both))
+        XCTAssertEqual(design["jointPositions"] as? [String: Double], ["slide": 2.5])
+        let posed = try XCTUnwrap(design["renderArguments"] as? [String: Any])
+        XCTAssertEqual(posed["jointPositions"] as? [String: Double], ["slide": 2.5])
+        XCTAssertEqual(posed["display"] as? String, "shaded")
+        XCTAssertEqual(posed["projection"] as? String, "perspective")
+        for key in ["solidIndices", "printLayout", "sectionPlane"] { XCTAssertNil(posed[key], key) }
 
-        let sectioned = try await metadata(version: true, layout: false, section: true)
-        XCTAssertEqual(sectioned["printVersion"] as? Bool, true)
-        XCTAssertNotNil(sectioned["sectionPlane"] as? [String: [Double]])
+        // The printing version is built, not posed.
+        let version = try await metadata(ViewportCaptureContext(revisionID: revision, printVersion: true), section: true)
+        XCTAssertEqual(version["printVersion"] as? Bool, true)
+        XCTAssertNil(version["jointPositions"])
+        let built = try XCTUnwrap(version["renderArguments"] as? [String: Any])
+        XCTAssertNil(built["jointPositions"])
+        XCTAssertNotNil(built["sectionPlane"])
+        XCTAssertEqual(built["sectionPlane"] as? [String: [Double]], version["sectionPlane"] as? [String: [Double]])
+
+        let layout = try await metadata(ViewportCaptureContext(revisionID: revision, printVersion: true, printLayout: true))
+        XCTAssertEqual(layout["printVersion"] as? Bool, true)
+        XCTAssertEqual(layout["printLayout"] as? Bool, true)
+        XCTAssertEqual((layout["renderArguments"] as? [String: Any])?["printLayout"] as? Bool, true)
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: layout))
     }
 
     @MainActor

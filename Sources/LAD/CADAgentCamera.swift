@@ -23,6 +23,32 @@ struct CADAgentCamera: Sendable {
             position != nil || target != nil || zoom != 1
     }
 
+    /// The explicit camera that `resolved` turns back into `rig`'s view, in
+    /// either projection. Its roll is measured from the level view along the
+    /// same sightline, which also covers a rig turned upside down past a pole.
+    static func reproducing(_ rig: CameraRig) -> CADAgentCamera {
+        let position = rig.position, target = rig.target
+        let backward = simd_normalize(position - target)
+        var level = CameraRig()
+        level.yaw = atan2(backward.y, backward.x)
+        level.elevation = atan2(backward.z, hypot(backward.x, backward.y))
+        let roll = atan2(-simd_dot(rig.right, level.up), simd_dot(rig.right, level.right))
+        return CADAgentCamera(rollDegrees: roll * 180 / .pi, position: [position.x, position.y, position.z],
+                              target: [target.x, target.y, target.z])
+    }
+
+    /// The lad_render arguments for this camera.
+    var renderArguments: [String: Any] {
+        var arguments: [String: Any] = [:]
+        if let yawDegrees { arguments["yawDegrees"] = yawDegrees }
+        if let elevationDegrees { arguments["elevationDegrees"] = elevationDegrees }
+        if rollDegrees != 0 { arguments["rollDegrees"] = rollDegrees }
+        if let position { arguments["cameraPosition"] = position }
+        if let target { arguments["cameraTarget"] = target }
+        if zoom != 1 { arguments["zoom"] = zoom }
+        return arguments
+    }
+
     func validate() throws {
         guard yawDegrees.map(\.isFinite) ?? true,
               elevationDegrees.map({ $0.isFinite && (-90...90).contains($0) }) ?? true,

@@ -25,7 +25,8 @@ final class CADAgentBridge {
     private var processed = Set<String>()
 
     init(workspace: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
-         engine: EngineService, viewport: CADSceneView?, hiddenSolids: Set<Int>, solidColors: [Int: PartColor],
+         engine: EngineService, viewport: CADSceneView?, screenshot: CADAgentScreenshotSource = .live,
+         hiddenSolids: Set<Int>, solidColors: [Int: PartColor],
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
@@ -58,7 +59,7 @@ final class CADAgentBridge {
         self.onActivity = onActivity
         do {
             tools = try CADAgentTools(directory: self.workspace, python: python, threads: threads, current: current,
-                                      currentPreview: currentPreview, engine: engine, viewport: viewport,
+                                      currentPreview: currentPreview, engine: engine, viewport: viewport, screenshot: screenshot,
                                       hiddenSolids: hiddenSolids, solidColors: solidColors,
                                       referenceAssets: referenceAssets, versions: versions, partLayout: partLayout, partColors: partColors, materials: materials,
                                       permissionController: permissionController)

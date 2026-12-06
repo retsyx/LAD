@@ -771,7 +771,7 @@
   },
   {
     "name": "lad_screenshot",
-    "description": "Capture the current LAD viewport as a PNG image attachment. Metadata printVersion and printLayout are true while the viewport shows the 3D printing version or layout, and sectionPlane gives a section view's cut in lad_render's sectionPlane form. Uses an explicitly disclosed offscreen fallback if no live viewport is attached.",
+    "description": "Return the user's LAD viewport as a PNG image attachment: as it was when the user made the request, or for an external task, the bound design window now. Its metadata records what reconstructs the view: the shown design version, 3D printing view, assembly pose, section, camera, display and hidden parts, with renderArguments that reproduce it through lad_render. Uses an explicitly disclosed offscreen fallback when no viewport is available.",
     "inputSchema": {
       "type": "object",
       "properties": {},

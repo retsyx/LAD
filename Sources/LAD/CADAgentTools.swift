@@ -4,6 +4,14 @@ import CoreFoundation
 import Darwin
 import Foundation
 
+/// What lad_screenshot shows.
+enum CADAgentScreenshotSource {
+    /// The attached viewport when the agent calls lad_screenshot.
+    case live
+    /// The viewport when the user made the request; nil when none was captured.
+    case request(Task<CADAgentViewCapture, Error>?)
+}
+
 /// LAD-owned operations available to the agent for one writable task workspace.
 /// Builds remain speculative until the final program is committed by AppState.
 @MainActor
@@ -35,6 +43,7 @@ final class CADAgentTools {
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
     private weak var viewport: CADSceneView?
+    private let screenshotSource: CADAgentScreenshotSource
     private weak var permissionWindow: NSWindow?
     private var permissionWindowWasBound: Bool
     private let hasPermissionViewport: Bool
@@ -76,8 +85,8 @@ final class CADAgentTools {
     private var reconstructionArtifacts = Set<String>()
 
     init(directory: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
-         engine: EngineService, viewport: CADSceneView? = nil, hiddenSolids: Set<Int> = [],
-         solidColors: [Int: PartColor] = [:],
+         engine: EngineService, viewport: CADSceneView? = nil, screenshot: CADAgentScreenshotSource = .live,
+         hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
@@ -90,6 +99,7 @@ final class CADAgentTools {
         self.engine = engine
         self.permissionController = permissionController ?? .shared
         self.viewport = viewport
+        screenshotSource = screenshot
         self.permissionWindow = permissionWindow ?? viewport?.window
         permissionWindowWasBound = self.permissionWindow != nil
         hasPermissionViewport = viewport != nil
@@ -687,8 +697,8 @@ final class CADAgentTools {
                   let display = ViewportDisplayMode(rawValue: try string("display", arguments) ?? "edges") else {
                 throw LADError.message("Choose a standard camera view, perspective/isometric projection, and a supported rendering mode.")
             }
-            let width = try integer("width", arguments, fallback: 1024, range: 256...2048)
-            let height = try integer("height", arguments, fallback: 768, range: 256...2048)
+            let width = try integer("width", arguments, fallback: 1024, range: CADAgentRenderer.renderDimensions)
+            let height = try integer("height", arguments, fallback: 768, range: CADAgentRenderer.renderDimensions)
             let camera = try renderCamera(arguments)
             let sectionPlane = try renderSectionPlane(arguments)
             let jointPositions = try renderJointPositions(arguments)
@@ -850,20 +860,42 @@ final class CADAgentTools {
                                "units": "mm"])
         case "lad_screenshot":
             try allowed(arguments, [])
-            if let viewport {
-                let captured = try await CADAgentRenderer.captureWithMetadata(view: viewport)
+            var captured: CADAgentViewCapture?
+            let unavailable: String
+            switch screenshotSource {
+            case .request(let capture):
+                captured = try await capture?.value
+                unavailable = "no viewport was captured when the user made this request"
+            case .live:
+                if let viewport {
+                    let live = try await CADAgentRenderer.captureWithMetadata(view: viewport)
+                    captured = CADAgentViewCapture(png: live.png, metadata: live.metadata, date: Date())
+                }
+                unavailable = "no live viewport is attached"
+            }
+            if let captured {
                 try checkCancellation()
                 let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
                 var metadata = captured.metadata
-                metadata["source"] = "Current LAD viewport"
-                metadata["artifactID"] = "current"
+                if case .request = screenshotSource {
+                    metadata["source"] = "LAD viewport when the user made this request"
+                    metadata["capturedAt"] = ISO8601DateFormatter().string(from: captured.date)
+                } else {
+                    metadata["source"] = "Current LAD viewport"
+                }
+                // The current artifact is the version this task started from,
+                // in its ordinary geometry.
+                if artifacts["current"] != nil, metadata["printVersion"] == nil,
+                   let shown = metadata["revisionID"] as? String, shown == versions.selectedRevisionID?.uuidString {
+                    metadata["artifactID"] = "current"
+                }
                 return try imageResult(url, metadata: metadata)
             }
             let artifact = try await artifact([:])
             let png = try await CADAgentRenderer.renderPNG(preview: artifact.preview!, hiddenSolids: hiddenSolids, solidColors: renderColors(for: artifact))
             try checkCancellation()
             let url = try workspace.write(png, path: "renders/\(UUID().uuidString).png")
-            return try imageResult(url, metadata: ["source": "LAD offscreen fallback; no live viewport is attached", "artifactID": artifact.id])
+            return try imageResult(url, metadata: ["source": "LAD offscreen fallback; \(unavailable)", "artifactID": artifact.id])
         case "lad_export_step":
             try allowed(arguments, ["artifactID", "path", "solidIndices"])
             let requestedID = try string("artifactID", arguments) ?? "current"

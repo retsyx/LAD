@@ -45,6 +45,15 @@ final class AssemblyCouplingTests: XCTestCase {
         XCTAssertThrowsError(try motion.solve(parts: parts, positions: ["a": 40], driving: "a"))
     }
 
+    func testIndependentPositionsOmitFollowersAndFixedJoints() throws {
+        var motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
+        motion.joints[2].type = .fixed
+        let pose = try motion.solve(parts: parts, positions: ["a": 30])
+        XCTAssertEqual(motion.independentPositions(pose.positions.merging(["c": 0]) { $1 }), ["a": 30])
+        XCTAssertEqual(try motion.solve(parts: parts, positions: motion.independentPositions(pose.positions)), pose,
+                       "The independent coordinates reproduce the pose.")
+    }
+
     func testChainedCouplingsResolveInDependencyOrder() throws {
         var motion = gears(.linear(id: "second", driver: "b", follower: "c", ratio: 3))
         motion.couplings.append(.linear(id: "first", driver: "a", follower: "b", ratio: -0.5, offset: 1))

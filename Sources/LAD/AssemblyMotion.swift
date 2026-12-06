@@ -197,6 +197,13 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         return joints.first { $0.id == coupling.driver }
     }
 
+    /// The coordinates of `positions` that can be set directly: movable joints
+    /// that follow no coupling. Followers derive theirs from these.
+    func independentPositions(_ positions: [String: Double]) -> [String: Double] {
+        let movable = Set(joints.filter(\.isMovable).map(\.id))
+        return positions.filter { movable.contains($0.key) && driver(of: $0.key) == nil }
+    }
+
     /// Followers take their positions from their drivers; only independent
     /// joints can be positioned directly.
     func requireIndependent(_ jointID: String) throws {

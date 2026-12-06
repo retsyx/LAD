@@ -3,11 +3,34 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
+/// A viewport's exact image and capture facts at one moment. The facts hold
+/// only JSON values.
+struct CADAgentViewCapture: @unchecked Sendable {
+    let png: Data
+    let metadata: [String: Any]
+    let date: Date
+}
+
 /// Agent images use the same prepared geometry, camera convention, materials
 /// and lights as LAD's viewer, without capturing the desktop or moving its view.
 @MainActor
 enum CADAgentRenderer {
     static let maximumDimension = 2_048
+    /// The image sides lad_render accepts.
+    static let renderDimensions = 256...maximumDimension
+
+    /// The lad_render image size nearest a view's pixel size at its aspect ratio.
+    static func renderSize(width: Double, height: Double) -> (width: Int, height: Int) {
+        let longest = max(width, height, 1), shortest = max(min(width, height), 1)
+        var scale = min(1, Double(maximumDimension) / longest)
+        if shortest * scale < Double(renderDimensions.lowerBound) {
+            scale = min(Double(renderDimensions.lowerBound) / shortest, Double(maximumDimension) / longest)
+        }
+        func side(_ value: Double) -> Int {
+            min(max(Int((value * scale).rounded()), renderDimensions.lowerBound), renderDimensions.upperBound)
+        }
+        return (side(width), side(height))
+    }
 
     static func render(preview: PreviewMesh, to url: URL, view: String = "isometric",
                        projection: ViewportProjectionMode = .isometric,
@@ -67,6 +90,17 @@ enum CADAgentRenderer {
         if let sectionPlane { surface.configureAgentSection(sectionPlane) }
         try await waitForPreparation(surface)
         return try await snapshotWithMetadata(of: surface, width: width, height: height)
+    }
+
+    /// Captures the viewport as the user sees it now, for a later
+    /// lad_screenshot. Waiting for its display resources and encoding the
+    /// image happen in the task.
+    static func capture(view: CADSceneView) -> Task<CADAgentViewCapture, Error> {
+        let date = Date()
+        return Task { @MainActor in
+            let captured = try await captureWithMetadata(view: view)
+            return CADAgentViewCapture(png: captured.png, metadata: captured.metadata, date: date)
+        }
     }
 
     static func capturePNG(view: CADSceneView) async throws -> Data {

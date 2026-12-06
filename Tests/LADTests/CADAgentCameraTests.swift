@@ -131,6 +131,37 @@ final class CADAgentCameraTests: XCTestCase {
         XCTAssertEqual(target.target, SIMD3(0, 0, 0))
     }
 
+    func testReproducingAViewportRigRestoresItsViewInBothProjections() throws {
+        var rig = CameraRig()
+        rig.fit(bounds: bounds, width: 800, height: 600)
+        var rigs = [rig]
+        rig.orbit(dx: 80, dy: 25, around: rig.orbitCenter)
+        rigs.append(rig)
+        rig.orbit(dx: 0, dy: 260, around: SIMD3(4, -3, 1))
+        XCTAssertGreaterThan(abs(rig.elevation), .pi / 2, "The orbit must turn the view upside down past the pole.")
+        rigs.append(rig)
+        rig.pan(dx: 40, dy: -25, height: 600)
+        rig.zoom(factor: 0.4, anchor: SIMD3(3, 1, 0))
+        rigs.append(rig)
+        rig.yaw = -.pi / 2; rig.elevation = .pi / 2; rig.roll = 0.7
+        rigs.append(rig)
+        for orthographic in [false, true] {
+            for var expected in rigs {
+                expected.usesOrthographicProjection = orthographic
+                let actual = try resolve(CADAgentCamera.reproducing(expected), orthographic: orthographic)
+                for (value, wanted) in [(actual.right, expected.right), (actual.up, expected.up),
+                                        (actual.backward, expected.backward)] {
+                    XCTAssertLessThan(simd_distance(value, wanted), 1e-9)
+                }
+                XCTAssertLessThan(simd_distance(actual.position, expected.position), 1e-9)
+                XCTAssertLessThan(simd_distance(actual.target, expected.target), 1e-9)
+                XCTAssertEqual(actual.orthographicScale, expected.orthographicScale, accuracy: 1e-9)
+            }
+        }
+        let arguments = CADAgentCamera.reproducing(rigs[1]).renderArguments
+        XCTAssertEqual(Set(arguments.keys), ["cameraPosition", "cameraTarget", "rollDegrees"])
+    }
+
     private func resolve(_ camera: CADAgentCamera, view: String = "isometric", orthographic: Bool = false) throws -> CADAgentCameraPose {
         try camera.resolved(view: view, bounds: bounds, width: 800, height: 600, orthographic: orthographic)
     }
