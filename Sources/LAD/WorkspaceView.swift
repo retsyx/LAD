@@ -332,7 +332,13 @@ private struct WorkspaceViewer: View {
                             state.moveAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID, screenPoint: point)
                         },
                         onAssemblyGrabEnded: { state.endAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) },
-                        onAssemblyGrabCancelled: { state.cancelAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) })
+                        onAssemblyGrabCancelled: { state.cancelAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) },
+                        onCameraInput: { state.demonstrationCameraInput() })
+            // A demonstration showing more than a highlight frames the viewport.
+            if state.demonstrationDisplay?.demonstration.scriptedAspects.contains(where: { $0 != .highlight }) == true {
+                Rectangle().strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1.5)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
             VStack(spacing: 0) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -364,7 +370,9 @@ private struct WorkspaceViewer: View {
                     ViewportOrientationCubeControl(reference: viewportReference).frame(width: 108, height: 108)
                 }.padding(22)
                 Spacer()
-                ProjectDemonstrationDock(state: state)
+                ProjectDemonstrationDock(state: state, onKeepView: { cut in
+                    if let cut { sectionControl.isEnabled = cut }
+                })
                     .padding(.horizontal, 30).padding(.bottom, 14)
                 HStack(spacing: 12) {
                     Spacer(minLength: 0)

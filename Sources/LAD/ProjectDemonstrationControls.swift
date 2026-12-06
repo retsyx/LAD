@@ -118,10 +118,12 @@ struct ProjectDemonstrationResponseControl: View {
 /// demonstration's controls.
 struct ProjectDemonstrationDock: View {
     let state: AppState
+    /// Keep This View; turns Section View on or off to match a scripted cut.
+    var onKeepView: (Bool?) -> Void = { _ in }
 
     var body: some View {
         if let display = state.demonstrationDisplay {
-            liveControls(display)
+            if display.demonstration.steps.count > 1 { transport(display) } else { liveControls(display) }
         } else if let responseID = state.latestResponseDemonstrationID,
                   state.canShowDemonstration(responseMessageID: responseID),
                   let demonstration = state.demonstration(forResponse: responseID) {
@@ -160,6 +162,95 @@ struct ProjectDemonstrationDock: View {
         .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Demonstration")
+    }
+
+    /// Caption, previous, play, next, one segment per step, the step count,
+    /// the title revealing the response, Keep This View and stop.
+    private func transport(_ display: ProjectDemonstrationDisplay) -> some View {
+        let demonstration = display.demonstration
+        let count = demonstration.steps.count
+        let step = display.frame.step
+        let ended = display.isAtEnd && !display.isPlaying
+        return VStack(spacing: 9) {
+            Text(display.frame.caption ?? "")
+                .font(.system(size: 13)).foregroundStyle(Color(white: 0.95))
+                .multilineTextAlignment(.center).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 18)
+                .padding(.horizontal, 6)
+                .accessibilityLabel("Caption")
+                .accessibilityValue(display.frame.caption ?? "")
+            HStack(spacing: 4) {
+                transportButton("backward.end.fill", label: "Previous step") { state.stepDemonstration(by: -1) }
+                Button { state.toggleDemonstrationPlayback() } label: {
+                    Image(systemName: display.isPlaying ? "pause.fill" : ended ? "arrow.counterclockwise" : "play.fill")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.onAgent)
+                        .frame(width: 30, height: 26)
+                        .background(Palette.agent, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help(display.isPlaying ? "Pause" : ended ? "Play again" : "Play")
+                .accessibilityLabel(display.isPlaying ? "Pause" : ended ? "Play again" : "Play")
+                transportButton("forward.end.fill", label: "Next step") { state.stepDemonstration(by: 1) }
+                HStack(spacing: 4) {
+                    ForEach(0..<count, id: \.self) { index in
+                        let filled = index < step ? 1 : index == step ? display.frame.stepProgress : 0
+                        Button { state.showDemonstrationStep(index) } label: {
+                            Capsule().fill(Color.white.opacity(0.16))
+                                .overlay(alignment: .leading) {
+                                    GeometryReader { bar in
+                                        Capsule().fill(Palette.agent).frame(width: bar.size.width * filled)
+                                    }
+                                }
+                                .frame(height: 3)
+                                .frame(minWidth: 4, maxWidth: 40, minHeight: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Step \(index + 1)")
+                        .accessibilityAddTraits(index == step ? .isSelected : [])
+                    }
+                }
+                .padding(.leading, 10).padding(.trailing, 8)
+                .layoutPriority(1)
+                Text("\(step + 1) / \(count)")
+                    .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Palette.muted)
+                    .fixedSize()
+                    .padding(.leading, 2).padding(.trailing, 6)
+                    .accessibilityLabel("Step \(step + 1) of \(count)")
+                Button { state.revealDemonstrationResponse() } label: {
+                    Text(demonstration.title).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .lineLimit(1).truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show response")
+                .accessibilityLabel("Show response")
+                .accessibilityValue(demonstration.title)
+                transportButton("pin.fill", label: "Keep this view") { onKeepView(state.keepDemonstrationView()) }
+                stopButton
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 11).padding(.bottom, 9)
+        .frame(maxWidth: 620)
+        .background(Color(red: 0.094, green: 0.106, blue: 0.125).opacity(0.96), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Palette.agent.opacity(0.6), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 15, y: 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Demonstration")
+    }
+
+    private func transportButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 12))
+                .foregroundStyle(Color(red: 0.81, green: 0.84, blue: 0.87))
+                .frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     private func title(_ text: String) -> some View {

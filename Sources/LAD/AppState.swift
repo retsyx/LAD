@@ -2316,7 +2316,56 @@ final class AppState {
     func pauseDemonstration() {
         guard demonstrationDisplay?.isPlaying == true else { return }
         demonstrationDisplay?.isPlaying = false
-        demonstrationClock?.cancel(); demonstrationClock = nil
+    }
+
+    /// Shows a multi-step demonstration's step as arrived, easing the
+    /// camera there from the one shown. Playing continues from it.
+    func showDemonstrationStep(_ index: Int) {
+        guard var display = demonstrationDisplay, display.demonstration.steps.count > 1 else { return }
+        let index = min(max(index, 0), display.demonstration.steps.count - 1)
+        if display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
+            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
+                                                                    duration: demonstrationCameraReturnDuration)
+        }
+        display.leftScriptedCamera = false
+        display.time = display.demonstration.time(ofStep: index)
+        demonstrationDisplay = display
+        refreshDemonstrationFrame(remapping: false)
+        runDemonstrationClock()
+    }
+
+    /// The previous or next step. Going back from a step shown for a moment
+    /// returns to its start.
+    func stepDemonstration(by offset: Int) {
+        guard let display = demonstrationDisplay, display.demonstration.steps.count > 1 else { return }
+        let current = display.frame.step
+        let settled = display.time >= display.demonstration.time(ofStep: current) + 0.3
+        showDemonstrationStep(offset < 0 && settled ? current : current + offset)
+    }
+
+    /// The user moved the camera. A demonstration showing its own camera
+    /// pauses there, leaving the camera to the user until Play.
+    func demonstrationCameraInput() {
+        guard let display = demonstrationDisplay, display.demonstration.scripts(.camera) else { return }
+        demonstrationDisplay?.leftScriptedCamera = true
+        pauseDemonstration()
+    }
+
+    /// Keep This View: the shown camera, section and pose become the user's,
+    /// and the demonstration ends on its version. Returns whether Section
+    /// View shows the kept cut, or nil when the section was not scripted.
+    @discardableResult
+    func keepDemonstrationView() -> Bool? {
+        guard let display = demonstrationDisplay else { return nil }
+        let cut = display.demonstration.scripts(.section) ? viewportDemonstrationView?.section != nil : nil
+        endDemonstrationPlayback(keepingView: true)
+        return cut
+    }
+
+    /// Scrolls to and briefly marks the response the shown demonstration belongs to.
+    func revealDemonstrationResponse() {
+        guard let display = demonstrationDisplay else { return }
+        conversationFocus = ConversationFocus(messageID: display.responseMessageID, reveals: true)
     }
 
     func toggleDemonstrationPlayback() {
@@ -2335,7 +2384,8 @@ final class AppState {
                 let now = ContinuousClock.now
                 let elapsed = now - last
                 last = now
-                guard let self, self.demonstrationDisplay?.id == id, self.demonstrationDisplay?.isPlaying == true else { return }
+                guard let self, let display = self.demonstrationDisplay, display.id == id,
+                      display.isPlaying || (display.cameraReturn != nil && !display.leftScriptedCamera) else { return }
                 let seconds = min(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18, 0.1)
                 self.advanceDemonstration(by: seconds)
             }
@@ -2345,12 +2395,15 @@ final class AppState {
     /// Moves a playing demonstration `seconds` along: first any camera ease
     /// back to the script, then the timeline. At the end it holds the last frame.
     func advanceDemonstration(by seconds: Double) {
-        guard let display = demonstrationDisplay, display.isPlaying, seconds > 0 else { return }
+        guard let display = demonstrationDisplay, seconds > 0 else { return }
         if var cameraReturn = display.cameraReturn {
+            // The user's camera input holds the ease where it is.
+            guard !display.leftScriptedCamera else { return }
             cameraReturn.elapsed += seconds
             demonstrationDisplay?.cameraReturn = cameraReturn.progress < 1 ? cameraReturn : nil
             return
         }
+        guard display.isPlaying else { return }
         let demonstration = display.demonstration
         var time = display.time + seconds
         // A single step stays once it arrives.

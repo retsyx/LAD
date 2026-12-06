@@ -92,6 +92,107 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    @MainActor
+    func testATimelinePlaysStepsPausesAndPlaysAgain() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        XCTAssertEqual(state.latestResponseDemonstrationID, fixture.singleID)
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, true)
+        state.advanceDemonstration(by: 2.5)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 1)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.caption, "The other side.")
+        state.toggleDemonstrationPlayback()
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, false)
+        state.advanceDemonstration(by: 1)
+        XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, 2.5, accuracy: 1e-9, "A paused timeline holds.")
+
+        state.stepDemonstration(by: 1)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 2)
+        XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, fixture.multiple.time(ofStep: 2), accuracy: 1e-9)
+        state.stepDemonstration(by: -1)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 1, "Going back from a step just shown goes to the previous one.")
+        state.toggleDemonstrationPlayback()
+        state.advanceDemonstration(by: 0.5)
+        state.stepDemonstration(by: -1)
+        XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, fixture.multiple.time(ofStep: 1), accuracy: 1e-9,
+                       "Going back from a step shown for a moment returns to its start.")
+        state.showDemonstrationStep(99)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 2)
+
+        state.advanceDemonstration(by: 10)
+        XCTAssertEqual(state.demonstrationDisplay?.isAtEnd, true)
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, false, "At the end it holds the last frame.")
+        XCTAssertEqual(state.viewportAgentHighlight.groups.map(\.label), ["A"])
+        state.toggleDemonstrationPlayback()
+        XCTAssertEqual(state.demonstrationDisplay?.time, 0, "Play Again starts over.")
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, true)
+
+        state.revealDemonstrationResponse()
+        XCTAssertEqual(state.conversationFocus?.messageID, fixture.multipleID)
+        XCTAssertEqual(state.conversationFocus?.reveals, true)
+        XCTAssertNil(state.keepDemonstrationView(), "Without a scripted section, Section View stays as it is.")
+        XCTAssertNil(state.demonstrationDisplay)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testCameraInputPausesAndPlayEasesBackToTheScriptedCamera() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        state.viewportView = view
+        view.onCameraInput = { state.demonstrationCameraInput() }
+        func sync() {
+            view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        demonstrationHiddenSolids: state.viewportDemonstrationHiddenSolids,
+                        demonstrationView: state.viewportDemonstrationView)
+        }
+        sync()
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        state.advanceDemonstration(by: 1.5)
+        sync()
+        let scripted = try XCTUnwrap(state.viewportDemonstrationView?.camera)
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), scripted)
+
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 40, wheel2: 0,
+                                           wheel3: 0).flatMap(NSEvent.init(cgEvent:)))
+        view.scrollWheel(with: scroll)
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, false, "Camera input pauses a demonstration scripting the camera.")
+        XCTAssertEqual(state.demonstrationDisplay?.leftScriptedCamera, true)
+        let moved = view.cameraRig
+        XCTAssertNotEqual(moved.distance, scripted.distance, accuracy: 1e-9)
+        state.advanceDemonstration(by: 0.5)
+        sync()
+        XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(view.cameraRig.distance, moved.distance, accuracy: 1e-9, "The camera stays the user's while paused.")
+
+        state.playDemonstration()
+        if let cameraReturn = state.demonstrationDisplay?.cameraReturn {
+            XCTAssertEqual(cameraReturn.duration, 0.32, accuracy: 1e-9)
+            state.advanceDemonstration(by: 0.16)
+            sync()
+            XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, 1.5, accuracy: 1e-9, "The timeline holds while the camera eases back.")
+            XCTAssertGreaterThan(view.cameraRig.distance, min(moved.distance, scripted.distance))
+            XCTAssertLessThan(view.cameraRig.distance, max(moved.distance, scripted.distance))
+            state.advanceDemonstration(by: 0.2)
+        }
+        XCTAssertNil(state.demonstrationDisplay?.cameraReturn)
+        sync()
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), scripted, "Play eases back to the scripted camera.")
+        state.advanceDemonstration(by: 0.1)
+        XCTAssertEqual(state.demonstrationDisplay?.time ?? .nan, 1.6, accuracy: 1e-9, "Then the timeline continues.")
+
+        state.endDemonstrationPlayback()
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        state.advanceDemonstration(by: 2)
+        view.scrollWheel(with: scroll)
+        XCTAssertNotNil(state.demonstrationDisplay, "Camera input never stops a demonstration.")
+        await state.prepareToQuit()
+    }
+
     // MARK: Viewport
 
     @MainActor
