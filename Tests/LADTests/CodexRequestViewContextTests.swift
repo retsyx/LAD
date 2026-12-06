@@ -166,6 +166,41 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)
     }
 
+    @MainActor
+    func testSavedDemonstrationsAreListedByFileReferenceOnly() async throws {
+        let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
+        defer { fixture.remove() }
+        let part = ProjectSelectedPart(partID: "case-lid", name: "Lid", path: ["Case", "Lid"], solidIndex: 0)
+        let demonstration = ProjectDemonstration(title: "DEMONSTRATION_TITLE_STAYS_LOCAL", revisionID: UUID(),
+            scriptedAspects: [.highlight], steps: [ProjectDemonstrationStep(caption: "CAPTION_STAYS_LOCAL", transition: 0, hold: 2,
+                highlight: [ProjectDemonstrationHighlightGroup(label: "Lid", parts: [part])])])
+        let answer = ChatMessage(role: "assistant", content: "The lid is highlighted.", phase: "response", demonstration: demonstration)
+        let history = [ChatMessage(role: "user", content: "Where is the lid?"), answer,
+                       ChatMessage(role: "assistant", content: "Design ready.", phase: "final_answer")]
+        _ = try await CodexService().generate(prompt: "Make it thicker", current: .bracket, history: history,
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        let request = try text(try fixture.turnRequest())
+        XCTAssertFalse(request.contains("DEMONSTRATION_TITLE_STAYS_LOCAL"))
+        XCTAssertFalse(request.contains("CAPTION_STAYS_LOCAL"))
+        let path = try reference("SAVED DEMONSTRATION MANIFEST FILE:", in: request)
+        let manifest = try JSONDecoder().decode([CodexDemonstrationReference].self, from: fixture.capturedData(at: path))
+        XCTAssertEqual(manifest.map(\.responseMessageID), [answer.id], "Only responses with a demonstration are listed.")
+        let entry = try XCTUnwrap(manifest.first)
+        XCTAssertEqual(entry.title, demonstration.title)
+        XCTAssertEqual(entry.revisionID, demonstration.revisionID)
+        XCTAssertEqual(entry.stepCount, 1)
+        XCTAssertEqual(entry.duration, 2)
+        XCTAssertEqual(entry.scriptedAspects, [.highlight])
+        XCTAssertEqual(try JSONDecoder().decode(ProjectDemonstration.self, from: fixture.capturedData(at: entry.demonstrationPath)),
+                       demonstration)
+
+        let quiet = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
+        defer { quiet.remove() }
+        _ = try await CodexService().generate(prompt: "Make it thicker", current: .bracket, history: [history[0]],
+            executable: quiet.executable.path, model: "", onProgress: { _ in })
+        XCTAssertFalse(try text(try quiet.turnRequest()).contains("SAVED DEMONSTRATION MANIFEST FILE"))
+    }
+
     private func target(revisionID: UUID = UUID()) -> ProjectRequestView {
         ProjectRequestView(revisionID: revisionID, capturedAt: Date(timeIntervalSinceReferenceDate: 123),
             parts: [ProjectSelectedPart(partID: "case-lid", name: "SELECTION_NAME_STAYS_LOCAL", path: ["Case", "Lid"], solidIndex: 0)],

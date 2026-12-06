@@ -41,6 +41,19 @@ struct CodexRequestViewHistoryReference: Codable, Sendable {
     var requestViewPath: String
 }
 
+/// A demonstration saved with an earlier response. The resolved
+/// demonstration stays in its own local file.
+struct CodexDemonstrationReference: Codable, Sendable {
+    var responseMessageID: UUID
+    var messageDate: Date
+    var revisionID: UUID
+    var title: String
+    var stepCount: Int
+    var duration: Double
+    var scriptedAspects: [ProjectDemonstrationAspect]
+    var demonstrationPath: String
+}
+
 struct CodexFileContext: Sendable {
     private static let maximumContextBytes = 256_000_000
     var currentModelPath: String?
@@ -58,6 +71,7 @@ struct CodexFileContext: Sendable {
     var requestViewPath: String? = nil
     var requestViewOriginMatchesCurrent = false
     var requestViewManifestPath: String? = nil
+    var demonstrationManifestPath: String? = nil
 
     static func prepare(current: ModelSpec?, history: [ChatMessage], attachments: [SourceAttachment], directory: URL,
                         partLayout: PartLayout? = nil, requestView: ProjectRequestView? = nil,
@@ -229,6 +243,21 @@ struct CodexFileContext: Sendable {
         if !historical.isEmpty {
             let workspace = try CADAgentWorkspace(directory: directory)
             files.requestViewManifestPath = try workspace.write(try Self.encoder.encode(historical), path: "context/request-views.json").path
+        }
+        var demonstrations: [CodexDemonstrationReference] = []
+        for message in history where message.role == "assistant" {
+            guard let demonstration = message.demonstration else { continue }
+            let workspace = try CADAgentWorkspace(directory: directory)
+            let path = try workspace.write(try Self.encoder.encode(demonstration),
+                                           path: "context/demonstrations/\(message.id.uuidString).json").path
+            demonstrations.append(CodexDemonstrationReference(responseMessageID: message.id, messageDate: message.date,
+                revisionID: demonstration.revisionID, title: demonstration.title, stepCount: demonstration.steps.count,
+                duration: demonstration.duration, scriptedAspects: demonstration.scriptedAspects, demonstrationPath: path))
+        }
+        if !demonstrations.isEmpty {
+            let workspace = try CADAgentWorkspace(directory: directory)
+            files.demonstrationManifestPath = try workspace.write(try Self.encoder.encode(demonstrations),
+                                                                  path: "context/demonstrations.json").path
         }
         return files
     }

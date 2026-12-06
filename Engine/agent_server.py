@@ -68,6 +68,7 @@ INSTRUCTIONS = (
     "table {samples:[[driver,follower],...],period,advance} for cams, Geneva drives and intermittent motion. Followers are derived; position their drivers instead. "
     "Use lad_render jointPositions to review isolated poses, with optional drivingJoint to hold one requested joint while passive joints satisfy closed-loop constraints; inspect the returned effective jointPositions. This never changes the artifact or live viewport. "
     "Use lad_check_motion to sweep an independent joint and check exact clearance, contact and interference between engaging parts before the final answer. "
+    "When seeing would make a response clearer, stage a demonstration of verified results with lad_demonstrate on the artifact the response delivers; the user plays it from the response. "
     "Inputs and outputs are file references, never inline complete source files. Screenshots/render tools return actual PNG image content. "
     "For geometry changes, inspect and repair as many times as needed, then return the final complete program and its required assetIDs in the response schema."
 )

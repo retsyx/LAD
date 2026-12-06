@@ -265,6 +265,10 @@ solid-index groups) and `poses` (1–361 sparse `solidTransforms` lists). For ea
 pose and pair it returns the exact OpenCascade minimum distance and closest
 points; a distance within 1e-6 mm adds the common volume (`overlapVolume`,
 null if the Boolean fails), which separates contact from interference.
+`closestFeatures` names the vertex, edge or face each closest point lies on
+(null where OpenCascade reports no support), and an interference adds
+`interferenceFeatures`, at most 64 faces per side that the Boolean keeps.
+A pair `measure` reports `closestFeatures` the same way.
 `lad_check_motion` solves evenly spaced poses of one independent joint natively,
 carrying closed-loop continuity from the last reachable pose, sends only the
 paired solids' transforms, and reports reachable samples, per-pair minimum
@@ -328,14 +332,15 @@ serves requests through private descriptor-confined filesystem IPC. Its tools
 are `lad_runtime`, `lad_request_permission`, `lad_versions`, `lad_version`, `lad_build`, `lad_inspect`,
 `lad_get_part_colors`, `lad_set_part_colors`, `lad_get_part_materials`,
 `lad_set_part_materials`, `lad_measure`, `lad_validate`,
-`lad_render`, `lad_check_motion`, `lad_screenshot`, `lad_export_step` and `lad_import`.
+`lad_render`, `lad_pick`, `lad_demonstrate`, `lad_check_motion`, `lad_screenshot`, `lad_export_step` and `lad_import`.
 
 `agent-tools.json` is the canonical CAD tool schema catalog shared by this
 adapter and LAD's native external-agent interface. Each tool's `host` object
 tells the native app how to authorize, route and audit its calls: the external
 capability it requires, image results, permission prompts, recorded source
-files, original-reference arguments and assigned export paths. Agents never see
-it. When enabled in Settings,
+files, original-reference arguments and assigned export paths; `nativeOnly`
+keeps a tool such as `lad_demonstrate` out of the external interface. Agents
+never see it. When enabled in Settings,
 the app also serves MCP Streamable HTTP at `http://127.0.0.1:<port>/mcp`
 (default port 47512). The external interface uses per-client credentials,
 explicit design/task IDs, an isolated worker per task, binary file uploads,

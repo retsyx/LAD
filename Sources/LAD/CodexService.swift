@@ -370,6 +370,10 @@ final class CodexService {
             request += "SAVED REQUEST VIEW MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
             request += "This complete local index links saved user messages to the immutable views they were made with: their request view IDs, shown versions, selected parts/features and originating revision recipes when available. Use it when the user refers to an earlier request or selection, and pass a request view ID to lad_screenshot or lad_render to see that view. Do not apply historical native indices directly to another revision. Missing origin recipes are explicitly unavailable; use saved anchors and stable part IDs, inspect/reconcile the current design, and ask if the intended target remains ambiguous. No view or recipe contents are embedded here.\n\n"
         }
+        if let path = files.demonstrationManifestPath {
+            request += "SAVED DEMONSTRATION MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
+            request += "This local index lists the demonstrations saved with earlier responses: response message IDs, versions, titles, step counts, durations and scripted aspects, each with a reference to its complete resolved steps. Use it when the user refers to something an earlier response showed, or when a request view records a demonstration step that was on screen. No demonstration contents are embedded here.\n\n"
+        }
         // Keep milestones in the saved conversation, without letting them
         // displace the user's design requirements from the bounded context.
         let projectHistory = history.filter { $0.role != "assistant" || $0.phase != "commentary" }
