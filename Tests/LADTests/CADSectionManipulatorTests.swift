@@ -202,6 +202,85 @@ final class CADSectionManipulatorTests: XCTestCase {
     }
 
     @MainActor
+    func testDraggingTheHubSlidesTheHandlesAcrossTheCutAndLaterEditsPivotThere() throws {
+        _ = NSApplication.shared
+        let viewport = NSRect(x: 0, y: 0, width: 640, height: 480)
+        let window = NSWindow(contentRect: viewport, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = FocusableViewport(frame: viewport)
+        window.contentView = content
+        let meshBounds: [Double] = [-30, -15, -10, 30, 15, 10]
+        var rig = CameraRig()
+        rig.fit(bounds: meshBounds, width: viewport.width, height: viewport.height)
+        var projection = rig.projection(width: viewport.width, height: viewport.height)
+        var plane = try XCTUnwrap(CADSectionPlane(bounds: meshBounds, toward: rig.backward, cameraRight: rig.right))
+        var began = 0
+        weak var overlay: CADSectionManipulator?
+        let manipulator = CADSectionManipulator(onBegin: { began += 1 }, onChange: { next in
+            plane = next
+            overlay?.update(plane: next, projection: projection)
+        })
+        overlay = manipulator
+        manipulator.frame = viewport
+        content.addSubview(manipulator)
+
+        for orthographic in [false, true] {
+            rig.usesOrthographicProjection = orthographic
+            projection = rig.projection(width: viewport.width, height: viewport.height)
+            plane = try XCTUnwrap(CADSectionPlane(bounds: meshBounds, toward: rig.backward, cameraRight: rig.right))
+            let original = plane
+            manipulator.update(plane: plane, projection: projection)
+            let hub = try handles(in: manipulator).hub
+            manipulator.mouseMoved(with: try mouse(.mouseMoved, at: CGPoint(x: hub.x + 3, y: hub.y - 2), in: window))
+            XCTAssertTrue(manipulator.isHubHovered)
+            XCTAssertNil(manipulator.hoveredHandle)
+            // The grabbed point of the plane follows the pointer.
+            let grab = CGPoint(x: hub.x, y: hub.y)
+
+            // Cancelling restores the hub where the drag began.
+            manipulator.mouseDown(with: try mouse(.leftMouseDown, at: grab, in: window))
+            manipulator.mouseDragged(with: try mouse(.leftMouseDragged, at: CGPoint(x: grab.x + 20, y: grab.y), in: window))
+            XCTAssertNotEqual(plane, original)
+            manipulator.cancelInteraction()
+            XCTAssertEqual(plane, original)
+
+            let shift = SIMD2(46.0, -31.0)
+            let end = CGPoint(x: grab.x + shift.x, y: grab.y + shift.y)
+            manipulator.mouseDown(with: try mouse(.leftMouseDown, at: grab, in: window))
+            XCTAssertEqual(manipulator.accessibilityChildren()?.count, CADSectionHandle.allCases.count)
+            manipulator.mouseDragged(with: try mouse(.leftMouseDragged, at: end, in: window))
+            manipulator.mouseUp(with: try mouse(.leftMouseUp, at: end, in: window))
+            XCTAssertTrue(plane.sharesCut(with: original))
+            XCTAssertEqual(original.signedDistance(to: plane.origin), 0, accuracy: 1e-9)
+            for handle in CADSectionHandle.allCases { XCTAssertEqual(plane.value(for: handle), original.value(for: handle)) }
+            XCTAssertEqual(simd_distance(projection.project(plane.origin).screen, hub + shift), 0, accuracy: 1e-6)
+            XCTAssertEqual(simd_distance(try handles(in: manipulator).hub, hub + shift), 0, accuracy: 0.01)
+
+            // Angle and offset handles now work about the moved hub.
+            let moved = plane
+            let vertical = try handles(in: manipulator).vertical
+            manipulator.mouseDown(with: try mouse(.leftMouseDown, at: CGPoint(x: vertical.x, y: vertical.y), in: window))
+            manipulator.mouseDragged(with: try mouse(.leftMouseDragged, at: CGPoint(x: vertical.x, y: vertical.y + 24), in: window))
+            manipulator.mouseUp(with: try mouse(.leftMouseUp, at: CGPoint(x: vertical.x, y: vertical.y + 24), in: window))
+            manipulator.cancelInteraction()
+            XCTAssertEqual(plane.origin, moved.origin)
+            XCTAssertEqual(plane.value(for: .vertical), moved.value(for: .vertical) + 12, accuracy: 1e-9)
+            let tilted = plane
+            let arrow = try handles(in: manipulator).arrow
+            let pushed = arrow + 15 * simd_normalize(arrow - (hub + shift))
+            manipulator.mouseDown(with: try mouse(.leftMouseDown, at: CGPoint(x: arrow.x, y: arrow.y), in: window))
+            manipulator.mouseDragged(with: try mouse(.leftMouseDragged, at: CGPoint(x: pushed.x, y: pushed.y), in: window))
+            let travel = plane.origin - tilted.origin
+            XCTAssertGreaterThan(simd_length(travel), 0)
+            XCTAssertEqual(simd_length(simd_cross(travel, tilted.normal)), 0, accuracy: 1e-9)
+            manipulator.cancelInteraction()
+            XCTAssertEqual(plane, tilted)
+        }
+        XCTAssertEqual(began, 8)
+    }
+
+    @MainActor
     func testHoverAndClickFollowVisibleGeometryWhenTheArrowOverlapsAnAngleBar() throws {
         _ = NSApplication.shared
         let viewport = NSRect(x: 0, y: 0, width: 640, height: 480)

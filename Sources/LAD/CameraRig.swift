@@ -154,5 +154,14 @@ struct CameraRig {
             return (SIMD2(width / 2 + simd_dot(delta, right) / units,
                           height / 2 + simd_dot(delta, up) / units), depth)
         }
+
+        /// The sightline through pixel coordinates with a bottom-left origin:
+        /// where it leaves the eye, or the image plane in parallel projection,
+        /// and its unit direction.
+        func ray(through screen: SIMD2<Double>) -> (origin: SIMD3<Double>, direction: SIMD3<Double>) {
+            let units = 2 * (orthographic ? orthographicScale : tangent) / max(height, 1)
+            let offset = (screen.x - width / 2) * units * right + (screen.y - height / 2) * units * up
+            return orthographic ? (position + offset, -backward) : (position, simd_normalize(offset - backward))
+        }
     }
 }

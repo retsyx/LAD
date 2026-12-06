@@ -309,6 +309,63 @@ final class ViewportSectionRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testMovingTheSectionHubKeepsTheCutAndItsCap() async throws {
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = CADSceneView(frame: frame)
+        view.preparesRendererResources = false
+        window.contentView = view
+        view.update(mesh: tube(), mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                    projection: .isometric, sectionEnabled: true)
+        let initialReady = try await view.waitForCaptureResources(until: .now + .seconds(3))
+        XCTAssertTrue(initialReady)
+        let initialPlane = try XCTUnwrap(view.sectionPlane)
+        let cap = try XCTUnwrap(view.scene.rootNode.childNodes.first { $0.categoryBitMask == CADViewportCategory.sectionCaps })
+        let initialGeometry = try XCTUnwrap(cap.geometry)
+        let manipulator = try XCTUnwrap(view.subviews.compactMap { $0 as? CADSectionManipulator }.first)
+        func handles() throws -> (arrow: SIMD2<Double>, hub: SIMD2<Double>) {
+            let elements = try XCTUnwrap(manipulator.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement })
+            let rects = elements.map { window.convertFromScreen($0.accessibilityFrame()) }
+            let arrow = try XCTUnwrap(rects.first)
+            let vertical = try XCTUnwrap(rects.dropFirst().first)
+            let horizontal = try XCTUnwrap(rects.dropFirst(2).first)
+            return (SIMD2(Double(arrow.midX), Double(arrow.midY)), SIMD2(Double(vertical.midX), Double(horizontal.midY)))
+        }
+        func drag(from start: SIMD2<Double>, to end: SIMD2<Double>) throws {
+            func mouse(_ type: NSEvent.EventType, at point: SIMD2<Double>) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: point.x, y: point.y), modifierFlags: [],
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            }
+            manipulator.mouseDown(with: try mouse(.leftMouseDown, at: start))
+            manipulator.mouseDragged(with: try mouse(.leftMouseDragged, at: end))
+            manipulator.mouseUp(with: try mouse(.leftMouseUp, at: end))
+            manipulator.cancelInteraction()
+        }
+
+        let hub = try handles().hub
+        try drag(from: hub, to: hub + SIMD2(30, -20))
+        let moved = try XCTUnwrap(view.sectionPlane)
+        XCTAssertNotEqual(moved.origin, initialPlane.origin)
+        XCTAssertTrue(moved.sharesCut(with: initialPlane))
+        XCTAssertFalse(view.isPreparingCaptureResources)
+        XCTAssertIdentical(cap.geometry, initialGeometry)
+        XCTAssertEqual(view.makeFrame(width: 640, height: 480).sectionPlane, initialPlane.equation)
+
+        // A later offset moves the cut through the moved hub.
+        let current = try handles()
+        try drag(from: current.arrow, to: current.arrow + 12 * simd_normalize(current.arrow - current.hub))
+        let offset = try XCTUnwrap(view.sectionPlane)
+        XCTAssertEqual(simd_length(simd_cross(offset.origin - moved.origin, moved.normal)), 0, accuracy: 1e-9)
+        let offsetReady = try await view.waitForCaptureResources(until: .now + .seconds(3))
+        XCTAssertTrue(offsetReady)
+        XCTAssertFalse(try XCTUnwrap(cap.geometry) === initialGeometry)
+        XCTAssertEqual(view.makeFrame(width: 640, height: 480).sectionPlane, offset.equation)
+    }
+
+    @MainActor
     func testDraggingSectionKeepsTheFramePlaneAndCapTogether() async throws {
         _ = NSApplication.shared
         let frame = NSRect(x: 0, y: 0, width: 640, height: 480)

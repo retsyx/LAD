@@ -739,8 +739,14 @@ final class CADSceneView: NSView {
 
     private func setSectionPlane(_ plane: CADSectionPlane?) {
         guard sectionPlane != plane else { return }
+        let previous = sectionPlane
         sectionPlane = plane
         if let plane { retainedSectionPlane = plane }
+        // Moving the hub within the plane keeps the cut and its cap.
+        if let plane, let previous, plane.sharesCut(with: previous) {
+            updateSectionManipulator()
+            return
+        }
         updateSectionCaps()
         updateSectionManipulator()
     }

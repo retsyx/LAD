@@ -277,7 +277,8 @@ struct CADSectionCapMesh: Sendable {
         let span = Self.span(mesh.mesh.bounds)
         let spacing = max(span / 55, 1e-7)
         let axis = (plane.horizontal + plane.vertical) / spacing
-        hatchAxis = SIMD4(SIMD3<Float>(axis), Float(-simd_dot(axis, plane.origin)))
+        // The fixed center keeps the pattern in place while the hub moves.
+        hatchAxis = SIMD4(SIMD3<Float>(axis), Float(-simd_dot(axis, plane.center)))
         let coordinateTolerance = max(1e-12, span * 1e-10)
         let maximumVertices = 600_000
         func snap(_ value: Double) -> Double {

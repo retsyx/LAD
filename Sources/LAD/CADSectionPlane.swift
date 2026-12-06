@@ -109,6 +109,23 @@ struct CADSectionPlane: Equatable, Sendable {
         return plane.equation.w.isFinite ? plane : nil
     }
 
+    /// Slides the hub to the point of this plane nearest `point`, keeping the
+    /// cut. Later rotations pivot about the new hub and offsets move it.
+    func movingHub(to point: SIMD3<Double>) -> CADSectionPlane? {
+        let hub = point - normal * signedDistance(to: point)
+        guard (0..<3).allSatisfy({ Float(hub[$0]).isFinite }) else { return nil }
+        if hub == origin { return self }
+        let plane = CADSectionPlane(center: center, origin: hub, initialNormal: initialNormal,
+                                    initialHorizontal: initialHorizontal, offset: offset, tilt: tilt, swing: swing)
+        return plane.equation.w.isFinite ? plane : nil
+    }
+
+    /// Whether both planes make the same cut, wherever their hubs lie.
+    func sharesCut(with other: CADSectionPlane) -> Bool {
+        center == other.center && initialNormal == other.initialNormal && initialHorizontal == other.initialHorizontal
+            && offset == other.offset && tilt == other.tilt && swing == other.swing
+    }
+
     func signedDistance(to point: SIMD3<Double>) -> Double {
         simd_dot(point - origin, normal)
     }

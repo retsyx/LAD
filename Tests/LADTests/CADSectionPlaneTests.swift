@@ -63,6 +63,27 @@ final class CADSectionPlaneTests: XCTestCase {
         XCTAssertEqual(centered.signedDistance(to: centered.center), 0, accuracy: 1e-12)
     }
 
+    func testMovingTheHubKeepsTheCutAndBecomesThePivot() throws {
+        let initial = try XCTUnwrap(CADSectionPlane(bounds: [-20, -10, -5, 20, 10, 5],
+                                                   toward: SIMD3(1, -1, 1), cameraRight: SIMD3(1, 1, 0)))
+        let placed = try XCTUnwrap(initial.setting(4, for: .offset).flatMap { $0.setting(35, for: .horizontal) })
+        let target = placed.origin + 6 * placed.horizontal - 3 * placed.vertical
+        let moved = try XCTUnwrap(placed.movingHub(to: target + 9 * placed.normal))
+        XCTAssertEqual(simd_distance(moved.origin, target), 0, accuracy: 1e-12)
+        XCTAssertTrue(moved.sharesCut(with: placed))
+        XCTAssertNotEqual(moved, placed)
+        XCTAssertEqual(moved.normal, placed.normal)
+        for handle in CADSectionHandle.allCases { XCTAssertEqual(moved.value(for: handle), placed.value(for: handle)) }
+        XCTAssertEqual(placed.signedDistance(to: moved.origin), 0, accuracy: 1e-12)
+
+        let tilted = try XCTUnwrap(moved.setting(20, for: .vertical))
+        XCTAssertEqual(tilted.origin, moved.origin)
+        XCTAssertFalse(tilted.sharesCut(with: moved))
+        let offset = try XCTUnwrap(tilted.setting(tilted.value(for: .offset) - 2, for: .offset))
+        XCTAssertEqual(simd_distance(offset.origin, moved.origin - 2 * tilted.normal), 0, accuracy: 1e-12)
+        XCTAssertNil(placed.movingHub(to: SIMD3(.infinity, 0, 0)))
+    }
+
     func testSectionFromFaceUsesTheExactPlaneAndRelativeHandleAngles() throws {
         let point = SIMD3<Double>(7, -11, 13)
         let outwardNormal = SIMD3<Double>(1, 2, 2)
