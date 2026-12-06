@@ -110,6 +110,7 @@ struct CADViewport: NSViewRepresentable {
     var onHideOthers: ((Set<Int>) -> Void)? = nil
     var onShowAll: (() -> Void)? = nil
     var onSetHiddenSolids: ((Set<Int>) -> Void)? = nil
+    var allowsVisibilityChanges = true
     var canExport = false
     var onExportSelectedPartsSTEP: (() -> Void)? = nil
     var onExportFaceDXF: ((CADFeatureID) -> Void)? = nil
@@ -135,6 +136,7 @@ struct CADViewport: NSViewRepresentable {
         view.onHideOthers = onHideOthers
         view.onShowAll = onShowAll
         view.onSetHiddenSolids = onSetHiddenSolids
+        view.allowsVisibilityChanges = allowsVisibilityChanges
         view.canSection = canSection
         view.onSectionFromFace = onSectionFromFace
         view.canExport = canExport
@@ -551,6 +553,8 @@ final class CADSceneView: NSView {
     var onShowAll: (() -> Void)?
     /// Undo and redo restore a logged part visibility.
     var onSetHiddenSolids: ((Set<Int>) -> Void)?
+    /// False while a demonstration scripts visibility.
+    var allowsVisibilityChanges = true
     /// The window's undo manager logs part visibility changes while one mesh
     /// is shown; another mesh starts a new log.
     private var visibilityLogMesh: [String?]?
@@ -2684,15 +2688,17 @@ final class CADSceneView: NSView {
         let selectedOwners = selectedSolids.union(selectedFeatures.map(\.solidIndex))
         let hidesSelection = !selectedOwners.isEmpty && clickedSolid.map(selectedOwners.contains) != false
         let kept = hidesSelection ? selectedOwners : clickedSolid.map { [$0] } ?? []
-        if let clickedSolid, onHidePart != nil { add("Hide Part", #selector(menuHidePart(_:)), clickedSolid) }
-        if hidesSelection, onHideSelected != nil {
+        // A demonstration scripting visibility leaves no visibility commands.
+        guard allowsVisibilityChanges else { return [] }
+        if let clickedSolid { add("Hide Part", #selector(menuHidePart(_:)), clickedSolid) }
+        if hidesSelection {
             add("Hide Selected Parts", #selector(menuHideSelected), enabled: !selectedOwners.subtracting(hiddenSolids).isEmpty)
         }
-        if !kept.isEmpty, onHideOthers != nil {
+        if !kept.isEmpty {
             add("Hide Other Parts", #selector(menuHideOthers(_:)), kept,
                 enabled: !Set(solidNodes.keys).subtracting(kept).subtracting(hiddenSolids).isEmpty)
         }
-        if !hiddenSolids.isEmpty, onShowAll != nil { add("Show All Parts", #selector(menuShowAll)) }
+        if !hiddenSolids.isEmpty { add("Show All Parts", #selector(menuShowAll)) }
         return items
     }
 

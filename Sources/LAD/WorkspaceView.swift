@@ -316,12 +316,10 @@ private struct WorkspaceViewer: View {
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },
                         onFeatureSelectionChanged: { state.selectFeatures($0) }, onDeselectAll: { state.clearSelections() },
-                        // A demonstration scripting visibility leaves no visibility commands.
-                        onHideSelected: visibilityScripted ? nil : { state.hideSelectedParts() },
-                        onHidePart: visibilityScripted ? nil : { state.hideParts([$0]) },
-                        onHideOthers: visibilityScripted ? nil : { state.hideParts(otherThan: $0) },
-                        onShowAll: visibilityScripted ? nil : { state.showAllParts() },
+                        onHideSelected: { state.hideSelectedParts() }, onHidePart: { state.hideParts([$0]) },
+                        onHideOthers: { state.hideParts(otherThan: $0) }, onShowAll: { state.showAllParts() },
                         onSetHiddenSolids: { state.setHiddenSolids($0) },
+                        allowsVisibilityChanges: !visibilityScripted,
                         canExport: state.canExport, onExportSelectedPartsSTEP: { state.exportSelectedPartsSTEP() },
                         onExportFaceDXF: { state.exportFaceDXF($0) },
                         onViewReady: { view in
