@@ -361,15 +361,15 @@ private struct PartActionsMenu: View {
             .disabled(!state.canExport || targetSolids.isEmpty)
         }
         Section {
+            if let node, !node.allSolidIndices.isEmpty {
+                Button(node.isGroup ? "Hide Folder" : "Hide Part") { state.hideParts(node.allSolidIndices) }
+                    .disabled(node.allSolidIndices.isSubset(of: state.hiddenSolids))
+            }
+            if rowTarget == nil, !state.selectedPartSolids.isEmpty {
+                Button("Hide Selected Parts") { state.hideSelectedParts() }
+                    .disabled(state.selectedPartSolids.isSubset(of: state.hiddenSolids))
+            }
             if !targetSolids.isEmpty {
-                Group {
-                    if let rowTarget {
-                        Button("Hide") { state.hideParts(rowTarget) }
-                    } else {
-                        Button("Hide Selected Parts") { state.hideSelectedParts() }
-                    }
-                }
-                .disabled(targetSolids.isSubset(of: state.hiddenSolids))
                 Button("Hide Other Parts") { state.hideParts(otherThan: targetSolids) }
                     .disabled(state.visibleSolids(excluding: targetSolids).isEmpty)
             }

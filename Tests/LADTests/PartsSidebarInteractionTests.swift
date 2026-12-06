@@ -297,36 +297,50 @@ final class PartsSidebarInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testRowContextMenuHidesItsPartsOrTheSelectionAndTheOtherParts() async throws {
+    func testRowContextMenuHidesItsPartsTheSelectionOrTheOtherParts() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state
         let window = makeWindow(state: state)
         defer { close(window) }
         let host = try XCTUnwrap(window.contentView)
+        func visibility(_ menu: NSMenu) -> [String] {
+            menu.items.filter { $0.title.hasPrefix("Hide") || $0.title == "Show All Parts" }
+                .map { $0.title + ($0.isEnabled ? "" : " (disabled)") }
+        }
 
-        // An unselected row stands for its own parts and leaves the selection alone.
+        // An unselected row stands for itself, even while another part is selected.
         state.selectPartNodes(["base"])
-        let rowMenu = try await perform("Hide", onRow: "board", in: host)
-        XCTAssertNil(rowMenu.item(withTitle: "Hide Selected Parts"))
+        var shown = try await perform("Hide Part", onRow: "board", in: host)
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Other Parts"])
         XCTAssertEqual(state.hiddenSolids, [2])
         XCTAssertEqual(state.selectedSolids, [0])
         XCTAssertEqual(state.selectedPartNodeIDs, ["base"])
-        try await perform("Hide", onRow: "board", in: host, enabled: false)
-        state.showAllParts()
+        shown = try await perform("Show All Parts", onRow: "board", in: host)
+        XCTAssertEqual(visibility(shown), ["Hide Part (disabled)", "Hide Other Parts", "Show All Parts"])
+        XCTAssertTrue(state.hiddenSolids.isEmpty)
         try await perform("Hide Other Parts", onRow: "lid", in: host)
         XCTAssertEqual(state.hiddenSolids, [0, 2])
         XCTAssertTrue(state.selectedSolids.isEmpty, "A hidden part leaves the selection.")
+        state.showAllParts()
+        shown = try await perform("Hide Folder", onRow: "case", in: host)
+        XCTAssertEqual(visibility(shown), ["Hide Folder", "Hide Other Parts"])
+        XCTAssertEqual(state.hiddenSolids, [0, 1])
 
-        // A row in the selection stands for the whole selection.
+        // A selected row also offers the selection, which it stands for.
         state.showAllParts()
         state.selectPartNodes(["base", "board"])
-        let selectionMenu = try await perform("Hide Selected Parts", onRow: "board", in: host)
-        XCTAssertNil(selectionMenu.item(withTitle: "Hide"))
-        XCTAssertEqual(state.hiddenSolids, [0, 2])
+        shown = try await perform("Hide Part", onRow: "board", in: host)
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Selected Parts", "Hide Other Parts"])
+        XCTAssertEqual(state.hiddenSolids, [2])
+        XCTAssertEqual(state.selectedSolids, [0])
+        try await perform("Hide Other Parts", onRow: "base", in: host)
+        XCTAssertEqual(state.hiddenSolids, [1, 2])
+        XCTAssertEqual(state.selectedSolids, [0])
+        try await perform("Hide Selected Parts", onRow: "base", in: host)
+        XCTAssertEqual(state.hiddenSolids, [0, 1, 2])
         XCTAssertTrue(state.selectedSolids.isEmpty)
-        try await perform("Hide Other Parts", onRow: "lid", in: host, enabled: false)
-        XCTAssertEqual(state.revisions.first?.hiddenSolids, [0, 2])
+        XCTAssertEqual(state.revisions.first?.hiddenSolids, [0, 1, 2])
     }
 
     @MainActor @discardableResult
