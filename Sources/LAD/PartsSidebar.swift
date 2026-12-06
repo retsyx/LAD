@@ -136,7 +136,8 @@ private struct PartTreeItem: View {
         solids = node.allSolidIndices
     }
 
-    private var hiddenCount: Int { solids.intersection(state.hiddenSolids).count }
+    /// A demonstration scripting visibility shows its hidden parts, read-only.
+    private var hiddenCount: Int { solids.intersection(state.scriptedHiddenSolids ?? state.hiddenSolids).count }
     private var selection: PartSelectionPresentation {
         PartSelectionPresentation(solidIndices: solids, selectedSolids: state.selectedSolids,
                                   featureSelectedSolids: state.featureSelectedSolids,
@@ -272,7 +273,7 @@ private struct PartTreeItem: View {
                     .frame(width: 25, height: 28).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(solids.isEmpty)
+            .disabled(solids.isEmpty || state.scriptedHiddenSolids != nil)
             .help(visibilityHelp)
             .accessibilityLabel(hiddenCount > 0 ? "Show \(node.name)" : "Hide \(node.name)")
             .accessibilityValue(allHidden ? "Hidden" : partiallyHidden ? "Some parts hidden" : "Visible")
@@ -377,6 +378,8 @@ private struct PartActionsMenu: View {
                 Button("Show All Parts") { state.showAllParts() }
             }
         }
+        // A demonstration scripting visibility shows its own, read-only.
+        .disabled(state.scriptedHiddenSolids != nil)
         if let node, let onColor {
             Section {
                 Button("Color…") { onColor(node) }

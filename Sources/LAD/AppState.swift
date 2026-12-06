@@ -215,7 +215,15 @@ final class AppState {
     private(set) var measurementReport: CADMeasurementReport?
     /// The demonstration shown in the viewport, if any: a session-only
     /// display layer over the user's own state (see `showDemonstration`).
-    private(set) var demonstrationDisplay: ProjectDemonstrationDisplay?
+    private(set) var demonstrationDisplay: ProjectDemonstrationDisplay? {
+        didSet { refreshScriptedControls() }
+    }
+    /// What the shown demonstration scripts. Controls for these aspects
+    /// show its values read-only; this changes only as one starts or ends.
+    private(set) var demonstrationScriptedAspects: Set<ProjectDemonstrationAspect> = []
+    /// The parts a demonstration scripting visibility hides, as the parts
+    /// list shows them; nil otherwise.
+    private(set) var scriptedHiddenSolids: Set<Int>?
     @ObservationIgnored private var demonstrationEntry = ProjectDemonstrationEntry()
     /// The latest frame pose awaiting its solution, the one last requested,
     /// and the solver draining them.
@@ -1947,12 +1955,16 @@ final class AppState {
         }
     }
 
+    /// The shown position: a demonstration's while it scripts the pose.
     func jointPosition(_ joint: AssemblyJoint) -> Double {
-        requestedJointPositions[joint.id] ?? assemblyPose?.positions[joint.id] ?? joint.position
+        if demonstrationScriptedAspects.contains(.pose), let shown = demonstrationDisplay?.frame.jointPositions?[joint.id] {
+            return shown
+        }
+        return requestedJointPositions[joint.id] ?? assemblyPose?.positions[joint.id] ?? joint.position
     }
 
     func setJointPosition(_ id: String, to value: Double) {
-        guard !isWorking, value.isFinite, let motion = mesh?.assemblyMotion,
+        guard !isWorking, !demonstrationScriptedAspects.contains(.pose), value.isFinite, let motion = mesh?.assemblyMotion,
               motion.joints.contains(where: { $0.id == id && $0.type != .fixed }), motion.driver(of: id) == nil else { return }
         cancelAssemblyGrab()
         var positions = requestedJointPositions
@@ -1961,7 +1973,7 @@ final class AppState {
     }
 
     func resetAssemblyMotion() {
-        guard !isWorking, let motion = mesh?.assemblyMotion else { return }
+        guard !isWorking, !demonstrationScriptedAspects.contains(.pose), let motion = mesh?.assemblyMotion else { return }
         cancelAssemblyGrab()
         requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }), driving: nil)
     }
@@ -2163,13 +2175,8 @@ final class AppState {
     var viewportDemonstrationView: CADViewportDemonstrationView? {
         guard let display = demonstrationDisplay else { return nil }
         let scriptsSection = display.demonstration.scripts(.section)
-        var camera = display.frame.camera
-        // Reduce Motion cuts between the scripted cameras instead of flying.
-        if reducesMotion, display.demonstration.steps.indices.contains(display.frame.step) {
-            camera = display.demonstration.steps[display.frame.step].camera
-        }
-        if let scripted = camera, let cameraReturn = display.cameraReturn { camera = cameraReturn.camera(toward: scripted) }
-        return CADViewportDemonstrationView(camera: camera, scriptsSection: scriptsSection,
+        return CADViewportDemonstrationView(camera: display.viewportCamera(reducingMotion: reducesMotion),
+                                            scriptsSection: scriptsSection,
                                             section: scriptsSection ? display.frame.section?.plane : nil)
     }
 
@@ -2360,6 +2367,29 @@ final class AppState {
         let cut = display.demonstration.scripts(.section) ? viewportDemonstrationView?.section != nil : nil
         endDemonstrationPlayback(keepingView: true)
         return cut
+    }
+
+    /// Space, Left, Right and Escape in the viewport while a demonstration
+    /// shows. Returns whether the key controlled it.
+    func handleDemonstrationKey(_ key: ViewportDemonstrationKey) -> Bool {
+        guard let display = demonstrationDisplay else { return false }
+        let timeline = display.demonstration.steps.count > 1
+        switch key {
+        case .stop: endDemonstrationPlayback()
+        case .playPause: guard timeline else { return false }; toggleDemonstrationPlayback()
+        case .previous: guard timeline else { return false }; stepDemonstration(by: -1)
+        case .next: guard timeline else { return false }; stepDemonstration(by: 1)
+        }
+        return true
+    }
+
+    /// Keeps the read-only controls' view of the scripted aspects current,
+    /// changing them only when they change.
+    private func refreshScriptedControls() {
+        let aspects = Set(demonstrationDisplay?.demonstration.scriptedAspects ?? [])
+        if aspects != demonstrationScriptedAspects { demonstrationScriptedAspects = aspects }
+        let hidden = aspects.contains(.visibility) ? viewportDemonstrationHiddenSolids : nil
+        if hidden != scriptedHiddenSolids { scriptedHiddenSolids = hidden }
     }
 
     /// Scrolls to and briefly marks the response the shown demonstration belongs to.
@@ -2880,6 +2910,7 @@ final class AppState {
     }
 
     func togglePartVisibility(_ solids: Set<Int>) {
+        guard scriptedHiddenSolids == nil else { return }
         let valid = solids.intersection(Set(0..<currentSolidCount))
         guard !valid.isEmpty else { return }
         if hiddenSolids.isDisjoint(with: valid) { hiddenSolids.formUnion(valid) }
@@ -2890,6 +2921,7 @@ final class AppState {
 
     /// Selected parts among these leave the selection; the rest of it remains.
     func hideParts(_ solids: Set<Int>) {
+        guard scriptedHiddenSolids == nil else { return }
         let hidden = solids.intersection(Set(0..<currentSolidCount)).subtracting(hiddenSolids)
         guard !hidden.isEmpty else { return }
         hiddenSolids.formUnion(hidden)
@@ -2899,6 +2931,7 @@ final class AppState {
 
     /// Parts this hides leave the selection.
     func setHiddenSolids(_ solids: Set<Int>) {
+        guard scriptedHiddenSolids == nil else { return }
         let hidden = solids.intersection(Set(0..<currentSolidCount))
         guard hidden != hiddenSolids else { return }
         let newlyHidden = hidden.subtracting(hiddenSolids)
@@ -2915,6 +2948,7 @@ final class AppState {
     }
 
     func hideSelectedParts() {
+        guard scriptedHiddenSolids == nil else { return }
         let visibleSelection = selectedPartSolids.subtracting(hiddenSolids)
         guard !visibleSelection.isEmpty else { return }
         hiddenSolids.formUnion(visibleSelection)
@@ -2933,7 +2967,7 @@ final class AppState {
     }
 
     func showAllParts() {
-        guard !hiddenSolids.isEmpty else { return }
+        guard scriptedHiddenSolids == nil, !hiddenSolids.isEmpty else { return }
         hiddenSolids = []
         persistPartVisibility()
     }

@@ -13,7 +13,9 @@ struct LADHelpView: View {
                 control("Middle-drag / Control-right-drag / Control-scroll", "Pan")
                 control("Double-click empty space", "Deselect all")
                 control("F", "Fit design")
-                control("Escape", "Hide the pointer until the next mouse action")
+                control("Space", "Play or pause demonstration")
+                control("Left Arrow / Right Arrow", "Previous or next demonstration step")
+                control("Escape", "Stop demonstration, or hide the pointer until the next mouse action")
             }
         }
         .formStyle(.grouped)

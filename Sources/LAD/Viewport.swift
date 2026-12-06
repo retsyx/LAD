@@ -2684,15 +2684,15 @@ final class CADSceneView: NSView {
         let selectedOwners = selectedSolids.union(selectedFeatures.map(\.solidIndex))
         let hidesSelection = !selectedOwners.isEmpty && clickedSolid.map(selectedOwners.contains) != false
         let kept = hidesSelection ? selectedOwners : clickedSolid.map { [$0] } ?? []
-        if let clickedSolid { add("Hide Part", #selector(menuHidePart(_:)), clickedSolid) }
-        if hidesSelection {
+        if let clickedSolid, onHidePart != nil { add("Hide Part", #selector(menuHidePart(_:)), clickedSolid) }
+        if hidesSelection, onHideSelected != nil {
             add("Hide Selected Parts", #selector(menuHideSelected), enabled: !selectedOwners.subtracting(hiddenSolids).isEmpty)
         }
-        if !kept.isEmpty {
+        if !kept.isEmpty, onHideOthers != nil {
             add("Hide Other Parts", #selector(menuHideOthers(_:)), kept,
                 enabled: !Set(solidNodes.keys).subtracting(kept).subtracting(hiddenSolids).isEmpty)
         }
-        if !hiddenSolids.isEmpty { add("Show All Parts", #selector(menuShowAll)) }
+        if !hiddenSolids.isEmpty, onShowAll != nil { add("Show All Parts", #selector(menuShowAll)) }
         return items
     }
 

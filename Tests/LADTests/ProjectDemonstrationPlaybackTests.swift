@@ -193,10 +193,95 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    @MainActor
+    func testControlsForScriptedAspectsShowTheDemonstrationReadOnly() async throws {
+        let fixture = try Fixture(motion: true)
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let slide = try XCTUnwrap(state.mesh?.assemblyMotion?.joints.first)
+        XCTAssertEqual(state.jointPosition(slide), 0)
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        XCTAssertEqual(state.demonstrationScriptedAspects, [.camera, .pose, .visibility, .highlight])
+        XCTAssertEqual(state.scriptedHiddenSolids, [], "The first step shows every part.")
+        state.advanceDemonstration(by: 2.5)
+        XCTAssertEqual(state.scriptedHiddenSolids, [0])
+        let shown = state.jointPosition(slide)
+        XCTAssertGreaterThan(shown, 0, "Motion shows the demonstration's pose.")
+        XCTAssertLessThan(shown, 2)
+
+        state.hideParts([1]); state.togglePartVisibility([1]); state.showAllParts(); state.setHiddenSolids([1])
+        state.selectedSolids = [1]
+        state.hideSelectedParts()
+        XCTAssertEqual(state.hiddenSolids, [], "Part visibility is read-only while scripted.")
+        state.setJointPosition(slide.id, to: 4)
+        state.resetAssemblyMotion()
+        XCTAssertEqual(state.revisions.first { $0.id == fixture.secondID }?.jointPositions, nil,
+                       "Motion is read-only while scripted.")
+
+        state.endDemonstrationPlayback()
+        XCTAssertEqual(state.demonstrationScriptedAspects, [])
+        XCTAssertNil(state.scriptedHiddenSolids)
+        XCTAssertEqual(state.jointPosition(slide), 0, "Stopping gives back the user's pose.")
+        state.hideParts([1])
+        XCTAssertEqual(state.hiddenSolids, [1])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testKeysControlAShownDemonstration() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        XCTAssertFalse(state.handleDemonstrationKey(.stop), "Without a demonstration the keys keep their usual meaning.")
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        XCTAssertFalse(state.handleDemonstrationKey(.playPause), "A single step has no timeline.")
+        XCTAssertFalse(state.handleDemonstrationKey(.next))
+        XCTAssertTrue(state.handleDemonstrationKey(.stop))
+        XCTAssertNil(state.demonstrationDisplay)
+
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        XCTAssertTrue(state.handleDemonstrationKey(.playPause))
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, false)
+        XCTAssertTrue(state.handleDemonstrationKey(.next))
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 1)
+        XCTAssertTrue(state.handleDemonstrationKey(.previous))
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 0)
+
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        var keys = [ViewportDemonstrationKey]()
+        view.onDemonstrationKey = { keys.append($0); return state.handleDemonstrationKey($0) }
+        for (code, character) in [(UInt16(49), " "), (124, "\u{F703}"), (53, "\u{1B}")] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: 0, context: nil, characters: character,
+                                                       charactersIgnoringModifiers: character, isARepeat: false, keyCode: code))
+            view.keyDown(with: event)
+        }
+        XCTAssertEqual(keys, [.playPause, .next, .stop])
+        XCTAssertNil(state.demonstrationDisplay, "Escape stops it.")
+
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        state.newProject()
+        XCTAssertNil(state.demonstrationDisplay, "Closing the design ends it.")
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testReduceMotionCutsBetweenScriptedCameras() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let demonstration = fixture.multiple
+        let time = demonstration.time(ofStep: 1, transitionProgress: 0.5)
+        let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), demonstration: demonstration, time: time,
+            frame: demonstration.frame(at: time, entry: ProjectDemonstrationEntry(camera: CameraRig())))
+        XCTAssertEqual(display.viewportCamera(reducingMotion: true), demonstration.steps[1].camera)
+        XCTAssertNotEqual(display.viewportCamera(reducingMotion: false), demonstration.steps[1].camera,
+                          "Without Reduce Motion the camera flies between steps.")
+    }
+
     // MARK: Viewport
 
     @MainActor
-    func testAScriptedCameraStandsOverANewDisplaysFitAndOtherCommandsAreCameraInput() throws {
+    func testAScriptedCameraStandsOverANewDisplaysFitAndOtherCommandsAreCameraInput() async throws {
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         var inputs = 0
         view.onCameraInput = { inputs += 1 }
@@ -213,7 +298,8 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         view.update(mesh: plate(path: "/tmp/demonstration-playback-b.step"), mode: .edges, grid: false,
                     command: ViewportCommand(.front), selectedSolids: [], hiddenSolids: [], demonstrationView: shown)
         XCTAssertEqual(view.cameraRig.yaw, -.pi / 2, accuracy: 1e-9, "The user's command moves the camera.")
-        RunLoop.current.run(mode: .default, before: Date())
+        let deadline = ContinuousClock.now + .seconds(2)
+        while inputs == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(inputs, 1, "A command under a scripted camera is the user's camera input.")
     }
 
@@ -255,21 +341,28 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         let single: ProjectDemonstration
         let multiple: ProjectDemonstration
 
-        init() throws {
+        init(motion: Bool = false) throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-playback-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
                              thumbnailRenderer: { _, _ in throw CancellationError() })
             state.newProjectWithSubmittedRequest()
             let parts = parts, directory = directory
-            func preview(_ name: String) -> PreviewMesh {
-                PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [[0, 1, 2], [0, 1, 2]], edges: [],
-                            bounds: [0, 0, 0, 1, 1, 1], volume: 0.1, area: 1, solids: 2, faces: 2, buildSeconds: 0, threads: 1,
-                            stepPath: directory.appendingPathComponent("\(name).step").path, triangleSolids: [0, 1],
-                            parts: parts)
+            let assembly = motion ? AssemblyMotion(grounded: ["base"], connectors: [
+                .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
+                .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
+                    .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])]) : nil
+            func preview(_ name: String) throws -> PreviewMesh {
+                var mesh = PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [[0, 1, 2], [0, 1, 2]], edges: [],
+                                       bounds: [0, 0, 0, 1, 1, 1], volume: 0.1, area: 1, solids: 2, faces: 2, buildSeconds: 0,
+                                       threads: 1, stepPath: directory.appendingPathComponent("\(name).step").path,
+                                       triangleSolids: [0, 1], parts: parts)
+                mesh.assemblyMotion = assembly
+                mesh.assemblyPose = try assembly?.solve(parts: parts)
+                return mesh
             }
-            let first = ProjectRevision(model: model, preview: preview("first"), parts: parts)
-            let second = ProjectRevision(model: model, preview: preview("second"), parts: parts)
+            let first = ProjectRevision(model: model, preview: try preview("first"), parts: parts)
+            let second = ProjectRevision(model: model, preview: try preview("second"), parts: parts)
             firstID = first.id
             secondID = second.id
             state.revisions = [first, second]
@@ -277,7 +370,8 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
             XCTAssertTrue(state.loadStoredRevision())
 
             let version = ProjectDemonstrationVersion(revisionID: second.id, parts: parts,
-                camera: try XCTUnwrap(ProjectDemonstrationCamera.fittedIsometric(bounds: [0, 0, 0, 1, 1, 1])))
+                camera: try XCTUnwrap(ProjectDemonstrationCamera.fittedIsometric(bounds: [0, 0, 0, 1, 1, 1])),
+                jointPositions: motion ? ["slide": 0] : [:])
             let lid = ProjectSelectedPart(partID: "lid", name: "Lid", path: ["Lid"], solidIndex: 1)
             single = try ProjectDemonstration.resolve(title: "The lid", steps: [
                 ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCamera(target: [0.5, 0.5, 0.5], yaw: 1, elevation: 0.3,
@@ -290,10 +384,13 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
                                              caption: "One side.", transition: 1, hold: 1),
                 ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCamera(target: [0.5, 0.5, 0.5], yaw: 2, elevation: 0.3,
                                                                                 distance: 5),
+                                             jointPositions: motion ? ["slide": 3] : nil,
                                              hide: ["base"], caption: "The other side.", transition: 1, hold: 1),
                 ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(label: "A", parts: [lid])],
                                              caption: "The lid.", transition: 0, hold: 2)
-            ], version: version) { positions, _ in positions }
+            ], version: version) { positions, driving in
+                try assembly?.solve(parts: parts, positions: positions, driving: driving).positions ?? positions
+            }
             state.messages += [ChatMessage(role: "user", content: "Show me the box."),
                                ChatMessage(id: multipleID, role: "assistant", content: "Here it is.", phase: "response",
                                            demonstration: multiple),

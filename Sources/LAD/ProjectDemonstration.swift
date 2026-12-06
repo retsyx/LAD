@@ -503,6 +503,16 @@ struct ProjectDemonstrationDisplay: Equatable {
 
     /// Whether the timeline has reached its end, holding the last frame.
     var isAtEnd: Bool { time >= demonstration.duration }
+
+    /// The scripted camera the viewport shows, on its way back from the
+    /// user's while it eases. Reduce Motion cuts to each step's camera
+    /// instead of flying between them.
+    func viewportCamera(reducingMotion: Bool) -> ProjectDemonstrationCamera? {
+        var camera = frame.camera
+        if reducingMotion, demonstration.steps.indices.contains(frame.step) { camera = demonstration.steps[frame.step].camera }
+        if let scripted = camera, let cameraReturn { return cameraReturn.camera(toward: scripted) }
+        return camera
+    }
 }
 
 /// Eases the viewport from the camera the user left to the scripted one.

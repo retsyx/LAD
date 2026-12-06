@@ -42,7 +42,8 @@ struct AssemblyMotionControls: View {
         }
         // The 3D printing views show parts as built or placed for printing,
         // not by joint pose.
-        .disabled(state.isWorking || state.showsPrintView)
+        // A demonstration scripting the pose shows its own, read-only.
+        .disabled(state.isWorking || state.showsPrintView || state.demonstrationScriptedAspects.contains(.pose))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Assembly motion")
     }

@@ -298,6 +298,8 @@ private struct WorkspaceViewer: View {
     @ObservedObject var sectionControl: ViewportSectionControl
 
     private var canSection: Bool { state.displayedMesh != nil && !state.printLayoutView }
+    private var sectionScripted: Bool { state.demonstrationScriptedAspects.contains(.section) }
+    private var visibilityScripted: Bool { state.demonstrationScriptedAspects.contains(.visibility) }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -314,8 +316,11 @@ private struct WorkspaceViewer: View {
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },
                         onFeatureSelectionChanged: { state.selectFeatures($0) }, onDeselectAll: { state.clearSelections() },
-                        onHideSelected: { state.hideSelectedParts() }, onHidePart: { state.hideParts([$0]) },
-                        onHideOthers: { state.hideParts(otherThan: $0) }, onShowAll: { state.showAllParts() },
+                        // A demonstration scripting visibility leaves no visibility commands.
+                        onHideSelected: visibilityScripted ? nil : { state.hideSelectedParts() },
+                        onHidePart: visibilityScripted ? nil : { state.hideParts([$0]) },
+                        onHideOthers: visibilityScripted ? nil : { state.hideParts(otherThan: $0) },
+                        onShowAll: visibilityScripted ? nil : { state.showAllParts() },
                         onSetHiddenSolids: { state.setHiddenSolids($0) },
                         canExport: state.canExport, onExportSelectedPartsSTEP: { state.exportSelectedPartsSTEP() },
                         onExportFaceDXF: { state.exportFaceDXF($0) },
@@ -333,9 +338,10 @@ private struct WorkspaceViewer: View {
                         },
                         onAssemblyGrabEnded: { state.endAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) },
                         onAssemblyGrabCancelled: { state.cancelAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) },
-                        onCameraInput: { state.demonstrationCameraInput() })
+                        onCameraInput: { state.demonstrationCameraInput() },
+                        onDemonstrationKey: { state.handleDemonstrationKey($0) })
             // A demonstration showing more than a highlight frames the viewport.
-            if state.demonstrationDisplay?.demonstration.scriptedAspects.contains(where: { $0 != .highlight }) == true {
+            if state.demonstrationScriptedAspects.contains(where: { $0 != .highlight }) {
                 Rectangle().strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1.5)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
@@ -343,9 +349,12 @@ private struct WorkspaceViewer: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            viewportToggle($sectionControl.isEnabled, label: "Section View", help: "Toggle section view",
-                                           icon: Image(systemName: "square.split.diagonal"))
-                                .disabled(!canSection)
+                            // A scripted section shows the demonstration's cut, read-only.
+                            viewportToggle(sectionScripted ? .constant(state.viewportDemonstrationView?.section != nil)
+                                           : $sectionControl.isEnabled, label: "Section View", help: "Toggle section view",
+                                           icon: Image(systemName: "square.split.diagonal"),
+                                           onColor: sectionScripted ? Palette.agent : Palette.accent)
+                                .disabled(!canSection || sectionScripted)
                                 .accessibilityIdentifier("sectionViewToggle")
                             viewportToggle($state.showGrid, label: "Grid", help: "Toggle grid",
                                            icon: Image(systemName: "grid"))
@@ -404,11 +413,12 @@ private struct WorkspaceViewer: View {
         }.background(Palette.background)
     }
 
-    private func viewportToggle<Icon: View>(_ isOn: Binding<Bool>, label: String, help: String, icon: Icon) -> some View {
+    private func viewportToggle<Icon: View>(_ isOn: Binding<Bool>, label: String, help: String, icon: Icon,
+                                            onColor: Color = Palette.accent) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9)
         return Button { isOn.wrappedValue.toggle() } label: {
             icon.frame(width: 28, height: 28)
-                .foregroundStyle(isOn.wrappedValue ? Palette.accent : Palette.muted)
+                .foregroundStyle(isOn.wrappedValue ? onColor : Palette.muted)
                 .padding(5)
                 .background(Palette.panel.opacity(0.93), in: shape)
                 .contentShape(shape)

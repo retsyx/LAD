@@ -210,7 +210,8 @@ private struct ProjectCommands: Commands {
                 .disabled(state == nil)
             Toggle("Section View", isOn: Binding(get: { sectionControl?.isEnabled ?? false },
                                                   set: { sectionControl?.isEnabled = $0 }))
-                .disabled(sectionControl == nil || state?.displayedMesh == nil || state?.printLayoutView == true)
+                .disabled(sectionControl == nil || state?.displayedMesh == nil || state?.printLayoutView == true
+                          || state?.demonstrationScriptedAspects.contains(.section) == true)
             Toggle("3D Printing Version", isOn: Binding(get: { state?.printVersionView ?? false },
                                                         set: { state?.printVersionView = $0 }))
                 .disabled(state == nil)
