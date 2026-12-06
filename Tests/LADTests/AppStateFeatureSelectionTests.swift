@@ -160,6 +160,22 @@ final class AppStateFeatureSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testHideOtherPartsKeepsWholePartsAndFeatureOwnersSelectedAndVisible() throws {
+        let state = try fixture()
+        state.hideOtherParts()
+        XCTAssertTrue(state.hiddenSolids.isEmpty, "Without a selection there are no other parts.")
+        let vertex = feature(.vertex, 0, 0)
+        state.selectFeatures([vertex])
+        state.selectParts([2])
+        state.hideOtherParts()
+        XCTAssertEqual(state.hiddenSolids, [1])
+        XCTAssertEqual(state.revisions.first?.hiddenSolids, [1])
+        XCTAssertEqual(state.selectedSolids, [2])
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+        XCTAssertEqual(state.visibleSolids(excluding: state.selectedPartSolids), [])
+    }
+
+    @MainActor
     func testVisibilityToggleRemovesOnlyFeaturesOwnedByTheHiddenParts() throws {
         let state = try fixture()
         let a = feature(.vertex, 0, 0), b = feature(.vertex, 1, 0), c = feature(.vertex, 2, 0)

@@ -93,6 +93,7 @@ struct CADViewport: NSViewRepresentable {
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)? = nil
     var onDeselectAll: (() -> Void)? = nil
     var onHideSelected: (() -> Void)? = nil
+    var onHideOthers: (() -> Void)? = nil
     var onShowAll: (() -> Void)? = nil
     var canExport = false
     var onExportSelectedPartsSTEP: (() -> Void)? = nil
@@ -113,6 +114,7 @@ struct CADViewport: NSViewRepresentable {
         view.onFeatureSelectionChanged = onFeatureSelectionChanged
         view.onDeselectAll = onDeselectAll
         view.onHideSelected = onHideSelected
+        view.onHideOthers = onHideOthers
         view.onShowAll = onShowAll
         view.canSection = canSection
         view.onSectionFromFace = onSectionFromFace
@@ -449,6 +451,7 @@ final class CADSceneView: NSView {
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?
     var onDeselectAll: (() -> Void)?
     var onHideSelected: (() -> Void)?
+    var onHideOthers: (() -> Void)?
     var onShowAll: (() -> Void)?
     var canSection = true
     var onSectionFromFace: (() -> Void)?
@@ -2314,6 +2317,10 @@ final class CADSceneView: NSView {
         hide.target = self
         let selectedOwners = selectedSolids.union(selectedFeatures.map(\.solidIndex))
         hide.isEnabled = !selectedOwners.subtracting(hiddenSolids).isEmpty
+        let hideOthers = menu.addItem(withTitle: "Hide Other Parts", action: #selector(menuHideOthers), keyEquivalent: "")
+        hideOthers.target = self
+        hideOthers.isEnabled = !selectedOwners.isEmpty &&
+            !Set(solidNodes.keys).subtracting(selectedOwners).subtracting(hiddenSolids).isEmpty
         if !hiddenSolids.isEmpty {
             let showAll = menu.addItem(withTitle: "Show All Parts", action: #selector(menuShowAll), keyEquivalent: "")
             showAll.target = self
@@ -2330,6 +2337,7 @@ final class CADSceneView: NSView {
     @objc private func menuReset() { perform(.isometric); perform(.fit) }
     @objc private func menuDeselect() { deselectAll() }
     @objc private func menuHideSelected() { onHideSelected?() }
+    @objc private func menuHideOthers() { onHideOthers?() }
     @objc private func menuShowAll() { onShowAll?() }
     @objc private func menuExportSelectedPartsSTEP() { onExportSelectedPartsSTEP?() }
     @objc private func menuSectionFromFace(_ sender: NSMenuItem) {

@@ -355,17 +355,23 @@ private struct PartActionsMenu: View {
     var body: some View {
         Section {
             Button("Export STEP…") {
-                if let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) {
-                    state.selectPartNodes([node.id])
-                }
+                selectTargets()
                 state.exportSelectedPartsSTEP()
             }
-            .disabled(!state.canExport || exportSolidIndices.isEmpty)
+            .disabled(!state.canExport || targetSolids.isEmpty)
         }
         Section {
-            if !state.selectedPartSolids.isEmpty {
-                Button("Hide Selected Parts") { state.hideSelectedParts() }
-                    .disabled(state.selectedPartSolids.isSubset(of: state.hiddenSolids))
+            if !targetSolids.isEmpty {
+                Button("Hide Selected Parts") {
+                    selectTargets()
+                    state.hideSelectedParts()
+                }
+                .disabled(targetSolids.isSubset(of: state.hiddenSolids))
+                Button("Hide Other Parts") {
+                    selectTargets()
+                    state.hideOtherParts()
+                }
+                .disabled(state.visibleSolids(excluding: targetSolids).isEmpty)
             }
             if !state.hiddenSolids.isEmpty {
                 Button("Show All Parts") { state.showAllParts() }
@@ -406,11 +412,19 @@ private struct PartActionsMenu: View {
         }
     }
 
-    private var exportSolidIndices: Set<Int> {
+    /// A row outside the selection stands for itself; a row in the
+    /// selection stands for the whole selection.
+    private var targetSolids: Set<Int> {
         if let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) {
             return node.allSolidIndices
         }
         return state.selectedPartSolids
+    }
+
+    private func selectTargets() {
+        if let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) {
+            state.selectPartNodes([node.id])
+        }
     }
 
     private var folderDestinations: [PartFolderDestination] {

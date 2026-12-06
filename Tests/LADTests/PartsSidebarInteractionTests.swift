@@ -297,6 +297,59 @@ final class PartsSidebarInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testRowContextMenuHidesItsPartsOrTheSelectionAndTheOtherParts() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let window = makeWindow(state: state)
+        defer { close(window) }
+        let host = try XCTUnwrap(window.contentView)
+
+        // An unselected row stands for its own parts.
+        try await perform("Hide Other Parts", onRow: "lid", in: host)
+        XCTAssertEqual(state.hiddenSolids, [0, 2])
+        XCTAssertEqual(state.selectedSolids, [1])
+        XCTAssertEqual(state.selectedPartNodeIDs, ["lid"])
+        try await perform("Hide Selected Parts", onRow: "board", in: host, enabled: false)
+        XCTAssertEqual(state.hiddenSolids, [0, 2])
+
+        // A row in the selection stands for the whole selection.
+        state.showAllParts()
+        state.selectPartNodes(["base", "board"])
+        try await perform("Hide Selected Parts", onRow: "board", in: host)
+        XCTAssertEqual(state.hiddenSolids, [0, 2])
+        XCTAssertTrue(state.selectedSolids.isEmpty)
+        try await perform("Hide Other Parts", onRow: "lid", in: host, enabled: false)
+        XCTAssertEqual(state.revisions.first?.hiddenSolids, [0, 2])
+    }
+
+    @MainActor
+    private func perform(_ title: String, onRow id: String, in host: NSView, enabled: Bool = true) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        var item: NSMenuItem?
+        var menu: NSMenu?
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            await Task.yield()
+            let rows = try await rowFrames(in: host)
+            let frame = try XCTUnwrap(rows[id])
+            let window = try XCTUnwrap(host.window)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown,
+                location: host.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            // The menu AppKit shows on right-click, without its blocking tracking loop.
+            menu = host.menu(for: event)
+            item = menu?.item(withTitle: title)
+            if item?.isEnabled == enabled { break }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ContinuousClock.now < deadline
+        let found = try XCTUnwrap(item, "\(title) on \(id)")
+        XCTAssertEqual(found.isEnabled, enabled, "\(title) on \(id)")
+        if enabled, let menu { menu.performActionForItem(at: menu.index(of: found)) }
+    }
+
+    @MainActor
     private func rowFrames(in host: NSView, nodeIDs: [String] = ["case", "base", "lid", "board"]) async throws -> [String: NSRect] {
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {

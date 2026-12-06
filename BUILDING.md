@@ -73,7 +73,7 @@ Drop a `.lad` file on a design window's title bar, viewer, parts tree or convers
 | Toggle part or group visibility | Eye button in the parts tree |
 | Assign part or group colors and opacity | **Color…** in the parts tree context menu |
 | Assign part or group materials | **Material…** in the parts tree context menu |
-| Hide selected / show all parts | Context menu in the viewport or parts tree |
+| Hide selected parts, hide other parts, or show all parts | Context menu in the viewport or parts tree |
 | Move parts or folders | Drag onto a folder or the Parts header; or use **Move Selected To** in the tree context menu |
 | Create or rename folders and parts | Folder-plus button or tree context menu |
 | Deselect all parts and features | Double-click empty viewport space, Escape, or context menu |

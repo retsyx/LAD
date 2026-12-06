@@ -2391,6 +2391,20 @@ final class AppState {
         persistPartVisibility()
     }
 
+    /// Hide every visible part outside the selection.
+    func hideOtherParts() {
+        let selection = selectedPartSolids
+        guard !selection.isEmpty else { return }
+        let others = visibleSolids(excluding: selection)
+        guard !others.isEmpty else { return }
+        hiddenSolids.formUnion(others)
+        persistPartVisibility()
+    }
+
+    func visibleSolids(excluding solids: Set<Int>) -> Set<Int> {
+        Set(0..<currentSolidCount).subtracting(solids).subtracting(hiddenSolids)
+    }
+
     func showAllParts() {
         guard !hiddenSolids.isEmpty else { return }
         hiddenSolids = []

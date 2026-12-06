@@ -311,7 +311,8 @@ private struct WorkspaceViewer: View {
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },
                         onFeatureSelectionChanged: { state.selectFeatures($0) }, onDeselectAll: { state.clearSelections() },
-                        onHideSelected: { state.hideSelectedParts() }, onShowAll: { state.showAllParts() },
+                        onHideSelected: { state.hideSelectedParts() }, onHideOthers: { state.hideOtherParts() },
+                        onShowAll: { state.showAllParts() },
                         canExport: state.canExport, onExportSelectedPartsSTEP: { state.exportSelectedPartsSTEP() },
                         onExportFaceDXF: { state.exportFaceDXF($0) },
                         onViewReady: { view in

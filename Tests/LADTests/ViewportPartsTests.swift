@@ -85,6 +85,30 @@ final class ViewportPartsTests: XCTestCase {
     }
 
     @MainActor
+    func testRightClickOffersHidingPartsOutsideTheSelection() async throws {
+        let view = makeView()
+        let preview = mesh()
+        view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.top),
+                    selectedSolids: [], hiddenSolids: [])
+        try await waitForPreparation(view)
+        var hideOthers = 0
+        view.onHideOthers = { hideOthers += 1 }
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 4, y: 4), modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        func item() throws -> NSMenuItem { try XCTUnwrap(view.menu(for: event)?.item(withTitle: "Hide Other Parts")) }
+
+        XCTAssertFalse(try item().isEnabled)
+        for (selected, hidden, enabled) in [(Set([0]), Set<Int>(), true), ([0], [1], false), ([0, 1], [], false)] {
+            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: selected, hiddenSolids: hidden)
+            XCTAssertEqual(try item().isEnabled, enabled, "selected \(selected), hidden \(hidden)")
+        }
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [1], hiddenSolids: [])
+        let hide = try item()
+        _ = (hide.target as? NSObject)?.perform(try XCTUnwrap(hide.action))
+        XCTAssertEqual(hideOthers, 1)
+    }
+
+    @MainActor
     func testOwnedEdgesHideTogetherWithTheirPartAndPreserveMultiselection() async throws {
         let view = makeView()
         var selectionChanges = 0
