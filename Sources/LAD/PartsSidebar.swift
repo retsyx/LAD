@@ -355,7 +355,7 @@ private struct PartActionsMenu: View {
     var body: some View {
         Section {
             Button("Export STEP…") {
-                selectTargets()
+                if let node, rowTarget != nil { state.selectPartNodes([node.id]) }
                 state.exportSelectedPartsSTEP()
             }
             .disabled(!state.canExport || targetSolids.isEmpty)
@@ -363,15 +363,11 @@ private struct PartActionsMenu: View {
         Section {
             if !targetSolids.isEmpty {
                 Button("Hide Selected Parts") {
-                    selectTargets()
-                    state.hideSelectedParts()
+                    if let rowTarget { state.hideParts(rowTarget) } else { state.hideSelectedParts() }
                 }
                 .disabled(targetSolids.isSubset(of: state.hiddenSolids))
-                Button("Hide Other Parts") {
-                    selectTargets()
-                    state.hideOtherParts()
-                }
-                .disabled(state.visibleSolids(excluding: targetSolids).isEmpty)
+                Button("Hide Other Parts") { state.hideParts(otherThan: targetSolids) }
+                    .disabled(state.visibleSolids(excluding: targetSolids).isEmpty)
             }
             if !state.hiddenSolids.isEmpty {
                 Button("Show All Parts") { state.showAllParts() }
@@ -414,18 +410,12 @@ private struct PartActionsMenu: View {
 
     /// A row outside the selection stands for itself; a row in the
     /// selection stands for the whole selection.
-    private var targetSolids: Set<Int> {
-        if let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) {
-            return node.allSolidIndices
-        }
-        return state.selectedPartSolids
+    private var rowTarget: Set<Int>? {
+        guard let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) else { return nil }
+        return node.allSolidIndices
     }
 
-    private func selectTargets() {
-        if let node, node.allSolidIndices.isDisjoint(with: state.selectedPartSolids) {
-            state.selectPartNodes([node.id])
-        }
-    }
+    private var targetSolids: Set<Int> { rowTarget ?? state.selectedPartSolids }
 
     private var folderDestinations: [PartFolderDestination] {
         func folders(in nodes: [PartNode], path: [String]) -> [PartFolderDestination] {

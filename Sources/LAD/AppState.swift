@@ -2376,11 +2376,24 @@ final class AppState {
         guard !valid.isEmpty else { return }
         if hiddenSolids.isDisjoint(with: valid) { hiddenSolids.formUnion(valid) }
         else { hiddenSolids.subtract(valid) }
-        selectedSolids.subtract(hiddenSolids)
-        featureSelectionOrigin?.features.removeAll { hiddenSolids.contains($0.solidIndex) }
-        selectedFeatures.removeAll { hiddenSolids.contains($0.solidIndex) }
-        selectedPartNodeIDs = PartSelection.nodeIDs(for: selectedSolids, keeping: selectedPartNodeIDs, in: partTree)
+        deselectParts(hiddenSolids)
         persistPartVisibility()
+    }
+
+    /// Selected parts among these leave the selection; the rest of it remains.
+    func hideParts(_ solids: Set<Int>) {
+        let hidden = solids.intersection(Set(0..<currentSolidCount)).subtracting(hiddenSolids)
+        guard !hidden.isEmpty else { return }
+        hiddenSolids.formUnion(hidden)
+        if !hidden.isDisjoint(with: selectedPartSolids) { deselectParts(hidden) }
+        persistPartVisibility()
+    }
+
+    private func deselectParts(_ solids: Set<Int>) {
+        selectedSolids.subtract(solids)
+        featureSelectionOrigin?.features.removeAll { solids.contains($0.solidIndex) }
+        selectedFeatures.removeAll { solids.contains($0.solidIndex) }
+        selectedPartNodeIDs = PartSelection.nodeIDs(for: selectedSolids, keeping: selectedPartNodeIDs, in: partTree)
     }
 
     func hideSelectedParts() {
@@ -2392,13 +2405,11 @@ final class AppState {
     }
 
     /// Hide every visible part outside the selection.
-    func hideOtherParts() {
-        let selection = selectedPartSolids
-        guard !selection.isEmpty else { return }
-        let others = visibleSolids(excluding: selection)
-        guard !others.isEmpty else { return }
-        hiddenSolids.formUnion(others)
-        persistPartVisibility()
+    func hideOtherParts() { hideParts(otherThan: selectedPartSolids) }
+
+    func hideParts(otherThan solids: Set<Int>) {
+        guard !solids.isEmpty else { return }
+        hideParts(visibleSolids(excluding: solids))
     }
 
     func visibleSolids(excluding solids: Set<Int>) -> Set<Int> {

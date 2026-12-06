@@ -305,13 +305,17 @@ final class PartsSidebarInteractionTests: XCTestCase {
         defer { close(window) }
         let host = try XCTUnwrap(window.contentView)
 
-        // An unselected row stands for its own parts.
+        // An unselected row stands for its own parts and leaves the selection alone.
+        state.selectPartNodes(["base"])
+        try await perform("Hide Selected Parts", onRow: "board", in: host)
+        XCTAssertEqual(state.hiddenSolids, [2])
+        XCTAssertEqual(state.selectedSolids, [0])
+        XCTAssertEqual(state.selectedPartNodeIDs, ["base"])
+        try await perform("Hide Selected Parts", onRow: "board", in: host, enabled: false)
+        state.showAllParts()
         try await perform("Hide Other Parts", onRow: "lid", in: host)
         XCTAssertEqual(state.hiddenSolids, [0, 2])
-        XCTAssertEqual(state.selectedSolids, [1])
-        XCTAssertEqual(state.selectedPartNodeIDs, ["lid"])
-        try await perform("Hide Selected Parts", onRow: "board", in: host, enabled: false)
-        XCTAssertEqual(state.hiddenSolids, [0, 2])
+        XCTAssertTrue(state.selectedSolids.isEmpty, "A hidden part leaves the selection.")
 
         // A row in the selection stands for the whole selection.
         state.showAllParts()

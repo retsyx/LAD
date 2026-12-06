@@ -176,6 +176,25 @@ final class AppStateFeatureSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testHidingPartsKeepsTheRestOfTheSelection() throws {
+        let state = try fixture()
+        let vertex = feature(.vertex, 0, 0)
+        state.selectFeatures([vertex])
+        state.selectParts([2])
+        let nodeIDs = state.selectedPartNodeIDs
+        state.hideParts([1])
+        XCTAssertEqual(state.hiddenSolids, [1])
+        XCTAssertEqual(state.selectedSolids, [2])
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+        XCTAssertEqual(state.selectedPartNodeIDs, nodeIDs)
+        state.hideParts([0])
+        XCTAssertEqual(state.hiddenSolids, [0, 1])
+        XCTAssertEqual(state.revisions.first?.hiddenSolids, [0, 1])
+        XCTAssertTrue(state.selectedFeatures.isEmpty, "A hidden part's features leave the selection.")
+        XCTAssertEqual(state.selectedSolids, [2])
+    }
+
+    @MainActor
     func testVisibilityToggleRemovesOnlyFeaturesOwnedByTheHiddenParts() throws {
         let state = try fixture()
         let a = feature(.vertex, 0, 0), b = feature(.vertex, 1, 0), c = feature(.vertex, 2, 0)
