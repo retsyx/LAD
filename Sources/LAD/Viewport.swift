@@ -2197,7 +2197,7 @@ final class CADSceneView: NSView {
         gesture.previous = point
         rightGesture = gesture
         guard dx != 0 || dy != 0 else { return }
-        if event.modifierFlags.contains(.shift) {
+        if event.modifierFlags.contains(.control) {
             rig.pan(dx: dx, dy: dy, height: bounds.height)
         } else {
             rig.orbit(dx: dx, dy: dy, around: gesture.pivot ?? rig.orbitCenter)

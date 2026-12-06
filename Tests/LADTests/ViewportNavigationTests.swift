@@ -97,19 +97,19 @@ final class ViewportNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testShiftRightDragPansWithPointerWithoutChangingCameraOrientation() async throws {
+    func testControlRightDragPansWithPointerWithoutChangingCameraOrientation() async throws {
         let view = try await readyView()
         let before = try XCTUnwrap(view.pointOfView).simdTransform
         let projected = try projectedOrigin(in: view)
-        view.rightMouseDown(with: try event(.rightMouseDown, x: 200, y: 200, modifiers: [.shift]))
-        view.rightMouseDragged(with: try event(.rightMouseDragged, x: 240, y: 220, modifiers: [.shift]))
+        view.rightMouseDown(with: try event(.rightMouseDown, x: 200, y: 200, modifiers: [.control]))
+        view.rightMouseDragged(with: try event(.rightMouseDragged, x: 240, y: 220, modifiers: [.control]))
         let after = try XCTUnwrap(view.pointOfView).simdTransform
         assertCameraBasisEqual(after, before)
         XCTAssertGreaterThan(simd_length(after.columns.3 - before.columns.3), 0.1)
         let moved = try projectedOrigin(in: view)
         XCTAssertEqual(moved.x - projected.x, 40, accuracy: 0.02)
         XCTAssertEqual(moved.y - projected.y, 20, accuracy: 0.02)
-        view.rightMouseUp(with: try event(.rightMouseUp, x: 240, y: 220, modifiers: [.shift]))
+        view.rightMouseUp(with: try event(.rightMouseUp, x: 240, y: 220, modifiers: [.control]))
     }
 
     @MainActor

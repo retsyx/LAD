@@ -10,7 +10,7 @@ struct LADHelpView: View {
                 control("Right-click", "Context menu")
                 control("Right-drag", "Orbit")
                 control("Scroll", "Zoom")
-                control("Middle-drag / Shift-right-drag", "Pan")
+                control("Middle-drag / Control-right-drag", "Pan")
                 control("Double-click empty space", "Deselect all")
                 control("F", "Fit design")
                 control("Escape", "Hide the pointer until the next mouse action")
