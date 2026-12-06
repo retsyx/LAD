@@ -513,6 +513,7 @@ final class CADSceneView: NSView {
         }
         if let section = presentedSectionArgument { arguments["sectionPlane"] = section }
         if context.printLayout { arguments["printLayout"] = true }
+        else if context.printVersion { arguments["asBuilt"] = true }
         else if !context.jointPositions.isEmpty { arguments["jointPositions"] = context.jointPositions }
         return arguments
     }

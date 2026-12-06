@@ -184,6 +184,42 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
     }
 
     @MainActor
+    func testAsBuiltRenderKeepsPartsWhereTheProgramBuiltThem() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+        let motion = AssemblyMotion(grounded: ["base"], connectors: [
+            .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
+            .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
+                .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])])
+        var preview = twoBoxes()
+        preview.parts = parts
+        preview.assemblyMotion = motion
+        preview.assemblyPose = try motion.solve(parts: parts, positions: ["slide": 2])
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1,
+            current: .bracket, currentPreview: preview, engine: EngineService())
+        let arguments: [String: Any] = ["view": "top", "display": "shaded", "width": 320, "height": 256]
+        let posed = try await tools.handle(name: "lad_render", arguments: arguments)
+        XCTAssertEqual((posed.metadata["solidTransforms"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual(posed.metadata["jointPositions"] as? [String: Double], ["slide": 2])
+        var request = arguments
+        request["asBuilt"] = true
+        let built = try await tools.handle(name: "lad_render", arguments: request)
+        XCTAssertEqual((built.metadata["solidTransforms"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(built.metadata["asBuilt"] as? Bool, true)
+        XCTAssertNil(built.metadata["jointPositions"])
+        XCTAssertNotEqual(built.image?.data, posed.image?.data, "The posed part must move back where it was built.")
+        for conflict in [["jointPositions": ["slide": 1]], ["printLayout": true]] as [[String: Any]] {
+            do {
+                _ = try await tools.handle(name: "lad_render", arguments: request.merging(conflict) { $1 })
+                XCTFail("asBuilt was combined with \(conflict)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("asBuilt"), error.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor
     func testRequestScreenshotKeepsTheViewWhenTheRequestWasMade() async throws {
         let preview = twoBoxes()
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))

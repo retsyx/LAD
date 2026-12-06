@@ -246,13 +246,14 @@ final class CADAgentRendererTests: XCTestCase {
         XCTAssertEqual(posed["jointPositions"] as? [String: Double], ["slide": 2.5])
         XCTAssertEqual(posed["display"] as? String, "shaded")
         XCTAssertEqual(posed["projection"] as? String, "perspective")
-        for key in ["solidIndices", "printLayout", "sectionPlane"] { XCTAssertNil(posed[key], key) }
+        for key in ["solidIndices", "printLayout", "asBuilt", "sectionPlane"] { XCTAssertNil(posed[key], key) }
 
         // The printing version is built, not posed.
         let version = try await metadata(ViewportCaptureContext(revisionID: revision, printVersion: true), section: true)
         XCTAssertEqual(version["printVersion"] as? Bool, true)
         XCTAssertNil(version["jointPositions"])
         let built = try XCTUnwrap(version["renderArguments"] as? [String: Any])
+        XCTAssertEqual(built["asBuilt"] as? Bool, true)
         XCTAssertNil(built["jointPositions"])
         XCTAssertNotNil(built["sectionPlane"])
         XCTAssertEqual(built["sectionPlane"] as? [String: [Double]], version["sectionPlane"] as? [String: [Double]])
@@ -261,6 +262,7 @@ final class CADAgentRendererTests: XCTestCase {
         XCTAssertEqual(layout["printVersion"] as? Bool, true)
         XCTAssertEqual(layout["printLayout"] as? Bool, true)
         XCTAssertEqual((layout["renderArguments"] as? [String: Any])?["printLayout"] as? Bool, true)
+        XCTAssertNil((layout["renderArguments"] as? [String: Any])?["asBuilt"])
         XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: layout))
     }
 

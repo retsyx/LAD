@@ -689,8 +689,9 @@ final class CADAgentTools {
         case "lad_render":
             try allowed(arguments, ["artifactID", "view", "projection", "display", "width", "height", "solidIndices",
                                     "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom",
-                                    "jointPositions", "drivingJoint", "printLayout", "sectionPlane"])
+                                    "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane"])
             let printLayout = try bool("printLayout", arguments) ?? false
+            let asBuilt = try bool("asBuilt", arguments) ?? false
             let view = try string("view", arguments) ?? "isometric"
             guard ["isometric", "front", "back", "top", "bottom", "left", "right"].contains(view),
                   let projection = ViewportProjectionMode(rawValue: try string("projection", arguments) ?? "isometric"),
@@ -708,9 +709,14 @@ final class CADAgentTools {
                     throw LADError.message("The assembly drivingJoint must name a joint supplied in jointPositions.")
                 }
             }
+            guard !asBuilt || (jointPositions == nil && !printLayout) else {
+                throw LADError.message("Render asBuilt without jointPositions or printLayout; it keeps every part where the program built it.")
+            }
             var artifact = try await artifact(arguments)
             var preview = artifact.preview!
-            if printLayout {
+            if asBuilt {
+                preview.assemblyPose = nil
+            } else if printLayout {
                 guard jointPositions == nil else {
                     throw LADError.message("Render printLayout without jointPositions; the printing layout replaces assembly poses.")
                 }
@@ -756,6 +762,7 @@ final class CADAgentTools {
                 ["yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"].contains($0.key)
             }
             if printLayout { metadata["printLayout"] = true }
+            else if asBuilt { metadata["asBuilt"] = true }
             else if let pose = preview.assemblyPose { metadata["jointPositions"] = pose.positions }
             return try imageResult(url, metadata: metadata)
         case "lad_check_motion":
