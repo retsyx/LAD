@@ -610,6 +610,7 @@ final class EngineService {
             if features.count + solids.count == 2, !(solids.isEmpty && features.allSatisfy({ $0.kind == .vertex })) {
                 report.metrics += exact.metrics
                 report.closestPoints = exact.closestPoints
+                report.closestFeatures = exact.closestFeatures
             }
             return report
         }
@@ -620,6 +621,7 @@ final class EngineService {
                                                 transforms: nil, python: python, threads: threads)
         report.metrics += exact.metrics
         report.closestPoints = exact.closestPoints
+        report.closestFeatures = exact.closestFeatures
         return report
     }
 
@@ -638,6 +640,10 @@ final class EngineService {
         /// Common volume when the distance is zero, or nil if OpenCascade could not resolve it.
         var overlapVolume: Double?
         var closestPoints: [[Double]]
+        /// The vertex, edge or face each closest point lies on, where known.
+        var closestFeatures: [CADFeatureID?]? = nil
+        /// Faces of each side that bound an interference's common volume.
+        var interferenceFeatures: [[CADFeatureID]]? = nil
     }
 
     /// Exact pairwise clearance at each supplied rigid pose, without meshing.
@@ -658,6 +664,7 @@ final class EngineService {
                 sample.count == pairs.count && sample.allSatisfy { item in
                     item.distance.isFinite && item.distance >= 0 && (item.overlapVolume.map { $0.isFinite && $0 >= 0 } ?? true)
                         && item.closestPoints.count == 2 && item.closestPoints.allSatisfy { $0.count == 3 && $0.allSatisfy(\.isFinite) }
+                        && (item.closestFeatures.map { $0.count == 2 } ?? true) && (item.interferenceFeatures.map { $0.count == 2 } ?? true)
                 }
             }) else { throw LADError.message("The CAD engine returned an invalid clearance report.") }
             return report
@@ -669,6 +676,7 @@ final class EngineService {
     private struct NativeMeasurement: Decodable, Sendable {
         var metrics: [CADMeasurementMetric]
         var closestPoints: [[Double]]?
+        var closestFeatures: [CADFeatureID?]?
         var topology: CADTopology?
     }
 

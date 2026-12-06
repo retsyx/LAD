@@ -132,6 +132,8 @@ struct CADMeasurementReport: Codable, Sendable {
     var features: [CADFeatureID]
     var solidIndices: [Int]
     var closestPoints: [[Double]]? = nil
+    /// The vertex, edge or face each closest point lies on, where known.
+    var closestFeatures: [CADFeatureID?]? = nil
 }
 
 enum CADMeasurements {
@@ -292,12 +294,13 @@ enum CADMeasurements {
                 add("faces:totalPerimeter", "Total face perimeter", [selectedFaces.reduce(0) { $0 + $1.perimeter! }], .length)
             }
         }
-        var closestPoints: [[Double]]?
+        var closestPoints: [[Double]]?, closestFeatures: [CADFeatureID?]?
         if features.count == 2, solids.isEmpty, features.allSatisfy({ $0.kind == .vertex }) {
             let first = topology.vertex(for: features[0])!.position, second = topology.vertex(for: features[1])!.position
             add("pair:distance", "Distance", [distance(first, second)], .length)
             add("pair:delta", "Delta X, Y, Z", subtract(second, first), .length)
             closestPoints = [first, second]
+            closestFeatures = features
         }
         if features.count == 3, solids.isEmpty, features.allSatisfy({ $0.kind == .vertex }) {
             let points = features.map { topology.vertex(for: $0)!.position }
@@ -320,7 +323,8 @@ enum CADMeasurements {
             case .face: title = topology.face(for: id)!.type.lowercased().capitalized + " face"
             }
         } else { title = "Measurements" }
-        return CADMeasurementReport(title: title, metrics: metrics, features: features, solidIndices: solids.sorted(), closestPoints: closestPoints)
+        return CADMeasurementReport(title: title, metrics: metrics, features: features, solidIndices: solids.sorted(), closestPoints: closestPoints,
+                                    closestFeatures: closestFeatures)
     }
 
     /// Part selections report the mass of their exact native volumes at each

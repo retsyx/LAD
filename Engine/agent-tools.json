@@ -157,7 +157,7 @@
   },
   {
     "name": "lad_inspect",
-    "description": "Inspect exact geometry metadata, named parts and native topology IDs. Paginate vertices, edges or faces to find entities for measurements.",
+    "description": "Inspect exact geometry metadata, named parts and native topology IDs. Paginate vertices, edges or faces to find entities for measurements, or narrow them with filters: partIDs, types, near, direction, radius, area and length. Filters combine; with near, items list nearest first with their distance. Geometry filters use each part's current assembly placement.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -191,6 +191,130 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 500
+        },
+        "partIDs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "minItems": 1,
+          "maxItems": 256,
+          "description": "Only these parts, or folders' parts, by stable ID."
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "minItems": 1,
+          "maxItems": 32,
+          "description": "Edges or faces of these curve or surface types, such as LINE, CIRCLE, PLANE or CYLINDER; case is ignored."
+        },
+        "near": {
+          "type": "object",
+          "properties": {
+            "point": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000,
+                "maximum": 1000000
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "CAD-world [x,y,z] in millimetres."
+            },
+            "distance": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Largest distance in millimetres."
+            }
+          },
+          "required": [
+            "point",
+            "distance"
+          ],
+          "additionalProperties": false,
+          "description": "Items within distance of point: vertex positions, edge curves, face surfaces as displayed, or part bounds. Lists nearest first with each item's distance."
+        },
+        "direction": {
+          "type": "object",
+          "properties": {
+            "vector": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000,
+                "maximum": 1000000
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Nonzero CAD-world direction."
+            },
+            "toleranceDegrees": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 90,
+              "default": 1
+            }
+          },
+          "required": [
+            "vector"
+          ],
+          "additionalProperties": false,
+          "description": "Planar faces whose outward normal points along vector; other faces and edges whose axis or line direction is parallel to it, either way."
+        },
+        "radius": {
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false,
+          "description": "Edges or faces whose radius in millimetres lies in this range."
+        },
+        "area": {
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false,
+          "description": "Faces or parts whose area in square millimetres lies in this range."
+        },
+        "length": {
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "number",
+              "minimum": 0
+            },
+            "max": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false,
+          "description": "Edges whose length in millimetres lies in this range."
         }
       },
       "required": [],
@@ -439,7 +563,7 @@
   },
   {
     "name": "lad_measure",
-    "description": "Measure native vertices, edges, curves, faces or whole parts. Returns exact properties and OpenCascade minimum distances/closest points and supported analytic angles.",
+    "description": "Measure native vertices, edges, curves, faces or whole parts. Returns exact properties and OpenCascade minimum distances/closest points with closestFeatures, the vertex, edge or face each closest point lies on with its owning part ID, and supported analytic angles.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1366,7 +1490,7 @@
   },
   {
     "name": "lad_check_motion",
-    "description": "Sweep one independent movable joint of an artifact's assembly through evenly spaced positions, solving each pose with the design's joints, closed loops and couplings, and report exact OpenCascade minimum clearance between pairs of physical parts at every reachable pose. A zero distance includes the common volume, separating surface contact from interference. Returns per-pair minimum clearance with closest points, contact and interference positions, unreachable positions and the coordinates of every joint that moves. Never changes the artifact, the live design or its pose.",
+    "description": "Sweep one independent movable joint of an artifact's assembly through evenly spaced positions, solving each pose with the design's joints, closed loops and couplings, and report exact OpenCascade minimum clearance between pairs of physical parts at every reachable pose. A zero distance includes the common volume, separating surface contact from interference. Returns per-pair minimum clearance with closest points and closestFeatures (the vertex, edge or face each lies on, with its owning part ID), contact and interference positions, the interferenceFeatures (faces of each part bounding the largest overlap) and where it occurs, unreachable positions and the coordinates of every joint that moves. Never changes the artifact, the live design or its pose.",
     "inputSchema": {
       "type": "object",
       "properties": {

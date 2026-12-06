@@ -624,40 +624,71 @@ final class CADAgentTools {
             info["nextStep"] = "Material definitions and assignments are staged for this task. A successful final response saves the defined materials with this design only, and applies only the current design's assignments or the final replacement program's matching artifact assignments."
             return try result(info)
         case "lad_inspect":
-            try allowed(arguments, ["artifactID", "kind", "solidIndices", "offset", "limit"])
+            try allowed(arguments, Set(["artifactID", "kind", "solidIndices", "offset", "limit"]).union(CADAgentInspectFilter.argumentNames))
+            let kind = try string("kind", arguments) ?? "summary"
+            guard ["summary", "parts", "vertices", "edges", "faces"].contains(kind) else {
+                throw LADError.message("Inspect summary, parts, vertices, edges or faces.")
+            }
             let artifact = try await artifact(arguments)
             guard let preview = artifact.preview else { throw LADError.message("The design preview is unavailable.") }
-            let kind = try string("kind", arguments) ?? "summary"
+            let filter = try CADAgentInspectFilter(arguments, kind: kind, parts: artifact.parts)
             if kind == "summary" { return try result(summary(artifact)) }
             guard let topology = preview.topology else { throw LADError.message("The design has no native topology metadata.") }
             let solids = try indices(arguments, preview: preview)
             let offset = try integer("offset", arguments, fallback: 0, range: 0...1_000_000)
             let limit = try integer("limit", arguments, fallback: 100, range: 1...500)
+            let placements = preview.assemblyPose?.solidTransforms ?? [:]
+            // Distances from the near point, by feature ID or "solid:N" for parts.
+            var distances = [String: Double]()
+            func keep(_ key: String, _ match: (matches: Bool, distance: Double?)) -> Bool {
+                if let distance = match.distance { distances[key] = distance }
+                return match.matches
+            }
+            func nearestFirst<T>(_ items: [T], key: (T) -> String) -> [T] {
+                guard filter.near != nil else { return items }
+                return items.sorted { distances[key($0)] ?? .infinity < distances[key($1)] ?? .infinity }
+            }
             var pageTopology = CADTopology(vertices: [], edges: [], faces: [], parts: [])
             let total: Int
             switch kind {
             case "parts":
-                let selected = topology.parts.filter { solids?.contains($0.solidIndex) ?? true }
+                let selected = nearestFirst(topology.parts.filter {
+                    (solids?.contains($0.solidIndex) ?? true) && keep("solid:\($0.solidIndex)", filter.matches($0, placements: placements))
+                }) { "solid:\($0.solidIndex)" }
                 total = selected.count; pageTopology.parts = Array(selected.dropFirst(offset).prefix(limit))
             case "vertices":
-                let selected = topology.vertices.filter { solids?.contains($0.id.solidIndex) ?? true }
+                let selected = nearestFirst(topology.vertices.filter {
+                    (solids?.contains($0.id.solidIndex) ?? true) && keep($0.id.id, filter.matches($0, placements: placements))
+                }) { $0.id.id }
                 total = selected.count; pageTopology.vertices = Array(selected.dropFirst(offset).prefix(limit))
             case "edges":
-                let selected = topology.edges.filter { solids?.contains($0.id.solidIndex) ?? true }
+                let selected = nearestFirst(topology.edges.filter {
+                    (solids?.contains($0.id.solidIndex) ?? true) && keep($0.id.id, filter.matches($0, placements: placements))
+                }) { $0.id.id }
                 total = selected.count; pageTopology.edges = Array(selected.dropFirst(offset).prefix(limit))
-            case "faces":
-                let selected = topology.faces.filter { solids?.contains($0.id.solidIndex) ?? true }
+            default:
+                let triangles: [[SIMD3<Double>]]? = filter.near == nil ? nil
+                    : CADAgentInspectFilter.faceTriangles(preview, faceCount: topology.faces.count)
+                var matching = [CADFace]()
+                for (index, face) in topology.faces.enumerated() where solids?.contains(face.id.solidIndex) ?? true {
+                    if keep(face.id.id, filter.matches(face, triangles: triangles?[index], placements: placements)) { matching.append(face) }
+                }
+                let selected = nearestFirst(matching) { $0.id.id }
                 total = selected.count; pageTopology.faces = Array(selected.dropFirst(offset).prefix(limit))
-            default: throw LADError.message("Inspect summary, parts, vertices, edges or faces.")
             }
             let features = pageTopology.vertices.map(\.id) + pageTopology.edges.map(\.id) + pageTopology.faces.map(\.id)
             let partIndices = Set(pageTopology.parts.map(\.solidIndex))
             let moved = !(preview.assemblyPose?.solidTransforms.isEmpty ?? true)
             if moved, !features.isEmpty || !partIndices.isEmpty {
+                let partOrder = pageTopology.parts.map(\.solidIndex)
                 pageTopology = try await engine.assemblyProperties(preview, features: features, solids: partIndices,
                                                                   python: python, threads: threads)
                 try checkCancellation()
+                // Exact posed parts come back by solid index; keep the page's order.
+                let rank = Dictionary(partOrder.enumerated().map { ($1, $0) }) { first, _ in first }
+                pageTopology.parts.sort { rank[$0.solidIndex] ?? .max < rank[$1.solidIndex] ?? .max }
             }
+            func distance(_ key: String) -> [String: Any] { distances[key].map { ["distance": $0] } ?? [:] }
             let items: [[String: Any]]
             switch kind {
             case "parts":
@@ -671,18 +702,19 @@ final class CADAgentTools {
                         item["material"] = try material.map { try json($0) } ?? NSNull()
                         item["mass"] = PartMaterial.mass(volume: part.volume, density: material?.density ?? 0)
                     }
-                    return item
+                    return item.merging(distance("solid:\(part.solidIndex)")) { $1 }
                 }
-            case "vertices": items = try pageTopology.vertices.map(json)
+            case "vertices": items = try pageTopology.vertices.map { try json($0).merging(distance($0.id.id)) { $1 } }
             case "edges": items = try pageTopology.edges.map {
-                var item = try json($0); item.removeValue(forKey: "polyline"); return item
+                var item = try json($0); item.removeValue(forKey: "polyline"); return item.merging(distance($0.id.id)) { $1 }
             }
-            case "faces": items = try pageTopology.faces.map(json)
-            default: throw LADError.message("Inspect summary, parts, vertices, edges or faces.")
+            default: items = try pageTopology.faces.map { try json($0).merging(distance($0.id.id)) { $1 } }
             }
-            return try result(["artifactID": artifact.id, "kind": kind, "offset": offset,
-                               "total": total, "items": items, "hasMore": offset + items.count < total,
-                               "coordinateSpace": moved ? "currentAssemblyPose" : "builtGeometry"])
+            var report: [String: Any] = ["artifactID": artifact.id, "kind": kind, "offset": offset,
+                                         "total": total, "items": items, "hasMore": offset + items.count < total,
+                                         "coordinateSpace": moved ? "currentAssemblyPose" : "builtGeometry"]
+            if filter.near != nil { report["order"] = "nearest first" }
+            return try result(report)
         case "lad_measure":
             try allowed(arguments, ["artifactID", "features", "solidIndices"])
             let artifact = try await artifact(arguments)
@@ -694,7 +726,9 @@ final class CADAgentTools {
                                                     python: python, threads: threads)
             let report = CADMeasurements.addingMass(to: measured, topology: preview.topology,
                 densities: PartMaterialState.solidDensities(in: artifact.parts, materials: artifact.partMaterials))
-            return try result(json(report))
+            var info = try json(report)
+            if let owners = report.closestFeatures { info["closestFeatures"] = featureInfo(owners, in: artifact) }
+            return try result(info)
         case "lad_validate":
             try allowed(arguments, ["artifactID"])
             let artifact = try await artifact(arguments)
@@ -838,6 +872,12 @@ final class CADAgentTools {
                     "maximumOverlapVolume": interfering.compactMap { values[$0].overlapVolume }.max() ?? 0]
                 if values.contains(where: { $0.distance <= 1e-6 && $0.overlapVolume == nil }) {
                     summary["unresolvedOverlap"] = true
+                }
+                if let owners = values[minimum].closestFeatures { summary["closestFeatures"] = featureInfo(owners, in: artifact) }
+                if let worst = interfering.max(by: { (values[$0].overlapVolume ?? 0) < (values[$1].overlapVolume ?? 0) }),
+                   let faces = values[worst].interferenceFeatures {
+                    summary["interferenceFeatures"] = faces.map { featureInfo($0, in: artifact) }
+                    summary["interferenceFeaturesAt"] = reachedPositions[worst]
                 }
                 return summary
             }
@@ -1210,6 +1250,18 @@ final class CADAgentTools {
         info.merge(["artifactID": artifact.id, "offset": offset, "total": nodes.count, "items": page,
                     "hasMore": offset + page.count < nodes.count, "staged": !artifact.materialChanges.isEmpty]) { _, new in new }
         return info
+    }
+
+    /// Native features with the stable IDs of the parts that own them; null
+    /// where a feature is unknown.
+    private func featureInfo(_ ids: [CADFeatureID?], in artifact: Artifact) -> [Any] {
+        let owners = Dictionary(artifact.parts.flatMap(\.flattened).flatMap { node in node.solidIndices.map { ($0, node.id) } }) { first, _ in first }
+        return ids.map { id -> Any in
+            guard let id else { return NSNull() }
+            var info: [String: Any] = ["id": id.id, "kind": id.kind.rawValue, "solidIndex": id.solidIndex, "localIndex": id.localIndex]
+            if let partID = owners[id.solidIndex] { info["partID"] = partID }
+            return info
+        }
     }
 
     private func renderColors(for artifact: Artifact) -> [Int: PartColor] {

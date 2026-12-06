@@ -996,6 +996,48 @@ def feature_id(kind, solid_index, local_index):
     return {"kind": kind, "solidIndex": solid_index, "localIndex": local_index}
 
 
+class FeatureFinder:
+    """Names the native vertex, edge or face a subshape of indexed solids is.
+
+    Local indices follow `_shape_entities`, the order topology metadata and
+    picking use. Each solid's map is built once, when first needed.
+    """
+
+    def __init__(self, solids):
+        self.solids = solids
+        self.maps = {}
+
+    def find(self, shape, owners):
+        from OCP.TopAbs import TopAbs_VERTEX, TopAbs_EDGE, TopAbs_FACE
+        from OCP.TopTools import TopTools_IndexedMapOfShape
+        kind = {TopAbs_VERTEX: "vertex", TopAbs_EDGE: "edge", TopAbs_FACE: "face"}.get(shape.ShapeType())
+        if kind is None:
+            return None
+        for owner in owners:
+            key = owner, kind
+            if key not in self.maps:
+                index = TopTools_IndexedMapOfShape()
+                for entity in _shape_entities(self.solids[owner], kind.capitalize()):
+                    index.Add(entity.wrapped)
+                self.maps[key] = index
+            found = self.maps[key].FindIndex(shape)
+            if found:
+                return feature_id(kind, owner, found - 1)
+        return None
+
+
+def closest_features(extrema, finder, first_owners, second_owners):
+    """The features owning an extrema solution's closest points, or None where
+    OpenCascade reports no supporting subshape."""
+    result = []
+    for support, owners in ((extrema.SupportOnShape1(1), first_owners), (extrema.SupportOnShape2(1), second_owners)):
+        try:
+            result.append(None if support.IsNull() else finder.find(support, owners))
+        except Exception:
+            result.append(None)
+    return result
+
+
 def exact_bounds(shape):
     """Use analytic geometry, never the display tessellation, for dimensions."""
     from OCP.Bnd import Bnd_Box
@@ -3792,6 +3834,8 @@ def measure_brep(spec, asset_directory, cq, threads):
     if not extrema.IsDone() or not extrema.NbSolution():
         raise ModelError("OpenCascade could not determine a minimum distance between these items.")
     first, second = list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())
+    owners = [feature["solidIndex"] for feature in features] + list(indices)
+    report["closestFeatures"] = closest_features(extrema, FeatureFinder(solids), [owners[0]], [owners[1]])
     metrics = []
 
     def metric(identity, label, values, unit):
@@ -3880,6 +3924,7 @@ def clearance_brep(spec, asset_directory, cq, threads):
     samples = []
     for records in poses:
         posed = posed_solids(solids, records, cq)
+        finder = FeatureFinder(posed)
         results = []
         for first, second in groups:
             a, b = combined(posed, first), combined(posed, second)
@@ -3892,7 +3937,8 @@ def clearance_brep(spec, asset_directory, cq, threads):
                 raise ModelError("OpenCascade could not determine the clearance between these parts.")
             distance = max(0.0, extrema.Value())
             item = {"distance": distance,
-                    "closestPoints": [list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())]}
+                    "closestPoints": [list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())],
+                    "closestFeatures": closest_features(extrema, finder, first, second)}
             if distance <= CONTACT_DISTANCE:
                 common = BRepAlgoAPI_Common(a.wrapped, b.wrapped)
                 volume = None
@@ -3902,9 +3948,27 @@ def clearance_brep(spec, asset_directory, cq, threads):
                     if math.isfinite(properties.Mass()):
                         volume = max(0.0, properties.Mass())
                 item["overlapVolume"] = volume
+                if common.IsDone() and volume is not None and volume > CONTACT_DISTANCE:
+                    item["interferenceFeatures"] = [interfering_faces(common, posed, side) for side in (first, second)]
             results.append(item)
         samples.append(results)
     return {"samples": samples}
+
+
+MAX_INTERFERENCE_FACES = 64
+
+
+def interfering_faces(common, posed, indices):
+    """Faces of one side that bound the common volume: those the Boolean
+    kept, whole or trimmed. At most MAX_INTERFERENCE_FACES per side."""
+    faces = []
+    for index in indices:
+        for local, face in enumerate(_shape_entities(posed[index], "Face")):
+            if not common.IsDeleted(face.wrapped):
+                faces.append(feature_id("face", index, local))
+                if len(faces) == MAX_INTERFERENCE_FACES:
+                    return faces
+    return faces
 
 
 def verify_brep(spec, asset_directory, output, cq, threads):

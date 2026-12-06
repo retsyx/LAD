@@ -106,7 +106,18 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         let vertexID = try XCTUnwrap(vertex["id"] as? [String: Any])
         XCTAssertEqual(vertexID["localIndex"] as? Int, 1)
         let original = try XCTUnwrap(preview.topology?.vertices.first { $0.id.solidIndex == 1 && $0.id.localIndex == 1 }).position
-        assertVector(try XCTUnwrap(vertex["position"] as? [Double]), [(original[0]+original[2])*k, original[1], (original[2]-original[0])*k])
+        let posedVertex = [(original[0]+original[2])*k, original[1], (original[2]-original[0])*k]
+        assertVector(try XCTUnwrap(vertex["position"] as? [Double]), posedVertex)
+        // Geometry filters find features where the pose shows them.
+        let near = try content(try await tools.handle(name: "lad_inspect", arguments: [
+            "kind": "vertices", "near": ["point": posedVertex, "distance": 1e-6]]))
+        let found = try XCTUnwrap((near["items"] as? [[String: Any]])?.first)
+        XCTAssertEqual((found["id"] as? [String: Any])?["solidIndex"] as? Int, 1)
+        XCTAssertEqual((found["id"] as? [String: Any])?["localIndex"] as? Int, 1)
+        assertVector(try XCTUnwrap(found["position"] as? [Double]), posedVertex)
+        let pair = try content(try await tools.handle(name: "lad_measure", arguments: ["solidIndices": [0, 1]]))
+        let owners = try XCTUnwrap(pair["closestFeatures"] as? [[String: Any]])
+        XCTAssertEqual(owners.map { $0["partID"] as? String }, ["base", "arm"])
 
         let measured = try content(try await tools.handle(name: "lad_measure", arguments: ["solidIndices": [1]]))
         let metrics = try XCTUnwrap(measured["metrics"] as? [[String: Any]])
@@ -228,6 +239,13 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         XCTAssertFalse(interference.isEmpty)
         XCTAssertTrue(interference.allSatisfy { (10...50).contains($0) }, "\(interference)")
         XCTAssertGreaterThan(try XCTUnwrap(pairs[0]["maximumOverlapVolume"] as? Double), 0)
+        let closest = try XCTUnwrap(pairs[0]["closestFeatures"] as? [[String: Any]])
+        XCTAssertEqual(closest.map { $0["partID"] as? String }, ["arm", "post"])
+        let overlap = try XCTUnwrap(pairs[0]["interferenceFeatures"] as? [[[String: Any]]])
+        XCTAssertEqual(overlap.map { Set($0.compactMap { $0["partID"] as? String }) }, [["arm"], ["post"]])
+        XCTAssertTrue(overlap.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0["kind"] as? String == "face" } })
+        XCTAssertTrue(interference.contains(try XCTUnwrap(pairs[0]["interferenceFeaturesAt"] as? Double)))
+        XCTAssertNil(pairs[1]["interferenceFeatures"])
         XCTAssertEqual(try XCTUnwrap(pairs[1]["minimumDistance"] as? Double), 26, accuracy: 1e-6)
         XCTAssertEqual(pairs[1]["interferencePositions"] as? [Double], [])
         XCTAssertEqual(preview.assemblyPose?.positions["hinge"], 0)

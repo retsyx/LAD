@@ -331,6 +331,50 @@ class NativePoseTests(unittest.TestCase):
         self.assertAlmostEqual(overlapping[1]["overlapVolume"], 0.5)
         self.assertAlmostEqual(gap[1]["distance"], 4)
 
+    def assert_on_feature(self, point, feature, solids, pose_offsets=None):
+        """The closest point lies on the reported native feature."""
+        import cadquery as cq
+        from worker import _shape_entities
+        self.assertIsNotNone(feature)
+        self.assertIn(feature["kind"], ("vertex", "edge", "face"))
+        solid = solids[feature["solidIndex"]]
+        offset = (pose_offsets or {}).get(feature["solidIndex"], (0, 0, 0))
+        entity = _shape_entities(solid, feature["kind"].capitalize())[feature["localIndex"]]
+        local = cq.Vertex.makeVertex(*(p - o for p, o in zip(point, offset)))
+        self.assertLess(local.distance(entity), 1e-6)
+
+    def test_measurement_and_clearance_name_the_features_owning_closest_points(self):
+        import cadquery as cq
+        solids = [cq.Solid.makeBox(1, 1, 1), cq.Solid.makeBox(1, 1, 1).translate((5, 0.25, 0.25))]
+        shape = cq.Compound.makeCompound(solids)
+        pose = [{"solid": 1, "matrix": rotation_y(0, (2, 0, 0))}]
+        face = next(index for index, item in enumerate(solids[1].Faces()) if abs(item.Center().x - 5) < 1e-9)
+        selected = [{"kind": "face", "solidIndex": 1, "localIndex": face}]
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.native_operation(Path(directory), shape, {
+                "operation": "measure", "features": selected, "solidIndices": [0], "solidTransforms": pose})
+        first, second = report["closestFeatures"]
+        self.assertEqual(first["solidIndex"], 1, "The measured face's own subshapes own its closest point.")
+        self.assertEqual(second["solidIndex"], 0)
+        self.assert_on_feature(report["closestPoints"][0], first, solids, {1: (2, 0, 0)})
+        self.assert_on_feature(report["closestPoints"][1], second, solids)
+
+        poses = [[], [{"solid": 1, "matrix": rotation_y(0, (-4.5, 0, 0))}]]
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.native_operation(Path(directory), shape, {
+                "operation": "clearance", "pairs": [[[0], [1]]], "poses": poses})
+        gap, overlapping = (sample[0] for sample in report["samples"])
+        for point, feature in zip(gap["closestPoints"], gap["closestFeatures"]):
+            self.assert_on_feature(point, feature, solids)
+        self.assertNotIn("interferenceFeatures", gap)
+        first_faces, second_faces = overlapping["interferenceFeatures"]
+        self.assertEqual({item["solidIndex"] for item in first_faces}, {0})
+        self.assertEqual({item["solidIndex"] for item in second_faces}, {1})
+        centers = [item.Center().x for item in solids[0].Faces()]
+        bounding = {centers[item["localIndex"]] for item in first_faces}
+        self.assertIn(1.0, bounding, "The face inside the other part bounds the overlap.")
+        self.assertNotIn(0.0, bounding, "The face outside the overlap does not.")
+
     def test_invalid_clearance_requests_fail_before_measuring(self):
         import cadquery as cq
         shape = cq.Compound.makeCompound([cq.Solid.makeBox(1, 1, 1), cq.Solid.makeBox(1, 1, 1).translate((5, 0, 0))])
