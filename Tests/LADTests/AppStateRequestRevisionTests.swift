@@ -14,7 +14,8 @@ final class AppStateRequestRevisionTests: XCTestCase {
         state.prompt = "Add a fillet to the base"
         state.submit()
         let queued = try XCTUnwrap(state.queuedRequests.first)
-        XCTAssertNil(queued.selection)
+        XCTAssertEqual(queued.requestView?.revisionID, first.id)
+        XCTAssertEqual(queued.requestView?.hasSelection, false)
         XCTAssertEqual(queued.originRevisionID, first.id)
 
         state.cancel()
@@ -36,11 +37,11 @@ final class AppStateRequestRevisionTests: XCTestCase {
         defer { fixture.cleanUp() }
         let state = fixture.state()
         let (first, second) = try installRevisions(in: state)
-        let selection = ProjectSelectionContext(revisionID: first.id,
+        let selection = ProjectRequestView(revisionID: first.id,
             parts: [ProjectSelectedPart(partID: "lid", name: "Lid", path: ["Case", "Lid"], solidIndex: 1)],
             features: [feature(id(.face, solid: 0), partID: "base", type: "PLANE"),
                        feature(id(.vertex, solid: 0), partID: "base", type: "vertex")])
-        let request = ChatMessage(role: "user", content: "Change these", selection: selection, originRevisionID: first.id)
+        let request = ChatMessage(role: "user", content: "Change these", requestView: selection, originRevisionID: first.id)
         let plain = ChatMessage(role: "user", content: "Add a part", originRevisionID: first.id)
         state.messages = [request, plain]
         XCTAssertEqual(state.selectedRevisionID, second.id)
@@ -68,11 +69,11 @@ final class AppStateRequestRevisionTests: XCTestCase {
         let state = fixture.state()
         // A replay enumerated the named solids in the other order.
         let (first, _) = try installRevisions(in: state, firstOwners: (base: 1, lid: 0))
-        let selection = ProjectSelectionContext(revisionID: first.id,
+        let selection = ProjectRequestView(revisionID: first.id,
             parts: [ProjectSelectedPart(partID: "base", name: "Base", path: ["Case", "Base"], solidIndex: 0)],
             features: [feature(id(.face, solid: 0), partID: "base", type: "PLANE"),
                        feature(id(.edge, solid: 0), partID: "base", type: "CIRCLE")])
-        let request = ChatMessage(role: "user", content: "Change the base", selection: selection, originRevisionID: first.id)
+        let request = ChatMessage(role: "user", content: "Change the base", requestView: selection, originRevisionID: first.id)
         state.messages = [request]
         state.showRequestRevision(messageID: request.id)
         XCTAssertEqual(state.selectedSolids, [1])
@@ -88,9 +89,9 @@ final class AppStateRequestRevisionTests: XCTestCase {
         defer { fixture.cleanUp() }
         let state = fixture.state()
         let (first, _) = try installRevisions(in: state)
-        let selection = ProjectSelectionContext(revisionID: first.id, parts: [],
+        let selection = ProjectRequestView(revisionID: first.id, parts: [],
             features: [feature(id(.edge, solid: 1), partID: "lid", type: "LINE")], printVersion: true)
-        let request = ChatMessage(role: "user", content: "Change this edge", selection: selection, originRevisionID: first.id)
+        let request = ChatMessage(role: "user", content: "Change this edge", requestView: selection, originRevisionID: first.id)
         state.messages = [request]
         XCTAssertFalse(state.printVersionView)
         state.showRequestRevision(messageID: request.id)
@@ -125,9 +126,9 @@ final class AppStateRequestRevisionTests: XCTestCase {
 
     func testValidationRejectsInconsistentRequestVersions() throws {
         let revision = ProjectRevision(model: .bracket)
-        let selection = ProjectSelectionContext(revisionID: revision.id,
+        let selection = ProjectRequestView(revisionID: revision.id,
             parts: [ProjectSelectedPart(partID: "base", name: "Base", path: ["Base"], solidIndex: 0)], features: [])
-        let valid = ChatMessage(role: "user", content: "Change it", selection: selection, originRevisionID: revision.id)
+        let valid = ChatMessage(role: "user", content: "Change it", requestView: selection, originRevisionID: revision.id)
         XCTAssertNoThrow(try ProjectStore.validate(LADProject(messages: [valid], revisions: [revision])))
 
         var otherVersion = valid
@@ -136,7 +137,7 @@ final class AppStateRequestRevisionTests: XCTestCase {
         let assistant = ChatMessage(role: "assistant", content: "Done", originRevisionID: revision.id)
         XCTAssertThrowsError(try ProjectStore.validate(LADProject(messages: [assistant], revisions: [revision])))
         var queued = LADProject(messages: [], revisions: [revision])
-        queued.queuedRequests = [ProjectQueuedRequest(content: "Later", selection: selection, originRevisionID: UUID())]
+        queued.queuedRequests = [ProjectQueuedRequest(content: "Later", requestView: selection, originRevisionID: UUID())]
         XCTAssertThrowsError(try ProjectStore.validate(queued))
     }
 

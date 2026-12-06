@@ -79,10 +79,10 @@ enum ProjectStore {
                 }
                 if let attachments = request.attachments { try validateAttachments(attachments, verifiedPayloads: &verifiedAttachmentPayloads) }
                 if let settings = request.codexSettings { try validateCodexSettings(settings) }
-                if let selection = request.selection {
-                    try selection.validate()
-                    guard request.originRevisionID.map({ $0 == selection.revisionID }) ?? true else {
-                        throw invalid("A queued request's selection belongs to another version.")
+                if let view = request.requestView {
+                    try view.validate()
+                    guard request.originRevisionID.map({ $0 == view.revisionID }) ?? true else {
+                        throw invalid("A queued request's view belongs to another version.")
                     }
                 }
                 if let captured = request.capturedSourcePaths {
@@ -122,11 +122,11 @@ enum ProjectStore {
                 throw invalid("Chat history contains an invalid message.")
             }
             if let attachments = message.attachments { try validateAttachments(attachments, verifiedPayloads: &verifiedAttachmentPayloads) }
-            if let selection = message.selection {
-                guard message.role == "user" else { throw invalid("Only user requests may contain selection references.") }
-                try selection.validate()
-                guard message.originRevisionID.map({ $0 == selection.revisionID }) ?? true else {
-                    throw invalid("A request's selection belongs to another version.")
+            if let view = message.requestView {
+                guard message.role == "user" else { throw invalid("Only user requests may contain a request view.") }
+                try view.validate()
+                guard message.originRevisionID.map({ $0 == view.revisionID }) ?? true else {
+                    throw invalid("A request's view belongs to another version.")
                 }
             }
             if message.originRevisionID != nil, message.role != "user" {

@@ -656,7 +656,7 @@ final class ProjectPackageTests: XCTestCase {
         let url = try temporaryPackage()
         var value = project()
         value.messages[0].content = "Retain literal text -0 and exponent 1e-0"
-        value.messages[0].selection = ProjectSelectionContext(revisionID: value.revisions[0].id, parts: [], features: [
+        value.messages[0].requestView = ProjectRequestView(revisionID: value.revisions[0].id, parts: [], features: [
             ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0), partID: "body", partName: "Body", partPath: ["Body"],
                                    anchor: ProjectSelectionAnchor(geometryType: "plane", normal: [-0.0, -0.0, -1]))
         ])
@@ -666,7 +666,7 @@ final class ProjectPackageTests: XCTestCase {
         try ProjectStore.write(value, to: url)
         ProjectPackage.clearSessionCache()
         let restored = try ProjectStore.read(from: url)
-        let normal = try XCTUnwrap(restored.messages[0].selection?.features[0].anchor?.normal)
+        let normal = try XCTUnwrap(restored.messages[0].requestView?.features[0].anchor?.normal)
         XCTAssertEqual(normal[0].sign, .minus)
         XCTAssertEqual(normal[1].sign, .minus)
         XCTAssertEqual(restored.messages[0].content, value.messages[0].content)

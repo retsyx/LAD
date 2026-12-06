@@ -137,8 +137,9 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         preview.topology = CADTopology(vertices: [CADVertex(id: vertex, position: [10,0,0])], edges: [], faces: [],
             parts: [CADPart(solidIndex: 1, area: 88, volume: 48, bounds: [10,0,0,12,4,6], centroid: [11,2,3])])
         let pose = try motion.solve(parts: parts, positions: ["hinge": 90])
-        let context = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: preview, nodes: parts,
-            selectedSolids: [1], selectedNodeIDs: [], selectedFeatures: [vertex], assemblyPose: pose))
+        let context = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: preview, nodes: parts,
+            selectedSolids: [1], selectedNodeIDs: [], selectedFeatures: [vertex], assemblyPose: pose,
+            jointPositions: motion.independentPositions(pose.positions)))
         XCTAssertEqual(context.jointPositions, ["hinge": 90])
         let position = try XCTUnwrap(context.features.first?.anchor?.position)
         XCTAssertEqual(position[0], 0, accuracy: 1e-9); XCTAssertEqual(position[1], 10, accuracy: 1e-9)

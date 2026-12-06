@@ -71,20 +71,6 @@ enum ViewportFeaturePicking {
     }
 }
 
-/// What the workspace displays beyond the viewport's rendering state.
-/// Agent captures report it so the agent can reconstruct the user's view.
-struct ViewportCaptureContext: Equatable {
-    /// The saved version whose geometry is displayed.
-    var revisionID: UUID? = nil
-    /// The printing version, in its built coordinates: parts stay where the
-    /// program built them, regardless of joint positions.
-    var printVersion = false
-    /// The displayed parts oriented and packed on the build plate.
-    var printLayout = false
-    /// The displayed assembly pose by independent joint. Followers derive theirs.
-    var jointPositions: [String: Double] = [:]
-}
-
 struct CADViewport: NSViewRepresentable {
     var mesh: PreviewMesh?
     var displayMode: ViewportDisplayMode
@@ -100,8 +86,6 @@ struct CADViewport: NSViewRepresentable {
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
     var cameraKey: String? = nil
-    /// What `mesh` and `solidTransforms` show.
-    var captureContext: ViewportCaptureContext? = nil
     var sectionEnabled = false
     var canSection = true
     var onSectionFromFace: (() -> Void)? = nil
@@ -151,7 +135,7 @@ struct CADViewport: NSViewRepresentable {
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
                     selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
-                    cameraKey: cameraKey, captureContext: captureContext, sectionEnabled: sectionEnabled)
+                    cameraKey: cameraKey, sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
 }
@@ -290,9 +274,6 @@ final class CADSceneView: NSView {
     private var solidMatrices: [Int: simd_double4x4] = [:]
     private var solidBounds: [Int: [Double]] = [:]
     private var originalMeshBounds: [Double] = []
-    /// What the displayed geometry shows, for agent captures. Offscreen tool
-    /// views have none.
-    private var captureContext: ViewportCaptureContext?
     private var sectionEnabled = false
     /// The manipulator can lead the cut while the matching cap is prepared.
     private(set) var sectionPlane: CADSectionPlane?
@@ -476,16 +457,17 @@ final class CADSceneView: NSView {
             }
         ]
         if let section = presentedSectionArgument { metadata["sectionPlane"] = section }
-        if let context = captureContext {
-            if let id = context.revisionID { metadata["revisionID"] = id.uuidString }
-            // The image, solid transforms and section then belong to the
-            // printing version in built coordinates, or to the printing layout.
-            if context.printVersion { metadata["printVersion"] = true }
-            if context.printLayout { metadata["printLayout"] = true }
-            if !context.jointPositions.isEmpty { metadata["jointPositions"] = context.jointPositions }
-            if hasModel { metadata["renderArguments"] = agentRenderArguments(context) }
-        }
         return metadata
+    }
+
+    /// What the viewport shows now, for a request's record; nil without a design.
+    func requestViewport() -> ProjectRequestViewport? {
+        guard hasModel else { return nil }
+        return ProjectRequestViewport(width: Double(bounds.width), height: Double(bounds.height),
+            scale: Double(window?.backingScaleFactor ?? 1), display: mode, grid: gridVisible,
+            orthographic: rig.usesOrthographicProjection, target: [rig.target.x, rig.target.y, rig.target.z],
+            yaw: rig.yaw, elevation: rig.elevation, roll: rig.roll, distance: rig.distance,
+            section: presentedSectionPlane.map(ProjectRequestSection.init))
     }
 
     /// The cut the scene's materials clip to, which a manipulator drag can
@@ -497,26 +479,6 @@ final class CADSceneView: NSView {
         }
     }
 
-    /// The lad_render arguments that reproduce this view of the displayed
-    /// geometry, apart from the artifact. They describe the same capture.
-    private func agentRenderArguments(_ context: ViewportCaptureContext) -> [String: Any] {
-        let scale = Double(window?.backingScaleFactor ?? 1)
-        let size = CADAgentRenderer.renderSize(width: Double(bounds.width) * scale, height: Double(bounds.height) * scale)
-        var arguments = CADAgentCamera.reproducing(rig).renderArguments
-        arguments["projection"] = rig.usesOrthographicProjection ? ViewportProjectionMode.isometric.rawValue
-            : ViewportProjectionMode.perspective.rawValue
-        arguments["display"] = mode.rawValue
-        arguments["width"] = size.width
-        arguments["height"] = size.height
-        if !hiddenSolids.isDisjoint(with: solidNodes.keys) {
-            arguments["solidIndices"] = solidNodes.keys.filter { !hiddenSolids.contains($0) }.sorted()
-        }
-        if let section = presentedSectionArgument { arguments["sectionPlane"] = section }
-        if context.printLayout { arguments["printLayout"] = true }
-        else if context.printVersion { arguments["asBuilt"] = true }
-        else if !context.jointPositions.isEmpty { arguments["jointPositions"] = context.jointPositions }
-        return arguments
-    }
     var onSelectionChanged: ((Set<Int>) -> Void)?
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?
     var onDeselectAll: (() -> Void)?
@@ -650,8 +612,7 @@ final class CADSceneView: NSView {
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
                 solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
-                captureContext: ViewportCaptureContext? = nil, sectionEnabled: Bool = false) {
-        self.captureContext = captureContext
+                sectionEnabled: Bool = false) {
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
         let gridChanged = gridVisible != grid

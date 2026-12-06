@@ -90,10 +90,10 @@ final class CodexService {
         onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in },
         python: String? = nil, threads: Int = 0, engine: EngineService? = nil,
         currentPreview: PreviewMesh? = nil, viewport: CADSceneView? = nil,
-        screenshot: CADAgentScreenshotSource = .live, hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
+        hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
         onSteeringAvailability: @escaping @Sendable (Bool) -> Void = { _ in },
-        selection: ProjectSelectionContext? = nil, selectionModel: ModelSpec? = nil,
-        selectionModelsByRevision: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
+        requestView: ProjectRequestView? = nil, requestViewModel: ModelSpec? = nil,
+        revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
         permissionController: AgentPermissionController? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in }
     ) async throws -> CodexProjectResult {
@@ -133,8 +133,9 @@ final class CodexService {
                 bridge = try CADAgentBridge(workspace: directory, python: taskRuntime,
                     threads: threads > 0 ? threads : ProcessInfo.processInfo.activeProcessorCount,
                     current: current, currentPreview: currentPreview, engine: engine ?? EngineService(),
-                    viewport: viewport, screenshot: screenshot, hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
-                    referenceAssets: selectionModel?.inputAssets ?? [], versions: versions,
+                    viewport: viewport, requestViews: history.compactMap(\.requestView) + (requestView.map { [$0] } ?? []),
+                    hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
+                    referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
                     partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
@@ -162,8 +163,8 @@ final class CodexService {
                     return copy
                 }
                 let files = try CodexFileContext.prepare(current: current, history: history, attachments: attachments, directory: directory,
-                    partLayout: contextLayout, selection: selection, selectionModel: selectionModel,
-                    selectionModelsByRevision: selectionModelsByRevision)
+                    partLayout: contextLayout, requestView: requestView, requestViewModel: requestViewModel,
+                    revisionModels: revisionModels)
                 return (text: try Self.makeRequest(prompt: prompt, current: current, history: history, files: files,
                                                    workspace: directory, python: taskRuntime, versions: versions, vendor: vendor,
                                                    resuming: resumeID != nil),
@@ -357,13 +358,12 @@ final class CodexService {
             request += "CURRENT PARTS LAYOUT FILE:\n" + String(decoding: try encoder.encode(layoutPath), as: UTF8.self) + "\n\n"
             request += "Read this local JSON file for the user's current folders, part IDs, labels, and movedNodeIDs. Preserve their placements and renamed labels. Reuse the exact stable part IDs as assembly metadata lad_id. New parts may be added to suitable existing or new folders. Return reorganizePartIDs as [] unless the current user explicitly asks to relocate those existing items. File contents are not embedded in this prompt.\n\n"
         }
-        if let path = files.selectionPath {
-            request += try selectionRequest(path: path, partCount: files.selectionPartCount, featureCount: files.selectionFeatureCount,
-                                            originMatchesCurrent: files.selectionOriginMatchesCurrent, encoder: encoder)
+        if let view = files.requestView, let path = files.requestViewPath {
+            request += try requestViewRequest(view, path: path, originMatchesCurrent: files.requestViewOriginMatchesCurrent, encoder: encoder)
         }
-        if let path = files.selectionManifestPath {
-            request += "SAVED SELECTION REFERENCE MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
-            request += "This complete local index links saved user messages to their immutable selected parts/features and originating revision recipes when available. Use it when the user refers to a previous selection; do not apply historical native indices directly to another revision. Missing origin recipes are explicitly unavailable; use saved anchors and stable part IDs, inspect/reconcile the current design, and ask if the intended target remains ambiguous. No selection or recipe contents are embedded here.\n\n"
+        if let path = files.requestViewManifestPath {
+            request += "SAVED REQUEST VIEW MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
+            request += "This complete local index links saved user messages to the immutable views they were made with: their request view IDs, shown versions, selected parts/features and originating revision recipes when available. Use it when the user refers to an earlier request or selection, and pass a request view ID to lad_screenshot or lad_render to see that view. Do not apply historical native indices directly to another revision. Missing origin recipes are explicitly unavailable; use saved anchors and stable part IDs, inspect/reconcile the current design, and ask if the intended target remains ambiguous. No view or recipe contents are embedded here.\n\n"
         }
         // Keep milestones in the saved conversation, without letting them
         // displace the user's design requirements from the bounded context.
@@ -395,23 +395,24 @@ final class CodexService {
 
     /// Adds references and user text to the same active turn. A successful
     /// acknowledgement remains valid if that turn completes immediately after it.
-    func steer(prompt: String, attachments: [SourceAttachment] = [], selection: ProjectSelectionContext? = nil,
-               selectionModel: ModelSpec? = nil) async throws -> String {
+    func steer(prompt: String, attachments: [SourceAttachment] = [], requestView: ProjectRequestView? = nil,
+               requestViewModel: ModelSpec? = nil) async throws -> String {
         guard let job = activeJob, job.canSteer, let directory = activeWorkspace else {
             throw CodexSteeringError.unavailable
         }
-        try activeBridge?.tools.registerReferenceAssets(selectionModel?.inputAssets ?? [])
+        try activeBridge?.tools.registerReferenceAssets(requestViewModel?.inputAssets ?? [])
+        if let requestView { activeBridge?.tools.registerRequestView(requestView) }
         let vendor = activeVendor
         let request = try await Task.detached(priority: .userInitiated) {
             try Self.makeSteeringRequest(prompt: prompt, attachments: attachments, directory: directory,
-                                         selection: selection, selectionModel: selectionModel, vendor: vendor)
+                                         requestView: requestView, requestViewModel: requestViewModel, vendor: vendor)
         }.value
         guard activeJob === job else { throw CancellationError() }
         return try await job.steer(text: request.text, imagePaths: request.images)
     }
 
     nonisolated private static func makeSteeringRequest(prompt: String, attachments: [SourceAttachment], directory: URL,
-                                                       selection: ProjectSelectionContext?, selectionModel: ModelSpec?,
+                                                       requestView: ProjectRequestView?, requestViewModel: ModelSpec?,
                                                        vendor: AgentVendor = .codex) throws -> (text: String, images: [String]) {
         var request = "ADDITIONAL USER INFORMATION FOR THE CURRENT DESIGN TASK:\n" + prompt
         // Each accepted/rejected steering attempt has immutable local context;
@@ -459,12 +460,11 @@ final class CodexService {
                     : "\nThese images are also supplied as visual inputs in attachment order. Their local snapshots stay available for this turn; image bytes are not embedded in this text. Keep original inputs unchanged."
             }
         }
-        if let selection, !selection.parts.isEmpty || !selection.features.isEmpty {
-            let staged = try CodexFileContext.stageSelection(selection, originModel: selectionModel, current: nil,
-                                                            directory: directory, folder: folder)
+        if let requestView {
+            let staged = try CodexFileContext.stageRequestView(requestView, originModel: requestViewModel, current: nil,
+                                                               directory: directory, folder: folder)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            request += "\n\n" + (try selectionRequest(path: staged.path, partCount: selection.parts.count,
-                featureCount: selection.features.count, originMatchesCurrent: false, encoder: encoder))
+            request += "\n\n" + (try requestViewRequest(requestView, path: staged.path, originMatchesCurrent: false, encoder: encoder))
         }
         guard request.utf8.count <= maximumRequestBytes else {
             throw CodexError.failed("The follow-up is too long to send. Shorten the message or reference a local source file instead of pasting its contents. The follow-up remains queued.")
@@ -472,10 +472,15 @@ final class CodexService {
         return (request, imagePaths)
     }
 
-    nonisolated private static func selectionRequest(path: String, partCount: Int, featureCount: Int,
-                                                     originMatchesCurrent: Bool, encoder: JSONEncoder) throws -> String {
-        var request = "REQUEST SELECTION FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n"
-        request += "Captured request selection: \(partCount) whole parts and \(featureCount) native features. Read this immutable local JSON for the exact selection, stable part identities, compact geometric anchors, originating revision ID, and referenced origin recipe/input files. Contents are not embedded in this prompt.\n"
+    nonisolated private static func requestViewRequest(_ view: ProjectRequestView, path: String,
+                                                       originMatchesCurrent: Bool, encoder: JSONEncoder) throws -> String {
+        var request = "REQUEST VIEW FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n"
+        var shown = view.hasSelection ? "\(view.parts.count) whole parts and \(view.features.count) native features selected" : "nothing selected"
+        if view.printVersion == true { shown += ", in the 3D printing version view" }
+        if view.printLayout == true { shown += ", in the 3D printing layout view" }
+        if view.viewport?.section != nil { shown += ", with a section view" }
+        request += "Captured when the user made this request: request view \(view.id.uuidString) of version \(view.revisionID.uuidString), \(shown). Read this immutable local JSON for the exact view and selection: the shown version and pose, hidden parts, viewport camera, section cut, stable part identities, compact geometric anchors, and referenced origin recipe/input files. Contents are not embedded in this prompt. Pass this request view ID as requestView to lad_screenshot to see what the user saw, or with an artifactID to lad_render to view that artifact the same way.\n"
+        guard view.hasSelection else { return request + "\n" }
         if !originMatchesCurrent {
             request += "The selection originates from a different or unavailable revision, or supplements an in-progress design. Native solid/local feature indices belong only to that originating recipe; never reuse them blindly on the current design or a new candidate. Reconcile stable part IDs and anchors with exact inspection, regenerating the referenced origin recipe only if necessary. If its recipe is unavailable or the target remains ambiguous, ask rather than guess.\n"
         } else {

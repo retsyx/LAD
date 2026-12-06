@@ -2,11 +2,11 @@ import Foundation
 import XCTest
 @testable import LAD
 
-final class ProjectSelectionContextTests: XCTestCase {
+final class ProjectRequestViewTests: XCTestCase {
     func testMixedFeatureSelectionPreservesOrderAndExactOwnersWithoutSelectingWholeParts() throws {
         let mesh = preview()
         let ordered = [feature(.face, solid: 1), feature(.vertex), feature(.edge)]
-        let selection = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: mesh,
+        let selection = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: mesh,
             nodes: hierarchy(), selectedSolids: [], selectedNodeIDs: [], selectedFeatures: ordered + [ordered[0]]))
         XCTAssertTrue(selection.parts.isEmpty, "Partially selected owning parts must not be sent as whole-part selections.")
         XCTAssertEqual(selection.features.map(\.id), ordered)
@@ -22,7 +22,7 @@ final class ProjectSelectionContextTests: XCTestCase {
     }
 
     func testSelectedFoldersExpandToNamedPartsInDeterministicSolidOrder() throws {
-        let selection = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: preview(),
+        let selection = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: preview(),
             nodes: hierarchy(), selectedSolids: [1], selectedNodeIDs: ["case"], selectedFeatures: []))
         XCTAssertEqual(selection.parts.map(\.solidIndex), [0, 1])
         XCTAssertEqual(selection.parts.map(\.partID), ["base", "lid"])
@@ -30,14 +30,14 @@ final class ProjectSelectionContextTests: XCTestCase {
         XCTAssertEqual(selection.parts[0].anchor?.bounds, [0, 0, 0, 4, 4, 4])
         XCTAssertEqual(selection.parts[1].anchor?.volume, 24)
         XCTAssertTrue(selection.features.isEmpty)
-        XCTAssertNil(ProjectSelectionContext.capture(revisionID: UUID(), preview: preview(), nodes: hierarchy(),
-            selectedSolids: [], selectedNodeIDs: [], selectedFeatures: [feature(.vertex, local: 99)]))
+        XCTAssertFalse(ProjectRequestView.capture(revisionID: UUID(), preview: preview(), nodes: hierarchy(),
+            selectedSolids: [], selectedNodeIDs: [], selectedFeatures: [feature(.vertex, local: 99)]).hasSelection)
     }
 
     func testCaptureIsIndependentOfSubsequentGeometryAndHierarchyChanges() throws {
         var mesh = preview()
         var nodes = hierarchy()
-        let selection = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: mesh,
+        let selection = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: mesh,
             nodes: nodes, selectedSolids: [0], selectedNodeIDs: [], selectedFeatures: [feature(.vertex)]))
         mesh.topology?.vertices[0].position = [100, 100, 100]
         mesh.topology?.parts[0].bounds = [100, 100, 100, 200, 200, 200]
@@ -50,7 +50,7 @@ final class ProjectSelectionContextTests: XCTestCase {
     }
 
     func testNamedPartSelectionSurvivesWhileNativeGeometryIsStillLoading() throws {
-        let selection = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: nil,
+        let selection = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: nil,
             nodes: hierarchy(), selectedSolids: [], selectedNodeIDs: ["case"], selectedFeatures: [feature(.vertex)]))
         XCTAssertEqual(selection.parts.map(\.solidIndex), [0, 1])
         XCTAssertEqual(selection.parts.map(\.partID), ["base", "lid"])
@@ -61,16 +61,16 @@ final class ProjectSelectionContextTests: XCTestCase {
     }
 
     func testChatAndQueuedSelectionsRoundTripAsIntentWithoutDerivedGeometryAssets() throws {
-        let captured = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: preview(),
+        let captured = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: preview(),
             nodes: hierarchy(), selectedSolids: [1], selectedNodeIDs: [], selectedFeatures: [feature(.vertex), feature(.edge)]))
-        let user = ChatMessage(role: "user", content: "Round this selected edge", selection: captured)
-        let queue = ProjectQueuedRequest(content: "Move the selected lid", selection: captured)
+        let user = ChatMessage(role: "user", content: "Round this selected edge", requestView: captured)
+        let queue = ProjectQueuedRequest(content: "Move the selected lid", requestView: captured)
         let project = LADProject(messages: [user], revisions: [], selectedRevisionID: nil, queuedRequests: [queue])
         let bytes = try ProjectStore.encode(project)
         let restored = try ProjectStore.decode(bytes)
         XCTAssertEqual(restored.messages, [user])
         XCTAssertEqual(restored.queuedRequests, [queue])
-        XCTAssertEqual(restored.messages[0].selection?.revisionID, captured.revisionID,
+        XCTAssertEqual(restored.messages[0].requestView?.revisionID, captured.revisionID,
                        "Save New may preserve a prompt whose originating revision is outside the copied history.")
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
         XCTAssertTrue(try XCTUnwrap(manifest["assets"] as? [String: String]).isEmpty,
@@ -82,7 +82,7 @@ final class ProjectSelectionContextTests: XCTestCase {
     }
 
     func testInvalidSelectionsCannotEnterAProjectArchive() throws {
-        let original = try XCTUnwrap(ProjectSelectionContext.capture(revisionID: UUID(), preview: preview(),
+        let original = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: preview(),
             nodes: hierarchy(), selectedSolids: [0], selectedNodeIDs: [], selectedFeatures: [feature(.vertex)]))
         var invalid = original
         invalid.parts[0].solidIndex = -1
@@ -99,9 +99,9 @@ final class ProjectSelectionContextTests: XCTestCase {
         invalid = original
         invalid.parts[0].anchor?.bounds = [4, 0, 0, 0, 1, 1]
         XCTAssertThrowsError(try invalid.validate())
-        let message = ChatMessage(role: "assistant", content: "Done", selection: original)
+        let message = ChatMessage(role: "assistant", content: "Done", requestView: original)
         XCTAssertThrowsError(try ProjectStore.encode(LADProject(messages: [message], revisions: [], selectedRevisionID: nil)))
-        let queue = ProjectQueuedRequest(content: "Apply the change", selection: invalid)
+        let queue = ProjectQueuedRequest(content: "Apply the change", requestView: invalid)
         XCTAssertThrowsError(try ProjectStore.encode(LADProject(messages: [], revisions: [], selectedRevisionID: nil, queuedRequests: [queue])))
     }
 

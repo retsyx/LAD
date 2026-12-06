@@ -3,24 +3,16 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
-/// A viewport's exact image and capture facts at one moment. The facts hold
-/// only JSON values.
-struct CADAgentViewCapture: @unchecked Sendable {
-    let png: Data
-    let metadata: [String: Any]
-    let date: Date
-}
-
 /// Agent images use the same prepared geometry, camera convention, materials
 /// and lights as LAD's viewer, without capturing the desktop or moving its view.
 @MainActor
 enum CADAgentRenderer {
-    static let maximumDimension = 2_048
+    nonisolated static let maximumDimension = 2_048
     /// The image sides lad_render accepts.
-    static let renderDimensions = 256...maximumDimension
+    nonisolated static let renderDimensions = 256...maximumDimension
 
     /// The lad_render image size nearest a view's pixel size at its aspect ratio.
-    static func renderSize(width: Double, height: Double) -> (width: Int, height: Int) {
+    nonisolated static func renderSize(width: Double, height: Double) -> (width: Int, height: Int) {
         let longest = max(width, height, 1), shortest = max(min(width, height), 1)
         var scale = min(1, Double(maximumDimension) / longest)
         if shortest * scale < Double(renderDimensions.lowerBound) {
@@ -58,7 +50,9 @@ enum CADAgentRenderer {
                                    projection: ViewportProjectionMode = .isometric,
                                    display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
                                    solidColors: [Int: PartColor] = [:], width: Int = 1_024, height: Int = 768,
-                                   camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil) async throws
+                                   camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil,
+                                   grid: Bool = false, selectedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
+                                   fitsVisibleParts: Bool = true) async throws
         -> (png: Data, metadata: [String: Any]) {
         try validateDimensions(width: width, height: height)
         try camera.validate()
@@ -73,15 +67,16 @@ enum CADAgentRenderer {
         var fittingPreview = preview
         // An isolated component should fill its image rather than remaining
         // tiny inside the complete assembly's bounds. CAD coordinates stay put.
-        if !hiddenSolids.isEmpty, let parts = preview.topology?.parts {
+        if fitsVisibleParts, !hiddenSolids.isEmpty, let parts = preview.topology?.parts {
             let visible = parts.filter { !hiddenSolids.contains($0.solidIndex) && $0.bounds.count == 6 }
             if !visible.isEmpty {
                 fittingPreview.bounds = (0..<3).map { axis in visible.map { $0.bounds[axis] }.min()! }
                     + (0..<3).map { axis in visible.map { $0.bounds[axis + 3] }.max()! }
             }
         }
-        surface.update(mesh: fittingPreview, mode: display, grid: false, command: nil,
-                       selectedSolids: [], hiddenSolids: hiddenSolids, projection: projection, solidColors: solidColors,
+        surface.update(mesh: fittingPreview, mode: display, grid: grid, command: nil,
+                       selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projection, solidColors: solidColors,
+                       selectedFeatures: selectedFeatures,
                        solidTransforms: preview.assemblyPose?.solidTransforms ?? [:])
         try await waitForPreparation(surface)
         guard surface.hasRenderableGeometry else { throw LADError.message("The design has no renderable geometry.") }
@@ -90,17 +85,6 @@ enum CADAgentRenderer {
         if let sectionPlane { surface.configureAgentSection(sectionPlane) }
         try await waitForPreparation(surface)
         return try await snapshotWithMetadata(of: surface, width: width, height: height)
-    }
-
-    /// Captures the viewport as the user sees it now, for a later
-    /// lad_screenshot. Waiting for its display resources and encoding the
-    /// image happen in the task.
-    static func capture(view: CADSceneView) -> Task<CADAgentViewCapture, Error> {
-        let date = Date()
-        return Task { @MainActor in
-            let captured = try await captureWithMetadata(view: view)
-            return CADAgentViewCapture(png: captured.png, metadata: captured.metadata, date: date)
-        }
     }
 
     static func capturePNG(view: CADSceneView) async throws -> Data {

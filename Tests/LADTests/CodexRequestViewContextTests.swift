@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import LAD
 
-final class CodexSelectionContextTests: XCTestCase {
+final class CodexRequestViewContextTests: XCTestCase {
     @MainActor
     func testRequestReferencesImmutableSelectionAndOlderOriginRecipeWithoutEmbeddingContents() async throws {
         let selection = target()
@@ -11,11 +11,11 @@ final class CodexSelectionContextTests: XCTestCase {
         defer { fixture.remove() }
         _ = try await CodexService().generate(prompt: "Round the selected edge", current: .bracket, history: [],
             executable: fixture.executable.path, model: "", onProgress: { _ in },
-            selection: selection, selectionModel: origin)
+            requestView: selection, requestViewModel: origin)
         let request = try text(try fixture.turnRequest())
-        let path = try reference("REQUEST SELECTION FILE:", in: request)
-        let file = try JSONDecoder().decode(CodexSelectionFile.self, from: fixture.capturedData(at: path))
-        XCTAssertEqual(file.selection, selection)
+        let path = try reference("REQUEST VIEW FILE:", in: request)
+        let file = try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
+        XCTAssertEqual(file.requestView, selection)
         XCTAssertEqual(file.originRecipeStatus, "available")
         XCTAssertFalse(file.originMatchesCurrent)
         XCTAssertTrue(request.contains("1 whole parts and 1 native features"))
@@ -47,23 +47,23 @@ final class CodexSelectionContextTests: XCTestCase {
         let origin = originModel()
         let revision = ProjectRevision(model: origin)
         let selection = target(revisionID: revision.id)
-        let messages = [ChatMessage(role: "user", content: "First target", selection: selection),
-                        ChatMessage(role: "user", content: "Use that target again", selection: selection)]
+        let messages = [ChatMessage(role: "user", content: "First target", requestView: selection),
+                        ChatMessage(role: "user", content: "Use that target again", requestView: selection)]
         let project = LADProject(messages: messages, revisions: [revision], selectedRevisionID: revision.id)
         let reopened = try ProjectStore.decode(ProjectStore.encode(project))
         let files = try CodexFileContext.prepare(current: .bracket, history: reopened.messages, attachments: [], directory: root,
-            selectionModelsByRevision: Dictionary(uniqueKeysWithValues: reopened.revisions.map { ($0.id, $0.model) }))
-        let manifest = try JSONDecoder().decode([CodexSelectionHistoryReference].self,
-            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.selectionManifestPath))))
+            revisionModels: Dictionary(uniqueKeysWithValues: reopened.revisions.map { ($0.id, $0.model) }))
+        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
         XCTAssertEqual(manifest.map(\.messageID), messages.map(\.id))
         XCTAssertEqual(manifest.map(\.revisionID), [revision.id, revision.id])
         let staged = try manifest.map {
-            try JSONDecoder().decode(CodexSelectionFile.self, from: Data(contentsOf: URL(fileURLWithPath: $0.selectionPath)))
+            try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: $0.requestViewPath)))
         }
-        XCTAssertEqual(staged.map(\.selection), [selection, selection])
+        XCTAssertEqual(staged.map(\.requestView), [selection, selection])
         XCTAssertEqual(Set(staged.compactMap { $0.originModel?.readPath }).count, 1,
                        "One revision's complete recipe is staged once even when several messages select it.")
-        let assetsFolder = root.appendingPathComponent("context/selection-assets")
+        let assetsFolder = root.appendingPathComponent("context/origin-assets")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: assetsFolder.path).count, 2)
         let recipeURL = URL(fileURLWithPath: try XCTUnwrap(staged[0].originModel?.readPath))
         XCTAssertEqual(try JSONDecoder().decode(ModelSpec.self, from: Data(contentsOf: recipeURL)).script, origin.script)
@@ -75,13 +75,13 @@ final class CodexSelectionContextTests: XCTestCase {
         let root = try temporary()
         defer { try? FileManager.default.removeItem(at: root) }
         let selection = target()
-        let message = ChatMessage(role: "user", content: "That selected face", selection: selection)
+        let message = ChatMessage(role: "user", content: "That selected face", requestView: selection)
         let files = try CodexFileContext.prepare(current: .bracket, history: [message], attachments: [], directory: root)
-        let manifest = try JSONDecoder().decode([CodexSelectionHistoryReference].self,
-            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.selectionManifestPath))))
-        let file = try JSONDecoder().decode(CodexSelectionFile.self,
-            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(manifest.first?.selectionPath))))
-        XCTAssertEqual(file.selection, selection)
+        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
+        let file = try JSONDecoder().decode(CodexRequestViewFile.self,
+            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(manifest.first?.requestViewPath))))
+        XCTAssertEqual(file.requestView, selection)
         XCTAssertNil(file.originModel)
         XCTAssertEqual(file.originRecipeStatus, "unavailable")
         XCTAssertNil(file.originGeometryInputsManifestPath)
@@ -104,8 +104,8 @@ final class CodexSelectionContextTests: XCTestCase {
         second.features[0].id.localIndex = 8
         second.features[0].anchor?.center = [8, 9, 10]
         let turn = try XCTUnwrap(service.currentTurnID)
-        let firstAccepted = try await service.steer(prompt: "This edge", selection: first, selectionModel: originModel())
-        let secondAccepted = try await service.steer(prompt: "Also this face", selection: second, selectionModel: .bracket)
+        let firstAccepted = try await service.steer(prompt: "This edge", requestView: first, requestViewModel: originModel())
+        let secondAccepted = try await service.steer(prompt: "Also this face", requestView: second, requestViewModel: .bracket)
         XCTAssertEqual(firstAccepted, turn)
         XCTAssertEqual(secondAccepted, turn)
         _ = try await generation.value
@@ -116,10 +116,10 @@ final class CodexSelectionContextTests: XCTestCase {
             let params = try XCTUnwrap(call["params"] as? [String: Any])
             XCTAssertEqual(params["expectedTurnId"] as? String, turn)
             let request = try text(params)
-            let path = try reference("REQUEST SELECTION FILE:", in: request)
+            let path = try reference("REQUEST VIEW FILE:", in: request)
             paths.append(path)
-            let file = try JSONDecoder().decode(CodexSelectionFile.self, from: fixture.capturedData(at: path))
-            XCTAssertEqual(file.selection, expected)
+            let file = try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
+            XCTAssertEqual(file.requestView, expected)
             XCTAssertFalse(file.originMatchesCurrent)
             XCTAssertFalse(request.contains("SELECTION_NAME_STAYS_LOCAL"))
             XCTAssertFalse(request.contains("ORIGIN_PROGRAM_STAYS_LOCAL"))
@@ -132,22 +132,26 @@ final class CodexSelectionContextTests: XCTestCase {
     }
 
     @MainActor
-    func testEmptySelectionDoesNotCreateASelectionReferenceOrChangeTurnInputKinds() async throws {
+    func testRequestWithoutSelectionStagesItsViewWithoutChangingTurnInputKinds() async throws {
         let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
         defer { fixture.remove() }
-        let empty = ProjectSelectionContext(revisionID: UUID(), parts: [], features: [])
+        let empty = ProjectRequestView(revisionID: UUID(), parts: [], features: [])
         _ = try await CodexService().generate(prompt: "Create a block", current: nil, history: [],
-            executable: fixture.executable.path, model: "", onProgress: { _ in }, selection: empty, selectionModel: .bracket)
+            executable: fixture.executable.path, model: "", onProgress: { _ in }, requestView: empty, requestViewModel: .bracket)
         let params = try fixture.turnRequest()
         let request = try text(params)
-        XCTAssertFalse(request.contains("REQUEST SELECTION FILE:\n"))
-        XCTAssertFalse(request.contains("SAVED SELECTION REFERENCE MANIFEST FILE:\n"))
+        let path = try reference("REQUEST VIEW FILE:", in: request)
+        XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, empty)
+        XCTAssertTrue(request.contains("request view \(empty.id.uuidString)"))
+        XCTAssertTrue(request.contains("nothing selected"))
+        XCTAssertFalse(request.contains("never reuse them blindly"))
+        XCTAssertFalse(request.contains("SAVED REQUEST VIEW MANIFEST FILE:\n"))
         let inputs = try XCTUnwrap(params["input"] as? [[String: Any]])
         XCTAssertEqual(inputs.compactMap { $0["type"] as? String }, ["text"])
     }
 
-    private func target(revisionID: UUID = UUID()) -> ProjectSelectionContext {
-        ProjectSelectionContext(revisionID: revisionID, capturedAt: Date(timeIntervalSinceReferenceDate: 123),
+    private func target(revisionID: UUID = UUID()) -> ProjectRequestView {
+        ProjectRequestView(revisionID: revisionID, capturedAt: Date(timeIntervalSinceReferenceDate: 123),
             parts: [ProjectSelectedPart(partID: "case-lid", name: "SELECTION_NAME_STAYS_LOCAL", path: ["Case", "Lid"], solidIndex: 0)],
             features: [ProjectSelectedFeature(id: CADFeatureID(kind: .edge, solidIndex: 0, localIndex: 4),
                 partID: "case-lid", partName: "SELECTION_NAME_STAYS_LOCAL", partPath: ["Case", "Lid"],

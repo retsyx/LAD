@@ -307,7 +307,6 @@ private struct WorkspaceViewer: View {
                         colorEditedSolids: state.partColorEditorSolids,
                         selectedFeatures: state.selectedFeatures,
                         solidTransforms: state.displayedSolidTransforms, cameraKey: state.viewportCameraKey,
-                        captureContext: state.viewportCaptureContext,
                         sectionEnabled: sectionControl.isEnabled, canSection: canSection,
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },
@@ -651,7 +650,7 @@ private struct RequestRevisionButton: View {
     var body: some View {
         if state.canShowRequestRevision(message), let id = message.requestRevisionID {
             let name = state.revisionName(for: id)
-            let hasSelection = message.selection?.revisionID == id
+            let hasSelection = message.requestView.map { $0.hasSelection && $0.revisionID == id } ?? false
             Button { state.showRequestRevision(messageID: message.id) } label: {
                 HStack(spacing: 3) {
                     if hasSelection { Image(systemName: "scope").font(.system(size: 8, weight: .semibold)) }

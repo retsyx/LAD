@@ -158,8 +158,6 @@ final class CADAgentCameraTests: XCTestCase {
                 XCTAssertEqual(actual.orthographicScale, expected.orthographicScale, accuracy: 1e-9)
             }
         }
-        let arguments = CADAgentCamera.reproducing(rigs[1]).renderArguments
-        XCTAssertEqual(Set(arguments.keys), ["cameraPosition", "cameraTarget", "rollDegrees"])
     }
 
     private func resolve(_ camera: CADAgentCamera, view: String = "isometric", orthographic: Bool = false) throws -> CADAgentCameraPose {

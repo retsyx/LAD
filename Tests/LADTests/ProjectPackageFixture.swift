@@ -33,7 +33,7 @@ enum ProjectPackageFixture {
         let image = SourceAttachment(id: id(2), name: "sketch.png", path: "/missing/sketch.png", content: "",
                                      sha256: digest(png), imageData: png)
         let first = id(10), second = id(11)
-        let selection = ProjectSelectionContext(revisionID: first, capturedAt: date(100.1), parts: [
+        let selection = ProjectRequestView(id: id(50), revisionID: first, capturedAt: date(100.1), parts: [
             ProjectSelectedPart(partID: "base", name: "Base", path: ["Bracket", "Base"], solidIndex: 0,
                                 anchor: ProjectSelectionAnchor(center: [0.1, -0.0, 2.5e-7], volume: 1234.5678,
                                                                bounds: [-40, -25, 0, 40, 25, 6.000000000000001]))
@@ -52,7 +52,7 @@ enum ProjectPackageFixture {
             ChatMessage(id: id(21), role: "assistant", content: "Checking the runtime.", date: date(5.5), phase: "commentary"),
             ChatMessage(id: id(22), role: "assistant", content: "Bracket ready.", date: date(60.25), phase: "final_answer"),
             ChatMessage(id: id(23), role: "user", content: "Make the base thicker ✓", date: date(120.7),
-                        attachments: [image], selection: selection),
+                        attachments: [image], requestView: selection),
             ChatMessage(id: id(24), role: "assistant", content: "Thicker base ready.", date: date(180.9), phase: "final_answer")
         ]
         let parts = [PartNode(id: "bracket", name: "Bracket", solidIndices: [], children: [
@@ -105,7 +105,7 @@ enum ProjectPackageFixture {
                           taskAudits: [codex, external],
                           queuedRequests: [
                             ProjectQueuedRequest(id: id(40), content: "Add fillets", date: date(200.01), attachments: [source],
-                                                 codexSettings: settings, selection: selection),
+                                                 codexSettings: settings, requestView: selection),
                             ProjectQueuedRequest(id: id(41), content: "Then color it", date: date(200.02), attachments: [])
                           ],
                           draftPrompt: "Draft with -0", draftAttachments: [image], queuePaused: true,

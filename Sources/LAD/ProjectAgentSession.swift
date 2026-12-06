@@ -54,7 +54,7 @@ final class ProjectAgentSession {
     init(id: UUID = UUID(), python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
          partColors: [String: PartColor] = [:], materials: CADPartMaterialContext = CADPartMaterialContext(),
-         viewport: CADSceneView? = nil,
+         viewport: CADSceneView? = nil, liveView: (@MainActor () -> ProjectRequestView?)? = nil,
          permissionWindow: NSWindow? = nil, hiddenSolids: Set<Int> = [],
          solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in }) throws {
@@ -67,7 +67,7 @@ final class ProjectAgentSession {
             workspace = try CADAgentWorkspace(directory: folder)
             workspaceURL = workspace.root
             tools = try CADAgentTools(directory: folder, python: python, threads: max(1, threads),
-                current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), viewport: viewport,
+                current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), viewport: viewport, liveView: liveView,
                 hiddenSolids: hiddenSolids, solidColors: solidColors, versions: versions,
                 partLayout: partLayout, partColors: partColors, materials: materials, permissionWindow: permissionWindow)
         } catch {

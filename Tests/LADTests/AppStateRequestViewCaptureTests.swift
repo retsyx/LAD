@@ -1,10 +1,11 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import LAD
 
-final class AppStateViewportCaptureContextTests: XCTestCase {
+final class AppStateRequestViewCaptureTests: XCTestCase {
     @MainActor
-    func testContextDescribesTheDisplayedVersionPoseAndPrintingViews() throws {
+    func testRecordDescribesTheDisplayedVersionPoseViewportAndPrintingViews() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-capture-context-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -28,18 +29,46 @@ final class AppStateViewportCaptureContextTests: XCTestCase {
         state.selectedRevisionID = revision.id
         XCTAssertTrue(state.loadStoredRevision())
 
-        XCTAssertEqual(state.viewportCaptureContext,
-                       ViewportCaptureContext(revisionID: revision.id, jointPositions: ["slide": 2]))
+        state.hideParts([1])
+        var view = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertEqual(view.revisionID, revision.id)
+        XCTAssertEqual(view.jointPositions, ["slide": 2])
+        XCTAssertNil(view.printVersion)
+        XCTAssertNil(view.printLayout)
+        XCTAssertEqual(view.hiddenSolids, [1])
+        XCTAssertEqual(view.hiddenPartIDs, ["arm"])
+        XCTAssertFalse(view.hasSelection)
+        XCTAssertNil(view.viewport, "No viewport showed the design.")
+        XCTAssertNoThrow(try view.validate())
+
+        // The viewport supplies its camera, size, display and drawn section.
+        let viewport = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        viewport.update(mesh: state.displayedMesh, mode: .shaded, grid: true, command: ViewportCommand(.top),
+                        selectedSolids: [], hiddenSolids: state.hiddenSolids, projection: .isometric, sectionEnabled: true)
+        while viewport.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
+        state.viewportView = viewport
+        view = try XCTUnwrap(state.capturedRequestView())
+        let recorded = try XCTUnwrap(view.viewport)
+        XCTAssertEqual([recorded.width, recorded.height, recorded.scale], [400, 300, 1])
+        XCTAssertEqual(recorded.display, .shaded)
+        XCTAssertTrue(recorded.grid)
+        XCTAssertTrue(recorded.orthographic)
+        let section = try XCTUnwrap(recorded.section?.plane)
+        XCTAssertEqual(section, viewport.sectionPlane)
+        XCTAssertNoThrow(try view.validate())
 
         // The printing version shows the parts as built.
         state.printVersionView = true
         XCTAssertNotNil(state.displayedMesh)
-        XCTAssertEqual(state.viewportCaptureContext, ViewportCaptureContext(revisionID: revision.id, printVersion: true))
+        view = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertEqual(view.printVersion, true)
+        XCTAssertNil(view.jointPositions)
 
         // Nothing is displayed while the layout is prepared.
         state.printLayoutView = true
         XCTAssertNil(state.displayedMesh)
-        XCTAssertEqual(state.viewportCaptureContext, ViewportCaptureContext(printVersion: true, printLayout: true))
+        view = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertEqual(view.printLayout, true)
         state.printLayoutView = false
     }
 }

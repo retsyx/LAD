@@ -102,7 +102,7 @@ final class ProjectPackageFormatTests: XCTestCase {
             XCTAssertEqual(try ProjectStore.projectID(at: url), expected.projectID)
             let opened = try ProjectStore.read(from: url)
             try assertSameHistory(opened, expected)
-            let normal = try XCTUnwrap(opened.messages[3].selection?.features[0].anchor?.normal)
+            let normal = try XCTUnwrap(opened.messages[3].requestView?.features[0].anchor?.normal)
             XCTAssertEqual(normal.map(\.sign), [.minus, .minus, .minus])
             XCTAssertEqual(opened.revisions[1].jointPositions?["hinge"]?.sign, .minus)
             XCTAssertEqual(opened.thumbnailData, ProjectPackageFixture.png, "The saved thumbnail still matches its presentation")
@@ -185,14 +185,14 @@ final class ProjectPackageFormatTests: XCTestCase {
         var project = ProjectPackageFixture.project()
         let tiny = Double.leastNonzeroMagnitude, huge = Double.greatestFiniteMagnitude
         project.partsPaneFraction = -0.0
-        project.messages[3].selection?.features[0].anchor = ProjectSelectionAnchor(
+        project.messages[3].requestView?.features[0].anchor = ProjectSelectionAnchor(
             geometryType: "plane", center: [-0.0, tiny, -1e-300], normal: [0.1, -0.0, 1_000_000.1],
             radius: -0.0, area: huge, volume: tiny)
         project.revisions[1].jointPositions = ["hinge": -0.0, "slider": -1e9, "rail": -tiny]
         project.revisions[1].partColors = ["base": PartColor(red: -0.0, green: tiny, blue: 0.1)]
         project.taskAudits![0].events[0].durationSeconds = tiny
         project.taskAudits![0].events[1].durationSeconds = huge
-        project.queuedRequests![0].selection?.jointPositions = ["hinge": -0.0, "rail": 1e-308]
+        project.queuedRequests![0].requestView?.jointPositions = ["hinge": -0.0, "rail": 1e-308]
         let url = folder.appendingPathComponent("Numbers.lad", isDirectory: true)
         try ProjectPackage.write(project, to: url)
         XCTAssertTrue(String(decoding: try ProjectStore.readArchive(from: url), as: UTF8.self).contains("\"partsPaneFraction\":-0"))
@@ -203,7 +203,7 @@ final class ProjectPackageFormatTests: XCTestCase {
         let restored = try ProjectStore.read(from: url)
         try assertSameHistory(restored, project)
         XCTAssertEqual(restored.partsPaneFraction.sign, .minus)
-        let anchor = try XCTUnwrap(restored.messages[3].selection?.features[0].anchor)
+        let anchor = try XCTUnwrap(restored.messages[3].requestView?.features[0].anchor)
         XCTAssertEqual(anchor.center?.map(\.bitPattern), [(-0.0).bitPattern, tiny.bitPattern, (-1e-300).bitPattern])
         XCTAssertEqual(anchor.normal?.map(\.bitPattern), [(0.1).bitPattern, (-0.0).bitPattern, (1_000_000.1).bitPattern])
         XCTAssertEqual(anchor.radius?.bitPattern, (-0.0).bitPattern)
@@ -214,7 +214,7 @@ final class ProjectPackageFormatTests: XCTestCase {
         XCTAssertEqual(restored.revisions[1].partColors?["base"]?.red.sign, .minus)
         XCTAssertEqual(restored.taskAudits?[0].events[0].durationSeconds, tiny)
         XCTAssertEqual(restored.taskAudits?[0].events[1].durationSeconds, huge)
-        XCTAssertEqual(restored.queuedRequests?[0].selection?.jointPositions?["hinge"]?.sign, .minus)
-        XCTAssertEqual(restored.queuedRequests?[0].selection?.jointPositions?["rail"], 1e-308)
+        XCTAssertEqual(restored.queuedRequests?[0].requestView?.jointPositions?["hinge"]?.sign, .minus)
+        XCTAssertEqual(restored.queuedRequests?[0].requestView?.jointPositions?["rail"], 1e-308)
     }
 }

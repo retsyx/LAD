@@ -4,7 +4,7 @@ import XCTest
 @testable import LAD
 
 /// lad_screenshot shows the viewport when the user made the request, not when
-/// the agent asks for it.
+/// the agent asks for it, from the request view saved with the request.
 final class AppStateRequestScreenshotTests: XCTestCase {
     @MainActor
     func testScreenshotsShowTheViewWhenEachRequestWasMadeIncludingAQueuedRequest() async throws {
@@ -12,7 +12,7 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let encoded = try JSONSerialization.data(withJSONObject: ["directory": directory.path]).base64EncodedString()
-        // Each turn waits for its go signal, then asks for the screenshot.
+        // Each turn waits for its go signal, then asks for its request view's screenshot.
         let codex = try FakeCodex(body: """
         python3 - <<'PY'
         import base64, json, pathlib, time, uuid
@@ -27,7 +27,8 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         identity=str(uuid.uuid4())
         control=pathlib.Path('.lad-tools')
         pending=control/'requests'/f'{identity}.tmp'
-        pending.write_text(json.dumps({'id':identity,'name':'lad_screenshot','arguments':{}}))
+        view=json.loads(pathlib.Path('context/request-view.json').read_text())['requestView']['id']
+        pending.write_text(json.dumps({'id':identity,'name':'lad_screenshot','arguments':{'requestView':view}}))
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+20
@@ -56,8 +57,9 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         state.viewportView = view
         func show(hiding hidden: Set<Int>) async throws {
+            state.setHiddenSolids(hidden)
             view.update(mesh: state.displayedMesh, mode: .shaded, grid: false, command: nil, selectedSolids: [],
-                        hiddenSolids: hidden, captureContext: state.viewportCaptureContext)
+                        hiddenSolids: state.hiddenSolids)
             while view.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
         }
         func wait(_ reason: String, until done: () -> Bool) async throws {
@@ -70,12 +72,10 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         try await show(hiding: [])
         state.prompt = "Look at the design"
         state.submit()
-        try await Task.sleep(for: .milliseconds(100))
         try await show(hiding: [1])
         state.prompt = "Look at it again"
         state.submit()
         XCTAssertEqual(state.queuedRequests.count, 1)
-        try await Task.sleep(for: .milliseconds(100))
         try await show(hiding: [0])
         try Data().write(to: directory.appendingPathComponent("go-1"))
         // A message reply pauses the queue until the user resumes it.
@@ -88,20 +88,27 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         try await wait("The queued request did not finish.") { !state.isWorking && state.queuedRequests.isEmpty }
 
         XCTAssertEqual(state.taskAudits.map(\.status), ["completed", "completed"])
-        let hidden = try state.taskAudits.map { audit -> [Int] in
+        let requests = state.messages.filter { $0.role == "user" }
+        let views = try requests.map { try XCTUnwrap($0.requestView) }
+        XCTAssertEqual(views.map { $0.hiddenSolids ?? [] }, [[], [1]])
+        let hidden = try zip(state.taskAudits, views).map { audit, view -> [Int] in
             let event = try XCTUnwrap(audit.events.first { $0.title == "lad_screenshot" })
             XCTAssertNotNil(event.imageData)
             let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(XCTUnwrap(event.output).utf8)) as? [String: Any])
             let text = try XCTUnwrap((output["content"] as? [[String: Any]])?.first?["text"] as? String)
             let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-            XCTAssertEqual(metadata["source"] as? String, "LAD viewport when the user made this request")
-            XCTAssertNotNil(metadata["capturedAt"] as? String)
-            XCTAssertEqual(metadata["revisionID"] as? String, revision.id.uuidString)
+            XCTAssertEqual(metadata["source"] as? String, "The user's viewport when the request was made")
             XCTAssertEqual(metadata["artifactID"] as? String, "current")
+            let report = try XCTUnwrap(metadata["requestView"] as? [String: Any])
+            XCTAssertEqual(report["id"] as? String, view.id.uuidString)
+            XCTAssertEqual(report["revisionID"] as? String, revision.id.uuidString)
             return try XCTUnwrap(metadata["hiddenSolidIndices"] as? [Int])
         }
         XCTAssertEqual(hidden, [[], [1]], "Each screenshot shows the view when its request was made.")
         await state.prepareToQuit()
+        let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
+        XCTAssertEqual(saved.messages.filter { $0.role == "user" }.map(\.requestView), views,
+                       "Each request's view is saved with it in the design file.")
     }
 
     private func twoBoxes(_ directory: URL) -> PreviewMesh {

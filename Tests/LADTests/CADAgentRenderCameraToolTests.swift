@@ -125,65 +125,6 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
     }
 
     @MainActor
-    func testScreenshotRenderArgumentsReproduceTheLiveViewThroughRender() async throws {
-        let root = try directory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let preview = twoBoxes()
-        let revision = ProjectRevision(model: .bracket, preview: preview)
-        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1,
-            current: .bracket, currentPreview: preview, engine: EngineService(), viewport: view,
-            versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id))
-        let plane = try XCTUnwrap(CADSectionPlane(point: SIMD3(0, 0.5, 0), normal: SIMD3(0, 1, 0),
-                                                  cameraRight: SIMD3(1, 0, 0)))
-        for projection in [ViewportProjectionMode.perspective, .isometric] {
-            view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [1],
-                        projection: projection, captureContext: ViewportCaptureContext(revisionID: revision.id),
-                        sectionEnabled: true)
-            while view.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
-            try view.configureAgentView(named: "front", camera: CADAgentCamera(rollDegrees: 31, position: [9, -14, 7],
-                                                                               target: [0.5, 0, 0]))
-            view.configureAgentSection(plane)
-            let screenshot = try await tools.handle(name: "lad_screenshot", arguments: [:])
-            XCTAssertEqual(screenshot.metadata["artifactID"] as? String, "current")
-            XCTAssertEqual(screenshot.metadata["revisionID"] as? String, revision.id.uuidString)
-            var arguments = try XCTUnwrap(screenshot.metadata["renderArguments"] as? [String: Any])
-            XCTAssertEqual(arguments["solidIndices"] as? [Int], [0])
-            XCTAssertEqual(arguments["width"] as? Int, 400)
-            XCTAssertEqual(arguments["height"] as? Int, 300)
-            arguments["artifactID"] = "current"
-            // The agent reads them as JSON.
-            let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: arguments))
-                as? [String: Any])
-            let render = try await tools.handle(name: "lad_render", arguments: sent)
-            let live = try XCTUnwrap(screenshot.metadata["cameraTransform"] as? [Double])
-            let rendered = try XCTUnwrap(render.metadata["cameraTransform"] as? [Double])
-            for index in 0..<16 { XCTAssertEqual(rendered[index], live[index], accuracy: 1e-5, projection.rawValue) }
-            XCTAssertEqual(try XCTUnwrap(render.metadata["orthographicScale"] as? Double),
-                           try XCTUnwrap(screenshot.metadata["orthographicScale"] as? Double), accuracy: 1e-5)
-            XCTAssertEqual(render.metadata["usesOrthographicProjection"] as? Bool, projection == .isometric)
-            let liveImage = try XCTUnwrap(screenshot.image?.data)
-            let reproduced = try difference(liveImage, try XCTUnwrap(render.image?.data))
-            var whole = sent
-            whole.removeValue(forKey: "solidIndices")
-            whole.removeValue(forKey: "sectionPlane")
-            let wholeRender = try await tools.handle(name: "lad_render", arguments: whole)
-            let unlike = try difference(liveImage, try XCTUnwrap(wholeRender.image?.data))
-            XCTAssertLessThan(reproduced, unlike / 10, "The render must reproduce the live view, \(projection).")
-        }
-
-        // Another version, or the printing version, is not the current artifact.
-        for context in [ViewportCaptureContext(revisionID: UUID()),
-                        ViewportCaptureContext(revisionID: revision.id, printVersion: true)] {
-            view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
-                        captureContext: context)
-            let screenshot = try await tools.handle(name: "lad_screenshot", arguments: [:])
-            XCTAssertNil(screenshot.metadata["artifactID"])
-            XCTAssertNotNil(screenshot.metadata["renderArguments"])
-        }
-    }
-
-    @MainActor
     func testAsBuiltRenderKeepsPartsWhereTheProgramBuiltThem() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -220,30 +161,188 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
     }
 
     @MainActor
-    func testRequestScreenshotKeepsTheViewWhenTheRequestWasMade() async throws {
-        let preview = twoBoxes()
-        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-        view.update(mesh: preview, mode: .shaded, grid: false, command: ViewportCommand(.front), selectedSolids: [],
-                    hiddenSolids: [1], captureContext: ViewportCaptureContext())
-        while view.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
-        let capture = CADAgentRenderer.capture(view: view)
-        let request = try await capture.value
-        view.update(mesh: preview, mode: .edges, grid: true, command: ViewportCommand(.top), selectedSolids: [],
-                    hiddenSolids: [], captureContext: ViewportCaptureContext())
-        for (source, expected) in [(CADAgentScreenshotSource.request(capture), "LAD viewport when the user made this request"),
-                                   (.request(nil), "LAD offscreen fallback; no viewport was captured when the user made this request")] {
+    func testRequestViewScreenshotAndRenderReproduceTheUsersView() async throws {
+        let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+        var preview = twoBoxes()
+        preview.parts = parts
+        let revision = ProjectRevision(model: .bracket, preview: preview, parts: parts)
+        let live = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let plane = try XCTUnwrap(CADSectionPlane(point: SIMD3(0, 0.5, 0), normal: SIMD3(0, 1, 0), cameraRight: SIMD3(1, 0, 0)))
+        for projection in [ViewportProjectionMode.perspective, .isometric] {
             let root = try directory()
             defer { try? FileManager.default.removeItem(at: root) }
+            live.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [0], hiddenSolids: [1],
+                        projection: projection, sectionEnabled: true)
+            while live.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
+            try live.configureAgentView(named: "front", camera: CADAgentCamera(rollDegrees: 31, position: [9, -14, 7],
+                                                                               target: [0.5, 0, 0]))
+            live.configureAgentSection(plane)
+            let seen = try await CADAgentRenderer.captureWithMetadata(view: live)
+            let view = ProjectRequestView.capture(revisionID: revision.id, preview: preview, nodes: parts, selectedSolids: [0],
+                selectedNodeIDs: [], selectedFeatures: [], hiddenSolids: [1], hiddenPartIDs: ["lid"],
+                viewport: live.requestViewport())
             let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: .bracket,
-                currentPreview: preview, engine: EngineService(), viewport: view, screenshot: source)
-            let screenshot = try await tools.handle(name: "lad_screenshot", arguments: [:])
-            XCTAssertEqual(screenshot.metadata["source"] as? String, expected)
-            guard case .request(.some) = source else { continue }
-            XCTAssertEqual(screenshot.image?.data, request.png)
+                currentPreview: preview, engine: EngineService(), requestViews: [view],
+                versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id))
+            let screenshot = try await tools.handle(name: "lad_screenshot", arguments: ["requestView": view.id.uuidString])
+            XCTAssertEqual(screenshot.metadata["artifactID"] as? String, "current")
+            XCTAssertEqual(screenshot.metadata["source"] as? String, "The user's viewport when the request was made")
+            let report = try XCTUnwrap(screenshot.metadata["requestView"] as? [String: Any])
+            XCTAssertEqual(report["id"] as? String, view.id.uuidString)
+            XCTAssertEqual(Set(report["applied"] as? [String] ?? []), ["camera", "hiddenParts", "section", "selection"])
+            XCTAssertNil(report["unmapped"])
             XCTAssertEqual(screenshot.metadata["hiddenSolidIndices"] as? [Int], [1])
-            XCTAssertEqual(screenshot.metadata["display"] as? String, "shaded")
-            XCTAssertNotNil(screenshot.metadata["capturedAt"] as? String)
+            XCTAssertEqual(screenshot.metadata["selectedSolidIndices"] as? [Int], [0])
+            let liveCamera = try XCTUnwrap(seen.metadata["cameraTransform"] as? [Double])
+            let shownCamera = try XCTUnwrap(screenshot.metadata["cameraTransform"] as? [Double])
+            for index in 0..<16 { XCTAssertEqual(shownCamera[index], liveCamera[index], accuracy: 1e-5, projection.rawValue) }
+            let shownImage = try XCTUnwrap(screenshot.image?.data)
+            let reproduced = try difference(seen.png, shownImage)
+
+            let render = try await tools.handle(name: "lad_render",
+                                                arguments: ["requestView": view.id.uuidString, "artifactID": "current"])
+            XCTAssertLessThan(try difference(shownImage, try XCTUnwrap(render.image?.data)), 0.001,
+                              "lad_render through the view draws the screenshot's image.")
+            let whole = try await tools.handle(name: "lad_render", arguments: ["requestView": view.id.uuidString,
+                "artifactID": "current", "omit": ["section", "hiddenParts", "selection"]])
+            let wholeReport = try XCTUnwrap(whole.metadata["requestView"] as? [String: Any])
+            XCTAssertEqual(wholeReport["applied"] as? [String], ["camera"])
+            XCTAssertLessThan(reproduced, try difference(seen.png, try XCTUnwrap(whole.image?.data)) / 10,
+                              "The screenshot must reproduce the user's view, \(projection).")
         }
+    }
+
+    @MainActor
+    func testRequestViewSelectionHighlightsRenderOffscreen() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let face = CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0)
+        let edge = CADFeatureID(kind: .edge, solidIndex: 0, localIndex: 0)
+        var preview = PreviewMesh(vertices: [[-10, -10, 0], [10, -10, 0], [10, 10, 0], [-10, 10, 0]],
+                                  triangles: [[0, 1, 2], [0, 2, 3]], edges: [[-10, -10, 0, 10, -10, 0]],
+                                  bounds: [-10, -10, 0, 10, 10, 0], volume: 1, area: 400, solids: 1, faces: 1,
+                                  buildSeconds: 0, threads: 1, stepPath: "/session/request-view-highlights",
+                                  triangleSolids: [0, 0], edgeSolids: [0])
+        preview.topology = CADTopology(vertices: [],
+            edges: [CADEdge(id: edge, type: "LINE", length: 20, polyline: [[-10, -10, 0], [10, -10, 0]])],
+            faces: [CADFace(id: face, type: "PLANE", area: 400, center: [0, 0, 0], normal: [0, 0, 1])], parts: [])
+        preview.triangleFaces = [0, 0]
+        preview.edgeFeatures = [0]
+        let revision = ProjectRevision(model: .bracket, preview: preview)
+        let view = ProjectRequestView.capture(revisionID: revision.id, preview: preview, nodes: [], selectedSolids: [],
+            selectedNodeIDs: [], selectedFeatures: [face, edge], viewport: ProjectRequestViewport(width: 320, height: 256,
+            scale: 1, display: .edges, grid: false, orthographic: true, target: [0, 0, 0], yaw: -.pi / 2,
+            elevation: .pi / 2 - 0.00001, roll: 0, distance: 40))
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: .bracket,
+            currentPreview: preview, engine: EngineService(), requestViews: [view],
+            versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id))
+        let shown = try await tools.handle(name: "lad_screenshot", arguments: ["requestView": view.id.uuidString])
+        let features = try XCTUnwrap(shown.metadata["selectedFeatures"] as? [[String: Any]])
+        XCTAssertEqual(features.compactMap { $0["id"] as? String }, [face.id, edge.id])
+        let plain = try await tools.handle(name: "lad_render", arguments: ["requestView": view.id.uuidString,
+            "artifactID": "current", "omit": ["selection"]])
+        XCTAssertGreaterThan(try difference(try XCTUnwrap(shown.image?.data), try XCTUnwrap(plain.image?.data)), 0.001,
+                             "The selected face and edge must be highlighted.")
+    }
+
+    @MainActor
+    func testRequestViewMapsPartsAndJointsToOtherGeometryAndReportsTheRest() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+        let motion = AssemblyMotion(grounded: ["base"], connectors: [
+            .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
+            .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
+                .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])])
+        var preview = twoBoxes()
+        preview.parts = parts
+        preview.assemblyMotion = motion
+        preview.assemblyPose = try motion.solve(parts: parts)
+        // The user looked at an older version with other geometry.
+        let older = ProjectRevision(model: ModelSpec(title: "Older", summary: "", units: "mm", script: "result = None"),
+                                    parts: parts)
+        let feature = CADFeatureID(kind: .face, solidIndex: 1, localIndex: 4)
+        var view = ProjectRequestView(revisionID: older.id, jointPositions: ["slide": -1, "gone": 3],
+                                      hiddenSolids: [1, 2], hiddenPartIDs: ["lid", "gone"])
+        view.parts = [ProjectSelectedPart(partID: "lid", name: "Lid", path: ["Lid"], solidIndex: 1)]
+        view.features = [ProjectSelectedFeature(id: feature, partID: "lid", partName: "Lid", partPath: ["Lid"])]
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: .bracket,
+            currentPreview: preview, engine: EngineService(), requestViews: [view],
+            versions: ProjectVersionContext(revisions: [older], selectedRevisionID: nil))
+        let render = try await tools.handle(name: "lad_render", arguments: ["requestView": view.id.uuidString,
+            "artifactID": "current", "width": 320, "height": 256])
+        let report = try XCTUnwrap(render.metadata["requestView"] as? [String: Any])
+        XCTAssertEqual(Set(report["applied"] as? [String] ?? []), ["hiddenParts", "pose", "selection"])
+        let unmapped = try XCTUnwrap(report["unmapped"] as? [String: [String]])
+        XCTAssertEqual(unmapped, ["hiddenParts": ["gone"], "features": [feature.id], "joints": ["gone"]])
+        XCTAssertEqual(render.metadata["hiddenSolidIndices"] as? [Int], [1])
+        XCTAssertEqual(render.metadata["selectedSolidIndices"] as? [Int], [1])
+        XCTAssertEqual((render.metadata["jointPositions"] as? [String: Double])?["slide"], -1)
+    }
+
+    @MainActor
+    func testRequestViewArgumentsAndExternalLiveCapture() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preview = twoBoxes()
+        let revision = ProjectRevision(model: .bracket, preview: preview)
+        let view = ProjectRequestView(revisionID: revision.id)
+        let versions = ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id)
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: .bracket,
+            currentPreview: preview, engine: EngineService(), requestViews: [view], versions: versions)
+        let failures: [(String, [String: Any], String)] = [
+            ("lad_screenshot", [:], view.id.uuidString),
+            ("lad_screenshot", ["requestView": UUID().uuidString], "not available"),
+            ("lad_render", ["requestView": view.id.uuidString], "artifactID"),
+            ("lad_render", ["artifactID": "current", "omit": ["camera"]], "omit"),
+            ("lad_render", ["requestView": view.id.uuidString, "artifactID": "current", "omit": ["colors"]], "omit")
+        ]
+        for (tool, arguments, expected) in failures {
+            do {
+                _ = try await tools.handle(name: tool, arguments: arguments)
+                XCTFail("\(tool) accepted \(arguments)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(expected), error.localizedDescription)
+            }
+        }
+
+        // An external task's screenshot records the bound window's view now.
+        let external = root.appendingPathComponent("external")
+        try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
+        let now = ProjectRequestView(revisionID: revision.id, hiddenSolids: [1])
+        let live = try CADAgentTools(directory: external, python: "/missing/python", threads: 1, current: .bracket,
+            currentPreview: preview, engine: EngineService(), liveView: { now }, versions: versions)
+        let screenshot = try await live.handle(name: "lad_screenshot", arguments: [:])
+        XCTAssertEqual(screenshot.metadata["source"] as? String, "The user's viewport now")
+        XCTAssertEqual((screenshot.metadata["requestView"] as? [String: Any])?["id"] as? String, now.id.uuidString)
+        let render = try await live.handle(name: "lad_render", arguments: ["requestView": now.id.uuidString, "artifactID": "current"])
+        XCTAssertEqual(render.metadata["hiddenSolidIndices"] as? [Int], [1])
+    }
+
+    @MainActor
+    func testScreenshotBuildsAnOlderVersionsPrintingVersionAsTheUserSawIt() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to build a request view's version and printing version.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let older = ProjectRevision(model: ModelSpec(title: "Plate", summary: "A plate with a printing tab.", units: "mm", script: """
+        plate = cq.Workplane("XY").box(40, 20, 6).val()
+        if lad.print:
+            plate = plate.fuse(cq.Solid.makeBox(4, 4, 1, cq.Vector(-2, -2, 3))).clean()
+        result = plate
+        """))
+        let view = ProjectRequestView(revisionID: older.id, printVersion: true,
+            viewport: ProjectRequestViewport(width: 320, height: 256, scale: 1, display: .shaded, grid: false,
+                orthographic: false, target: [0, 0, 0], yaw: -0.8, elevation: 0.6, roll: 0, distance: 90))
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: .bracket,
+            currentPreview: nil, engine: EngineService(), requestViews: [view],
+            versions: ProjectVersionContext(revisions: [older], selectedRevisionID: nil))
+        let screenshot = try await tools.handle(name: "lad_screenshot", arguments: ["requestView": view.id.uuidString])
+        XCTAssertNotEqual(screenshot.metadata["artifactID"] as? String, "current")
+        XCTAssertEqual(screenshot.metadata["asBuilt"] as? Bool, true)
+        XCTAssertEqual((screenshot.metadata["requestView"] as? [String: Any])?["applied"] as? [String], ["camera", "pose"])
+        XCTAssertNotNil(screenshot.image)
     }
 
     /// The mean absolute difference of two equally sized images' sRGB channels.

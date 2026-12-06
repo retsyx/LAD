@@ -222,51 +222,6 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
-    func testCaptureMetadataReportsTheWorkspaceContext() async throws {
-        let view = try makeView()
-        let preview = box()
-        func metadata(_ context: ViewportCaptureContext?, section: Bool = false) async throws -> [String: Any] {
-            view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
-                        captureContext: context, sectionEnabled: section)
-            return try await CADAgentRenderer.captureWithMetadata(view: view).metadata
-        }
-        // Offscreen tool views describe only their rendering.
-        let offscreen = try await metadata(nil)
-        for key in ["revisionID", "printVersion", "printLayout", "jointPositions", "renderArguments"] {
-            XCTAssertNil(offscreen[key], key)
-        }
-
-        let revision = UUID()
-        let design = try await metadata(ViewportCaptureContext(revisionID: revision, jointPositions: ["slide": 2.5]))
-        XCTAssertEqual(design["revisionID"] as? String, revision.uuidString)
-        XCTAssertNil(design["printVersion"])
-        XCTAssertNil(design["printLayout"])
-        XCTAssertEqual(design["jointPositions"] as? [String: Double], ["slide": 2.5])
-        let posed = try XCTUnwrap(design["renderArguments"] as? [String: Any])
-        XCTAssertEqual(posed["jointPositions"] as? [String: Double], ["slide": 2.5])
-        XCTAssertEqual(posed["display"] as? String, "shaded")
-        XCTAssertEqual(posed["projection"] as? String, "perspective")
-        for key in ["solidIndices", "printLayout", "asBuilt", "sectionPlane"] { XCTAssertNil(posed[key], key) }
-
-        // The printing version is built, not posed.
-        let version = try await metadata(ViewportCaptureContext(revisionID: revision, printVersion: true), section: true)
-        XCTAssertEqual(version["printVersion"] as? Bool, true)
-        XCTAssertNil(version["jointPositions"])
-        let built = try XCTUnwrap(version["renderArguments"] as? [String: Any])
-        XCTAssertEqual(built["asBuilt"] as? Bool, true)
-        XCTAssertNil(built["jointPositions"])
-        XCTAssertNotNil(built["sectionPlane"])
-        XCTAssertEqual(built["sectionPlane"] as? [String: [Double]], version["sectionPlane"] as? [String: [Double]])
-
-        let layout = try await metadata(ViewportCaptureContext(revisionID: revision, printVersion: true, printLayout: true))
-        XCTAssertEqual(layout["printVersion"] as? Bool, true)
-        XCTAssertEqual(layout["printLayout"] as? Bool, true)
-        XCTAssertEqual((layout["renderArguments"] as? [String: Any])?["printLayout"] as? Bool, true)
-        XCTAssertNil((layout["renderArguments"] as? [String: Any])?["asBuilt"])
-        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: layout))
-    }
-
-    @MainActor
     func testRenderingHonorsPartVisibilityAndDisplayColors() async throws {
         let preview = twoParts()
         let colors = [0: PartColor(red: 0.85, green: 0.08, blue: 0.08),

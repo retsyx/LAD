@@ -1,8 +1,6 @@
 import Foundation
+import simd
 
-/// A compact description of the user's selected target at submission time.
-/// This is request intent, not a serialized topology, display or measurement
-/// cache. The referenced revision's program remains the source of geometry.
 struct ProjectSelectionAnchor: Codable, Sendable, Equatable {
     var geometryType: String? = nil
     var position: [Double]? = nil
@@ -39,27 +37,101 @@ struct ProjectSelectedFeature: Codable, Sendable, Equatable {
     var anchor: ProjectSelectionAnchor? = nil
 }
 
-struct ProjectSelectionContext: Codable, Sendable, Equatable {
+/// The section cut with the basis its hatch pattern follows.
+struct ProjectRequestSection: Codable, Sendable, Equatable {
+    var center: [Double]
+    var origin: [Double]
+    var normal: [Double]
+    var horizontal: [Double]
+
+    init(_ plane: CADSectionPlane) {
+        center = [plane.center.x, plane.center.y, plane.center.z]
+        origin = [plane.origin.x, plane.origin.y, plane.origin.z]
+        normal = [plane.normal.x, plane.normal.y, plane.normal.z]
+        horizontal = [plane.horizontal.x, plane.horizontal.y, plane.horizontal.z]
+    }
+
+    var plane: CADSectionPlane? {
+        guard [center, origin, normal, horizontal].allSatisfy({ $0.count == 3 }) else { return nil }
+        func vector(_ values: [Double]) -> SIMD3<Double> { SIMD3(values[0], values[1], values[2]) }
+        return CADSectionPlane(center: vector(center), origin: vector(origin), normal: vector(normal),
+                               horizontal: vector(horizontal))
+    }
+}
+
+/// What the viewport showed: its size in points with the screen's pixels per
+/// point, display, camera (CAD-world millimetres; yaw, elevation and roll in
+/// radians) and section cut.
+struct ProjectRequestViewport: Codable, Sendable, Equatable {
+    var width: Double
+    var height: Double
+    var scale: Double
+    var display: ViewportDisplayMode
+    var grid: Bool
+    var orthographic: Bool
+    var target: [Double]
+    var yaw: Double
+    var elevation: Double
+    var roll: Double
+    var distance: Double
+    var section: ProjectRequestSection? = nil
+
+    var rig: CameraRig {
+        var rig = CameraRig()
+        rig.target = SIMD3(target[0], target[1], target[2])
+        rig.yaw = yaw; rig.elevation = elevation; rig.roll = roll
+        rig.distance = distance
+        rig.usesOrthographicProjection = orthographic
+        return rig
+    }
+
+    /// The image size that keeps this viewport's aspect ratio.
+    var renderSize: (width: Int, height: Int) {
+        CADAgentRenderer.renderSize(width: width * scale, height: height * scale)
+    }
+}
+
+/// What the user saw and selected when making a request: the displayed
+/// version, its 3D printing views, pose, hidden parts, viewport and the
+/// selected parts and features. The version's program remains the source of
+/// geometry; saved colors belong to the version.
+struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
+    var id = UUID()
+    /// The displayed version. Selected native indices and anchors belong to its geometry.
     var revisionID: UUID
     var capturedAt = Date()
     /// Whole-part selections, including explicitly selected folders' contents.
     /// Owning parts of selected subfeatures do not enter this collection.
-    var parts: [ProjectSelectedPart]
+    var parts: [ProjectSelectedPart] = []
     /// Preserves the user's feature-selection order, including mixed kinds.
-    var features: [ProjectSelectedFeature]
-    /// Reproduce the selected mechanism pose when reconciling an older request.
+    var features: [ProjectSelectedFeature] = []
+    /// The displayed assembly pose by independent joint. Followers derive theirs.
     var jointPositions: [String: Double]? = nil
-    /// Captured in the 3D printing version view: features and anchors belong to the
-    /// program's printing version in its built coordinates.
+    /// The 3D printing version view: geometry, selection and section belong to
+    /// the program's printing version in its built coordinates, regardless of
+    /// joint positions.
     var printVersion: Bool? = nil
+    /// The 3D printing layout view: parts oriented and packed on the build plate.
+    var printLayout: Bool? = nil
+    var hiddenSolids: [Int]? = nil
+    var hiddenPartIDs: [String]? = nil
+    /// Colors the open color editor previewed, by part ID.
+    var colorOverrides: [String: PartColor]? = nil
+    /// Nil when no viewport showed the design.
+    var viewport: ProjectRequestViewport? = nil
 
     static let maximumParts = 8_192
     static let maximumFeatures = 8_192
 
+    var hasSelection: Bool { !parts.isEmpty || !features.isEmpty }
+
     static func capture(revisionID: UUID, preview: PreviewMesh?, nodes: [PartNode],
                         selectedSolids: Set<Int>, selectedNodeIDs: Set<String>,
                         selectedFeatures: [CADFeatureID], assemblyPose: AssemblyPose? = nil,
-                        printVersion: Bool = false) -> ProjectSelectionContext? {
+                        jointPositions: [String: Double] = [:], printVersion: Bool = false, printLayout: Bool = false,
+                        hiddenSolids: Set<Int> = [], hiddenPartIDs: Set<String> = [],
+                        colorOverrides: [String: PartColor] = [:],
+                        viewport: ProjectRequestViewport? = nil) -> ProjectRequestView {
         struct Owner {
             var id: String
             var name: String
@@ -138,19 +210,21 @@ struct ProjectSelectionContext: Codable, Sendable, Equatable {
             return ProjectSelectedFeature(id: id, partID: owners[id.solidIndex]?.id, partName: identity.name,
                                           partPath: identity.path, anchor: posed(anchor, solid: id.solidIndex))
         }
-        guard !parts.isEmpty || !features.isEmpty else { return nil }
-        return ProjectSelectionContext(revisionID: revisionID, parts: parts, features: features,
-                                       jointPositions: assemblyPose?.positions.isEmpty == false ? assemblyPose?.positions : nil,
-                                       printVersion: printVersion ? true : nil)
+        return ProjectRequestView(revisionID: revisionID, parts: parts, features: features,
+                                  jointPositions: jointPositions.isEmpty ? nil : jointPositions,
+                                  printVersion: printVersion ? true : nil, printLayout: printLayout ? true : nil,
+                                  hiddenSolids: hiddenSolids.isEmpty ? nil : hiddenSolids.sorted(),
+                                  hiddenPartIDs: hiddenPartIDs.isEmpty ? nil : hiddenPartIDs.sorted(),
+                                  colorOverrides: colorOverrides.isEmpty ? nil : colorOverrides, viewport: viewport)
     }
 
     func validate() throws {
         if let positions = jointPositions {
             guard positions.count <= 8_192, positions.allSatisfy({
                 !$0.key.isEmpty && $0.key.utf8.count <= 1_024 && $0.value.isFinite && abs($0.value) <= 1e9
-            }) else { throw LADError.message("The saved selection has invalid assembly positions.") }
+            }) else { throw LADError.message("The saved request view has invalid assembly positions.") }
         }
-        func invalid() -> LADError { .message("The saved selection references are invalid.") }
+        func invalid() -> LADError { .message("The saved request view is invalid.") }
         func text(_ value: String, maximum: Int = 1_024) -> Bool {
             !value.isEmpty && value.utf8.count <= maximum &&
                 value.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
@@ -169,8 +243,27 @@ struct ProjectSelectionContext: Codable, Sendable, Equatable {
                 [value.radius, value.majorRadius, value.minorRadius, value.length, value.area, value.volume].allSatisfy(nonnegative) &&
                 vector(value.bounds, count: 6) && (value.bounds.map { bounds in (0..<3).allSatisfy { bounds[$0] <= bounds[$0 + 3] } } ?? true)
         }
+        func finite(_ value: Double, within limit: Double) -> Bool { value.isFinite && abs(value) <= limit }
+        func direction(_ values: [Double]) -> Bool {
+            vector(values) && values.count == 3 && simd_length(SIMD3(values[0], values[1], values[2])) > 1e-12
+        }
+        guard (hiddenSolids ?? []).count <= Self.maximumParts, Set(hiddenSolids ?? []).count == (hiddenSolids ?? []).count,
+              (hiddenSolids ?? []).allSatisfy({ (0..<1_000_000).contains($0) }),
+              (hiddenPartIDs ?? []).count <= Self.maximumParts, (hiddenPartIDs ?? []).allSatisfy({ text($0) }),
+              (colorOverrides ?? [:]).count <= Self.maximumParts,
+              (colorOverrides ?? [:]).allSatisfy({ text($0.key) && $0.value.isValid }) else { throw invalid() }
+        if let viewport {
+            guard [viewport.width, viewport.height].allSatisfy({ $0.isFinite && (1...100_000).contains($0) }),
+                  viewport.scale.isFinite, (0.25...16).contains(viewport.scale),
+                  viewport.target.count == 3, vector(viewport.target),
+                  [viewport.yaw, viewport.elevation, viewport.roll].allSatisfy({ finite($0, within: 1e6) }),
+                  viewport.distance.isFinite, viewport.distance > 0, viewport.distance <= 1e9 else { throw invalid() }
+            if let section = viewport.section {
+                guard section.center.count == 3, section.origin.count == 3, vector(section.center), vector(section.origin),
+                      direction(section.normal), direction(section.horizontal), section.plane != nil else { throw invalid() }
+            }
+        }
         guard capturedAt.timeIntervalSinceReferenceDate.isFinite,
-              !parts.isEmpty || !features.isEmpty,
               parts.count <= Self.maximumParts, features.count <= Self.maximumFeatures,
               Set(parts.map(\.solidIndex)).count == parts.count,
               Set(features.map(\.id)).count == features.count,

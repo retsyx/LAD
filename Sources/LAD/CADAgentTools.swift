@@ -4,14 +4,6 @@ import CoreFoundation
 import Darwin
 import Foundation
 
-/// What lad_screenshot shows.
-enum CADAgentScreenshotSource {
-    /// The attached viewport when the agent calls lad_screenshot.
-    case live
-    /// The viewport when the user made the request; nil when none was captured.
-    case request(Task<CADAgentViewCapture, Error>?)
-}
-
 /// LAD-owned operations available to the agent for one writable task workspace.
 /// Builds remain speculative until the final program is committed by AppState.
 @MainActor
@@ -43,7 +35,11 @@ final class CADAgentTools {
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
     private weak var viewport: CADSceneView?
-    private let screenshotSource: CADAgentScreenshotSource
+    /// What the user saw and selected with each request, by request view ID.
+    private var requestViews: [UUID: ProjectRequestView]
+    private var latestRequestViewID: UUID?
+    /// Captures the bound window's view now, for an external task's lad_screenshot.
+    private let liveView: (@MainActor () -> ProjectRequestView?)?
     private weak var permissionWindow: NSWindow?
     private var permissionWindowWasBound: Bool
     private let hasPermissionViewport: Bool
@@ -85,7 +81,8 @@ final class CADAgentTools {
     private var reconstructionArtifacts = Set<String>()
 
     init(directory: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
-         engine: EngineService, viewport: CADSceneView? = nil, screenshot: CADAgentScreenshotSource = .live,
+         engine: EngineService, viewport: CADSceneView? = nil, requestViews: [ProjectRequestView] = [],
+         liveView: (@MainActor () -> ProjectRequestView?)? = nil,
          hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
@@ -99,7 +96,9 @@ final class CADAgentTools {
         self.engine = engine
         self.permissionController = permissionController ?? .shared
         self.viewport = viewport
-        screenshotSource = screenshot
+        self.requestViews = Dictionary(requestViews.map { ($0.id, $0) }) { _, latest in latest }
+        latestRequestViewID = requestViews.last?.id
+        self.liveView = liveView
         self.permissionWindow = permissionWindow ?? viewport?.window
         permissionWindowWasBound = self.permissionWindow != nil
         hasPermissionViewport = viewport != nil
@@ -687,84 +686,14 @@ final class CADAgentTools {
             info["checks"] = ["Exact OpenCascade geometry and topology validity", "closed oriented final solids", "positive finite part volumes and surface area", "STEP roundtrip preserves closed solids and per-part geometry", "finite dimensions", "native topology ownership", "preview integrity"]
             return try result(info)
         case "lad_render":
-            try allowed(arguments, ["artifactID", "view", "projection", "display", "width", "height", "solidIndices",
-                                    "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom",
-                                    "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane"])
-            let printLayout = try bool("printLayout", arguments) ?? false
-            let asBuilt = try bool("asBuilt", arguments) ?? false
-            let view = try string("view", arguments) ?? "isometric"
-            guard ["isometric", "front", "back", "top", "bottom", "left", "right"].contains(view),
-                  let projection = ViewportProjectionMode(rawValue: try string("projection", arguments) ?? "isometric"),
-                  let display = ViewportDisplayMode(rawValue: try string("display", arguments) ?? "edges") else {
-                throw LADError.message("Choose a standard camera view, perspective/isometric projection, and a supported rendering mode.")
+            try allowed(arguments, ["artifactID", "requestView", "omit", "view", "projection", "display", "width", "height",
+                                    "solidIndices", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition",
+                                    "cameraTarget", "zoom", "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane"])
+            let view = try requestView(arguments)
+            guard view == nil || arguments["artifactID"] != nil else {
+                throw LADError.message("Pass artifactID with requestView: the request view supplies the view, the artifact the geometry.")
             }
-            let width = try integer("width", arguments, fallback: 1024, range: CADAgentRenderer.renderDimensions)
-            let height = try integer("height", arguments, fallback: 768, range: CADAgentRenderer.renderDimensions)
-            let camera = try renderCamera(arguments)
-            let sectionPlane = try renderSectionPlane(arguments)
-            let jointPositions = try renderJointPositions(arguments)
-            let drivingJoint = try string("drivingJoint", arguments)
-            if let drivingJoint {
-                guard !drivingJoint.isEmpty, drivingJoint.utf8.count <= 1024, jointPositions?[drivingJoint] != nil else {
-                    throw LADError.message("The assembly drivingJoint must name a joint supplied in jointPositions.")
-                }
-            }
-            guard !asBuilt || (jointPositions == nil && !printLayout) else {
-                throw LADError.message("Render asBuilt without jointPositions or printLayout; it keeps every part where the program built it.")
-            }
-            var artifact = try await artifact(arguments)
-            var preview = artifact.preview!
-            if asBuilt {
-                preview.assemblyPose = nil
-            } else if printLayout {
-                guard jointPositions == nil else {
-                    throw LADError.message("Render printLayout without jointPositions; the printing layout replaces assembly poses.")
-                }
-                guard artifact.print || preview.printVersion != true else {
-                    throw LADError.message("This program reads lad.print. Build its 3D printing version with lad_build print=true and render that artifact with printLayout.")
-                }
-                let solids = Set(0..<preview.solids)
-                let missing = solids.subtracting(artifact.printOrientations.keys)
-                if !missing.isEmpty {
-                    let found = try await engine.printOrientations(preview, solids: missing, python: python, threads: threads)
-                    try checkCancellation()
-                    artifact.printOrientations.merge(found) { current, _ in current }
-                    if artifacts[artifact.id]?.preview?.brepPath == preview.brepPath { artifacts[artifact.id] = artifact }
-                }
-                preview.assemblyPose = AssemblyPose(positions: [:],
-                    solidTransforms: PrintLayout.transforms(for: solids, orientations: artifact.printOrientations))
-            } else if let jointPositions {
-                guard let motion = preview.assemblyMotion else {
-                    throw LADError.message("The design has no assembly joints to position.")
-                }
-                for id in jointPositions.keys.sorted() { try motion.requireIndependent(id) }
-                let parts = artifact.parts
-                let positions = (preview.assemblyPose?.positions ?? [:]).merging(jointPositions) { _, requested in requested }
-                let solving = Task.detached(priority: .userInitiated) {
-                    try motion.solve(parts: parts, positions: positions, driving: drivingJoint)
-                }
-                preview.assemblyPose = try await withTaskCancellationHandler(operation: { try await solving.value }, onCancel: { solving.cancel() })
-                try checkCancellation()
-            }
-            let selected = try indices(arguments, preview: preview)
-            let hidden = selected.map { Set(0..<preview.solids).subtracting($0) } ?? []
-            let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: view, projection: projection,
-                display: display, hiddenSolids: hidden, solidColors: renderColors(for: artifact), width: width, height: height,
-                camera: camera, sectionPlane: sectionPlane)
-            try checkCancellation()
-            let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
-            var metadata = captured.metadata
-            metadata.merge(["artifactID": artifact.id, "view": view, "projection": projection.rawValue,
-                            "display": display.rawValue, "width": width, "height": height,
-                            "zoom": camera.zoom, "customCamera": camera.isCustom,
-                            "source": "LAD offscreen renderer"]) { _, supplied in supplied }
-            metadata["cameraParameters"] = arguments.filter {
-                ["yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"].contains($0.key)
-            }
-            if printLayout { metadata["printLayout"] = true }
-            else if asBuilt { metadata["asBuilt"] = true }
-            else if let pose = preview.assemblyPose { metadata["jointPositions"] = pose.positions }
-            return try imageResult(url, metadata: metadata)
+            return try await render(arguments, through: view, omitting: try omittedAspects(arguments))
         case "lad_check_motion":
             try allowed(arguments, ["artifactID", "joint", "from", "to", "steps", "pairs", "jointPositions"])
             let jointID = try string("joint", arguments, required: true)!
@@ -866,43 +795,27 @@ final class CADAgentTools {
                                "steps": steps, "pairs": summaries, "samples": samples, "unreachablePositions": unreachable,
                                "units": "mm"])
         case "lad_screenshot":
-            try allowed(arguments, [])
-            var captured: CADAgentViewCapture?
-            let unavailable: String
-            switch screenshotSource {
-            case .request(let capture):
-                captured = try await capture?.value
-                unavailable = "no viewport was captured when the user made this request"
-            case .live:
-                if let viewport {
-                    let live = try await CADAgentRenderer.captureWithMetadata(view: viewport)
-                    captured = CADAgentViewCapture(png: live.png, metadata: live.metadata, date: Date())
-                }
-                unavailable = "no live viewport is attached"
+            try allowed(arguments, ["requestView"])
+            var view = try requestView(arguments)
+            var source = "The user's viewport when the request was made"
+            if view == nil, let liveView, let live = liveView() {
+                try live.validate()
+                registerRequestView(live)
+                view = live
+                source = "The user's viewport now"
             }
-            if let captured {
+            guard let view else {
+                if let latest = latestRequestViewID {
+                    throw LADError.message("Pass requestView with a request view ID, such as this request's \(latest.uuidString).")
+                }
+                let artifact = try await artifact([:])
+                let png = try await CADAgentRenderer.renderPNG(preview: artifact.preview!, hiddenSolids: hiddenSolids, solidColors: renderColors(for: artifact))
                 try checkCancellation()
-                let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
-                var metadata = captured.metadata
-                if case .request = screenshotSource {
-                    metadata["source"] = "LAD viewport when the user made this request"
-                    metadata["capturedAt"] = ISO8601DateFormatter().string(from: captured.date)
-                } else {
-                    metadata["source"] = "Current LAD viewport"
-                }
-                // The current artifact is the version this task started from,
-                // in its ordinary geometry.
-                if artifacts["current"] != nil, metadata["printVersion"] == nil,
-                   let shown = metadata["revisionID"] as? String, shown == versions.selectedRevisionID?.uuidString {
-                    metadata["artifactID"] = "current"
-                }
-                return try imageResult(url, metadata: metadata)
+                let url = try workspace.write(png, path: "renders/\(UUID().uuidString).png")
+                return try imageResult(url, metadata: ["source": "LAD offscreen fallback; no viewport is available", "artifactID": artifact.id])
             }
-            let artifact = try await artifact([:])
-            let png = try await CADAgentRenderer.renderPNG(preview: artifact.preview!, hiddenSolids: hiddenSolids, solidColors: renderColors(for: artifact))
-            try checkCancellation()
-            let url = try workspace.write(png, path: "renders/\(UUID().uuidString).png")
-            return try imageResult(url, metadata: ["source": "LAD offscreen fallback; \(unavailable)", "artifactID": artifact.id])
+            let artifact = try await requestViewArtifact(view)
+            return try await render(["artifactID": artifact.id], through: view, source: source)
         case "lad_export_step":
             try allowed(arguments, ["artifactID", "path", "solidIndices"])
             let requestedID = try string("artifactID", arguments) ?? "current"
@@ -1377,6 +1290,223 @@ final class CADAgentTools {
             throw LADError.message("The LAD tool requires ‘\(key)’ as a finite number.")
         }
         return number.doubleValue
+    }
+
+    static let requestViewAspects: Set<String> = ["camera", "section", "hiddenParts", "selection", "pose", "grid"]
+
+    func registerRequestView(_ view: ProjectRequestView) {
+        requestViews[view.id] = view
+        latestRequestViewID = view.id
+    }
+
+    private func requestView(_ arguments: [String: Any]) throws -> ProjectRequestView? {
+        guard let raw = arguments["requestView"] else { return nil }
+        guard let text = raw as? String, let id = UUID(uuidString: text) else {
+            throw LADError.message("The requestView must be a request view ID.")
+        }
+        guard let view = requestViews[id] else {
+            throw LADError.message("Request view \(text) is not available. Use a request view ID from this request or the saved request view manifest.")
+        }
+        return view
+    }
+
+    private func omittedAspects(_ arguments: [String: Any]) throws -> Set<String> {
+        guard let raw = arguments["omit"] else { return [] }
+        guard arguments["requestView"] != nil else { throw LADError.message("Pass omit only with requestView.") }
+        guard let list = raw as? [String], Set(list).isSubset(of: Self.requestViewAspects) else {
+            throw LADError.message("omit may list camera, section, hiddenParts, selection, pose and grid.")
+        }
+        return Set(list)
+    }
+
+    /// The geometry the user saw in a request view: its version's build, or
+    /// that build's printing version.
+    private func requestViewArtifact(_ view: ProjectRequestView) async throws -> Artifact {
+        var artifact: Artifact
+        if view.revisionID == versions.selectedRevisionID, artifacts["current"] != nil {
+            artifact = try await self.artifact(["artifactID": "current"])
+        } else {
+            guard let version = versions.versions.first(where: { $0.id == view.revisionID }) else {
+                throw LADError.message("The version request view \(view.id.uuidString) shows is not available in this task.")
+            }
+            artifact = try await build(version.model, versionID: version.id)
+        }
+        if view.printVersion == true, artifact.preview?.printVersion == true {
+            artifact = try await build(artifact.model, versionID: artifact.versionID, print: true)
+        }
+        return artifact
+    }
+
+    /// A request view's native indices and anchors belong to this artifact's geometry.
+    private func requestViewGeometryMatches(_ view: ProjectRequestView, _ artifact: Artifact) -> Bool {
+        guard let version = versions.versions.first(where: { $0.id == view.revisionID }),
+              constructionMatches(artifact.model, version.model) else { return false }
+        return artifact.print == (view.printVersion == true) || artifact.preview?.printVersion != true
+    }
+
+    private func solids(ofParts ids: [String], in artifact: Artifact) -> (solids: Set<Int>, unmapped: [String]) {
+        let nodes = Dictionary(artifact.parts.flatMap(\.flattened).map { ($0.id, $0) }) { first, _ in first }
+        var solids = Set<Int>(), unmapped: [String] = []
+        for id in ids {
+            if let node = nodes[id] { solids.formUnion(node.allSolidIndices) } else { unmapped.append(id) }
+        }
+        return (solids, unmapped)
+    }
+
+    /// lad_render, optionally through a request view. Explicit arguments win;
+    /// the view supplies what they leave out, apart from omitted aspects.
+    /// `source` describes a lad_screenshot reconstruction of the view itself.
+    private func render(_ arguments: [String: Any], through view: ProjectRequestView?, omitting omit: Set<String> = [],
+                        source: String? = nil) async throws -> CADAgentToolResult {
+        let recorded = omit.contains("camera") ? nil : view?.viewport
+        let explicitCamera = ["view", "yawDegrees", "elevationDegrees", "cameraPosition", "cameraTarget"].contains { arguments[$0] != nil }
+        let recordedCamera = explicitCamera ? nil : recorded
+        var printLayout = try bool("printLayout", arguments) ?? false
+        var asBuilt = try bool("asBuilt", arguments) ?? false
+        let preset = try string("view", arguments) ?? "isometric"
+        let projectionName = try string("projection", arguments)
+            ?? recorded.map { $0.orthographic ? ViewportProjectionMode.isometric.rawValue : ViewportProjectionMode.perspective.rawValue }
+            ?? ViewportProjectionMode.isometric.rawValue
+        let displayName = try string("display", arguments) ?? view?.viewport?.display.rawValue ?? ViewportDisplayMode.edges.rawValue
+        guard ["isometric", "front", "back", "top", "bottom", "left", "right"].contains(preset),
+              let projection = ViewportProjectionMode(rawValue: projectionName),
+              let display = ViewportDisplayMode(rawValue: displayName) else {
+            throw LADError.message("Choose a standard camera view, perspective/isometric projection, and a supported rendering mode.")
+        }
+        let recordedSize = recorded?.renderSize
+        let width = try integer("width", arguments, fallback: recordedSize?.width ?? 1024, range: CADAgentRenderer.renderDimensions)
+        let height = try integer("height", arguments, fallback: recordedSize?.height ?? 768, range: CADAgentRenderer.renderDimensions)
+        var camera = try renderCamera(arguments)
+        if let recordedCamera {
+            var reproduced = CADAgentCamera.reproducing(recordedCamera.rig)
+            if arguments["rollDegrees"] != nil { reproduced.rollDegrees = camera.rollDegrees }
+            reproduced.zoom = camera.zoom
+            try reproduced.validate()
+            camera = reproduced
+        }
+        var sectionPlane = try renderSectionPlane(arguments)
+        let recordedSection = arguments["sectionPlane"] == nil && !omit.contains("section") ? view?.viewport?.section?.plane : nil
+        if let recordedSection { sectionPlane = recordedSection }
+        var jointPositions = try renderJointPositions(arguments)
+        let drivingJoint = try string("drivingJoint", arguments)
+        if let drivingJoint {
+            guard !drivingJoint.isEmpty, drivingJoint.utf8.count <= 1024, jointPositions?[drivingJoint] != nil else {
+                throw LADError.message("The assembly drivingJoint must name a joint supplied in jointPositions.")
+            }
+        }
+        guard !asBuilt || (jointPositions == nil && !printLayout) else {
+            throw LADError.message("Render asBuilt without jointPositions or printLayout; it keeps every part where the program built it.")
+        }
+        let posing = view != nil && !omit.contains("pose") && !printLayout && !asBuilt && jointPositions == nil
+        var applied = Set<String>(), unmapped: [String: [String]] = [:]
+        if posing, let view {
+            if view.printLayout == true { printLayout = true } else if view.printVersion == true { asBuilt = true }
+            if printLayout || asBuilt { applied.insert("pose") }
+        }
+        var artifact = try await artifact(arguments)
+        var preview = artifact.preview!
+        if posing, let view, !printLayout, !asBuilt, let recordedPositions = view.jointPositions, !recordedPositions.isEmpty {
+            if let motion = preview.assemblyMotion {
+                let missing = recordedPositions.keys.filter { id in !motion.joints.contains { $0.id == id } }.sorted()
+                if !missing.isEmpty { unmapped["joints"] = missing }
+                let known = motion.independentPositions(recordedPositions)
+                if !known.isEmpty { jointPositions = known; applied.insert("pose") }
+            } else { unmapped["joints"] = recordedPositions.keys.sorted() }
+        }
+        if asBuilt {
+            preview.assemblyPose = nil
+        } else if printLayout {
+            guard jointPositions == nil else {
+                throw LADError.message("Render printLayout without jointPositions; the printing layout replaces assembly poses.")
+            }
+            // A reconstruction shows the layout of whatever geometry the user saw.
+            guard source != nil || artifact.print || preview.printVersion != true else {
+                throw LADError.message("This program reads lad.print. Build its 3D printing version with lad_build print=true and render that artifact with printLayout.")
+            }
+            let solids = Set(0..<preview.solids)
+            let missing = solids.subtracting(artifact.printOrientations.keys)
+            if !missing.isEmpty {
+                let found = try await engine.printOrientations(preview, solids: missing, python: python, threads: threads)
+                try checkCancellation()
+                artifact.printOrientations.merge(found) { current, _ in current }
+                if artifacts[artifact.id]?.preview?.brepPath == preview.brepPath { artifacts[artifact.id] = artifact }
+            }
+            preview.assemblyPose = AssemblyPose(positions: [:],
+                solidTransforms: PrintLayout.transforms(for: solids, orientations: artifact.printOrientations))
+        } else if let jointPositions {
+            guard let motion = preview.assemblyMotion else {
+                throw LADError.message("The design has no assembly joints to position.")
+            }
+            for id in jointPositions.keys.sorted() { try motion.requireIndependent(id) }
+            let parts = artifact.parts
+            let positions = (preview.assemblyPose?.positions ?? [:]).merging(jointPositions) { _, requested in requested }
+            let solving = Task.detached(priority: .userInitiated) {
+                try motion.solve(parts: parts, positions: positions, driving: drivingJoint)
+            }
+            preview.assemblyPose = try await withTaskCancellationHandler(operation: { try await solving.value }, onCancel: { solving.cancel() })
+            try checkCancellation()
+        }
+        let matches = view.map { requestViewGeometryMatches($0, artifact) } ?? false
+        let allSolids = Set(0..<preview.solids)
+        var hidden = Set<Int>()
+        if let selected = try indices(arguments, preview: preview) {
+            hidden = allSolids.subtracting(selected)
+        } else if let view, !omit.contains("hiddenParts"), !(view.hiddenSolids ?? []).isEmpty {
+            applied.insert("hiddenParts")
+            if matches {
+                hidden = Set(view.hiddenSolids ?? []).intersection(allSolids)
+            } else {
+                let mapped = solids(ofParts: view.hiddenPartIDs ?? [], in: artifact)
+                hidden = mapped.solids
+                if !mapped.unmapped.isEmpty { unmapped["hiddenParts"] = mapped.unmapped }
+            }
+        }
+        var selectedSolids = Set<Int>(), selectedFeatures: [CADFeatureID] = []
+        if let view, view.hasSelection, !omit.contains("selection") {
+            applied.insert("selection")
+            if matches {
+                selectedSolids = Set(view.parts.map(\.solidIndex)).intersection(allSolids)
+                selectedFeatures = view.features.map(\.id).filter { allSolids.contains($0.solidIndex) }
+            } else {
+                let mapped = solids(ofParts: view.parts.map(\.partID), in: artifact)
+                selectedSolids = mapped.solids
+                if !mapped.unmapped.isEmpty { unmapped["selectedParts"] = mapped.unmapped }
+                if !view.features.isEmpty { unmapped["features"] = view.features.map(\.id.id) }
+            }
+        }
+        if recordedCamera != nil { applied.insert("camera") }
+        if recordedSection != nil { applied.insert("section") }
+        let grid = view?.viewport?.grid == true && !omit.contains("grid")
+        if grid { applied.insert("grid") }
+        var colors = renderColors(for: artifact)
+        if source != nil, let overrides = view?.colorOverrides, !overrides.isEmpty {
+            colors = PartColorState.solidColors(in: artifact.parts, overrides: artifact.partColors.merging(overrides) { $1 })
+        }
+        let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: preset, projection: projection,
+            display: display, hiddenSolids: hidden, solidColors: colors, width: width, height: height,
+            camera: camera, sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids,
+            selectedFeatures: selectedFeatures, fitsVisibleParts: recordedCamera == nil)
+        try checkCancellation()
+        let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
+        var metadata = captured.metadata
+        metadata.merge(["artifactID": artifact.id, "view": preset, "projection": projection.rawValue,
+                        "display": display.rawValue, "width": width, "height": height,
+                        "zoom": camera.zoom, "customCamera": camera.isCustom,
+                        "source": source ?? "LAD offscreen renderer"]) { _, supplied in supplied }
+        metadata["cameraParameters"] = arguments.filter {
+            ["yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"].contains($0.key)
+        }
+        if printLayout { metadata["printLayout"] = true }
+        else if asBuilt { metadata["asBuilt"] = true }
+        else if let pose = preview.assemblyPose { metadata["jointPositions"] = pose.positions }
+        if let view {
+            var report: [String: Any] = ["id": view.id.uuidString, "revisionID": view.revisionID.uuidString,
+                                         "capturedAt": ISO8601DateFormatter().string(from: view.capturedAt),
+                                         "applied": applied.sorted()]
+            if !unmapped.isEmpty { report["unmapped"] = unmapped }
+            metadata["requestView"] = report
+        }
+        return try imageResult(url, metadata: metadata)
     }
 
     private func renderCamera(_ values: [String: Any]) throws -> CADAgentCamera {

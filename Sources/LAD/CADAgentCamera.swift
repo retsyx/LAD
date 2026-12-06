@@ -37,18 +37,6 @@ struct CADAgentCamera: Sendable {
                               target: [target.x, target.y, target.z])
     }
 
-    /// The lad_render arguments for this camera.
-    var renderArguments: [String: Any] {
-        var arguments: [String: Any] = [:]
-        if let yawDegrees { arguments["yawDegrees"] = yawDegrees }
-        if let elevationDegrees { arguments["elevationDegrees"] = elevationDegrees }
-        if rollDegrees != 0 { arguments["rollDegrees"] = rollDegrees }
-        if let position { arguments["cameraPosition"] = position }
-        if let target { arguments["cameraTarget"] = target }
-        if zoom != 1 { arguments["zoom"] = zoom }
-        return arguments
-    }
-
     func validate() throws {
         guard yawDegrees.map(\.isFinite) ?? true,
               elevationDegrees.map({ $0.isFinite && (-90...90).contains($0) }) ?? true,

@@ -531,6 +531,26 @@
           "type": "string",
           "description": "Artifact ID returned by lad_build/lad_import, or current for the existing design."
         },
+        "requestView": {
+          "type": "string",
+          "description": "Optional request view ID. Renders the artifact the way the user saw that request: its camera and image aspect, display, section, hidden parts, selection highlights, grid, pose and 3D printing view. Explicit arguments override the matching recorded values; zoom and rollDegrees adjust the recorded camera. Parts and joints map to the artifact by stable ID, and selected features carry over only to the same geometry; the result reports what was applied and what could not be mapped. Requires artifactID."
+        },
+        "omit": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "camera",
+              "section",
+              "hiddenParts",
+              "selection",
+              "pose",
+              "grid"
+            ]
+          },
+          "uniqueItems": true,
+          "description": "Aspects of requestView not to apply."
+        },
         "view": {
           "type": "string",
           "enum": [
@@ -776,10 +796,15 @@
   },
   {
     "name": "lad_screenshot",
-    "description": "Return the user's LAD viewport as a PNG image attachment: as it was when the user made the request, or for an external task, the bound design window now. Its metadata records what reconstructs the view: the shown design version, 3D printing view, assembly pose, section, camera, display and hidden parts, with renderArguments that reproduce it through lad_render. Uses an explicitly disclosed offscreen fallback when no viewport is available.",
+    "description": "Return the user's LAD viewport as a PNG image attachment, reconstructed from a request view: what the user saw when making that request, on the version they saw. For an external task, omit requestView to capture the bound design window now; the result's requestView ID then also works with lad_render. Uses an explicitly disclosed offscreen fallback when no viewport is available.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "requestView": {
+          "type": "string",
+          "description": "Request view ID from the request or the saved request view manifest."
+        }
+      },
       "required": [],
       "additionalProperties": false
     },

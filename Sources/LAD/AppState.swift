@@ -36,7 +36,7 @@ final class AppState {
     }
     private(set) var conversationFocus: ConversationFocus?
     /// A shown request's selection, applied once its version's geometry is displayed.
-    @ObservationIgnored private var pendingRequestSelection: ProjectSelectionContext?
+    @ObservationIgnored private var pendingRequestSelection: ProjectRequestView?
     var mesh: PreviewMesh? {
         didSet {
             projectThumbnailMeshModel = mesh == nil ? nil : current
@@ -294,9 +294,6 @@ final class AppState {
     private var steeringTask: Task<Void, Never>?
     private var queueSourceTasks: [UUID: Task<Void, Never>] = [:]
     private var queueSourceTokens: [UUID: UUID] = [:]
-    /// The viewport when each queued or starting request was made, for its
-    /// lad_screenshot. It enters the design file only in that tool's activity.
-    @ObservationIgnored private var requestViews: [UUID: Task<CADAgentViewCapture, Error>] = [:]
     private var queueCanAdvance = false
     private var steeringAvailable = false
     private struct QueuedRequestComposerDraft {
@@ -466,16 +463,6 @@ final class AppState {
         return displayedMesh == nil ? [:] : printViewGeometry?.transforms ?? [:]
     }
 
-    /// What `displayedMesh` and `displayedSolidTransforms` show, for agent captures.
-    var viewportCaptureContext: ViewportCaptureContext {
-        var context = ViewportCaptureContext(revisionID: displayedMesh == nil ? nil : builtRevisionID,
-                                             printVersion: printVersionView, printLayout: printLayoutView)
-        if !showsPrintView, let motion = mesh?.assemblyMotion, let positions = assemblyPose?.positions {
-            context.jointPositions = motion.independentPositions(positions)
-        }
-        return context
-    }
-
     var current: ModelSpec? { revisions.first(where: { $0.id == selectedRevisionID })?.model }
     var title: String { projectName ?? revisions.last?.model.title ?? "Untitled design" }
     /// The header names the active file, including any collision suffix chosen
@@ -502,12 +489,16 @@ final class AppState {
     }
     /// The selected version's colors with the color editor's uncommitted choice.
     var viewportSolidColors: [Int: PartColor] {
+        let previewed = partColorPreviewOverrides
+        guard !previewed.isEmpty, let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return solidColors }
+        return PartColorState.solidColors(in: partTree, overrides: (revision.partColors ?? [:]).merging(previewed) { $1 })
+    }
+    /// The color editor's uncommitted choice for its parts, by part ID.
+    private var partColorPreviewOverrides: [String: PartColor] {
         guard let editor = partColorEditor, editor.revisionID == selectedRevisionID, let choice = partColorPreview,
-              let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return solidColors }
+              let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return [:] }
         let current = Self.completePartColors(in: partTree, stored: revision.partColors ?? [:])
-        var colors = revision.partColors ?? [:]
-        for id in editor.targetIDs { colors[id] = choice.applied(to: current[id] ?? PartColorState.defaultFinish) }
-        return PartColorState.solidColors(in: partTree, overrides: colors)
+        return Dictionary(editor.targetIDs.map { ($0, choice.applied(to: current[$0] ?? PartColorState.defaultFinish)) }) { $1 }
     }
     /// Solids the open color editor changes. The viewport shows their color
     /// rather than the selection fill.
@@ -874,13 +865,12 @@ final class AppState {
         normalizeCodexSelection()
         var settings = codexSettings
         settings.reasoningEffort = reasoningEffort.rawValue
-        let selection = capturedRequestSelection()
-        do { try selection?.validate() }
+        let view = capturedRequestView()
+        do { try view?.validate() }
         catch { self.error = error.localizedDescription; return }
         let request = ProjectQueuedRequest(content: enteredText, attachments: pendingAttachments.isEmpty ? nil : pendingAttachments,
-                                           codexSettings: settings, selection: selection,
-                                           originRevisionID: selection?.revisionID ?? selectedRevisionID)
-        if let viewportView { requestViews[request.id] = CADAgentRenderer.capture(view: viewportView) }
+                                           codexSettings: settings, requestView: view,
+                                           originRevisionID: view?.revisionID ?? selectedRevisionID)
         // A submitted request starts persistence, even if it is later canceled
         // or fails. Drafts and settings alone must not create an empty file.
         projectSavingEnabled = true
@@ -897,20 +887,26 @@ final class AppState {
         }
     }
 
-    private func capturedRequestSelection() -> ProjectSelectionContext? {
-        guard let revisionID = selectedRevisionID else { return nil }
+    /// What the user sees and has selected now, for a request.
+    func capturedRequestView() -> ProjectRequestView? {
+        guard let revisionID = (displayedMesh == nil ? nil : builtRevisionID) ?? selectedRevisionID else { return nil }
+        let viewport = viewportView?.requestViewport()
         // 3D printing view selections refer to the displayed geometry in its
         // built coordinates, never to the plate layout. While a view is being
         // prepared, selected features still index their previous geometry.
         if showsPrintView {
             let geometry = displayedMesh.map(displayedFeatureGeometry) ?? selectedFeaturesGeometry
-            return ProjectSelectionContext.capture(revisionID: revisionID, preview: geometry?.preview, nodes: partTree,
+            return ProjectRequestView.capture(revisionID: revisionID, preview: geometry?.preview, nodes: partTree,
                 selectedSolids: selectedSolids, selectedNodeIDs: selectedPartNodeIDs, selectedFeatures: selectedFeatures,
-                printVersion: geometry?.printVersion ?? printVersionView)
+                printVersion: geometry?.printVersion ?? printVersionView, printLayout: printLayoutView,
+                hiddenSolids: hiddenSolids, hiddenPartIDs: hiddenPartIDs, colorOverrides: partColorPreviewOverrides,
+                viewport: viewport)
         }
-        return ProjectSelectionContext.capture(revisionID: revisionID, preview: mesh, nodes: partTree,
+        let positions = mesh?.assemblyMotion.map { $0.independentPositions(assemblyPose?.positions ?? [:]) } ?? [:]
+        return ProjectRequestView.capture(revisionID: revisionID, preview: mesh, nodes: partTree,
             selectedSolids: selectedSolids, selectedNodeIDs: selectedPartNodeIDs, selectedFeatures: selectedFeatures,
-            assemblyPose: assemblyPose)
+            assemblyPose: assemblyPose, jointPositions: positions, hiddenSolids: hiddenSolids, hiddenPartIDs: hiddenPartIDs,
+            colorOverrides: partColorPreviewOverrides, viewport: viewport)
     }
 
     var canBeginEditingQueuedRequests: Bool { !isReadingDraftAttachments }
@@ -1016,7 +1012,6 @@ final class AppState {
         preparingQueuedRequestIDs.remove(id)
         queuedRequestErrors.removeValue(forKey: id)
         queuedRequests.removeAll { $0.id == id }
-        requestViews.removeValue(forKey: id)?.cancel()
         if editingQueuedRequestID == id { restoreQueuedRequestComposerDraft() }
         refreshSteeringAvailability()
         autosave()
@@ -1053,14 +1048,14 @@ final class AppState {
             do {
                 let content = request.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "Use the attached source files as additional information for the current design request." : request.content
-                let origin = request.selection.flatMap { selection in self.revisions.first { $0.id == selection.revisionID }?.model }
+                let origin = request.requestView.flatMap { view in self.revisions.first { $0.id == view.revisionID }?.model }
                 let turn = try await self.codex.steer(prompt: content, attachments: request.attachments ?? [],
-                                                      selection: request.selection, selectionModel: origin)
+                                                      requestView: request.requestView, requestViewModel: origin)
                 guard self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id else { return }
                 // Keep the item in the queue until this acknowledgement. A
                 // final result may arrive while the steering RPC is in flight.
                 let message = ChatMessage(role: "user", content: content, date: request.date, attachments: request.attachments,
-                                          selection: request.selection, originRevisionID: request.originRevisionID)
+                                          requestView: request.requestView, originRevisionID: request.originRevisionID)
                 if let audit = self.projectActivity.task(id: auditID), let userMessageID = audit.userMessageID,
                    let revision = self.revisions.last(where: { $0.userMessageID == userMessageID }),
                    let responseID = revision.responseMessageID,
@@ -1070,7 +1065,6 @@ final class AppState {
                 self.projectActivity.acknowledgeSteering(taskID: auditID, requestID: id, messageID: message.id,
                                                         content: content, turn: turn)
                 self.queuedRequests.removeAll { $0.id == id }
-                self.requestViews.removeValue(forKey: id)?.cancel()
                 self.queuedRequestErrors.removeValue(forKey: id)
                 self.isSendingQueuedRequestID = nil
                 self.steeringTask = nil
@@ -1224,8 +1218,6 @@ final class AppState {
         steeringTask?.cancel(); steeringTask = nil
         for task in queueSourceTasks.values { task.cancel() }
         queueSourceTasks.removeAll(); queueSourceTokens.removeAll(); preparingQueuedRequestIDs = []
-        for task in requestViews.values { task.cancel() }
-        requestViews.removeAll()
         isSendingQueuedRequestID = nil; editingQueuedRequestID = nil
         cancelQueuedAttachmentRead()
         queuedRequestComposerDraft = nil
@@ -1243,7 +1235,6 @@ final class AppState {
 
     private func startRequest(_ request: ProjectQueuedRequest) {
         guard !isWorking else { return }
-        let requestView = requestViews.removeValue(forKey: request.id)
         queueCanAdvance = false
         setSteeringAvailable(false)
         let hasImages = (request.attachments ?? []).contains(where: \.isImage)
@@ -1262,12 +1253,12 @@ final class AppState {
         let previousSolidColors = PartColorState.solidColors(in: previousLayout.nodes, overrides: previousColors)
         let previousHiddenSolids = hiddenSolids
         let versions = ProjectVersionContext(revisions: revisions, selectedRevisionID: selectedRevisionID)
-        let selectionModels = Dictionary(uniqueKeysWithValues: revisions.map { ($0.id, $0.model) })
-        let selectionModel = request.selection.flatMap { selectionModels[$0.revisionID] }
+        let revisionModels = Dictionary(uniqueKeysWithValues: revisions.map { ($0.id, $0.model) })
+        let requestViewModel = request.requestView.flatMap { revisionModels[$0.revisionID] }
         let history = messages
         let attached = request.attachments ?? []
         let userMessage = ChatMessage(role: "user", content: text, attachments: attached.isEmpty ? nil : attached,
-                                      selection: request.selection, originRevisionID: request.originRevisionID)
+                                      requestView: request.requestView, originRevisionID: request.originRevisionID)
         messages.append(userMessage)
         let token = UUID(); operationID = token
         let feedback = CodexConversationFeedback()
@@ -1324,14 +1315,13 @@ final class AppState {
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,
-                                                    viewport: viewportView, screenshot: .request(requestView),
-                                                    hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
+                                                    viewport: viewportView, hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
                                                     onSteeringAvailability: { [weak self] available in
                     Task { @MainActor in
                         guard let self, self.operationID == token else { return }
                         self.setSteeringAvailable(available)
                     }
-                }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions,
+                }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
                 // Take the single-use validated geometry before any early exit,
                 // so the service never retains it past this request.
@@ -1413,7 +1403,7 @@ final class AppState {
                             guard let self, self.operationID == token else { return }
                             self.setSteeringAvailable(available)
                         }
-                    }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions,
+                    }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
@@ -2586,7 +2576,7 @@ final class AppState {
         conversationFocus = ConversationFocus(messageID: messageID, reveals: false)
         selectRevision(revisionID)
         clearSelections()
-        guard let selection = message.selection, selection.revisionID == revisionID else { return }
+        guard let selection = message.requestView, selection.hasSelection, selection.revisionID == revisionID else { return }
         if selection.printVersion == true { printVersionView = true }
         pendingRequestSelection = selection
         applyPendingRequestSelection()

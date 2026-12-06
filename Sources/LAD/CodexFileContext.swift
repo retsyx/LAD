@@ -23,19 +23,22 @@ struct CodexImageReference: Codable, Sendable {
 
 /// Native topology indices are meaningful only in this immutable origin recipe.
 /// The JSON and required input bytes remain local references, never prompt text.
-struct CodexSelectionFile: Codable, Sendable {
-    var selection: ProjectSelectionContext
-    var originRecipeStatus: String
+struct CodexRequestViewFile: Codable, Sendable {
+    var requestView: ProjectRequestView
+    /// Staged only for a selection, whose native indices belong to that recipe.
+    var originRecipeStatus: String?
     var originModel: CodexSourceReference?
     var originGeometryInputsManifestPath: String?
     var originMatchesCurrent: Bool
 }
 
-struct CodexSelectionHistoryReference: Codable, Sendable {
+struct CodexRequestViewHistoryReference: Codable, Sendable {
     var messageID: UUID
     var messageDate: Date
+    var requestViewID: UUID
     var revisionID: UUID
-    var selectionPath: String
+    var hasSelection: Bool
+    var requestViewPath: String
 }
 
 struct CodexFileContext: Sendable {
@@ -51,15 +54,14 @@ struct CodexFileContext: Sendable {
     var currentImagePaths: [String] = []
     var partLayoutPath: String? = nil
     var inputAssetsPath: String? = nil
-    var selectionPath: String? = nil
-    var selectionPartCount = 0
-    var selectionFeatureCount = 0
-    var selectionOriginMatchesCurrent = false
-    var selectionManifestPath: String? = nil
+    var requestView: ProjectRequestView? = nil
+    var requestViewPath: String? = nil
+    var requestViewOriginMatchesCurrent = false
+    var requestViewManifestPath: String? = nil
 
     static func prepare(current: ModelSpec?, history: [ChatMessage], attachments: [SourceAttachment], directory: URL,
-                        partLayout: PartLayout? = nil, selection: ProjectSelectionContext? = nil,
-                        selectionModel: ModelSpec? = nil, selectionModelsByRevision: [UUID: ModelSpec] = [:]) throws -> CodexFileContext {
+                        partLayout: PartLayout? = nil, requestView: ProjectRequestView? = nil,
+                        requestViewModel: ModelSpec? = nil, revisionModels: [UUID: ModelSpec] = [:]) throws -> CodexFileContext {
         let manager = FileManager.default
         let context = directory.appendingPathComponent("context", isDirectory: true)
         try manager.createDirectory(at: context, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -202,56 +204,54 @@ struct CodexFileContext: Sendable {
         var files = CodexFileContext(currentModelPath: modelPath, sources: references, images: currentImageReferences,
                                      imageManifestPath: imageManifestPath, currentImagePaths: currentImageReferences.map(\.readPath),
                                      partLayoutPath: layoutPath, inputAssetsPath: assetsPath)
-        if let selection, !selection.parts.isEmpty || !selection.features.isEmpty {
-            let origin = selectionModel ?? selectionModelsByRevision[selection.revisionID]
-            let staged = try stageSelection(selection, originModel: origin, current: current,
-                                            directory: directory, folder: "context")
-            files.selectionPath = staged.path
-            files.selectionPartCount = selection.parts.count
-            files.selectionFeatureCount = selection.features.count
-            files.selectionOriginMatchesCurrent = staged.originMatchesCurrent
+        if let requestView {
+            let origin = requestViewModel ?? revisionModels[requestView.revisionID]
+            let staged = try stageRequestView(requestView, originModel: origin, current: current,
+                                              directory: directory, folder: "context")
+            files.requestView = requestView
+            files.requestViewPath = staged.path
+            files.requestViewOriginMatchesCurrent = staged.originMatchesCurrent
         }
-        let requestSelectionRevisionID = selection?.revisionID
         var originFolders: [UUID: String] = [:]
-        if let requestSelectionRevisionID, files.selectionPath != nil { originFolders[requestSelectionRevisionID] = "context" }
-        var historical: [CodexSelectionHistoryReference] = []
+        if let requestView { originFolders[requestView.revisionID] = "context" }
+        var historical: [CodexRequestViewHistoryReference] = []
         for message in history {
-            guard let selection = message.selection, !selection.parts.isEmpty || !selection.features.isEmpty else { continue }
-            let origin = selectionModelsByRevision[selection.revisionID]
-                ?? (selection.revisionID == requestSelectionRevisionID ? selectionModel : nil)
-            let originFolder = originFolders[selection.revisionID] ?? "context/selection-origins/\(selection.revisionID.uuidString)"
-            originFolders[selection.revisionID] = originFolder
-            let staged = try stageSelection(selection, originModel: origin, current: current,
-                                            directory: directory, folder: "context/selections/\(message.id.uuidString)", originFolder: originFolder)
-            historical.append(CodexSelectionHistoryReference(messageID: message.id, messageDate: message.date,
-                revisionID: selection.revisionID, selectionPath: staged.path))
+            guard let view = message.requestView else { continue }
+            let origin = revisionModels[view.revisionID]
+                ?? (view.revisionID == requestView?.revisionID ? requestViewModel : nil)
+            let originFolder = originFolders[view.revisionID] ?? "context/request-view-origins/\(view.revisionID.uuidString)"
+            originFolders[view.revisionID] = originFolder
+            let staged = try stageRequestView(view, originModel: origin, current: current, directory: directory,
+                                              folder: "context/request-views/\(message.id.uuidString)", originFolder: originFolder)
+            historical.append(CodexRequestViewHistoryReference(messageID: message.id, messageDate: message.date,
+                requestViewID: view.id, revisionID: view.revisionID, hasSelection: view.hasSelection, requestViewPath: staged.path))
         }
         if !historical.isEmpty {
             let workspace = try CADAgentWorkspace(directory: directory)
-            files.selectionManifestPath = try workspace.write(try selectionEncoder.encode(historical), path: "context/selections.json").path
+            files.requestViewManifestPath = try workspace.write(try Self.encoder.encode(historical), path: "context/request-views.json").path
         }
         return files
     }
 
     /// Used for both the initial request and unique same-turn steering folders.
     /// It never rebuilds geometry or changes the worker's current design inputs.
-    static func stageSelection(_ selection: ProjectSelectionContext, originModel: ModelSpec?, current: ModelSpec?,
-                               directory: URL, folder: String, originFolder: String? = nil) throws -> (path: String, originMatchesCurrent: Bool) {
-        try selection.validate()
+    static func stageRequestView(_ requestView: ProjectRequestView, originModel: ModelSpec?, current: ModelSpec?,
+                                 directory: URL, folder: String, originFolder: String? = nil) throws -> (path: String, originMatchesCurrent: Bool) {
+        try requestView.validate()
         let workspace = try CADAgentWorkspace(directory: directory)
-        let encoder = selectionEncoder
+        let encoder = Self.encoder
         var modelReference: CodexSourceReference?
         var inputsPath: String?
-        if var model = originModel {
+        if requestView.hasSelection, var model = originModel {
             var inputs: [[String: String]] = []
             func stageInput(_ data: Data, name: String, format: String, id: String?, binding: String) throws {
                 guard !data.isEmpty, data.count <= ProjectStore.maximumSTEPBytes else {
                     throw LADError.message("A selected design's required geometry input exceeds the storage limit.")
                 }
                 let digest = SHA256.hexDigest(data)
-                let path = "context/selection-assets/\(digest).\(format)"
+                let path = "context/origin-assets/\(digest).\(format)"
                 // Content addressing shares exact original inputs across all
-                // historical selections while keeping old references immutable.
+                // historical views while keeping old references immutable.
                 let url: URL
                 if let existing = try? workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes), existing == data {
                     url = try workspace.url(path)
@@ -273,15 +273,15 @@ struct CodexFileContext: Sendable {
             model.sourceSTEP = nil
             model.inputAssets = nil
             let bytes = try encoder.encode(model)
-            let modelPath = (originFolder ?? folder) + "/selection-origin-model.json"
+            let modelPath = (originFolder ?? folder) + "/origin-model.json"
             let url: URL
             if let existing = try? workspace.read(modelPath, maximumBytes: maximumContextBytes), existing == bytes {
                 url = try workspace.url(modelPath)
             } else { url = try workspace.write(bytes, path: modelPath) }
-            modelReference = CodexSourceReference(name: "selection-origin-model.json", path: url.path, readPath: url.path,
+            modelReference = CodexSourceReference(name: "origin-model.json", path: url.path, readPath: url.path,
                 sha256: SHA256.hexDigest(bytes), byteCount: bytes.count)
             if !inputs.isEmpty {
-                let path = (originFolder ?? folder) + "/selection-geometry-inputs.json"
+                let path = (originFolder ?? folder) + "/origin-geometry-inputs.json"
                 let data = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
                 if let existing = try? workspace.read(path, maximumBytes: maximumContextBytes), existing == data {
                     inputsPath = try workspace.url(path).path
@@ -289,13 +289,14 @@ struct CodexFileContext: Sendable {
             }
         }
         let matches = originModel != nil && originModel == current
-        let file = CodexSelectionFile(selection: selection, originRecipeStatus: originModel == nil ? "unavailable" : "available", originModel: modelReference,
-                                      originGeometryInputsManifestPath: inputsPath, originMatchesCurrent: matches)
-        let path = try workspace.write(try encoder.encode(file), path: folder + "/selection.json").path
+        let status = requestView.hasSelection ? (originModel == nil ? "unavailable" : "available") : nil
+        let file = CodexRequestViewFile(requestView: requestView, originRecipeStatus: status,
+                                        originModel: modelReference, originGeometryInputsManifestPath: inputsPath, originMatchesCurrent: matches)
+        let path = try workspace.write(try encoder.encode(file), path: folder + "/request-view.json").path
         return (path, matches)
     }
 
-    private static var selectionEncoder: JSONEncoder {
+    private static var encoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return encoder

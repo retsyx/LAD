@@ -177,13 +177,13 @@ struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     var attachments: [SourceAttachment]? = nil
     /// Assistant updates, conversational replies, and validated CAD closeouts.
     var phase: String? = nil
-    /// Immutable user selection captured when this request was submitted.
-    var selection: ProjectSelectionContext? = nil
+    /// What the user saw and selected when submitting this request.
+    var requestView: ProjectRequestView? = nil
     /// The version displayed when this request was submitted, which its
-    /// selection belongs to.
+    /// view belongs to.
     var originRevisionID: UUID? = nil
 
-    var requestRevisionID: UUID? { originRevisionID ?? selection?.revisionID }
+    var requestRevisionID: UUID? { originRevisionID ?? requestView?.revisionID }
 }
 
 /// A submitted follow-up awaiting its own turn; distinct from sent chat history.
@@ -198,7 +198,7 @@ struct ProjectQueuedRequest: Codable, Sendable, Identifiable, Equatable {
     /// may disappear or be retargeted before this request is dispatched.
     var capturedSourcePaths: [String]? = nil
     /// Retained while queued, edited or sent as same-turn information.
-    var selection: ProjectSelectionContext? = nil
+    var requestView: ProjectRequestView? = nil
     /// The version displayed at submission, not the one current at dispatch.
     var originRevisionID: UUID? = nil
 }

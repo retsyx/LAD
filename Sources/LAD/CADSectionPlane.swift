@@ -70,6 +70,20 @@ struct CADSectionPlane: Equatable, Sendable {
         guard equation.w.isFinite else { return nil }
     }
 
+    /// Restores a recorded plane with its basis, which places its hatch pattern.
+    init?(center: SIMD3<Double>, origin: SIMD3<Double>, normal: SIMD3<Double>, horizontal: SIMD3<Double>) {
+        let normalLength = simd_length(normal)
+        guard (0..<3).allSatisfy({ Float(center[$0]).isFinite && Float(origin[$0]).isFinite }),
+              normalLength.isFinite, normalLength > 1e-12 else { return nil }
+        let unitNormal = normal / normalLength
+        let inPlane = horizontal - unitNormal * simd_dot(horizontal, unitNormal)
+        let inPlaneLength = simd_length(inPlane)
+        guard inPlaneLength.isFinite, inPlaneLength > 1e-9 else { return nil }
+        self.init(center: center, origin: origin, initialNormal: unitNormal, initialHorizontal: inPlane / inPlaneLength,
+                  tilt: 0, swing: 0)
+        guard equation.w.isFinite else { return nil }
+    }
+
     private init(center: SIMD3<Double>, origin: SIMD3<Double>, initialNormal: SIMD3<Double>, initialHorizontal: SIMD3<Double>,
                  offset: Double? = nil, tilt: Double, swing: Double) {
         self.center = center
