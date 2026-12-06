@@ -9,7 +9,7 @@ struct LADHelpView: View {
                 control("Command-left-drag", "Move a mechanism part within its mates and travel limits")
                 control("Parts tree", "Select whole parts or folders")
                 control("Right-click", "Context menu")
-                control("Right-drag", "Rotate about the design’s geometric center")
+                control("Right-drag", "Orbit")
                 control("Click cube face", "Fit design from that direction")
                 control("Click cube face border", "Fit design from the opposite direction")
                 control("Click cube corner", "Fit design from that isometric direction")

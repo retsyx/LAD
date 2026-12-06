@@ -238,6 +238,9 @@ final class CADSceneView: NSView {
     private struct RightMouseGesture {
         let start: NSPoint
         var previous: NSPoint
+        /// The first design surface point under the click, which an orbit
+        /// turns about. Without one, orbit turns about the design center.
+        let pivot: SIMD3<Double>?
         var isDragging = false
     }
     private var rightGesture: RightMouseGesture?
@@ -2136,7 +2139,7 @@ final class CADSceneView: NSView {
         window?.makeFirstResponder(self)
         clearHover()
         let point = convert(event.locationInWindow, from: nil)
-        rightGesture = RightMouseGesture(start: point, previous: point)
+        rightGesture = RightMouseGesture(start: point, previous: point, pivot: surfacePoint(at: point))
     }
     override func rightMouseUp(with event: NSEvent) {
         guard let gesture = rightGesture else { return }
@@ -2166,7 +2169,7 @@ final class CADSceneView: NSView {
         if event.modifierFlags.contains(.shift) {
             rig.pan(dx: dx, dy: dy, height: bounds.height)
         } else {
-            rig.orbitAroundCenter(dx: dx, dy: dy)
+            rig.orbit(dx: dx, dy: dy, around: gesture.pivot ?? rig.orbitCenter)
         }
         applyCamera()
     }
@@ -2366,8 +2369,13 @@ final class CADSceneView: NSView {
     }
 
     private func anchor(at point: NSPoint) -> SIMD3<Double> {
-        if let p = surfaceHit(at: point)?.worldCoordinates { return SIMD3(Double(p.x), Double(p.y), Double(p.z)) }
-        return rig.planeAnchor(x: point.x, y: point.y, width: bounds.width, height: bounds.height)
+        surfacePoint(at: point) ?? rig.planeAnchor(x: point.x, y: point.y, width: bounds.width, height: bounds.height)
+    }
+
+    /// Where the ray through `point` first meets a visible design surface or section cap.
+    private func surfacePoint(at point: NSPoint) -> SIMD3<Double>? {
+        guard let p = surfaceHit(at: point)?.worldCoordinates else { return nil }
+        return SIMD3(Double(p.x), Double(p.y), Double(p.z))
     }
 
     func feature(at point: NSPoint) -> CADFeatureID? {

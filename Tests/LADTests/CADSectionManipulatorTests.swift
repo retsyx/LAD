@@ -36,7 +36,7 @@ final class CADSectionManipulatorTests: XCTestCase {
 
         for orthographic in [false, true] {
             rig.usesOrthographicProjection = orthographic
-            rig.orbitAroundCenter(dx: 92, dy: -32)
+            rig.orbit(dx: 92, dy: -32, around: rig.orbitCenter)
             rig.roll += 0.21
             rig.zoom(factor: 0.88, anchor: rig.target)
             let projection = rig.projection(width: viewport.width, height: viewport.height)

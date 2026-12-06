@@ -4,7 +4,8 @@ import simd
 /// Orbit camera in the Z-up CAD coordinate system. All arithmetic stays in Double precision.
 struct CameraRig {
     var target = SIMD3<Double>(0, 0, 0)
-    /// Fixed model-space pivot, independent of cursor zoom and view panning.
+    /// Design bounds center, independent of cursor zoom and view panning.
+    /// Orbits that start off the design turn about it.
     var orbitCenter = SIMD3<Double>(0, 0, 0)
     var distance: Double = 180
     var radius: Double = 50
@@ -82,16 +83,17 @@ struct CameraRig {
         target += right * (-dx * units) + up * (dy * units)
     }
 
-    /// Each drag increment orbits the design center about the current viewport's up and right axes.
-    mutating func orbitAroundCenter(dx: Double, dy: Double) {
+    /// Each drag increment turns the camera about `pivot`, around the current
+    /// viewport's up and right axes. The pivot keeps its screen position.
+    mutating func orbit(dx: Double, dy: Double, around pivot: SIMD3<Double>) {
         let travel = hypot(dx, dy)
-        guard travel > 0, travel.isFinite else { return }
+        guard travel > 0, travel.isFinite, pivot.x.isFinite, pivot.y.isFinite, pivot.z.isFinite else { return }
         let axes = viewAxes
         let axis = axes.up * (dx / travel) + axes.right * (dy / travel)
         let rotation = simd_quatd(angle: -0.008 * travel, axis: axis)
         let rotatedRight = rotation.act(axes.right)
         let rotatedBack = rotation.act(backward)
-        target = orbitCenter + rotation.act(target - orbitCenter)
+        target = pivot + rotation.act(target - pivot)
 
         let horizontal = hypot(rotatedBack.x, rotatedBack.y)
         guard horizontal > 1e-12 else {

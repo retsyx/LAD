@@ -70,7 +70,7 @@ final class CameraRigTests: XCTestCase {
         rig.pan(dx: 45, dy: -23, height: 800)
         rig.zoom(factor: 0.6, anchor: SIMD3(165, -80, 7))
         let before = rig.project(center, width: 1200, height: 800)
-        rig.orbitAroundCenter(dx: 80, dy: 25)
+        rig.orbit(dx: 80, dy: 25, around: rig.orbitCenter)
         let after = rig.project(center, width: 1200, height: 800)
         XCTAssertEqual(before.x, after.x, accuracy: 1e-9)
         XCTAssertEqual(before.y, after.y, accuracy: 1e-9)
@@ -108,7 +108,7 @@ final class CameraRigTests: XCTestCase {
             rig.usesOrthographicProjection = orthographic
             rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)
             rig.pan(dx: 35, dy: -20, height: 800)
-            rig.orbitAroundCenter(dx: 40, dy: 15)
+            rig.orbit(dx: 40, dy: 15, around: rig.orbitCenter)
             let surface = rig.orbitCenter + rig.backward * (rig.radius * 0.6)
             rig.zoom(factor: 1e10, anchor: surface)
             XCTAssertGreaterThan(abs(simd_dot(rig.target - rig.orbitCenter, rig.backward)), rig.radius * 1000,
@@ -127,7 +127,7 @@ final class CameraRigTests: XCTestCase {
             rig.usesOrthographicProjection = orthographic
             rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)
             rig.pan(dx: 35, dy: -20, height: 800)
-            rig.orbitAroundCenter(dx: 40, dy: 15)
+            rig.orbit(dx: 40, dy: 15, around: rig.orbitCenter)
             let initialDistance = rig.distance
             let surface = rig.orbitCenter + rig.backward * (rig.radius * 0.6)
             let cursor = rig.project(surface, width: 1200, height: 800)
@@ -201,7 +201,7 @@ final class CameraRigTests: XCTestCase {
         let cameraRadius = simd_length(rig.position - center)
         let targetRadius = simd_length(rig.target - center)
         let before = rig.project(center, width: 1200, height: 800)
-        rig.orbitAroundCenter(dx: 42, dy: 17)
+        rig.orbit(dx: 42, dy: 17, around: rig.orbitCenter)
         let after = rig.project(center, width: 1200, height: 800)
         XCTAssertEqual(simd_length(rig.position - center), cameraRadius, accuracy: 1e-9)
         XCTAssertEqual(simd_length(rig.target - center), targetRadius, accuracy: 1e-9)
@@ -210,12 +210,34 @@ final class CameraRigTests: XCTestCase {
         XCTAssertEqual(rig.orbitCenter, center)
     }
 
+    func testOrbitAboutSurfacePivotKeepsItsScreenPositionAndDistance() {
+        for orthographic in [false, true] {
+            var rig = CameraRig()
+            rig.usesOrthographicProjection = orthographic
+            rig.fit(bounds: [50, 10, 0, 150, 60, 40], width: 1200, height: 800)
+            rig.pan(dx: 64, dy: -18, height: 800)
+            rig.zoom(factor: 0.65, anchor: SIMD3<Double>(105, 25, 30))
+            let center = rig.orbitCenter
+            let pivot = SIMD3<Double>(62, 48, 40)
+            let eyeRadius = simd_length(rig.position - pivot)
+            let before = rig.project(pivot, width: 1200, height: 800)
+            let centerBefore = rig.project(center, width: 1200, height: 800)
+            rig.orbit(dx: 42, dy: 17, around: pivot)
+            let after = rig.project(pivot, width: 1200, height: 800)
+            XCTAssertEqual(before.x, after.x, accuracy: 1e-9)
+            XCTAssertEqual(before.y, after.y, accuracy: 1e-9)
+            XCTAssertEqual(simd_length(rig.position - pivot), eyeRadius, accuracy: 1e-9)
+            XCTAssertGreaterThan(simd_distance(rig.project(center, width: 1200, height: 800), centerBefore), 10)
+            XCTAssertEqual(rig.orbitCenter, center)
+        }
+    }
+
     func testFitUsesGeometricBoundsMidpointForPivotAndFraming() {
         var rig = CameraRig()
         rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)
         XCTAssertEqual(rig.orbitCenter, SIMD3(146, -91, 1))
         XCTAssertEqual(rig.target, SIMD3(146, -91, 1))
-        rig.orbitAroundCenter(dx: 100, dy: -35)
+        rig.orbit(dx: 100, dy: -35, around: rig.orbitCenter)
         XCTAssertEqual(rig.target, rig.orbitCenter)
     }
 
@@ -224,7 +246,7 @@ final class CameraRigTests: XCTestCase {
         rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)
         XCTAssertEqual(rig.orbitCenter, SIMD3(146, -91, 1))
         let centerScreen = rig.project(rig.orbitCenter, width: 1200, height: 800)
-        rig.orbitAroundCenter(dx: 80, dy: 25)
+        rig.orbit(dx: 80, dy: 25, around: rig.orbitCenter)
         XCTAssertEqual(rig.target, rig.orbitCenter)
         let after = rig.project(rig.orbitCenter, width: 1200, height: 800)
         XCTAssertEqual(centerScreen.x, after.x, accuracy: 1e-9)
@@ -238,13 +260,13 @@ final class CameraRigTests: XCTestCase {
         rig.pan(dx: 32, dy: 20, height: 800)
         let before = rig.project(center, width: 1200, height: 800)
         for dy in [10_000.0, 30, -10_000, -30] {
-            rig.orbitAroundCenter(dx: 50, dy: dy)
+            rig.orbit(dx: 50, dy: dy, around: rig.orbitCenter)
             let after = rig.project(center, width: 1200, height: 800)
             XCTAssertEqual(before.x, after.x, accuracy: 1e-7)
             XCTAssertEqual(before.y, after.y, accuracy: 1e-7)
         }
         for _ in 0..<10_000 {
-            rig.orbitAroundCenter(dx: 97, dy: 13)
+            rig.orbit(dx: 97, dy: 13, around: rig.orbitCenter)
             XCTAssertLessThanOrEqual(abs(rig.yaw), .pi)
             XCTAssertLessThanOrEqual(abs(rig.elevation), .pi)
         }
@@ -266,7 +288,7 @@ final class CameraRigTests: XCTestCase {
             var reachedUpsideDown = false
             for _ in 0..<(2 * steps) {
                 let previous = rig
-                rig.orbitAroundCenter(dx: 0, dy: direction * step / 0.008)
+                rig.orbit(dx: 0, dy: direction * step / 0.008, around: rig.orbitCenter)
                 reachedUpsideDown = reachedUpsideDown || rig.up.z < 0
                 XCTAssertLessThanOrEqual(abs(rig.elevation), .pi)
                 XCTAssertEqual(acos(min(simd_dot(previous.backward, rig.backward), 1)), step, accuracy: 1e-9)
@@ -295,7 +317,7 @@ final class CameraRigTests: XCTestCase {
                 let before = rig
                 let near = rig.orbitCenter + rig.backward * (rig.radius * 0.5)
                 let projected = rig.project(near, width: 1200, height: 800)
-                rig.orbitAroundCenter(dx: delta.x, dy: delta.y)
+                rig.orbit(dx: delta.x, dy: delta.y, around: rig.orbitCenter)
                 let movement = rig.project(near, width: 1200, height: 800) - projected
                 // Projection is bottom-up, while positive orbit dy is a downward drag.
                 let direction = simd_normalize(SIMD2(delta.x, -delta.y))

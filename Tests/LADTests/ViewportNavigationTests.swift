@@ -19,8 +19,9 @@ final class ViewportNavigationTests: XCTestCase {
         view.onSelectionChanged = { _ in selectionChanges += 1 }
         view.onFeatureSelectionChanged = { _ in selectionChanges += 1 }
 
-        view.rightMouseDown(with: try event(.rightMouseDown, x: 200, y: 200))
-        let drag = try event(.rightMouseDragged, x: 240, y: 220)
+        // Start in empty space, where orbit turns about the design center.
+        view.rightMouseDown(with: try event(.rightMouseDown, x: 40, y: 440))
+        let drag = try event(.rightMouseDragged, x: 80, y: 460)
         XCTAssertEqual(drag.deltaX, 0, "This event reproduces input sources that provide positions without relative deltas.")
         XCTAssertEqual(drag.deltaY, 0)
         view.rightMouseDragged(with: drag)
@@ -35,7 +36,32 @@ final class ViewportNavigationTests: XCTestCase {
         for (before, after) in zip(edgeSources, edges.sources) { XCTAssertTrue(before === after) }
         XCTAssertFalse(view.isPreparingResources)
         XCTAssertEqual(selectionChanges, 0)
-        view.rightMouseUp(with: try event(.rightMouseUp, x: 240, y: 220))
+        view.rightMouseUp(with: try event(.rightMouseUp, x: 80, y: 460))
+    }
+
+    @MainActor
+    func testRightDragStartingOnTheDesignTurnsAboutTheClickedSurfacePoint() async throws {
+        for projection in ViewportProjectionMode.allCases {
+            let view = try await readyView(projection: projection)
+            let camera = try XCTUnwrap(view.pointOfView)
+            let hit = try XCTUnwrap(view.hitTest(NSPoint(x: 200, y: 200),
+                                                 options: [.categoryBitMask: CADViewportCategory.pickableFaces]).first)
+            let surface = SIMD3<Float>(Float(hit.worldCoordinates.x), Float(hit.worldCoordinates.y),
+                                       Float(hit.worldCoordinates.z))
+            let eyeRadius = simd_distance(camera.simdPosition, surface)
+            let center = try projectedOrigin(in: view)
+
+            view.rightMouseDown(with: try event(.rightMouseDown, x: 200, y: 200))
+            view.rightMouseDragged(with: try event(.rightMouseDragged, x: 240, y: 220))
+            view.rightMouseDragged(with: try event(.rightMouseDragged, x: 290, y: 170))
+            let pivot = try projected(surface, in: view)
+            XCTAssertEqual(pivot.x, 200, accuracy: 0.05)
+            XCTAssertEqual(pivot.y, 200, accuracy: 0.05)
+            XCTAssertEqual(simd_distance(camera.simdPosition, surface), eyeRadius, accuracy: 1e-3)
+            XCTAssertGreaterThan(simd_distance(try projectedOrigin(in: view), center), 5,
+                                 "The design center must not be the pivot.")
+            view.rightMouseUp(with: try event(.rightMouseUp, x: 290, y: 170))
+        }
     }
 
     @MainActor
@@ -202,12 +228,17 @@ final class ViewportNavigationTests: XCTestCase {
 
     @MainActor
     private func projectedOrigin(in view: CADSceneView) throws -> SIMD2<Double> {
+        try projected(.zero, in: view)
+    }
+
+    @MainActor
+    private func projected(_ point: SIMD3<Float>, in view: CADSceneView) throws -> SIMD2<Double> {
         let node = try XCTUnwrap(view.pointOfView)
         let camera = try XCTUnwrap(node.camera)
         // Project from the actual SceneKit camera state and its
         // viewport-specific projection to verify input synchronously.
         let projection = simd_float4x4(camera.projectionTransform(withViewportSize: view.bounds.size))
-        let clip = projection * simd_inverse(node.simdWorldTransform) * SIMD4<Float>(0, 0, 0, 1)
+        let clip = projection * simd_inverse(node.simdWorldTransform) * SIMD4<Float>(point, 1)
         XCTAssertGreaterThan(abs(clip.w), 1e-6)
         return SIMD2((Double(clip.x / clip.w) * 0.5 + 0.5) * Double(view.bounds.width),
                      (Double(clip.y / clip.w) * 0.5 + 0.5) * Double(view.bounds.height))
