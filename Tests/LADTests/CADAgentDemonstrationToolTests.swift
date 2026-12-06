@@ -152,6 +152,48 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
     }
 
     @MainActor
+    func testExplodeDisplacesPartsInRendersOnly() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let result = try await tools.handle(name: "lad_demonstrate", arguments: [
+            "title": "Apart", "steps": [["explode": [["parts": ["lid", "gone"], "offset": [0, 0, 4]]]], ["explode": [] as [Any]]]])
+        XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["explode"])
+        let steps = try XCTUnwrap(result.metadata["steps"] as? [[String: Any]])
+        XCTAssertEqual(steps[0]["applied"] as? [String], ["explode"])
+        XCTAssertEqual(steps[0]["unmapped"] as? [String: [String]], ["explode": ["gone"]])
+        XCTAssertEqual(steps.map { $0["transition"] as? Double }, [1, 1])
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        XCTAssertEqual(staged.steps.map(\.explodeOffsets), [["lid": [0, 0, 4]], [:]])
+        XCTAssertNil(staged.steps[0].jointPositions, "An explode leaves the pose alone.")
+
+        func lid(_ metadata: [String: Any]) throws -> [Double] {
+            let placements = try XCTUnwrap(metadata["solidTransforms"] as? [[String: Any]])
+            return placements.first { $0["solid"] as? Int == 1 }?["matrix"] as? [Double] ?? AssemblyPose.identityTransform
+        }
+        let plain = try await tools.handle(name: "lad_render", arguments: [:])
+        let built = try lid(plain.metadata)
+        let rendered = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 0]])
+        XCTAssertEqual((rendered.metadata["demonstration"] as? [String: Any])?["applied"] as? [String], ["explode"])
+        XCTAssertEqual(rendered.metadata["explodedSolidIndices"] as? [Int], [1])
+        XCTAssertEqual(try lid(rendered.metadata)[11], built[11] + 4, accuracy: 1e-12)
+        let back = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1]])
+        XCTAssertNil(back.metadata["explodedSolidIndices"])
+        let again = try await tools.handle(name: "lad_render", arguments: [:])
+        XCTAssertEqual(try lid(again.metadata), built, "The artifact's own placement never changes.")
+
+        for (explode, expected) in [([["parts": ["lid"], "offset": [0, 4]]], "offset"), ([["parts": [] as [String], "offset": [0, 0, 4]]], "parts"),
+                                    ([["parts": ["lid"], "offset": [0, 0, 4], "pose": 1]], "unsupported")] as [([[String: Any]], String)] {
+            do {
+                _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Invalid", "steps": [["explode": explode]]])
+                XCTFail("Accepted \(explode)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(expected), "\(explode): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @MainActor
     func testDimensionsAreMeasuredByLADAndDrawnWithTheStep() async throws {
         let fixture = try DemonstrationToolFixture(jointed: false)
         defer { fixture.remove() }

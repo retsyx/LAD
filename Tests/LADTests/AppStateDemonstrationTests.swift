@@ -138,6 +138,32 @@ final class AppStateDemonstrationTests: XCTestCase {
     }
 
     @MainActor
+    func testAnExplodeDisplacesPartsForDisplayOnly() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let transforms = state.displayedSolidTransforms
+        let response = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.responseID })
+        state.messages[response].demonstration = ProjectDemonstration(title: "Apart", revisionID: fixture.revisionID,
+            scriptedAspects: [.explode], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, explodeOffsets: ["arm": [0, 0, 5]])])
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
+        let arm = try XCTUnwrap(state.viewportSolidTransforms[1])
+        XCTAssertEqual(arm[11], (transforms[1] ?? AssemblyPose.identityTransform)[11] + 5, accuracy: 1e-12,
+                       "The viewport shows the part displaced after its pose.")
+        XCTAssertEqual(state.viewportSolidTransforms[0], transforms[0])
+        XCTAssertEqual(state.measuredSolidTransforms, transforms, "Measurements never follow an explode.")
+        XCTAssertEqual(state.displayedSolidTransforms, transforms)
+        XCTAssertFalse(state.canManipulateAssembly, "Parts are not grabbed while a demonstration displaces them.")
+        XCTAssertEqual(state.capturedRequestView()?.demonstration?.explodeOffsets, ["arm": [0, 0, 5]])
+        XCTAssertEqual(state.capturedRequestView()?.jointPositions, state.assemblyPose.map { fixture.preview.assemblyMotion!
+            .independentPositions($0.positions) }, "A request records the pose apart from the explode.")
+        state.stopDemonstration()
+        XCTAssertEqual(state.viewportSolidTransforms, transforms)
+        XCTAssertTrue(state.canManipulateAssembly)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testKeepingTheViewAdoptsTheShownPose() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

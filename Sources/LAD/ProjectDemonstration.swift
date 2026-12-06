@@ -4,9 +4,10 @@ import simd
 /// What a demonstration step can script. An aspect is scripted when any
 /// step sets it. While a demonstration shows, the viewport takes over its
 /// scripted aspects and leaves every other aspect to the user. The highlight
-/// and dimensions are overlays on whatever the viewport shows.
+/// and dimensions are overlays on whatever the viewport shows; an explode
+/// displaces parts for display only, after the pose.
 enum ProjectDemonstrationAspect: String, Codable, Sendable, CaseIterable, Comparable {
-    case camera, section, pose, visibility, highlight, dimensions
+    case camera, section, pose, explode, visibility, highlight, dimensions
 
     static func < (lhs: Self, rhs: Self) -> Bool {
         allCases.firstIndex(of: lhs)! < allCases.firstIndex(of: rhs)!
@@ -128,6 +129,14 @@ struct ProjectDemonstrationDimension: Codable, Sendable, Equatable {
     }
 }
 
+/// Parts an exploded view moves apart by one displacement, for display only.
+struct ProjectDemonstrationExplode: Sendable, Equatable {
+    /// Part or folder IDs.
+    var parts: [String]
+    /// CAD-world millimetres.
+    var offset: [Double]
+}
+
 /// A step as the agent stages it. Every aspect is optional; a value carries
 /// forward to later steps until another step sets it. Values are already in
 /// the version's terms: cameras and section planes resolved from the
@@ -149,6 +158,8 @@ struct ProjectDemonstrationStepSpec: Sendable, Equatable {
     var showOnly: [String]? = nil
     /// Parts drawn temporarily translucent.
     var ghost: [String]? = nil
+    /// Display displacements; a later group wins for a part in two.
+    var explode: [ProjectDemonstrationExplode]? = nil
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
     /// Dimensions to measure at the step's pose; see `ProjectDemonstration.dimensionRequests`.
     var dimensions: [ProjectDemonstrationDimension.Request]? = nil
@@ -160,7 +171,7 @@ struct ProjectDemonstrationStepSpec: Sendable, Equatable {
 
     var setsVisibility: Bool { hide != nil || showOnly != nil || ghost != nil }
     /// Whether the step moves something the transition can ease.
-    var setsMotion: Bool { camera != nil || section != nil || jointPositions != nil }
+    var setsMotion: Bool { camera != nil || section != nil || jointPositions != nil || explode != nil }
 }
 
 /// One resolved step, as saved. Each scripted aspect has its complete value
@@ -177,6 +188,9 @@ struct ProjectDemonstrationStep: Codable, Sendable, Equatable {
     var section: ProjectRequestSection? = nil
     /// The complete solved pose by joint, followers included.
     var jointPositions: [String: Double]? = nil
+    /// Display displacements in CAD-world millimetres by individual part ID,
+    /// applied after the pose. Parts left out stay where the pose puts them.
+    var explodeOffsets: [String: [Double]]? = nil
     /// Individual part IDs, never folders. Highlighted parts are never hidden.
     var hiddenPartIDs: [String]? = nil
     var ghostedPartIDs: [String]? = nil
@@ -245,6 +259,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             if spec.camera != nil { aspects.insert(.camera) }
             if spec.section != nil { aspects.insert(.section) }
             if spec.jointPositions != nil { aspects.insert(.pose) }
+            if spec.explode != nil { aspects.insert(.explode) }
             if spec.setsVisibility { aspects.insert(.visibility) }
             if spec.highlight != nil { aspects.insert(.highlight) }
             if let dimensions = spec.dimensions {
@@ -261,6 +276,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         var section: ProjectRequestSection?
         var positions = version.jointPositions
         var hidden = [String](), ghosted = [String]()
+        var offsets = [String: [Double]]()
         var highlight = [ProjectDemonstrationHighlightGroup]()
         var dimensioned = Set<String>()
         var steps = [ProjectDemonstrationStep]()
@@ -280,6 +296,13 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 hidden = allParts.filter { !shown.contains($0) }
             }
             if let ids = spec.ghost { ghosted = ProjectDemonstrationTargets.parts(ids, in: version.parts) }
+            if let groups = spec.explode {
+                offsets = [:]
+                for group in groups {
+                    for part in ProjectDemonstrationTargets.parts(group.parts, in: version.parts) { offsets[part] = group.offset }
+                }
+                offsets = offsets.filter { $0.value.contains { $0 != 0 } }
+            }
             if let groups = spec.highlight { highlight = groups }
             if let dimensions = spec.dimensions {
                 dimensioned = Set(dimensions.flatMap { [$0.from.partID, $0.to.partID] }.compactMap { $0 })
@@ -293,6 +316,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 camera: aspects.contains(.camera) ? camera : nil,
                 section: aspects.contains(.section) ? section : nil,
                 jointPositions: aspects.contains(.pose) ? positions : nil,
+                explodeOffsets: aspects.contains(.explode) ? offsets : nil,
                 hiddenPartIDs: aspects.contains(.visibility) ? hidden.filter { !highlighted.contains($0) } : nil,
                 ghostedPartIDs: aspects.contains(.visibility) ? ghosted : nil,
                 highlight: aspects.contains(.highlight) ? highlight : nil,
@@ -337,6 +361,10 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             guard step.camera.map(\.isValid) ?? true, step.section.map({ $0.plane != nil }) ?? true,
                   (step.jointPositions ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.value.isFinite && abs($0.value) <= 1e9 }) else {
                 throw LADError.message("Step \(number) has an invalid camera, section or pose.")
+            }
+            guard (step.explodeOffsets ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.value.count == 3 &&
+                      $0.value.allSatisfy { $0.isFinite && abs($0) <= CADAgentCamera.maximumCoordinate } }) else {
+                throw LADError.message("Step \(number) has an invalid explode offset.")
             }
             for group in step.highlight ?? [] {
                 guard group.label.map({ text($0, maximum: ProjectDemonstrationHighlightGroup.maximumLabelLength) }) ?? true,
@@ -433,6 +461,14 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             let from = index > 0 ? previous?.section : entry.section
             frame.section = Self.section(from: from, to: step.section, eased: eased, bounds: bounds)
         }
+        if scripts(.explode) {
+            let target = step.explodeOffsets ?? [:], from = index > 0 ? previous?.explodeOffsets ?? [:] : entry.explodeOffsets
+            frame.explodeOffsets = Set(target.keys).union(from.keys).reduce(into: [:]) { result, part in
+                let start = from[part] ?? [0, 0, 0], end = target[part] ?? [0, 0, 0]
+                let offset = eased >= 1 ? end : (0..<3).map { start[$0] + (end[$0] - start[$0]) * eased }
+                if offset.contains(where: { $0 != 0 }) { result[part] = offset }
+            }
+        }
         return frame
     }
 
@@ -497,12 +533,14 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
 }
 
 /// The view a demonstration starts from: the user's camera (with its orbit
-/// center, radius and projection), section and pose. The first step eases
-/// in from it; a missing camera cuts to the first step's.
+/// center, radius and projection), section and pose, and no explode unless
+/// it plays again from its own end. The first step eases in from it; a
+/// missing camera cuts to the first step's.
 struct ProjectDemonstrationEntry: Sendable {
     var camera: CameraRig? = nil
     var section: ProjectRequestSection? = nil
     var jointPositions: [String: Double] = [:]
+    var explodeOffsets: [String: [Double]] = [:]
 }
 
 /// What the viewport shows at one moment of a demonstration. Unscripted
@@ -518,6 +556,8 @@ struct ProjectDemonstrationFrame: Sendable, Equatable {
     /// The cut while the section is scripted; nil shows none.
     var section: ProjectRequestSection? = nil
     var jointPositions: [String: Double]? = nil
+    /// Display displacements by part while the explode is scripted.
+    var explodeOffsets: [String: [Double]]? = nil
     var hiddenPartIDs: [String]? = nil
     var ghostedPartIDs: [String]? = nil
     var highlight: [ProjectDemonstrationHighlightGroup]
@@ -555,6 +595,33 @@ enum ProjectDemonstrationTargets {
         return Set(ids.flatMap { owners[$0] ?? [] })
     }
 
+    /// Explode offsets by solid; unknown parts are left out.
+    static func solidOffsets(_ offsets: [String: [Double]]?, in nodes: [PartNode]) -> [Int: SIMD3<Double>] {
+        guard let offsets, !offsets.isEmpty else { return [:] }
+        let owners = partSolids(in: nodes)
+        var result = [Int: SIMD3<Double>]()
+        for (part, offset) in offsets where offset.count == 3 {
+            for solid in owners[part] ?? [] { result[solid] = SIMD3(offset[0], offset[1], offset[2]) }
+        }
+        return result
+    }
+
+    /// Row-major rigid placements displaced by explode offsets, which apply
+    /// after the pose.
+    static func exploding(_ transforms: [Int: [Double]], by offsets: [Int: SIMD3<Double>]) -> [Int: [Double]] {
+        guard !offsets.isEmpty else { return transforms }
+        var result = transforms
+        for (solid, offset) in offsets {
+            var matrix = result[solid] ?? AssemblyPose.identityTransform
+            guard matrix.count == 16 else { continue }
+            matrix[3] += offset.x
+            matrix[7] += offset.y
+            matrix[11] += offset.z
+            result[solid] = matrix
+        }
+        return result
+    }
+
     /// The recorded solid, or the part's only solid when a replay reordered
     /// them; nil when the part no longer exists or is ambiguous.
     static func solid(_ index: Int, partID: String?, owners: [String: [Int]]) -> Int? {
@@ -579,6 +646,8 @@ struct ProjectDemonstrationDisplay: Equatable {
     var hiddenSolids: Set<Int>? = nil
     var ghostedSolids: Set<Int> = []
     var highlight = CADAgentHighlight()
+    /// The frame's explode offsets by solid.
+    var solidOffsets: [Int: SIMD3<Double>] = [:]
     /// The latest solved frame pose while the pose is scripted, and the
     /// positions it solved; the viewport keeps the previous pose meanwhile.
     var pose: AssemblyPose? = nil

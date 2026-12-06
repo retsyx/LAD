@@ -1735,6 +1735,18 @@ final class CADAgentTools {
             highlight.dimensions = scene.highlight.dimensions
             demonstrated.insert("dimensions")
         }
+        // An explode displaces parts after the pose, for display only.
+        var solidOffsets = [Int: SIMD3<Double>]()
+        if !printLayout, let scene, artifact.demonstration?.demonstration.scripts(.explode) == true {
+            solidOffsets = scene.solidOffsets
+            demonstrated.insert("explode")
+        } else if !printLayout, let view, let shown = view.demonstration, !omit.contains("demonstration") {
+            solidOffsets = ProjectDemonstrationTargets.solidOffsets(shown.explodeOffsets, in: artifact.parts)
+            let known = Set(ProjectDemonstrationTargets.partSolids(in: artifact.parts).keys)
+            let missing = (shown.explodeOffsets ?? [:]).keys.filter { !known.contains($0) }.sorted()
+            if !missing.isEmpty { unmapped["demonstrationExplode"] = missing }
+            if !solidOffsets.isEmpty { applied.insert("demonstration") }
+        }
         var selectedSolids = Set<Int>(), selectedFeatures: [CADFeatureID] = []
         if let view, view.hasSelection, !omit.contains("selection") {
             applied.insert("selection")
@@ -1792,6 +1804,11 @@ final class CADAgentTools {
             }
             if !unmapped.isEmpty { report["unmapped"] = unmapped }
             metadata["requestView"] = report
+        }
+        if !solidOffsets.isEmpty {
+            metadata["explodedSolidIndices"] = solidOffsets.keys.sorted()
+            preview.assemblyPose = AssemblyPose(positions: preview.assemblyPose?.positions ?? [:],
+                solidTransforms: ProjectDemonstrationTargets.exploding(preview.assemblyPose?.solidTransforms ?? [:], by: solidOffsets))
         }
         return RenderSetup(preview: preview, preset: preset, projection: projection, display: display, hidden: hidden,
             colors: colors, width: width, height: height, camera: camera, sectionPlane: sectionPlane, grid: grid,
@@ -1875,7 +1892,7 @@ final class CADAgentTools {
         var frames = [(png: Data, label: String)]()
         for (index, step) in demonstration.steps.enumerated() {
             let scene = try await demonstrationScene(staged, step: index, progress: 1, artifact: artifact)
-            let captured = try await CADAgentRenderer.renderWithMetadata(preview: scene.preview, display: .edges,
+            let captured = try await CADAgentRenderer.renderWithMetadata(preview: scene.exploded, display: .edges,
                 hiddenSolids: scene.hiddenSolids ?? [], solidColors: renderColors(for: artifact), width: tile.width,
                 height: tile.height, camera: scene.camera ?? CADAgentCamera(), sectionPlane: scene.section,
                 agentHighlight: scene.highlight, ghostedSolids: scene.ghostedSolids, fitsVisibleParts: false)
@@ -1920,8 +1937,8 @@ final class CADAgentTools {
     private func demonstrationStep(_ raw: Any, artifact: Artifact, preview: PreviewMesh) throws
         -> (spec: ProjectDemonstrationStepSpec, applied: [String], unmapped: [String: [String]]) {
         guard let values = raw as? [String: Any] else { throw LADError.message("Each step must be an object.") }
-        try allowed(values, ["camera", "section", "jointPositions", "drivingJoint", "hide", "showOnly", "ghost", "highlight",
-                             "dimensions", "caption", "transition", "hold"])
+        try allowed(values, ["camera", "section", "jointPositions", "drivingJoint", "hide", "showOnly", "ghost", "explode",
+                             "highlight", "dimensions", "caption", "transition", "hold"])
         var spec = ProjectDemonstrationStepSpec(), unmapped = [String: [String]]()
         if let raw = values["camera"] {
             guard let camera = raw as? [String: Any] else { throw LADError.message("A step's camera must be an object of lad_render camera arguments.") }
@@ -1965,6 +1982,25 @@ final class CADAgentTools {
         spec.hide = try parts("hide")
         spec.showOnly = try parts("showOnly")
         spec.ghost = try parts("ghost")
+        if let raw = values["explode"] {
+            guard let list = raw as? [Any], list.count <= 64 else {
+                throw LADError.message("explode must be a list of at most 64 groups of parts and offsets.")
+            }
+            spec.explode = try list.map { item in
+                guard let group = item as? [String: Any], let offset = group["offset"] as? [Any], offset.count == 3,
+                      let numbers = offset as? [NSNumber], numbers.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() &&
+                          $0.doubleValue.isFinite && abs($0.doubleValue) <= CADAgentCamera.maximumCoordinate }) else {
+                    throw LADError.message("Each explode group is {parts, offset} with an [x, y, z] offset in millimetres.")
+                }
+                try allowed(group, ["parts", "offset"])
+                guard let ids = try strings("parts", group), !ids.isEmpty else {
+                    throw LADError.message("Each explode group lists the parts it moves.")
+                }
+                let missing = ids.filter { !known.contains($0) }
+                if !missing.isEmpty { unmapped["explode", default: []] += missing }
+                return ProjectDemonstrationExplode(parts: ids, offset: numbers.map(\.doubleValue))
+            }
+        }
         if let raw = values["highlight"] {
             let highlight = try highlightGroups(raw, artifact: artifact, preview: preview)
             spec.highlight = highlight.groups
@@ -1988,6 +2024,7 @@ final class CADAgentTools {
         if spec.camera != nil { applied.append(.camera) }
         if spec.section != nil { applied.append(.section) }
         if spec.jointPositions != nil { applied.append(.pose) }
+        if spec.explode != nil { applied.append(.explode) }
         if spec.setsVisibility { applied.append(.visibility) }
         if spec.highlight != nil { applied.append(.highlight) }
         if spec.dimensions != nil { applied.append(.dimensions) }
@@ -2159,6 +2196,17 @@ final class CADAgentTools {
         var hiddenSolids: Set<Int>?
         var ghostedSolids: Set<Int>
         var highlight: CADAgentHighlight
+        /// Explode offsets by solid, applied after the pose.
+        var solidOffsets: [Int: SIMD3<Double>] = [:]
+
+        /// The preview drawn: its pose displaced by the explode.
+        var exploded: PreviewMesh {
+            guard !solidOffsets.isEmpty else { return preview }
+            var shown = preview
+            shown.assemblyPose = AssemblyPose(positions: preview.assemblyPose?.positions ?? [:],
+                solidTransforms: ProjectDemonstrationTargets.exploding(preview.assemblyPose?.solidTransforms ?? [:], by: solidOffsets))
+            return shown
+        }
     }
 
     private func demonstrationScene(_ staged: StagedDemonstration, step index: Int, progress: Double,
@@ -2166,8 +2214,9 @@ final class CADAgentTools {
         let demonstration = staged.demonstration, step = demonstration.steps[index]
         var preview = artifact.preview!
         let arrived = ProjectDemonstrationFrame(step: index, stepProgress: 1, transitionProgress: 1, caption: step.caption,
-            camera: step.camera, section: step.section, jointPositions: step.jointPositions, hiddenPartIDs: step.hiddenPartIDs,
-            ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [], dimensions: step.dimensions ?? [])
+            camera: step.camera, section: step.section, jointPositions: step.jointPositions, explodeOffsets: step.explodeOffsets,
+            hiddenPartIDs: step.hiddenPartIDs, ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [],
+            dimensions: step.dimensions ?? [])
         var frame = arrived
         if progress < 1 {
             let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
@@ -2196,7 +2245,7 @@ final class CADAgentTools {
             section: frame.section?.plane,
             hiddenSolids: frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes).subtracting(highlight.shownSolids) },
             ghostedSolids: ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes),
-            highlight: highlight)
+            highlight: highlight, solidOffsets: ProjectDemonstrationTargets.solidOffsets(frame.explodeOffsets, in: nodes))
     }
 
     /// lad_render's demonstration argument: a staged step, counted from 0, and

@@ -321,6 +321,41 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(restored, demonstration)
     }
 
+    // MARK: Explode
+
+    func testExplodeMovesPartsApartForDisplayAndBackAgain() throws {
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(explode: [ProjectDemonstrationExplode(parts: ["case"], offset: [0, 0, 10]),
+                                                   ProjectDemonstrationExplode(parts: ["lid", "unknown"], offset: [0, 0, 20]),
+                                                   ProjectDemonstrationExplode(parts: ["latch", "pcb"], offset: [0, 0, 0])], hold: 1),
+            ProjectDemonstrationStepSpec(caption: "Apart.", hold: 1),
+            ProjectDemonstrationStepSpec(explode: [], hold: 1)
+        ])
+        XCTAssertEqual(demonstration.scriptedAspects, [.explode])
+        let apart: [String: [Double]] = ["base": [0, 0, 10], "lid": [0, 0, 20]]
+        XCTAssertEqual(demonstration.steps.map(\.explodeOffsets), [apart, apart, [:]],
+                       "Folders move their parts, a later group wins, and unknown or unmoved parts are left out.")
+        XCTAssertEqual(demonstration.steps.map(\.transition), [1, 0, 1], "Moving parts apart eases by default.")
+        XCTAssertEqual(demonstration.frame(at: 0.5).explodeOffsets, ["base": [0, 0, 5], "lid": [0, 0, 10]],
+                       "Parts ease apart from where the pose puts them.")
+        XCTAssertEqual(demonstration.frame(at: 2.5).explodeOffsets, apart)
+        XCTAssertEqual(demonstration.frame(at: 3.5).explodeOffsets, ["base": [0, 0, 5], "lid": [0, 0, 10]])
+        XCTAssertEqual(demonstration.frame(at: 5).explodeOffsets, [:])
+        XCTAssertNil(try resolve([ProjectDemonstrationStepSpec(caption: "None.")]).frame(at: 1).explodeOffsets)
+        let again = ProjectDemonstrationEntry(explodeOffsets: ["lid": [0, 0, 40]])
+        XCTAssertEqual(demonstration.frame(at: 0.5, entry: again).explodeOffsets, ["base": [0, 0, 5], "lid": [0, 0, 30]],
+                       "Playing again eases from the explode shown at the end.")
+
+        var invalid = demonstration
+        invalid.steps[0].explodeOffsets = ["lid": [0, .nan, 0]]
+        XCTAssertThrowsError(try invalid.validate())
+        let quarterTurn: [Double] = [0, -1, 0, 5, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        let exploded = ProjectDemonstrationTargets.exploding([1: quarterTurn], by: [1: SIMD3(1, 2, 3), 2: SIMD3(0, 0, 4)])
+        XCTAssertEqual(exploded[1], [0, -1, 0, 6, 1, 0, 0, 2, 0, 0, 1, 3, 0, 0, 0, 1], "An explode applies after the pose.")
+        XCTAssertEqual(exploded[2], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1])
+        XCTAssertEqual(ProjectDemonstrationTargets.solidOffsets(apart, in: hierarchy), [0: SIMD3(0, 0, 10), 1: SIMD3(0, 0, 20)])
+    }
+
     // MARK: Persistence
 
     private func savedDemonstration() throws -> ProjectDemonstration {

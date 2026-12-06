@@ -561,7 +561,7 @@ final class AppState {
     var canExport: Bool { mesh != nil && builtRevisionID == selectedRevisionID && !isWorking && !isSolvingAssembly }
     var canManipulateAssembly: Bool {
         !workBlocksAssemblyGrab && !showsPrintView && builtRevisionID == selectedRevisionID && mesh?.assemblyMotion != nil
-            && demonstrationDisplay?.demonstration.scripts(.pose) != true
+            && demonstrationDisplay.map { !$0.demonstration.scripts(.pose) && !$0.demonstration.scripts(.explode) } ?? true
     }
     /// A design request leaves the displayed design free to move until it
     /// presents the next design, whose new geometry ends any grab. All other
@@ -959,7 +959,8 @@ final class AppState {
             view.demonstration = ProjectRequestDemonstration(responseMessageID: display.responseMessageID, step: display.frame.step,
                 highlight: display.frame.highlight.isEmpty ? nil : display.frame.highlight,
                 ghostedPartIDs: display.frame.ghostedPartIDs.flatMap { $0.isEmpty ? nil : $0 },
-                dimensions: display.frame.dimensions.isEmpty ? nil : display.frame.dimensions)
+                dimensions: display.frame.dimensions.isEmpty ? nil : display.frame.dimensions,
+                explodeOffsets: display.frame.explodeOffsets.flatMap { $0.isEmpty ? nil : $0 })
         }
         return view
     }
@@ -2137,6 +2138,9 @@ final class AppState {
         if remapping || frame.ghostedPartIDs != previous.ghostedPartIDs {
             display.ghostedSolids = ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes)
         }
+        if remapping || frame.explodeOffsets != previous.explodeOffsets {
+            display.solidOffsets = ProjectDemonstrationTargets.solidOffsets(frame.explodeOffsets, in: nodes)
+        }
         if remapping || frame.highlight != previous.highlight || frame.dimensions != previous.dimensions {
             display.highlight = ProjectDemonstrationTargets.highlight(frame.highlight, dimensions: frame.dimensions, nodes: nodes,
                                                                       topology: mesh?.topology, solidCount: mesh?.solids ?? 0)
@@ -2181,8 +2185,14 @@ final class AppState {
     var viewportAgentHighlight: CADAgentHighlight { demonstrationDisplay?.highlight ?? CADAgentHighlight() }
 
     /// Placements the viewport shows: a demonstration's solved pose while it
-    /// scripts the pose, otherwise the user's.
+    /// scripts the pose, otherwise the user's, displaced by its explode.
     var viewportSolidTransforms: [Int: [Double]] {
+        ProjectDemonstrationTargets.exploding(measuredSolidTransforms, by: demonstrationDisplay?.solidOffsets ?? [:])
+    }
+
+    /// Placements measurements use: the shown pose, a demonstration's
+    /// included, never displaced by an explode.
+    var measuredSolidTransforms: [Int: [Double]] {
         demonstrationDisplay?.pose?.solidTransforms ?? displayedSolidTransforms
     }
 
@@ -2321,7 +2331,8 @@ final class AppState {
             demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.cameraRig,
                 section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
                     : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
-                jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:])
+                jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:],
+                explodeOffsets: display.frame.explodeOffsets ?? [:])
             display.time = 0
             display.cameraReturn = nil
         } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
@@ -2671,8 +2682,9 @@ final class AppState {
         measurementError = nil
         guard let preview = displayedMesh, hasMeasurementSelection else { measurementReport = nil; return }
         let features = selectedFeatures, solids = selectedSolids
-        // Measure what the viewport shows, a demonstration's pose included.
-        let transforms = viewportSolidTransforms
+        // Measure the shown pose, a demonstration's included; an explode
+        // only displaces parts for display.
+        let transforms = measuredSolidTransforms
         let key = MeasurementKey(previewPath: preview.stepPath, brepPath: preview.brepPath, features: features, solids: solids.sorted(),
                                  transforms: AssemblySolidTransform.records(transforms))
         let densities = solidDensities

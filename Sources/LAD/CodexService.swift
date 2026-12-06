@@ -493,7 +493,7 @@ final class CodexService {
         }
         request += "Captured when the user made this request: request view \(view.id.uuidString) of version \(view.revisionID.uuidString), \(shown). Read this immutable local JSON for the exact view and selection: the shown version and pose, hidden parts, viewport camera, section cut, stable part identities, compact geometric anchors, and referenced origin recipe/input files. Contents are not embedded in this prompt. Pass this request view ID as requestView to lad_screenshot to see what the user saw, or with an artifactID to lad_render to view that artifact the same way.\n"
         if view.demonstration != nil {
-            request += "The recorded camera, section, pose and hidden parts are what the demonstration showed. Its highlight, translucent parts and dimensions are recorded apart from the user's selection; lad_screenshot and lad_render with this request view draw them too.\n"
+            request += "The recorded camera, section, pose and hidden parts are what the demonstration showed. Its highlight, translucent parts, dimensions and exploded offsets are recorded apart from the user's selection and pose; lad_screenshot and lad_render with this request view draw them too.\n"
         }
         guard view.hasSelection else { return request + "\n" }
         if !originMatchesCurrent {
