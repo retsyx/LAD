@@ -152,6 +152,151 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
     }
 }
 
+/// lad_render draws an agent highlight, a staged demonstration step, and
+/// the demonstration a request view recorded.
+final class CADAgentDemonstrationRenderTests: XCTestCase {
+    @MainActor
+    func testRenderDrawsAHighlightAndReportsWhatItCouldNotMap() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let base: [String: Any] = ["display": "shaded", "width": 320, "height": 256]
+        let plain = try await tools.handle(name: "lad_render", arguments: base)
+        XCTAssertNil(plain.metadata["highlight"])
+        var arguments = base
+        arguments["highlight"] = [["label": "Lid", "parts": ["lid", "gone"]], ["features": [["kind": "face", "solidIndex": 1, "localIndex": 0]]]]
+        let shown = try await tools.handle(name: "lad_render", arguments: arguments)
+        let groups = try XCTUnwrap(shown.metadata["highlight"] as? [[String: Any]])
+        XCTAssertEqual(groups.map { $0["solidIndices"] as? [Int] }, [[1], []])
+        XCTAssertEqual(groups.map { $0["label"] as? String }, ["Lid", nil])
+        XCTAssertEqual(groups.last?["features"] as? [String], [fixture.lidFace.id])
+        XCTAssertEqual(shown.metadata["highlightUnmapped"] as? [String: [String]], ["highlightParts": ["gone"]])
+        XCTAssertGreaterThan(try difference(try XCTUnwrap(plain.image?.data), try XCTUnwrap(shown.image?.data)), 0.001)
+        for invalid in [["highlight": "lid"], ["highlight": [["parts": ["lid"], "label": ""]]]] as [[String: Any]] {
+            do { _ = try await tools.handle(name: "lad_render", arguments: invalid); XCTFail("Accepted \(invalid)") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("highlight"), error.localizedDescription) }
+        }
+    }
+
+    @MainActor
+    func testRenderShowsAStagedStepAndMomentsOfItsTransition() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        do {
+            _ = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 0]])
+            XCTFail("Rendered a step of nothing staged")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("lad_demonstrate"), error.localizedDescription) }
+        _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Sliding", "steps": [
+            ["highlight": [["parts": ["lid"]]], "caption": "The lid."],
+            ["camera": ["view": "front"], "jointPositions": ["slide": 3], "ghost": ["base"], "transition": 2]
+        ] as [[String: Any]]])
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        let arrived = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1], "width": 320, "height": 256])
+        let report = try XCTUnwrap(arrived.metadata["demonstration"] as? [String: Any])
+        XCTAssertEqual(report["step"] as? Int, 1)
+        XCTAssertEqual(report["applied"] as? [String], ["camera", "highlight", "pose", "visibility"])
+        XCTAssertEqual((arrived.metadata["jointPositions"] as? [String: Double])?["slide"], 3)
+        XCTAssertEqual(arrived.metadata["ghostedSolidIndices"] as? [Int], [0])
+        XCTAssertEqual((arrived.metadata["highlight"] as? [[String: Any]])?.first?["solidIndices"] as? [Int], [1])
+        let expected = try XCTUnwrap(staged.steps[1].camera).rig()
+        let position = try XCTUnwrap(arrived.metadata["cameraPosition"] as? [Double])
+        for axis in 0..<3 { XCTAssertEqual(position[axis], expected.position[axis], accuracy: 1e-4) }
+
+        let halfway = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1, "progress": 0.5],
+                                                                             "width": 320, "height": 256])
+        XCTAssertEqual(try XCTUnwrap((halfway.metadata["jointPositions"] as? [String: Double])?["slide"]), 1.5, accuracy: 1e-9,
+                       "Joints ease between the steps' solved poses.")
+        XCTAssertEqual((halfway.metadata["demonstration"] as? [String: Any])?["caption"] as? String, nil)
+        let start = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 0, "progress": 0]])
+        XCTAssertEqual((start.metadata["demonstration"] as? [String: Any])?["caption"] as? String, "The lid.")
+
+        let overridden = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1], "view": "top",
+            "jointPositions": ["slide": -2], "width": 320, "height": 256])
+        XCTAssertEqual((overridden.metadata["demonstration"] as? [String: Any])?["applied"] as? [String], ["highlight", "visibility"],
+                       "Explicit arguments override the step's.")
+        XCTAssertEqual((overridden.metadata["jointPositions"] as? [String: Double])?["slide"], -2)
+
+        let view = ProjectRequestView(revisionID: UUID())
+        try FileManager.default.createDirectory(at: fixture.directory.appendingPathComponent("view"), withIntermediateDirectories: true)
+        let withView = try CADAgentTools(directory: fixture.directory.appendingPathComponent("view"), python: "/missing/python",
+            threads: 1, current: fixture.model, currentPreview: fixture.preview, engine: EngineService(), requestViews: [view])
+        let failures: [(CADAgentTools, [String: Any], String)] = [
+            (tools, ["demonstration": ["step": 2]], "steps 0 to 1"),
+            (tools, ["demonstration": ["step": 0, "progress": 2]], "progress"),
+            (tools, ["demonstration": ["progress": 1]], "{step, progress}"),
+            (tools, ["demonstration": ["step": 0, "speed": 1]], "unsupported"),
+            (withView, ["demonstration": ["step": 0], "requestView": view.id.uuidString, "artifactID": "current"], "not both")
+        ]
+        for (target, arguments, expected) in failures {
+            do { _ = try await target.handle(name: "lad_render", arguments: arguments); XCTFail("Accepted \(arguments)") }
+            catch { XCTAssertTrue(error.localizedDescription.contains(expected), error.localizedDescription) }
+        }
+    }
+
+    @MainActor
+    func testRequestViewsReproduceTheDemonstrationShownWhenTheyWereMade() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, parts: fixture.parts)
+        let lid = ProjectSelectedPart(partID: "lid", name: "Lid", path: ["Lid"], solidIndex: 1)
+        let face = ProjectSelectedFeature(id: fixture.lidFace, partID: "lid", partName: "Lid", partPath: ["Lid"],
+                                          anchor: ProjectSelectionAnchor(geometryType: "PLANE"))
+        let shown = ProjectRequestDemonstration(responseMessageID: UUID(), step: 2,
+            highlight: [ProjectDemonstrationHighlightGroup(label: "Lid", parts: [lid], features: [face])], ghostedPartIDs: ["base"])
+        let viewport = ProjectRequestViewport(width: 320, height: 256, scale: 1, display: .shaded, grid: false, orthographic: true,
+                                              target: [0, 0, 0], yaw: -0.8, elevation: 0.6, roll: 0, distance: 30)
+        var view = ProjectRequestView(revisionID: revision.id, viewport: viewport)
+        view.demonstration = shown
+        // The same request view, made on an older version with other geometry.
+        let older = ProjectRevision(model: ModelSpec(title: "Older", summary: "", units: "mm", script: "result = None"),
+                                    parts: fixture.parts)
+        var olderView = ProjectRequestView(revisionID: older.id, viewport: viewport)
+        olderView.demonstration = shown
+        let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+            currentPreview: fixture.preview, engine: EngineService(), requestViews: [view, olderView],
+            versions: ProjectVersionContext(revisions: [revision, older], selectedRevisionID: revision.id),
+            partLayout: PartLayout(nodes: fixture.parts))
+
+        let screenshot = try await tools.handle(name: "lad_screenshot", arguments: ["requestView": view.id.uuidString])
+        let report = try XCTUnwrap(screenshot.metadata["requestView"] as? [String: Any])
+        XCTAssertTrue((report["applied"] as? [String] ?? []).contains("demonstration"))
+        XCTAssertEqual((report["demonstration"] as? [String: Any])?["step"] as? Int, 2)
+        let groups = try XCTUnwrap(screenshot.metadata["highlight"] as? [[String: Any]])
+        XCTAssertEqual(groups.first?["solidIndices"] as? [Int], [1])
+        XCTAssertEqual(groups.first?["features"] as? [String], [fixture.lidFace.id])
+        XCTAssertEqual(screenshot.metadata["ghostedSolidIndices"] as? [Int], [0])
+        let omitted = try await tools.handle(name: "lad_render", arguments: ["requestView": view.id.uuidString,
+            "artifactID": "current", "omit": ["demonstration"]])
+        XCTAssertNil(omitted.metadata["highlight"])
+        XCTAssertGreaterThan(try difference(try XCTUnwrap(screenshot.image?.data), try XCTUnwrap(omitted.image?.data)), 0.001)
+
+        let mapped = try await tools.handle(name: "lad_render", arguments: ["requestView": olderView.id.uuidString,
+                                                                            "artifactID": "current"])
+        let mappedReport = try XCTUnwrap(mapped.metadata["requestView"] as? [String: Any])
+        XCTAssertEqual(mappedReport["unmapped"] as? [String: [String]], ["demonstrationFeatures": [fixture.lidFace.id]],
+                       "Other geometry keeps highlighted parts by stable ID, but not features.")
+        XCTAssertEqual((mapped.metadata["highlight"] as? [[String: Any]])?.first?["solidIndices"] as? [Int], [1])
+        XCTAssertEqual((mapped.metadata["highlight"] as? [[String: Any]])?.first?["features"] as? [String], [])
+    }
+
+    /// The mean absolute difference of two equally sized images' sRGB channels.
+    private func difference(_ first: Data, _ second: Data) throws -> Double {
+        let a = try XCTUnwrap(NSBitmapImageRep(data: first)), b = try XCTUnwrap(NSBitmapImageRep(data: second))
+        var total = 0.0, count = 0.0
+        for y in stride(from: 0, to: min(a.pixelsHigh, b.pixelsHigh), by: 2) {
+            for x in stride(from: 0, to: min(a.pixelsWide, b.pixelsWide), by: 2) {
+                let p = try XCTUnwrap(a.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                let q = try XCTUnwrap(b.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                total += abs(p.redComponent - q.redComponent) + abs(p.greenComponent - q.greenComponent)
+                    + abs(p.blueComponent - q.blueComponent)
+                count += 3
+            }
+        }
+        return total / count
+    }
+}
+
 /// A successful response saves the demonstration staged during its turn,
 /// bound to the version it ended on.
 final class AppStateDemonstrationCommitTests: XCTestCase {

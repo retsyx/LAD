@@ -710,10 +710,14 @@ final class CADAgentTools {
         case "lad_render":
             try allowed(arguments, ["artifactID", "requestView", "omit", "view", "projection", "display", "width", "height",
                                     "solidIndices", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition",
-                                    "cameraTarget", "zoom", "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane"])
+                                    "cameraTarget", "zoom", "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane",
+                                    "highlight", "demonstration"])
             let view = try requestView(arguments)
             guard view == nil || arguments["artifactID"] != nil else {
                 throw LADError.message("Pass artifactID with requestView: the request view supplies the view, the artifact the geometry.")
+            }
+            guard view == nil || arguments["demonstration"] == nil else {
+                throw LADError.message("Render either a request view or a staged demonstration step, not both.")
             }
             return try await render(arguments, through: view, omitting: try omittedAspects(arguments))
         case "lad_demonstrate":
@@ -1337,7 +1341,7 @@ final class CADAgentTools {
         return number.doubleValue
     }
 
-    static let requestViewAspects: Set<String> = ["camera", "section", "hiddenParts", "selection", "pose", "grid"]
+    static let requestViewAspects: Set<String> = ["camera", "section", "hiddenParts", "selection", "pose", "grid", "demonstration"]
 
     func registerRequestView(_ view: ProjectRequestView) {
         requestViews[view.id] = view
@@ -1359,7 +1363,7 @@ final class CADAgentTools {
         guard let raw = arguments["omit"] else { return [] }
         guard arguments["requestView"] != nil else { throw LADError.message("Pass omit only with requestView.") }
         guard let list = raw as? [String], Set(list).isSubset(of: Self.requestViewAspects) else {
-            throw LADError.message("omit may list camera, section, hiddenParts, selection, pose and grid.")
+            throw LADError.message("omit may list camera, section, hiddenParts, selection, pose, grid and demonstration.")
         }
         return Set(list)
     }
@@ -1439,6 +1443,7 @@ final class CADAgentTools {
                 throw LADError.message("The assembly drivingJoint must name a joint supplied in jointPositions.")
             }
         }
+        let shownStep = try demonstrationArgument(arguments)
         guard !asBuilt || (jointPositions == nil && !printLayout) else {
             throw LADError.message("Render asBuilt without jointPositions or printLayout; it keeps every part where the program built it.")
         }
@@ -1450,6 +1455,35 @@ final class CADAgentTools {
         }
         var artifact = try await artifact(arguments)
         var preview = artifact.preview!
+        // A staged demonstration step supplies its scripted aspects that
+        // explicit arguments leave out.
+        var scene: DemonstrationScene?, demonstrated = Set<String>()
+        if let shownStep {
+            guard let staged = artifact.demonstration else {
+                throw LADError.message("Stage a demonstration on this artifact with lad_demonstrate before rendering one of its steps.")
+            }
+            guard staged.demonstration.steps.indices.contains(shownStep.step) else {
+                throw LADError.message("The staged demonstration has steps 0 to \(staged.demonstration.steps.count - 1).")
+            }
+            let shown = try await demonstrationScene(staged, step: shownStep.step, progress: shownStep.progress, artifact: artifact)
+            scene = shown
+            if let shownCamera = shown.camera, !explicitCamera {
+                var reproduced = shownCamera
+                if arguments["rollDegrees"] != nil { reproduced.rollDegrees = camera.rollDegrees }
+                reproduced.zoom = camera.zoom
+                try reproduced.validate()
+                camera = reproduced
+                demonstrated.insert("camera")
+            }
+            if staged.demonstration.scripts(.section), arguments["sectionPlane"] == nil {
+                sectionPlane = shown.section
+                demonstrated.insert("section")
+            }
+            if staged.demonstration.scripts(.pose), jointPositions == nil, !asBuilt, !printLayout {
+                preview.assemblyPose = shown.preview.assemblyPose
+                demonstrated.insert("pose")
+            }
+        }
         if posing, let view, !printLayout, !asBuilt, let recordedPositions = view.jointPositions, !recordedPositions.isEmpty {
             if let motion = preview.assemblyMotion {
                 let missing = recordedPositions.keys.filter { id in !motion.joints.contains { $0.id == id } }.sorted()
@@ -1478,6 +1512,8 @@ final class CADAgentTools {
             }
             preview.assemblyPose = AssemblyPose(positions: [:],
                 solidTransforms: PrintLayout.transforms(for: solids, orientations: artifact.printOrientations))
+        } else if demonstrated.contains("pose") {
+            // The step's solved pose is already in place.
         } else if let jointPositions {
             guard let motion = preview.assemblyMotion else {
                 throw LADError.message("The design has no assembly joints to position.")
@@ -1505,6 +1541,45 @@ final class CADAgentTools {
                 hidden = mapped.solids
                 if !mapped.unmapped.isEmpty { unmapped["hiddenParts"] = mapped.unmapped }
             }
+        } else if let shownHidden = scene?.hiddenSolids {
+            hidden = shownHidden
+            demonstrated.insert("visibility")
+        }
+        var ghosted = scene?.ghostedSolids ?? []
+        if scene?.hiddenSolids != nil { demonstrated.insert("visibility") }
+        // The agent highlight: explicit groups, a demonstration step's, or the
+        // one a request view recorded while a demonstration showed.
+        var highlight = CADAgentHighlight(), highlightUnmapped = [String: [String]]()
+        if let raw = arguments["highlight"] {
+            let groups = try highlightGroups(raw, artifact: artifact, preview: preview)
+            highlight = ProjectDemonstrationTargets.highlight(groups.groups, nodes: artifact.parts, topology: preview.topology,
+                                                              solidCount: preview.solids)
+            highlightUnmapped = groups.unmapped
+        } else if let scene, artifact.demonstration?.demonstration.scripts(.highlight) == true {
+            highlight = scene.highlight
+            demonstrated.insert("highlight")
+        } else if let view, let shown = view.demonstration, !omit.contains("demonstration") {
+            let groups = shown.highlight ?? []
+            if matches {
+                highlight = ProjectDemonstrationTargets.highlight(groups, nodes: artifact.parts, topology: preview.topology,
+                                                                  solidCount: preview.solids)
+                ghosted = ProjectDemonstrationTargets.solids(ofParts: shown.ghostedPartIDs ?? [], in: artifact.parts)
+            } else {
+                // Other geometry keeps parts by stable ID; features stay behind.
+                var missing = [String]()
+                highlight.groups = groups.map { group in
+                    let mapped = solids(ofParts: group.parts.map(\.partID), in: artifact)
+                    missing += mapped.unmapped
+                    return CADAgentHighlight.Group(label: group.label, solids: mapped.solids)
+                }
+                let mappedGhosts = solids(ofParts: shown.ghostedPartIDs ?? [], in: artifact)
+                ghosted = mappedGhosts.solids
+                missing += mappedGhosts.unmapped
+                if !missing.isEmpty { unmapped["demonstrationParts"] = Array(Set(missing)).sorted() }
+                let features = groups.flatMap(\.features).map(\.id.id)
+                if !features.isEmpty { unmapped["demonstrationFeatures"] = features }
+            }
+            if !highlight.isEmpty || !ghosted.isEmpty { applied.insert("demonstration") }
         }
         var selectedSolids = Set<Int>(), selectedFeatures: [CADFeatureID] = []
         if let view, view.hasSelection, !omit.contains("selection") {
@@ -1530,7 +1605,8 @@ final class CADAgentTools {
         let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: preset, projection: projection,
             display: display, hiddenSolids: hidden, solidColors: colors, width: width, height: height,
             camera: camera, sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids,
-            selectedFeatures: selectedFeatures, fitsVisibleParts: recordedCamera == nil)
+            selectedFeatures: selectedFeatures, agentHighlight: highlight, ghostedSolids: ghosted,
+            fitsVisibleParts: recordedCamera == nil && !demonstrated.contains("camera"))
         try checkCancellation()
         let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
         var metadata = captured.metadata
@@ -1544,10 +1620,27 @@ final class CADAgentTools {
         if printLayout { metadata["printLayout"] = true }
         else if asBuilt { metadata["asBuilt"] = true }
         else if let pose = preview.assemblyPose { metadata["jointPositions"] = pose.positions }
+        if !highlight.isEmpty {
+            metadata["highlight"] = highlight.groups.map { group -> [String: Any] in
+                var item: [String: Any] = ["solidIndices": group.solids.sorted(), "features": group.features.map(\.id)]
+                if let label = group.label { item["label"] = label }
+                return item
+            }
+        }
+        if !highlightUnmapped.isEmpty { metadata["highlightUnmapped"] = highlightUnmapped }
+        if !ghosted.isEmpty { metadata["ghostedSolidIndices"] = ghosted.sorted() }
+        if let shownStep, let scene {
+            var report: [String: Any] = ["step": shownStep.step, "progress": shownStep.progress, "applied": demonstrated.sorted()]
+            if let caption = scene.frame.caption { report["caption"] = caption }
+            metadata["demonstration"] = report
+        }
         if let view {
             var report: [String: Any] = ["id": view.id.uuidString, "revisionID": view.revisionID.uuidString,
                                          "capturedAt": ISO8601DateFormatter().string(from: view.capturedAt),
                                          "applied": applied.sorted()]
+            if let shown = view.demonstration {
+                report["demonstration"] = ["responseMessageID": shown.responseMessageID.uuidString, "step": shown.step] as [String: Any]
+            }
             if !unmapped.isEmpty { report["unmapped"] = unmapped }
             metadata["requestView"] = report
         }
@@ -1825,6 +1918,26 @@ final class CADAgentTools {
             hiddenSolids: frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes).subtracting(highlight.shownSolids) },
             ghostedSolids: ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes),
             highlight: highlight)
+    }
+
+    /// lad_render's demonstration argument: a staged step, counted from 0, and
+    /// how far through its transition (1, the default, is arrived).
+    private func demonstrationArgument(_ values: [String: Any]) throws -> (step: Int, progress: Double)? {
+        guard let raw = values["demonstration"] else { return nil }
+        guard let shown = raw as? [String: Any], shown["step"] != nil else {
+            throw LADError.message("The demonstration argument is {step, progress} for a staged step.")
+        }
+        try allowed(shown, ["step", "progress"])
+        let step = try integer("step", shown, fallback: 0, range: 0...(ProjectDemonstration.maximumSteps - 1))
+        var progress = 1.0
+        if let value = shown["progress"] {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, (0...1).contains(number.doubleValue) else {
+                throw LADError.message("The demonstration progress is a number from 0, the start of the step's transition, to 1, arrived.")
+            }
+            progress = number.doubleValue
+        }
+        return (step, progress)
     }
 
     private func renderCamera(_ values: [String: Any]) throws -> CADAgentCamera {

@@ -484,7 +484,13 @@ final class CodexService {
         if view.printVersion == true { shown += ", in the 3D printing version view" }
         if view.printLayout == true { shown += ", in the 3D printing layout view" }
         if view.viewport?.section != nil { shown += ", with a section view" }
+        if let demonstration = view.demonstration {
+            shown += ", while step \(demonstration.step) of the demonstration saved with response \(demonstration.responseMessageID.uuidString) was shown"
+        }
         request += "Captured when the user made this request: request view \(view.id.uuidString) of version \(view.revisionID.uuidString), \(shown). Read this immutable local JSON for the exact view and selection: the shown version and pose, hidden parts, viewport camera, section cut, stable part identities, compact geometric anchors, and referenced origin recipe/input files. Contents are not embedded in this prompt. Pass this request view ID as requestView to lad_screenshot to see what the user saw, or with an artifactID to lad_render to view that artifact the same way.\n"
+        if view.demonstration != nil {
+            request += "The recorded camera, section, pose and hidden parts are what the demonstration showed. Its highlight and translucent parts are recorded apart from the user's selection; lad_screenshot and lad_render with this request view draw them too.\n"
+        }
         guard view.hasSelection else { return request + "\n" }
         if !originMatchesCurrent {
             request += "The selection originates from a different or unavailable revision, or supplements an in-progress design. Native solid/local feature indices belong only to that originating recipe; never reuse them blindly on the current design or a new candidate. Reconcile stable part IDs and anchors with exact inspection, regenerating the referenced origin recipe only if necessary. If its recipe is unavailable or the target remains ambiguous, ask rather than guess.\n"

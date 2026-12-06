@@ -150,6 +150,22 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertEqual(inputs.compactMap { $0["type"] as? String }, ["text"])
     }
 
+    @MainActor
+    func testRequestNamesTheDemonstrationShownWhenItWasMade() async throws {
+        let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
+        defer { fixture.remove() }
+        var view = ProjectRequestView(revisionID: UUID(), parts: [], features: [])
+        let response = UUID()
+        view.demonstration = ProjectRequestDemonstration(responseMessageID: response, step: 2, ghostedPartIDs: ["case-lid"])
+        _ = try await CodexService().generate(prompt: "Why is that part clear?", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in }, requestView: view, requestViewModel: .bracket)
+        let request = try text(try fixture.turnRequest())
+        XCTAssertTrue(request.contains("while step 2 of the demonstration saved with response \(response.uuidString) was shown"))
+        XCTAssertTrue(request.contains("lad_screenshot and lad_render with this request view draw them too"))
+        let path = try reference("REQUEST VIEW FILE:", in: request)
+        XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)
+    }
+
     private func target(revisionID: UUID = UUID()) -> ProjectRequestView {
         ProjectRequestView(revisionID: revisionID, capturedAt: Date(timeIntervalSinceReferenceDate: 123),
             parts: [ProjectSelectedPart(partID: "case-lid", name: "SELECTION_NAME_STAYS_LOCAL", path: ["Case", "Lid"], solidIndex: 0)],

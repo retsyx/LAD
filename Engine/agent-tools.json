@@ -533,7 +533,7 @@
         },
         "requestView": {
           "type": "string",
-          "description": "Optional request view ID. Renders the artifact the way the user saw that request: its camera and image aspect, display, section, hidden parts, selection highlights, grid, pose and 3D printing view. Explicit arguments override the matching recorded values; zoom and rollDegrees adjust the recorded camera. Parts and joints map to the artifact by stable ID, and selected features carry over only to the same geometry; the result reports what was applied and what could not be mapped. Requires artifactID."
+          "description": "Optional request view ID. Renders the artifact the way the user saw that request: its camera and image aspect, display, section, hidden parts, selection highlights, grid, pose, 3D printing view, and the agent highlight and translucent parts of a demonstration shown then. Explicit arguments override the matching recorded values; zoom and rollDegrees adjust the recorded camera. Parts and joints map to the artifact by stable ID, and selected features carry over only to the same geometry; the result reports what was applied and what could not be mapped. Requires artifactID."
         },
         "omit": {
           "type": "array",
@@ -545,11 +545,94 @@
               "hiddenParts",
               "selection",
               "pose",
-              "grid"
+              "grid",
+              "demonstration"
             ]
           },
           "uniqueItems": true,
           "description": "Aspects of requestView not to apply."
+        },
+        "demonstration": {
+          "type": "object",
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 63,
+              "description": "Staged step index, counted from 0."
+            },
+            "progress": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 1,
+              "description": "How far through the step's transition: 0 is where it starts, 1 where it arrives."
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "additionalProperties": false,
+          "description": "Render a step of the demonstration staged on this artifact with lad_demonstrate. The step supplies the aspects it scripts (camera, section, pose, hidden and translucent parts, highlight); explicit arguments override them. Cannot combine with requestView."
+        },
+        "highlight": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "description": "Optional short callout label shown beside the group."
+              },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "maxItems": 256,
+                "description": "Stable part or folder IDs; a folder highlights its parts."
+              },
+              "features": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "vertex",
+                        "edge",
+                        "face"
+                      ]
+                    },
+                    "solidIndex": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "localIndex": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "solidIndex",
+                    "localIndex"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 256,
+                "description": "Native vertices, edges or faces of this artifact from lad_inspect or lad_pick."
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported."
         },
         "view": {
           "type": "string",
@@ -717,7 +800,7 @@
   },
   {
     "name": "lad_demonstrate",
-    "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts and highlighted parts and features with callout labels, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. Returns a per-step report (what each step sets, unmapped part IDs and features, solved joint positions, unreachable poses), the total duration and a contact sheet image with one frame per step. Step indices count from 0. A new call replaces the staged demonstration and an empty steps list clears it. A successful final response saves at most one demonstration: an answer saves the one staged on current, a design response the one staged on an artifact matching its final program.",
+    "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts and highlighted parts and features with callout labels, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. Returns a per-step report (what each step sets, unmapped part IDs and features, solved joint positions, unreachable poses), the total duration and a contact sheet image with one frame per step. Review a step or a moment of its transition with lad_render demonstration. Step indices count from 0. A new call replaces the staged demonstration and an empty steps list clears it. A successful final response saves at most one demonstration: an answer saves the one staged on current, a design response the one staged on an artifact matching its final program.",
     "inputSchema": {
       "type": "object",
       "properties": {
