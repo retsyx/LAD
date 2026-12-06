@@ -215,6 +215,7 @@ enum ProjectArchive {
         var capturedSourcePaths: [String]?
         var requestView: ProjectRequestView?
         var originRevisionID: UUID?
+        var demonstration: ProjectDemonstration?
 
         /// Unchanged attachments keep their stored assets without hashing them again.
         init(_ request: ProjectQueuedRequest, reusing old: (request: ProjectQueuedRequest, record: ArchivedQueuedRequest)? = nil,
@@ -358,6 +359,7 @@ enum ProjectArchive {
         var phase: String?
         var requestView: ProjectRequestView?
         var originRevisionID: UUID?
+        var demonstration: ProjectDemonstration?
 
         /// Unchanged attachments keep their stored assets without hashing them again.
         init(_ message: ChatMessage, reusing old: (message: ChatMessage, record: ArchivedMessage)? = nil,
@@ -371,6 +373,7 @@ enum ProjectArchive {
             phase = message.phase
             requestView = message.requestView
             originRevisionID = message.originRevisionID
+            demonstration = message.demonstration
         }
 
         var assetKeys: [String] { attachments?.map(\.contentAsset) ?? [] }
@@ -378,7 +381,7 @@ enum ProjectArchive {
         func restored(reader: inout AssetReader) throws -> ChatMessage {
             let sources = try attachments?.map { try $0.restored(reader: &reader) }
             return ChatMessage(id: id, role: role, content: content, date: date, attachments: sources, phase: phase, requestView: requestView,
-                               originRevisionID: originRevisionID)
+                               originRevisionID: originRevisionID, demonstration: demonstration)
         }
     }
 

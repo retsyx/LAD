@@ -91,6 +91,18 @@ struct ProjectRequestViewport: Codable, Sendable, Equatable {
     }
 }
 
+/// A demonstration on screen when a request was made. The request view's
+/// camera, section, pose and hidden parts are the displayed ones; the agent
+/// highlight and ghosted parts are kept here, apart from the user's selection.
+struct ProjectRequestDemonstration: Codable, Sendable, Equatable {
+    /// The assistant response whose demonstration was shown.
+    var responseMessageID: UUID
+    /// The displayed step, counted from zero.
+    var step: Int
+    var highlight: [ProjectDemonstrationHighlightGroup]? = nil
+    var ghostedPartIDs: [String]? = nil
+}
+
 /// What the user saw and selected when making a request: the displayed
 /// version, its 3D printing views, pose, hidden parts, viewport and the
 /// selected parts and features. The version's program remains the source of
@@ -119,6 +131,8 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
     var colorOverrides: [String: PartColor]? = nil
     /// Nil when no viewport showed the design.
     var viewport: ProjectRequestViewport? = nil
+    /// The demonstration shown when the request was made, if any.
+    var demonstration: ProjectRequestDemonstration? = nil
 
     static let maximumParts = 8_192
     static let maximumFeatures = 8_192
@@ -262,6 +276,26 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
                 guard section.center.count == 3, section.origin.count == 3, vector(section.center), vector(section.origin),
                       direction(section.normal), direction(section.horizontal), section.plane != nil else { throw invalid() }
             }
+        }
+        if let demonstration {
+            func target(_ part: ProjectSelectedPart) -> Bool {
+                part.solidIndex >= 0 && part.solidIndex < 1_000_000 && text(part.partID) && text(part.name) && path(part.path) && anchor(part.anchor)
+            }
+            func target(_ feature: ProjectSelectedFeature) -> Bool {
+                feature.id.solidIndex >= 0 && feature.id.solidIndex < 1_000_000 && feature.id.localIndex >= 0 &&
+                    feature.id.localIndex < 1_000_000 && (feature.partID.map { text($0) } ?? true) && text(feature.partName) &&
+                    path(feature.partPath) && anchor(feature.anchor)
+            }
+            let groups = demonstration.highlight ?? []
+            guard (0..<ProjectDemonstration.maximumSteps).contains(demonstration.step),
+                  groups.count <= Self.maximumParts,
+                  groups.reduce(0, { $0 + $1.parts.count + $1.features.count }) <= Self.maximumParts + Self.maximumFeatures,
+                  groups.allSatisfy({ group in
+                      (group.label.map { text($0, maximum: 256) } ?? true) &&
+                          group.parts.allSatisfy(target) && group.features.allSatisfy(target)
+                  }),
+                  (demonstration.ghostedPartIDs ?? []).count <= Self.maximumParts,
+                  (demonstration.ghostedPartIDs ?? []).allSatisfy({ text($0) }) else { throw invalid() }
         }
         guard capturedAt.timeIntervalSinceReferenceDate.isFinite,
               parts.count <= Self.maximumParts, features.count <= Self.maximumFeatures,

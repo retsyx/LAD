@@ -1,0 +1,318 @@
+import simd
+import XCTest
+@testable import LAD
+
+final class ProjectDemonstrationTests: XCTestCase {
+    private let revisionID = UUID()
+    private let bounds = [-60.0, -40, 0, 60, 40, 36]
+
+    private var hierarchy: [PartNode] {
+        [PartNode(id: "case", name: "Case", solidIndices: [], children: [
+            PartNode(id: "base", name: "Base", solidIndices: [0]),
+            PartNode(id: "lid", name: "Lid", solidIndices: [1]),
+            PartNode(id: "latch", name: "Latch", solidIndices: [2])
+         ]),
+         PartNode(id: "pcb", name: "PCB", solidIndices: [3])]
+    }
+
+    private var neutralCamera: ProjectDemonstrationCamera {
+        ProjectDemonstrationCamera.fittedIsometric(bounds: bounds)!
+    }
+
+    private func version(joints: [String: Double] = ["lid": 35]) -> ProjectDemonstrationVersion {
+        ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, camera: neutralCamera, jointPositions: joints)
+    }
+
+    private func camera(yaw: Double, distance: Double = 120, target: [Double] = [0, -40, 30]) -> ProjectDemonstrationCamera {
+        ProjectDemonstrationCamera(target: target, yaw: yaw, elevation: 0.3, distance: distance)
+    }
+
+    private func section(x: Double) -> ProjectRequestSection {
+        ProjectRequestSection(CADSectionPlane(center: SIMD3(0, 0, 18), origin: SIMD3(x, 0, 18), normal: SIMD3(1, 0, 0),
+                                              horizontal: SIMD3(0, 1, 0))!)
+    }
+
+    private func part(_ id: String, solid: Int) -> ProjectSelectedPart {
+        ProjectSelectedPart(partID: id, name: id.capitalized, path: [id.capitalized], solidIndex: solid)
+    }
+
+    private func face(_ partID: String, solid: Int, local: Int, type: String = "PLANE") -> ProjectSelectedFeature {
+        ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: solid, localIndex: local), partID: partID,
+                               partName: partID.capitalized, partPath: [partID.capitalized],
+                               anchor: ProjectSelectionAnchor(geometryType: type))
+    }
+
+    private func resolve(_ steps: [ProjectDemonstrationStepSpec], joints: [String: Double] = ["lid": 35],
+                         solve: ([String: Double], String?) throws -> [String: Double] = { positions, _ in positions })
+        throws -> ProjectDemonstration {
+        try ProjectDemonstration.resolve(title: "Where the latch binds", steps: steps, version: version(joints: joints), solve: solve)
+    }
+
+    // MARK: Resolution
+
+    func testScriptedAspectsCarryForwardAndStartNeutral() throws {
+        let latch = ProjectDemonstrationHighlightGroup(label: "A", parts: [part("latch", solid: 2)])
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(highlight: [latch], caption: "The latch passes the lip."),
+            ProjectDemonstrationStepSpec(camera: camera(yaw: 0.4), section: .plane(section(x: 2))),
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 1.6]),
+            ProjectDemonstrationStepSpec(section: .off, ghost: ["lid"], highlight: [])
+        ])
+        XCTAssertEqual(demonstration.revisionID, revisionID)
+        XCTAssertEqual(demonstration.scriptedAspects, [.camera, .section, .pose, .visibility, .highlight])
+        let steps = demonstration.steps
+        XCTAssertEqual(steps.map(\.camera), [neutralCamera, camera(yaw: 0.4), camera(yaw: 0.4), camera(yaw: 0.4)],
+                       "A scripted camera starts at the fitted isometric view and carries forward.")
+        XCTAssertEqual(steps.map(\.section), [nil, section(x: 2), section(x: 2), nil])
+        XCTAssertEqual(steps.map(\.jointPositions), [["lid": 35], ["lid": 35], ["lid": 1.6], ["lid": 1.6]],
+                       "A scripted pose starts at the version's pose.")
+        XCTAssertEqual(steps.map(\.hiddenPartIDs), [[], [], [], []])
+        XCTAssertEqual(steps.map(\.ghostedPartIDs), [[], [], [], ["lid"]])
+        XCTAssertEqual(steps.map(\.highlight), [[latch], [latch], [latch], []])
+        XCTAssertEqual(steps.map(\.caption), ["The latch passes the lip.", nil, nil, nil], "Captions never carry forward.")
+    }
+
+    func testUnscriptedAspectsStayNil() throws {
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(parts: [part("base", solid: 0)])])
+        ])
+        XCTAssertEqual(demonstration.scriptedAspects, [.highlight])
+        let step = try XCTUnwrap(demonstration.steps.first)
+        XCTAssertNil(step.camera)
+        XCTAssertNil(step.section)
+        XCTAssertNil(step.jointPositions)
+        XCTAssertNil(step.hiddenPartIDs)
+        XCTAssertNil(step.ghostedPartIDs)
+        XCTAssertFalse(demonstration.scripts(.camera))
+    }
+
+    func testVisibilityExpandsFoldersAndNeverHidesHighlightedParts() throws {
+        let lid = ProjectDemonstrationHighlightGroup(features: [face("lid", solid: 1, local: 4)])
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(hide: ["case", "unknown"]),
+            ProjectDemonstrationStepSpec(highlight: [lid]),
+            ProjectDemonstrationStepSpec(showOnly: ["pcb", "latch"], ghost: ["case"]),
+            ProjectDemonstrationStepSpec(hide: [])
+        ])
+        XCTAssertEqual(demonstration.steps.map(\.hiddenPartIDs), [["base", "lid", "latch"], ["base", "latch"], ["base"], []],
+                       "Folders hide their parts, unknown IDs are left out, and a part owning a highlighted feature stays shown.")
+        XCTAssertEqual(demonstration.steps.map(\.ghostedPartIDs), [[], [], ["base", "lid", "latch"], ["base", "lid", "latch"]])
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(hide: ["lid"], showOnly: ["pcb"])]))
+    }
+
+    func testPosesAreSolvedFromThePreviousPoseWithTheDrivingJoint() throws {
+        var calls = [([String: Double], String?)]()
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 10], drivingJoint: "lid"),
+            ProjectDemonstrationStepSpec(caption: "Hold."),
+            ProjectDemonstrationStepSpec(jointPositions: ["slide": 4])
+        ], joints: ["lid": 35, "slide": 0, "latch": 0]) { positions, driving in
+            calls.append((positions, driving))
+            var solved = positions
+            solved["latch"] = (positions["lid"] ?? 0) / 10
+            return solved
+        }
+        XCTAssertEqual(calls.map(\.0), [["lid": 10, "slide": 0, "latch": 0], ["lid": 10, "slide": 4, "latch": 1]])
+        XCTAssertEqual(calls.map(\.1), ["lid", nil])
+        XCTAssertEqual(demonstration.steps.map(\.jointPositions),
+                       [["lid": 10, "slide": 0, "latch": 1], ["lid": 10, "slide": 0, "latch": 1], ["lid": 10, "slide": 4, "latch": 1]])
+    }
+
+    func testTimingDefaultsAndLimits() throws {
+        let caption = String(repeating: "x", count: 60)
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(camera: camera(yaw: 0), caption: caption),
+            ProjectDemonstrationStepSpec(highlight: []),
+            ProjectDemonstrationStepSpec(camera: camera(yaw: 1), caption: "Short", transition: 0, hold: 0.5)
+        ])
+        XCTAssertEqual(demonstration.steps.map(\.transition), [1, 0, 0],
+                       "Steps that move the camera, section or pose ease by default; others change at once.")
+        XCTAssertEqual(demonstration.steps.map(\.hold), [4, 2, 0.5], "Hold follows the caption's reading time, at least two seconds.")
+        XCTAssertEqual(ProjectDemonstration.defaultHold(caption: String(repeating: "x", count: 200)), 11)
+        XCTAssertThrowsError(try resolve([]))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: String(repeating: "x", count: 201))]))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "Two\nlines")]))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(hold: -1)]))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(transition: .infinity)]))
+        XCTAssertThrowsError(try ProjectDemonstration.resolve(title: " ", steps: [ProjectDemonstrationStepSpec()], version: version(),
+                                                              solve: { positions, _ in positions }))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(label: "A")])]),
+                             "A highlight group needs a part or a feature.")
+    }
+
+    // MARK: Timing
+
+    func testStepTimesAndDuration() throws {
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(transition: 1.4, hold: 3.2),
+            ProjectDemonstrationStepSpec(transition: 1.6, hold: 3.2),
+            ProjectDemonstrationStepSpec(transition: 0, hold: 2)
+        ])
+        XCTAssertEqual(demonstration.stepStartTimes[0], 0)
+        XCTAssertEqual(demonstration.stepStartTimes[1], 4.6, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.stepStartTimes[2], 9.4, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.duration, 11.4, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.step(at: -1), 0)
+        XCTAssertEqual(demonstration.step(at: 4.59), 0)
+        XCTAssertEqual(demonstration.step(at: 4.6), 1)
+        XCTAssertEqual(demonstration.step(at: 100), 2, "The last step holds after the end.")
+        XCTAssertEqual(demonstration.time(ofStep: 1), 6.2, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.time(ofStep: 1, transitionProgress: 0.5), 5.4, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.time(ofStep: 7), demonstration.duration)
+    }
+
+    // MARK: Frames
+
+    func testCameraEasesFromTheUsersViewThenBetweenSteps() throws {
+        let first = camera(yaw: -2), second = camera(yaw: -0.4, distance: 60, target: [0, -44, 32])
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(camera: first, transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(camera: second, transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(camera: first, transition: 0, hold: 1)
+        ])
+        var user = CameraRig()
+        user.fit(bounds: bounds, width: 800, height: 600)
+        user.yaw = 2.5
+        user.roll = 0.2
+        let entry = ProjectDemonstrationEntry(camera: user)
+
+        XCTAssertEqual(demonstration.frame(at: 0, entry: entry).camera, ProjectDemonstrationCamera(user),
+                       "Playback starts from the user's view rather than jumping.")
+        let expected = CameraTransition(from: user, to: first.rig(on: user)).rig(at: 0.25)
+        XCTAssertEqual(demonstration.frame(at: 0.5, entry: entry).camera, ProjectDemonstrationCamera(expected))
+        XCTAssertEqual(demonstration.frame(at: 2.5, entry: entry).camera, first)
+        let between = CameraTransition(from: first.rig(on: user), to: second.rig(on: user)).rig(at: 0.5)
+        XCTAssertEqual(demonstration.frame(at: 4, entry: entry).camera, ProjectDemonstrationCamera(between))
+        XCTAssertEqual(demonstration.frame(at: 6.01, entry: entry).camera, first, "A zero transition cuts.")
+        XCTAssertEqual(demonstration.frame(at: 0.5).camera, first, "Without the user's view the first step cuts in.")
+    }
+
+    func testJointsEaseBetweenSolvedPoses() throws {
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 14], transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 2], transition: 2, hold: 1)
+        ])
+        let entry = ProjectDemonstrationEntry(jointPositions: ["lid": 80])
+        XCTAssertEqual(demonstration.frame(at: 0, entry: entry).jointPositions, ["lid": 80])
+        XCTAssertEqual(try XCTUnwrap(demonstration.frame(at: 0.5, entry: entry).jointPositions?["lid"]), 47, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.frame(at: 1.5, entry: entry).jointPositions, ["lid": 14])
+        // Smoothstep at a quarter of the transition: 0.15625 of the way.
+        XCTAssertEqual(try XCTUnwrap(demonstration.frame(at: 2.5, entry: entry).jointPositions?["lid"]), 14 - 12 * 0.15625,
+                       accuracy: 1e-12)
+        XCTAssertEqual(demonstration.frame(at: 99, entry: entry).jointPositions, ["lid": 2])
+        XCTAssertNil(try resolve([ProjectDemonstrationStepSpec(caption: "Look.")]).frame(at: 0, entry: entry).jointPositions)
+    }
+
+    func testSectionSlidesInFromOutsideTheDesignAndOutAgain() throws {
+        let cut = section(x: 2)
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(caption: "Start.", transition: 0, hold: 1),
+            ProjectDemonstrationStepSpec(section: .plane(cut), transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(section: .plane(section(x: -10)), transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(section: .off, transition: 2, hold: 1)
+        ])
+        func origin(_ time: Double) throws -> Double {
+            try XCTUnwrap(demonstration.frame(at: time, bounds: bounds).section?.origin[0])
+        }
+        XCTAssertNil(demonstration.frame(at: 0.5, bounds: bounds).section)
+        let outside = 60 + 0.01 * simd_length(SIMD3(120.0, 80, 36))
+        XCTAssertEqual(try origin(1), outside, accuracy: 1e-9, "The cut enters from just outside the design.")
+        XCTAssertGreaterThan(try origin(2), 2)
+        XCTAssertLessThan(try origin(2), outside)
+        XCTAssertEqual(demonstration.frame(at: 3.5, bounds: bounds).section, cut)
+        XCTAssertEqual(try origin(5), -4, accuracy: 1e-12, "A parallel cut slides to its new offset.")
+        XCTAssertEqual(try origin(8), -10 + (outside + 10) * 0.5, accuracy: 1e-9)
+        XCTAssertNil(demonstration.frame(at: 9.5, bounds: bounds).section, "The cut is gone once it has left the design.")
+        XCTAssertEqual(demonstration.frame(at: 2, bounds: nil).section, cut, "Without bounds the cut appears at once.")
+
+        let entered = try resolve([ProjectDemonstrationStepSpec(section: .off, transition: 2, hold: 1)])
+        let user = ProjectDemonstrationEntry(section: cut)
+        XCTAssertEqual(entered.frame(at: 0, entry: user, bounds: bounds).section, cut, "The user's own cut slides out.")
+        XCTAssertNil(entered.frame(at: 2, entry: user, bounds: bounds).section)
+    }
+
+    func testVisibilityHighlightAndCaptionFollowTheCurrentStep() throws {
+        let lip = ProjectDemonstrationHighlightGroup(label: "B", features: [face("base", solid: 0, local: 7)])
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(hide: ["pcb"], caption: "One", transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(ghost: ["lid"], highlight: [lip], caption: "Two", transition: 1, hold: 1)
+        ])
+        let first = demonstration.frame(at: 1.5), second = demonstration.frame(at: 2.1)
+        XCTAssertEqual(first.step, 0)
+        XCTAssertEqual(first.caption, "One")
+        XCTAssertEqual(first.highlight, [])
+        XCTAssertEqual(first.hiddenPartIDs, ["pcb"])
+        XCTAssertEqual(first.stepProgress, 0.75, accuracy: 1e-12)
+        XCTAssertEqual(second.step, 1)
+        XCTAssertEqual(second.caption, "Two")
+        XCTAssertEqual(second.highlight, [lip], "A step's highlight shows from the start of its transition.")
+        XCTAssertEqual(second.ghostedPartIDs, ["lid"])
+        XCTAssertEqual(second.transitionProgress, 0.1, accuracy: 1e-12)
+        let end = demonstration.frame(at: 40)
+        XCTAssertEqual(end.step, 1)
+        XCTAssertEqual(end.stepProgress, 1)
+    }
+
+    // MARK: Persistence
+
+    private func savedDemonstration() throws -> ProjectDemonstration {
+        try resolve([
+            ProjectDemonstrationStepSpec(camera: camera(yaw: -0.4), jointPositions: ["lid": -0.0],
+                                         highlight: [ProjectDemonstrationHighlightGroup(label: "A", parts: [part("latch", solid: 2)],
+                                                                                        features: [face("base", solid: 0, local: 7)])],
+                                         caption: "The latch (A) has to pass the catch lip."),
+            ProjectDemonstrationStepSpec(section: .plane(section(x: 0.30000000000000004)), ghost: ["lid"])
+        ], joints: ["lid": 35])
+    }
+
+    func testDemonstrationsRoundTripWithTheirResponse() throws {
+        let demonstration = try savedDemonstration()
+        let revision = ProjectRevision(model: .bracket, parts: hierarchy)
+        let response = ChatMessage(role: "assistant", content: "The short wall on the left.", phase: "response",
+                                   demonstration: demonstration)
+        var project = LADProject(messages: [ChatMessage(role: "user", content: "Which wall?"), response],
+                                 revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())
+        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        XCTAssertEqual(restored.messages, project.messages)
+        XCTAssertEqual(restored.messages[1].demonstration?.steps[0].jointPositions?["lid"]?.sign, .minus)
+
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: parent); ProjectPackage.clearSessionCache() }
+        let url = parent.appendingPathComponent("Design.lad", isDirectory: true)
+        try ProjectStore.write(project, to: url)
+        project.showGrid = false
+        try ProjectStore.write(project, to: url)
+        ProjectPackage.clearSessionCache()
+        XCTAssertEqual(try ProjectStore.read(from: url).messages, project.messages)
+    }
+
+    func testMessagesWithoutDemonstrationsKeepTheirEncoding() throws {
+        let message = ChatMessage(role: "assistant", content: "Ready.", phase: "final_answer")
+        var writer = ProjectArchive.AssetWriter()
+        let archived = try JSONEncoder().encode(ProjectArchive.ArchivedMessage(message, writer: &writer))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: archived) as? [String: Any])
+        XCTAssertNil(json["demonstration"])
+        let legacy = Data(#"{"id":"\#(message.id)","role":"assistant","content":"Ready.","date":0,"phase":"final_answer"}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(ProjectArchive.ArchivedMessage.self, from: legacy).demonstration)
+    }
+
+    func testRequestViewsRecordAShownDemonstrationApartFromTheSelection() throws {
+        let demonstration = try savedDemonstration()
+        var view = ProjectRequestView(revisionID: revisionID, parts: [part("pcb", solid: 3)], hiddenPartIDs: ["pcb"])
+        view.demonstration = ProjectRequestDemonstration(responseMessageID: UUID(), step: 1,
+                                                         highlight: demonstration.steps[1].highlight, ghostedPartIDs: ["lid"])
+        XCTAssertNoThrow(try view.validate())
+        let request = ChatMessage(role: "user", content: "Why does it bind?", requestView: view, originRevisionID: revisionID)
+        let restored = try ProjectStore.decode(ProjectStore.encode(LADProject(messages: [request], revisions: [], selectedRevisionID: nil)))
+        XCTAssertEqual(restored.messages[0].requestView, view)
+        XCTAssertEqual(restored.messages[0].requestView?.parts.map(\.partID), ["pcb"], "The user's selection stays separate.")
+
+        var invalid = view
+        invalid.demonstration?.step = -1
+        XCTAssertThrowsError(try invalid.validate())
+        invalid = view
+        invalid.demonstration?.highlight?[0].parts[0].path = ["line\nbreak"]
+        XCTAssertThrowsError(try invalid.validate())
+    }
+}

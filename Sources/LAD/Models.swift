@@ -182,6 +182,9 @@ struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     /// The version displayed when this request was submitted, which its
     /// view belongs to.
     var originRevisionID: UUID? = nil
+    /// What an assistant response can show in the viewport when the user
+    /// asks; never on commentary.
+    var demonstration: ProjectDemonstration? = nil
 
     var requestRevisionID: UUID? { originRevisionID ?? requestView?.revisionID }
 }
