@@ -76,7 +76,8 @@ Drop a `.lad` file on a design window's title bar, viewer, parts tree or convers
 | Hide a part, the selected parts, or the other parts; show all parts | Context menu in the viewport or parts tree |
 | Move parts or folders | Drag onto a folder or the Parts header; or use **Move Selected To** in the tree context menu |
 | Create or rename folders and parts | Folder-plus button or tree context menu |
-| Deselect all parts and features | Double-click empty viewport space, Escape, or context menu |
+| Deselect all parts and features | Double-click empty viewport space or context menu |
+| Hide the pointer until the next mouse action | `Escape` with viewport focused |
 | Context menu | Right-click without dragging |
 | Rotate about the clicked point, or the design’s geometric center from empty space | Right-click and drag |
 | Fit from front / back / left / right / top / bottom | Click the corresponding cube face |

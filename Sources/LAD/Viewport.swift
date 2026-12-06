@@ -258,6 +258,9 @@ final class CADSceneView: NSView {
     private var commandPressed = false
     private var optionPressed = false
     private var commandCursorSet = false
+    /// Escape hides the pointer until the next mouse action. AppKit reveals
+    /// it when the mouse moves; clicks, scrolls and pinches reveal it here.
+    private var pointerHiddenUntilMouseAction = false
     private var modifierMonitor: Any?
     var isGrabbingAssembly: Bool { assemblyGrab != nil }
     private var topology: CADTopology?
@@ -2024,6 +2027,12 @@ final class CADSceneView: NSView {
         refreshPointerFeedback()
     }
 
+    private func revealPointer() {
+        guard pointerHiddenUntilMouseAction else { return }
+        pointerHiddenUntilMouseAction = false
+        NSCursor.setHiddenUntilMouseMoves(false)
+    }
+
     private func updatePointerCursor() {
         if rightGesture?.isDragging == true || otherDragPoint != nil {
             NSCursor.closedHand.set()
@@ -2083,6 +2092,7 @@ final class CADSceneView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        revealPointer()
         trackPointer(with: event)
         cancelAssemblyGrab()
         cancelCameraTransition()
@@ -2137,6 +2147,7 @@ final class CADSceneView: NSView {
         if commandGrabGesture { deliverAssemblyGrab(at: convert(event.locationInWindow, from: nil)) }
     }
     override func rightMouseDown(with event: NSEvent) {
+        revealPointer()
         guard !commandGrabGesture else { return }
         cancelCameraTransition()
         window?.makeFirstResponder(self)
@@ -2177,6 +2188,7 @@ final class CADSceneView: NSView {
         applyCamera()
     }
     override func otherMouseDown(with event: NSEvent) {
+        revealPointer()
         guard !commandGrabGesture else { return }
         cancelCameraTransition()
         window?.makeFirstResponder(self)
@@ -2594,6 +2606,7 @@ final class CADSceneView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        revealPointer()
         cancelAssemblyGrab()
         cancelCameraTransition()
         let point = convert(event.locationInWindow, from: nil)
@@ -2607,6 +2620,7 @@ final class CADSceneView: NSView {
     }
 
     override func magnify(with event: NSEvent) {
+        revealPointer()
         cancelAssemblyGrab()
         cancelCameraTransition()
         let point = convert(event.locationInWindow, from: nil)
@@ -2617,8 +2631,12 @@ final class CADSceneView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            pointerHiddenUntilMouseAction = true
+            NSCursor.setHiddenUntilMouseMoves(true)
+            return
+        }
         cancelCameraTransition()
-        if event.keyCode == 53 { cancelAssemblyGrab(); deselectAll(); return }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "f": perform(.fit)
         case "0": perform(.isometric)

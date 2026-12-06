@@ -119,21 +119,21 @@ final class ViewportPreparationTests: XCTestCase {
     }
 
     @MainActor
-    func testLargeReplacementAndEscapeCannotPublishStaleBuffersOrStrandPreparation() async throws {
+    func testLargeReplacementAndDeselectAllCannotPublishStaleBuffersOrStrandPreparation() async throws {
         let view = try makeView()
         view.update(mesh: mesh("existing"), mode: .edges, grid: false, command: nil,
                     selectedSolids: [1], hiddenSolids: [])
         try await waitForPreparation(view)
         view.update(mesh: largeMesh("discarded"), mode: .edges, grid: false, command: nil,
                     selectedSolids: [1], hiddenSolids: [])
-        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-            timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
-            isARepeat: false, keyCode: 53))
-        view.keyDown(with: escape)
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 4, y: 4),
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let deselect = try XCTUnwrap(view.menu(for: rightClick)?.item(withTitle: "Deselect All"))
+        _ = (deselect.target as? NSObject)?.perform(try XCTUnwrap(deselect.action))
         try await waitForPreparation(view)
         let unselected = try XCTUnwrap((node("solid:1", in: view).geometry?.firstMaterial?.diffuse.contents as? NSColor)?.usingColorSpace(.sRGB))
         XCTAssertEqual(unselected.redComponent, 0.70, accuracy: 1e-6,
-            "Escape while preparing must neither invalidate the CPU generation nor skip the final unselected style.")
+            "Deselecting while preparing must neither invalidate the CPU generation nor skip the final unselected style.")
 
         view.update(mesh: largeMesh("replaced"), mode: .edges, grid: false, command: nil,
                     selectedSolids: [], hiddenSolids: [])

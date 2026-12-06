@@ -91,34 +91,27 @@ final class ViewportAssemblyGrabTests: XCTestCase {
     }
 
     @MainActor
-    func testPoseUpdatesContinueGrabWhileReplacementVisibilityProjectionAndEscapeCancelIt() async throws {
-        for reason in ["replacement", "hidden", "projection", "camera", "resize", "escape", "disabled", "deactivated", "detached"] {
+    func testPoseUpdatesContinueGrabWhileReplacementVisibilityAndProjectionCancelIt() async throws {
+        for reason in ["replacement", "hidden", "projection", "camera", "resize", "disabled", "deactivated", "detached"] {
             let view = try makeView()
             let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = view
             defer { window.contentView = nil; window.close() }
             let preview = mesh()
-            let selected: Set<Int> = reason == "escape" ? [0] : []
-            let features: [CADFeatureID] = reason == "escape" ? [.init(kind: .face, solidIndex: 0, localIndex: 0)] : []
-            view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: selected,
-                        hiddenSolids: [], selectedFeatures: features)
+            view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [],
+                        hiddenSolids: [])
             try await ready(view)
             let start = projected([0, 0, 0], in: view)
-            var cancellations = 0, ends = 0, cleared = false
-            var selectedParts: Set<Int> = selected
-            var selectedFeatures = features
-            view.onSelectionChanged = { selectedParts = $0 }
-            view.onFeatureSelectionChanged = { selectedFeatures = $0 }
-            view.onDeselectAll = { cleared = true }
+            var cancellations = 0, ends = 0
             view.assemblyGrabbingEnabled = true
             view.onAssemblyGrabBegan = { _, _, _ in true }
             view.onAssemblyGrabCancelled = { cancellations += 1 }
             view.onAssemblyGrabEnded = { ends += 1 }
             view.mouseDown(with: try mouse(.leftMouseDown, at: start, in: view, modifiers: .command))
             XCTAssertTrue(view.isGrabbingAssembly, reason)
-            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: selected, hiddenSolids: [],
-                        selectedFeatures: features, solidTransforms: [0: translation(1, 0)])
+            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        solidTransforms: [0: translation(1, 0)])
             XCTAssertTrue(view.isGrabbingAssembly, "Publishing a solved pose must retain the grab.")
             switch reason {
             case "replacement":
@@ -128,7 +121,6 @@ final class ViewportAssemblyGrabTests: XCTestCase {
             case "projection": view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [], projection: .isometric)
             case "camera": view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.right), selectedSolids: [], hiddenSolids: [])
             case "resize": view.setFrameSize(NSSize(width: 700, height: 500)); view.layout()
-            case "escape": view.keyDown(with: try key(53, characters: "\u{1b}"))
             case "disabled": view.assemblyGrabbingEnabled = false
             case "deactivated": NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
             case "detached": window.contentView = nil
@@ -136,14 +128,37 @@ final class ViewportAssemblyGrabTests: XCTestCase {
             }
             XCTAssertFalse(view.isGrabbingAssembly, reason)
             XCTAssertEqual(cancellations, 1, reason)
-            if reason == "escape" {
-                XCTAssertTrue(cleared)
-                XCTAssertTrue(selectedParts.isEmpty)
-                XCTAssertTrue(selectedFeatures.isEmpty)
-            }
             view.mouseUp(with: try mouse(.leftMouseUp, at: start.offset(x: 10), in: view))
             XCTAssertEqual(ends, 0, "Cancellation must invalidate the old release: \(reason).")
         }
+    }
+
+    @MainActor
+    func testEscapeLeavesTheGrabSelectionsAndCameraInPlace() async throws {
+        let view = try makeView()
+        let feature = CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0)
+        view.update(mesh: mesh(), mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [0],
+                    hiddenSolids: [], selectedFeatures: [feature])
+        try await ready(view)
+        view.assemblyGrabbingEnabled = true
+        view.onAssemblyGrabBegan = { _, _, _ in true }
+        let start = projected([0, 0, 0], in: view)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: start, in: view, modifiers: .command))
+        XCTAssertTrue(view.isGrabbingAssembly)
+        var changes = 0, cancellations = 0
+        view.onSelectionChanged = { _ in changes += 1 }
+        view.onFeatureSelectionChanged = { _ in changes += 1 }
+        view.onDeselectAll = { changes += 1 }
+        view.onAssemblyGrabCancelled = { cancellations += 1 }
+        let camera = try XCTUnwrap(view.pointOfView).simdTransform
+
+        view.keyDown(with: try key(53, characters: "\u{1b}"))
+        XCTAssertTrue(view.isGrabbingAssembly)
+        XCTAssertEqual(cancellations, 0)
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(view.agentCaptureMetadata["selectedSolidIndices"] as? [Int], [0])
+        XCTAssertEqual(try XCTUnwrap(view.pointOfView).simdTransform, camera)
+        view.mouseUp(with: try mouse(.leftMouseUp, at: start, in: view))
     }
 
     @MainActor
