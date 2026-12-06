@@ -86,6 +86,9 @@ struct CADViewport: NSViewRepresentable {
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
     var cameraKey: String? = nil
+    /// The 3D printing views `mesh` and `solidTransforms` belong to.
+    var printVersion = false
+    var printLayout = false
     var sectionEnabled = false
     var canSection = true
     var onSectionFromFace: (() -> Void)? = nil
@@ -135,7 +138,8 @@ struct CADViewport: NSViewRepresentable {
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
                     selectedFeatures: selectedFeatures, solidTransforms: solidTransforms,
-                    cameraKey: cameraKey, sectionEnabled: sectionEnabled)
+                    cameraKey: cameraKey, printVersion: printVersion, printLayout: printLayout,
+                    sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
 }
@@ -274,6 +278,9 @@ final class CADSceneView: NSView {
     private var solidMatrices: [Int: simd_double4x4] = [:]
     private var solidBounds: [Int: [Double]] = [:]
     private var originalMeshBounds: [Double] = []
+    /// The 3D printing views the displayed geometry belongs to. Captures report them.
+    private var showsPrintVersion = false
+    private var showsPrintLayout = false
     private var sectionEnabled = false
     /// The manipulator can lead the cut while the matching cap is prepared.
     private(set) var sectionPlane: CADSectionPlane?
@@ -462,6 +469,10 @@ final class CADSceneView: NSView {
             metadata["sectionPlane"] = ["point": [plane.origin.x, plane.origin.y, plane.origin.z],
                                         "normal": [plane.normal.x, plane.normal.y, plane.normal.z]]
         }
+        // With these, the image, solid transforms and section belong to the
+        // printing version in built coordinates, or to the printing layout.
+        if showsPrintVersion { metadata["printVersion"] = true }
+        if showsPrintLayout { metadata["printLayout"] = true }
         return metadata
     }
     var onSelectionChanged: ((Set<Int>) -> Void)?
@@ -596,7 +607,10 @@ final class CADSceneView: NSView {
     func update(mesh: PreviewMesh?, mode: ViewportDisplayMode, grid: Bool, command: ViewportCommand?,
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
                 solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
-                solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil, sectionEnabled: Bool = false) {
+                solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
+                printVersion: Bool = false, printLayout: Bool = false, sectionEnabled: Bool = false) {
+        showsPrintVersion = printVersion
+        showsPrintLayout = printLayout
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
         let gridChanged = gridVisible != grid

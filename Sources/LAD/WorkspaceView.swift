@@ -307,6 +307,7 @@ private struct WorkspaceViewer: View {
                         colorEditedSolids: state.partColorEditorSolids,
                         selectedFeatures: state.selectedFeatures,
                         solidTransforms: state.displayedSolidTransforms, cameraKey: state.viewportCameraKey,
+                        printVersion: state.printVersionView, printLayout: state.printLayoutView,
                         sectionEnabled: sectionControl.isEnabled, canSection: canSection,
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },

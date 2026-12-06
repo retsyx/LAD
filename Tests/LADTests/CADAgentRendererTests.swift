@@ -212,6 +212,34 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
+    func testCaptureMetadataReportsThePrintingViews() async throws {
+        let view = try makeView()
+        let preview = box()
+        func metadata(version: Bool, layout: Bool, section: Bool = false) async throws -> [String: Any] {
+            view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        printVersion: version, printLayout: layout, sectionEnabled: section)
+            return try await CADAgentRenderer.captureWithMetadata(view: view).metadata
+        }
+        let design = try await metadata(version: false, layout: false)
+        XCTAssertNil(design["printVersion"])
+        XCTAssertNil(design["printLayout"])
+        let version = try await metadata(version: true, layout: false)
+        XCTAssertEqual(version["printVersion"] as? Bool, true)
+        XCTAssertNil(version["printLayout"])
+        let layout = try await metadata(version: false, layout: true)
+        XCTAssertNil(layout["printVersion"])
+        XCTAssertEqual(layout["printLayout"] as? Bool, true)
+        let both = try await metadata(version: true, layout: true)
+        XCTAssertEqual(both["printVersion"] as? Bool, true)
+        XCTAssertEqual(both["printLayout"] as? Bool, true)
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: both))
+
+        let sectioned = try await metadata(version: true, layout: false, section: true)
+        XCTAssertEqual(sectioned["printVersion"] as? Bool, true)
+        XCTAssertNotNil(sectioned["sectionPlane"] as? [String: [Double]])
+    }
+
+    @MainActor
     func testRenderingHonorsPartVisibilityAndDisplayColors() async throws {
         let preview = twoParts()
         let colors = [0: PartColor(red: 0.85, green: 0.08, blue: 0.08),

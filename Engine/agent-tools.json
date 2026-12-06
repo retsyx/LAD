@@ -771,7 +771,7 @@
   },
   {
     "name": "lad_screenshot",
-    "description": "Capture the current LAD viewport as a PNG image attachment. While the viewport shows a section view, the metadata sectionPlane gives its cut in lad_render's sectionPlane form. Uses an explicitly disclosed offscreen fallback if no live viewport is attached.",
+    "description": "Capture the current LAD viewport as a PNG image attachment. Metadata printVersion and printLayout are true while the viewport shows the 3D printing version or layout, and sectionPlane gives a section view's cut in lad_render's sectionPlane form. Uses an explicitly disclosed offscreen fallback if no live viewport is attached.",
     "inputSchema": {
       "type": "object",
       "properties": {},
