@@ -85,27 +85,69 @@ final class ViewportPartsTests: XCTestCase {
     }
 
     @MainActor
-    func testRightClickOffersHidingPartsOutsideTheSelection() async throws {
+    func testRightClickHidesTheClickedPartTheSelectionOrTheOtherParts() async throws {
         let view = makeView()
         let preview = mesh()
         view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.top),
                     selectedSolids: [], hiddenSolids: [])
         try await waitForPreparation(view)
-        var hideOthers = 0
-        view.onHideOthers = { hideOthers += 1 }
-        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 4, y: 4), modifierFlags: [],
-            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-        func item() throws -> NSMenuItem { try XCTUnwrap(view.menu(for: event)?.item(withTitle: "Hide Other Parts")) }
-
-        XCTAssertFalse(try item().isEnabled)
-        for (selected, hidden, enabled) in [(Set([0]), Set<Int>(), true), ([0], [1], false), ([0, 1], [], false)] {
-            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: selected, hiddenSolids: hidden)
-            XCTAssertEqual(try item().isEnabled, enabled, "selected \(selected), hidden \(hidden)")
+        var hiddenParts = [Int](), keptParts = [Set<Int>](), hideSelected = 0, showAll = 0
+        view.onHidePart = { hiddenParts.append($0) }
+        view.onHideOthers = { keptParts.append($0) }
+        view.onHideSelected = { hideSelected += 1 }
+        view.onShowAll = { showAll += 1 }
+        func point(forX x: Double) -> NSPoint {
+            let projected = view.projectPoint(SCNVector3(x, 0, 0))
+            return NSPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
         }
-        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [1], hiddenSolids: [])
-        let hide = try item()
-        _ = (hide.target as? NSObject)?.perform(try XCTUnwrap(hide.action))
-        XCTAssertEqual(hideOthers, 1)
+        let first = point(forX: -2), second = point(forX: 2), empty = NSPoint(x: 4, y: 4)
+        func menu(at point: NSPoint, selected: Set<Int> = [], hidden: Set<Int> = []) throws -> NSMenu {
+            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: selected, hiddenSolids: hidden)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            let menu = try XCTUnwrap(view.menu(for: event))
+            XCTAssertFalse(zip(menu.items, menu.items.dropFirst()).contains { $0.isSeparatorItem && $1.isSeparatorItem })
+            return menu
+        }
+        func visibility(_ menu: NSMenu) -> [String] {
+            menu.items.filter { $0.title.hasPrefix("Hide") || $0.title == "Show All Parts" }
+                .map { $0.title + ($0.isEnabled ? "" : " (disabled)") }
+        }
+        func perform(_ title: String, in menu: NSMenu) throws {
+            let item = try XCTUnwrap(menu.item(withTitle: title))
+            _ = (item.target as? NSObject)?.perform(try XCTUnwrap(item.action), with: item)
+        }
+
+        // An unselected part stands for itself, even while another part is selected.
+        var shown = try menu(at: first)
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Other Parts"])
+        try perform("Hide Part", in: shown)
+        try perform("Hide Other Parts", in: shown)
+        shown = try menu(at: second, selected: [0])
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Other Parts"])
+        try perform("Hide Part", in: shown)
+        try perform("Hide Other Parts", in: shown)
+        XCTAssertEqual(hiddenParts, [0, 1])
+        XCTAssertEqual(keptParts, [[0], [1]])
+
+        // A selected part also offers the selection, which it stands for.
+        shown = try menu(at: first, selected: [0])
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Selected Parts", "Hide Other Parts"])
+        try perform("Hide Selected Parts", in: shown)
+        try perform("Hide Other Parts", in: shown)
+        XCTAssertEqual(hideSelected, 1)
+        XCTAssertEqual(keptParts.last, [0])
+        XCTAssertEqual(visibility(try menu(at: first, selected: [0, 1])),
+                       ["Hide Part", "Hide Selected Parts", "Hide Other Parts (disabled)"])
+
+        // Showing all parts is available wherever the click lands.
+        shown = try menu(at: first, hidden: [1])
+        XCTAssertEqual(visibility(shown), ["Hide Part", "Hide Other Parts (disabled)", "Show All Parts"])
+        try perform("Show All Parts", in: shown)
+        XCTAssertEqual(showAll, 1)
+        XCTAssertEqual(visibility(try menu(at: empty)), [])
+        XCTAssertEqual(visibility(try menu(at: empty, hidden: [1])), ["Show All Parts"])
+        XCTAssertEqual(visibility(try menu(at: empty, selected: [0])), ["Hide Selected Parts", "Hide Other Parts"])
     }
 
     @MainActor

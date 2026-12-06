@@ -2404,9 +2404,7 @@ final class AppState {
         persistPartVisibility()
     }
 
-    /// Hide every visible part outside the selection.
-    func hideOtherParts() { hideParts(otherThan: selectedPartSolids) }
-
+    /// Hide every visible part outside these parts.
     func hideParts(otherThan solids: Set<Int>) {
         guard !solids.isEmpty else { return }
         hideParts(visibleSolids(excluding: solids))

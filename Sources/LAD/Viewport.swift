@@ -93,7 +93,8 @@ struct CADViewport: NSViewRepresentable {
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)? = nil
     var onDeselectAll: (() -> Void)? = nil
     var onHideSelected: (() -> Void)? = nil
-    var onHideOthers: (() -> Void)? = nil
+    var onHidePart: ((Int) -> Void)? = nil
+    var onHideOthers: ((Set<Int>) -> Void)? = nil
     var onShowAll: (() -> Void)? = nil
     var canExport = false
     var onExportSelectedPartsSTEP: (() -> Void)? = nil
@@ -114,6 +115,7 @@ struct CADViewport: NSViewRepresentable {
         view.onFeatureSelectionChanged = onFeatureSelectionChanged
         view.onDeselectAll = onDeselectAll
         view.onHideSelected = onHideSelected
+        view.onHidePart = onHidePart
         view.onHideOthers = onHideOthers
         view.onShowAll = onShowAll
         view.canSection = canSection
@@ -454,7 +456,8 @@ final class CADSceneView: NSView {
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?
     var onDeselectAll: (() -> Void)?
     var onHideSelected: (() -> Void)?
-    var onHideOthers: (() -> Void)?
+    var onHidePart: ((Int) -> Void)?
+    var onHideOthers: ((Set<Int>) -> Void)?
     var onShowAll: (() -> Void)?
     var canSection = true
     var onSectionFromFace: (() -> Void)?
@@ -2279,9 +2282,9 @@ final class CADSceneView: NSView {
         // Opening a context menu preserves both part and feature selections.
         let menu = NSMenu(title: "Viewport")
         let selectedFace = selectedFeatures.count == 1 ? selectedFeatures.first : nil
-        if canSection || !selectedSolids.isEmpty || selectedFace?.kind == .face,
-           let hit = visibleHit(at: convert(event.locationInWindow, from: nil)),
-           let solid = solidIndex(of: hit.node) {
+        let hit = visibleHit(at: convert(event.locationInWindow, from: nil))
+        let clickedSolid = hit.flatMap { solidIndex(of: $0.node) }
+        if let hit, let solid = clickedSolid {
             let clickedFace = face(for: hit, solid: solid)
             if let face = selectedFace, clickedFace == face {
                 let export = menu.addItem(withTitle: "Export DXF…", action: #selector(menuExportFaceDXF(_:)), keyEquivalent: "")
@@ -2315,19 +2318,9 @@ final class CADSceneView: NSView {
         }
         let viewsItem = menu.addItem(withTitle: "Standard Views", action: nil, keyEquivalent: "")
         viewsItem.submenu = views
-        menu.addItem(.separator())
-        let hide = menu.addItem(withTitle: "Hide Selected Parts", action: #selector(menuHideSelected), keyEquivalent: "")
-        hide.target = self
-        let selectedOwners = selectedSolids.union(selectedFeatures.map(\.solidIndex))
-        hide.isEnabled = !selectedOwners.subtracting(hiddenSolids).isEmpty
-        let hideOthers = menu.addItem(withTitle: "Hide Other Parts", action: #selector(menuHideOthers), keyEquivalent: "")
-        hideOthers.target = self
-        hideOthers.isEnabled = !selectedOwners.isEmpty &&
-            !Set(solidNodes.keys).subtracting(selectedOwners).subtracting(hiddenSolids).isEmpty
-        if !hiddenSolids.isEmpty {
-            let showAll = menu.addItem(withTitle: "Show All Parts", action: #selector(menuShowAll), keyEquivalent: "")
-            showAll.target = self
-        }
+        let visibilityItems = visibilityMenuItems(clickedSolid: clickedSolid)
+        if !visibilityItems.isEmpty { menu.addItem(.separator()) }
+        visibilityItems.forEach(menu.addItem)
         menu.addItem(.separator())
         let deselect = menu.addItem(withTitle: "Deselect All", action: #selector(menuDeselect), keyEquivalent: "")
         deselect.target = self
@@ -2339,8 +2332,39 @@ final class CADSceneView: NSView {
     @objc private func menuFit() { perform(.fit) }
     @objc private func menuReset() { perform(.isometric); perform(.fit) }
     @objc private func menuDeselect() { deselectAll() }
+    /// A clicked part outside the selection stands for itself; a selected
+    /// part, or empty space, stands for the selection.
+    private func visibilityMenuItems(clickedSolid: Int?) -> [NSMenuItem] {
+        var items = [NSMenuItem]()
+        func add(_ title: String, _ action: Selector, _ object: Any? = nil, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = object
+            item.isEnabled = enabled
+            items.append(item)
+        }
+        let selectedOwners = selectedSolids.union(selectedFeatures.map(\.solidIndex))
+        let hidesSelection = !selectedOwners.isEmpty && clickedSolid.map(selectedOwners.contains) != false
+        let kept = hidesSelection ? selectedOwners : clickedSolid.map { [$0] } ?? []
+        if let clickedSolid { add("Hide Part", #selector(menuHidePart(_:)), clickedSolid) }
+        if hidesSelection {
+            add("Hide Selected Parts", #selector(menuHideSelected), enabled: !selectedOwners.subtracting(hiddenSolids).isEmpty)
+        }
+        if !kept.isEmpty {
+            add("Hide Other Parts", #selector(menuHideOthers(_:)), kept,
+                enabled: !Set(solidNodes.keys).subtracting(kept).subtracting(hiddenSolids).isEmpty)
+        }
+        if !hiddenSolids.isEmpty { add("Show All Parts", #selector(menuShowAll)) }
+        return items
+    }
+
     @objc private func menuHideSelected() { onHideSelected?() }
-    @objc private func menuHideOthers() { onHideOthers?() }
+    @objc private func menuHidePart(_ sender: NSMenuItem) {
+        if let solid = sender.representedObject as? Int { onHidePart?(solid) }
+    }
+    @objc private func menuHideOthers(_ sender: NSMenuItem) {
+        if let kept = sender.representedObject as? Set<Int> { onHideOthers?(kept) }
+    }
     @objc private func menuShowAll() { onShowAll?() }
     @objc private func menuExportSelectedPartsSTEP() { onExportSelectedPartsSTEP?() }
     @objc private func menuSectionFromFace(_ sender: NSMenuItem) {
