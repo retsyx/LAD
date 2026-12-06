@@ -25,12 +25,14 @@ struct AgentTool: @unchecked Sendable {
         /// The argument naming the STEP file the tool exports. External
         /// clients receive a file LAD assigns instead.
         var exportPath: String?
+        /// Only LAD's own design agent has the tool; external clients never see it.
+        var nativeOnly = false
 
         init(capability: ExternalAgentCapability) { self.capability = capability }
 
         private enum CodingKeys: String, CodingKey {
             case capability, returnsImage, requestsPermission, reconstruction, programs, sources, sourceDocuments,
-                 resultProgram, references, exportPath
+                 resultProgram, references, exportPath, nativeOnly
         }
 
         init(from decoder: Decoder) throws {
@@ -45,6 +47,7 @@ struct AgentTool: @unchecked Sendable {
             resultProgram = try values.decodeIfPresent(Bool.self, forKey: .resultProgram) ?? false
             references = try values.decodeIfPresent([String].self, forKey: .references) ?? []
             exportPath = try values.decodeIfPresent(String.self, forKey: .exportPath)
+            nativeOnly = try values.decodeIfPresent(Bool.self, forKey: .nativeOnly) ?? false
         }
 
         /// Every argument a property names.
@@ -97,7 +100,9 @@ enum AgentToolCatalog {
     private static let nativeCatalog = Result {
         try load(Data(contentsOf: ResourcePaths.root.appendingPathComponent("Engine/agent-tools.json")))
     }
-    private static let externalCatalog = Result { try AgentToolRegistry(native().tools.map(externalTool)) }
+    private static let externalCatalog = Result {
+        try AgentToolRegistry(native().tools.filter { !$0.host.nativeOnly }.map(externalTool))
+    }
 
     static func load(_ data: Data) throws -> AgentToolRegistry {
         struct Entry: Decodable { var name: String; var host: AgentTool.Host }

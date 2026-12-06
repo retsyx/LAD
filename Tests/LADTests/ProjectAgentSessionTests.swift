@@ -68,7 +68,8 @@ final class ProjectAgentSessionTests: XCTestCase {
     func testExternalCatalogAddsRoutingAndOpaqueFilesWithoutChangingNativeCatalog() throws {
         let native = try AgentToolCatalog.native()
         let external = try AgentToolCatalog.external()
-        XCTAssertEqual(native.tools.map(\.name), external.tools.map(\.name))
+        XCTAssertEqual(native.tools.filter { !$0.host.nativeOnly }.map(\.name), external.tools.map(\.name),
+                       "External clients get every tool but those only LAD's own agent has.")
         let nativeSchema = try XCTUnwrap(native["lad_build"]).inputSchema
         let schema = try XCTUnwrap(external["lad_build"]).inputSchema
         XCTAssertTrue((nativeSchema["required"] as? [String] ?? []).contains("programPath"))

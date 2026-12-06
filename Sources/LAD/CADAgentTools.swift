@@ -26,6 +26,14 @@ final class CADAgentTools {
         var print = false
         /// Printing orientations found for this artifact's own native geometry.
         var printOrientations: [Int: PrintOrientation] = [:]
+        /// The demonstration staged with lad_demonstrate, if any.
+        var demonstration: StagedDemonstration? = nil
+    }
+    /// A resolved demonstration with each step's solved pose, nil where the
+    /// pose is not scripted.
+    private struct StagedDemonstration {
+        var demonstration: ProjectDemonstration
+        var poses: [AssemblyPose?]
     }
     private let workspace: CADAgentWorkspace
     private let python: String
@@ -348,6 +356,20 @@ final class CADAgentTools {
             return patch
         }
         return patch
+    }
+
+    /// The demonstration a successful response saves: an answer's staged on
+    /// the current design, a design response's staged on the newest artifact
+    /// matching its final construction. Its version is set at commit.
+    func demonstration(for model: ModelSpec?) -> ProjectDemonstration? {
+        guard !cancelled else { return nil }
+        guard let model else { return artifacts["current"]?.demonstration?.demonstration }
+        for id in Array(artifactOrder.reversed()) + ["current"] {
+            guard let artifact = artifacts[id], !artifact.print, constructionMatches(artifact.model, model),
+                  let staged = artifact.demonstration else { continue }
+            return staged.demonstration
+        }
+        return nil
     }
 
     func cancel() {
@@ -694,6 +716,25 @@ final class CADAgentTools {
                 throw LADError.message("Pass artifactID with requestView: the request view supplies the view, the artifact the geometry.")
             }
             return try await render(arguments, through: view, omitting: try omittedAspects(arguments))
+        case "lad_demonstrate":
+            try allowed(arguments, ["artifactID", "title", "steps"])
+            guard let steps = arguments["steps"] as? [Any], steps.count <= ProjectDemonstration.maximumSteps else {
+                throw LADError.message("Pass steps as a list of at most \(ProjectDemonstration.maximumSteps) demonstration steps; an empty list clears the staged demonstration.")
+            }
+            let requestedID = try string("artifactID", arguments) ?? "current"
+            if steps.isEmpty {
+                guard artifacts[requestedID] != nil else { throw LADError.message("The requested CAD artifact is unavailable in this task.") }
+                artifacts[requestedID]?.demonstration = nil
+                return try result(["artifactID": requestedID, "staged": false, "cleared": true])
+            }
+            guard let title = arguments["title"] as? String else {
+                throw LADError.message("A demonstration needs a one-line title of at most \(ProjectDemonstration.maximumTitleLength) characters.")
+            }
+            let artifact = try await artifact(arguments)
+            guard !artifact.print else {
+                throw LADError.message("Demonstrate the design's ordinary build; its 3D printing version is not shown in demonstrations.")
+            }
+            return try await stageDemonstration(title: title, steps: steps, artifact: artifact)
         case "lad_check_motion":
             try allowed(arguments, ["artifactID", "joint", "from", "to", "steps", "pairs", "jointPositions"])
             let jointID = try string("joint", arguments, required: true)!
@@ -917,12 +958,16 @@ final class CADAgentTools {
         let inheritedMaterials = previous?.partMaterials ?? (versionID != nil ? version?.partMaterials ?? [:]
             : artifacts["current"]?.partMaterials ?? initialPartMaterials)
         let materialPatch = previous?.materialChanges ?? (versionID == nil ? artifacts["current"]?.materialChanges ?? [] : [])
-        let artifact = Artifact(id: id, model: model, preview: preview, programURL: programURL, metadataURL: metadataURL,
+        var artifact = Artifact(id: id, model: model, preview: preview, programURL: programURL, metadataURL: metadataURL,
             versionID: versionID, parts: nodes, partLayout: resolvedLayout,
             partColors: Self.completePartColors(in: nodes, colors: inherited),
             colorChanges: patch.filter { physicalIDs.contains($0.partID) },
             partMaterials: inheritedMaterials.filter { physicalIDs.contains($0.key) && $0.value.isValid },
             materialChanges: materialPatch.filter { physicalIDs.contains($0.partID) }, print: print)
+        // Rebuilding an evicted artifact keeps what was staged on its geometry.
+        if let previous, previous.print == print, constructionMatches(previous.model, model) {
+            artifact.demonstration = previous.demonstration
+        }
         _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys, .prettyPrinted]), path: "artifacts/\(id)/metadata.json")
         artifacts[id] = artifact
         if !artifactOrder.contains(id) { artifactOrder.append(id) }
@@ -1507,6 +1552,279 @@ final class CADAgentTools {
             metadata["requestView"] = report
         }
         return try imageResult(url, metadata: metadata)
+    }
+
+    // MARK: Demonstrations
+
+    /// Validates and resolves a demonstration against the artifact's geometry
+    /// and stages it there, replacing any staged one. This is the only point a
+    /// demonstration is validated; saved demonstrations are trusted.
+    private func stageDemonstration(title: String, steps rawSteps: [Any], artifact: Artifact) async throws -> CADAgentToolResult {
+        let preview = artifact.preview!
+        var specs = [ProjectDemonstrationStepSpec](), applied = [[String]](), unmapped = [[String: [String]]]()
+        for (index, raw) in rawSteps.enumerated() {
+            do {
+                let step = try demonstrationStep(raw, artifact: artifact, preview: preview)
+                specs.append(step.spec); applied.append(step.applied); unmapped.append(step.unmapped)
+            } catch let error as LADError { throw LADError.message("steps[\(index)]: \(error.localizedDescription)") }
+        }
+        guard let neutral = ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds) else {
+            throw LADError.message("The design has no bounds to frame a demonstration.")
+        }
+        let parts = artifact.parts, motion = preview.assemblyMotion, initialPose = preview.assemblyPose
+        let start = initialPose?.positions
+            ?? Dictionary(motion?.joints.map { ($0.id, $0.position) } ?? [], uniquingKeysWith: { first, _ in first })
+        // The version is known only when a response commits; it is set then.
+        let version = ProjectDemonstrationVersion(revisionID: UUID(), parts: parts, camera: neutral, jointPositions: start)
+        let resolving = Task.detached(priority: .userInitiated) { () throws -> (ProjectDemonstration, [AssemblyPose?], [Int: String]) in
+            var solved = [Int: AssemblyPose](), unreachable = [Int: String]()
+            var last = version.jointPositions
+            var posing = specs.indices.filter { specs[$0].jointPositions != nil }.makeIterator()
+            let demonstration = try ProjectDemonstration.resolve(title: title, steps: specs, version: version) { positions, driving in
+                guard let step = posing.next(), let motion else { return positions }
+                do {
+                    let pose = try motion.solve(parts: parts, positions: positions, driving: driving)
+                    solved[step] = pose
+                    last = pose.positions
+                    return pose.positions
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // An unreachable pose keeps the previous one and is reported.
+                    unreachable[step] = error.localizedDescription
+                    return last
+                }
+            }
+            var poses = [AssemblyPose?](), current = initialPose
+            if demonstration.scripts(.pose), current == nil, let motion {
+                current = try? motion.solve(parts: parts, positions: version.jointPositions)
+            }
+            for index in demonstration.steps.indices {
+                if let pose = solved[index] { current = pose }
+                poses.append(demonstration.scripts(.pose) ? current : nil)
+            }
+            return (demonstration, poses, unreachable)
+        }
+        let (demonstration, poses, unreachable) = try await withTaskCancellationHandler(operation: { try await resolving.value },
+                                                                                       onCancel: { resolving.cancel() })
+        try checkCancellation()
+        let staged = StagedDemonstration(demonstration: demonstration, poses: poses)
+
+        // One frame per step as it arrives, through the real renderer.
+        let tile = CADAgentContactSheet.tileSize(count: demonstration.steps.count)
+        var frames = [(png: Data, label: String)]()
+        for (index, step) in demonstration.steps.enumerated() {
+            let scene = try await demonstrationScene(staged, step: index, progress: 1, artifact: artifact)
+            let captured = try await CADAgentRenderer.renderWithMetadata(preview: scene.preview, display: .edges,
+                hiddenSolids: scene.hiddenSolids ?? [], solidColors: renderColors(for: artifact), width: tile.width,
+                height: tile.height, camera: scene.camera ?? CADAgentCamera(), sectionPlane: scene.section,
+                agentHighlight: scene.highlight, ghostedSolids: scene.ghostedSolids, fitsVisibleParts: false)
+            try checkCancellation()
+            frames.append((captured.png, "Step \(index)" + (step.caption.map { " · " + $0 } ?? "")))
+        }
+        let sheet = try CADAgentContactSheet.compose(frames, tileWidth: tile.width, tileHeight: tile.height)
+        let url = try workspace.write(sheet, path: "renders/demonstration-\(UUID().uuidString).png")
+        artifacts[artifact.id]?.demonstration = staged
+
+        let starts = demonstration.stepStartTimes
+        let reports = demonstration.steps.enumerated().map { index, step -> [String: Any] in
+            var report: [String: Any] = ["step": index, "start": starts[index], "transition": step.transition,
+                                         "hold": step.hold, "applied": applied[index]]
+            if let caption = step.caption { report["caption"] = caption }
+            if !unmapped[index].isEmpty { report["unmapped"] = unmapped[index] }
+            if let positions = step.jointPositions { report["jointPositions"] = positions }
+            if let reason = unreachable[index] {
+                report["unreachablePose"] = ["requested": specs[index].jointPositions ?? [:], "reason": reason] as [String: Any]
+            }
+            return report
+        }
+        return try imageResult(url, metadata: [
+            "artifactID": artifact.id, "staged": true, "title": demonstration.title, "stepCount": demonstration.steps.count,
+            "duration": demonstration.duration, "scriptedAspects": demonstration.scriptedAspects.map(\.rawValue),
+            "steps": reports,
+            "contactSheet": "One frame per step as it arrives, in step order, labelled with its step index and caption. Aspects no step scripts show LAD's defaults here and stay the user's in the viewport.",
+            "nextStep": "Staged on this artifact only; a new lad_demonstrate call replaces it and an empty steps list clears it. A successful answer saves the demonstration staged on current; a design response saves the one staged on an artifact matching its final program. The user starts it from the response."])
+    }
+
+    /// One staged step as the agent wrote it: validated, with cameras and
+    /// section planes resolved and highlighted targets recorded with their
+    /// part IDs and anchors. Unknown part IDs and features are reported.
+    private func demonstrationStep(_ raw: Any, artifact: Artifact, preview: PreviewMesh) throws
+        -> (spec: ProjectDemonstrationStepSpec, applied: [String], unmapped: [String: [String]]) {
+        guard let values = raw as? [String: Any] else { throw LADError.message("Each step must be an object.") }
+        try allowed(values, ["camera", "section", "jointPositions", "drivingJoint", "hide", "showOnly", "ghost", "highlight",
+                             "caption", "transition", "hold"])
+        var spec = ProjectDemonstrationStepSpec(), unmapped = [String: [String]]()
+        if let raw = values["camera"] {
+            guard let camera = raw as? [String: Any] else { throw LADError.message("A step's camera must be an object of lad_render camera arguments.") }
+            try allowed(camera, ["view", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"])
+            let preset = try string("view", camera) ?? "isometric"
+            let pose = try renderCamera(camera).resolved(view: preset, bounds: preview.bounds, width: 1_024, height: 768,
+                                                         orthographic: false)
+            spec.camera = ProjectDemonstrationCamera(pose.rig)
+        }
+        if let raw = values["section"] {
+            if let text = raw as? String {
+                guard text == "off" else { throw LADError.message("A step's section is a plane {point, normal} or \"off\".") }
+                spec.section = .off
+            } else if let plane = try renderSectionPlane(["sectionPlane": raw]) {
+                spec.section = .plane(ProjectRequestSection(plane))
+            }
+        }
+        if let positions = try renderJointPositions(values) {
+            guard let motion = preview.assemblyMotion else { throw LADError.message("The design has no assembly joints to position.") }
+            for id in positions.keys.sorted() {
+                guard motion.joints.contains(where: { $0.id == id && $0.isMovable }) else {
+                    throw LADError.message("‘\(id)’ is not a movable joint of this design.")
+                }
+                try motion.requireIndependent(id)
+            }
+            spec.jointPositions = positions
+        }
+        if let driving = try string("drivingJoint", values) {
+            guard spec.jointPositions?[driving] != nil else {
+                throw LADError.message("The drivingJoint must name a joint supplied in the step's jointPositions.")
+            }
+            spec.drivingJoint = driving
+        }
+        let known = Set(artifact.parts.flatMap(\.flattened).map(\.id))
+        func parts(_ key: String) throws -> [String]? {
+            guard let ids = try strings(key, values) else { return nil }
+            let missing = ids.filter { !known.contains($0) }
+            if !missing.isEmpty { unmapped[key] = missing }
+            return ids
+        }
+        spec.hide = try parts("hide")
+        spec.showOnly = try parts("showOnly")
+        spec.ghost = try parts("ghost")
+        if let raw = values["highlight"] {
+            let highlight = try highlightGroups(raw, artifact: artifact, preview: preview)
+            spec.highlight = highlight.groups
+            unmapped.merge(highlight.unmapped) { $1 }
+        }
+        if let raw = values["caption"] {
+            guard let caption = raw as? String else { throw LADError.message("A step's caption must be plain text.") }
+            spec.caption = caption
+        }
+        func seconds(_ key: String) throws -> Double? {
+            guard let raw = values[key] else { return nil }
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else {
+                throw LADError.message("A step's \(key) must be a number of seconds.")
+            }
+            return number.doubleValue
+        }
+        spec.transition = try seconds("transition")
+        spec.hold = try seconds("hold")
+        var applied = [ProjectDemonstrationAspect]()
+        if spec.camera != nil { applied.append(.camera) }
+        if spec.section != nil { applied.append(.section) }
+        if spec.jointPositions != nil { applied.append(.pose) }
+        if spec.setsVisibility { applied.append(.visibility) }
+        if spec.highlight != nil { applied.append(.highlight) }
+        return (spec, applied.map(\.rawValue), unmapped)
+    }
+
+    /// Highlight groups as lad_demonstrate and lad_render take them, recorded
+    /// like a request's selection. Unknown parts and features are left out
+    /// and reported; a group left with nothing is dropped.
+    private func highlightGroups(_ raw: Any, artifact: Artifact, preview: PreviewMesh) throws
+        -> (groups: [ProjectDemonstrationHighlightGroup], unmapped: [String: [String]]) {
+        guard let list = raw as? [Any], list.count <= 64 else {
+            throw LADError.message("highlight must be a list of at most 64 groups of parts and features.")
+        }
+        let known = Set(artifact.parts.flatMap(\.flattened).map(\.id))
+        var groups = [ProjectDemonstrationHighlightGroup](), missingParts = [String](), missingFeatures = [String]()
+        for item in list {
+            guard let values = item as? [String: Any] else { throw LADError.message("Each highlight group must be an object.") }
+            try allowed(values, ["label", "parts", "features"])
+            var label: String?
+            if let raw = values["label"] {
+                let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
+                guard let text = raw as? String, !text.isEmpty, text.count <= maximum,
+                      text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                    throw LADError.message("A highlight label must be one line of at most \(maximum) characters.")
+                }
+                label = text
+            }
+            let ids = try strings("parts", values) ?? []
+            missingParts += ids.filter { !known.contains($0) }
+            let solids = ProjectDemonstrationTargets.solids(ofParts: ProjectDemonstrationTargets.parts(ids, in: artifact.parts),
+                                                            in: artifact.parts)
+            var features = [CADFeatureID]()
+            if let raw = values["features"] {
+                guard let entries = raw as? [Any], entries.count <= 256 else {
+                    throw LADError.message("A highlight group lists at most 256 features.")
+                }
+                let decoded: [CADFeatureID]
+                do { decoded = try JSONDecoder().decode([CADFeatureID].self, from: JSONSerialization.data(withJSONObject: entries)) }
+                catch { throw LADError.message("Each highlighted feature is {kind, solidIndex, localIndex} from lad_inspect.") }
+                for id in decoded {
+                    if (0..<preview.solids).contains(id.solidIndex), preview.topology?.contains(id) == true { features.append(id) }
+                    else { missingFeatures.append(id.id) }
+                }
+            }
+            let recorded = ProjectRequestView.capture(revisionID: UUID(), preview: preview, nodes: artifact.parts,
+                selectedSolids: solids, selectedNodeIDs: [], selectedFeatures: features, assemblyPose: preview.assemblyPose)
+            guard !recorded.parts.isEmpty || !recorded.features.isEmpty else { continue }
+            groups.append(ProjectDemonstrationHighlightGroup(label: label, parts: recorded.parts, features: recorded.features))
+        }
+        var unmapped = [String: [String]]()
+        if !missingParts.isEmpty { unmapped["highlightParts"] = missingParts }
+        if !missingFeatures.isEmpty { unmapped["highlightFeatures"] = missingFeatures }
+        return (groups, unmapped)
+    }
+
+    /// What a staged step shows `progress` of the way through its
+    /// transition, in the artifact's solids. The first step eases in from the
+    /// fitted isometric view and the artifact's own pose.
+    private struct DemonstrationScene {
+        var frame: ProjectDemonstrationFrame
+        /// The artifact's preview at the frame's pose.
+        var preview: PreviewMesh
+        var camera: CADAgentCamera?
+        var section: CADSectionPlane?
+        /// Nil while visibility is not scripted.
+        var hiddenSolids: Set<Int>?
+        var ghostedSolids: Set<Int>
+        var highlight: CADAgentHighlight
+    }
+
+    private func demonstrationScene(_ staged: StagedDemonstration, step index: Int, progress: Double,
+                                    artifact: Artifact) async throws -> DemonstrationScene {
+        let demonstration = staged.demonstration, step = demonstration.steps[index]
+        var preview = artifact.preview!
+        let arrived = ProjectDemonstrationFrame(step: index, stepProgress: 1, transitionProgress: 1, caption: step.caption,
+            camera: step.camera, section: step.section, jointPositions: step.jointPositions, hiddenPartIDs: step.hiddenPartIDs,
+            ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [])
+        var frame = arrived
+        if progress < 1 {
+            let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
+                                                  jointPositions: preview.assemblyPose?.positions ?? [:])
+            let moving = demonstration.frame(at: demonstration.time(ofStep: index, transitionProgress: progress), entry: entry,
+                                             bounds: preview.bounds)
+            // A step without duration is never on screen by itself.
+            if moving.step == index { frame = moving }
+        }
+        if let pose = staged.poses[index] {
+            preview.assemblyPose = pose
+            if let positions = frame.jointPositions, positions != step.jointPositions, let motion = preview.assemblyMotion {
+                let parts = artifact.parts
+                let solving = Task.detached(priority: .userInitiated) { try motion.solve(parts: parts, positions: positions) }
+                if let eased = try? await withTaskCancellationHandler(operation: { try await solving.value },
+                                                                      onCancel: { solving.cancel() }) {
+                    preview.assemblyPose = eased
+                }
+                try checkCancellation()
+            }
+        }
+        let nodes = artifact.parts
+        let highlight = ProjectDemonstrationTargets.highlight(frame.highlight, nodes: nodes, topology: preview.topology,
+                                                              solidCount: preview.solids)
+        return DemonstrationScene(frame: frame, preview: preview, camera: frame.camera?.agentCamera,
+            section: frame.section?.plane,
+            hiddenSolids: frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes).subtracting(highlight.shownSolids) },
+            ghostedSolids: ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes),
+            highlight: highlight)
     }
 
     private func renderCamera(_ values: [String: Any]) throws -> CADAgentCamera {

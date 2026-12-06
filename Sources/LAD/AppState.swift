@@ -1358,7 +1358,8 @@ final class AppState {
                     try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
                                                       matching: previous, startedWith: materialContext.assignments)
                     addProjectMaterials(codex.partMaterialPatch.definitions)
-                    finishConversationResponse(message)
+                    finishConversationResponse(message, demonstration: answerDemonstration(codex.demonstration,
+                                                                                           revisionID: sourceRevisionID, model: previous))
                     return
                 }
                 activity = "Building solid geometry…"
@@ -1436,7 +1437,8 @@ final class AppState {
                         try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
                                                           matching: previous, startedWith: materialContext.assignments)
                         addProjectMaterials(codex.partMaterialPatch.definitions)
-                        finishConversationResponse(message)
+                        finishConversationResponse(message, demonstration: answerDemonstration(codex.demonstration,
+                                                                                               revisionID: sourceRevisionID, model: previous))
                         return
                     }
                     activity = "Validating the repaired geometry…"
@@ -1474,7 +1476,8 @@ final class AppState {
                            previousColors: Self.completePartColors(in: liveLayout.nodes, stored: sourceRevision?.partColors ?? [:]),
                            colorChanges: codex.partColorChanges,
                            startedColors: previousColors, materials: codex.partMaterialPatch,
-                           previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments)
+                           previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
+                           demonstration: codex.demonstration)
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -1502,7 +1505,17 @@ final class AppState {
         }
     }
 
-    private func finishConversationResponse(_ response: String) {
+    /// An answer's demonstration belongs to the unchanged version it answered
+    /// about, while that version still has the design the agent saw.
+    private func answerDemonstration(_ demonstration: ProjectDemonstration?, revisionID: UUID?,
+                                     model: ModelSpec?) -> ProjectDemonstration? {
+        guard var demonstration, let revisionID, let model,
+              revisions.first(where: { $0.id == revisionID })?.model == model else { return nil }
+        demonstration.revisionID = revisionID
+        return demonstration
+    }
+
+    private func finishConversationResponse(_ response: String, demonstration: ProjectDemonstration? = nil) {
         // A question or explanation completes the turn without replacing the
         // design. Keep pending work paused so the next composer submission can
         // answer this response before unrelated queued refinements continue.
@@ -1510,19 +1523,21 @@ final class AppState {
         setSteeringAvailable(false)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
-        messages.append(ChatMessage(role: "assistant", content: response, phase: "response"))
+        messages.append(ChatMessage(role: "assistant", content: response, phase: "response", demonstration: demonstration))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
 
     private func commit(_ spec: ModelSpec, preview: PreviewMesh, previousLayout: PartLayout? = nil, previouslyHidden: Set<String> = [], userMessageID: UUID, previousColors: [String: PartColor] = [:], colorChanges: [CADPartColorChange] = [], startedColors: [String: PartColor] = [:],
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
-                        startedMaterials: [String: PartMaterial] = [:]) throws {
-        let response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.", phase: "final_answer")
-        _ = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
+                        startedMaterials: [String: PartMaterial] = [:], demonstration: ProjectDemonstration? = nil) throws {
+        var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.", phase: "final_answer")
+        let revisionID = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
             previouslyHidden: previouslyHidden, previousColors: previousColors, colorChanges: colorChanges,
             startedColors: startedColors, materialChanges: materials.changes, previousMaterials: previousMaterials,
             startedMaterials: startedMaterials, date: response.date, userMessageID: userMessageID, responseMessageID: response.id)
+        // A design response's demonstration belongs to the version it made.
+        response.demonstration = demonstration.map { var bound = $0; bound.revisionID = revisionID; return bound }
         addProjectMaterials(materials.definitions)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")

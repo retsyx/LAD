@@ -56,6 +56,8 @@ final class CodexService {
     private var validatedPrintMesh: PreviewMesh?
     private(set) var partColorChanges: [CADPartColorChange] = []
     private(set) var partMaterialPatch = CADPartMaterialPatch()
+    /// The demonstration a successful response saves, staged like part colors.
+    private(set) var demonstration: ProjectDemonstration?
 
     /// Hands the final request's validated geometry to its caller once. The
     /// service keeps no geometry after that handoff; callers take it as soon
@@ -99,6 +101,7 @@ final class CodexService {
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
+        demonstration = nil
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -233,6 +236,7 @@ final class CodexService {
                     if response.status == "message" {
                         partColorChanges = bridge.tools.partColorChanges(for: nil)
                         partMaterialPatch = bridge.tools.partMaterialPatch(for: nil)
+                        demonstration = bridge.tools.demonstration(for: nil)
                     }
                     return .response(message)
                 }
@@ -271,6 +275,7 @@ final class CodexService {
                 validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
                 partColorChanges = bridge.tools.partColorChanges(for: specification)
                 partMaterialPatch = bridge.tools.partMaterialPatch(for: specification)
+                demonstration = bridge.tools.demonstration(for: specification)
                 return .ready(specification)
             } catch let error as CodexError {
                 throw error
@@ -493,6 +498,7 @@ final class CodexService {
     func cancel() {
         partColorChanges = []
         partMaterialPatch = CADPartMaterialPatch()
+        demonstration = nil
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

@@ -716,6 +716,280 @@
     }
   },
   {
+    "name": "lad_demonstrate",
+    "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts and highlighted parts and features with callout labels, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. Returns a per-step report (what each step sets, unmapped part IDs and features, solved joint positions, unreachable poses), the total duration and a contact sheet image with one frame per step. Step indices count from 0. A new call replaces the staged demonstration and an empty steps list clears it. A successful final response saves at most one demonstration: an answer saves the one staged on current, a design response the one staged on an artifact matching its final program.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "artifactID": {
+          "type": "string",
+          "description": "Artifact ID returned by lad_build/lad_import, or current for the existing design."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Short plain one-line title shown with the demonstration."
+        },
+        "steps": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "camera": {
+                "type": "object",
+                "properties": {
+                  "view": {
+                    "type": "string",
+                    "enum": [
+                      "isometric",
+                      "front",
+                      "back",
+                      "top",
+                      "bottom",
+                      "left",
+                      "right"
+                    ],
+                    "default": "isometric",
+                    "description": "Preset starting orientation, retained when angular overrides are omitted."
+                  },
+                  "yawDegrees": {
+                    "type": "number",
+                    "description": "Optional camera azimuth overriding the preset: 0 looks from +X, 90 from +Y. Any finite angle; cannot combine with cameraPosition."
+                  },
+                  "elevationDegrees": {
+                    "type": "number",
+                    "minimum": -90,
+                    "maximum": 90,
+                    "description": "Optional elevation overriding the preset: 0 is in the XY plane, +90 is above (+Z), -90 below. Cannot combine with cameraPosition."
+                  },
+                  "rollDegrees": {
+                    "type": "number",
+                    "default": 0,
+                    "description": "Rotation about the viewing axis; positive angles rotate the image counterclockwise. Works with either angular or position-based cameras."
+                  },
+                  "cameraPosition": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1000000,
+                      "maximum": 1000000
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Optional base camera [x,y,z] in CAD-world millimetres, looking toward cameraTarget. Must differ from the target. Overrides preset orientation; cannot combine with yawDegrees/elevationDegrees. Perspective zoom divides the eye-to-target distance by zoom; orthographic zoom retains this eye position and changes only the view scale."
+                  },
+                  "cameraTarget": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1000000,
+                      "maximum": 1000000
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Optional look-at [x,y,z] in CAD-world millimetres. Defaults to the automatic fit center of the visible artifact or solidIndices subset."
+                  },
+                  "zoom": {
+                    "type": "number",
+                    "minimum": 1e-06,
+                    "maximum": 1000000,
+                    "default": 1,
+                    "description": "Positive magnification multiplier: 1 is automatic fit, 2 zooms in, 0.5 zooms out. With cameraPosition, 1 uses that exact base position. Perspective zoom divides the base eye-to-target distance; orthographic zoom keeps the eye unchanged and divides the orthographic view scale. Does not change geometry."
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Camera with lad_render's vocabulary, fitted to the whole design at a 4:3 aspect. The viewport keeps this view's framing at its own size and projection."
+              },
+              "section": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "off"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "point": {
+                        "type": "array",
+                        "items": {
+                          "type": "number",
+                          "minimum": -1000000,
+                          "maximum": 1000000
+                        },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "[x,y,z] point on the plane in CAD-world millimetres, after any assembly pose or printing layout is applied."
+                      },
+                      "normal": {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Finite nonzero CAD-world [x,y,z] direction toward the clipped side. LAD normalizes this vector."
+                      }
+                    },
+                    "required": [
+                      "point",
+                      "normal"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "description": "Section cut {point, normal} as in lad_render's sectionPlane, or \"off\"."
+              },
+              "jointPositions": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": -1000000000,
+                  "maximum": 1000000000
+                },
+                "maxProperties": 256,
+                "description": "Assembly pose overrides keyed by independent movable joint ID: degrees for revolute joints, mm for sliders. Joints left out keep the previous step's positions; LAD solves the complete pose."
+              },
+              "drivingJoint": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Optional movable joint ID supplied in jointPositions whose requested value must remain fixed while passive joints satisfy closed-loop constraints."
+              },
+              "hide": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "maxItems": 256,
+                "description": "Part or folder IDs hidden from this step on; replaces the previous step's hidden parts. Cannot combine with showOnly."
+              },
+              "showOnly": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "maxItems": 256,
+                "description": "Part or folder IDs that alone stay shown from this step on. Cannot combine with hide."
+              },
+              "ghost": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "maxItems": 256,
+                "description": "Part or folder IDs drawn translucent from this step on."
+              },
+              "highlight": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 24,
+                      "description": "Optional short callout label shown beside the group."
+                    },
+                    "parts": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "maxItems": 256,
+                      "description": "Stable part or folder IDs; a folder highlights its parts."
+                    },
+                    "features": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "vertex",
+                              "edge",
+                              "face"
+                            ]
+                          },
+                          "solidIndex": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "localIndex": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "solidIndex",
+                          "localIndex"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "maxItems": 256,
+                      "description": "Native vertices, edges or faces of this artifact from lad_inspect or lad_pick."
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "description": "Groups of parts and features drawn in the agent highlight color, each with an optional callout label. An empty list clears the highlight."
+              },
+              "caption": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Plain one-line text shown while the step plays. Does not carry forward."
+              },
+              "transition": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 60,
+                "description": "Seconds to move from the previous step; 0 cuts. Defaults to 1 when the step moves the camera, section or pose, otherwise 0."
+              },
+              "hold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 60,
+                "description": "Seconds to stay once arrived. Defaults to reading time for the caption, at least 2."
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "Ordered steps; an empty list clears the staged demonstration."
+        }
+      },
+      "required": [
+        "title",
+        "steps"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "returnsImage": true,
+      "nativeOnly": true
+    }
+  },
+  {
     "name": "lad_check_motion",
     "description": "Sweep one independent movable joint of an artifact's assembly through evenly spaced positions, solving each pose with the design's joints, closed loops and couplings, and report exact OpenCascade minimum clearance between pairs of physical parts at every reachable pose. A zero distance includes the common volume, separating surface contact from interference. Returns per-pair minimum clearance with closest points, contact and interference positions, unreachable positions and the coordinates of every joint that moves. Never changes the artifact, the live design or its pose.",
     "inputSchema": {
