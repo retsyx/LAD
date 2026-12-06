@@ -707,17 +707,22 @@ final class CADAgentTools {
             info["valid"] = true
             info["checks"] = ["Exact OpenCascade geometry and topology validity", "closed oriented final solids", "positive finite part volumes and surface area", "STEP roundtrip preserves closed solids and per-part geometry", "finite dimensions", "native topology ownership", "preview integrity"]
             return try result(info)
-        case "lad_render":
-            try allowed(arguments, ["artifactID", "requestView", "omit", "view", "projection", "display", "width", "height",
-                                    "solidIndices", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition",
-                                    "cameraTarget", "zoom", "jointPositions", "drivingJoint", "printLayout", "asBuilt", "sectionPlane",
-                                    "highlight", "demonstration"])
+        case "lad_render", "lad_pick":
+            try allowed(arguments, Set(["artifactID", "requestView", "omit", "view", "projection", "display", "width", "height",
+                                        "solidIndices", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition",
+                                        "cameraTarget", "zoom", "jointPositions", "drivingJoint", "printLayout", "asBuilt",
+                                        "sectionPlane", "highlight", "demonstration"]).union(name == "lad_pick" ? ["points"] : []))
+            let points = name == "lad_pick" ? try imagePoints(arguments) : []
             let view = try requestView(arguments)
             guard view == nil || arguments["artifactID"] != nil else {
                 throw LADError.message("Pass artifactID with requestView: the request view supplies the view, the artifact the geometry.")
             }
             guard view == nil || arguments["demonstration"] == nil else {
                 throw LADError.message("Render either a request view or a staged demonstration step, not both.")
+            }
+            if name == "lad_pick" {
+                return try await pick(points, arguments.filter { $0.key != "points" }, through: view,
+                                      omitting: try omittedAspects(arguments))
             }
             return try await render(arguments, through: view, omitting: try omittedAspects(arguments))
         case "lad_demonstrate":
@@ -1402,11 +1407,100 @@ final class CADAgentTools {
         return (solids, unmapped)
     }
 
+    /// What lad_render draws and lad_pick looks at: the posed geometry, view,
+    /// visibility, highlights and the facts the result reports.
+    private struct RenderSetup {
+        var preview: PreviewMesh
+        var preset: String
+        var projection: ViewportProjectionMode
+        var display: ViewportDisplayMode
+        var hidden: Set<Int>
+        var colors: [Int: PartColor]
+        var width: Int
+        var height: Int
+        var camera: CADAgentCamera
+        var sectionPlane: CADSectionPlane?
+        var grid: Bool
+        var selectedSolids: Set<Int>
+        var selectedFeatures: [CADFeatureID]
+        var highlight: CADAgentHighlight
+        var ghosted: Set<Int>
+        var fitsVisibleParts: Bool
+        var artifact: Artifact
+        /// Reported over the renderer's own capture facts.
+        var metadata: [String: Any]
+    }
+
     /// lad_render, optionally through a request view. Explicit arguments win;
     /// the view supplies what they leave out, apart from omitted aspects.
     /// `source` describes a lad_screenshot reconstruction of the view itself.
     private func render(_ arguments: [String: Any], through view: ProjectRequestView?, omitting omit: Set<String> = [],
                         source: String? = nil) async throws -> CADAgentToolResult {
+        let setup = try await renderSetup(arguments, through: view, omitting: omit, source: source)
+        let captured = try await CADAgentRenderer.renderWithMetadata(preview: setup.preview, view: setup.preset,
+            projection: setup.projection, display: setup.display, hiddenSolids: setup.hidden, solidColors: setup.colors,
+            width: setup.width, height: setup.height, camera: setup.camera, sectionPlane: setup.sectionPlane, grid: setup.grid,
+            selectedSolids: setup.selectedSolids, selectedFeatures: setup.selectedFeatures, agentHighlight: setup.highlight,
+            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts)
+        try checkCancellation()
+        let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
+        return try imageResult(url, metadata: captured.metadata.merging(setup.metadata) { _, supplied in supplied })
+    }
+
+    /// lad_pick: what a click at each point of the matching lad_render image
+    /// would pick, with stable part IDs, native feature IDs and anchors.
+    private func pick(_ points: [CGPoint], _ arguments: [String: Any], through view: ProjectRequestView?,
+                      omitting omit: Set<String>) async throws -> CADAgentToolResult {
+        let setup = try await renderSetup(arguments, through: view, omitting: omit, source: nil)
+        guard points.allSatisfy({ (0...CGFloat(setup.width)).contains($0.x) && (0...CGFloat(setup.height)).contains($0.y) }) else {
+            throw LADError.message("Image points must lie within the \(setup.width)×\(setup.height) image they come from.")
+        }
+        let picked = try await CADAgentRenderer.pickWithMetadata(points: points, preview: setup.preview, view: setup.preset,
+            projection: setup.projection, display: setup.display, hiddenSolids: setup.hidden, solidColors: setup.colors,
+            width: setup.width, height: setup.height, camera: setup.camera, sectionPlane: setup.sectionPlane, grid: setup.grid,
+            selectedSolids: setup.selectedSolids, selectedFeatures: setup.selectedFeatures, agentHighlight: setup.highlight,
+            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts)
+        try checkCancellation()
+        let preview = setup.preview, nodes = setup.artifact.parts
+        let items = try zip(points, picked.picks).map { point, hit -> [String: Any] in
+            var item: [String: Any] = ["point": [Double(point.x), Double(point.y)], "hit": hit.solid != nil || hit.feature != nil]
+            if let surface = hit.surfacePoint { item["surfacePoint"] = [surface.x, surface.y, surface.z] }
+            // Recorded like a request's selection, at the shown pose.
+            let recorded = ProjectRequestView.capture(revisionID: UUID(), preview: preview, nodes: nodes,
+                selectedSolids: hit.solid.map { [$0] } ?? [], selectedNodeIDs: [], selectedFeatures: hit.feature.map { [$0] } ?? [],
+                assemblyPose: preview.assemblyPose)
+            if let part = recorded.parts.first { item["part"] = try json(part) }
+            if let feature = recorded.features.first {
+                var info: [String: Any] = ["id": feature.id.id, "kind": feature.id.kind.rawValue,
+                                           "solidIndex": feature.id.solidIndex, "localIndex": feature.id.localIndex]
+                if let partID = feature.partID { info["partID"] = partID }
+                if let anchor = feature.anchor { info["anchor"] = try json(anchor) }
+                item["feature"] = info
+            }
+            return item
+        }
+        var metadata = picked.metadata.merging(setup.metadata) { _, supplied in supplied }
+        metadata["picks"] = items
+        metadata["pointUnits"] = "Image pixels from the top-left corner."
+        return try result(metadata)
+    }
+
+    /// lad_pick's points: [x, y] image pixels from the top-left corner.
+    private func imagePoints(_ values: [String: Any]) throws -> [CGPoint] {
+        guard let list = values["points"] as? [Any], (1...64).contains(list.count) else {
+            throw LADError.message("Pick between 1 and 64 image points.")
+        }
+        return try list.map { raw in
+            guard let pair = raw as? [Any], pair.count == 2,
+                  let numbers = pair as? [NSNumber], numbers.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite }) else {
+                throw LADError.message("Each image point is [x, y] in pixels from the top-left corner.")
+            }
+            return CGPoint(x: numbers[0].doubleValue, y: numbers[1].doubleValue)
+        }
+    }
+
+    private func renderSetup(_ arguments: [String: Any], through view: ProjectRequestView?, omitting omit: Set<String>,
+                             source: String?) async throws -> RenderSetup {
         let recorded = omit.contains("camera") ? nil : view?.viewport
         let explicitCamera = ["view", "yawDegrees", "elevationDegrees", "cameraPosition", "cameraTarget"].contains { arguments[$0] != nil }
         let recordedCamera = explicitCamera ? nil : recorded
@@ -1602,18 +1696,10 @@ final class CADAgentTools {
         if source != nil, let overrides = view?.colorOverrides, !overrides.isEmpty {
             colors = PartColorState.solidColors(in: artifact.parts, overrides: artifact.partColors.merging(overrides) { $1 })
         }
-        let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: preset, projection: projection,
-            display: display, hiddenSolids: hidden, solidColors: colors, width: width, height: height,
-            camera: camera, sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids,
-            selectedFeatures: selectedFeatures, agentHighlight: highlight, ghostedSolids: ghosted,
-            fitsVisibleParts: recordedCamera == nil && !demonstrated.contains("camera"))
-        try checkCancellation()
-        let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
-        var metadata = captured.metadata
-        metadata.merge(["artifactID": artifact.id, "view": preset, "projection": projection.rawValue,
-                        "display": display.rawValue, "width": width, "height": height,
-                        "zoom": camera.zoom, "customCamera": camera.isCustom,
-                        "source": source ?? "LAD offscreen renderer"]) { _, supplied in supplied }
+        var metadata: [String: Any] = ["artifactID": artifact.id, "view": preset, "projection": projection.rawValue,
+                                       "display": display.rawValue, "width": width, "height": height,
+                                       "zoom": camera.zoom, "customCamera": camera.isCustom,
+                                       "source": source ?? "LAD offscreen renderer"]
         metadata["cameraParameters"] = arguments.filter {
             ["yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"].contains($0.key)
         }
@@ -1644,7 +1730,10 @@ final class CADAgentTools {
             if !unmapped.isEmpty { report["unmapped"] = unmapped }
             metadata["requestView"] = report
         }
-        return try imageResult(url, metadata: metadata)
+        return RenderSetup(preview: preview, preset: preset, projection: projection, display: display, hidden: hidden,
+            colors: colors, width: width, height: height, camera: camera, sectionPlane: sectionPlane, grid: grid,
+            selectedSolids: selectedSolids, selectedFeatures: selectedFeatures, highlight: highlight, ghosted: ghosted,
+            fitsVisibleParts: recordedCamera == nil && !demonstrated.contains("camera"), artifact: artifact, metadata: metadata)
     }
 
     // MARK: Demonstrations

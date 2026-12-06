@@ -2789,6 +2789,14 @@ final class CADSceneView: NSView {
         })
     }
 
+    /// What a click at `point` picks: the visible part under it, the native
+    /// feature it selects, and where its ray meets the visible surface.
+    func agentPick(at point: NSPoint) -> (solid: Int?, feature: CADFeatureID?, surfacePoint: SIMD3<Double>?) {
+        let hit = bounds.contains(point) ? visibleHit(at: point) : nil
+        let surface = hit.map { SIMD3(Double($0.worldCoordinates.x), Double($0.worldCoordinates.y), Double($0.worldCoordinates.z)) }
+        return (hit.flatMap { solidIndex(of: $0.node) }, feature(at: point), surface)
+    }
+
     /// The visible part an Option-click at `point` toggles.
     private func part(at point: NSPoint) -> Int? {
         guard bounds.contains(point), let hit = visibleHit(at: point) else { return nil }

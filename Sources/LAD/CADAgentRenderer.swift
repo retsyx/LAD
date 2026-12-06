@@ -56,6 +56,55 @@ enum CADAgentRenderer {
                                    agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
                                    fitsVisibleParts: Bool = true) async throws
         -> (png: Data, metadata: [String: Any]) {
+        let surface = try await preparedSurface(preview: preview, view: view, projection: projection, display: display,
+            hiddenSolids: hiddenSolids, solidColors: solidColors, width: width, height: height, camera: camera,
+            sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids, selectedFeatures: selectedFeatures,
+            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts)
+        return try await snapshotWithMetadata(of: surface, width: width, height: height)
+    }
+
+    /// What a click on the image would pick.
+    struct Pick: Sendable {
+        /// The visible part under the point.
+        var solid: Int?
+        /// The vertex, edge or face a click there selects, which may belong
+        /// to a part beside the one under the point.
+        var feature: CADFeatureID?
+        /// Where the ray through the point meets the visible surface, in
+        /// CAD-world millimetres.
+        var surfacePoint: SIMD3<Double>?
+    }
+
+    /// For each image point, in pixels from the top-left corner, what a click
+    /// there on the image `renderWithMetadata` draws with the same arguments
+    /// would pick, with that image's capture facts.
+    static func pickWithMetadata(points: [CGPoint], preview: PreviewMesh, view: String = "isometric",
+                                 projection: ViewportProjectionMode = .isometric,
+                                 display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
+                                 solidColors: [Int: PartColor] = [:], width: Int = 1_024, height: Int = 768,
+                                 camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil,
+                                 grid: Bool = false, selectedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
+                                 agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
+                                 fitsVisibleParts: Bool = true) async throws -> (picks: [Pick], metadata: [String: Any]) {
+        let surface = try await preparedSurface(preview: preview, view: view, projection: projection, display: display,
+            hiddenSolids: hiddenSolids, solidColors: solidColors, width: width, height: height, camera: camera,
+            sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids, selectedFeatures: selectedFeatures,
+            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts)
+        try Task.checkCancellation()
+        let picks = points.map { point in
+            let picked = surface.agentPick(at: NSPoint(x: point.x, y: CGFloat(height) - point.y))
+            return Pick(solid: picked.solid, feature: picked.feature, surfacePoint: picked.surfacePoint)
+        }
+        return (picks, surface.agentCaptureMetadata)
+    }
+
+    /// The offscreen view an agent image draws, prepared with its camera and section.
+    private static func preparedSurface(preview: PreviewMesh, view: String, projection: ViewportProjectionMode,
+                                        display: ViewportDisplayMode, hiddenSolids: Set<Int>, solidColors: [Int: PartColor],
+                                        width: Int, height: Int, camera: CADAgentCamera, sectionPlane: CADSectionPlane?,
+                                        grid: Bool, selectedSolids: Set<Int>, selectedFeatures: [CADFeatureID],
+                                        agentHighlight: CADAgentHighlight, ghostedSolids: Set<Int>,
+                                        fitsVisibleParts: Bool) async throws -> CADSceneView {
         try validateDimensions(width: width, height: height)
         try camera.validate()
         guard ["isometric", "front", "back", "left", "right", "top", "bottom"].contains(view) else {
@@ -86,7 +135,7 @@ enum CADAgentRenderer {
         surface.layout()
         if let sectionPlane { surface.configureAgentSection(sectionPlane) }
         try await waitForPreparation(surface)
-        return try await snapshotWithMetadata(of: surface, width: width, height: height)
+        return surface
     }
 
     static func capturePNG(view: CADSceneView) async throws -> Data {

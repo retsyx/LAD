@@ -297,6 +297,59 @@ final class CADAgentDemonstrationRenderTests: XCTestCase {
     }
 }
 
+/// lad_pick finds what a click on a lad_render image would pick.
+final class CADAgentPickToolTests: XCTestCase {
+    @MainActor
+    func testPicksReportThePartFeatureAndSurfaceUnderEachImagePoint() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let view: [String: Any] = ["view": "top", "projection": "isometric", "width": 320, "height": 256, "asBuilt": true]
+        let rig = try CADAgentCamera().resolved(view: "top", bounds: fixture.preview.bounds, width: 320, height: 256,
+                                                orthographic: true).rig
+        // Image pixels from the top-left corner.
+        func pixel(_ point: SIMD3<Double>) -> [Double] {
+            let projected = rig.project(point, width: 320, height: 256)
+            return [projected.x, 256 - projected.y]
+        }
+        var arguments = view
+        arguments["points"] = [pixel(SIMD3(-2, 0, 1)), pixel(SIMD3(2, 0.5, 1)), [2, 2]]
+        let result = try await tools.handle(name: "lad_pick", arguments: arguments)
+        XCTAssertNil(result.image)
+        let picks = try XCTUnwrap(result.metadata["picks"] as? [[String: Any]])
+        XCTAssertEqual(picks.map { $0["hit"] as? Bool }, [true, true, false])
+        XCTAssertEqual((picks[0]["part"] as? [String: Any])?["partID"] as? String, "base")
+        XCTAssertEqual((picks[0]["part"] as? [String: Any])?["solidIndex"] as? Int, 0)
+        XCTAssertNotNil((picks[0]["part"] as? [String: Any])?["anchor"])
+        let lid = try XCTUnwrap(picks[1]["part"] as? [String: Any])
+        XCTAssertEqual(lid["partID"] as? String, "lid")
+        let face = try XCTUnwrap(picks[1]["feature"] as? [String: Any])
+        XCTAssertEqual(face["id"] as? String, fixture.lidFace.id)
+        XCTAssertEqual(face["partID"] as? String, "lid")
+        XCTAssertEqual((face["anchor"] as? [String: Any])?["geometryType"] as? String, "PLANE")
+        let surface = try XCTUnwrap(picks[1]["surfacePoint"] as? [Double])
+        XCTAssertEqual(surface[2], 1, accuracy: 1e-3, "The top face is at z = 1.")
+        XCTAssertEqual(surface[0], 2, accuracy: 0.05)
+        XCTAssertNil(picks[2]["part"])
+        XCTAssertEqual(result.metadata["view"] as? String, "top")
+        XCTAssertNotNil(result.metadata["cameraPosition"])
+
+        // Hidden parts are never picked; the ray finds what the image shows.
+        arguments["solidIndices"] = [1]
+        let hidden = try await tools.handle(name: "lad_pick", arguments: arguments)
+        XCTAssertNil(((hidden.metadata["picks"] as? [[String: Any]])?.first)?["part"])
+
+        let invalid: [[String: Any]] = [view, view.merging(["points": []]) { $1 }, view.merging(["points": [[1]]]) { $1 },
+                                        view.merging(["points": [[1, true]]]) { $1 }, view.merging(["points": [[400, 1]]]) { $1 },
+                                        view.merging(["points": Array(repeating: [1, 1], count: 65)]) { $1 }]
+        for arguments in invalid {
+            do { _ = try await tools.handle(name: "lad_pick", arguments: arguments); XCTFail("Accepted \(arguments)") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("point"), error.localizedDescription) }
+        }
+        XCTAssertNotNil(try AgentToolCatalog.external()["lad_pick"], "External clients can pick too.")
+    }
+}
+
 /// A successful response saves the demonstration staged during its turn,
 /// bound to the version it ended on.
 final class AppStateDemonstrationCommitTests: XCTestCase {
@@ -423,10 +476,14 @@ struct DemonstrationToolFixture {
             buildSeconds: 0, threads: 1, stepPath: directory.appendingPathComponent("model.step").path,
             triangleSolids: Array(repeating: 0, count: 12) + Array(repeating: 1, count: 12), parts: parts,
             brepPath: native.path)
+        // One face stands for each box's whole surface.
         mesh.topology = CADTopology(vertices: [], edges: [],
-            faces: [CADFace(id: lidFace, type: "PLANE", area: 8, center: [2, 0, 1], normal: [0, 0, 1])],
+            faces: [CADFace(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0), type: "PLANE", area: 8,
+                            center: [-2, 0, 1], normal: [0, 0, 1]),
+                    CADFace(id: lidFace, type: "PLANE", area: 8, center: [2, 0, 1], normal: [0, 0, 1])],
             parts: [CADPart(solidIndex: 0, area: 56, volume: 32, bounds: [-3, -2, -1, -1, 2, 1], centroid: [-2, 0, 0]),
                     CADPart(solidIndex: 1, area: 56, volume: 32, bounds: [1, -2, -1, 3, 2, 1], centroid: [2, 0, 0])])
+        mesh.triangleFaces = Array(repeating: 0, count: 12) + Array(repeating: 1, count: 12)
         let motion = AssemblyMotion(grounded: ["base"], connectors: [
             .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
             .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [

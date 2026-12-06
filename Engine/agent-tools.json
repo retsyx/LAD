@@ -799,6 +799,298 @@
     }
   },
   {
+    "name": "lad_pick",
+    "description": "Find what lies under points of a lad_render image: for each point, the visible part (stable part ID, name, path, solid index and anchor), the vertex, edge or face a click there selects (native feature ID, owning part ID and anchor) and where the point meets the visible surface in CAD-world millimetres. Pass the same view arguments as the image the points come from, including requestView or demonstration; hidden parts and clipped geometry are never picked. Returns no image and never changes the artifact or the user's view.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "artifactID": {
+          "type": "string",
+          "description": "Artifact ID returned by lad_build/lad_import, or current for the existing design."
+        },
+        "requestView": {
+          "type": "string",
+          "description": "Optional request view ID. Renders the artifact the way the user saw that request: its camera and image aspect, display, section, hidden parts, selection highlights, grid, pose, 3D printing view, and the agent highlight and translucent parts of a demonstration shown then. Explicit arguments override the matching recorded values; zoom and rollDegrees adjust the recorded camera. Parts and joints map to the artifact by stable ID, and selected features carry over only to the same geometry; the result reports what was applied and what could not be mapped. Requires artifactID."
+        },
+        "omit": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "camera",
+              "section",
+              "hiddenParts",
+              "selection",
+              "pose",
+              "grid",
+              "demonstration"
+            ]
+          },
+          "uniqueItems": true,
+          "description": "Aspects of requestView not to apply."
+        },
+        "demonstration": {
+          "type": "object",
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 63,
+              "description": "Staged step index, counted from 0."
+            },
+            "progress": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 1,
+              "description": "How far through the step's transition: 0 is where it starts, 1 where it arrives."
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "additionalProperties": false,
+          "description": "Render a step of the demonstration staged on this artifact with lad_demonstrate. The step supplies the aspects it scripts (camera, section, pose, hidden and translucent parts, highlight); explicit arguments override them. Cannot combine with requestView."
+        },
+        "highlight": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "description": "Optional short callout label shown beside the group."
+              },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "maxItems": 256,
+                "description": "Stable part or folder IDs; a folder highlights its parts."
+              },
+              "features": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "vertex",
+                        "edge",
+                        "face"
+                      ]
+                    },
+                    "solidIndex": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "localIndex": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "solidIndex",
+                    "localIndex"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 256,
+                "description": "Native vertices, edges or faces of this artifact from lad_inspect or lad_pick."
+              }
+            },
+            "additionalProperties": false
+          },
+          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported."
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "isometric",
+            "front",
+            "back",
+            "top",
+            "bottom",
+            "left",
+            "right"
+          ],
+          "default": "isometric",
+          "description": "Preset starting orientation, retained when angular overrides are omitted."
+        },
+        "yawDegrees": {
+          "type": "number",
+          "description": "Optional camera azimuth overriding the preset: 0 looks from +X, 90 from +Y. Any finite angle; cannot combine with cameraPosition."
+        },
+        "elevationDegrees": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90,
+          "description": "Optional elevation overriding the preset: 0 is in the XY plane, +90 is above (+Z), -90 below. Cannot combine with cameraPosition."
+        },
+        "rollDegrees": {
+          "type": "number",
+          "default": 0,
+          "description": "Rotation about the viewing axis; positive angles rotate the image counterclockwise. Works with either angular or position-based cameras."
+        },
+        "cameraPosition": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000,
+            "maximum": 1000000
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Optional base camera [x,y,z] in CAD-world millimetres, looking toward cameraTarget. Must differ from the target. Overrides preset orientation; cannot combine with yawDegrees/elevationDegrees. Perspective zoom divides the eye-to-target distance by zoom; orthographic zoom retains this eye position and changes only the view scale."
+        },
+        "cameraTarget": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000,
+            "maximum": 1000000
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Optional look-at [x,y,z] in CAD-world millimetres. Defaults to the automatic fit center of the visible artifact or solidIndices subset."
+        },
+        "zoom": {
+          "type": "number",
+          "minimum": 1e-06,
+          "maximum": 1000000,
+          "default": 1,
+          "description": "Positive magnification multiplier: 1 is automatic fit, 2 zooms in, 0.5 zooms out. With cameraPosition, 1 uses that exact base position. Perspective zoom divides the base eye-to-target distance; orthographic zoom keeps the eye unchanged and divides the orthographic view scale. Does not change geometry."
+        },
+        "sectionPlane": {
+          "type": "object",
+          "description": "Optional section cut for this render. Geometry on the positive side of the plane is clipped. The result reports the plane with a unit normal.",
+          "properties": {
+            "point": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": -1000000,
+                "maximum": 1000000
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "[x,y,z] point on the plane in CAD-world millimetres, after any assembly pose or printing layout is applied."
+            },
+            "normal": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Finite nonzero CAD-world [x,y,z] direction toward the clipped side. LAD normalizes this vector."
+            }
+          },
+          "required": [
+            "point",
+            "normal"
+          ],
+          "additionalProperties": false
+        },
+        "jointPositions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": -1000000000,
+            "maximum": 1000000000
+          },
+          "maxProperties": 256,
+          "description": "Optional isolated assembly pose overrides keyed by stable joint ID: revolute positions are degrees and slider positions are mm. Solves mate constraints for this render only; preserves the artifact and live viewport pose. Other joint positions start from the artifact pose and may move to satisfy closed loops."
+        },
+        "drivingJoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Optional movable joint ID supplied in jointPositions whose requested value must remain fixed while passive joints satisfy closed-loop constraints."
+        },
+        "printLayout": {
+          "type": "boolean",
+          "default": false,
+          "description": "Render the 3D printing layout the user sees with both 3D printing views on and exports for printing: every part of a 3D printing version artifact oriented for printing and packed on the build plate at z=0. Requires an artifact built with print=true, or one whose program never reads lad.print. Cannot combine with jointPositions."
+        },
+        "asBuilt": {
+          "type": "boolean",
+          "default": false,
+          "description": "Render every part where the program built it, ignoring assembly joint positions, as LAD's 3D printing version view shows the printing version. Cannot combine with jointPositions or printLayout."
+        },
+        "projection": {
+          "type": "string",
+          "enum": [
+            "perspective",
+            "isometric"
+          ]
+        },
+        "display": {
+          "type": "string",
+          "enum": [
+            "shaded",
+            "edges",
+            "translucent",
+            "wireframe"
+          ],
+          "description": "Shaded and edges show each part's color alpha; translucent shows every part equally translucent, and wireframe ignores alpha."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2048
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 2048
+        },
+        "solidIndices": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "Zero-based physical solid indices from lad_inspect."
+        },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "description": "Image points [x, y] in pixels from the top-left corner of the lad_render image they come from."
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "read"
+    }
+  },
+  {
     "name": "lad_demonstrate",
     "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts and highlighted parts and features with callout labels, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. Returns a per-step report (what each step sets, unmapped part IDs and features, solved joint positions, unreachable poses), the total duration and a contact sheet image with one frame per step. Review a step or a moment of its transition with lad_render demonstration. Step indices count from 0. A new call replaces the staged demonstration and an empty steps list clears it. A successful final response saves at most one demonstration: an answer saves the one staged on current, a design response the one staged on an artifact matching its final program.",
     "inputSchema": {
