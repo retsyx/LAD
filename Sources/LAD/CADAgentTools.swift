@@ -1702,13 +1702,13 @@ final class CADAgentTools {
                                                               solidCount: preview.solids)
             highlightUnmapped = groups.unmapped
         } else if let scene, artifact.demonstration?.demonstration.scripts(.highlight) == true {
-            highlight = scene.highlight
+            highlight.groups = scene.highlight.groups
             demonstrated.insert("highlight")
         } else if let view, let shown = view.demonstration, !omit.contains("demonstration") {
             let groups = shown.highlight ?? []
             if matches {
-                highlight = ProjectDemonstrationTargets.highlight(groups, nodes: artifact.parts, topology: preview.topology,
-                                                                  solidCount: preview.solids)
+                highlight = ProjectDemonstrationTargets.highlight(groups, dimensions: shown.dimensions ?? [], nodes: artifact.parts,
+                                                                  topology: preview.topology, solidCount: preview.solids)
                 ghosted = ProjectDemonstrationTargets.solids(ofParts: shown.ghostedPartIDs ?? [], in: artifact.parts)
             } else {
                 // Other geometry keeps parts by stable ID; features stay behind.
@@ -1724,8 +1724,16 @@ final class CADAgentTools {
                 if !missing.isEmpty { unmapped["demonstrationParts"] = Array(Set(missing)).sorted() }
                 let features = groups.flatMap(\.features).map(\.id.id)
                 if !features.isEmpty { unmapped["demonstrationFeatures"] = features }
+                // Dimensions hold only on the geometry they were measured on.
+                if let dimensions = shown.dimensions, !dimensions.isEmpty { unmapped["demonstrationDimensions"] = dimensions.map(\.text) }
             }
             if !highlight.isEmpty || !ghosted.isEmpty { applied.insert("demonstration") }
+        }
+        // A step's dimensions hold at the pose they were measured at.
+        if let scene, let staged = artifact.demonstration?.demonstration, staged.scripts(.dimensions),
+           !staged.scripts(.pose) || demonstrated.contains("pose") {
+            highlight.dimensions = scene.highlight.dimensions
+            demonstrated.insert("dimensions")
         }
         var selectedSolids = Set<Int>(), selectedFeatures: [CADFeatureID] = []
         if let view, view.hasSelection, !omit.contains("selection") {
@@ -1764,6 +1772,9 @@ final class CADAgentTools {
                 if let label = group.label { item["label"] = label }
                 return item
             }
+        }
+        if !highlight.dimensions.isEmpty {
+            metadata["dimensions"] = highlight.dimensions.map { ["shows": $0.text, "solidIndices": [$0.fromSolid, $0.toSolid]] as [String: Any] }
         }
         if !highlightUnmapped.isEmpty { metadata["highlightUnmapped"] = highlightUnmapped }
         if !ghosted.isEmpty { metadata["ghostedSolidIndices"] = ghosted.sorted() }
@@ -1839,9 +1850,24 @@ final class CADAgentTools {
             }
             return (demonstration, poses, unreachable)
         }
-        let (demonstration, poses, unreachable) = try await withTaskCancellationHandler(operation: { try await resolving.value },
+        var (demonstration, poses, unreachable) = try await withTaskCancellationHandler(operation: { try await resolving.value },
                                                                                        onCancel: { resolving.cancel() })
         try checkCancellation()
+        if demonstration.scripts(.dimensions) {
+            // Each step's dimensions are measured at the pose it shows.
+            let requests = ProjectDemonstration.dimensionRequests(specs)
+            var cache = [DimensionKey: ProjectDemonstrationDimension]()
+            for index in demonstration.steps.indices {
+                let transforms = poses[index]?.solidTransforms ?? initialPose?.solidTransforms ?? [:]
+                var measured = [ProjectDemonstrationDimension]()
+                for request in requests[index] {
+                    do { measured.append(try await measure(request, preview: preview, transforms: transforms, cache: &cache)) }
+                    catch let error as LADError { throw LADError.message("steps[\(index)]: \(error.localizedDescription)") }
+                }
+                demonstration.steps[index].dimensions = measured
+            }
+            try demonstration.validate()
+        }
         let staged = StagedDemonstration(demonstration: demonstration, poses: poses)
 
         // One frame per step as it arrives, through the real renderer.
@@ -1867,6 +1893,14 @@ final class CADAgentTools {
             if let caption = step.caption { report["caption"] = caption }
             if !unmapped[index].isEmpty { report["unmapped"] = unmapped[index] }
             if let positions = step.jointPositions { report["jointPositions"] = positions }
+            if let dimensions = step.dimensions, !dimensions.isEmpty {
+                report["dimensions"] = dimensions.map { dimension -> [String: Any] in
+                    let ends = [dimension.from, dimension.to].map { $0.feature?.id.id ?? $0.part?.partID ?? "" }
+                    var item: [String: Any] = ["value": dimension.value, "unit": "mm", "between": ends, "shows": dimension.text]
+                    if let label = dimension.label { item["label"] = label }
+                    return item
+                }
+            }
             if let reason = unreachable[index] {
                 report["unreachablePose"] = ["requested": specs[index].jointPositions ?? [:], "reason": reason] as [String: Any]
             }
@@ -1887,7 +1921,7 @@ final class CADAgentTools {
         -> (spec: ProjectDemonstrationStepSpec, applied: [String], unmapped: [String: [String]]) {
         guard let values = raw as? [String: Any] else { throw LADError.message("Each step must be an object.") }
         try allowed(values, ["camera", "section", "jointPositions", "drivingJoint", "hide", "showOnly", "ghost", "highlight",
-                             "caption", "transition", "hold"])
+                             "dimensions", "caption", "transition", "hold"])
         var spec = ProjectDemonstrationStepSpec(), unmapped = [String: [String]]()
         if let raw = values["camera"] {
             guard let camera = raw as? [String: Any] else { throw LADError.message("A step's camera must be an object of lad_render camera arguments.") }
@@ -1936,6 +1970,7 @@ final class CADAgentTools {
             spec.highlight = highlight.groups
             unmapped.merge(highlight.unmapped) { $1 }
         }
+        if let raw = values["dimensions"] { spec.dimensions = try dimensionRequests(raw, artifact: artifact, preview: preview) }
         if let raw = values["caption"] {
             guard let caption = raw as? String else { throw LADError.message("A step's caption must be plain text.") }
             spec.caption = caption
@@ -1955,7 +1990,110 @@ final class CADAgentTools {
         if spec.jointPositions != nil { applied.append(.pose) }
         if spec.setsVisibility { applied.append(.visibility) }
         if spec.highlight != nil { applied.append(.highlight) }
+        if spec.dimensions != nil { applied.append(.dimensions) }
         return (spec, applied.map(\.rawValue), unmapped)
+    }
+
+    /// Dimensions as lad_demonstrate takes them: a label and two ends, each a
+    /// single-solid part's stable ID or a native feature, recorded like a
+    /// request's selection. LAD measures them; nothing here is a value.
+    private func dimensionRequests(_ raw: Any, artifact: Artifact, preview: PreviewMesh) throws
+        -> [ProjectDemonstrationDimension.Request] {
+        let maximum = ProjectDemonstrationDimension.maximumPerStep
+        guard let list = raw as? [Any], list.count <= maximum else {
+            throw LADError.message("dimensions must be a list of at most \(maximum) dimensions.")
+        }
+        let owners = ProjectDemonstrationTargets.partSolids(in: artifact.parts)
+        let invalidEnd = LADError.message("A dimension end is a stable part ID or a native feature {kind, solidIndex, localIndex} from lad_inspect or lad_pick.")
+        return try list.map { item in
+            guard let values = item as? [String: Any] else { throw LADError.message("Each dimension must be an object.") }
+            try allowed(values, ["label", "between"])
+            var label: String?
+            if let raw = values["label"] {
+                let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
+                guard let text = raw as? String, !text.isEmpty, text.count <= maximum,
+                      text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                    throw LADError.message("A dimension label must be one line of at most \(maximum) characters.")
+                }
+                label = text
+            }
+            guard let between = values["between"] as? [Any], between.count == 2 else {
+                throw LADError.message("A dimension lists the two ends it measures between.")
+            }
+            let ends = try between.map { raw -> ProjectDemonstrationDimension.End in
+                var solids = Set<Int>(), features = [CADFeatureID]()
+                if let id = raw as? String {
+                    guard let owned = owners[id], owned.count == 1 else {
+                        throw LADError.message("‘\(id)’ is not a part of this design made of one solid; measure to one of its features instead.")
+                    }
+                    solids = [owned[0]]
+                } else if let object = raw as? [String: Any] {
+                    try allowed(object, ["kind", "solidIndex", "localIndex"])
+                    guard let id = try? JSONDecoder().decode(CADFeatureID.self, from: JSONSerialization.data(withJSONObject: object)) else {
+                        throw invalidEnd
+                    }
+                    guard (0..<preview.solids).contains(id.solidIndex), preview.topology?.contains(id) == true else {
+                        throw LADError.message("‘\(id.id)’ is not a feature of this artifact.")
+                    }
+                    features = [id]
+                } else { throw invalidEnd }
+                let recorded = ProjectRequestView.capture(revisionID: UUID(), preview: preview, nodes: artifact.parts,
+                    selectedSolids: solids, selectedNodeIDs: [], selectedFeatures: features, assemblyPose: preview.assemblyPose)
+                guard let end = recorded.parts.first.map({ ProjectDemonstrationDimension.End(part: $0) })
+                        ?? recorded.features.first.map({ ProjectDemonstrationDimension.End(feature: $0) }) else { throw invalidEnd }
+                return end
+            }
+            guard ends[0] != ends[1] else { throw LADError.message("A dimension measures between two different ends.") }
+            return ProjectDemonstrationDimension.Request(label: label, from: ends[0], to: ends[1])
+        }
+    }
+
+    private struct DimensionKey: Hashable {
+        var features: [CADFeatureID]
+        var solids: [Int]
+        var transforms: [AssemblySolidTransform]
+    }
+
+    /// Measures a dimension with LAD's measurement code at a pose: the exact
+    /// minimum distance between its ends and the closest points, kept in each
+    /// end's solid coordinates.
+    private func measure(_ request: ProjectDemonstrationDimension.Request, preview: PreviewMesh,
+                         transforms: [Int: [Double]], cache: inout [DimensionKey: ProjectDemonstrationDimension])
+        async throws -> ProjectDemonstrationDimension {
+        var ends = [request.from, request.to]
+        // The measurement lists features before parts, and parts by solid
+        // index; its closest points follow that order.
+        let order = ends.indices.filter { ends[$0].feature != nil }
+            + ends.indices.filter { ends[$0].part != nil }.sorted { ends[$0].part!.solidIndex < ends[$1].part!.solidIndex }
+        let features = order.compactMap { ends[$0].feature?.id }, solids = order.compactMap { ends[$0].part?.solidIndex }
+        let owners = Set(ends.compactMap(\.solidIndex))
+        let key = DimensionKey(features: features, solids: solids,
+                               transforms: AssemblySolidTransform.records(transforms.filter { owners.contains($0.key) }))
+        if var cached = cache[key] {
+            cached.label = request.label
+            return cached
+        }
+        let report = try await engine.measure(preview, features: features, solids: Set(solids), solidTransforms: transforms,
+                                              python: python, threads: threads)
+        try checkCancellation()
+        guard let value = report.metrics.first(where: { $0.id == "pair:distance" })?.values.first, value.isFinite, value >= 0,
+              let points = report.closestPoints, points.count == 2 else {
+            throw LADError.message("LAD could not measure the distance between these ends.")
+        }
+        for (position, index) in order.enumerated() {
+            let solid = ends[index].solidIndex ?? 0
+            ends[index].point = transforms[solid].map { Self.unposed(points[position], by: $0) } ?? points[position]
+        }
+        let dimension = ProjectDemonstrationDimension(label: request.label, from: ends[0], to: ends[1], value: value)
+        cache[key] = dimension
+        return dimension
+    }
+
+    /// A posed point in its solid's built coordinates, undoing a row-major rigid transform.
+    private static func unposed(_ point: [Double], by matrix: [Double]) -> [Double] {
+        guard point.count == 3, matrix.count == 16 else { return point }
+        let delta = [point[0] - matrix[3], point[1] - matrix[7], point[2] - matrix[11]]
+        return (0..<3).map { column in (0..<3).reduce(0) { $0 + matrix[$1 * 4 + column] * delta[$1] } }
     }
 
     /// Highlight groups as lad_demonstrate and lad_render take them, recorded
@@ -2029,7 +2167,7 @@ final class CADAgentTools {
         var preview = artifact.preview!
         let arrived = ProjectDemonstrationFrame(step: index, stepProgress: 1, transitionProgress: 1, caption: step.caption,
             camera: step.camera, section: step.section, jointPositions: step.jointPositions, hiddenPartIDs: step.hiddenPartIDs,
-            ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [])
+            ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [], dimensions: step.dimensions ?? [])
         var frame = arrived
         if progress < 1 {
             let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
@@ -2052,8 +2190,8 @@ final class CADAgentTools {
             }
         }
         let nodes = artifact.parts
-        let highlight = ProjectDemonstrationTargets.highlight(frame.highlight, nodes: nodes, topology: preview.topology,
-                                                              solidCount: preview.solids)
+        let highlight = ProjectDemonstrationTargets.highlight(frame.highlight, dimensions: frame.dimensions, nodes: nodes,
+                                                              topology: preview.topology, solidCount: preview.solids)
         return DemonstrationScene(frame: frame, preview: preview, camera: frame.camera?.agentCamera,
             section: frame.section?.plane,
             hiddenSolids: frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes).subtracting(highlight.shownSolids) },

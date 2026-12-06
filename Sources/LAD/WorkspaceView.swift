@@ -338,8 +338,8 @@ private struct WorkspaceViewer: View {
                         onAssemblyGrabCancelled: { state.cancelAssemblyGrab(ownerID: viewportReference.assemblyGrabOwnerID) },
                         onCameraInput: { state.demonstrationCameraInput() },
                         onDemonstrationKey: { state.handleDemonstrationKey($0) })
-            // A demonstration showing more than a highlight frames the viewport.
-            if state.demonstrationScriptedAspects.contains(where: { $0 != .highlight }) {
+            // A demonstration showing more than its overlays frames the viewport.
+            if state.demonstrationScriptedAspects.contains(where: { $0 != .highlight && $0 != .dimensions }) {
                 Rectangle().strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1.5)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }

@@ -1661,9 +1661,28 @@ final class CADSceneView: NSView {
         }
     }
 
+    /// Measured dimensions of the agent highlight in a `width`×`height` pixel
+    /// image of this view: lines between their points on their solids in
+    /// their current placements. A dimension on a hidden solid is not drawn.
+    func agentDimensionPlacements(width: Double, height: Double) -> [CADAgentCallout.DimensionPlacement] {
+        guard !agentHighlight.dimensions.isEmpty, hasModel,
+              let projection = assemblyGrabProjection(viewportSize: CGSize(width: width, height: height)) else { return [] }
+        func screen(_ point: SIMD3<Double>, solid: Int) -> CGPoint? {
+            guard !hiddenSolids.contains(solid) else { return nil }
+            let placed = (solidMatrices[solid] ?? matrix_identity_double4x4) * SIMD4(point, 1)
+            return projection.screen(SIMD3(placed.x, placed.y, placed.z)).map { CGPoint(x: $0.x, y: $0.y) }
+        }
+        return agentHighlight.dimensions.compactMap { dimension in
+            guard let start = screen(dimension.from, solid: dimension.fromSolid),
+                  let end = screen(dimension.to, solid: dimension.toSolid) else { return nil }
+            return CADAgentCallout.DimensionPlacement(text: dimension.text, start: start, end: end)
+        }
+    }
+
     private func updateCallouts() {
         let placements = agentCalloutPlacements(width: Double(bounds.width), height: Double(bounds.height))
-        guard !placements.isEmpty else {
+        let dimensions = agentDimensionPlacements(width: Double(bounds.width), height: Double(bounds.height))
+        guard !placements.isEmpty || !dimensions.isEmpty else {
             calloutView?.removeFromSuperview()
             calloutView = nil
             return
@@ -1675,6 +1694,7 @@ final class CADSceneView: NSView {
             calloutView = view
         }
         calloutView?.placements = placements
+        calloutView?.dimensions = dimensions
     }
 
     private func installEdges(_ prepared: CADViewportPreparedMesh) {

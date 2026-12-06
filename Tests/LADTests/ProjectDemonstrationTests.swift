@@ -253,6 +253,74 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(end.stepProgress, 1)
     }
 
+    // MARK: Dimensions
+
+    private func gap(_ label: String? = "Gap", from: String = "lid", fromSolid: Int = 1, to: String = "base", toSolid: Int = 0)
+        -> ProjectDemonstrationDimension.Request {
+        ProjectDemonstrationDimension.Request(label: label, from: .init(part: part(from, solid: fromSolid)),
+                                              to: .init(part: part(to, solid: toSolid)))
+    }
+
+    private func measured(_ request: ProjectDemonstrationDimension.Request, value: Double) -> ProjectDemonstrationDimension {
+        var from = request.from, to = request.to
+        from.point = [0, 0, 0]
+        to.point = [value, 0, 0]
+        return ProjectDemonstrationDimension(label: request.label, from: from, to: to, value: value)
+    }
+
+    func testDimensionsCarryForwardKeepTheirPartsShownAndHoldThePose() throws {
+        let latch = ProjectDemonstrationDimension.Request(label: "Hook", from: .init(feature: face("latch", solid: 2, local: 1)),
+                                                          to: .init(part: part("latch", solid: 2)))
+        let specs = [
+            ProjectDemonstrationStepSpec(hide: ["case"], dimensions: [gap()]),
+            ProjectDemonstrationStepSpec(caption: "Same gap."),
+            ProjectDemonstrationStepSpec(dimensions: [latch]),
+            ProjectDemonstrationStepSpec(dimensions: [])
+        ]
+        let demonstration = try resolve(specs)
+        XCTAssertEqual(demonstration.scriptedAspects, [.pose, .visibility, .dimensions],
+                       "A dimension between two parts of a design with joints holds the pose it is measured at.")
+        XCTAssertEqual(demonstration.steps.map(\.dimensions), [[], [], [], []], "Dimensions are measured by the caller.")
+        XCTAssertEqual(demonstration.steps.map(\.jointPositions), Array(repeating: ["lid": 35], count: 4))
+        XCTAssertEqual(demonstration.steps.map(\.hiddenPartIDs), [["latch"], ["latch"], ["base", "lid"], ["base", "lid", "latch"]],
+                       "Dimensioned parts are never hidden.")
+        XCTAssertEqual(ProjectDemonstration.dimensionRequests(specs), [[gap()], [gap()], [latch], []])
+
+        let onePart = try resolve([ProjectDemonstrationStepSpec(dimensions: [latch])])
+        XCTAssertEqual(onePart.scriptedAspects, [.dimensions], "A dimension on one part holds in any pose.")
+        let noJoints = try resolve([ProjectDemonstrationStepSpec(dimensions: [gap()])], joints: [:])
+        XCTAssertEqual(noJoints.scriptedAspects, [.dimensions])
+    }
+
+    func testDimensionsShowOnceTheirStepArrivesUnlessUnchanged() throws {
+        var demonstration = try resolve([
+            ProjectDemonstrationStepSpec(dimensions: [gap()], transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(camera: camera(yaw: 1), transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 2], transition: 1, hold: 1)
+        ], joints: [:])
+        let first = measured(gap(), value: 4), moved = measured(gap(), value: 6)
+        demonstration.steps[0].dimensions = [first]
+        demonstration.steps[1].dimensions = [first]
+        demonstration.steps[2].dimensions = [moved]
+        XCTAssertNoThrow(try demonstration.validate())
+        XCTAssertEqual(demonstration.frame(at: 0.5).dimensions, [], "None show on the way into the first step.")
+        XCTAssertEqual(demonstration.frame(at: 1.5).dimensions, [first])
+        XCTAssertEqual(demonstration.frame(at: 2.5).dimensions, [first], "An unchanged dimension stays while the camera moves.")
+        XCTAssertEqual(demonstration.frame(at: 4.5).dimensions, [], "A changed dimension waits for its pose.")
+        XCTAssertEqual(demonstration.frame(at: 5.5).dimensions, [moved])
+        XCTAssertEqual(first.text, "Gap 4 mm")
+        XCTAssertEqual(measured(gap(nil), value: 0.126).text, "0.13 mm")
+
+        var unmeasured = demonstration
+        unmeasured.steps[0].dimensions = [ProjectDemonstrationDimension(from: gap().from, to: gap().to, value: 4)]
+        XCTAssertThrowsError(try unmeasured.validate(), "A dimension LAD has not measured is never saved.")
+        var crowded = demonstration
+        crowded.steps[0].dimensions = Array(repeating: first, count: ProjectDemonstrationDimension.maximumPerStep + 1)
+        XCTAssertThrowsError(try crowded.validate())
+        let restored = try JSONDecoder().decode(ProjectDemonstration.self, from: JSONEncoder().encode(demonstration))
+        XCTAssertEqual(restored, demonstration)
+    }
+
     // MARK: Persistence
 
     private func savedDemonstration() throws -> ProjectDemonstration {

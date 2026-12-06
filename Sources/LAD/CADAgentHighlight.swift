@@ -5,7 +5,8 @@ import simd
 /// Parts and features the agent points out in a design display. The viewport
 /// and agent renders draw them in the agent color, under the user's
 /// selection and hover, which win where both apply. Labelled groups also
-/// get a callout. The highlight never affects picking or selection.
+/// get a callout, and measured dimensions a line with their value. The
+/// highlight never affects picking or selection.
 struct CADAgentHighlight: Equatable, Sendable {
     struct Group: Equatable, Sendable {
         var label: String? = nil
@@ -13,61 +14,96 @@ struct CADAgentHighlight: Equatable, Sendable {
         var features: [CADFeatureID] = []
     }
 
+    /// A measured dimension between points on two solids, each in the
+    /// solid's built coordinates, so it follows the solids' placements.
+    struct Dimension: Equatable, Sendable {
+        var text: String
+        var fromSolid: Int
+        var from: SIMD3<Double>
+        var toSolid: Int
+        var to: SIMD3<Double>
+    }
+
     var groups: [Group] = []
+    var dimensions: [Dimension] = []
 
     /// The agent color, sRGB.
     static let color = NSColor(srgbRed: 0.24, green: 0.80, blue: 0.95, alpha: 1)
 
-    var isEmpty: Bool { groups.allSatisfy { $0.solids.isEmpty && $0.features.isEmpty } }
+    var isEmpty: Bool { groups.allSatisfy { $0.solids.isEmpty && $0.features.isEmpty } && dimensions.isEmpty }
     var solids: Set<Int> { groups.reduce(into: Set()) { $0.formUnion($1.solids) } }
     /// Every highlighted feature once, in group order.
     var features: [CADFeatureID] {
         var seen = Set<CADFeatureID>()
         return groups.flatMap(\.features).filter { seen.insert($0).inserted }
     }
-    /// Solids that must stay shown: highlighted parts and the owners of highlighted features.
-    var shownSolids: Set<Int> { solids.union(groups.flatMap(\.features).map(\.solidIndex)) }
+    /// Solids that must stay shown: highlighted parts, the owners of
+    /// highlighted features and the solids dimensions measure.
+    var shownSolids: Set<Int> {
+        solids.union(groups.flatMap(\.features).map(\.solidIndex)).union(dimensions.flatMap { [$0.fromSolid, $0.toSolid] })
+    }
 }
 
 extension ProjectDemonstrationTargets {
-    /// A demonstration's highlight groups in a version's current geometry.
-    /// Features that no longer match their recorded kind and surface or
-    /// curve type are left out, as are solids beyond `solidCount`.
-    static func highlight(_ groups: [ProjectDemonstrationHighlightGroup], nodes: [PartNode], topology: CADTopology?,
+    /// A demonstration's highlight groups and dimensions in a version's
+    /// current geometry. Features that no longer match their recorded kind
+    /// and surface or curve type are left out, as are solids beyond
+    /// `solidCount`; a dimension missing either end is left out.
+    static func highlight(_ groups: [ProjectDemonstrationHighlightGroup],
+                          dimensions: [ProjectDemonstrationDimension] = [], nodes: [PartNode], topology: CADTopology?,
                           solidCount: Int) -> CADAgentHighlight {
         let owners = partSolids(in: nodes)
-        return CADAgentHighlight(groups: groups.map { group in
-            let solids = Set(group.parts.compactMap { solid($0.solidIndex, partID: $0.partID, owners: owners) }
-                .filter { (0..<solidCount).contains($0) })
-            var seen = Set<CADFeatureID>()
-            let features = group.features.compactMap { feature -> CADFeatureID? in
-                guard let index = solid(feature.id.solidIndex, partID: feature.partID, owners: owners),
-                      (0..<solidCount).contains(index) else { return nil }
-                var id = feature.id
-                id.solidIndex = index
-                let type: String?
-                switch id.kind {
-                case .vertex: type = topology?.vertex(for: id) == nil ? nil : "vertex"
-                case .edge: type = topology?.edge(for: id)?.type
-                case .face: type = topology?.face(for: id)?.type
-                }
-                guard let type, feature.anchor?.geometryType.map({ $0 == type }) ?? true,
-                      seen.insert(id).inserted else { return nil }
-                return id
+        func part(_ part: ProjectSelectedPart) -> Int? {
+            solid(part.solidIndex, partID: part.partID, owners: owners).flatMap { (0..<solidCount).contains($0) ? $0 : nil }
+        }
+        func feature(_ feature: ProjectSelectedFeature) -> CADFeatureID? {
+            guard let index = solid(feature.id.solidIndex, partID: feature.partID, owners: owners),
+                  (0..<solidCount).contains(index) else { return nil }
+            var id = feature.id
+            id.solidIndex = index
+            let type: String?
+            switch id.kind {
+            case .vertex: type = topology?.vertex(for: id) == nil ? nil : "vertex"
+            case .edge: type = topology?.edge(for: id)?.type
+            case .face: type = topology?.face(for: id)?.type
             }
-            return CADAgentHighlight.Group(label: group.label, solids: solids, features: features)
+            guard let type, feature.anchor?.geometryType.map({ $0 == type }) ?? true else { return nil }
+            return id
+        }
+        func end(_ end: ProjectDemonstrationDimension.End) -> (solid: Int, point: SIMD3<Double>)? {
+            let solid = end.part.flatMap(part) ?? end.feature.flatMap { feature($0)?.solidIndex }
+            guard end.point.count == 3, let solid else { return nil }
+            return (solid, SIMD3(end.point[0], end.point[1], end.point[2]))
+        }
+        return CADAgentHighlight(groups: groups.map { group in
+            var seen = Set<CADFeatureID>()
+            return CADAgentHighlight.Group(label: group.label, solids: Set(group.parts.compactMap(part)),
+                                           features: group.features.compactMap(feature).filter { seen.insert($0).inserted })
+        }, dimensions: dimensions.compactMap { dimension in
+            guard let from = end(dimension.from), let to = end(dimension.to) else { return nil }
+            return CADAgentHighlight.Dimension(text: dimension.text, fromSolid: from.solid, from: from.point,
+                                               toSolid: to.solid, to: to.point)
         })
     }
 }
 
 /// A labelled highlight group's callout: a dot on the group, a leader and a
-/// label bubble above and to its left. The viewport and agent captures draw
-/// the same callouts.
+/// label bubble above and to its left. A measured dimension: a line between
+/// two dots with its value in a bubble at the middle, or beside the line
+/// when it is too short to hold it. The viewport and agent captures draw the
+/// same callouts.
 enum CADAgentCallout {
     struct Placement: Equatable, Sendable {
         var label: String
         /// The group's anchor in pixels with a bottom-left origin.
         var anchor: CGPoint
+    }
+
+    struct DimensionPlacement: Equatable, Sendable {
+        var text: String
+        /// The dimension's ends in pixels with a bottom-left origin.
+        var start: CGPoint
+        var end: CGPoint
     }
 
     /// Screen points from the anchor to the bubble's center.
@@ -77,48 +113,75 @@ enum CADAgentCallout {
 
     /// Draws into a context whose origin is bottom-left; sizes are screen
     /// points multiplied by `scale`.
-    static func draw(_ placements: [Placement], in context: CGContext, scale: CGFloat) {
-        guard !placements.isEmpty else { return }
+    static func draw(_ placements: [Placement], dimensions: [DimensionPlacement] = [], in context: CGContext, scale: CGFloat) {
+        guard !placements.isEmpty || !dimensions.isEmpty else { return }
         let agent = CADAgentHighlight.color.cgColor
         let font = NSFont.systemFont(ofSize: 10.5 * scale, weight: .semibold)
         context.saveGState()
         defer { context.restoreGState() }
-        for placement in placements {
-            let anchor = placement.anchor
-            let center = CGPoint(x: anchor.x + leader.dx * scale, y: anchor.y + leader.dy * scale)
-            let text = NSAttributedString(string: placement.label, attributes: [
+        context.setStrokeColor(agent.copy(alpha: 0.9) ?? agent)
+        context.setFillColor(agent)
+        context.setLineWidth(1.2 * scale)
+        func stroke(_ from: CGPoint, _ to: CGPoint) {
+            context.beginPath()
+            context.move(to: from)
+            context.addLine(to: to)
+            context.strokePath()
+        }
+        func dot(_ point: CGPoint) {
+            let radius = 2.2 * scale
+            context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius))
+        }
+        func label(_ string: String) -> (line: CTLine, bounds: CGRect, width: CGFloat) {
+            let text = NSAttributedString(string: string, attributes: [
                 .font: font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor
             ])
             let line = CTLineCreateWithAttributedString(text)
-            let textBounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+            let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+            return (line, bounds, max(bubbleHeight * scale, bounds.width + 10 * scale))
+        }
+        func bubble(_ text: (line: CTLine, bounds: CGRect, width: CGFloat), at center: CGPoint) {
             let height = bubbleHeight * scale
-            let width = max(height, textBounds.width + 10 * scale)
-            context.setStrokeColor(agent.copy(alpha: 0.9) ?? agent)
-            context.setLineWidth(1.2 * scale)
-            context.beginPath()
-            context.move(to: anchor)
-            context.addLine(to: center)
-            context.strokePath()
-            context.setFillColor(agent)
-            let dot = 2.2 * scale
-            context.fillEllipse(in: CGRect(x: anchor.x - dot, y: anchor.y - dot, width: 2 * dot, height: 2 * dot))
-            let bubble = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
-            context.addPath(CGPath(roundedRect: bubble, cornerWidth: height / 2, cornerHeight: height / 2, transform: nil))
+            let rect = CGRect(x: center.x - text.width / 2, y: center.y - height / 2, width: text.width, height: height)
+            context.addPath(CGPath(roundedRect: rect, cornerWidth: height / 2, cornerHeight: height / 2, transform: nil))
             context.fillPath()
-            context.textPosition = CGPoint(x: center.x - textBounds.width / 2 - textBounds.minX,
-                                           y: center.y - textBounds.height / 2 - textBounds.minY)
-            CTLineDraw(line, context)
+            context.textPosition = CGPoint(x: center.x - text.bounds.width / 2 - text.bounds.minX,
+                                           y: center.y - text.bounds.height / 2 - text.bounds.minY)
+            CTLineDraw(text.line, context)
+        }
+        for dimension in dimensions {
+            let text = label(dimension.text)
+            stroke(dimension.start, dimension.end)
+            dot(dimension.start)
+            dot(dimension.end)
+            let middle = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: (dimension.start.y + dimension.end.y) / 2)
+            let length = hypot(dimension.end.x - dimension.start.x, dimension.end.y - dimension.start.y)
+            if length >= text.width + 16 * scale {
+                bubble(text, at: middle)
+            } else {
+                let center = CGPoint(x: middle.x + leader.dx * scale, y: middle.y + leader.dy * scale)
+                stroke(middle, center)
+                bubble(text, at: center)
+            }
+        }
+        for placement in placements {
+            let anchor = placement.anchor
+            let center = CGPoint(x: anchor.x + leader.dx * scale, y: anchor.y + leader.dy * scale)
+            stroke(anchor, center)
+            dot(anchor)
+            bubble(label(placement.label), at: center)
         }
     }
 
     /// `image` with the callouts drawn over it.
-    static func drawing(_ placements: [Placement], scale: CGFloat, over image: CGImage) -> CGImage? {
+    static func drawing(_ placements: [Placement], dimensions: [DimensionPlacement] = [], scale: CGFloat,
+                        over image: CGImage) -> CGImage? {
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
                                           | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        draw(placements, in: context, scale: scale)
+        draw(placements, dimensions: dimensions, in: context, scale: scale)
         return context.makeImage()
     }
 }
@@ -129,12 +192,15 @@ final class CADAgentCalloutView: NSView {
     var placements: [CADAgentCallout.Placement] = [] {
         didSet { if placements != oldValue { needsDisplay = true } }
     }
+    var dimensions: [CADAgentCallout.DimensionPlacement] = [] {
+        didSet { if dimensions != oldValue { needsDisplay = true } }
+    }
 
     override var isFlipped: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        CADAgentCallout.draw(placements, in: context, scale: 1)
+        CADAgentCallout.draw(placements, dimensions: dimensions, in: context, scale: 1)
     }
 }

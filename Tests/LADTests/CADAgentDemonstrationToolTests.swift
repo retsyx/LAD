@@ -150,6 +150,108 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertNil(try AgentToolCatalog.external()["lad_demonstrate"])
         XCTAssertEqual(try AgentToolCatalog.native().tools.filter(\.host.nativeOnly).map(\.name), ["lad_demonstrate"])
     }
+
+    @MainActor
+    func testDimensionsAreMeasuredByLADAndDrawnWithTheStep() async throws {
+        let fixture = try DemonstrationToolFixture(jointed: false)
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let corners = fixture.corners.map { ["kind": "vertex", "solidIndex": $0.solidIndex, "localIndex": $0.localIndex] }
+        let result = try await tools.handle(name: "lad_demonstrate", arguments: [
+            "title": "The gap", "steps": [["hide": ["lid"], "dimensions": [["label": "Gap", "between": corners]]],
+                                          ["caption": "Still there."], ["dimensions": [] as [Any]]]])
+        XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["visibility", "dimensions"],
+                       "A design without joints keeps the user's pose.")
+        let steps = try XCTUnwrap(result.metadata["steps"] as? [[String: Any]])
+        let reported = try XCTUnwrap((steps[1]["dimensions"] as? [[String: Any]])?.first)
+        XCTAssertEqual(try XCTUnwrap(reported["value"] as? Double), 2, accuracy: 1e-12, "LAD measures the value.")
+        XCTAssertEqual(reported["between"] as? [String], ["vertex:0:0", "vertex:1:0"])
+        XCTAssertEqual(reported["shows"] as? String, "Gap 2 mm")
+        XCTAssertNil(steps[2]["dimensions"])
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        let dimension = try XCTUnwrap(staged.steps[0].dimensions?.first)
+        XCTAssertEqual(dimension.from.point, [-1, -2, 1])
+        XCTAssertEqual(dimension.to.point, [1, -2, 1])
+        XCTAssertEqual(dimension.to.feature?.partID, "lid")
+        XCTAssertEqual(staged.steps.map { $0.dimensions?.count }, [1, 1, 0])
+        XCTAssertEqual(staged.steps[0].hiddenPartIDs, [], "A dimensioned part is never hidden.")
+
+        let rendered = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1]])
+        XCTAssertEqual((rendered.metadata["demonstration"] as? [String: Any])?["applied"] as? [String], ["dimensions", "visibility"])
+        let drawn = try XCTUnwrap((rendered.metadata["dimensions"] as? [[String: Any]])?.first)
+        XCTAssertEqual(drawn["shows"] as? String, "Gap 2 mm")
+        XCTAssertEqual(drawn["solidIndices"] as? [Int], [0, 1])
+        let plain = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 2]])
+        XCTAssertNil(plain.metadata["dimensions"])
+
+        let invalid: [([String: Any], String)] = [
+            (["between": ["base"]], "two ends"),
+            (["between": ["base", "gone"]], "gone"),
+            (["between": ["base", ["kind": "vertex", "solidIndex": 1, "localIndex": 7]]], "vertex:1:7"),
+            (["between": ["base", ["kind": "vertex", "solidIndex": 1, "localIndex": 0, "value": 3]]], "unsupported"),
+            (["between": ["base", 4]], "part ID"),
+            (["between": ["base", "base"]], "different"),
+            (["between": ["base", "lid"], "value": 3], "unsupported"),
+            (["between": ["base", "lid"], "label": String(repeating: "L", count: 25)], "label")
+        ]
+        for (dimension, expected) in invalid {
+            do {
+                _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Invalid", "steps": [["dimensions": [dimension]]]])
+                XCTFail("Accepted \(dimension)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(expected), "\(dimension): \(error.localizedDescription)")
+            }
+        }
+        do {
+            _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Crowded", "steps": [[
+                "dimensions": Array(repeating: ["between": corners], count: ProjectDemonstrationDimension.maximumPerStep + 1)]]])
+            XCTFail("Accepted too many dimensions")
+        } catch {}
+    }
+
+    @MainActor
+    func testDimensionsBetweenPartsAreMeasuredAtEachStepsPose() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly tool integration.")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-dimensions-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let program = """
+        motion={'grounded':['base'],'connectors':[
+            {'id':'base-rail','part':'base','origin':[0,0,0],'xAxis':[0,1,0],'zAxis':[1,0,0]},
+            {'id':'slider-rail','part':'slider','origin':[0,0,0],'xAxis':[0,1,0],'zAxis':[1,0,0]}],
+            'joints':[{'id':'slide','name':'Slide','type':'slider','parent':'base-rail','child':'slider-rail','limits':[0,20]}]}
+        result=cq.Assembly(name='Slide',metadata={'lad_motion':motion})
+        result.add(cq.Solid.makeBox(10,10,10),name='Base',metadata={'lad_id':'base'})
+        result.add(cq.Solid.makeBox(10,10,10).translate((15,0,0)),name='Slider',metadata={'lad_id':'slider'})
+        """
+        let model = ModelSpec(title: "Slide", summary: "A slider beside a block", units: "mm", script: program)
+        let engine = EngineService()
+        let preview = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2,
+                                      current: model, currentPreview: preview, engine: engine)
+        let result = try await tools.handle(name: "lad_demonstrate", arguments: [
+            "title": "The slider opens the gap",
+            "steps": [["dimensions": [["label": "Gap", "between": ["base", "slider"]]]],
+                      ["jointPositions": ["slide": 4]]]])
+        XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["pose", "dimensions"],
+                       "A dimension between two parts holds the pose it was measured at.")
+        let steps = try XCTUnwrap(result.metadata["steps"] as? [[String: Any]])
+        let values = try steps.map { try XCTUnwrap(($0["dimensions"] as? [[String: Any]])?.first?["value"] as? Double) }
+        XCTAssertEqual(values[0], 5, accuracy: 1e-6)
+        XCTAssertEqual(values[1], 9, accuracy: 1e-6, "Each step's dimension is measured at the pose it shows.")
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        let moved = try XCTUnwrap(staged.steps[1].dimensions?.first)
+        XCTAssertEqual(moved.to.part?.partID, "slider")
+        XCTAssertEqual(moved.to.point[0], 15, accuracy: 1e-6, "Closest points stay on their part, in its built coordinates.")
+        XCTAssertEqual(moved.from.point[0], 10, accuracy: 1e-6)
+        let rendered = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1]])
+        XCTAssertEqual((rendered.metadata["dimensions"] as? [[String: Any]])?.first?["shows"] as? String, "Gap 9 mm")
+        let overridden = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1],
+                                                                                 "jointPositions": ["slide": 10]])
+        XCTAssertNil(overridden.metadata["dimensions"], "A dimension is not drawn at a pose it was not measured at.")
+    }
 }
 
 /// lad_render draws an agent highlight, a staged demonstration step, and
@@ -460,9 +562,12 @@ struct DemonstrationToolFixture {
                           script: "result = cq.Workplane().box(4, 4, 2)")
     let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
     let lidFace = CADFeatureID(kind: .face, solidIndex: 1, localIndex: 0)
+    /// Facing corners of the two boxes, 2 mm apart, without joints.
+    let corners = [CADFeatureID(kind: .vertex, solidIndex: 0, localIndex: 0), CADFeatureID(kind: .vertex, solidIndex: 1, localIndex: 0)]
     let preview: PreviewMesh
 
-    init() throws {
+    /// Without joints, the boxes have one corner vertex each instead.
+    init(jointed: Bool = true) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-tool-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let native = directory.appendingPathComponent("model.brep")
@@ -484,6 +589,11 @@ struct DemonstrationToolFixture {
             parts: [CADPart(solidIndex: 0, area: 56, volume: 32, bounds: [-3, -2, -1, -1, 2, 1], centroid: [-2, 0, 0]),
                     CADPart(solidIndex: 1, area: 56, volume: 32, bounds: [1, -2, -1, 3, 2, 1], centroid: [2, 0, 0])])
         mesh.triangleFaces = Array(repeating: 0, count: 12) + Array(repeating: 1, count: 12)
+        guard jointed else {
+            mesh.topology?.vertices = [CADVertex(id: corners[0], position: [-1, -2, 1]), CADVertex(id: corners[1], position: [1, -2, 1])]
+            preview = mesh
+            return
+        }
         let motion = AssemblyMotion(grounded: ["base"], connectors: [
             .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
             .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [

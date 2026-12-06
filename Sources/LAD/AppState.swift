@@ -958,7 +958,8 @@ final class AppState {
         if let display {
             view.demonstration = ProjectRequestDemonstration(responseMessageID: display.responseMessageID, step: display.frame.step,
                 highlight: display.frame.highlight.isEmpty ? nil : display.frame.highlight,
-                ghostedPartIDs: display.frame.ghostedPartIDs.flatMap { $0.isEmpty ? nil : $0 })
+                ghostedPartIDs: display.frame.ghostedPartIDs.flatMap { $0.isEmpty ? nil : $0 },
+                dimensions: display.frame.dimensions.isEmpty ? nil : display.frame.dimensions)
         }
         return view
     }
@@ -2136,9 +2137,9 @@ final class AppState {
         if remapping || frame.ghostedPartIDs != previous.ghostedPartIDs {
             display.ghostedSolids = ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes)
         }
-        if remapping || frame.highlight != previous.highlight {
-            display.highlight = ProjectDemonstrationTargets.highlight(frame.highlight, nodes: nodes, topology: mesh?.topology,
-                                                                      solidCount: mesh?.solids ?? 0)
+        if remapping || frame.highlight != previous.highlight || frame.dimensions != previous.dimensions {
+            display.highlight = ProjectDemonstrationTargets.highlight(frame.highlight, dimensions: frame.dimensions, nodes: nodes,
+                                                                      topology: mesh?.topology, solidCount: mesh?.solids ?? 0)
         }
         demonstrationDisplay = display
         if let positions = frame.jointPositions { requestDemonstrationPose(positions) }

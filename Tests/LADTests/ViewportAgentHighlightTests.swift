@@ -126,6 +126,57 @@ final class ViewportAgentHighlightTests: XCTestCase {
     }
 
     @MainActor
+    func testDimensionsDrawTheirValueBetweenTheirSolidsWherePlaced() async throws {
+        let preview = twoPlates()
+        let view = try await makeView(preview: preview)
+        let dimension = CADAgentHighlight.Dimension(text: "Gap 4 mm", fromSolid: 0, from: SIMD3(-2, 0, 0),
+                                                    toSolid: 1, to: SIMD3(2, 0, 0))
+        let highlight = CADAgentHighlight(dimensions: [dimension])
+        XCTAssertEqual(highlight.shownSolids, [0, 1], "A dimension's parts stay shown.")
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                    agentHighlight: highlight)
+        func screen(_ x: Double) -> CGPoint {
+            let point = view.projectPoint(SCNVector3(x, 0, 0))
+            return CGPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+        }
+        var placements = view.agentDimensionPlacements(width: Double(view.bounds.width), height: Double(view.bounds.height))
+        XCTAssertEqual(placements.map(\.text), ["Gap 4 mm"])
+        XCTAssertEqual(placements[0].start.x, screen(-2).x, accuracy: 0.5)
+        XCTAssertEqual(placements[0].end.x, screen(2).x, accuracy: 0.5)
+        XCTAssertEqual(placements[0].end.y, screen(2).y, accuracy: 0.5)
+        let overlay = try XCTUnwrap(view.subviews.compactMap { $0 as? CADAgentCalloutView }.first)
+        XCTAssertEqual(overlay.dimensions, placements)
+        XCTAssertNil(overlay.hitTest(placements[0].start), "Dimensions must never take the pointer from the viewport.")
+
+        let moved: [Double] = [1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                    agentHighlight: highlight, solidTransforms: [1: moved])
+        placements = view.agentDimensionPlacements(width: Double(view.bounds.width), height: Double(view.bounds.height))
+        XCTAssertEqual(placements[0].end.x, screen(5).x, accuracy: 0.5, "A dimension's end stays on its part where it is placed.")
+        XCTAssertEqual(overlay.dimensions, placements)
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [1],
+                    agentHighlight: highlight)
+        XCTAssertTrue(view.agentDimensionPlacements(width: 400, height: 300).isEmpty, "A dimension to a hidden part is not drawn.")
+        XCTAssertFalse(view.subviews.contains { $0 is CADAgentCalloutView })
+
+        let drawn = try await render(preview, dimensions: [dimension])
+        let plain = try await render(preview)
+        XCTAssertLessThan(difference(try pixel(drawn, -2, 0), CADAgentHighlight.color), 0.02, "The render marks the first end.")
+        XCTAssertLessThan(difference(try pixel(drawn, 2, 0), CADAgentHighlight.color), 0.02, "The render marks the second end.")
+        let bubble = CGVector(dx: 0, dy: CADAgentCallout.bubbleHeight / 2 - 2)
+        XCTAssertLessThan(difference(try pixel(drawn, 0, 0, offset: bubble), CADAgentHighlight.color), 0.02,
+                          "The value's bubble sits at the middle of the line.")
+        var changed = 0
+        for dx in -12...12 {
+            for dy in -4...4 {
+                let offset = CGVector(dx: CGFloat(dx), dy: CGFloat(dy))
+                if difference(try pixel(drawn, 0, 0, offset: offset), try pixel(plain, 0, 0, offset: offset)) > 0.3 { changed += 1 }
+            }
+        }
+        XCTAssertGreaterThan(changed, 20, "The value must be drawn in the render.")
+    }
+
+    @MainActor
     func testAgentLayerLiesBeneathTheSelectedLayer() throws {
         let scene = SCNScene()
         scene.background.contents = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1)
@@ -181,12 +232,13 @@ final class ViewportAgentHighlightTests: XCTestCase {
 
     @MainActor
     private func render(_ preview: PreviewMesh, selected: Set<Int> = [], features: [CADFeatureID] = [],
-                        highlight: [CADAgentHighlight.Group] = [], colors: [Int: PartColor] = [:], ghosted: Set<Int> = [],
+                        highlight: [CADAgentHighlight.Group] = [], dimensions: [CADAgentHighlight.Dimension] = [],
+                        colors: [Int: PartColor] = [:], ghosted: Set<Int> = [],
                         view name: String = "top") async throws -> Shot {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal is required for highlight pixel tests.") }
         let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: name, projection: .isometric,
             solidColors: colors, width: 400, height: 300, selectedSolids: selected, selectedFeatures: features,
-            agentHighlight: CADAgentHighlight(groups: highlight), ghostedSolids: ghosted)
+            agentHighlight: CADAgentHighlight(groups: highlight, dimensions: dimensions), ghostedSolids: ghosted)
         let image = try XCTUnwrap(NSBitmapImageRep(data: captured.png))
         let transform = try XCTUnwrap(captured.metadata["cameraTransform"] as? [Double])
         let scale = try XCTUnwrap(captured.metadata["orthographicScale"] as? Double)

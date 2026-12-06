@@ -3,9 +3,10 @@ import simd
 
 /// What a demonstration step can script. An aspect is scripted when any
 /// step sets it. While a demonstration shows, the viewport takes over its
-/// scripted aspects and leaves every other aspect to the user.
+/// scripted aspects and leaves every other aspect to the user. The highlight
+/// and dimensions are overlays on whatever the viewport shows.
 enum ProjectDemonstrationAspect: String, Codable, Sendable, CaseIterable, Comparable {
-    case camera, section, pose, visibility, highlight
+    case camera, section, pose, visibility, highlight, dimensions
 
     static func < (lhs: Self, rhs: Self) -> Bool {
         allCases.firstIndex(of: lhs)! < allCases.firstIndex(of: rhs)!
@@ -82,6 +83,51 @@ struct ProjectDemonstrationHighlightGroup: Codable, Sendable, Equatable {
     var partIDs: Set<String> { Set(parts.map(\.partID)).union(features.compactMap(\.partID)) }
 }
 
+/// A dimension LAD measured between two parts or features: a line between
+/// their closest points labelled with the exact minimum distance. LAD measures
+/// it with its own measurement code when the agent stages the demonstration;
+/// the agent never supplies the number.
+struct ProjectDemonstrationDimension: Codable, Sendable, Equatable {
+    /// One end: a whole single-solid part or a feature, recorded like a
+    /// request's selection, and the closest point on it.
+    struct End: Codable, Sendable, Equatable {
+        var part: ProjectSelectedPart? = nil
+        var feature: ProjectSelectedFeature? = nil
+        /// The closest point in its solid's built coordinates, so the line
+        /// stays on the part wherever the display places it. Empty until measured.
+        var point: [Double] = []
+
+        var partID: String? { part?.partID ?? feature?.partID }
+        var solidIndex: Int? { part?.solidIndex ?? feature?.id.solidIndex }
+    }
+
+    /// The ends the agent names, before LAD measures them.
+    struct Request: Sendable, Equatable {
+        var label: String? = nil
+        var from: End
+        var to: End
+
+        /// Whether the ends lie on different parts, whose distance depends on the pose.
+        var spansParts: Bool {
+            from.partID.map { $0 != to.partID } ?? (from.solidIndex != to.solidIndex)
+        }
+    }
+
+    var label: String? = nil
+    var from: End
+    var to: End
+    /// Millimetres, at the pose the step shows.
+    var value: Double
+
+    static let maximumPerStep = 8
+
+    /// What the dimension reads, its label first.
+    var text: String {
+        let value = CADMeasurementMetric(id: "dimension", label: "", values: [value], unit: .length).displayValue
+        return label.map { "\($0) \(value)" } ?? value
+    }
+}
+
 /// A step as the agent stages it. Every aspect is optional; a value carries
 /// forward to later steps until another step sets it. Values are already in
 /// the version's terms: cameras and section planes resolved from the
@@ -104,6 +150,8 @@ struct ProjectDemonstrationStepSpec: Sendable, Equatable {
     /// Parts drawn temporarily translucent.
     var ghost: [String]? = nil
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
+    /// Dimensions to measure at the step's pose; see `ProjectDemonstration.dimensionRequests`.
+    var dimensions: [ProjectDemonstrationDimension.Request]? = nil
     var caption: String? = nil
     /// Seconds to move from the previous step; 0 cuts.
     var transition: Double? = nil
@@ -133,6 +181,8 @@ struct ProjectDemonstrationStep: Codable, Sendable, Equatable {
     var hiddenPartIDs: [String]? = nil
     var ghostedPartIDs: [String]? = nil
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
+    /// Measured at the step's pose.
+    var dimensions: [ProjectDemonstrationDimension]? = nil
 }
 
 /// The version a demonstration is staged on, and what its scripted aspects
@@ -180,9 +230,14 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// scripted aspect the first step leaves unset starts neutral (fitted
     /// isometric camera, no section, the version's pose, every part shown,
     /// nothing highlighted), unset timing takes its default, and highlighted
-    /// parts are taken out of the hidden ones. `solve` completes a requested
-    /// pose, given the driving joint, as `AssemblyMotion.solve` does.
-    /// Unknown part IDs are left out.
+    /// and dimensioned parts are taken out of the hidden ones. `solve`
+    /// completes a requested pose, given the driving joint, as
+    /// `AssemblyMotion.solve` does. Unknown part IDs are left out.
+    ///
+    /// Scripted dimensions resolve to empty lists: the caller measures the
+    /// requests `dimensionRequests` carries to each step at the step's pose.
+    /// A dimension between two parts of a design with joints holds the pose
+    /// it is measured at, so it scripts the pose.
     static func resolve(title: String, steps specs: [ProjectDemonstrationStepSpec], version: ProjectDemonstrationVersion,
                         solve: ([String: Double], String?) throws -> [String: Double]) throws -> ProjectDemonstration {
         var aspects = Set<ProjectDemonstrationAspect>()
@@ -192,6 +247,10 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             if spec.jointPositions != nil { aspects.insert(.pose) }
             if spec.setsVisibility { aspects.insert(.visibility) }
             if spec.highlight != nil { aspects.insert(.highlight) }
+            if let dimensions = spec.dimensions {
+                aspects.insert(.dimensions)
+                if !version.jointPositions.isEmpty, dimensions.contains(where: \.spansParts) { aspects.insert(.pose) }
+            }
             guard spec.hide == nil || spec.showOnly == nil else {
                 throw LADError.message("A demonstration step can hide parts or show only some parts, not both.")
             }
@@ -203,6 +262,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         var positions = version.jointPositions
         var hidden = [String](), ghosted = [String]()
         var highlight = [ProjectDemonstrationHighlightGroup]()
+        var dimensioned = Set<String>()
         var steps = [ProjectDemonstrationStep]()
         for spec in specs {
             if let value = spec.camera { camera = value }
@@ -221,7 +281,10 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             }
             if let ids = spec.ghost { ghosted = ProjectDemonstrationTargets.parts(ids, in: version.parts) }
             if let groups = spec.highlight { highlight = groups }
-            let highlighted = highlight.reduce(into: Set<String>()) { $0.formUnion($1.partIDs) }
+            if let dimensions = spec.dimensions {
+                dimensioned = Set(dimensions.flatMap { [$0.from.partID, $0.to.partID] }.compactMap { $0 })
+            }
+            let highlighted = highlight.reduce(into: dimensioned) { $0.formUnion($1.partIDs) }
             let caption = spec.caption.flatMap { $0.isEmpty ? nil : $0 }
             steps.append(ProjectDemonstrationStep(
                 caption: caption,
@@ -232,12 +295,22 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 jointPositions: aspects.contains(.pose) ? positions : nil,
                 hiddenPartIDs: aspects.contains(.visibility) ? hidden.filter { !highlighted.contains($0) } : nil,
                 ghostedPartIDs: aspects.contains(.visibility) ? ghosted : nil,
-                highlight: aspects.contains(.highlight) ? highlight : nil))
+                highlight: aspects.contains(.highlight) ? highlight : nil,
+                dimensions: aspects.contains(.dimensions) ? [] : nil))
         }
         let demonstration = ProjectDemonstration(title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                                                  revisionID: version.revisionID, scriptedAspects: aspects.sorted(), steps: steps)
         try demonstration.validate()
         return demonstration
+    }
+
+    /// The dimensions each step shows, carried forward from the step that last set them.
+    static func dimensionRequests(_ specs: [ProjectDemonstrationStepSpec]) -> [[ProjectDemonstrationDimension.Request]] {
+        var carried = [ProjectDemonstrationDimension.Request]()
+        return specs.map { spec in
+            if let dimensions = spec.dimensions { carried = dimensions }
+            return carried
+        }
     }
 
     /// Staging limits. Saved demonstrations are trusted and never validated again.
@@ -270,6 +343,17 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                       !group.parts.isEmpty || !group.features.isEmpty else {
                     throw LADError.message("Step \(number) has an empty highlight or a label longer than \(ProjectDemonstrationHighlightGroup.maximumLabelLength) characters.")
                 }
+            }
+            func end(_ end: ProjectDemonstrationDimension.End) -> Bool {
+                (end.part == nil) != (end.feature == nil) && end.point.count == 3 &&
+                    end.point.allSatisfy { $0.isFinite && abs($0) <= CADAgentCamera.maximumCoordinate }
+            }
+            guard (step.dimensions ?? []).count <= ProjectDemonstrationDimension.maximumPerStep,
+                  (step.dimensions ?? []).allSatisfy({ dimension in
+                      dimension.label.map { text($0, maximum: ProjectDemonstrationHighlightGroup.maximumLabelLength) } ?? true &&
+                          end(dimension.from) && end(dimension.to) && dimension.value.isFinite && dimension.value >= 0
+                  }) else {
+                throw LADError.message("Step \(number) has more than \(ProjectDemonstrationDimension.maximumPerStep) dimensions, an unmeasured one or a label longer than \(ProjectDemonstrationHighlightGroup.maximumLabelLength) characters.")
             }
         }
     }
@@ -316,8 +400,13 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         let progress = step.transition > 0 ? min(max((time - start) / step.transition, 0), 1) : 1
         let eased = progress * progress * (3 - 2 * progress)
         let previous = index > 0 ? steps[index - 1] : nil
+        // A dimension holds only at the pose it was measured at: on the way to
+        // a step, only those the previous step showed unchanged stay.
+        let dimensions = (step.dimensions ?? []).filter { dimension in
+            progress >= 1 || (previous?.dimensions ?? []).contains(dimension)
+        }
         var frame = ProjectDemonstrationFrame(step: index, stepProgress: stepProgress, transitionProgress: progress,
-                                              caption: step.caption, highlight: step.highlight ?? [])
+                                              caption: step.caption, highlight: step.highlight ?? [], dimensions: dimensions)
         frame.hiddenPartIDs = step.hiddenPartIDs
         frame.ghostedPartIDs = step.ghostedPartIDs
         if let camera = step.camera {
@@ -432,6 +521,7 @@ struct ProjectDemonstrationFrame: Sendable, Equatable {
     var hiddenPartIDs: [String]? = nil
     var ghostedPartIDs: [String]? = nil
     var highlight: [ProjectDemonstrationHighlightGroup]
+    var dimensions: [ProjectDemonstrationDimension] = []
 }
 
 /// Finds a demonstration's parts in a version's current hierarchy, whose

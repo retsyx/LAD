@@ -93,7 +93,8 @@ struct ProjectRequestViewport: Codable, Sendable, Equatable {
 
 /// A demonstration on screen when a request was made. The request view's
 /// camera, section, pose and hidden parts are the displayed ones; the agent
-/// highlight and ghosted parts are kept here, apart from the user's selection.
+/// highlight, ghosted parts and dimensions are kept here, apart from the
+/// user's selection.
 struct ProjectRequestDemonstration: Codable, Sendable, Equatable {
     /// The assistant response whose demonstration was shown.
     var responseMessageID: UUID
@@ -101,6 +102,7 @@ struct ProjectRequestDemonstration: Codable, Sendable, Equatable {
     var step: Int
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
     var ghostedPartIDs: [String]? = nil
+    var dimensions: [ProjectDemonstrationDimension]? = nil
 }
 
 /// What the user saw and selected when making a request: the displayed
@@ -287,6 +289,14 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
                     path(feature.partPath) && anchor(feature.anchor)
             }
             let groups = demonstration.highlight ?? []
+            func end(_ end: ProjectDemonstrationDimension.End) -> Bool {
+                (end.part.map(target) ?? true) && (end.feature.map(target) ?? true) && (end.part == nil) != (end.feature == nil)
+                    && vector(end.point)
+            }
+            let dimensions = demonstration.dimensions ?? []
+            guard dimensions.count <= ProjectDemonstrationDimension.maximumPerStep,
+                  dimensions.allSatisfy({ $0.value.isFinite && $0.value >= 0 && ($0.label.map { text($0, maximum: 256) } ?? true)
+                      && end($0.from) && end($0.to) }) else { throw invalid() }
             guard (0..<ProjectDemonstration.maximumSteps).contains(demonstration.step),
                   groups.count <= Self.maximumParts,
                   groups.reduce(0, { $0 + $1.parts.count + $1.features.count }) <= Self.maximumParts + Self.maximumFeatures,

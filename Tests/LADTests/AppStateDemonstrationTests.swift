@@ -110,6 +110,34 @@ final class AppStateDemonstrationTests: XCTestCase {
     }
 
     @MainActor
+    func testDimensionsShowOverTheUsersViewAndAreRecordedWithARequest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.hiddenSolids = [0]
+        let base = ProjectSelectedPart(partID: "base", name: "Base", path: ["Base"], solidIndex: 0)
+        let loose = ProjectSelectedPart(partID: "loose", name: "Loose", path: ["Loose"], solidIndex: 2)
+        let dimension = ProjectDemonstrationDimension(label: "Gap", from: .init(part: base, point: [0.2, 0.1, 0.1]),
+                                                      to: .init(part: loose, point: [0, 0.1, 0.1]), value: 0.4)
+        let response = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.responseID })
+        state.messages[response].demonstration = ProjectDemonstration(title: "The gap", revisionID: fixture.revisionID,
+            scriptedAspects: [.dimensions], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, dimensions: [dimension])])
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
+        XCTAssertEqual(state.viewportAgentHighlight.dimensions, [CADAgentHighlight.Dimension(text: "Gap 0.4 mm",
+            fromSolid: 0, from: SIMD3(0.2, 0.1, 0.1), toSolid: 2, to: SIMD3(0, 0.1, 0.1))])
+        XCTAssertEqual(state.viewportDemonstrationHiddenSolids, [], "A dimensioned part is shown, the user's other choices kept.")
+        XCTAssertEqual(state.demonstrationScriptedAspects, [.dimensions])
+        XCTAssertNil(state.scriptedHiddenSolids, "Dimensions leave the parts list to the user.")
+        let view = try XCTUnwrap(state.capturedRequestView())
+        XCTAssertEqual(view.demonstration?.dimensions, [dimension])
+        XCTAssertNoThrow(try view.validate())
+        state.stopDemonstration()
+        XCTAssertTrue(state.viewportAgentHighlight.dimensions.isEmpty)
+        XCTAssertEqual(state.hiddenSolids, [0])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testKeepingTheViewAdoptsTheShownPose() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
