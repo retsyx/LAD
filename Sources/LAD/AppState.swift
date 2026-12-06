@@ -19,6 +19,8 @@ final class AppState {
     var selectedRevisionID: UUID? {
         didSet {
             if selectedRevisionID != oldValue {
+                // A demonstration ends when its version leaves the viewport.
+                if let shown = demonstrationDisplay, shown.demonstration.revisionID != selectedRevisionID { stopDemonstration() }
                 cancelAssemblyGrab()
                 endPartColorEdit()
                 if pendingRequestSelection?.revisionID != selectedRevisionID { pendingRequestSelection = nil }
@@ -46,6 +48,7 @@ final class AppState {
             loadAssemblyPose()
             preparePrintView()
             selectedFeatures = []
+            refreshDemonstrationGeometry()
             refreshMeasurements()
             scheduleProjectThumbnail()
         }
@@ -117,6 +120,7 @@ final class AppState {
     var printVersionView = false {
         didSet {
             guard printVersionView != oldValue else { return }
+            if printVersionView { stopDemonstration() }
             if !printVersionView, pendingRequestSelection?.printVersion == true { pendingRequestSelection = nil }
             printViewChanged(layoutChanged: false); autosave()
         }
@@ -127,7 +131,10 @@ final class AppState {
     /// the plate is not packed again.
     var printLayoutView = false {
         didSet {
-            if printLayoutView != oldValue { printViewChanged(layoutChanged: true); autosave() }
+            if printLayoutView != oldValue {
+                if printLayoutView { stopDemonstration() }
+                printViewChanged(layoutChanged: true); autosave()
+            }
         }
     }
     /// Either 3D printing view replaces the posed design display.
@@ -202,6 +209,15 @@ final class AppState {
     /// being prepared, it remains the previously displayed geometry.
     @ObservationIgnored private var selectedFeaturesGeometry: FeatureSelectionGeometry?
     private(set) var measurementReport: CADMeasurementReport?
+    /// The demonstration shown in the viewport, if any: a session-only
+    /// display layer over the user's own state (see `showDemonstration`).
+    private(set) var demonstrationDisplay: ProjectDemonstrationDisplay?
+    @ObservationIgnored private var demonstrationEntry = ProjectDemonstrationEntry()
+    /// The latest frame pose awaiting its solution, the one last requested,
+    /// and the solver draining them.
+    @ObservationIgnored private var demonstrationPoseRequest: [String: Double]?
+    @ObservationIgnored private var demonstrationPoseRequested: [String: Double]?
+    @ObservationIgnored private var demonstrationPoseTask: Task<Void, Never>?
     private(set) var assemblyPose: AssemblyPose?
     private(set) var isSolvingAssembly = false
     private(set) var assemblyMotionError: String?
@@ -520,6 +536,7 @@ final class AppState {
     var canExport: Bool { mesh != nil && builtRevisionID == selectedRevisionID && !isWorking && !isSolvingAssembly }
     var canManipulateAssembly: Bool {
         !workBlocksAssemblyGrab && !showsPrintView && builtRevisionID == selectedRevisionID && mesh?.assemblyMotion != nil
+            && demonstrationDisplay?.demonstration.scripts(.pose) != true
     }
     /// A design request leaves the displayed design free to move until it
     /// presents the next design, whose new geometry ends any grab. All other
@@ -1936,6 +1953,177 @@ final class AppState {
         }
     }
 
+    // MARK: Demonstrations
+
+    /// The demonstration saved with an assistant response.
+    func demonstration(forResponse messageID: UUID) -> ProjectDemonstration? {
+        messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstration
+    }
+
+    /// Whether `showDemonstration` can show the response's demonstration now:
+    /// its version's design, not a 3D printing view, is in the viewport.
+    func canShowDemonstration(responseMessageID: UUID) -> Bool {
+        guard let demonstration = demonstration(forResponse: responseMessageID) else { return false }
+        return !demonstration.steps.isEmpty && displaysDesign(of: demonstration.revisionID)
+    }
+
+    private func displaysDesign(of revisionID: UUID) -> Bool {
+        selectedRevisionID == revisionID && builtRevisionID == revisionID && mesh != nil && !showsPrintView
+    }
+
+    /// Shows a response's demonstration at `time` seconds into its timeline,
+    /// replacing any shown one. The viewport takes the scripted aspects from
+    /// it and keeps everything else the user's; the user's selection, hidden
+    /// parts, pose, section, colors and saved design never change, and no
+    /// autosave, thumbnail or undo entry results. The first step eases in
+    /// from the user's current camera, section and pose. Returns false when
+    /// the demonstration's version is not displayed; switch to it first, as
+    /// a request's version chip does. The demonstration ends by itself when
+    /// its version leaves the viewport: another version, a 3D printing view,
+    /// or a closed design.
+    @discardableResult
+    func showDemonstration(responseMessageID: UUID, at time: Double = 0) -> Bool {
+        guard canShowDemonstration(responseMessageID: responseMessageID),
+              let demonstration = demonstration(forResponse: responseMessageID) else { return false }
+        if demonstrationDisplay != nil { endDemonstration() }
+        demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.userCameraRig,
+            section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
+            jointPositions: assemblyPose?.positions ?? [:])
+        let start = Self.demonstrationTime(time, in: demonstration)
+        demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, demonstration: demonstration,
+            time: start, frame: demonstration.frame(at: start, entry: demonstrationEntry, bounds: mesh?.bounds))
+        refreshDemonstrationFrame(remapping: true)
+        return true
+    }
+
+    /// Moves the shown demonstration to `time` seconds, held within its timeline.
+    func setDemonstrationTime(_ time: Double) {
+        guard let display = demonstrationDisplay else { return }
+        let clamped = Self.demonstrationTime(time, in: display.demonstration)
+        guard clamped != display.time else { return }
+        demonstrationDisplay?.time = clamped
+        refreshDemonstrationFrame(remapping: false)
+    }
+
+    /// Ends the shown demonstration. The viewport returns to the user's own
+    /// state, moving back to the camera and section it held. Keeping the view
+    /// instead makes the shown camera, section and pose the user's: the pose
+    /// is recorded in the version like any pose change, and the caller turns
+    /// Section View on or off to match the kept cut.
+    func stopDemonstration(keepingView: Bool = false) {
+        guard let display = demonstrationDisplay else { return }
+        if keepingView {
+            if display.demonstration.scripts(.camera) || display.demonstration.scripts(.section) {
+                viewportView?.adoptDemonstrationView()
+            }
+            if let positions = display.frame.jointPositions, !workBlocksAssemblyGrab, mesh?.assemblyMotion != nil,
+               let revisionID = selectedRevisionID {
+                if let pose = display.pose, display.poseRequest == positions {
+                    assemblyMotionTask?.cancel(); assemblyMotionTask = nil
+                    assemblyMotionToken = UUID(); isSolvingAssembly = false
+                    acceptAssemblyPose(pose, revisionID: revisionID)
+                } else {
+                    requestAssemblyPose(positions: positions, driving: nil)
+                }
+            }
+        }
+        endDemonstration()
+    }
+
+    private func endDemonstration() {
+        demonstrationPoseTask?.cancel(); demonstrationPoseTask = nil
+        demonstrationPoseRequest = nil; demonstrationPoseRequested = nil
+        let posed = demonstrationDisplay?.pose != nil
+        demonstrationDisplay = nil
+        demonstrationEntry = ProjectDemonstrationEntry()
+        if posed { refreshMeasurements() }
+    }
+
+    private static func demonstrationTime(_ time: Double, in demonstration: ProjectDemonstration) -> Double {
+        time.isFinite ? min(max(time, 0), demonstration.duration) : 0
+    }
+
+    /// A rebuilt display of the same version maps the demonstration's parts
+    /// and features again; no displayed design ends it.
+    private func refreshDemonstrationGeometry() {
+        guard demonstrationDisplay != nil else { return }
+        guard mesh != nil else { stopDemonstration(); return }
+        demonstrationPoseRequested = nil
+        demonstrationDisplay?.pose = nil
+        refreshDemonstrationFrame(remapping: true)
+    }
+
+    /// Evaluates the frame at the shown time and maps what changed onto the
+    /// displayed geometry's solids.
+    private func refreshDemonstrationFrame(remapping: Bool) {
+        guard var display = demonstrationDisplay else { return }
+        let previous = display.frame
+        let frame = display.demonstration.frame(at: display.time, entry: demonstrationEntry, bounds: mesh?.bounds)
+        display.frame = frame
+        let nodes = partTree
+        if remapping || frame.hiddenPartIDs != previous.hiddenPartIDs {
+            display.hiddenSolids = frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes) }
+        }
+        if remapping || frame.ghostedPartIDs != previous.ghostedPartIDs {
+            display.ghostedSolids = ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes)
+        }
+        if remapping || frame.highlight != previous.highlight {
+            display.highlight = ProjectDemonstrationTargets.highlight(frame.highlight, nodes: nodes, topology: mesh?.topology,
+                                                                      solidCount: mesh?.solids ?? 0)
+        }
+        demonstrationDisplay = display
+        if let positions = frame.jointPositions { requestDemonstrationPose(positions) }
+    }
+
+    /// Solves frame poses off the main actor, latest first, without touching
+    /// the user's pose.
+    private func requestDemonstrationPose(_ positions: [String: Double]) {
+        guard positions != demonstrationPoseRequested, mesh?.assemblyMotion != nil else { return }
+        demonstrationPoseRequested = positions
+        demonstrationPoseRequest = positions
+        guard demonstrationPoseTask == nil else { return }
+        demonstrationPoseTask = Task { [weak self] in
+            while let self, !Task.isCancelled, let positions = self.demonstrationPoseRequest, self.demonstrationDisplay != nil,
+                  let preview = self.mesh, let motion = preview.assemblyMotion {
+                self.demonstrationPoseRequest = nil
+                let parts = preview.parts ?? self.partTree
+                let calculation = Task.detached(priority: .userInitiated) { try motion.solve(parts: parts, positions: positions) }
+                let pose = try? await withTaskCancellationHandler { try await calculation.value } onCancel: { calculation.cancel() }
+                guard !Task.isCancelled else { return }
+                guard let pose, self.demonstrationDisplay != nil, self.mesh?.stepPath == preview.stepPath else { continue }
+                self.demonstrationDisplay?.pose = pose
+                self.demonstrationDisplay?.poseRequest = positions
+                self.refreshMeasurements()
+            }
+            if !Task.isCancelled { self?.demonstrationPoseTask = nil }
+        }
+    }
+
+    /// The solids the viewport hides: a demonstration's in place of the
+    /// user's while it scripts visibility, never a highlighted part. Nil
+    /// while no demonstration shows.
+    var viewportDemonstrationHiddenSolids: Set<Int>? {
+        guard let display = demonstrationDisplay else { return nil }
+        return (display.hiddenSolids ?? hiddenSolids).subtracting(display.highlight.shownSolids)
+    }
+
+    var viewportGhostedSolids: Set<Int> { demonstrationDisplay?.ghostedSolids ?? [] }
+    var viewportAgentHighlight: CADAgentHighlight { demonstrationDisplay?.highlight ?? CADAgentHighlight() }
+
+    /// Placements the viewport shows: a demonstration's solved pose while it
+    /// scripts the pose, otherwise the user's.
+    var viewportSolidTransforms: [Int: [Double]] {
+        demonstrationDisplay?.pose?.solidTransforms ?? displayedSolidTransforms
+    }
+
+    /// The camera and section a shown demonstration scripts.
+    var viewportDemonstrationView: CADViewportDemonstrationView? {
+        guard let display = demonstrationDisplay else { return nil }
+        let scriptsSection = display.demonstration.scripts(.section)
+        return CADViewportDemonstrationView(camera: display.frame.camera, scriptsSection: scriptsSection,
+                                            section: scriptsSection ? display.frame.section?.plane : nil)
+    }
+
     private static func printKey(_ preview: PreviewMesh) -> String { preview.brepPath ?? preview.stepPath }
 
     /// A final program that reads `lad.print` must also build a valid 3D
@@ -2150,7 +2338,8 @@ final class AppState {
         measurementError = nil
         guard let preview = displayedMesh, hasMeasurementSelection else { measurementReport = nil; return }
         let features = selectedFeatures, solids = selectedSolids
-        let transforms = displayedSolidTransforms
+        // Measure what the viewport shows, a demonstration's pose included.
+        let transforms = viewportSolidTransforms
         let key = MeasurementKey(previewPath: preview.stepPath, brepPath: preview.brepPath, features: features, solids: solids.sorted(),
                                  transforms: AssemblySolidTransform.records(transforms))
         let densities = solidDensities

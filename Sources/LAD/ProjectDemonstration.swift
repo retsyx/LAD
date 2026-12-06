@@ -473,3 +473,27 @@ enum ProjectDemonstrationTargets {
         return owned.count == 1 ? owned[0] : nil
     }
 }
+
+/// A demonstration on screen, as `AppState.showDemonstration` shows it.
+/// Session-only: never saved, never restored on reopen.
+struct ProjectDemonstrationDisplay: Equatable {
+    /// Distinguishes one showing from the next, even of the same demonstration.
+    let id = UUID()
+    let responseMessageID: UUID
+    let demonstration: ProjectDemonstration
+    /// Seconds into the timeline, within 0...duration.
+    var time: Double
+    var frame: ProjectDemonstrationFrame
+    /// The frame in the displayed geometry's solids: hidden while visibility
+    /// is scripted (nil otherwise), ghosted, and highlighted.
+    var hiddenSolids: Set<Int>? = nil
+    var ghostedSolids: Set<Int> = []
+    var highlight = CADAgentHighlight()
+    /// The latest solved frame pose while the pose is scripted, and the
+    /// positions it solved; the viewport keeps the previous pose meanwhile.
+    var pose: AssemblyPose? = nil
+    var poseRequest: [String: Double]? = nil
+
+    /// Whether the timeline has reached its end, holding the last frame.
+    var isAtEnd: Bool { time >= demonstration.duration }
+}

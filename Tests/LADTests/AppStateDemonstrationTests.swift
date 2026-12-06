@@ -1,0 +1,302 @@
+import AppKit
+import XCTest
+@testable import LAD
+
+/// A shown demonstration is a display layer: the viewport takes its scripted
+/// aspects while the user's own state, saved design, autosaves, thumbnails
+/// and undo log stay untouched, and stopping gives the view back.
+final class AppStateDemonstrationTests: XCTestCase {
+    private let camera = ProjectDemonstrationCamera(target: [0.1, 0.1, 0.1], yaw: -2, elevation: 0.3, distance: 4)
+    private let lidFace = CADFeatureID(kind: .face, solidIndex: 2, localIndex: 0)
+
+    @MainActor
+    func testShowingAndStoppingNeverChangeTheUsersState() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.selectedSolids = [0]
+        state.hiddenSolids = [1]
+        state.selectFeatures([lidFace])
+        XCTAssertEqual(state.selectedFeatures, [lidFace])
+        try await waitUntilSaved(state)
+        let saves = state.startedSaves, thumbnails = state.projectThumbnailWork.scheduledRenders
+        let revisions = try ProjectArchive.split(LADProject(messages: [], revisions: state.revisions, selectedRevisionID: nil)).metadata
+        let pose = state.assemblyPose, transforms = state.displayedSolidTransforms
+
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID, at: 1.5))
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 0)
+        XCTAssertEqual(state.viewportDemonstrationHiddenSolids, [2],
+                       "The scripted visibility replaces the user's, and the highlighted part is never hidden.")
+        XCTAssertEqual(state.viewportAgentHighlight.solids, [1])
+        XCTAssertEqual(state.viewportAgentHighlight.groups.map(\.label), ["A"])
+        XCTAssertEqual(state.viewportDemonstrationView, CADViewportDemonstrationView(camera: camera, scriptsSection: true))
+        XCTAssertEqual(state.viewportSolidTransforms, transforms, "The first step leaves the pose at the user's.")
+        XCTAssertFalse(state.canManipulateAssembly, "Parts are not grabbed while a demonstration scripts the pose.")
+
+        state.setDemonstrationTime(3)
+        XCTAssertEqual(state.demonstrationDisplay?.frame.step, 1)
+        XCTAssertEqual(state.viewportGhostedSolids, [0])
+        let sliding = try XCTUnwrap(state.viewportDemonstrationView?.section)
+        XCTAssertEqual(sliding.normal, SIMD3(0, 1, 0))
+        XCTAssertGreaterThan(sliding.origin.y, 0.4, "The cut slides in from outside the design.")
+        try await waitUntil { state.demonstrationDisplay?.pose != nil }
+        let shownSlide = try XCTUnwrap(state.demonstrationDisplay?.frame.jointPositions?["slide"])
+        XCTAssertGreaterThan(shownSlide, 0)
+        XCTAssertLessThan(shownSlide, 3)
+        XCTAssertEqual(state.demonstrationDisplay?.pose?.positions["slide"] ?? .nan, shownSlide, accuracy: 1e-9)
+        XCTAssertNotEqual(state.viewportSolidTransforms, transforms, "The viewport shows the frame's pose.")
+        state.setDemonstrationTime(100)
+        XCTAssertEqual(state.demonstrationDisplay?.time, fixture.demonstration.duration)
+        XCTAssertEqual(state.demonstrationDisplay?.isAtEnd, true)
+        XCTAssertEqual(state.viewportDemonstrationView?.section, fixture.section.plane)
+
+        func assertUserStateUnchanged(_ moment: String) {
+            XCTAssertEqual(state.selectedSolids, [0], moment)
+            XCTAssertEqual(state.selectedFeatures, [lidFace], moment)
+            XCTAssertEqual(state.hiddenSolids, [1], moment)
+            XCTAssertEqual(state.assemblyPose, pose, moment)
+            XCTAssertEqual(state.displayedSolidTransforms, transforms, moment)
+            XCTAssertEqual(try? ProjectArchive.split(LADProject(messages: [], revisions: state.revisions, selectedRevisionID: nil)).metadata,
+                           revisions, moment)
+            XCTAssertFalse(state.hasUnsavedChanges, moment)
+        }
+        assertUserStateUnchanged("While shown")
+        state.stopDemonstration()
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertNil(state.viewportDemonstrationHiddenSolids)
+        XCTAssertNil(state.viewportDemonstrationView)
+        XCTAssertTrue(state.viewportAgentHighlight.isEmpty)
+        XCTAssertTrue(state.viewportGhostedSolids.isEmpty)
+        XCTAssertEqual(state.viewportSolidTransforms, transforms)
+        XCTAssertTrue(state.canManipulateAssembly)
+        assertUserStateUnchanged("After stopping")
+        // Outlast the autosave debounce.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(state.startedSaves, saves, "A demonstration must never autosave.")
+        XCTAssertEqual(state.projectThumbnailWork.scheduledRenders, thumbnails, "A demonstration must never render a thumbnail.")
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testADemonstrationShowsOnlyWithItsVersionAndEndsWhenItLeaves() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        XCTAssertFalse(state.showDemonstration(responseMessageID: UUID()))
+        XCTAssertFalse(state.showDemonstration(responseMessageID: fixture.requestID), "Only responses carry demonstrations.")
+        let other = ProjectRevision(model: fixture.model, preview: fixture.preview, parts: fixture.parts)
+        state.revisions.append(other)
+        state.selectRevision(other.id)
+        XCTAssertFalse(state.canShowDemonstration(responseMessageID: fixture.responseID))
+        XCTAssertFalse(state.showDemonstration(responseMessageID: fixture.responseID),
+                       "Another version must be switched to first.")
+        state.selectRevision(fixture.revisionID)
+        XCTAssertTrue(state.canShowDemonstration(responseMessageID: fixture.responseID))
+
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
+        let first = try XCTUnwrap(state.demonstrationDisplay?.id)
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID, at: 2))
+        XCTAssertNotEqual(state.demonstrationDisplay?.id, first, "Showing again replaces the shown demonstration.")
+        state.selectRevision(other.id)
+        XCTAssertNil(state.demonstrationDisplay, "A version switch ends it.")
+
+        state.selectRevision(fixture.revisionID)
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
+        state.printLayoutView = true
+        XCTAssertNil(state.demonstrationDisplay, "A 3D printing view ends it.")
+        XCTAssertFalse(state.canShowDemonstration(responseMessageID: fixture.responseID))
+        state.printLayoutView = false
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testKeepingTheViewAdoptsTheShownPose() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID, at: 100))
+        try await waitUntil { state.demonstrationDisplay?.pose != nil }
+        XCTAssertNil(state.revisions[0].jointPositions)
+        state.stopDemonstration(keepingView: true)
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertEqual(state.assemblyPose?.positions["slide"], 3)
+        XCTAssertEqual(state.revisions[0].jointPositions, ["slide": 3], "A kept pose is the user's, recorded in the version.")
+        await state.prepareToQuit()
+    }
+
+    func testHighlightTargetsFollowPartsAcrossAReplay() {
+        let nodes = [PartNode(id: "base", name: "Base", solidIndices: [2]), PartNode(id: "lid", name: "Lid", solidIndices: [0]),
+                     PartNode(id: "pair", name: "Pair", solidIndices: [1, 3])]
+        let face = CADFace(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 4), type: "PLANE", area: 1, center: [0, 0, 0])
+        let topology = CADTopology(vertices: [], edges: [], faces: [face], parts: [])
+        let group = ProjectDemonstrationHighlightGroup(label: "A", parts: [
+            ProjectSelectedPart(partID: "base", name: "Base", path: ["Base"], solidIndex: 0),
+            ProjectSelectedPart(partID: "pair", name: "Pair", path: ["Pair"], solidIndex: 7),
+            ProjectSelectedPart(partID: "gone", name: "Gone", path: ["Gone"], solidIndex: 3)
+        ], features: [
+            ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: 1, localIndex: 4), partID: "lid", partName: "Lid",
+                                   partPath: ["Lid"], anchor: ProjectSelectionAnchor(geometryType: "PLANE")),
+            ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 4), partID: "lid", partName: "Lid",
+                                   partPath: ["Lid"], anchor: ProjectSelectionAnchor(geometryType: "CYLINDER"))
+        ])
+        let highlight = ProjectDemonstrationTargets.highlight([group], nodes: nodes, topology: topology, solidCount: 4)
+        XCTAssertEqual(highlight.groups.first?.solids, [2, 3],
+                       "Part IDs find reordered solids; a part that no longer exists keeps its recorded solid.")
+        XCTAssertEqual(highlight.groups.first?.features, [face.id],
+                       "A feature follows its part; one whose surface type changed is left out.")
+        XCTAssertEqual(highlight.shownSolids, [0, 2, 3])
+    }
+
+    // MARK: Viewport
+
+    @MainActor
+    func testViewHoldsTheUsersCameraAndSectionAndGivesThemBack() throws {
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let preview = plate()
+        let user = try XCTUnwrap(CADSectionPlane(point: SIMD3(0, 0, 0), normal: SIMD3(1, 0, 0), cameraRight: SIMD3(0, 1, 0)))
+        let scripted = try XCTUnwrap(CADSectionPlane(point: SIMD3(0, 0.5, 0), normal: SIMD3(0, 1, 0), cameraRight: SIMD3(1, 0, 0)))
+        func show(_ demonstration: CADViewportDemonstrationView?, section: Bool = true, command: ViewportCommand? = nil) {
+            view.update(mesh: preview, mode: .edges, grid: false, command: command, selectedSolids: [], hiddenSolids: [],
+                        demonstrationView: demonstration, sectionEnabled: section)
+        }
+        show(nil, command: ViewportCommand(.front))
+        view.configureAgentSection(user)
+        let userCamera = ProjectDemonstrationCamera(view.cameraRig)
+        let shown = ProjectDemonstrationCamera(target: [0.5, 0, 0], yaw: 0.4, elevation: 0.2, roll: 0.1, distance: 9)
+
+        show(CADViewportDemonstrationView(camera: shown, scriptsSection: true, section: scripted))
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), shown)
+        XCTAssertEqual(view.sectionPlane, scripted)
+        XCTAssertEqual(ProjectDemonstrationCamera(view.userCameraRig), userCamera)
+        XCTAssertEqual(view.userSectionPlane, user)
+        show(CADViewportDemonstrationView(camera: shown, scriptsSection: true, section: nil))
+        XCTAssertNil(view.sectionPlane, "A scripted section can show no cut.")
+        show(CADViewportDemonstrationView(camera: shown, scriptsSection: true, section: scripted))
+
+        show(nil)
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), userCamera, "Stopping gives back the user's camera.")
+        XCTAssertEqual(view.sectionPlane, user, "Stopping gives back the user's cut.")
+        show(nil, section: false)
+        show(nil)
+        XCTAssertEqual(view.sectionPlane, user, "A scripted cut never becomes the one Section View reopens.")
+
+        show(CADViewportDemonstrationView(camera: shown))
+        XCTAssertEqual(view.sectionPlane, user, "An unscripted section stays the user's.")
+        show(nil, section: false)
+        show(CADViewportDemonstrationView(camera: shown, scriptsSection: true, section: scripted), section: false)
+        XCTAssertEqual(view.sectionPlane, scripted, "A scripted cut shows without Section View.")
+        view.adoptDemonstrationView()
+        show(nil, section: false)
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), shown, "A kept view stays.")
+        XCTAssertNil(view.sectionPlane)
+        show(nil)
+        XCTAssertEqual(view.sectionPlane, scripted, "Section View opens the kept cut.")
+    }
+
+    @MainActor
+    func testDemonstrationVisibilityStaysOutOfTheUndoLog() throws {
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil; window.close() }
+        let manager = try XCTUnwrap(window.undoManager)
+        func show(_ hidden: Set<Int>?) {
+            view.update(mesh: plate(), mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        demonstrationHiddenSolids: hidden)
+            RunLoop.current.run(mode: .default, before: Date())
+        }
+        show(nil)
+        show([0])
+        XCTAssertEqual(view.agentCaptureMetadata["hiddenSolidIndices"] as? [Int], [0])
+        show(nil)
+        XCTAssertEqual(view.agentCaptureMetadata["hiddenSolidIndices"] as? [Int], [])
+        XCTAssertFalse(manager.canUndo, "A demonstration's visibility is not the user's change.")
+    }
+
+    // MARK: Support
+
+    @MainActor
+    private func waitUntilSaved(_ state: AppState) async throws {
+        try await waitUntil { !state.hasUnsavedChanges }
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(condition())
+    }
+
+    private func plate() -> PreviewMesh {
+        PreviewMesh(vertices: [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]], triangles: [[0, 1, 2], [0, 2, 3]], edges: [],
+                    bounds: [-2, -2, 0, 2, 2, 0.5], volume: 1, area: 16, solids: 1, faces: 1, buildSeconds: 0, threads: 1,
+                    stepPath: "/tmp/app-state-demonstration-plate.step", triangleSolids: [0, 0])
+    }
+
+    @MainActor
+    private final class Fixture {
+        let directory: URL
+        let state: AppState
+        let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]),
+                     PartNode(id: "arm", name: "Arm", solidIndices: [1]),
+                     PartNode(id: "loose", name: "Loose", solidIndices: [2])]
+        let model = ModelSpec(title: "Sliding assembly", summary: "A constrained slider", units: "mm", script: "result = None")
+        let section = ProjectRequestSection(CADSectionPlane(center: SIMD3(0, 0.4, 0.1), origin: SIMD3(0, 0.4, 0.1),
+                                                            normal: SIMD3(0, 1, 0), horizontal: SIMD3(1, 0, 0))!)
+        let preview: PreviewMesh
+        let revisionID: UUID
+        let requestID = UUID(), responseID = UUID()
+        let demonstration: ProjectDemonstration
+
+        init() throws {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppState-demonstration-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
+                             thumbnailRenderer: { _, _ in throw CancellationError() })
+            let motion = AssemblyMotion(grounded: ["base"], connectors: [
+                .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
+                .init(id: "b", part: "arm", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
+                    .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])])
+            let partFacts = (0..<3).map { index in CADPart(solidIndex: index, area: 0.24, volume: 0.008,
+                bounds: [0, 0, 0, 0.2, 0.2, 0.2], centroid: [0.1, 0.1, 0.1]) }
+            let face = CADFace(id: CADFeatureID(kind: .face, solidIndex: 2, localIndex: 0), type: "PLANE", area: 0.04,
+                               center: [0.1, 0.6, 0.2], normal: [0, 0, 1])
+            var mesh = PreviewMesh(vertices: [[0, 0, 0], [0.2, 0, 0], [0, 0.2, 0]], triangles: [[0, 1, 2], [0, 1, 2], [0, 1, 2]],
+                edges: [], bounds: [-0.6, 0, 0, 0.6, 0.8, 0.2], volume: 0.024, area: 0.72, solids: 3, faces: 3,
+                buildSeconds: 0, threads: 1, stepPath: directory.appendingPathComponent("model.step").path,
+                triangleSolids: [0, 1, 2], edgeSolids: [], parts: parts,
+                topology: CADTopology(vertices: [], edges: [], faces: [face], parts: partFacts))
+            mesh.assemblyMotion = motion
+            mesh.assemblyPose = try motion.solve(parts: parts)
+            preview = mesh
+            state.newProjectWithSubmittedRequest()
+            let revision = ProjectRevision(model: model, preview: mesh, parts: parts)
+            revisionID = revision.id
+            state.revisions = [revision]
+            state.selectedRevisionID = revision.id
+            XCTAssertTrue(state.loadStoredRevision())
+
+            let version = ProjectDemonstrationVersion(revisionID: revision.id, parts: parts,
+                camera: try XCTUnwrap(ProjectDemonstrationCamera.fittedIsometric(bounds: mesh.bounds)), jointPositions: ["slide": 0])
+            let arm = ProjectSelectedPart(partID: "arm", name: "Arm", path: ["Arm"], solidIndex: 1)
+            demonstration = try ProjectDemonstration.resolve(title: "How the arm slides", steps: [
+                ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCamera(target: [0.1, 0.1, 0.1], yaw: -2, elevation: 0.3,
+                                                                                 distance: 4),
+                                             hide: ["loose", "arm"], highlight: [ProjectDemonstrationHighlightGroup(label: "A", parts: [arm])],
+                                             caption: "The arm.", transition: 1, hold: 1),
+                ProjectDemonstrationStepSpec(section: .plane(section), jointPositions: ["slide": 3], ghost: ["base"],
+                                             transition: 2, hold: 1)
+            ], version: version) { positions, driving in try motion.solve(parts: mesh.parts ?? [], positions: positions,
+                                                                          driving: driving).positions }
+            state.messages += [ChatMessage(id: requestID, role: "user", content: "How does it move?"),
+                               ChatMessage(id: responseID, role: "assistant", content: "It slides.", phase: "response",
+                                           demonstration: demonstration)]
+        }
+
+        func cleanUp() {
+            state.cancel()
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+}

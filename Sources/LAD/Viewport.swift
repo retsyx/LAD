@@ -87,6 +87,11 @@ struct CADViewport: NSViewRepresentable {
     var agentHighlight = CADAgentHighlight()
     /// Solids drawn temporarily translucent, whatever their color.
     var ghostedSolids: Set<Int> = []
+    /// Solids a demonstration hides in place of `hiddenSolids`, which alone
+    /// enter the visibility undo log.
+    var demonstrationHiddenSolids: Set<Int>? = nil
+    /// The camera and section a demonstration shows in place of the user's.
+    var demonstrationView: CADViewportDemonstrationView? = nil
     var solidTransforms: [Int: [Double]] = [:]
     /// Replacing the mesh under the same key keeps the camera.
     var cameraKey: String? = nil
@@ -139,9 +144,24 @@ struct CADViewport: NSViewRepresentable {
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
                     selectedFeatures: selectedFeatures, agentHighlight: agentHighlight, ghostedSolids: ghostedSolids,
+                    demonstrationHiddenSolids: demonstrationHiddenSolids, demonstrationView: demonstrationView,
                     solidTransforms: solidTransforms, cameraKey: cameraKey, sectionEnabled: sectionEnabled)
         onViewReady?(view)
     }
+}
+
+/// The camera and section a demonstration scripts. While one is shown the
+/// view holds the user's own camera and section, and restores them when it
+/// ends (the camera with the short transition, honoring Reduce Motion),
+/// unless `CADSceneView.adoptDemonstrationView()` made the shown ones the
+/// user's. Neither the section manipulator nor the user's Section View
+/// toggle applies while the section is scripted.
+struct CADViewportDemonstrationView: Equatable {
+    /// Nil leaves the camera to the user.
+    var camera: ProjectDemonstrationCamera? = nil
+    /// Whether the section is scripted; `section` is then the cut shown, nil for none.
+    var scriptsSection = false
+    var section: CADSectionPlane? = nil
 }
 
 final class CADSceneView: NSView {
@@ -239,6 +259,13 @@ final class CADSceneView: NSView {
     private var selectedFeatures = [CADFeatureID]()
     private var agentHighlight = CADAgentHighlight()
     private var ghostedSolids = Set<Int>()
+    private var demonstrationView: CADViewportDemonstrationView?
+    /// The user's camera while a demonstration's camera is shown.
+    private var heldCameraRig: CameraRig?
+    private var shownDemonstrationCamera: ProjectDemonstrationCamera?
+    /// Whether a demonstration's section is shown, and the user's cut meanwhile.
+    private var holdsSection = false
+    private var heldSectionPlane: CADSectionPlane?
     private var hoveredFeature: CADFeatureID?
     /// The part an Option-click would toggle, previewed while Option is held.
     private var hoveredSolid: Int?
@@ -372,6 +399,7 @@ final class CADSceneView: NSView {
         case command(ViewportCommand.Action)
         case orientation(yaw: Double, elevation: Double)
         case agent(name: String, camera: CADAgentCamera)
+        case demonstration(ProjectDemonstrationCamera)
     }
     private var pendingCamera: PendingCamera?
     private var framePublicationScheduled = false
@@ -630,23 +658,26 @@ final class CADSceneView: NSView {
                 selectedSolids: Set<Int>, hiddenSolids: Set<Int>, projection: ViewportProjectionMode = .perspective,
                 solidColors: [Int: PartColor] = [:], colorEditedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                 agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
+                demonstrationHiddenSolids: Set<Int>? = nil, demonstrationView: CADViewportDemonstrationView? = nil,
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
                 sectionEnabled: Bool = false) {
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
         let gridChanged = gridVisible != grid
         let meshChanged = mesh?.stepPath != loadedPath || mesh?.brepPath != loadedNativePath
-        let visibilityChanged = self.hiddenSolids != hiddenSolids
+        let shownHidden = demonstrationHiddenSolids ?? hiddenSolids
+        let visibilityChanged = self.hiddenSolids != shownHidden
         let modeChanged = self.mode != mode
         let sectionStyleChanged = (self.mode == .wireframe) != (mode == .wireframe)
         self.sectionEnabled = canSection && sectionEnabled
+        self.demonstrationView = demonstrationView
         if meshChanged { retainedSectionPlane = nil }
-        if meshChanged || !self.sectionEnabled { setSectionPlane(nil) }
+        updateDemonstrationSection(meshChanged: meshChanged)
         if meshChanged || projectionChanged {
             cancelAssemblyGrab()
             cancelCameraTransition()
         }
-        if let grab = assemblyGrab, hiddenSolids.contains(grab.solid) { cancelAssemblyGrab() }
+        if let grab = assemblyGrab, shownHidden.contains(grab.solid) { cancelAssemblyGrab() }
         rig.usesOrthographicProjection = orthographic
         // Selection and visibility belong to the project state, including when
         // a sidebar selection arrives before a newly installed mesh.
@@ -656,7 +687,7 @@ final class CADSceneView: NSView {
         var seenFeatures = Set<CADFeatureID>()
         self.selectedFeatures = selectedFeatures.filter { seenFeatures.insert($0).inserted }
         logVisibility(hiddenSolids, mesh: mesh)
-        self.hiddenSolids = hiddenSolids
+        self.hiddenSolids = shownHidden
         if visibilityChanged {
             projectedFeatures = nil
             hoveredFeature = nil
@@ -709,6 +740,7 @@ final class CADSceneView: NSView {
                 clearModel()
             }
         }
+        updateDemonstrationCamera(meshChanged: meshChanged)
         if pendingMesh != nil {
             if let command, command.id != lastCommand {
                 lastCommand = command.id
@@ -747,6 +779,10 @@ final class CADSceneView: NSView {
     }
 
     private func openSectionIfRequested() {
+        if holdsSection {
+            if hasModel { setSectionPlane(demonstrationView?.section, retaining: false) }
+            return
+        }
         guard sectionEnabled, hasModel, sectionPlane == nil else { return }
         let faces = selectedFeatures.filter { $0.kind == .face }
         let selectedPlane = faces.count == 1 ? sectionPlane(for: faces[0]) : nil
@@ -768,11 +804,85 @@ final class CADSceneView: NSView {
         setSectionPlane(plane)
     }
 
-    private func setSectionPlane(_ plane: CADSectionPlane?) {
+    /// Shows a scripted section in place of the user's, holding theirs, or
+    /// gives the user's back once the section is no longer scripted.
+    private func updateDemonstrationSection(meshChanged: Bool) {
+        if demonstrationView?.scriptsSection == true {
+            if !holdsSection {
+                holdsSection = true
+                heldSectionPlane = sectionPlane
+                sectionManipulator?.cancelInteraction()
+            }
+            if meshChanged { heldSectionPlane = nil }
+            // Another mesh needs its own caps, opened once it is installed.
+            setSectionPlane(meshChanged || !hasModel ? nil : demonstrationView?.section, retaining: false)
+            updateSectionManipulator()
+            return
+        }
+        if holdsSection {
+            holdsSection = false
+            let held = heldSectionPlane
+            heldSectionPlane = nil
+            setSectionPlane(sectionEnabled && !meshChanged ? held : nil, retaining: false)
+            updateSectionManipulator()
+        }
+        if meshChanged || !sectionEnabled { setSectionPlane(nil) }
+    }
+
+    /// Shows a scripted camera in place of the user's, holding theirs, or
+    /// moves back to the user's once the camera is no longer scripted.
+    private func updateDemonstrationCamera(meshChanged: Bool) {
+        if meshChanged { shownDemonstrationCamera = nil }
+        guard let camera = demonstrationView?.camera else {
+            shownDemonstrationCamera = nil
+            guard var held = heldCameraRig else { return }
+            heldCameraRig = nil
+            // Another mesh frames its own camera when it is installed.
+            guard !meshChanged else { return }
+            held.usesOrthographicProjection = rig.usesOrthographicProjection
+            held.adoptBounds(fittingBounds)
+            if pendingMesh != nil { rig = held } else { transitionCamera(to: held) }
+            return
+        }
+        // An unchanged scripted camera leaves the user's camera input in place.
+        guard camera != shownDemonstrationCamera else { return }
+        if heldCameraRig == nil { heldCameraRig = rig }
+        shownDemonstrationCamera = camera
+        if pendingMesh != nil { pendingCamera = .demonstration(camera); return }
+        showDemonstrationCamera(camera)
+    }
+
+    private func showDemonstrationCamera(_ camera: ProjectDemonstrationCamera) {
+        cancelCameraTransition()
+        zoomAnchor = nil
+        needsInitialFit = false
+        rig = camera.rig(on: rig)
+        applyCamera()
+    }
+
+    /// Makes the shown demonstration camera and section the user's own, so
+    /// they stay when the demonstration ends. The section stays shown while
+    /// Section View is on, and is the cut it opens next otherwise.
+    func adoptDemonstrationView() {
+        heldCameraRig = nil
+        shownDemonstrationCamera = nil
+        guard holdsSection else { return }
+        heldSectionPlane = sectionPlane
+        if let sectionPlane { retainedSectionPlane = sectionPlane }
+    }
+
+    /// The camera the user has: the one held while a demonstration shows its own.
+    var userCameraRig: CameraRig { heldCameraRig ?? rig }
+    /// The cut the user has: the one held while a demonstration scripts the section.
+    var userSectionPlane: CADSectionPlane? { holdsSection ? heldSectionPlane : sectionPlane }
+    /// The camera shown now, including a demonstration's.
+    var cameraRig: CameraRig { rig }
+
+    private func setSectionPlane(_ plane: CADSectionPlane?, retaining: Bool = true) {
         guard sectionPlane != plane else { return }
         let previous = sectionPlane
         sectionPlane = plane
-        if let plane { retainedSectionPlane = plane }
+        if retaining, let plane { retainedSectionPlane = plane }
         // Moving the hub within the plane keeps the cut and its cap.
         if let plane, let previous, plane.sharesCut(with: previous) {
             updateSectionManipulator()
@@ -851,7 +961,7 @@ final class CADSceneView: NSView {
     }
 
     private func updateSectionManipulator() {
-        guard sectionEnabled, let sectionPlane else {
+        guard sectionEnabled, !holdsSection, let sectionPlane else {
             sectionManipulator?.removeFromSuperview()
             sectionManipulator = nil
             return
@@ -1144,6 +1254,7 @@ final class CADSceneView: NSView {
                     destination.yaw = yaw; destination.elevation = elevation
                     self.fitOrientationCubeView(destination)
                 case .agent(let name, let camera): try self.configureAgentView(named: name, camera: camera)
+                case .demonstration(let camera): self.showDemonstrationCamera(camera)
                 case nil: break
                 }
                 self.prepareModelResources()
@@ -1813,6 +1924,15 @@ final class CADSceneView: NSView {
         var destination = destination
         destination.roll = 0
         destination.fit(bounds: fittingBounds, width: bounds.width, height: bounds.height)
+        transitionCamera(to: destination)
+    }
+
+    /// Moves the camera to `destination` with the short orientation
+    /// transition, or at once under Reduce Motion or while the window cannot
+    /// show the motion.
+    private func transitionCamera(to destination: CameraRig) {
+        cancelCameraTransition()
+        zoomAnchor = nil
         // Activation and occlusion notifications can lag the click that
         // brings a design window forward. Do not let those bits skip motion.
         guard let window, window.isVisible, !window.isMiniaturized, !isHiddenOrHasHiddenAncestor,
@@ -2476,7 +2596,7 @@ final class CADSceneView: NSView {
                 export.target = self
                 export.isEnabled = canExport
             }
-            if canSection, let clickedFace, sectionPlane(for: clickedFace) != nil {
+            if canSection, !holdsSection, let clickedFace, sectionPlane(for: clickedFace) != nil {
                 let section = menu.addItem(withTitle: "Section from This Face", action: #selector(menuSectionFromFace(_:)), keyEquivalent: "")
                 section.target = self
                 section.representedObject = SectionFaceTarget(face: clickedFace, meshPath: loadedPath, nativePath: loadedNativePath)
@@ -2577,7 +2697,7 @@ final class CADSceneView: NSView {
     @objc private func menuShowAll() { onShowAll?() }
     @objc private func menuExportSelectedPartsSTEP() { onExportSelectedPartsSTEP?() }
     @objc private func menuSectionFromFace(_ sender: NSMenuItem) {
-        guard canSection, !isPreparingResources, let target = sender.representedObject as? SectionFaceTarget,
+        guard canSection, !holdsSection, !isPreparingResources, let target = sender.representedObject as? SectionFaceTarget,
               target.meshPath == loadedPath, target.nativePath == loadedNativePath,
               let plane = sectionPlane(for: target.face) else { return }
         sectionManipulator?.cancelInteraction()
