@@ -270,6 +270,45 @@ final class ViewportSectionRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testSuccessiveSectionCapsShareMaterialsAndShowTheirOwnHatching() async throws {
+        let preview = interferenceFixture()
+        let mesh = try XCTUnwrap(CADViewportPreparedMesh.prepare(preview))
+        let initial = try XCTUnwrap(CADSectionPlane(bounds: preview.bounds, toward: SIMD3(1, 0, 0)))
+        let swung = try XCTUnwrap(initial.setting(30, for: .horizontal))
+        let caps = CADViewportSectionCaps()
+        func cap(for plane: CADSectionPlane) async throws -> SCNGeometry {
+            let geometry = await withCheckedContinuation { (continuation: CheckedContinuation<SCNGeometry?, Never>) in
+                caps.update(plane: plane, mesh: mesh, transforms: [:], hidden: [], mode: .edges, renderer: nil) { _, geometry in
+                    continuation.resume(returning: geometry)
+                }
+            }
+            return try XCTUnwrap(geometry)
+        }
+        func hatchAxis(of material: SCNMaterial) throws -> SCNVector4 {
+            try XCTUnwrap((material.value(forKey: "cadSectionHatchAxis") as? NSValue)?.scnVector4Value)
+        }
+
+        let first = try await cap(for: initial)
+        caps.show(first)
+        XCTAssertEqual(first.materials.count, 2)
+        let shown = try first.materials.map(hatchAxis)
+        let depth = try XCTUnwrap(caps.node.childNodes.first?.geometry?.firstMaterial)
+        let second = try await cap(for: swung)
+        XCTAssertFalse(second === first)
+        XCTAssertEqual(second.materials.count, first.materials.count)
+        for (old, new) in zip(first.materials, second.materials) { XCTAssertIdentical(old, new) }
+        // Preparing the next cut leaves the shown cap's hatching in place.
+        for (material, axis) in zip(first.materials, shown) {
+            XCTAssertTrue(SCNVector4EqualToVector4(try hatchAxis(of: material), axis))
+        }
+        caps.show(second)
+        for (material, axis) in zip(second.materials, shown) {
+            XCTAssertFalse(SCNVector4EqualToVector4(try hatchAxis(of: material), axis))
+        }
+        XCTAssertIdentical(caps.node.childNodes.first?.geometry?.firstMaterial, depth)
+    }
+
+    @MainActor
     func testDraggingSectionKeepsTheFramePlaneAndCapTogether() async throws {
         _ = NSApplication.shared
         let frame = NSRect(x: 0, y: 0, width: 640, height: 480)

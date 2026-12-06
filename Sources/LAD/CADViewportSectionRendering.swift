@@ -50,8 +50,13 @@ enum CADViewportSectionRendering {
         }
     }
 
-    static func hatch(_ axis: SIMD4<Float>, on material: SCNMaterial, linesOnly: Bool = false) {
+    static func hatch(_ material: SCNMaterial, linesOnly: Bool = false) {
         material.shaderModifiers = [.fragment: linesOnly ? hatchLines : hatching]
+    }
+
+    static func setHatchAxis(_ axis: SIMD4<Float>, on material: SCNMaterial) {
+        let fragment = material.shaderModifiers?[.fragment]
+        guard fragment == hatching || fragment == hatchLines else { return }
         bind(axis, to: material, key: hatchAxisKey)
     }
 
@@ -74,8 +79,24 @@ enum CADViewportSectionRendering {
 /// Visual section caps use the same display triangles as the clipped scene.
 /// Preparation keeps one cut in flight and coalesces later edits to the most
 /// recent request. The caller installs its plane and cap in the same scene update.
+///
+/// Releasing a cap's materials while the render thread draws let SceneKit
+/// draw the next cap's new materials with stale state for a frame, so moving
+/// caps flickered. Every cap therefore shares these materials: a cap supplies
+/// only geometry, and its hatch axis is bound when it is shown.
 @MainActor
 final class CADViewportSectionCaps {
+    private struct Prepared {
+        let cap: SCNGeometry
+        let depth: SCNGeometry?
+        let hatchAxis: SIMD4<Float>
+    }
+
+    private struct MaterialKey: Hashable {
+        let interference: Bool
+        let wire: Bool
+    }
+
     private struct Request {
         let plane: CADSectionPlane
         let mesh: CADViewportPreparedMesh
@@ -91,12 +112,14 @@ final class CADViewportSectionCaps {
     /// A depth-only copy of the cap, which occludes partially opaque parts
     /// behind it in shaded and edge displays.
     private let depthNode = SCNNode()
-    private var preparedDepth: (cap: SCNGeometry, depth: SCNGeometry?)?
+    private let depthMaterial = SCNMaterial()
+    private var capMaterials: [MaterialKey: SCNMaterial] = [:]
+    private var prepared: Prepared?
     /// How far the depth copy sits behind the cap; see `CADTranslucency.depthRecess`.
     var depthRecess: Float = 0.01 {
         didSet {
-            guard depthRecess != oldValue, let material = depthNode.geometry?.firstMaterial else { return }
-            CADTranslucency.recess(material, by: depthRecess)
+            guard depthRecess != oldValue else { return }
+            CADTranslucency.recess(depthMaterial, by: depthRecess)
         }
     }
     private var task: Task<Void, Never>?
@@ -108,14 +131,22 @@ final class CADViewportSectionCaps {
         depthNode.categoryBitMask = CADViewportCategory.opaqueVisibility
         depthNode.renderingOrder = CADTranslucency.opaqueDepthRenderingOrder
         node.addChildNode(depthNode)
+        depthMaterial.lightingModel = .constant
+        depthMaterial.colorBufferWriteMask = []
+        depthMaterial.isDoubleSided = true
+        depthMaterial.writesToDepthBuffer = true
+        depthMaterial.readsFromDepthBuffer = true
+        CADTranslucency.recess(depthMaterial, by: depthRecess)
     }
 
-    /// Shows a cap this instance prepared, or none.
+    /// Shows the cap this instance prepared most recently, or none.
     func show(_ cap: SCNGeometry?) {
-        node.geometry = cap
-        if let cap, preparedDepth?.cap !== cap { preparedDepth = (cap, Self.depthCopy(of: cap, recess: depthRecess)) }
-        if cap == nil { preparedDepth = nil }
-        depthNode.geometry = preparedDepth?.depth
+        let shown = cap.flatMap { cap in prepared?.cap === cap ? prepared : nil }
+        if let shown {
+            for material in shown.cap.materials { CADViewportSectionRendering.setHatchAxis(shown.hatchAxis, on: material) }
+        }
+        node.geometry = shown?.cap
+        depthNode.geometry = shown?.depth
     }
 
     deinit { task?.cancel() }
@@ -147,10 +178,9 @@ final class CADViewportSectionCaps {
             let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
             let geometry: SCNGeometry? = result.flatMap {
-                $0.positions.isEmpty && $0.interferencePositions.isEmpty ? nil : Self.geometry($0, wire: request.wire)
+                $0.positions.isEmpty && $0.interferencePositions.isEmpty ? nil : self?.geometry($0, wire: request.wire)
             }
-            let recess = self?.depthRecess ?? 0.01
-            let depth = geometry.flatMap { Self.depthCopy(of: $0, recess: recess) }
+            let depth = geometry.flatMap { self?.depthCopy(of: $0) }
             let ready: Bool
             if let geometry, let renderer = request.renderer {
                 ready = await withCheckedContinuation { continuation in
@@ -161,29 +191,40 @@ final class CADViewportSectionCaps {
             }
             guard !Task.isCancelled, let self else { return }
             self.task = nil
-            if let geometry { self.preparedDepth = (geometry, depth) }
+            if let geometry, let result { self.prepared = Prepared(cap: geometry, depth: depth, hatchAxis: result.hatchAxis) }
             self.startNext()
             request.present(request.plane, ready ? geometry : nil)
         }
     }
 
     /// Filled caps share their buffers with a copy that writes depth only.
-    private static func depthCopy(of cap: SCNGeometry, recess: Float) -> SCNGeometry? {
+    private func depthCopy(of cap: SCNGeometry) -> SCNGeometry? {
         let elements = cap.elements.filter { $0.primitiveType == .triangles }
         guard !elements.isEmpty else { return nil }
         let copy = SCNGeometry(sources: cap.sources, elements: elements)
-        let material = SCNMaterial()
-        material.lightingModel = .constant
-        material.colorBufferWriteMask = []
-        material.isDoubleSided = true
-        material.writesToDepthBuffer = true
-        material.readsFromDepthBuffer = true
-        CADTranslucency.recess(material, by: recess)
-        copy.materials = [material]
+        copy.materials = [depthMaterial]
         return copy
     }
 
-    private static func geometry(_ cap: CADSectionCapMesh, wire: Bool) -> SCNGeometry {
+    /// Wire caps outline the cut without hatching or depth; interference is
+    /// always filled and hatched.
+    private func material(interference: Bool, wire: Bool) -> SCNMaterial {
+        let key = MaterialKey(interference: interference, wire: wire)
+        if let material = capMaterials[key] { return material }
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = interference
+            ? NSColor(srgbRed: 0.92, green: 0.22, blue: 0.23, alpha: 1)
+            : NSColor(srgbRed: 0.59, green: 0.61, blue: 0.64, alpha: 1)
+        material.isDoubleSided = true
+        material.readsFromDepthBuffer = !wire
+        material.writesToDepthBuffer = !wire
+        if interference || !wire { CADViewportSectionRendering.hatch(material, linesOnly: wire) }
+        capMaterials[key] = material
+        return material
+    }
+
+    private func geometry(_ cap: CADSectionCapMesh, wire: Bool) -> SCNGeometry {
         let points = cap.interferencePositions.isEmpty ? cap.positions : cap.positions + cap.interferencePositions
         let positions = points.withUnsafeBufferPointer { Data(buffer: $0) }
         let vertices = SCNGeometrySource(data: positions, semantic: .vertex, vectorCount: points.count,
@@ -192,27 +233,18 @@ final class CADViewportSectionCaps {
         var elements = [SCNGeometryElement]()
         var materials = [SCNMaterial]()
 
-        func appendElement(_ range: Range<Int>, lines: Bool, color: NSColor, hatched: Bool) {
+        func appendElement(_ range: Range<Int>, lines: Bool, interference: Bool) {
             let indices = Array(UInt32(range.lowerBound)..<UInt32(range.upperBound)).withUnsafeBufferPointer { Data(buffer: $0) }
             elements.append(SCNGeometryElement(data: indices, primitiveType: lines ? .line : .triangles,
                                                primitiveCount: range.count / (lines ? 2 : 3), bytesPerIndex: MemoryLayout<UInt32>.size))
-            let material = SCNMaterial()
-            material.lightingModel = .constant
-            material.diffuse.contents = color
-            material.isDoubleSided = true
-            material.readsFromDepthBuffer = !wire
-            material.writesToDepthBuffer = !wire
-            if hatched { CADViewportSectionRendering.hatch(cap.hatchAxis, on: material, linesOnly: wire) }
-            materials.append(material)
+            materials.append(material(interference: interference, wire: wire))
         }
 
         if !cap.positions.isEmpty {
-            appendElement(0..<cap.positions.count, lines: wire, color: NSColor(srgbRed: 0.59, green: 0.61, blue: 0.64, alpha: 1),
-                          hatched: !wire)
+            appendElement(0..<cap.positions.count, lines: wire, interference: false)
         }
         if !cap.interferencePositions.isEmpty {
-            appendElement(cap.positions.count..<points.count, lines: false,
-                          color: NSColor(srgbRed: 0.92, green: 0.22, blue: 0.23, alpha: 1), hatched: true)
+            appendElement(cap.positions.count..<points.count, lines: false, interference: true)
         }
         let geometry = SCNGeometry(sources: [vertices], elements: elements)
         geometry.materials = materials
