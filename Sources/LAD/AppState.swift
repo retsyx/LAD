@@ -21,6 +21,10 @@ final class AppState {
             if selectedRevisionID != oldValue {
                 // A demonstration ends when its version leaves the viewport.
                 if let shown = demonstrationDisplay, shown.demonstration.revisionID != selectedRevisionID { stopDemonstration() }
+                if let pending = pendingDemonstrationStart, demonstration(forResponse: pending)?.revisionID != selectedRevisionID {
+                    pendingDemonstrationStart = nil; demonstrationReturn = nil
+                }
+                pendingDemonstrationViewReturn = nil; demonstrationReturnCamera = nil; returnsToSectionView = false
                 cancelAssemblyGrab()
                 endPartColorEdit()
                 if pendingRequestSelection?.revisionID != selectedRevisionID { pendingRequestSelection = nil }
@@ -218,6 +222,19 @@ final class AppState {
     @ObservationIgnored private var demonstrationPoseRequest: [String: Double]?
     @ObservationIgnored private var demonstrationPoseRequested: [String: Double]?
     @ObservationIgnored private var demonstrationPoseTask: Task<Void, Never>?
+    /// Advances a playing demonstration's timeline.
+    @ObservationIgnored private var demonstrationClock: Task<Void, Never>?
+    /// A demonstration waiting for its version to be displayed, and the
+    /// version and view the user had before switching to it.
+    @ObservationIgnored private var pendingDemonstrationStart: UUID?
+    @ObservationIgnored private var demonstrationReturn: DemonstrationReturn?
+    /// The view Stop gives back once the version it returned to is displayed;
+    /// a fit for that version's saved pose keeps it.
+    @ObservationIgnored private var pendingDemonstrationViewReturn: DemonstrationReturn?
+    @ObservationIgnored private var demonstrationReturnCamera: (revisionID: UUID, action: ViewportCommand.Action)?
+    /// Whether the version just selected is the one a demonstration's Stop
+    /// returned to, with Section View on.
+    private(set) var returnsToSectionView = false
     private(set) var assemblyPose: AssemblyPose?
     private(set) var isSolvingAssembly = false
     private(set) var assemblyMotionError: String?
@@ -1892,9 +1909,18 @@ final class AppState {
             agentStateGeneration &+= 1
             refreshMeasurements()
         }
-        if fit { viewportCommand = ViewportCommand(.fit) }
+        if fit, let action = viewportFit(for: revisionID) { viewportCommand = ViewportCommand(action) }
         if let grab { grab.reachedPositions = pose.positions }
         else { recordJointPositions(pose.positions, in: revisionID) }
+    }
+
+    /// How the viewport frames a version's newly solved saved pose: the view
+    /// a demonstration's Stop gave back stays, and a scripted camera stands,
+    /// leaving the user's camera for when the demonstration ends.
+    private func viewportFit(for revisionID: UUID) -> ViewportCommand.Action? {
+        if let back = demonstrationReturnCamera, back.revisionID == revisionID { return back.action }
+        if demonstrationDisplay?.demonstration.scripts(.camera) == true || pendingDemonstrationStart != nil { return nil }
+        return .fit
     }
 
     private func recordJointPositions(_ positions: [String: Double], in revisionID: UUID) {
@@ -2046,6 +2072,8 @@ final class AppState {
     }
 
     private func endDemonstration() {
+        demonstrationClock?.cancel(); demonstrationClock = nil
+        pendingDemonstrationStart = nil; demonstrationReturn = nil
         demonstrationPoseTask?.cancel(); demonstrationPoseTask = nil
         demonstrationPoseRequest = nil; demonstrationPoseRequested = nil
         let posed = demonstrationDisplay?.pose != nil
@@ -2135,8 +2163,200 @@ final class AppState {
     var viewportDemonstrationView: CADViewportDemonstrationView? {
         guard let display = demonstrationDisplay else { return nil }
         let scriptsSection = display.demonstration.scripts(.section)
-        return CADViewportDemonstrationView(camera: display.frame.camera, scriptsSection: scriptsSection,
+        var camera = display.frame.camera
+        // Reduce Motion cuts between the scripted cameras instead of flying.
+        if reducesMotion, display.demonstration.steps.indices.contains(display.frame.step) {
+            camera = display.demonstration.steps[display.frame.step].camera
+        }
+        if let scripted = camera, let cameraReturn = display.cameraReturn { camera = cameraReturn.camera(toward: scripted) }
+        return CADViewportDemonstrationView(camera: camera, scriptsSection: scriptsSection,
                                             section: scriptsSection ? display.frame.section?.plane : nil)
+    }
+
+    // MARK: Demonstration playback
+
+    /// The version and view the user had before a demonstration switched to its own.
+    private struct DemonstrationReturn {
+        var revisionID: UUID
+        var selection: ProjectRequestView?
+        var camera: CameraRig?
+        /// The cut while Section View was on; nil when it was off.
+        var section: CADSectionPlane?
+    }
+
+    /// Seconds the camera takes to ease back to a scripted one: the
+    /// viewport's short orientation transition, or none under Reduce Motion.
+    private var demonstrationCameraReturnDuration: Double { reducesMotion ? 0 : 0.32 }
+    private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    /// The latest response, when it carries a demonstration.
+    var latestResponseDemonstrationID: UUID? {
+        guard let response = messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" }),
+              response.demonstration != nil else { return nil }
+        return response.id
+    }
+
+    /// Whether the response's demonstration can start now: on its displayed
+    /// version, or by switching to its version as a request's version chip
+    /// does, which waits while the agent works. 3D printing views show no
+    /// demonstrations.
+    func canStartDemonstration(responseMessageID: UUID) -> Bool {
+        guard let demonstration = demonstration(forResponse: responseMessageID), !demonstration.steps.isEmpty,
+              !showsPrintView else { return false }
+        if canShowDemonstration(responseMessageID: responseMessageID) { return true }
+        return !isWorking && revisions.contains { $0.id == demonstration.revisionID }
+    }
+
+    /// Whether the response's demonstration is shown or about to be.
+    func isDemonstrationLive(responseMessageID: UUID) -> Bool {
+        demonstrationDisplay?.responseMessageID == responseMessageID || pendingDemonstrationStart == responseMessageID
+    }
+
+    /// Starts a response's demonstration from its beginning, replacing any
+    /// shown one. When its version is not displayed, it first switches to
+    /// it like a request's version chip, and Stop returns to the version and
+    /// view the user had.
+    func startDemonstration(responseMessageID: UUID) {
+        guard canStartDemonstration(responseMessageID: responseMessageID),
+              let demonstration = demonstration(forResponse: responseMessageID) else { return }
+        if canShowDemonstration(responseMessageID: responseMessageID) {
+            let back = demonstrationReturn
+            beginDemonstration(responseMessageID)
+            // Replacing a demonstration shown on another version still returns to the user's.
+            if demonstrationDisplay != nil { demonstrationReturn = back }
+            return
+        }
+        let back = demonstrationReturn ?? selectedRevisionID.map { revisionID in
+            DemonstrationReturn(revisionID: revisionID, selection: capturedRequestView(),
+                                camera: viewportView?.userCameraRig, section: viewportView?.userSectionPlane)
+        }
+        stopDemonstration()
+        selectRevision(demonstration.revisionID)
+        guard selectedRevisionID == demonstration.revisionID else { return }
+        pendingDemonstrationStart = responseMessageID
+        demonstrationReturn = back
+        applyPendingRequestSelection()
+    }
+
+    private func beginDemonstration(_ responseMessageID: UUID) {
+        guard showDemonstration(responseMessageID: responseMessageID), let display = demonstrationDisplay else { return }
+        if display.demonstration.steps.count == 1 {
+            // A single step eases in over its transition and stays.
+            guard display.demonstration.steps[0].transition > 0 else {
+                setDemonstrationTime(display.demonstration.duration); return
+            }
+        }
+        demonstrationDisplay?.isPlaying = true
+        runDemonstrationClock()
+    }
+
+    /// Starts a demonstration once its version is displayed, and gives back
+    /// the user's view once Stop has returned to theirs.
+    private func applyPendingDemonstration() {
+        if let pending = pendingDemonstrationStart, canShowDemonstration(responseMessageID: pending) {
+            let back = demonstrationReturn
+            pendingDemonstrationStart = nil
+            beginDemonstration(pending)
+            if demonstrationDisplay != nil { demonstrationReturn = back }
+        }
+        if let back = pendingDemonstrationViewReturn, displaysDesign(of: back.revisionID) {
+            pendingDemonstrationViewReturn = nil
+            if let selection = back.selection, selection.hasSelection, selection.revisionID == back.revisionID {
+                pendingRequestSelection = selection
+            }
+            if let camera = back.camera {
+                let action = ViewportCommand.Action.view(camera, section: back.section)
+                demonstrationReturnCamera = (back.revisionID, action)
+                viewportCommand = ViewportCommand(action)
+            }
+        }
+    }
+
+    /// Ends the shown demonstration, the user's Stop. Unless the view is
+    /// kept, a demonstration that switched versions returns to the version,
+    /// selection, camera and section the user had; while the agent works
+    /// the version stays, as the version chip waits too.
+    func endDemonstrationPlayback(keepingView: Bool = false) {
+        let back = demonstrationReturn
+        pendingDemonstrationStart = nil; demonstrationReturn = nil
+        stopDemonstration(keepingView: keepingView)
+        guard !keepingView, let back, !isWorking, back.revisionID != selectedRevisionID,
+              revisions.contains(where: { $0.id == back.revisionID }) else { return }
+        selectRevision(back.revisionID)
+        guard selectedRevisionID == back.revisionID else { return }
+        pendingDemonstrationViewReturn = back
+        returnsToSectionView = back.section != nil
+        applyPendingRequestSelection()
+    }
+
+    /// Plays the shown demonstration on from where it is, from the beginning
+    /// once it has ended. A camera the user moved first eases back to the
+    /// scripted one.
+    func playDemonstration() {
+        guard var display = demonstrationDisplay, !display.isPlaying else { return }
+        if display.isAtEnd {
+            // Play Again starts from what is shown now.
+            demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.cameraRig,
+                section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
+                    : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
+                jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:])
+            display.time = 0
+            display.cameraReturn = nil
+        } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
+            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
+                                                                    duration: demonstrationCameraReturnDuration)
+        }
+        display.leftScriptedCamera = false
+        display.isPlaying = true
+        demonstrationDisplay = display
+        refreshDemonstrationFrame(remapping: false)
+        runDemonstrationClock()
+    }
+
+    func pauseDemonstration() {
+        guard demonstrationDisplay?.isPlaying == true else { return }
+        demonstrationDisplay?.isPlaying = false
+        demonstrationClock?.cancel(); demonstrationClock = nil
+    }
+
+    func toggleDemonstrationPlayback() {
+        if demonstrationDisplay?.isPlaying == true { pauseDemonstration() } else { playDemonstration() }
+    }
+
+    /// Advances a playing demonstration with the wall clock until it pauses,
+    /// reaches its end, or leaves the viewport.
+    private func runDemonstrationClock() {
+        demonstrationClock?.cancel()
+        guard let id = demonstrationDisplay?.id else { return }
+        demonstrationClock = Task { @MainActor [weak self] in
+            var last = ContinuousClock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                let now = ContinuousClock.now
+                let elapsed = now - last
+                last = now
+                guard let self, self.demonstrationDisplay?.id == id, self.demonstrationDisplay?.isPlaying == true else { return }
+                let seconds = min(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18, 0.1)
+                self.advanceDemonstration(by: seconds)
+            }
+        }
+    }
+
+    /// Moves a playing demonstration `seconds` along: first any camera ease
+    /// back to the script, then the timeline. At the end it holds the last frame.
+    func advanceDemonstration(by seconds: Double) {
+        guard let display = demonstrationDisplay, display.isPlaying, seconds > 0 else { return }
+        if var cameraReturn = display.cameraReturn {
+            cameraReturn.elapsed += seconds
+            demonstrationDisplay?.cameraReturn = cameraReturn.progress < 1 ? cameraReturn : nil
+            return
+        }
+        let demonstration = display.demonstration
+        var time = display.time + seconds
+        // A single step stays once it arrives.
+        if demonstration.steps.count == 1, time >= demonstration.steps[0].transition { time = demonstration.duration }
+        setDemonstrationTime(time)
+        if demonstrationDisplay?.isAtEnd == true { demonstrationDisplay?.isPlaying = false }
     }
 
     private static func printKey(_ preview: PreviewMesh) -> String { preview.brepPath ?? preview.stepPath }
@@ -2728,6 +2948,10 @@ final class AppState {
     }
 
     func cancel(preservingAssemblyMotion: Bool = false) {
+        if pendingDemonstrationStart != nil {
+            pendingDemonstrationStart = nil
+            if demonstrationDisplay == nil { demonstrationReturn = nil }
+        }
         if !preservingAssemblyMotion || isGrabbingAssembly { cancelAssemblyGrab() }
         if !preservingAssemblyMotion {
             assemblyMotionTask?.cancel(); assemblyMotionTask = nil
@@ -2791,6 +3015,7 @@ final class AppState {
     /// another order; features that no longer match their captured kind and
     /// type are not shown.
     private func applyPendingRequestSelection() {
+        applyPendingDemonstration()
         guard let selection = pendingRequestSelection else { return }
         let printing = selection.printVersion == true
         guard selectedRevisionID == selection.revisionID, !printing || printVersionView else {

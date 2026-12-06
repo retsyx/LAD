@@ -12,7 +12,11 @@ enum ViewportDisplayMode: String, Codable, Sendable, CaseIterable {
 }
 
 struct ViewportCommand: Equatable {
-    enum Action { case fit, isometric, front, back, left, right, top, bottom }
+    enum Action: Equatable {
+        case fit, isometric, front, back, left, right, top, bottom
+        /// Gives back a camera, and the cut Section View opens, as they were.
+        case view(CameraRig, section: CADSectionPlane?)
+    }
     let id = UUID()
     let action: Action
     init(_ action: Action) { self.action = action }
@@ -115,6 +119,8 @@ struct CADViewport: NSViewRepresentable {
     var onAssemblyGrabMoved: (([Double]) -> Void)? = nil
     var onAssemblyGrabEnded: (() -> Void)? = nil
     var onAssemblyGrabCancelled: (() -> Void)? = nil
+    var onCameraInput: (() -> Void)? = nil
+    var onDemonstrationKey: ((ViewportDemonstrationKey) -> Bool)? = nil
 
     func makeNSView(context: Context) -> CADSceneView {
         CADSceneView(frame: .zero)
@@ -140,6 +146,8 @@ struct CADViewport: NSViewRepresentable {
         view.onAssemblyGrabEnded = onAssemblyGrabEnded
         view.onAssemblyGrabCancelled = onAssemblyGrabCancelled
         view.assemblyGrabbingEnabled = assemblyGrabbingEnabled
+        view.onCameraInput = onCameraInput
+        view.onDemonstrationKey = onDemonstrationKey
         view.update(mesh: mesh, mode: displayMode, grid: showGrid, command: command,
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
@@ -163,6 +171,9 @@ struct CADViewportDemonstrationView: Equatable {
     var scriptsSection = false
     var section: CADSectionPlane? = nil
 }
+
+/// Keys that control a shown demonstration while the viewport has focus.
+enum ViewportDemonstrationKey { case playPause, previous, next, stop }
 
 final class CADSceneView: NSView {
     /// The shader argument holding a translucent face's opacity: the display's
@@ -260,6 +271,12 @@ final class CADSceneView: NSView {
     private var agentHighlight = CADAgentHighlight()
     private var ghostedSolids = Set<Int>()
     private var demonstrationView: CADViewportDemonstrationView?
+    /// The user moved the camera: orbit, pan, zoom, a view key, command or
+    /// the orientation cube. A demonstration showing its own camera pauses.
+    var onCameraInput: (() -> Void)?
+    /// Space, Left, Right and Escape while a demonstration shows; returns
+    /// whether the demonstration took the key.
+    var onDemonstrationKey: ((ViewportDemonstrationKey) -> Bool)?
     /// The user's camera while a demonstration's camera is shown.
     private var heldCameraRig: CameraRig?
     private var shownDemonstrationCamera: ProjectDemonstrationCamera?
@@ -744,7 +761,8 @@ final class CADSceneView: NSView {
         if pendingMesh != nil {
             if let command, command.id != lastCommand {
                 lastCommand = command.id
-                pendingCamera = .command(command.action)
+                // A design newly displayed under a scripted camera keeps it.
+                if shownDemonstrationCamera == nil { pendingCamera = .command(command.action) }
             }
             if projectionChanged { applyCamera() }
             if meshChanged || projectionChanged || visibilityChanged || modeChanged || gridChanged { requestRedraw() }
@@ -758,7 +776,14 @@ final class CADSceneView: NSView {
         let featuresChanged = updateFeatureHighlights()
         if let command, command.id != lastCommand {
             lastCommand = command.id
-            perform(command.action)
+            if shownDemonstrationCamera == nil {
+                perform(command.action)
+            } else if !meshChanged {
+                // Any other command takes the camera from a demonstration,
+                // like the pointer does. Report it after this view update.
+                perform(command.action)
+                Task { @MainActor [weak self] in self?.onCameraInput?() }
+            }
         } else if projectionChanged {
             applyCamera()
         }
@@ -1871,8 +1896,20 @@ final class CADSceneView: NSView {
     private func perform(_ action: ViewportCommand.Action) {
         if pendingMesh != nil { pendingCamera = .command(action); return }
         cancelCameraTransition()
+        if case .view(let camera, let section) = action {
+            zoomAnchor = nil
+            needsInitialFit = false
+            var restored = camera
+            restored.usesOrthographicProjection = rig.usesOrthographicProjection
+            restored.adoptBounds(fittingBounds)
+            rig = restored
+            if let section { retainedSectionPlane = section }
+            applyCamera()
+            return
+        }
         if action != .fit { rig.roll = 0 }
         switch action {
+        case .view: break
         case .fit:
             zoomAnchor = nil
             let fitted = fittingBounds
@@ -1916,6 +1953,7 @@ final class CADSceneView: NSView {
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
         cancelCameraTransition()
+        onCameraInput?()
         if pendingMesh != nil {
             pendingCamera = .orientation(yaw: destination.yaw, elevation: destination.elevation)
             return
@@ -2472,6 +2510,7 @@ final class CADSceneView: NSView {
             rig.orbit(dx: dx, dy: dy, around: gesture.pivot ?? rig.orbitCenter)
         }
         applyCamera()
+        onCameraInput?()
     }
     override func otherMouseDown(with event: NSEvent) {
         revealPointer()
@@ -2498,6 +2537,7 @@ final class CADSceneView: NSView {
         guard dx != 0 || dy != 0 else { return }
         rig.pan(dx: dx, dy: dy, height: bounds.height)
         applyCamera()
+        onCameraInput?()
     }
 
     private func deliverAssemblyGrab(at point: NSPoint) {
@@ -2934,6 +2974,7 @@ final class CADSceneView: NSView {
             rig.zoom(factor: exp(-max(-2, min(2, delta))), anchor: anchor(at: point))
         }
         applyCamera()
+        onCameraInput?()
     }
 
     override func magnify(with event: NSEvent) {
@@ -2945,22 +2986,35 @@ final class CADSceneView: NSView {
         rig.zoom(factor: exp(-event.magnification), anchor: zoomAnchor!)
         if event.phase == .ended || event.phase == .cancelled { zoomAnchor = nil }
         applyCamera()
+        onCameraInput?()
     }
 
     override func keyDown(with event: NSEvent) {
+        let demonstrationKey: ViewportDemonstrationKey? = switch event.keyCode {
+        case 49: .playPause
+        case 123: .previous
+        case 124: .next
+        case 53: .stop
+        default: nil
+        }
+        if let demonstrationKey, event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.function, .numericPad]).isEmpty,
+           onDemonstrationKey?(demonstrationKey) == true { return }
         if event.keyCode == 53 {
             pointerHiddenUntilMouseAction = true
             NSCursor.setHiddenUntilMouseMoves(true)
             return
         }
         cancelCameraTransition()
-        switch event.charactersIgnoringModifiers?.lowercased() {
-        case "f": perform(.fit)
-        case "0": perform(.isometric)
-        case "1": perform(.front)
-        case "2": perform(.top)
-        case "3": perform(.right)
-        default: super.keyDown(with: event)
+        let action: ViewportCommand.Action? = switch event.charactersIgnoringModifiers?.lowercased() {
+        case "f": .fit
+        case "0": .isometric
+        case "1": .front
+        case "2": .top
+        case "3": .right
+        default: nil
         }
+        guard let action else { super.keyDown(with: event); return }
+        perform(action)
+        onCameraInput?()
     }
 }

@@ -493,7 +493,32 @@ struct ProjectDemonstrationDisplay: Equatable {
     /// positions it solved; the viewport keeps the previous pose meanwhile.
     var pose: AssemblyPose? = nil
     var poseRequest: [String: Double]? = nil
+    /// Whether the timeline advances by itself.
+    var isPlaying = false
+    /// The user moved the camera away from a scripted one; Play eases back.
+    var leftScriptedCamera = false
+    /// An ease from the shown camera to the scripted one, during which the
+    /// timeline holds.
+    var cameraReturn: ProjectDemonstrationCameraReturn? = nil
 
     /// Whether the timeline has reached its end, holding the last frame.
     var isAtEnd: Bool { time >= demonstration.duration }
+}
+
+/// Eases the viewport from the camera the user left to the scripted one.
+struct ProjectDemonstrationCameraReturn: Equatable {
+    var from: ProjectDemonstrationCamera
+    /// Seconds elapsed of `duration`.
+    var elapsed = 0.0
+    var duration: Double
+
+    var progress: Double { duration > 0 ? min(max(elapsed / duration, 0), 1) : 1 }
+
+    /// The camera shown on the way to `scripted`.
+    func camera(toward scripted: ProjectDemonstrationCamera) -> ProjectDemonstrationCamera {
+        guard progress < 1 else { return scripted }
+        var base = CameraRig()
+        base.orbitCenter = scripted.rig().target
+        return ProjectDemonstrationCamera(CameraTransition(from: from.rig(on: base), to: scripted.rig(on: base)).rig(at: progress))
+    }
 }

@@ -125,7 +125,7 @@ struct WorkspaceView: View {
             activityPanel.close()
             conversationSearch.hide()
         }
-        .onChange(of: state.selectedRevisionID) { _, _ in sectionControl.isEnabled = false }
+        .onChange(of: state.selectedRevisionID) { _, _ in sectionControl.isEnabled = state.returnsToSectionView }
         .onChange(of: state.printLayoutView) { _, enabled in
             if enabled { sectionControl.isEnabled = false }
         }
@@ -364,6 +364,8 @@ private struct WorkspaceViewer: View {
                     ViewportOrientationCubeControl(reference: viewportReference).frame(width: 108, height: 108)
                 }.padding(22)
                 Spacer()
+                ProjectDemonstrationDock(state: state)
+                    .padding(.horizontal, 30).padding(.bottom, 14)
                 HStack(spacing: 12) {
                     Spacer(minLength: 0)
                     Picker("Projection", selection: $state.projectionMode) {
@@ -633,6 +635,9 @@ private struct WorkspaceMessageList: View {
                         }
                     }
                 }
+            }
+            if message.role == "assistant", let demonstration = message.demonstration {
+                ProjectDemonstrationResponseControl(state: state, messageID: message.id, demonstration: demonstration)
             }
         }
         .padding(message.role == "user" ? Self.userMessagePadding : 0)

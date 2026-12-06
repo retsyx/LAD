@@ -2,7 +2,7 @@ import Foundation
 import simd
 
 /// Orbit camera in the Z-up CAD coordinate system. All arithmetic stays in Double precision.
-struct CameraRig {
+struct CameraRig: Equatable {
     var target = SIMD3<Double>(0, 0, 0)
     /// Design bounds center, independent of cursor zoom and view panning.
     /// Orbits that start off the design turn about it.
