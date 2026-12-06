@@ -241,6 +241,99 @@ final class AppStateAssemblyGrabTests: XCTestCase {
     }
 
     @MainActor
+    func testDesignRequestKeepsGrabbingUntilItPresentsTheNextDesign() async throws {
+        let gate = GrabSolveGate()
+        let fixture = try Fixture(gate: gate, python: nil)
+        defer { fixture.cleanUp() }
+        let state = fixture.state, owner = UUID()
+        let release = fixture.directory.appendingPathComponent("release-agent")
+        let response: [String: Any] = ["status": "ready", "message": "Design ready.", "assetIDs": [], "model": [
+            "title": fixture.model.title, "summary": fixture.model.summary, "units": fixture.model.units,
+            "script": fixture.model.script]]
+        let agent = try FakeCodex(body: """
+        while [ ! -e '\(release.path)' ]; do sleep 0.02; done
+        cat > "$output" <<'LAD_MODEL'
+        \(String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self))
+        LAD_MODEL
+        """)
+        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
+        UserDefaults.standard.set(agent.executable.path, forKey: "codexPath")
+        defer {
+            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
+            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            agent.remove()
+        }
+        state.selectAgentVendor(.codex)
+        XCTAssertTrue(fixture.begin(owner))
+        state.prompt = "Lengthen the arm"; state.submit()
+        XCTAssertTrue(state.isWorking)
+        XCTAssertTrue(state.canManipulateAssembly)
+        XCTAssertTrue(state.isGrabbingAssembly, "Starting a design request keeps the active grab.")
+        state.moveAssemblyGrab(ownerID: owner, screenPoint: [230, 200])
+        try await waitForCalls(gate, 1)
+        await gate.release(0)
+        try await waitForIdle(state)
+        XCTAssertTrue(state.isWorking)
+        XCTAssertEqual(state.assemblyPose?.positions, ["slide": 1])
+        XCTAssertNil(state.revisions[0].jointPositions, "The version records the pose when the grab ends.")
+        state.moveAssemblyGrab(ownerID: owner, screenPoint: [250, 200])
+        try await waitForCalls(gate, 2)
+
+        try Data().write(to: release)
+        // The first engine build may provision the CAD runtime.
+        let deadline = ContinuousClock.now + .seconds(120)
+        while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(state.isWorking)
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.revisions.count, 2)
+        XCTAssertEqual(state.selectedRevisionID, state.revisions.last?.id)
+        XCTAssertFalse(state.isGrabbingAssembly, "Presenting the next design ends the grab.")
+        await gate.release(1)
+        await Task.yield()
+        state.moveAssemblyGrab(ownerID: owner, screenPoint: [270, 200])
+        await Task.yield()
+        let calls = await gate.calls()
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(state.assemblyPose?.positions, ["slide": 0])
+        XCTAssertEqual(state.revisions[0].jointPositions, ["slide": 1])
+        XCTAssertTrue(state.canManipulateAssembly)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testGrabMotionAutosavesOnceWhenTheGrabEnds() async throws {
+        let gate = GrabSolveGate()
+        let fixture = try Fixture(gate: gate)
+        defer { fixture.cleanUp() }
+        let state = fixture.state, owner = UUID()
+        try await waitUntilSaved(state)
+        let saves = state.startedSaves, thumbnails = state.projectThumbnailWork.scheduledRenders
+        XCTAssertTrue(fixture.begin(owner))
+        for (index, x) in [230.0, 250].enumerated() {
+            state.moveAssemblyGrab(ownerID: owner, screenPoint: [x, 200])
+            try await waitForCalls(gate, index + 1)
+            await gate.release(index)
+            try await waitForIdle(state)
+        }
+        XCTAssertEqual(state.assemblyPose?.positions, ["slide": 2])
+        // Outlast the autosave debounce.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(state.startedSaves, saves, "Motion during a grab must not autosave.")
+        XCTAssertFalse(state.hasUnsavedChanges)
+        XCTAssertEqual(state.projectThumbnailWork.scheduledRenders, thumbnails)
+        XCTAssertNil(state.revisions[0].jointPositions)
+
+        state.endAssemblyGrab(ownerID: owner)
+        XCTAssertEqual(state.revisions[0].jointPositions, ["slide": 2])
+        XCTAssertTrue(state.hasUnsavedChanges)
+        try await waitUntilSaved(state)
+        XCTAssertEqual(state.startedSaves, saves + 1)
+        let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL, state.saveStatus ?? ""))
+        XCTAssertEqual(saved.revisions[0].jointPositions, ["slide": 2])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testClosingAnActiveGrabCancelsPendingTargetAndKeepsLastAcceptedPose() async throws {
         let gate = GrabSolveGate()
         let fixture = try Fixture(gate: gate)
@@ -293,6 +386,15 @@ final class AppStateAssemblyGrabTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(2))
         }
         guard !state.isSolvingAssembly else { throw TestFailure.timedOut }
+    }
+
+    @MainActor
+    private func waitUntilSaved(_ state: AppState) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while state.hasUnsavedChanges, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        guard !state.hasUnsavedChanges else { throw TestFailure.timedOut }
     }
 
     private enum TestFailure: Error { case timedOut }
@@ -348,16 +450,17 @@ final class AppStateAssemblyGrabTests: XCTestCase {
             0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 1], viewportSize: [400, 400])
         let preview: PreviewMesh
 
-        init(gate: GrabSolveGate? = nil) throws {
+        /// `python` nil builds with the bundled CAD runtime.
+        init(gate: GrabSolveGate? = nil, python: String? = "/missing/python") throws {
             self.gate = gate
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppState-grab-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let store = ProjectAutosaveStore(rootDirectory: directory)
             if let gate {
-                state = AppState(autosaveStore: store, python: "/missing/python", thumbnailRenderer: { _, _ in throw CancellationError() },
+                state = AppState(autosaveStore: store, python: python, thumbnailRenderer: { _, _ in throw CancellationError() },
                     assemblyGrabSolver: { context, positions, point in await gate.solve(context, positions: positions, screenPoint: point) })
             } else {
-                state = AppState(autosaveStore: store, python: "/missing/python", thumbnailRenderer: { _, _ in throw CancellationError() })
+                state = AppState(autosaveStore: store, python: python, thumbnailRenderer: { _, _ in throw CancellationError() })
             }
             let motion = AssemblyMotion(grounded: ["base"], connectors: [
                 .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),

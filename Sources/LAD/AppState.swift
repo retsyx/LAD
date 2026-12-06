@@ -65,7 +65,7 @@ final class AppState {
     private(set) var queuePauseReason: String?
     var isWorking = false {
         didSet {
-            if isWorking && !oldValue { cancelAssemblyGrab() }
+            if isWorking && !oldValue && workBlocksAssemblyGrab { cancelAssemblyGrab() }
             if oldValue && !isWorking { scheduleQueueAfterBusyOperation() }
         }
     }
@@ -219,6 +219,8 @@ final class AppState {
         var pendingTarget: [Double]?
         var lastTarget: [Double]?
         var ended = false
+        /// The latest accepted pose, recorded in its version when the grab ends.
+        var reachedPositions: [String: Double]?
 
         init(ownerID: UUID, revisionID: UUID, projectSessionID: UUID, geometryToken: UUID,
              solidIndex: Int, context: AssemblyGrabContext) {
@@ -226,7 +228,16 @@ final class AppState {
             self.geometryToken = geometryToken; self.solidIndex = solidIndex; self.context = context
         }
     }
-    private var assemblyGrabSession: AssemblyGrabSession?
+    private var assemblyGrabSession: AssemblyGrabSession? {
+        didSet {
+            // A grab changes the design once, when it ends however it ends,
+            // so the poses along the way neither autosave nor re-render the
+            // thumbnail.
+            guard let ended = oldValue, ended !== assemblyGrabSession, ended.projectSessionID == projectSessionID,
+                  let positions = ended.reachedPositions else { return }
+            recordJointPositions(positions, in: ended.revisionID)
+        }
+    }
     private var assemblyGrabTask: Task<Void, Never>?
     private let assemblyGrabSolver: @Sendable (AssemblyGrabContext, [String: Double], [Double]) async throws -> AssemblyPose
     private(set) var measurementError: String?
@@ -504,8 +515,12 @@ final class AppState {
     }
     var canExport: Bool { mesh != nil && builtRevisionID == selectedRevisionID && !isWorking && !isSolvingAssembly }
     var canManipulateAssembly: Bool {
-        !isWorking && !showsPrintView && builtRevisionID == selectedRevisionID && mesh?.assemblyMotion != nil
+        !workBlocksAssemblyGrab && !showsPrintView && builtRevisionID == selectedRevisionID && mesh?.assemblyMotion != nil
     }
+    /// A design request leaves the displayed design free to move until it
+    /// presents the next design, whose new geometry ends any grab. All other
+    /// work holds the design still.
+    private var workBlocksAssemblyGrab: Bool { isWorking && generationFeedback == nil }
 
     func setPartsPaneFraction(_ fraction: Double) {
         guard fraction.isFinite, (0...1).contains(fraction), fraction != partsPaneFraction else { return }
@@ -1235,10 +1250,11 @@ final class AppState {
         let userMessage = ChatMessage(role: "user", content: text, attachments: attached.isEmpty ? nil : attached,
                                       selection: request.selection, originRevisionID: request.originRevisionID)
         messages.append(userMessage)
-        error = nil; notice = nil; isWorking = true; activity = "Designing…"
         let token = UUID(); operationID = token
         let feedback = CodexConversationFeedback()
+        // Mark the design request before the work starts, so it keeps an active grab.
         generationFeedback = feedback
+        error = nil; notice = nil; isWorking = true; activity = "Designing…"
         let settings = request.codexSettings ?? codexSettings
         let vendor = settings.vendor
         let path = vendor.configuredExecutable, modelName = settings.model, runtime = python, cores = threads
@@ -1791,7 +1807,7 @@ final class AppState {
 
     private func isCurrentAssemblyGrab(_ session: AssemblyGrabSession) -> Bool {
         assemblyGrabSession === session && projectSessionID == session.projectSessionID &&
-            selectedRevisionID == session.revisionID && assemblyMotionToken == session.geometryToken && !isWorking
+            selectedRevisionID == session.revisionID && assemblyMotionToken == session.geometryToken && !workBlocksAssemblyGrab
     }
 
     private func startAssemblyGrabWorker(_ session: AssemblyGrabSession) {
@@ -1812,7 +1828,7 @@ final class AppState {
                     let pose = try await withTaskCancellationHandler { try await calculation.value }
                         onCancel: { calculation.cancel() }
                     guard self.isCurrentAssemblyGrab(session), !Task.isCancelled else { return }
-                    self.acceptAssemblyPose(pose, revisionID: session.revisionID)
+                    self.acceptAssemblyPose(pose, revisionID: session.revisionID, grab: session)
                 } catch is CancellationError {
                     if self.isCurrentAssemblyGrab(session) { self.cancelAssemblyGrab(ownerID: session.ownerID) }
                     return
@@ -1826,7 +1842,7 @@ final class AppState {
         }
     }
 
-    private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false) {
+    private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false, grab: AssemblyGrabSession? = nil) {
         assemblyMotionError = nil
         if assemblyPose != pose {
             assemblyPose = pose
@@ -1835,10 +1851,15 @@ final class AppState {
             refreshMeasurements()
         }
         if fit { viewportCommand = ViewportCommand(.fit) }
-        if let index = revisions.firstIndex(where: { $0.id == revisionID }), revisions[index].jointPositions != pose.positions {
-            revisions[index].jointPositions = pose.positions
-            scheduleDebouncedAutosave()
-        }
+        if let grab { grab.reachedPositions = pose.positions }
+        else { recordJointPositions(pose.positions, in: revisionID) }
+    }
+
+    private func recordJointPositions(_ positions: [String: Double], in revisionID: UUID) {
+        guard let index = revisions.firstIndex(where: { $0.id == revisionID }),
+              revisions[index].jointPositions != positions else { return }
+        revisions[index].jointPositions = positions
+        scheduleDebouncedAutosave()
     }
 
     private func loadAssemblyPose() {
