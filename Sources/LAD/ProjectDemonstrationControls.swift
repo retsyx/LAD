@@ -31,7 +31,10 @@ struct ProjectDemonstrationResponseControls: View {
 }
 
 /// A demonstration's control inside the assistant message that carries it.
-/// It starts the demonstration, and its icon turns to stop while it shows.
+/// It starts from a play circle. While a multi-step demonstration plays or
+/// pauses, the circle widens into a pill of pause or play with stop beside
+/// it; once the demonstration holds its last frame, or a single step shows,
+/// it is a circle with stop alone.
 struct ProjectDemonstrationResponseControl: View {
     let state: AppState
     let messageID: UUID
@@ -41,32 +44,38 @@ struct ProjectDemonstrationResponseControl: View {
     /// One of several stacked rows, with icons and titles aligned across rows.
     var compact = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Phase { case idle, playing, paused, held }
+
+    /// The leading controls' room: the pill's width, so the circle widens
+    /// without moving the title.
+    private static let controlsWidth: CGFloat = 42
+
     private var single: Bool { demonstration.steps.count == 1 }
 
     var body: some View {
         let display = state.demonstrationDisplay.flatMap { $0.responseMessageID == messageID && $0.index == index ? $0 : nil }
         let live = state.isDemonstrationLive(responseMessageID: messageID, index: index)
         let enabled = live || state.canStartDemonstration(responseMessageID: messageID, index: index)
+        let phase: Phase = !live ? .idle : single ? .held
+            : display.map { $0.isPlaying ? .playing : $0.isAtEnd ? .held : .paused } ?? .playing
         let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9)
-        Button {
-            if live { state.endDemonstrationPlayback() }
-            else { state.startDemonstration(responseMessageID: messageID, index: index) }
-        } label: {
-            HStack(spacing: compact ? 8 : 10) {
-                icon(live: live)
+        HStack(spacing: compact ? 8 : 10) {
+            controls(phase)
+                .frame(width: Self.controlsWidth, alignment: .leading)
+            Button { act(phase) } label: {
                 Text(demonstration.title)
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
                     .lineLimit(1).truncationMode(.tail)
-                Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
             }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help(demonstration.title)
+            .accessibilityHidden(true)
         }
-        .buttonStyle(.plain)
         .disabled(!enabled)
-        .help(demonstration.title)
-        .accessibilityLabel(live ? "Stop demonstration" : "Play demonstration")
-        .accessibilityValue(demonstration.title)
         .padding(.leading, 5).padding(.trailing, 10)
         .frame(height: compact ? 30 : 32)
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
@@ -84,17 +93,46 @@ struct ProjectDemonstrationResponseControl: View {
         .clipShape(shape)
         .overlay(shape.strokeBorder(live ? Palette.agent.opacity(0.75) : Color.white.opacity(0.12), lineWidth: 1))
         .opacity(enabled ? 1 : 0.5)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: phase)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Demonstration")
     }
 
-    /// Play, and stop in its place while live.
-    private func icon(live: Bool) -> some View {
-        Image(systemName: live ? "stop.fill" : "play.fill")
-            .font(.system(size: 9))
-            .foregroundStyle(Palette.agent)
-            .frame(width: 22, height: 22)
-            .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0.14)))
+    /// The leading button's action, which the title shares.
+    private func act(_ phase: Phase) {
+        switch phase {
+        case .idle: state.startDemonstration(responseMessageID: messageID, index: index)
+        case .playing, .paused: state.toggleDemonstrationPlayback()
+        case .held: state.endDemonstrationPlayback()
+        }
+    }
+
+    private func controls(_ phase: Phase) -> some View {
+        let (symbol, label): (String, String) = switch phase {
+        case .idle, .paused: ("play.fill", "Play demonstration")
+        case .playing: ("pause.fill", "Pause demonstration")
+        case .held: ("stop.fill", "Stop demonstration")
+        }
+        return HStack(spacing: 0) {
+            controlButton(symbol, label: label, width: 22) { act(phase) }
+            if phase == .playing || phase == .paused {
+                controlButton("stop.fill", label: "Stop demonstration", width: 20) { state.endDemonstrationPlayback() }
+                    .transition(.opacity)
+            }
+        }
+        .background(Capsule().fill(Palette.agent.opacity(phase == .idle ? 0.14 : 0.22)))
+    }
+
+    private func controlButton(_ symbol: String, label: String, width: CGFloat,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 9)).foregroundStyle(Palette.agent)
+                .frame(width: width, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityValue(demonstration.title)
     }
 }
 
