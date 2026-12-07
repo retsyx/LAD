@@ -844,6 +844,8 @@ struct ProjectDemonstrationDisplay: Equatable {
     /// Distinguishes one showing from the next, even of the same demonstration.
     let id = UUID()
     let responseMessageID: UUID
+    /// Its place among the response's demonstrations.
+    let index: Int
     let demonstration: ProjectDemonstration
     /// Seconds into the timeline, within 0...duration.
     var time: Double

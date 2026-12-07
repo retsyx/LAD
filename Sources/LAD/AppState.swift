@@ -21,7 +21,8 @@ final class AppState {
             if selectedRevisionID != oldValue {
                 // A demonstration ends when its version leaves the viewport.
                 if let shown = demonstrationDisplay, shown.demonstration.revisionID != selectedRevisionID { stopDemonstration() }
-                if let pending = pendingDemonstrationStart, demonstration(forResponse: pending)?.revisionID != selectedRevisionID {
+                if let pending = pendingDemonstrationStart,
+                   demonstration(forResponse: pending.responseMessageID, index: pending.index)?.revisionID != selectedRevisionID {
                     pendingDemonstrationStart = nil; demonstrationReturn = nil
                 }
                 pendingDemonstrationViewReturn = nil; demonstrationReturnCamera = nil; returnsToSectionView = false
@@ -234,7 +235,7 @@ final class AppState {
     @ObservationIgnored private var demonstrationClock: Task<Void, Never>?
     /// A demonstration waiting for its version to be displayed, and the
     /// version and view the user had before switching to it.
-    @ObservationIgnored private var pendingDemonstrationStart: UUID?
+    @ObservationIgnored private var pendingDemonstrationStart: (responseMessageID: UUID, index: Int)?
     @ObservationIgnored private var demonstrationReturn: DemonstrationReturn?
     /// The view Stop gives back once the version it returned to is displayed;
     /// a fit for that version's saved pose keeps it.
@@ -2030,15 +2031,22 @@ final class AppState {
 
     // MARK: Demonstrations
 
-    /// The demonstration saved with an assistant response.
-    func demonstration(forResponse messageID: UUID) -> ProjectDemonstration? {
-        messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstrations?.first
+    /// The demonstrations saved with an assistant response, in order.
+    func demonstrations(forResponse messageID: UUID) -> [ProjectDemonstration] {
+        messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstrations ?? []
     }
 
-    /// Whether `showDemonstration` can show the response's demonstration now:
-    /// its version's design, not a 3D printing view, is in the viewport.
-    func canShowDemonstration(responseMessageID: UUID) -> Bool {
-        guard let demonstration = demonstration(forResponse: responseMessageID) else { return false }
+    /// The demonstration at `index` among those saved with an assistant response.
+    func demonstration(forResponse messageID: UUID, index: Int = 0) -> ProjectDemonstration? {
+        let demonstrations = demonstrations(forResponse: messageID)
+        return demonstrations.indices.contains(index) ? demonstrations[index] : nil
+    }
+
+    /// Whether `showDemonstration` can show one of the response's
+    /// demonstrations now: its version's design, not a 3D printing view, is
+    /// in the viewport.
+    func canShowDemonstration(responseMessageID: UUID, index: Int = 0) -> Bool {
+        guard let demonstration = demonstration(forResponse: responseMessageID, index: index) else { return false }
         return !demonstration.steps.isEmpty && displaysDesign(of: demonstration.revisionID)
     }
 
@@ -2046,30 +2054,35 @@ final class AppState {
         selectedRevisionID == revisionID && builtRevisionID == revisionID && mesh != nil && !showsPrintView
     }
 
-    /// Shows a response's demonstration at `time` seconds into its timeline,
-    /// replacing any shown one. The viewport takes the scripted aspects from
-    /// it and keeps everything else the user's; the user's selection, hidden
-    /// parts, pose, section, colors and saved design never change, and no
-    /// autosave, thumbnail or undo entry results. The first step eases in
-    /// from the user's current camera, section and pose. Returns false when
-    /// the demonstration's version is not displayed; switch to it first, as
-    /// a request's version chip does. The demonstration ends by itself when
-    /// its version leaves the viewport: another version, a 3D printing view,
-    /// or a closed design.
+    /// Shows one of a response's demonstrations at `time` seconds into its
+    /// timeline, replacing any shown one. The viewport takes the scripted
+    /// aspects from it and keeps everything else the user's; the user's
+    /// selection, hidden parts, pose, section, colors and saved design never
+    /// change, and no autosave, thumbnail or undo entry results. The first
+    /// step eases in from the user's current camera, section and pose, or
+    /// from what a replaced demonstration shows. Returns false when the
+    /// demonstration's version is not displayed; switch to it first, as a
+    /// request's version chip does. The demonstration ends by itself when its
+    /// version leaves the viewport: another version, a 3D printing view, or
+    /// a closed design.
     @discardableResult
-    func showDemonstration(responseMessageID: UUID, at time: Double = 0) -> Bool {
-        guard canShowDemonstration(responseMessageID: responseMessageID),
-              var demonstration = demonstration(forResponse: responseMessageID) else { return false }
+    func showDemonstration(responseMessageID: UUID, index: Int = 0, at time: Double = 0) -> Bool {
+        guard canShowDemonstration(responseMessageID: responseMessageID, index: index),
+              var demonstration = demonstration(forResponse: responseMessageID, index: index) else { return false }
+        // The viewport keeps holding the user's camera and section from one
+        // demonstration to the next, which starts from what is shown.
+        let entry = demonstrationDisplay.map(shownDemonstrationEntry) ?? ProjectDemonstrationEntry(
+            camera: viewportView?.userCameraRig, section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
+            jointPositions: assemblyPose?.positions ?? [:])
         if demonstrationDisplay != nil { endDemonstration() }
         if let size = viewportView?.bounds.size {
             demonstration = demonstration.framed(width: Double(size.width), height: Double(size.height))
         }
-        demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.userCameraRig,
-            section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
-            jointPositions: assemblyPose?.positions ?? [:])
+        demonstrationEntry = entry
         let start = Self.demonstrationTime(time, in: demonstration)
-        demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, demonstration: demonstration,
-            time: start, frame: demonstration.frame(at: start, entry: demonstrationEntry, bounds: mesh?.bounds))
+        demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, index: index,
+            demonstration: demonstration, time: start,
+            frame: demonstration.frame(at: start, entry: demonstrationEntry, bounds: mesh?.bounds))
         refreshDemonstrationFrame(remapping: true)
         return true
     }
@@ -2230,39 +2243,41 @@ final class AppState {
     private var demonstrationCameraReturnDuration: Double { reducesMotion ? 0 : 0.32 }
     private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    /// The latest response, when it carries a demonstration.
+    /// The latest response, when it carries demonstrations.
     var latestResponseDemonstrationID: UUID? {
         guard let response = messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" }),
               response.demonstrations?.isEmpty == false else { return nil }
         return response.id
     }
 
-    /// Whether the response's demonstration can start now: on its displayed
-    /// version, or by switching to its version as a request's version chip
-    /// does, which waits while the agent works. 3D printing views show no
-    /// demonstrations.
-    func canStartDemonstration(responseMessageID: UUID) -> Bool {
-        guard let demonstration = demonstration(forResponse: responseMessageID), !demonstration.steps.isEmpty,
+    /// Whether one of the response's demonstrations can start now: on its
+    /// displayed version, or by switching to its version as a request's
+    /// version chip does, which waits while the agent works. 3D printing
+    /// views show no demonstrations.
+    func canStartDemonstration(responseMessageID: UUID, index: Int = 0) -> Bool {
+        guard let demonstration = demonstration(forResponse: responseMessageID, index: index), !demonstration.steps.isEmpty,
               !showsPrintView else { return false }
-        if canShowDemonstration(responseMessageID: responseMessageID) { return true }
+        if canShowDemonstration(responseMessageID: responseMessageID, index: index) { return true }
         return !isWorking && revisions.contains { $0.id == demonstration.revisionID }
     }
 
-    /// Whether the response's demonstration is shown or about to be.
-    func isDemonstrationLive(responseMessageID: UUID) -> Bool {
-        demonstrationDisplay?.responseMessageID == responseMessageID || pendingDemonstrationStart == responseMessageID
+    /// Whether one of the response's demonstrations is shown or about to be.
+    func isDemonstrationLive(responseMessageID: UUID, index: Int = 0) -> Bool {
+        if let display = demonstrationDisplay, display.responseMessageID == responseMessageID, display.index == index { return true }
+        return pendingDemonstrationStart.map { $0.responseMessageID == responseMessageID && $0.index == index } ?? false
     }
 
-    /// Starts a response's demonstration from its beginning, replacing any
-    /// shown one. When its version is not displayed, it first switches to
-    /// it like a request's version chip, and Stop returns to the version and
-    /// view the user had.
-    func startDemonstration(responseMessageID: UUID) {
-        guard canStartDemonstration(responseMessageID: responseMessageID),
-              let demonstration = demonstration(forResponse: responseMessageID) else { return }
-        if canShowDemonstration(responseMessageID: responseMessageID) {
+    /// Starts one of a response's demonstrations from its beginning,
+    /// replacing any shown one, such as a sibling, directly. When its version
+    /// is not displayed, it first switches to it like a request's version
+    /// chip, and Stop returns to the version and view the user had before
+    /// the first of them.
+    func startDemonstration(responseMessageID: UUID, index: Int = 0) {
+        guard canStartDemonstration(responseMessageID: responseMessageID, index: index),
+              let demonstration = demonstration(forResponse: responseMessageID, index: index) else { return }
+        if canShowDemonstration(responseMessageID: responseMessageID, index: index) {
             let back = demonstrationReturn
-            beginDemonstration(responseMessageID)
+            beginDemonstration(responseMessageID, index: index)
             // Replacing a demonstration shown on another version still returns to the user's.
             if demonstrationDisplay != nil { demonstrationReturn = back }
             return
@@ -2274,13 +2289,14 @@ final class AppState {
         stopDemonstration()
         selectRevision(demonstration.revisionID)
         guard selectedRevisionID == demonstration.revisionID else { return }
-        pendingDemonstrationStart = responseMessageID
+        pendingDemonstrationStart = (responseMessageID, index)
         demonstrationReturn = back
         applyPendingRequestSelection()
     }
 
-    private func beginDemonstration(_ responseMessageID: UUID) {
-        guard showDemonstration(responseMessageID: responseMessageID), let display = demonstrationDisplay else { return }
+    private func beginDemonstration(_ responseMessageID: UUID, index: Int) {
+        guard showDemonstration(responseMessageID: responseMessageID, index: index),
+              let display = demonstrationDisplay else { return }
         if display.demonstration.steps.count == 1 {
             // A single step eases in over its transition and stays.
             guard display.demonstration.steps[0].transition > 0 else {
@@ -2294,10 +2310,10 @@ final class AppState {
     /// Starts a demonstration once its version is displayed, and gives back
     /// the user's view once Stop has returned to theirs.
     private func applyPendingDemonstration() {
-        if let pending = pendingDemonstrationStart, canShowDemonstration(responseMessageID: pending) {
+        if let pending = pendingDemonstrationStart, canShowDemonstration(responseMessageID: pending.responseMessageID, index: pending.index) {
             let back = demonstrationReturn
             pendingDemonstrationStart = nil
-            beginDemonstration(pending)
+            beginDemonstration(pending.responseMessageID, index: pending.index)
             if demonstrationDisplay != nil { demonstrationReturn = back }
         }
         if let back = pendingDemonstrationViewReturn, displaysDesign(of: back.revisionID) {
@@ -2337,11 +2353,7 @@ final class AppState {
         guard var display = demonstrationDisplay, !display.isPlaying else { return }
         if display.isAtEnd {
             // Play Again starts from what is shown now.
-            demonstrationEntry = ProjectDemonstrationEntry(camera: viewportView?.cameraRig,
-                section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
-                    : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
-                jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:],
-                explodeOffsets: display.frame.explodeOffsets ?? [:])
+            demonstrationEntry = shownDemonstrationEntry(display)
             display.time = 0
             display.cameraReturn = nil
         } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
@@ -2353,6 +2365,15 @@ final class AppState {
         demonstrationDisplay = display
         refreshDemonstrationFrame(remapping: false)
         runDemonstrationClock()
+    }
+
+    /// What a shown demonstration's frame shows now, for a timeline to start from.
+    private func shownDemonstrationEntry(_ display: ProjectDemonstrationDisplay) -> ProjectDemonstrationEntry {
+        ProjectDemonstrationEntry(camera: viewportView?.cameraRig,
+            section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
+                : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
+            jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:],
+            explodeOffsets: display.frame.explodeOffsets ?? [:])
     }
 
     func pauseDemonstration() {

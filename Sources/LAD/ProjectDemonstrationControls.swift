@@ -19,39 +19,79 @@ enum ProjectDemonstrationText {
     }
 }
 
-/// The demonstration control inside the assistant message that carries it.
+/// The demonstrations inside the assistant message that carries them: one
+/// demonstration's control, or a compact row for each of several.
+struct ProjectDemonstrationResponseControls: View {
+    let state: AppState
+    let messageID: UUID
+    let demonstrations: [ProjectDemonstration]
+
+    var body: some View {
+        if demonstrations.count == 1 {
+            ProjectDemonstrationResponseControl(state: state, messageID: messageID, demonstration: demonstrations[0])
+        } else {
+            VStack(spacing: 4) {
+                ForEach(demonstrations.indices, id: \.self) { index in
+                    ProjectDemonstrationResponseControl(state: state, messageID: messageID, index: index,
+                                                        demonstration: demonstrations[index], compact: true)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Demonstrations")
+        }
+    }
+}
+
+/// A demonstration's control inside the assistant message that carries it.
 /// A multi-step demonstration plays and pauses; a single step toggles.
 struct ProjectDemonstrationResponseControl: View {
     let state: AppState
     let messageID: UUID
+    /// Its place among the response's demonstrations.
+    var index = 0
     let demonstration: ProjectDemonstration
+    /// One of several stacked rows: a single line, with the step count and
+    /// duration after the title and icons and titles aligned across rows.
+    var compact = false
 
     private var single: Bool { demonstration.steps.count == 1 }
 
     var body: some View {
-        let display = state.demonstrationDisplay.flatMap { $0.responseMessageID == messageID ? $0 : nil }
-        let live = state.isDemonstrationLive(responseMessageID: messageID)
+        let display = state.demonstrationDisplay.flatMap { $0.responseMessageID == messageID && $0.index == index ? $0 : nil }
+        let live = state.isDemonstrationLive(responseMessageID: messageID, index: index)
         let playing = display?.isPlaying == true
-        let enabled = live || state.canStartDemonstration(responseMessageID: messageID)
-        let shape = RoundedRectangle(cornerRadius: 9)
+        let enabled = live || state.canStartDemonstration(responseMessageID: messageID, index: index)
+        let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9)
         HStack(spacing: 6) {
             Button {
-                if !live { state.startDemonstration(responseMessageID: messageID) }
+                if !live { state.startDemonstration(responseMessageID: messageID, index: index) }
                 else if single { state.endDemonstrationPlayback() }
                 else { state.toggleDemonstrationPlayback() }
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: compact ? 8 : 10) {
                     icon(live: live, playing: playing)
-                    VStack(alignment: .leading, spacing: 1) {
+                    if compact {
                         Text(demonstration.title)
                             .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
                             .lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 8)
                         if !single {
                             Text(ProjectDemonstrationText.summary(demonstration))
                                 .font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
+                                .fixedSize()
                         }
+                    } else {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(demonstration.title)
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
+                                .lineLimit(1).truncationMode(.tail)
+                            if !single {
+                                Text(ProjectDemonstrationText.summary(demonstration))
+                                    .font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -73,8 +113,8 @@ struct ProjectDemonstrationResponseControl: View {
                 .accessibilityLabel("Stop demonstration")
             }
         }
-        .padding(.leading, 7).padding(.trailing, 6)
-        .frame(height: single ? 32 : 40)
+        .padding(.leading, compact ? 5 : 7).padding(.trailing, compact && !live ? 10 : 6)
+        .frame(height: compact ? 30 : single ? 32 : 40)
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
         .overlay(alignment: .bottomLeading) {
             if !single, let display, display.demonstration.duration > 0 {
@@ -102,24 +142,30 @@ struct ProjectDemonstrationResponseControl: View {
                 .overlay(Circle().strokeBorder(Palette.agent, lineWidth: 1.5))
                 .frame(width: 11, height: 11)
                 .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0)).frame(width: 17, height: 17))
-                .padding(.leading, 4).padding(.trailing, 2)
+                .padding(.leading, compact ? 0 : 4).padding(.trailing, compact ? 0 : 2)
+                .frame(width: compact ? 22 : nil)
         } else {
             Image(systemName: playing ? "pause.fill" : "play.fill")
-                .font(.system(size: 10))
+                .font(.system(size: compact ? 9 : 10))
                 .foregroundStyle(live ? Palette.onAgent : Palette.agent)
-                .frame(width: 26, height: 26)
+                .frame(width: compact ? 22 : 26, height: compact ? 22 : 26)
                 .background(Circle().fill(live ? Palette.agent : Palette.agent.opacity(0.14)))
         }
     }
 }
 
 /// The demonstration dock at the bottom of the viewport: a play pill for
-/// the latest response's demonstration while nothing shows, or the shown
-/// demonstration's controls.
+/// the latest response's demonstrations while nothing shows, or the shown
+/// demonstration's controls. Where a response has several, its title is a
+/// menu of theirs.
 struct ProjectDemonstrationDock: View {
     let state: AppState
     /// Keep This View; turns Section View on or off to match a scripted cut.
     var onKeepView: (Bool?) -> Void = { _ in }
+
+    /// The pills' shape. Continuous corners as round as the pill draw stray
+    /// ticks at its ends.
+    private static let pill = RoundedRectangle(cornerRadius: 15, style: .circular)
 
     var body: some View {
         if let display = state.demonstrationDisplay {
@@ -127,23 +173,112 @@ struct ProjectDemonstrationDock: View {
         } else if let responseID = state.latestResponseDemonstrationID,
                   state.canShowDemonstration(responseMessageID: responseID),
                   let demonstration = state.demonstration(forResponse: responseID) {
+            let demonstrations = state.demonstrations(forResponse: responseID)
+            if demonstrations.count > 1 {
+                idleChoices(responseID, demonstrations)
+            } else {
+                Button { state.startDemonstration(responseMessageID: responseID) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.fill").font(.system(size: 10)).foregroundStyle(Palette.agent)
+                        title(demonstration.title)
+                    }
+                    .fixedSize()
+                    .padding(.leading, 10).padding(.trailing, 13)
+                    .frame(height: 30)
+                    .background(Palette.panel.opacity(0.93), in: Self.pill)
+                    .overlay(Self.pill.strokeBorder(Palette.agent.opacity(0.45), lineWidth: 1))
+                    .contentShape(Self.pill)
+                }
+                .buttonStyle(.plain)
+                .help(demonstration.title)
+                .accessibilityLabel("Play demonstration")
+                .accessibilityValue(demonstration.title)
+            }
+        }
+    }
+
+    /// The play pill for the first of several demonstrations, with a menu of them all.
+    private func idleChoices(_ responseID: UUID, _ demonstrations: [ProjectDemonstration]) -> some View {
+        let first = demonstrations[0]
+        return HStack(spacing: 0) {
             Button { state.startDemonstration(responseMessageID: responseID) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "play.fill").font(.system(size: 10)).foregroundStyle(Palette.agent)
-                    title(demonstration.title)
+                    title(first.title)
                 }
-                .fixedSize()
-                .padding(.leading, 10).padding(.trailing, 13)
+                .padding(.leading, 10).padding(.trailing, 9)
                 .frame(height: 30)
-                .background(Palette.panel.opacity(0.93), in: RoundedRectangle(cornerRadius: 15))
-                .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.agent.opacity(0.45), lineWidth: 1))
-                .contentShape(RoundedRectangle(cornerRadius: 15))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(demonstration.title)
+            .help(first.title)
             .accessibilityLabel("Play demonstration")
-            .accessibilityValue(demonstration.title)
+            .accessibilityValue(first.title)
+            Rectangle().fill(Palette.agent.opacity(0.3)).frame(width: 1, height: 16)
+                .accessibilityHidden(true)
+            choices(responseID, demonstrations, live: nil) {
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color(white: 0.82))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .help("Demonstrations")
+            .accessibilityLabel("Choose demonstration")
         }
+        .fixedSize()
+        .background(Palette.panel.opacity(0.93), in: Self.pill)
+        .overlay(Self.pill.strokeBorder(Palette.agent.opacity(0.45), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Demonstrations")
+    }
+
+    /// A native menu of a response's demonstrations by title that starts the
+    /// one chosen. While one of them shows, it is checked and the menu also
+    /// reveals the response.
+    private func choices<Label: View>(_ responseID: UUID, _ demonstrations: [ProjectDemonstration], live: Int?,
+                                      @ViewBuilder label: () -> Label) -> some View {
+        Menu {
+            if let live {
+                Picker("Demonstration", selection: Binding(get: { live }, set: { index in
+                    if index != live { state.startDemonstration(responseMessageID: responseID, index: index) }
+                })) {
+                    ForEach(demonstrations.indices, id: \.self) { index in Text(demonstrations[index].title).tag(index) }
+                }
+                .pickerStyle(.inline).labelsHidden()
+                Divider()
+                Button("Show Response") { state.revealDemonstrationResponse() }
+            } else {
+                ForEach(demonstrations.indices, id: \.self) { index in
+                    Button(demonstrations[index].title) { state.startDemonstration(responseMessageID: responseID, index: index) }
+                }
+            }
+        } label: {
+            label()
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    }
+
+    /// Whether the shown demonstration's response has others to choose from.
+    private func hasSiblings(_ display: ProjectDemonstrationDisplay) -> Bool {
+        state.demonstrations(forResponse: display.responseMessageID).count > 1
+    }
+
+    /// The shown demonstration's title as a menu of its response's demonstrations.
+    private func titleMenu(_ display: ProjectDemonstrationDisplay, font: Font, color: Color) -> some View {
+        let title = display.demonstration.title
+        return choices(display.responseMessageID, state.demonstrations(forResponse: display.responseMessageID),
+                       live: display.index) {
+            HStack(spacing: 4) {
+                Text(title).font(font).foregroundStyle(color)
+                    .lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(color)
+            }
+            .contentShape(Rectangle())
+        }
+        .help("Demonstrations")
+        .accessibilityLabel("Demonstration")
+        .accessibilityValue(title)
     }
 
     @ViewBuilder
@@ -152,14 +287,18 @@ struct ProjectDemonstrationDock: View {
             Circle().fill(Palette.agent).frame(width: 9, height: 9)
                 .background(Circle().fill(Palette.agent.opacity(0.22)).frame(width: 15, height: 15))
                 .accessibilityHidden(true)
-            title(display.demonstration.title)
+            if hasSiblings(display) {
+                titleMenu(display, font: .system(size: 12), color: Color(white: 0.91)).frame(maxWidth: 360)
+            } else {
+                title(display.demonstration.title)
+            }
             stopButton
         }
         .fixedSize()
         .padding(.leading, 11).padding(.trailing, 6)
         .frame(height: 30)
-        .background(Palette.panel.opacity(0.95), in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1))
+        .background(Palette.panel.opacity(0.95), in: Self.pill)
+        .overlay(Self.pill.strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Demonstration")
     }
@@ -213,22 +352,28 @@ struct ProjectDemonstrationDock: View {
                     }
                 }
                 .padding(.leading, 10).padding(.trailing, 8)
-                .layoutPriority(1)
+                // The title menu of several demonstrations shares the room.
+                .layoutPriority(hasSiblings(display) ? 0 : 1)
                 Text("\(step + 1) / \(count)")
                     .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Palette.muted)
                     .fixedSize()
                     .padding(.leading, 2).padding(.trailing, 6)
                     .accessibilityLabel("Step \(step + 1) of \(count)")
-                Button { state.revealDemonstrationResponse() } label: {
-                    Text(demonstration.title).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        .lineLimit(1).truncationMode(.tail)
+                if hasSiblings(display) {
+                    titleMenu(display, font: .system(size: 11), color: Palette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                } else {
+                    Button { state.revealDemonstrationResponse() } label: {
+                        Text(demonstration.title).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show response")
+                    .accessibilityLabel("Show response")
+                    .accessibilityValue(demonstration.title)
                 }
-                .buttonStyle(.plain)
-                .help("Show response")
-                .accessibilityLabel("Show response")
-                .accessibilityValue(demonstration.title)
                 transportButton("pin.fill", label: "Keep this view") { onKeepView(state.keepDemonstrationView()) }
                 stopButton
             }

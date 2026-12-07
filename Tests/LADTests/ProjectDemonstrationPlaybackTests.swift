@@ -80,6 +80,83 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testASiblingStartsDirectlyAndStopReturnsToWhatTheUserHad() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        try fixture.giveSingleResponseASibling()
+        state.selectRevision(fixture.firstID)
+        state.selectedSolids = [0]
+        XCTAssertEqual(state.demonstrations(forResponse: fixture.singleID).map(\.title), ["The lid", "Around again"])
+        XCTAssertTrue(state.canStartDemonstration(responseMessageID: fixture.singleID, index: 1))
+        XCTAssertFalse(state.canStartDemonstration(responseMessageID: fixture.singleID, index: 2))
+
+        state.startDemonstration(responseMessageID: fixture.singleID, index: 1)
+        XCTAssertEqual(state.selectedRevisionID, fixture.secondID, "Starting switches to the demonstrations' version.")
+        XCTAssertEqual(state.demonstrationDisplay?.index, 1)
+        XCTAssertEqual(state.demonstrationDisplay?.demonstration.title, "Around again")
+        XCTAssertTrue(state.isDemonstrationLive(responseMessageID: fixture.singleID, index: 1))
+        XCTAssertFalse(state.isDemonstrationLive(responseMessageID: fixture.singleID), "Only one demonstration is live.")
+        XCTAssertEqual(state.capturedRequestView()?.demonstration?.demonstrationID, "around",
+                       "A request records which of the response's demonstrations shows.")
+
+        state.advanceDemonstration(by: 1.5)
+        state.startDemonstration(responseMessageID: fixture.singleID, index: 0)
+        XCTAssertEqual(state.demonstrationDisplay?.index, 0, "A sibling replaces the shown demonstration directly.")
+        XCTAssertEqual(state.demonstrationDisplay?.time, 0)
+        XCTAssertEqual(state.selectedRevisionID, fixture.secondID)
+        XCTAssertFalse(state.isDemonstrationLive(responseMessageID: fixture.singleID, index: 1))
+        let request = try XCTUnwrap(state.capturedRequestView()?.demonstration)
+        XCTAssertNil(request.demonstrationID, "The default demonstration has no ID.")
+        XCTAssertEqual(request.responseMessageID, fixture.singleID)
+
+        state.endDemonstrationPlayback()
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertEqual(state.selectedRevisionID, fixture.firstID, "Stop returns to the version the user had before the first.")
+        XCTAssertEqual(state.selectedSolids, [0], "Stop gives back the user's selection.")
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testASiblingEasesInFromWhatIsShownAndTheViewportKeepsTheUsersCamera() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        try fixture.giveSingleResponseASibling()
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        state.viewportView = view
+        func sync() {
+            view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        demonstrationHiddenSolids: state.viewportDemonstrationHiddenSolids,
+                        demonstrationView: state.viewportDemonstrationView)
+        }
+        sync()
+        let user = ProjectDemonstrationCamera(view.cameraRig)
+        state.startDemonstration(responseMessageID: fixture.singleID, index: 1)
+        state.advanceDemonstration(by: 1.5)
+        sync()
+        let shown = ProjectDemonstrationCamera(view.cameraRig)
+        XCTAssertNotEqual(shown, user)
+
+        state.startDemonstration(responseMessageID: fixture.singleID, index: 0)
+        let start = try XCTUnwrap(state.demonstrationDisplay?.frame.camera)
+        for axis in 0..<3 { XCTAssertEqual(start.target[axis], shown.target[axis], accuracy: 1e-9) }
+        XCTAssertEqual(start.yaw, shown.yaw, accuracy: 1e-9, "The sibling eases in from the camera shown, not the user's.")
+        XCTAssertEqual(start.distance, shown.distance, accuracy: 1e-9)
+        sync()
+        XCTAssertEqual(ProjectDemonstrationCamera(view.userCameraRig), user, "The viewport still holds the user's camera for Stop.")
+        state.advanceDemonstration(by: 1.1)
+        sync()
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), fixture.single.steps[0].camera)
+
+        state.endDemonstrationPlayback()
+        sync()
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertEqual(ProjectDemonstrationCamera(view.userCameraRig), user, "Stop gives back the user's camera.")
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testThreeDPrintingViewsShowNoDemonstrations() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -271,7 +348,7 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         defer { fixture.cleanUp() }
         let demonstration = fixture.multiple
         let time = demonstration.time(ofStep: 1, transitionProgress: 0.5)
-        let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), demonstration: demonstration, time: time,
+        let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), index: 0, demonstration: demonstration, time: time,
             frame: demonstration.frame(at: time, entry: ProjectDemonstrationEntry(camera: CameraRig())))
         XCTAssertEqual(display.viewportCamera(reducingMotion: true), demonstration.steps[1].camera)
         XCTAssertNotEqual(display.viewportCamera(reducingMotion: false), demonstration.steps[1].camera,
@@ -436,6 +513,15 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
                                ChatMessage(role: "user", content: "Which is the lid?"),
                                ChatMessage(id: singleID, role: "assistant", content: "This one.", phase: "response",
                                            demonstrations: [single])]
+        }
+
+        /// The latest response carries a second demonstration, the timeline under its own ID and title.
+        func giveSingleResponseASibling() throws {
+            var sibling = multiple
+            sibling.id = "around"
+            sibling.title = "Around again"
+            let index = try XCTUnwrap(state.messages.firstIndex { $0.id == singleID })
+            state.messages[index].demonstrations = [single, sibling]
         }
 
         func cleanUp() {

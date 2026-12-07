@@ -652,8 +652,8 @@ private struct WorkspaceMessageList: View {
                     }
                 }
             }
-            if message.role == "assistant", let demonstration = message.demonstrations?.first {
-                ProjectDemonstrationResponseControl(state: state, messageID: message.id, demonstration: demonstration)
+            if message.role == "assistant", let demonstrations = message.demonstrations, !demonstrations.isEmpty {
+                ProjectDemonstrationResponseControls(state: state, messageID: message.id, demonstrations: demonstrations)
             }
         }
         .padding(message.role == "user" ? Self.userMessagePadding : 0)
