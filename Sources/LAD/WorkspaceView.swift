@@ -374,7 +374,7 @@ private struct WorkspaceViewer: View {
                         }
                     }
                     Spacer()
-                    ViewportOrientationCubeControl(reference: viewportReference).frame(width: 108, height: 108)
+                    ViewportOrientationCubeControl(reference: viewportReference).frame(width: 128, height: 128)
                 }.padding(22)
                 Spacer()
                 ProjectDemonstrationDock(state: state, onKeepView: { cut in

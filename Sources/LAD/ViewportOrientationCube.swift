@@ -278,7 +278,7 @@ final class ViewportOrientationCube: NSView {
         if let applicationObserver { NotificationCenter.default.removeObserver(applicationObserver) }
     }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 108, height: 108) }
+    override var intrinsicContentSize: NSSize { NSSize(width: 128, height: 128) }
     override var isOpaque: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -364,7 +364,7 @@ final class ViewportOrientationCube: NSView {
             m21: face.vertical.dx, m22: face.vertical.dy, tX: face.center.x, tY: face.center.y)
         transform.concat()
         let label = NSAttributedString(string: face.direction.title, attributes: [
-            .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 10.8, weight: .semibold),
             .foregroundColor: NSColor(calibratedWhite: 0.13, alpha: 1)
         ])
         let size = label.size()
