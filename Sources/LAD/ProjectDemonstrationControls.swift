@@ -7,18 +7,6 @@ extension Palette {
     static let onAgent = Color(red: 0.027, green: 0.137, blue: 0.169)
 }
 
-/// "N steps · m:ss" for a multi-step demonstration.
-enum ProjectDemonstrationText {
-    static func duration(_ seconds: Double) -> String {
-        let whole = max(0, Int(seconds.rounded()))
-        return "\(whole / 60):" + String(format: "%02d", whole % 60)
-    }
-
-    static func summary(_ demonstration: ProjectDemonstration) -> String {
-        "\(demonstration.steps.count) steps · \(duration(demonstration.duration))"
-    }
-}
-
 /// The demonstrations inside the assistant message that carries them: one
 /// demonstration's control, or a compact row for each of several.
 struct ProjectDemonstrationResponseControls: View {
@@ -43,15 +31,14 @@ struct ProjectDemonstrationResponseControls: View {
 }
 
 /// A demonstration's control inside the assistant message that carries it.
-/// A multi-step demonstration plays and pauses; a single step toggles.
+/// It starts the demonstration, and its icon turns to stop while it shows.
 struct ProjectDemonstrationResponseControl: View {
     let state: AppState
     let messageID: UUID
     /// Its place among the response's demonstrations.
     var index = 0
     let demonstration: ProjectDemonstration
-    /// One of several stacked rows: a single line, with the step count and
-    /// duration after the title and icons and titles aligned across rows.
+    /// One of several stacked rows, with icons and titles aligned across rows.
     var compact = false
 
     private var single: Bool { demonstration.steps.count == 1 }
@@ -59,62 +46,29 @@ struct ProjectDemonstrationResponseControl: View {
     var body: some View {
         let display = state.demonstrationDisplay.flatMap { $0.responseMessageID == messageID && $0.index == index ? $0 : nil }
         let live = state.isDemonstrationLive(responseMessageID: messageID, index: index)
-        let playing = display?.isPlaying == true
         let enabled = live || state.canStartDemonstration(responseMessageID: messageID, index: index)
         let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9)
-        HStack(spacing: 6) {
-            Button {
-                if !live { state.startDemonstration(responseMessageID: messageID, index: index) }
-                else if single { state.endDemonstrationPlayback() }
-                else { state.toggleDemonstrationPlayback() }
-            } label: {
-                HStack(spacing: compact ? 8 : 10) {
-                    icon(live: live, playing: playing)
-                    if compact {
-                        Text(demonstration.title)
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
-                            .lineLimit(1).truncationMode(.tail)
-                        Spacer(minLength: 8)
-                        if !single {
-                            Text(ProjectDemonstrationText.summary(demonstration))
-                                .font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
-                                .fixedSize()
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(demonstration.title)
-                                .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
-                                .lineLimit(1).truncationMode(.tail)
-                            if !single {
-                                Text(ProjectDemonstrationText.summary(demonstration))
-                                    .font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
+        Button {
+            if live { state.endDemonstrationPlayback() }
+            else { state.startDemonstration(responseMessageID: messageID, index: index) }
+        } label: {
+            HStack(spacing: compact ? 8 : 10) {
+                icon(live: live)
+                Text(demonstration.title)
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .disabled(!enabled)
-            .help(demonstration.title)
-            .accessibilityLabel(single ? "Show demonstration" : playing ? "Pause demonstration" : "Play demonstration")
-            .accessibilityValue(single ? (live ? "\(demonstration.title), shown" : demonstration.title)
-                                : "\(demonstration.title), \(ProjectDemonstrationText.summary(demonstration))")
-            if live {
-                Button { state.endDemonstrationPlayback() } label: {
-                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Palette.muted)
-                        .frame(width: 26, height: 26).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Stop demonstration")
-                .accessibilityLabel("Stop demonstration")
-            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
         }
-        .padding(.leading, compact ? 5 : 7).padding(.trailing, compact && !live ? 10 : 6)
-        .frame(height: compact ? 30 : single ? 32 : 40)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(demonstration.title)
+        .accessibilityLabel(live ? "Stop demonstration" : single ? "Show demonstration" : "Play demonstration")
+        .accessibilityValue(demonstration.title)
+        .padding(.leading, 5).padding(.trailing, 10)
+        .frame(height: compact ? 30 : 32)
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
         .overlay(alignment: .bottomLeading) {
             if !single, let display, display.demonstration.duration > 0 {
@@ -134,22 +88,19 @@ struct ProjectDemonstrationResponseControl: View {
         .accessibilityLabel("Demonstration")
     }
 
+    /// Play, or a ring for a single step, and stop in its place while live.
     @ViewBuilder
-    private func icon(live: Bool, playing: Bool) -> some View {
-        if single {
-            Circle()
-                .fill(live ? Palette.agent : .clear)
-                .overlay(Circle().strokeBorder(Palette.agent, lineWidth: 1.5))
+    private func icon(live: Bool) -> some View {
+        if single && !live {
+            Circle().strokeBorder(Palette.agent, lineWidth: 1.5)
                 .frame(width: 11, height: 11)
-                .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0)).frame(width: 17, height: 17))
-                .padding(.leading, compact ? 0 : 4).padding(.trailing, compact ? 0 : 2)
-                .frame(width: compact ? 22 : nil)
+                .frame(width: 22, height: 22)
         } else {
-            Image(systemName: playing ? "pause.fill" : "play.fill")
-                .font(.system(size: compact ? 9 : 10))
-                .foregroundStyle(live ? Palette.onAgent : Palette.agent)
-                .frame(width: compact ? 22 : 26, height: compact ? 22 : 26)
-                .background(Circle().fill(live ? Palette.agent : Palette.agent.opacity(0.14)))
+            Image(systemName: live ? "stop.fill" : "play.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Palette.agent)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0.14)))
         }
     }
 }
