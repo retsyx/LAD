@@ -1833,22 +1833,22 @@ final class CADAgentTools {
                 specs.append(step.spec); applied.append(step.applied)
             } catch let error as LADError { throw LADError.message("steps[\(index)]: \(error.localizedDescription)") }
         }
-        guard let neutral = ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds) else {
-            throw LADError.message("The design has no bounds to frame a demonstration.")
-        }
         let parts = artifact.parts, motion = preview.assemblyMotion, initialPose = preview.assemblyPose
-        let start = initialPose?.positions
-            ?? Dictionary(motion?.joints.map { ($0.id, $0.position) } ?? [], uniquingKeysWith: { first, _ in first })
         // The version is known only when a response commits; it is set then.
-        let version = ProjectDemonstrationVersion(revisionID: UUID(), parts: parts, camera: neutral, jointPositions: start)
-        let resolving = Task.detached(priority: .userInitiated) { () throws -> (ProjectDemonstration, [AssemblyPose?]) in
+        var version = ProjectDemonstrationVersion(revisionID: UUID(), parts: parts, preview: preview, pose: initialPose)
+        if initialPose == nil, let motion {
+            version.jointPositions = Dictionary(motion.joints.map { ($0.id, $0.position) }, uniquingKeysWith: { first, _ in first })
+        }
+        let resolving = Task.detached(priority: .userInitiated) { [version] () throws -> (ProjectDemonstration, [AssemblyPose?]) in
             var solved = [Int: AssemblyPose]()
             var posing = specs.indices.filter { specs[$0].jointPositions != nil }.makeIterator()
             let demonstration = try ProjectDemonstration.resolve(title: title, steps: specs, version: version) { positions, driving in
-                guard let step = posing.next(), let motion else { return positions }
+                guard let step = posing.next(), let motion else {
+                    return AssemblyPose(positions: positions, solidTransforms: version.solidTransforms)
+                }
                 let pose = try motion.solve(parts: parts, positions: positions, driving: driving)
                 solved[step] = pose
-                return pose.positions
+                return pose
             }
             // Playback solves each moment's eased pose without a driving
             // joint; every pose it can ask for must solve.
@@ -1944,9 +1944,11 @@ final class CADAgentTools {
             guard let camera = raw as? [String: Any] else { throw LADError.message("A step's camera must be an object of lad_render camera arguments.") }
             try allowed(camera, ["view", "yawDegrees", "elevationDegrees", "rollDegrees", "cameraPosition", "cameraTarget", "zoom"])
             let preset = try string("view", camera) ?? "isometric"
-            let pose = try renderCamera(camera).resolved(view: preset, bounds: preview.bounds, width: 1_024, height: 768,
-                                                         orthographic: false)
-            spec.camera = ProjectDemonstrationCamera(pose.rig)
+            guard ["isometric", "front", "back", "top", "bottom", "left", "right"].contains(preset) else {
+                throw LADError.message("A step's camera view is isometric, front, back, top, bottom, left or right.")
+            }
+            // Resolved with the step, for the parts it shows.
+            spec.camera = ProjectDemonstrationCameraRequest(view: preset, camera: try renderCamera(camera))
         }
         if let raw = values["section"] {
             if let text = raw as? String {

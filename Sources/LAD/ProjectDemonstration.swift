@@ -69,6 +69,23 @@ struct ProjectDemonstrationCamera: Codable, Sendable, Equatable {
     }
 }
 
+/// A step's camera in `lad_render`'s vocabulary: a preset view and its
+/// camera arguments. Resolved like `lad_render` resolves them for the parts
+/// it shows: the automatic fit, the default target and zoom frame the parts
+/// the step shows where the step shows them; an explicit position and target
+/// keep their exact meaning.
+struct ProjectDemonstrationCameraRequest: Sendable, Equatable {
+    var view = "isometric"
+    var camera = CADAgentCamera()
+
+    /// The camera framing `bounds` at 4:3 in perspective, which frames the
+    /// same at its target in either projection; `ProjectDemonstration.framed`
+    /// fits other viewport shapes.
+    func resolved(bounds: [Double]) throws -> ProjectDemonstrationCamera {
+        ProjectDemonstrationCamera(try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig)
+    }
+}
+
 /// Parts and features the agent points out together, optionally with a
 /// callout label. Recorded like a request's selection (see
 /// `ProjectRequestView.capture`), so stable part IDs find solids a replay
@@ -138,16 +155,16 @@ struct ProjectDemonstrationExplode: Sendable, Equatable {
 }
 
 /// A step as the agent stages it. Every aspect is optional; a value carries
-/// forward to later steps until another step sets it. Values are already in
-/// the version's terms: cameras and section planes resolved from the
-/// `lad_render` vocabulary, highlight targets recorded with their part IDs.
+/// forward to later steps until another step sets it. Section planes are
+/// already in the version's terms and highlight targets recorded with their
+/// part IDs; the camera is resolved for what the step shows.
 struct ProjectDemonstrationStepSpec: Sendable, Equatable {
     enum Section: Sendable, Equatable {
         case off
         case plane(ProjectRequestSection)
     }
 
-    var camera: ProjectDemonstrationCamera? = nil
+    var camera: ProjectDemonstrationCameraRequest? = nil
     var section: Section? = nil
     /// Requested positions by joint; joints the step leaves out keep the
     /// previous step's positions. The resolver solves the complete pose.
@@ -205,10 +222,73 @@ struct ProjectDemonstrationVersion: Sendable {
     var revisionID: UUID
     /// The version's part hierarchy, which expands folders to their parts.
     var parts: [PartNode]
-    /// The fitted isometric camera (see `ProjectDemonstrationCamera.fittedIsometric`).
-    var camera: ProjectDemonstrationCamera
-    /// The version's pose by joint.
+    /// The design's bounds as built, and each solid's.
+    var bounds: [Double]
+    var solidBounds: [Int: [Double]] = [:]
+    /// The version's pose by joint, and the row-major placements it gives solids.
     var jointPositions: [String: Double] = [:]
+    var solidTransforms: [Int: [Double]] = [:]
+
+    init(revisionID: UUID, parts: [PartNode], bounds: [Double], solidBounds: [Int: [Double]] = [:],
+         jointPositions: [String: Double] = [:], solidTransforms: [Int: [Double]] = [:]) {
+        self.revisionID = revisionID
+        self.parts = parts
+        self.bounds = bounds
+        self.solidBounds = solidBounds
+        self.jointPositions = jointPositions
+        self.solidTransforms = solidTransforms
+    }
+
+    /// The version `preview` shows at `pose`. Solid bounds are the viewport's:
+    /// exact native bounds, or the triangles' for a preview without them.
+    init(revisionID: UUID, parts: [PartNode], preview: PreviewMesh, pose: AssemblyPose?) {
+        var solidBounds = [Int: [Double]]()
+        for part in preview.topology?.parts ?? [] where part.bounds.count == 6 && part.bounds.allSatisfy(\.isFinite) {
+            solidBounds[part.solidIndex] = part.bounds
+        }
+        let triangles = preview.triangleIndices.count / 3
+        let owners = preview.triangleSolids?.count == triangles ? preview.triangleSolids : nil
+        var low = [Int: SIMD3<Double>](), high = [Int: SIMD3<Double>]()
+        for triangle in 0..<triangles {
+            let solid = owners?[triangle] ?? 0
+            guard solidBounds[solid] == nil else { continue }
+            for corner in 0..<3 {
+                let index = Int(preview.triangleIndices[triangle * 3 + corner])
+                guard index * 3 + 2 < preview.positions.count else { continue }
+                let point = SIMD3<Double>(preview.position(index))
+                low[solid] = simd_min(low[solid] ?? point, point)
+                high[solid] = simd_max(high[solid] ?? point, point)
+            }
+        }
+        for (solid, minimum) in low {
+            guard let maximum = high[solid] else { continue }
+            solidBounds[solid] = [minimum.x, minimum.y, minimum.z, maximum.x, maximum.y, maximum.z]
+        }
+        self.init(revisionID: revisionID, parts: parts, bounds: preview.bounds, solidBounds: solidBounds,
+                  jointPositions: pose?.positions ?? [:], solidTransforms: pose?.solidTransforms ?? [:])
+    }
+
+    /// What a camera's automatic fit frames, as `lad_render` fits the parts
+    /// it shows (see `CADSceneView.configureAgentView`): the solids not
+    /// `hidden`, where `placements` put them, or every solid when none is shown.
+    func fittingBounds(hidden: Set<Int>, placements: [Int: [Double]]) -> [Double] {
+        var matrices = [Int: simd_double4x4]()
+        for (solid, values) in placements {
+            // The viewport shows an invalid pose as built.
+            guard solidBounds[solid] != nil, let matrix = ViewportRigidTransform.matrix(values) else { matrices = [:]; break }
+            matrices[solid] = matrix
+        }
+        func union(_ solids: [Int]) -> [Double]? {
+            let boxes = solids.compactMap { solid in
+                solidBounds[solid].map { ViewportRigidTransform.bounds($0, matrix: matrices[solid] ?? matrix_identity_double4x4) }
+            }
+            guard !boxes.isEmpty else { return nil }
+            return (0..<3).map { axis in boxes.map { $0[axis] }.min()! } + (0..<3).map { axis in boxes.map { $0[axis + 3] }.max()! }
+        }
+        let all = matrices.isEmpty ? bounds : union(Array(solidBounds.keys)) ?? bounds
+        guard !hidden.isEmpty else { return all }
+        return union(solidBounds.keys.filter { !hidden.contains($0) }) ?? all
+    }
 }
 
 /// A title plus ordered steps the agent stages with one assistant response,
@@ -239,9 +319,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     func scripts(_ aspect: ProjectDemonstrationAspect) -> Bool { scriptedAspects.contains(aspect) }
 
     /// The demonstration framed for a `width`×`height` viewport. Scripted
-    /// cameras are fitted at 4:3, which frames the design within the height
-    /// of any view at least as wide as it is tall; a narrower view moves each
-    /// camera back so the same framing fits its width.
+    /// cameras are fitted at 4:3, which frames what each step shows within
+    /// the height of any view at least as wide as it is tall; a narrower view
+    /// moves each camera back so the same framing fits its width.
     func framed(width: Double, height: Double) -> ProjectDemonstration {
         let aspect = width / height
         guard scripts(.camera), aspect.isFinite, aspect > 0, aspect < 1 else { return self }
@@ -258,8 +338,10 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// scripted aspect the first step leaves unset starts neutral (fitted
     /// isometric camera, no section, the version's pose, every part shown,
     /// nothing highlighted), unset timing takes its default, and highlighted
-    /// and dimensioned parts are taken out of the hidden ones. `solve`
-    /// completes a requested pose, given the driving joint, as
+    /// and dimensioned parts are taken out of the hidden ones. A step's camera
+    /// is resolved like `lad_render`'s for the parts the step shows, where its
+    /// pose and explode place them; the neutral camera frames the first
+    /// step's. `solve` completes a requested pose, given the driving joint, as
     /// `AssemblyMotion.solve` does. A pose it cannot solve, or a part or
     /// folder ID naming no part with geometry, rejects the whole
     /// demonstration with an error naming the step and the item.
@@ -269,7 +351,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// A dimension between two parts of a design with joints holds the pose
     /// it is measured at, so it scripts the pose.
     static func resolve(title: String, steps specs: [ProjectDemonstrationStepSpec], version: ProjectDemonstrationVersion,
-                        solve: ([String: Double], String?) throws -> [String: Double]) throws -> ProjectDemonstration {
+                        solve: ([String: Double], String?) throws -> AssemblyPose) throws -> ProjectDemonstration {
         var aspects = Set<ProjectDemonstrationAspect>()
         for spec in specs {
             if spec.camera != nil { aspects.insert(.camera) }
@@ -288,9 +370,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         }
         let leaves = ProjectDemonstrationTargets.partSolids(in: version.parts)
         let allParts = leaves.keys.sorted()
-        var camera = version.camera
+        var camera: ProjectDemonstrationCamera?
         var section: ProjectRequestSection?
-        var positions = version.jointPositions
+        var positions = version.jointPositions, placements = version.solidTransforms
         var hidden = [String](), ghosted = [String]()
         var offsets = [String: [Double]]()
         var highlight = [ProjectDemonstrationHighlightGroup]()
@@ -306,7 +388,6 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 }
                 return ProjectDemonstrationTargets.parts(ids, in: version.parts)
             }
-            if let value = spec.camera { camera = value }
             switch spec.section {
             case .off?: section = nil
             case .plane(let plane)?: section = plane
@@ -314,7 +395,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             }
             if let requested = spec.jointPositions {
                 do {
-                    positions = try solve(positions.merging(requested) { $1 }, spec.drivingJoint)
+                    let pose = try solve(positions.merging(requested) { $1 }, spec.drivingJoint)
+                    positions = pose.positions
+                    placements = pose.solidTransforms
                 } catch let error as LADError {
                     throw LADError.message("steps[\(index)]: the assembly cannot reach jointPositions \(Self.describe(requested)): \(error.localizedDescription)")
                 }
@@ -337,6 +420,16 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 dimensioned = Set(dimensions.flatMap { [$0.from.partID, $0.to.partID] }.compactMap { $0 })
             }
             let highlighted = highlight.reduce(into: dimensioned) { $0.formUnion($1.partIDs) }
+            let hiddenParts = hidden.filter { !highlighted.contains($0) }
+            if aspects.contains(.camera), spec.camera != nil || camera == nil {
+                // Frame the parts the step shows, where it shows them.
+                let shown = version.fittingBounds(
+                    hidden: aspects.contains(.visibility) ? ProjectDemonstrationTargets.solids(ofParts: hiddenParts, in: version.parts) : [],
+                    placements: ProjectDemonstrationTargets.exploding(placements, by: ProjectDemonstrationTargets.solidOffsets(
+                        aspects.contains(.explode) ? offsets : nil, in: version.parts)))
+                do { camera = try (spec.camera ?? ProjectDemonstrationCameraRequest()).resolved(bounds: shown) }
+                catch let error as LADError { throw LADError.message("steps[\(index)]: camera: \(error.localizedDescription)") }
+            }
             let caption = spec.caption.flatMap { $0.isEmpty ? nil : $0 }
             steps.append(ProjectDemonstrationStep(
                 caption: caption,
@@ -346,7 +439,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 section: aspects.contains(.section) ? section : nil,
                 jointPositions: aspects.contains(.pose) ? positions : nil,
                 explodeOffsets: aspects.contains(.explode) ? offsets : nil,
-                hiddenPartIDs: aspects.contains(.visibility) ? hidden.filter { !highlighted.contains($0) } : nil,
+                hiddenPartIDs: aspects.contains(.visibility) ? hiddenParts : nil,
                 ghostedPartIDs: aspects.contains(.visibility) ? ghosted : nil,
                 highlight: aspects.contains(.highlight) ? highlight : nil,
                 dimensions: aspects.contains(.dimensions) ? [] : nil))

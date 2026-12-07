@@ -51,14 +51,70 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertEqual(lid.parts.map(\.partID), ["lid"])
         XCTAssertEqual(lid.parts.first?.solidIndex, 1)
         XCTAssertNotNil(lid.parts.first?.anchor?.volume, "Targets are recorded with anchors, like a request's selection.")
-        let front = try CADAgentCamera(zoom: 1.5).resolved(view: "front", bounds: fixture.preview.bounds, width: 1_024,
+        // The step's pose slides the lid 3 mm along +X; its camera frames it there.
+        let front = try CADAgentCamera(zoom: 1.5).resolved(view: "front", bounds: [-3, -2, -1, 6, 2, 1], width: 1_024,
                                                            height: 768, orthographic: false)
-        XCTAssertEqual(staged.steps[1].camera, ProjectDemonstrationCamera(front.rig))
+        assertCamera(staged.steps[1].camera, ProjectDemonstrationCamera(front.rig))
         XCTAssertEqual(staged.steps[0].camera, ProjectDemonstrationCamera.fittedIsometric(bounds: fixture.preview.bounds))
         XCTAssertEqual(staged.steps[1].section?.normal, [0, 1, 0])
         XCTAssertNil(staged.steps[2].section)
         XCTAssertEqual(staged.steps[2].hiddenPartIDs, [], "A highlighted part is never hidden.")
         XCTAssertEqual(staged.steps[2].ghostedPartIDs, ["base"])
+    }
+
+    @MainActor
+    func testAStepsCameraFramesWhatItShowsAsLadRenderDoes() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let result = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Framed", "steps": [
+            ["showOnly": ["lid"], "camera": ["view": "front"]],
+            ["showOnly": ["base", "lid"], "explode": [["parts": ["lid"], "offset": [0, 0, 20]]], "camera": [String: Any]()],
+            ["jointPositions": ["slide": 4], "explode": [Any](), "camera": ["zoom": 2]],
+            ["camera": ["cameraPosition": [0, -30, 0], "cameraTarget": [0, 0, 0]], "showOnly": ["lid"]],
+            ["showOnly": ["base"]]
+        ] as [[String: Any]]])
+        XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["camera", "pose", "explode", "visibility"])
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        func fitted(_ bounds: [Double], view: String = "isometric", camera: CADAgentCamera = CADAgentCamera()) throws
+            -> ProjectDemonstrationCamera {
+            ProjectDemonstrationCamera(try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig)
+        }
+        XCTAssertEqual(staged.steps[0].camera, try fitted([1, -2, -1, 3, 2, 1], view: "front"), "The lid alone fills the view.")
+        XCTAssertEqual(staged.steps[1].camera, try fitted([-3, -2, -1, 3, 2, 21]), "The fit follows the lid where the explode moves it.")
+        assertCamera(staged.steps[2].camera, try fitted([-3, -2, -1, 7, 2, 1], camera: CADAgentCamera(zoom: 2)),
+                     "Zoom is relative to the fit at the step's pose.")
+        let exact = try XCTUnwrap(staged.steps[3].camera)
+        XCTAssertEqual(exact.target, [0, 0, 0], "An explicit target and position keep their exact meaning.")
+        XCTAssertEqual(exact.distance, 30, accuracy: 1e-9)
+        XCTAssertEqual(exact.yaw, -.pi / 2, accuracy: 1e-12)
+        XCTAssertEqual(staged.steps[4].camera, exact, "A step without a camera keeps the previous view.")
+
+        // The same arguments frame the same view in lad_render, and the step renders with it.
+        func view(_ arguments: [String: Any]) async throws -> (target: [Double], distance: Double) {
+            var arguments = arguments
+            arguments["projection"] = "perspective"
+            let metadata = try await tools.handle(name: "lad_render", arguments: arguments).metadata
+            return (try XCTUnwrap(metadata["cameraTarget"] as? [Double]), try XCTUnwrap(metadata["cameraDistance"] as? Double))
+        }
+        for (step, arguments) in [(0, ["view": "front", "solidIndices": [1]]),
+                                  (2, ["jointPositions": ["slide": 4], "zoom": 2])] as [(Int, [String: Any])] {
+            let camera = try XCTUnwrap(staged.steps[step].camera)
+            for shown in [try await view(arguments), try await view(["demonstration": ["step": step]])] {
+                for axis in 0..<3 { XCTAssertEqual(shown.target[axis], camera.target[axis], accuracy: 1e-9, "step \(step)") }
+                XCTAssertEqual(shown.distance, camera.distance, accuracy: 1e-9, "step \(step)")
+            }
+        }
+    }
+
+    private func assertCamera(_ actual: ProjectDemonstrationCamera?, _ expected: ProjectDemonstrationCamera, _ message: String = "",
+                              file: StaticString = #filePath, line: UInt = #line) {
+        guard let actual else { return XCTFail("No camera. \(message)", file: file, line: line) }
+        for axis in 0..<3 { XCTAssertEqual(actual.target[axis], expected.target[axis], accuracy: 1e-9, message, file: file, line: line) }
+        for (a, b) in [(actual.yaw, expected.yaw), (actual.elevation, expected.elevation), (actual.roll, expected.roll),
+                       (actual.distance, expected.distance)] {
+            XCTAssertEqual(a, b, accuracy: 1e-9, message, file: file, line: line)
+        }
     }
 
     @MainActor

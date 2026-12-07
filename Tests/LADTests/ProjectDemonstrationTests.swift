@@ -20,11 +20,20 @@ final class ProjectDemonstrationTests: XCTestCase {
     }
 
     private func version(joints: [String: Double] = ["lid": 35]) -> ProjectDemonstrationVersion {
-        ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, camera: neutralCamera, jointPositions: joints)
+        ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, bounds: bounds, jointPositions: joints)
     }
 
-    private func camera(yaw: Double, distance: Double = 120, target: [Double] = [0, -40, 30]) -> ProjectDemonstrationCamera {
-        ProjectDemonstrationCamera(target: target, yaw: yaw, elevation: 0.3, distance: distance)
+    /// An explicit lad_render camera, which keeps its exact meaning whatever a step shows.
+    private func camera(yaw: Double, distance: Double = 120, target: [Double] = [0, -40, 30]) -> ProjectDemonstrationCameraRequest {
+        .exactly(ProjectDemonstrationCamera(target: target, yaw: yaw, elevation: 0.3, distance: distance))
+    }
+
+    private func shown(_ request: ProjectDemonstrationCameraRequest) throws -> ProjectDemonstrationCamera {
+        try request.resolved(bounds: bounds)
+    }
+
+    private static func posed(_ positions: [String: Double], _ driving: String?) -> AssemblyPose {
+        AssemblyPose(positions: positions, solidTransforms: [:])
     }
 
     private func section(x: Double) -> ProjectRequestSection {
@@ -43,7 +52,7 @@ final class ProjectDemonstrationTests: XCTestCase {
     }
 
     private func resolve(_ steps: [ProjectDemonstrationStepSpec], joints: [String: Double] = ["lid": 35],
-                         solve: ([String: Double], String?) throws -> [String: Double] = { positions, _ in positions })
+                         solve: ([String: Double], String?) throws -> AssemblyPose = ProjectDemonstrationTests.posed)
         throws -> ProjectDemonstration {
         try ProjectDemonstration.resolve(title: "Where the latch binds", steps: steps, version: version(joints: joints), solve: solve)
     }
@@ -61,7 +70,8 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(demonstration.revisionID, revisionID)
         XCTAssertEqual(demonstration.scriptedAspects, [.camera, .section, .pose, .visibility, .highlight])
         let steps = demonstration.steps
-        XCTAssertEqual(steps.map(\.camera), [neutralCamera, camera(yaw: 0.4), camera(yaw: 0.4), camera(yaw: 0.4)],
+        let turned = try shown(camera(yaw: 0.4))
+        XCTAssertEqual(steps.map(\.camera), [neutralCamera, turned, turned, turned],
                        "A scripted camera starts at the fitted isometric view and carries forward.")
         XCTAssertEqual(steps.map(\.section), [nil, section(x: 2), section(x: 2), nil])
         XCTAssertEqual(steps.map(\.jointPositions), [["lid": 35], ["lid": 35], ["lid": 1.6], ["lid": 1.6]],
@@ -117,12 +127,12 @@ final class ProjectDemonstrationTests: XCTestCase {
         var spares = version()
         spares.parts.append(PartNode(id: "spares", name: "Spares", solidIndices: []))
         XCTAssertThrowsError(try ProjectDemonstration.resolve(title: "Spares", steps: [ProjectDemonstrationStepSpec(hide: ["spares"])],
-                                                              version: spares, solve: { positions, _ in positions })) { error in
+                                                              version: spares, solve: Self.posed)) { error in
             XCTAssertEqual(error.localizedDescription, "steps[0]: ‘spares’ in hide is a part or folder without geometry.")
         }
-        let limited: ([String: Double], String?) throws -> [String: Double] = { positions, _ in
+        let limited: ([String: Double], String?) throws -> AssemblyPose = { positions, _ in
             guard positions["lid"] ?? 0 <= 90 else { throw LADError.message("The position of Lid is outside its motion limits.") }
-            return positions
+            return Self.posed(positions, nil)
         }
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "First."),
                                           ProjectDemonstrationStepSpec(jointPositions: ["lid": 120])], solve: limited)) { error in
@@ -142,7 +152,7 @@ final class ProjectDemonstrationTests: XCTestCase {
             calls.append((positions, driving))
             var solved = positions
             solved["latch"] = (positions["lid"] ?? 0) / 10
-            return solved
+            return Self.posed(solved, driving)
         }
         XCTAssertEqual(calls.map(\.0), [["lid": 10, "slide": 0, "latch": 0], ["lid": 10, "slide": 4, "latch": 1]])
         XCTAssertEqual(calls.map(\.1), ["lid", nil])
@@ -167,9 +177,77 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(hold: -1)]))
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(transition: .infinity)]))
         XCTAssertThrowsError(try ProjectDemonstration.resolve(title: " ", steps: [ProjectDemonstrationStepSpec()], version: version(),
-                                                              solve: { positions, _ in positions }))
+                                                              solve: Self.posed))
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(label: "A")])]),
                              "A highlight group needs a part or a feature.")
+    }
+
+    func testAStepsCameraFramesThePartsItShowsWhereItShowsThem() throws {
+        let solids: [Int: [Double]] = [0: [-60, -40, 0, 0, 40, 20], 1: [-60, -40, 20, 0, 40, 36], 2: [0, -10, 0, 10, 10, 10],
+                                       3: [10, -30, 0, 60, 30, 5]]
+        let version = ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, bounds: bounds, solidBounds: solids,
+                                                  jointPositions: ["lid": 35])
+        let latch = ProjectDemonstrationHighlightGroup(parts: [part("latch", solid: 2)])
+        let lifted: [Double] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 50, 0, 0, 0, 1]
+        let turned = CADAgentCamera(yawDegrees: 30, target: [5, 0, 50])
+        let demonstration = try ProjectDemonstration.resolve(title: "Framed", steps: [
+            ProjectDemonstrationStepSpec(caption: "All."),
+            ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCameraRequest(), showOnly: ["pcb"], highlight: [latch]),
+            ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCameraRequest(view: "front", camera: CADAgentCamera(zoom: 2))),
+            ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCameraRequest(camera: turned), showOnly: ["latch"],
+                                         explode: [ProjectDemonstrationExplode(parts: ["latch"], offset: [0, 0, 100])], highlight: []),
+            ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCameraRequest(), jointPositions: ["lid": 10], showOnly: ["lid"],
+                                         explode: []),
+            ProjectDemonstrationStepSpec(camera: .exactly(ProjectDemonstrationCamera(target: [0, 0, 0], yaw: 0, elevation: 0,
+                                                                                     distance: 100))),
+            ProjectDemonstrationStepSpec(showOnly: ["case", "pcb"])
+        ], version: version) { positions, _ in AssemblyPose(positions: positions, solidTransforms: [1: lifted]) }
+        func fitted(_ bounds: [Double], view: String = "isometric", camera: CADAgentCamera = CADAgentCamera()) throws
+            -> ProjectDemonstrationCamera {
+            try ProjectDemonstrationCameraRequest(view: view, camera: camera).resolved(bounds: bounds)
+        }
+        let cameras = demonstration.steps.map(\.camera)
+        XCTAssertEqual(cameras[0], try fitted(bounds), "The first step's automatic camera frames everything it shows.")
+        XCTAssertEqual(cameras[1], try fitted([0, -30, 0, 60, 30, 10]), "Shown and highlighted parts are framed, hidden ones are not.")
+        XCTAssertEqual(cameras[2], try fitted([0, -30, 0, 60, 30, 10], view: "front", camera: CADAgentCamera(zoom: 2)),
+                       "Zoom is relative to the fit of what the step shows.")
+        XCTAssertEqual(cameras[3], try fitted([0, -10, 100, 10, 10, 110], camera: turned),
+                       "The distance fits the part where the explode moves it; an explicit target stays.")
+        XCTAssertEqual(cameras[3]?.target, [5, 0, 50])
+        XCTAssertEqual(cameras[4], try fitted([-60, -40, 70, 0, 40, 86]), "The fit follows the step's pose.")
+        XCTAssertEqual(cameras[5]?.target, [0, 0, 0])
+        XCTAssertEqual(cameras[5]?.distance ?? 0, 100, accuracy: 1e-9, "An explicit position keeps its exact meaning.")
+        XCTAssertEqual(cameras[6], cameras[5], "A step without a camera keeps the previous view.")
+
+        // The shown parts fill viewports of any shape.
+        let corners = (0..<8).map { SIMD3($0 & 1 == 0 ? 0.0 : 60, $0 & 2 == 0 ? -30.0 : 30, $0 & 4 == 0 ? 0.0 : 10) }
+        for (width, height) in [(1_024.0, 768.0), (1_600, 900), (300, 600)] {
+            let rig = try XCTUnwrap(demonstration.framed(width: width, height: height).steps[1].camera).rig()
+            let points = corners.map { rig.project($0, width: width, height: height) }
+            let xs = points.map(\.x), ys = points.map(\.y)
+            XCTAssertTrue(xs.allSatisfy { (0...width).contains($0) } && ys.allSatisfy { (0...height).contains($0) }, "\(width)×\(height)")
+            XCTAssertGreaterThan(max((xs.max()! - xs.min()!) / width, (ys.max()! - ys.min()!) / height), 0.5, "\(width)×\(height)")
+        }
+    }
+
+    func testAVersionKnowsEachSolidsBoundsAsTheViewportFitsThem() {
+        var preview = PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 2, 0], [5, 5, 5], [6, 5, 5], [5, 7, 9]],
+                                  triangles: [[0, 1, 2], [3, 4, 5]], edges: [], bounds: [0, 0, 0, 6, 7, 9], volume: 1, area: 1,
+                                  solids: 2, faces: 2, buildSeconds: 0, threads: 1, stepPath: "/tmp/demonstration-version.step",
+                                  triangleSolids: [0, 1])
+        preview.topology = CADTopology(vertices: [], edges: [], faces: [],
+                                       parts: [CADPart(solidIndex: 1, area: 1, volume: 1, bounds: [4, 4, 4, 7, 8, 10], centroid: [5, 5, 5])])
+        let raised: [Double] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 0, 0, 0, 1]
+        let version = ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, preview: preview,
+                                                  pose: AssemblyPose(positions: ["lid": 3], solidTransforms: [1: raised]))
+        XCTAssertEqual(version.solidBounds, [0: [0, 0, 0, 1, 2, 0], 1: [4, 4, 4, 7, 8, 10]],
+                       "Exact native bounds, or the triangles' for a solid without them.")
+        XCTAssertEqual(version.bounds, preview.bounds)
+        XCTAssertEqual(version.jointPositions, ["lid": 3])
+        XCTAssertEqual(version.fittingBounds(hidden: [], placements: [:]), preview.bounds)
+        XCTAssertEqual(version.fittingBounds(hidden: [], placements: version.solidTransforms), [0, 0, 0, 7, 8, 13])
+        XCTAssertEqual(version.fittingBounds(hidden: [1], placements: version.solidTransforms), [0, 0, 0, 1, 2, 0])
+        XCTAssertEqual(version.fittingBounds(hidden: [0, 1], placements: [:]), preview.bounds, "Nothing shown frames everything.")
     }
 
     // MARK: Timing
@@ -184,6 +262,7 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(narrow.steps[0].camera?.distance ?? 0, neutralCamera.distance * scale, accuracy: 1e-9,
                        "The fitted design fills the narrow view's width as it fills a wide view's height.")
         XCTAssertEqual(narrow.steps[1].camera?.distance ?? 0, 120 * scale, accuracy: 1e-9)
+        XCTAssertEqual(demonstration.steps[1].camera?.target, [0, -40, 30], "An explicit camera keeps its exact meaning.")
         XCTAssertEqual(narrow.steps.map { $0.camera?.yaw }, demonstration.steps.map { $0.camera?.yaw })
         let overlay = try resolve([ProjectDemonstrationStepSpec(caption: "Overlay.")])
         XCTAssertEqual(overlay.framed(width: 400, height: 800), overlay)
@@ -211,12 +290,13 @@ final class ProjectDemonstrationTests: XCTestCase {
     // MARK: Frames
 
     func testCameraEasesFromTheUsersViewThenBetweenSteps() throws {
-        let first = camera(yaw: -2), second = camera(yaw: -0.4, distance: 60, target: [0, -44, 32])
+        let near = camera(yaw: -2), far = camera(yaw: -0.4, distance: 60, target: [0, -44, 32])
         let demonstration = try resolve([
-            ProjectDemonstrationStepSpec(camera: first, transition: 2, hold: 1),
-            ProjectDemonstrationStepSpec(camera: second, transition: 2, hold: 1),
-            ProjectDemonstrationStepSpec(camera: first, transition: 0, hold: 1)
+            ProjectDemonstrationStepSpec(camera: near, transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(camera: far, transition: 2, hold: 1),
+            ProjectDemonstrationStepSpec(camera: near, transition: 0, hold: 1)
         ])
+        let first = try shown(near), second = try shown(far)
         var user = CameraRig()
         user.fit(bounds: bounds, width: 800, height: 600)
         user.yaw = 2.5
@@ -489,5 +569,13 @@ final class ProjectDemonstrationTests: XCTestCase {
         invalid = view
         invalid.demonstration?.highlight?[0].parts[0].path = ["line\nbreak"]
         XCTAssertThrowsError(try invalid.validate())
+    }
+}
+
+extension ProjectDemonstrationCameraRequest {
+    /// The explicit lad_render camera, a position and target, that shows `camera`'s view without roll.
+    static func exactly(_ camera: ProjectDemonstrationCamera) -> Self {
+        let position = camera.rig().position
+        return Self(camera: CADAgentCamera(position: [position.x, position.y, position.z], target: camera.target))
     }
 }

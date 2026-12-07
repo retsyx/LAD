@@ -29,7 +29,9 @@ final class AppStateDemonstrationTests: XCTestCase {
                        "The scripted visibility replaces the user's, and the highlighted part is never hidden.")
         XCTAssertEqual(state.viewportAgentHighlight.solids, [1])
         XCTAssertEqual(state.viewportAgentHighlight.groups.map(\.label), ["A"])
-        XCTAssertEqual(state.viewportDemonstrationView, CADViewportDemonstrationView(camera: camera, scriptsSection: true))
+        XCTAssertEqual(state.viewportDemonstrationView,
+                       CADViewportDemonstrationView(camera: fixture.demonstration.steps[0].camera, scriptsSection: true))
+        XCTAssertEqual(fixture.demonstration.steps[0].camera?.target, camera.target)
         XCTAssertEqual(state.viewportSolidTransforms, transforms, "The first step leaves the pose at the user's.")
         XCTAssertFalse(state.canManipulateAssembly, "Parts are not grabbed while a demonstration scripts the pose.")
 
@@ -360,18 +362,17 @@ final class AppStateDemonstrationTests: XCTestCase {
             state.selectedRevisionID = revision.id
             XCTAssertTrue(state.loadStoredRevision())
 
-            let version = ProjectDemonstrationVersion(revisionID: revision.id, parts: parts,
-                camera: try XCTUnwrap(ProjectDemonstrationCamera.fittedIsometric(bounds: mesh.bounds)), jointPositions: ["slide": 0])
+            let version = ProjectDemonstrationVersion(revisionID: revision.id, parts: parts, preview: mesh, pose: mesh.assemblyPose)
             let arm = ProjectSelectedPart(partID: "arm", name: "Arm", path: ["Arm"], solidIndex: 1)
             demonstration = try ProjectDemonstration.resolve(title: "How the arm slides", steps: [
-                ProjectDemonstrationStepSpec(camera: ProjectDemonstrationCamera(target: [0.1, 0.1, 0.1], yaw: -2, elevation: 0.3,
-                                                                                 distance: 4),
+                ProjectDemonstrationStepSpec(camera: .exactly(ProjectDemonstrationCamera(target: [0.1, 0.1, 0.1], yaw: -2, elevation: 0.3,
+                                                                                          distance: 4)),
                                              hide: ["loose", "arm"], highlight: [ProjectDemonstrationHighlightGroup(label: "A", parts: [arm])],
                                              caption: "The arm.", transition: 1, hold: 1),
                 ProjectDemonstrationStepSpec(section: .plane(section), jointPositions: ["slide": 3], ghost: ["base"],
                                              transition: 2, hold: 1)
             ], version: version) { positions, driving in try motion.solve(parts: mesh.parts ?? [], positions: positions,
-                                                                          driving: driving).positions }
+                                                                          driving: driving) }
             state.messages += [ChatMessage(id: requestID, role: "user", content: "How does it move?"),
                                ChatMessage(id: responseID, role: "assistant", content: "It slides.", phase: "response",
                                            demonstration: demonstration)]

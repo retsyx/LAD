@@ -3,7 +3,7 @@ import simd
 
 /// Camera overrides for an independent agent render. Angles are degrees and
 /// points use the design's absolute, Z-up millimetre coordinate system.
-struct CADAgentCamera: Sendable {
+struct CADAgentCamera: Sendable, Equatable {
     var yawDegrees: Double? = nil
     var elevationDegrees: Double? = nil
     /// Positive roll turns the resulting image counterclockwise.

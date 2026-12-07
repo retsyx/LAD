@@ -1294,7 +1294,7 @@
                     },
                     "minItems": 3,
                     "maxItems": 3,
-                    "description": "Optional look-at [x,y,z] in CAD-world millimetres. Defaults to the automatic fit center of the visible artifact or solidIndices subset."
+                    "description": "Optional look-at [x,y,z] in CAD-world millimetres. Defaults to the automatic fit center of the parts the step shows."
                   },
                   "zoom": {
                     "type": "number",
@@ -1305,7 +1305,7 @@
                   }
                 },
                 "additionalProperties": false,
-                "description": "Camera with lad_render's vocabulary, fitted to the whole design at a 4:3 aspect. The viewport keeps this view's framing at its own size and projection."
+                "description": "Camera with lad_render's vocabulary at a 4:3 aspect. Its automatic fit, default cameraTarget and zoom frame the parts this step shows where its pose and explode place them, as lad_render frames the parts it shows; cameraPosition and cameraTarget are exact. A step that leaves the camera out keeps the previous step's view; a first step without one gets the automatic isometric fit. The viewport keeps this view's framing at its own size and projection."
               },
               "section": {
                 "anyOf": [
@@ -1429,7 +1429,7 @@
                   ],
                   "additionalProperties": false
                 },
-                "description": "Exploded view: moves parts apart for display only, after the pose, easing over the transition. Geometry, the pose and measurements never change. A later group wins for a part in two. Replaces the previous step's offsets; an empty list brings every part back. Cameras frame the design without the explode; zoom out when parts move far."
+                "description": "Exploded view: moves parts apart for display only, after the pose, easing over the transition. Geometry, the pose and measurements never change. A later group wins for a part in two. Replaces the previous step's offsets; an empty list brings every part back. A camera this step sets frames the parts where the explode moves them."
               },
               "highlight": {
                 "type": "array",
