@@ -89,15 +89,47 @@ final class ProjectDemonstrationTests: XCTestCase {
     func testVisibilityExpandsFoldersAndNeverHidesHighlightedParts() throws {
         let lid = ProjectDemonstrationHighlightGroup(features: [face("lid", solid: 1, local: 4)])
         let demonstration = try resolve([
-            ProjectDemonstrationStepSpec(hide: ["case", "unknown"]),
+            ProjectDemonstrationStepSpec(hide: ["case"]),
             ProjectDemonstrationStepSpec(highlight: [lid]),
             ProjectDemonstrationStepSpec(showOnly: ["pcb", "latch"], ghost: ["case"]),
             ProjectDemonstrationStepSpec(hide: [])
         ])
         XCTAssertEqual(demonstration.steps.map(\.hiddenPartIDs), [["base", "lid", "latch"], ["base", "latch"], ["base"], []],
-                       "Folders hide their parts, unknown IDs are left out, and a part owning a highlighted feature stays shown.")
+                       "Folders hide their parts, and a part owning a highlighted feature stays shown.")
         XCTAssertEqual(demonstration.steps.map(\.ghostedPartIDs), [[], [], ["base", "lid", "latch"], ["base", "lid", "latch"]])
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(hide: ["lid"], showOnly: ["pcb"])]))
+    }
+
+    func testUnknownPartsAndUnreachablePosesRejectTheWholeDemonstration() {
+        let cases: [(ProjectDemonstrationStepSpec, String)] = [
+            (ProjectDemonstrationStepSpec(hide: ["case", "unknown"]), "steps[1]: ‘unknown’ in hide is not a part or folder of this design."),
+            (ProjectDemonstrationStepSpec(showOnly: ["pcb", "unknown"]), "steps[1]: ‘unknown’ in showOnly"),
+            (ProjectDemonstrationStepSpec(ghost: ["lid", "unknown"]), "steps[1]: ‘unknown’ in ghost"),
+            (ProjectDemonstrationStepSpec(explode: [ProjectDemonstrationExplode(parts: ["lid"], offset: [0, 0, 1]),
+                                                    ProjectDemonstrationExplode(parts: ["unknown"], offset: [0, 0, 1])]),
+             "steps[1]: ‘unknown’ in explode[1] is not a part or folder of this design.")
+        ]
+        for (spec, expected) in cases {
+            XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "First."), spec])) { error in
+                XCTAssertTrue(error.localizedDescription.contains(expected), error.localizedDescription)
+            }
+        }
+        var spares = version()
+        spares.parts.append(PartNode(id: "spares", name: "Spares", solidIndices: []))
+        XCTAssertThrowsError(try ProjectDemonstration.resolve(title: "Spares", steps: [ProjectDemonstrationStepSpec(hide: ["spares"])],
+                                                              version: spares, solve: { positions, _ in positions })) { error in
+            XCTAssertEqual(error.localizedDescription, "steps[0]: ‘spares’ in hide is a part or folder without geometry.")
+        }
+        let limited: ([String: Double], String?) throws -> [String: Double] = { positions, _ in
+            guard positions["lid"] ?? 0 <= 90 else { throw LADError.message("The position of Lid is outside its motion limits.") }
+            return positions
+        }
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "First."),
+                                          ProjectDemonstrationStepSpec(jointPositions: ["lid": 120])], solve: limited)) { error in
+            XCTAssertEqual(error.localizedDescription,
+                           "steps[1]: the assembly cannot reach jointPositions {lid: 120}: The position of Lid is outside its motion limits.")
+        }
+        XCTAssertNoThrow(try resolve([ProjectDemonstrationStepSpec(jointPositions: ["lid": 80])], solve: limited))
     }
 
     func testPosesAreSolvedFromThePreviousPoseWithTheDrivingJoint() throws {
@@ -216,6 +248,31 @@ final class ProjectDemonstrationTests: XCTestCase {
                        accuracy: 1e-12)
         XCTAssertEqual(demonstration.frame(at: 99, entry: entry).jointPositions, ["lid": 2])
         XCTAssertNil(try resolve([ProjectDemonstrationStepSpec(caption: "Look.")]).frame(at: 0, entry: entry).jointPositions)
+    }
+
+    func testPlaybackPosesAreEveryStepsAndEveryMoveBetweenThem() throws {
+        let demonstration = try resolve([
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 10], transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(caption: "Same pose.", transition: 1, hold: 1),
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 30], transition: 0, hold: 1),
+            ProjectDemonstrationStepSpec(jointPositions: ["lid": 18], transition: 2, hold: 1)
+        ])
+        let samples = demonstration.poseSamples(entry: ["lid": 35], count: 4)
+        XCTAssertEqual(samples.map(\.step), [0, 0, 0, 0, 2, 3, 3, 3, 3, 0, 0, 0],
+                       "Each move is sampled, a cut only arrives, and an unchanged pose is solved once.")
+        XCTAssertEqual(samples.map { $0.jointPositions["lid"] }, [28.75, 22.5, 16.25, 10, 30, 27, 24, 21, 18, 16, 14, 12])
+        XCTAssertEqual(samples.map(\.playingAgain), Array(repeating: false, count: 9) + [true, true, true],
+                       "Playing again eases from the last step into the first.")
+        XCTAssertEqual(samples[6].fraction, 0.5)
+        XCTAssertEqual(demonstration.frame(at: 6, entry: ProjectDemonstrationEntry(jointPositions: ["lid": 35])).jointPositions,
+                       samples[6].jointPositions, "The samples are the poses playback eases through.")
+        let reason = "The position of Lid is outside its motion limits."
+        XCTAssertEqual(samples[6].unreachable(reason),
+                       "steps[3]: easing from the previous step's pose passes through a pose the assembly cannot reach, 50% of the way, at {lid: 24}: \(reason) Choose poses the assembly can move between directly, or add a step between them.")
+        XCTAssertTrue(samples[0].unreachable(reason).hasPrefix("steps[0]: easing in from the design's own pose passes through"))
+        XCTAssertTrue(samples[9].unreachable(reason).hasPrefix("steps[0]: easing from the last step's pose when the demonstration plays again"))
+        XCTAssertTrue(samples[4].unreachable(reason).hasPrefix("steps[2]: the assembly cannot reach this step's pose {lid: 30}: "))
+        XCTAssertEqual(try resolve([ProjectDemonstrationStepSpec(caption: "Look.")]).poseSamples(entry: ["lid": 35]), [])
     }
 
     func testSectionSlidesInFromOutsideTheDesignAndOutAgain() throws {
@@ -341,7 +398,7 @@ final class ProjectDemonstrationTests: XCTestCase {
     func testExplodeMovesPartsApartForDisplayAndBackAgain() throws {
         let demonstration = try resolve([
             ProjectDemonstrationStepSpec(explode: [ProjectDemonstrationExplode(parts: ["case"], offset: [0, 0, 10]),
-                                                   ProjectDemonstrationExplode(parts: ["lid", "unknown"], offset: [0, 0, 20]),
+                                                   ProjectDemonstrationExplode(parts: ["lid"], offset: [0, 0, 20]),
                                                    ProjectDemonstrationExplode(parts: ["latch", "pcb"], offset: [0, 0, 0])], hold: 1),
             ProjectDemonstrationStepSpec(caption: "Apart.", hold: 1),
             ProjectDemonstrationStepSpec(explode: [], hold: 1)
@@ -349,7 +406,7 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(demonstration.scriptedAspects, [.explode])
         let apart: [String: [Double]] = ["base": [0, 0, 10], "lid": [0, 0, 20]]
         XCTAssertEqual(demonstration.steps.map(\.explodeOffsets), [apart, apart, [:]],
-                       "Folders move their parts, a later group wins, and unknown or unmoved parts are left out.")
+                       "Folders move their parts, a later group wins, and unmoved parts are left out.")
         XCTAssertEqual(demonstration.steps.map(\.transition), [1, 0, 1], "Moving parts apart eases by default.")
         XCTAssertEqual(demonstration.frame(at: 0.5).explodeOffsets, ["base": [0, 0, 5], "lid": [0, 0, 10]],
                        "Parts ease apart from where the pose puts them.")

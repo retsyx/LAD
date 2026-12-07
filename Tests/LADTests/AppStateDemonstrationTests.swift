@@ -178,6 +178,35 @@ final class AppStateDemonstrationTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    @MainActor
+    func testAPoseThatFailsToSolveHoldsTheLastGoodPoseSilently() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        // Staging never saves such a pose; playback still never shows a failed one.
+        let held = ProjectDemonstration(title: "Out of reach", revisionID: fixture.revisionID, scriptedAspects: [.pose], steps: [
+            ProjectDemonstrationStep(transition: 0, hold: 1, jointPositions: ["slide": 3]),
+            ProjectDemonstrationStep(transition: 1, hold: 1, jointPositions: ["slide": 9])])
+        let responseID = UUID()
+        state.messages.append(ChatMessage(id: responseID, role: "assistant", content: "Too far.", phase: "response",
+                                          demonstration: held))
+        XCTAssertTrue(state.showDemonstration(responseMessageID: responseID, at: 0.5))
+        try await waitUntil { state.demonstrationDisplay?.pose?.positions["slide"] == 3 }
+        let good = state.viewportSolidTransforms
+        state.setDemonstrationTime(1.9)
+        let reaching = try XCTUnwrap(state.demonstrationDisplay?.frame.jointPositions?["slide"])
+        XCTAssertGreaterThan(reaching, 5, "The frame asks for a pose beyond the joint's limit.")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(state.demonstrationDisplay?.pose?.positions["slide"], 3, "The last good pose holds.")
+        XCTAssertEqual(state.viewportSolidTransforms, good)
+        XCTAssertNil(state.error, "A failed solve is never reported to the user.")
+        state.setDemonstrationTime(1.1)
+        try await waitUntil { (state.demonstrationDisplay?.pose?.positions["slide"] ?? 0) > 3 }
+        XCTAssertNotEqual(state.viewportSolidTransforms, good, "Poses that solve show again.")
+        XCTAssertNil(state.error)
+        await state.prepareToQuit()
+    }
+
     func testHighlightTargetsFollowPartsAcrossAReplay() {
         let nodes = [PartNode(id: "base", name: "Base", solidIndices: [2]), PartNode(id: "lid", name: "Lid", solidIndices: [0]),
                      PartNode(id: "pair", name: "Pair", solidIndices: [1, 3])]

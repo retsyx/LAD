@@ -15,12 +15,10 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let result = try await tools.handle(name: "lad_demonstrate", arguments: [
             "title": "How the lid slides",
             "steps": [
-                ["highlight": [["label": "Lid", "parts": ["lid"]],
-                               ["parts": ["gone"], "features": [["kind": "face", "solidIndex": 1, "localIndex": 9]]]],
-                 "caption": caption],
+                ["highlight": [["label": "Lid", "parts": ["lid"]]], "caption": caption],
                 ["camera": ["view": "front", "zoom": 1.5], "section": ["point": [0, 0.5, 0], "normal": [0, 1, 0]],
                  "jointPositions": ["slide": 3], "transition": 2],
-                ["jointPositions": ["slide": 99], "hide": ["lid", "missing"], "ghost": ["base"], "section": "off"]
+                ["jointPositions": ["slide": -2], "hide": ["lid"], "ghost": ["base"], "section": "off"]
             ] as [[String: Any]]])
         let metadata = result.metadata
         XCTAssertEqual(metadata["staged"] as? Bool, true)
@@ -33,14 +31,9 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
                        [["highlight"], ["camera", "section", "pose"], ["section", "pose", "visibility"]])
         XCTAssertEqual(steps.map { $0["step"] as? Int }, [0, 1, 2])
         XCTAssertEqual(steps[0]["caption"] as? String, caption)
-        XCTAssertEqual(steps[0]["unmapped"] as? [String: [String]], ["highlightParts": ["gone"], "highlightFeatures": ["face:1:9"]])
-        XCTAssertNil(steps[1]["unmapped"])
-        XCTAssertEqual(steps[2]["unmapped"] as? [String: [String]], ["hide": ["missing"]])
         XCTAssertEqual((steps[0]["jointPositions"] as? [String: Double])?["slide"], 0, "A scripted pose starts at the artifact's.")
         XCTAssertEqual((steps[1]["jointPositions"] as? [String: Double])?["slide"], 3)
-        let unreachable = try XCTUnwrap(steps[2]["unreachablePose"] as? [String: Any])
-        XCTAssertEqual(unreachable["requested"] as? [String: Double], ["slide": 99])
-        XCTAssertEqual((steps[2]["jointPositions"] as? [String: Double])?["slide"], 3, "An unreachable pose keeps the previous one.")
+        XCTAssertEqual((steps[2]["jointPositions"] as? [String: Double])?["slide"], -2)
 
         // One frame per step in a grid with a label strip under each.
         let tile = CADAgentContactSheet.tileSize(count: 3)
@@ -54,7 +47,6 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let staged = try XCTUnwrap(tools.demonstration(for: nil))
         XCTAssertEqual(staged.title, "How the lid slides")
         let lid = try XCTUnwrap(staged.steps[0].highlight?.first)
-        XCTAssertEqual(staged.steps[0].highlight?.count, 1, "A group left with nothing is dropped.")
         XCTAssertEqual(lid.label, "Lid")
         XCTAssertEqual(lid.parts.map(\.partID), ["lid"])
         XCTAssertEqual(lid.parts.first?.solidIndex, 1)
@@ -119,6 +111,64 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
     }
 
     @MainActor
+    func testAFlawedDemonstrationIsRejectedWholeAndKeepsTheStagedOne() async throws {
+        let fixture = try DemonstrationToolFixture(coupled: true)
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let accepted: [[String: Any]] = [["jointPositions": ["slide": -4], "caption": "Back."], ["jointPositions": ["slide": 0.5]]]
+        _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Staged", "steps": accepted])
+        let staged = try XCTUnwrap(tools.demonstration(for: nil))
+        let renders = fixture.directory.appendingPathComponent("renders").path
+        let sheets = try FileManager.default.contentsOfDirectory(atPath: renders)
+        let swing = "The position of Swing is outside its motion limits."
+        let flawed: [([[String: Any]], String)] = [
+            ([["caption": "One."], ["jointPositions": ["slide": 9]]],
+             "steps[1]: the assembly cannot reach jointPositions {slide: 9}: The position of Travel is outside its motion limits."),
+            ([["caption": "One."], ["jointPositions": ["slide": 2], "transition": 0]],
+             "steps[1]: the assembly cannot reach jointPositions {slide: 2}: \(swing)"),
+            ([["caption": "One."], ["jointPositions": ["swing": 1]]], "steps[1]: Swing follows Travel through a coupling."),
+            ([["caption": "One."], ["jointPositions": ["nope": 1]]], "steps[1]: ‘nope’ is not a movable joint"),
+            ([["jointPositions": ["slide": 4]]],
+             "steps[0]: easing in from the design's own pose passes through a pose the assembly cannot reach"),
+            ([["jointPositions": ["slide": -4], "transition": 0], ["jointPositions": ["slide": 4]]],
+             "steps[1]: easing from the previous step's pose passes through a pose the assembly cannot reach"),
+            ([["jointPositions": ["slide": -4]], ["jointPositions": ["slide": 4], "transition": 0]],
+             "steps[0]: easing from the last step's pose when the demonstration plays again passes through"),
+            ([["caption": "One."], ["hide": ["missing"]]], "steps[1]: ‘missing’ in hide is not a part or folder of this design."),
+            ([["caption": "One."], ["showOnly": ["lid", "missing"]]], "steps[1]: ‘missing’ in showOnly"),
+            ([["caption": "One."], ["ghost": ["missing"]]], "steps[1]: ‘missing’ in ghost"),
+            ([["caption": "One."], ["explode": [["parts": ["lid"], "offset": [0, 0, 1]], ["parts": ["gone"], "offset": [0, 0, 1]]]]],
+             "steps[1]: ‘gone’ in explode[1] is not a part or folder of this design."),
+            ([["caption": "One."], ["highlight": [["parts": ["lid"]], ["label": "Gone", "parts": ["gone"]]]]],
+             "steps[1]: ‘gone’ in highlight[1] is not a part or folder of this design."),
+            ([["caption": "One."], ["highlight": [["features": [["kind": "face", "solidIndex": 1, "localIndex": 9]]]]]],
+             "steps[1]: ‘face:1:9’ in highlight[0] is not a feature of this artifact."),
+            ([["caption": "One."], ["highlight": [["label": "Nothing"]]]], "steps[1]: highlight[0] names no part or feature"),
+            ([["caption": "One."], ["dimensions": [["between": ["base", "gone"]]]]], "steps[1]: ‘gone’ is not a part")
+        ]
+        for (steps, expected) in flawed {
+            do {
+                _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Flawed", "steps": steps])
+                XCTFail("Staged \(steps)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(expected), "\(steps): \(error.localizedDescription)")
+            }
+        }
+        XCTAssertEqual(tools.demonstration(for: nil), staged, "A rejected call keeps the staged demonstration.")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: renders), sheets, "A rejected call draws nothing.")
+
+        // Cuts never pass through the poses between.
+        let cuts: [[String: Any]] = [["jointPositions": ["slide": -4], "transition": 0], ["jointPositions": ["slide": 4], "transition": 0]]
+        let cut = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Cuts", "steps": cuts])
+        XCTAssertEqual(cut.metadata["staged"] as? Bool, true)
+        let reports = try XCTUnwrap(cut.metadata["steps"] as? [[String: Any]])
+        let swings = reports.map { ($0["jointPositions"] as? [String: Double])?["swing"] ?? -1 }
+        XCTAssertEqual(swings[0], 0)
+        XCTAssertEqual(swings[1], 10.0 / 3, accuracy: 1e-9, "Swing follows the cam to the step's pose.")
+        XCTAssertTrue(reports.allSatisfy { $0["unmapped"] == nil && $0["unreachablePose"] == nil })
+    }
+
+    @MainActor
     func testResponsesTakeTheDemonstrationStagedOnTheirDesign() async throws {
         let fixture = try DemonstrationToolFixture()
         defer { fixture.remove() }
@@ -166,11 +216,10 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         defer { fixture.remove() }
         let tools = try fixture.tools()
         let result = try await tools.handle(name: "lad_demonstrate", arguments: [
-            "title": "Apart", "steps": [["explode": [["parts": ["lid", "gone"], "offset": [0, 0, 4]]]], ["explode": [] as [Any]]]])
+            "title": "Apart", "steps": [["explode": [["parts": ["lid"], "offset": [0, 0, 4]]]], ["explode": [] as [Any]]]])
         XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["explode"])
         let steps = try XCTUnwrap(result.metadata["steps"] as? [[String: Any]])
         XCTAssertEqual(steps[0]["applied"] as? [String], ["explode"])
-        XCTAssertEqual(steps[0]["unmapped"] as? [String: [String]], ["explode": ["gone"]])
         XCTAssertEqual(steps.map { $0["transition"] as? Double }, [1, 1])
         let staged = try XCTUnwrap(tools.demonstration(for: nil))
         XCTAssertEqual(staged.steps.map(\.explodeOffsets), [["lid": [0, 0, 4]], [:]])
@@ -537,6 +586,24 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
     }
 
     @MainActor
+    func testARejectedDemonstrationNeverReachesTheResponse() async throws {
+        let (state, _, fixture) = try await respond(status: "message", rejected: .afterStaging)
+        defer { fixture.remove() }
+        let response = try XCTUnwrap(state.messages.last)
+        XCTAssertEqual(response.phase, "response")
+        XCTAssertEqual(response.demonstration?.title, "The lid", "The rejected call left the staged demonstration as it was.")
+        XCTAssertEqual(response.demonstration?.steps.count, 1)
+        await state.prepareToQuit()
+
+        let (alone, _, other) = try await respond(status: "message", rejected: .only)
+        defer { other.remove() }
+        XCTAssertEqual(alone.messages.last?.phase, "response")
+        XCTAssertNil(alone.messages.last?.demonstration, "A response whose only demonstration was rejected carries none.")
+        XCTAssertFalse(alone.messages.contains { $0.demonstration != nil })
+        await alone.prepareToQuit()
+    }
+
+    @MainActor
     func testAnUnsupportedResponseSavesNoDemonstration() async throws {
         let (state, _, fixture) = try await respond(status: "unsupported")
         defer { fixture.remove() }
@@ -545,19 +612,23 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// A lad_demonstrate call LAD rejects, after the turn stages a good one
+    /// or as its only demonstration.
+    enum Rejected: String { case none, afterStaging, only }
+
     /// Runs one agent turn that stages a demonstration on the design it
     /// answers about, or on a rebuilt candidate it returns.
     @MainActor
-    private func respond(status: String) async throws -> (AppState, UUID, DemonstrationToolFixture) {
+    private func respond(status: String, rejected: Rejected = .none) async throws -> (AppState, UUID, DemonstrationToolFixture) {
         let fixture = try DemonstrationToolFixture()
-        let configuration: [String: Any] = ["status": status, "script": fixture.model.script]
+        let configuration: [String: Any] = ["status": status, "script": fixture.model.script, "rejected": rejected.rawValue]
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         let codex = try FakeCodex(body: """
         python3 - <<'PY'
         import base64, json, pathlib, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         control=pathlib.Path('.lad-tools')
-        def call(name, arguments):
+        def attempt(name, arguments):
             identity=str(uuid.uuid4())
             pending=control/'requests'/f'{identity}.tmp'
             pending.write_text(json.dumps({'id':identity,'name':name,'arguments':arguments}))
@@ -565,14 +636,20 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
             response=control/'responses'/f'{identity}.json'
             deadline=time.monotonic()+60
             while not response.exists() and time.monotonic()<deadline: time.sleep(0.01)
-            value=json.loads(response.read_text())
+            return json.loads(response.read_text())
+        def call(name, arguments):
+            value=attempt(name, arguments)
             assert not value.get('isError'), value
             return json.loads(value['content'][0]['text'])
         artifact='current'
         if config['status']=='ready':
             pathlib.Path('candidate.py').write_text(config['script'])
             artifact=call('lad_build',{'programPath':'candidate.py'})['artifactID']
-        call('lad_demonstrate',{'artifactID':artifact,'title':'The lid','steps':[{'highlight':[{'label':'Lid','parts':['lid']}],'caption':'The lid.'}]})
+        if config['rejected']!='only':
+            call('lad_demonstrate',{'artifactID':artifact,'title':'The lid','steps':[{'highlight':[{'label':'Lid','parts':['lid']}],'caption':'The lid.'}]})
+        if config['rejected']!='none':
+            value=attempt('lad_demonstrate',{'artifactID':artifact,'title':'Out of reach','steps':[{'highlight':[{'parts':['lid']}]},{'jointPositions':{'slide':9}}]})
+            assert value.get('isError') and 'steps[1]' in value['content'][0]['text'], value
         model=None
         if config['status']=='ready':
             model={'title':'Slider','summary':'Unchanged slider.','units':'mm','script':config['script'],'reorganizePartIDs':[]}
@@ -611,14 +688,17 @@ struct DemonstrationToolFixture {
     let directory: URL
     let model = ModelSpec(title: "Slider", summary: "A lid sliding on a base.", units: "mm",
                           script: "result = cq.Workplane().box(4, 4, 2)")
-    let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+    let parts: [PartNode]
     let lidFace = CADFeatureID(kind: .face, solidIndex: 1, localIndex: 0)
     /// Facing corners of the two boxes, 2 mm apart, without joints.
     let corners = [CADFeatureID(kind: .vertex, solidIndex: 0, localIndex: 0), CADFeatureID(kind: .vertex, solidIndex: 1, localIndex: 0)]
     let preview: PreviewMesh
 
-    /// Without joints, the boxes have one corner vertex each instead.
-    init(jointed: Bool = true) throws {
+    /// Without joints, the boxes have one corner vertex each instead. A
+    /// coupled fixture adds an arm on the lid whose Swing joint follows Travel
+    /// through a cam: 0 up to Travel 0, rising to 10 at Travel 2 and back to
+    /// 0 at Travel 5, beyond Swing's limit of 5 between Travel 1 and 3.5.
+    init(jointed: Bool = true, coupled: Bool = false) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-tool-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let native = directory.appendingPathComponent("model.brep")
@@ -627,28 +707,42 @@ struct DemonstrationToolFixture {
             [[x-2,-2,-1],[x,-2,-1],[x,2,-1],[x-2,2,-1],[x-2,-2,1],[x,-2,1],[x,2,1],[x-2,2,1]]
         }
         let faces = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
-        var mesh = PreviewMesh(vertices: box(-1) + box(3), triangles: faces + faces.map { $0.map { $0 + 8 } },
-            edges: [], bounds: [-3,-2,-1,3,2,1], volume: 64, area: 112, solids: 2, faces: 12,
-            buildSeconds: 0, threads: 1, stepPath: directory.appendingPathComponent("model.step").path,
-            triangleSolids: Array(repeating: 0, count: 12) + Array(repeating: 1, count: 12), parts: parts,
+        let solids = coupled ? 3 : 2
+        var nodes = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+        if coupled { nodes.append(PartNode(id: "arm", name: "Arm", solidIndices: [2])) }
+        parts = nodes
+        var mesh = PreviewMesh(vertices: (0..<solids).flatMap { box(-1 + 4 * Double($0)) },
+            triangles: (0..<solids).flatMap { solid in faces.map { $0.map { $0 + 8 * solid } } },
+            edges: [], bounds: [-3, -2, -1, -1 + 4 * Double(solids - 1), 2, 1], volume: 32 * Double(solids), area: 56 * Double(solids),
+            solids: solids, faces: 6 * solids, buildSeconds: 0, threads: 1, stepPath: directory.appendingPathComponent("model.step").path,
+            triangleSolids: (0..<solids).flatMap { Array(repeating: $0, count: 12) }, parts: nodes,
             brepPath: native.path)
         // One face stands for each box's whole surface.
         mesh.topology = CADTopology(vertices: [], edges: [],
-            faces: [CADFace(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0), type: "PLANE", area: 8,
-                            center: [-2, 0, 1], normal: [0, 0, 1]),
-                    CADFace(id: lidFace, type: "PLANE", area: 8, center: [2, 0, 1], normal: [0, 0, 1])],
-            parts: [CADPart(solidIndex: 0, area: 56, volume: 32, bounds: [-3, -2, -1, -1, 2, 1], centroid: [-2, 0, 0]),
-                    CADPart(solidIndex: 1, area: 56, volume: 32, bounds: [1, -2, -1, 3, 2, 1], centroid: [2, 0, 0])])
-        mesh.triangleFaces = Array(repeating: 0, count: 12) + Array(repeating: 1, count: 12)
+            faces: (0..<solids).map { solid in
+                CADFace(id: CADFeatureID(kind: .face, solidIndex: solid, localIndex: 0), type: "PLANE", area: 8,
+                        center: [-2 + 4 * Double(solid), 0, 1], normal: [0, 0, 1])
+            },
+            parts: (0..<solids).map { solid in
+                let x = -1 + 4 * Double(solid)
+                return CADPart(solidIndex: solid, area: 56, volume: 32, bounds: [x - 2, -2, -1, x, 2, 1], centroid: [x - 1, 0, 0])
+            })
+        mesh.triangleFaces = (0..<solids).flatMap { Array(repeating: $0, count: 12) }
         guard jointed else {
             mesh.topology?.vertices = [CADVertex(id: corners[0], position: [-1, -2, 1]), CADVertex(id: corners[1], position: [1, -2, 1])]
             preview = mesh
             return
         }
-        let motion = AssemblyMotion(grounded: ["base"], connectors: [
+        var motion = AssemblyMotion(grounded: ["base"], connectors: [
             .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
             .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
                 .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])])
+        if coupled {
+            motion.connectors += [.init(id: "c", part: "lid", origin: [0, 0, 0], xAxis: [1, 0, 0], zAxis: [0, 0, 1]),
+                                  .init(id: "d", part: "arm", origin: [0, 0, 0], xAxis: [1, 0, 0], zAxis: [0, 0, 1])]
+            motion.joints.append(.init(id: "swing", name: "Swing", type: .slider, parent: "c", child: "d", limits: [0, 5]))
+            motion.couplings = [.table(id: "cam", driver: "slide", follower: "swing", samples: [[-5, 0], [0, 0], [2, 10], [5, 0]])]
+        }
         mesh.assemblyMotion = motion
         mesh.assemblyPose = try motion.solve(parts: parts)
         preview = mesh

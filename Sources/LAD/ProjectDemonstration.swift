@@ -260,7 +260,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// nothing highlighted), unset timing takes its default, and highlighted
     /// and dimensioned parts are taken out of the hidden ones. `solve`
     /// completes a requested pose, given the driving joint, as
-    /// `AssemblyMotion.solve` does. Unknown part IDs are left out.
+    /// `AssemblyMotion.solve` does. A pose it cannot solve, or a part or
+    /// folder ID naming no part with geometry, rejects the whole
+    /// demonstration with an error naming the step and the item.
     ///
     /// Scripted dimensions resolve to empty lists: the caller measures the
     /// requests `dimensionRequests` carries to each step at the step's pose.
@@ -293,8 +295,17 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         var offsets = [String: [Double]]()
         var highlight = [ProjectDemonstrationHighlightGroup]()
         var dimensioned = Set<String>()
+        let known = Set(version.parts.flatMap(\.flattened).map(\.id))
         var steps = [ProjectDemonstrationStep]()
-        for spec in specs {
+        for (index, spec) in specs.enumerated() {
+            /// The individual parts `ids` name; every ID must name a part with geometry.
+            func parts(_ ids: [String], in field: String) throws -> [String] {
+                for id in ids where ProjectDemonstrationTargets.parts([id], in: version.parts).isEmpty {
+                    throw LADError.message("steps[\(index)]: ‘\(id)’ in \(field) " + (known.contains(id)
+                        ? "is a part or folder without geometry." : "is not a part or folder of this design."))
+                }
+                return ProjectDemonstrationTargets.parts(ids, in: version.parts)
+            }
             if let value = spec.camera { camera = value }
             switch spec.section {
             case .off?: section = nil
@@ -302,18 +313,22 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             case nil: break
             }
             if let requested = spec.jointPositions {
-                positions = try solve(positions.merging(requested) { $1 }, spec.drivingJoint)
+                do {
+                    positions = try solve(positions.merging(requested) { $1 }, spec.drivingJoint)
+                } catch let error as LADError {
+                    throw LADError.message("steps[\(index)]: the assembly cannot reach jointPositions \(Self.describe(requested)): \(error.localizedDescription)")
+                }
             }
-            if let ids = spec.hide { hidden = ProjectDemonstrationTargets.parts(ids, in: version.parts) }
+            if let ids = spec.hide { hidden = try parts(ids, in: "hide") }
             if let ids = spec.showOnly {
-                let shown = Set(ProjectDemonstrationTargets.parts(ids, in: version.parts))
+                let shown = Set(try parts(ids, in: "showOnly"))
                 hidden = allParts.filter { !shown.contains($0) }
             }
-            if let ids = spec.ghost { ghosted = ProjectDemonstrationTargets.parts(ids, in: version.parts) }
+            if let ids = spec.ghost { ghosted = try parts(ids, in: "ghost") }
             if let groups = spec.explode {
                 offsets = [:]
-                for group in groups {
-                    for part in ProjectDemonstrationTargets.parts(group.parts, in: version.parts) { offsets[part] = group.offset }
+                for (number, group) in groups.enumerated() {
+                    for part in try parts(group.parts, in: "explode[\(number)]") { offsets[part] = group.offset }
                 }
                 offsets = offsets.filter { $0.value.contains { $0 != 0 } }
             }
@@ -340,6 +355,72 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                                                  revisionID: version.revisionID, scriptedAspects: aspects.sorted(), steps: steps)
         try demonstration.validate()
         return demonstration
+    }
+
+    /// Joint positions for an error message, sorted by joint.
+    static func describe(_ positions: [String: Double]) -> String {
+        "{" + positions.sorted { $0.key < $1.key }.map { "\($0.key): \(String(format: "%g", $0.value))" }
+            .joined(separator: ", ") + "}"
+    }
+
+    /// A pose playback asks the solver for: `fraction` of the eased way
+    /// into `step`, from the version's pose into the first step, or from the
+    /// last step's when it plays again.
+    struct PoseSample: Equatable {
+        var step: Int
+        var fraction: Double
+        var playingAgain = false
+        var jointPositions: [String: Double]
+        /// Joints the transition moves.
+        var moving: Set<String> = []
+
+        /// Why a demonstration whose playback would meet this pose is rejected.
+        func unreachable(_ reason: String) -> String {
+            guard fraction < 1 else {
+                return "steps[\(step)]: the assembly cannot reach this step's pose \(ProjectDemonstration.describe(jointPositions)): \(reason)"
+            }
+            let easing = playingAgain ? "easing from the last step's pose when the demonstration plays again"
+                : step == 0 ? "easing in from the design's own pose" : "easing from the previous step's pose"
+            let at = ProjectDemonstration.describe(jointPositions.filter { moving.contains($0.key) })
+            return "steps[\(step)]: \(easing) passes through a pose the assembly cannot reach, \(Int((fraction * 100).rounded()))% of the way, at \(at): \(reason) Choose poses the assembly can move between directly, or add a step between them."
+        }
+    }
+
+    /// Every distinct pose playback solves while the pose is scripted: each
+    /// step's, and `count` evenly spaced along each transition that moves the
+    /// pose, eased in from `entry` and, when it plays again, from the last
+    /// step. Playback eases joints as `frame(at:)` does and solves each pose
+    /// with no driving joint; staging solves these the same way so that
+    /// playback never meets one it cannot show.
+    func poseSamples(entry: [String: Double], count: Int = 48) -> [PoseSample] {
+        guard scripts(.pose) else { return [] }
+        var samples = [PoseSample](), seen = Set<[String: Double]>()
+        func add(step: Int, from: [String: Double]?, playingAgain: Bool = false) {
+            guard let to = steps[step].jointPositions else { return }
+            let start = Self.easedPositions(from: from ?? to, to: to, eased: 0)
+            let moving = Set(to.keys.filter { start[$0] != to[$0] })
+            let moves = steps[step].transition > 0 && !moving.isEmpty
+            for index in (moves ? 1 : count)...count {
+                let fraction = Double(index) / Double(count)
+                let positions = Self.easedPositions(from: start, to: to, eased: fraction)
+                if seen.insert(positions).inserted {
+                    samples.append(PoseSample(step: step, fraction: fraction, playingAgain: playingAgain, jointPositions: positions,
+                                              moving: moving))
+                }
+            }
+        }
+        for index in steps.indices { add(step: index, from: index > 0 ? steps[index - 1].jointPositions : entry) }
+        if steps.count > 1 { add(step: 0, from: steps[steps.count - 1].jointPositions, playingAgain: true) }
+        return samples
+    }
+
+    /// The joint positions `eased` of the way from `from` to `to`, for the
+    /// joints `to` sets; a joint `from` leaves out starts where it ends.
+    static func easedPositions(from: [String: Double], to: [String: Double], eased: Double) -> [String: Double] {
+        to.reduce(into: [:]) { result, joint in
+            let start = from[joint.key] ?? joint.value
+            result[joint.key] = eased >= 1 ? joint.value : start + (joint.value - start) * eased
+        }
     }
 
     /// The dimensions each step shows, carried forward from the step that last set them.
@@ -466,10 +547,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         }
         if scripts(.pose), let target = step.jointPositions {
             let from = index > 0 ? previous?.jointPositions ?? target : entry.jointPositions
-            frame.jointPositions = target.reduce(into: [:]) { result, joint in
-                let start = from[joint.key] ?? joint.value
-                result[joint.key] = eased >= 1 ? joint.value : start + (joint.value - start) * eased
-            }
+            frame.jointPositions = Self.easedPositions(from: from, to: target, eased: eased)
         }
         if scripts(.section) {
             let from = index > 0 ? previous?.section : entry.section
