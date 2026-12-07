@@ -652,7 +652,7 @@ private struct WorkspaceMessageList: View {
                     }
                 }
             }
-            if message.role == "assistant", let demonstration = message.demonstration {
+            if message.role == "assistant", let demonstration = message.demonstrations?.first {
                 ProjectDemonstrationResponseControl(state: state, messageID: message.id, demonstration: demonstration)
             }
         }

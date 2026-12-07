@@ -56,8 +56,8 @@ final class CodexService {
     private var validatedPrintMesh: PreviewMesh?
     private(set) var partColorChanges: [CADPartColorChange] = []
     private(set) var partMaterialPatch = CADPartMaterialPatch()
-    /// The demonstration a successful response saves, staged like part colors.
-    private(set) var demonstration: ProjectDemonstration?
+    /// The demonstrations a successful response saves, staged like part colors.
+    private(set) var demonstrations: [ProjectDemonstration] = []
 
     /// Hands the final request's validated geometry to its caller once. The
     /// service keeps no geometry after that handoff; callers take it as soon
@@ -101,7 +101,7 @@ final class CodexService {
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
-        demonstration = nil
+        demonstrations = []
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -236,7 +236,7 @@ final class CodexService {
                     if response.status == "message" {
                         partColorChanges = bridge.tools.partColorChanges(for: nil)
                         partMaterialPatch = bridge.tools.partMaterialPatch(for: nil)
-                        demonstration = bridge.tools.demonstration(for: nil)
+                        demonstrations = bridge.tools.demonstrations(for: nil)
                     }
                     return .response(message)
                 }
@@ -275,7 +275,7 @@ final class CodexService {
                 validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
                 partColorChanges = bridge.tools.partColorChanges(for: specification)
                 partMaterialPatch = bridge.tools.partMaterialPatch(for: specification)
-                demonstration = bridge.tools.demonstration(for: specification)
+                demonstrations = bridge.tools.demonstrations(for: specification)
                 return .ready(specification)
             } catch let error as CodexError {
                 throw error
@@ -372,7 +372,7 @@ final class CodexService {
         }
         if let path = files.demonstrationManifestPath {
             request += "SAVED DEMONSTRATION MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
-            request += "This local index lists the demonstrations saved with earlier responses: response message IDs, versions, titles, step counts, durations and scripted aspects, each with a reference to its complete resolved steps. Use it when the user refers to something an earlier response showed, or when a request view records a demonstration step that was on screen. No demonstration contents are embedded here.\n\n"
+            request += "This local index lists the demonstrations saved with earlier responses, in each response's order: response message IDs, demonstration ids (absent for a response's default demonstration), versions, titles, step counts, durations and scripted aspects, each with a reference to its complete resolved steps. Use it when the user refers to something an earlier response showed, or when a request view records a demonstration step that was on screen. No demonstration contents are embedded here.\n\n"
         }
         // Keep milestones in the saved conversation, without letting them
         // displace the user's design requirements from the bounded context.
@@ -489,7 +489,8 @@ final class CodexService {
         if view.printLayout == true { shown += ", in the 3D printing layout view" }
         if view.viewport?.section != nil { shown += ", with a section view" }
         if let demonstration = view.demonstration {
-            shown += ", while step \(demonstration.step) of the demonstration saved with response \(demonstration.responseMessageID.uuidString) was shown (step \(demonstration.step + 1) as the user counts)"
+            let which = demonstration.demonstrationID.map { "demonstration \($0)" } ?? "the default demonstration"
+            shown += ", while step \(demonstration.step) of \(which) saved with response \(demonstration.responseMessageID.uuidString) was shown (step \(demonstration.step + 1) as the user counts)"
         }
         request += "Captured when the user made this request: request view \(view.id.uuidString) of version \(view.revisionID.uuidString), \(shown). Read this immutable local JSON for the exact view and selection: the shown version and pose, hidden parts, viewport camera, section cut, stable part identities, compact geometric anchors, and referenced origin recipe/input files. Contents are not embedded in this prompt. Pass this request view ID as requestView to lad_screenshot to see what the user saw, or with an artifactID to lad_render to view that artifact the same way.\n"
         if view.demonstration != nil {
@@ -508,7 +509,7 @@ final class CodexService {
     func cancel() {
         partColorChanges = []
         partMaterialPatch = CADPartMaterialPatch()
-        demonstration = nil
+        demonstrations = []
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

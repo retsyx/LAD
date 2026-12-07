@@ -960,7 +960,8 @@ final class AppState {
             assemblyPose: pose, jointPositions: positions, hiddenSolids: hidden, hiddenPartIDs: partIDs(hiddenBy: hidden),
             colorOverrides: partColorPreviewOverrides, viewport: viewport)
         if let display {
-            view.demonstration = ProjectRequestDemonstration(responseMessageID: display.responseMessageID, step: display.frame.step,
+            view.demonstration = ProjectRequestDemonstration(responseMessageID: display.responseMessageID,
+                demonstrationID: display.demonstration.id, step: display.frame.step,
                 highlight: display.frame.highlight.isEmpty ? nil : display.frame.highlight,
                 ghostedPartIDs: display.frame.ghostedPartIDs.flatMap { $0.isEmpty ? nil : $0 },
                 dimensions: display.frame.dimensions.isEmpty ? nil : display.frame.dimensions,
@@ -1401,8 +1402,8 @@ final class AppState {
                     try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
                                                       matching: previous, startedWith: materialContext.assignments)
                     addProjectMaterials(codex.partMaterialPatch.definitions)
-                    finishConversationResponse(message, demonstration: answerDemonstration(codex.demonstration,
-                                                                                           revisionID: sourceRevisionID, model: previous))
+                    finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
+                                                                                             revisionID: sourceRevisionID, model: previous))
                     return
                 }
                 activity = "Building solid geometry…"
@@ -1480,8 +1481,8 @@ final class AppState {
                         try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
                                                           matching: previous, startedWith: materialContext.assignments)
                         addProjectMaterials(codex.partMaterialPatch.definitions)
-                        finishConversationResponse(message, demonstration: answerDemonstration(codex.demonstration,
-                                                                                               revisionID: sourceRevisionID, model: previous))
+                        finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
+                                                                                                 revisionID: sourceRevisionID, model: previous))
                         return
                     }
                     activity = "Validating the repaired geometry…"
@@ -1520,7 +1521,7 @@ final class AppState {
                            colorChanges: codex.partColorChanges,
                            startedColors: previousColors, materials: codex.partMaterialPatch,
                            previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
-                           demonstration: codex.demonstration)
+                           demonstrations: codex.demonstrations)
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -1548,17 +1549,15 @@ final class AppState {
         }
     }
 
-    /// An answer's demonstration belongs to the unchanged version it answered
+    /// An answer's demonstrations belong to the unchanged version it answered
     /// about, while that version still has the design the agent saw.
-    private func answerDemonstration(_ demonstration: ProjectDemonstration?, revisionID: UUID?,
-                                     model: ModelSpec?) -> ProjectDemonstration? {
-        guard var demonstration, let revisionID, let model,
-              revisions.first(where: { $0.id == revisionID })?.model == model else { return nil }
-        demonstration.revisionID = revisionID
-        return demonstration
+    private func answerDemonstrations(_ demonstrations: [ProjectDemonstration], revisionID: UUID?,
+                                      model: ModelSpec?) -> [ProjectDemonstration] {
+        guard let revisionID, let model, revisions.first(where: { $0.id == revisionID })?.model == model else { return [] }
+        return demonstrations.map { var bound = $0; bound.revisionID = revisionID; return bound }
     }
 
-    private func finishConversationResponse(_ response: String, demonstration: ProjectDemonstration? = nil) {
+    private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = []) {
         // A question or explanation completes the turn without replacing the
         // design. Keep pending work paused so the next composer submission can
         // answer this response before unrelated queued refinements continue.
@@ -1566,21 +1565,24 @@ final class AppState {
         setSteeringAvailable(false)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
-        messages.append(ChatMessage(role: "assistant", content: response, phase: "response", demonstration: demonstration))
+        messages.append(ChatMessage(role: "assistant", content: response, phase: "response",
+                                    demonstrations: demonstrations.isEmpty ? nil : demonstrations))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
 
     private func commit(_ spec: ModelSpec, preview: PreviewMesh, previousLayout: PartLayout? = nil, previouslyHidden: Set<String> = [], userMessageID: UUID, previousColors: [String: PartColor] = [:], colorChanges: [CADPartColorChange] = [], startedColors: [String: PartColor] = [:],
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
-                        startedMaterials: [String: PartMaterial] = [:], demonstration: ProjectDemonstration? = nil) throws {
+                        startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = []) throws {
         var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.", phase: "final_answer")
         let revisionID = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
             previouslyHidden: previouslyHidden, previousColors: previousColors, colorChanges: colorChanges,
             startedColors: startedColors, materialChanges: materials.changes, previousMaterials: previousMaterials,
             startedMaterials: startedMaterials, date: response.date, userMessageID: userMessageID, responseMessageID: response.id)
-        // A design response's demonstration belongs to the version it made.
-        response.demonstration = demonstration.map { var bound = $0; bound.revisionID = revisionID; return bound }
+        // A design response's demonstrations belong to the version it made.
+        if !demonstrations.isEmpty {
+            response.demonstrations = demonstrations.map { var bound = $0; bound.revisionID = revisionID; return bound }
+        }
         addProjectMaterials(materials.definitions)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
@@ -2030,7 +2032,7 @@ final class AppState {
 
     /// The demonstration saved with an assistant response.
     func demonstration(forResponse messageID: UUID) -> ProjectDemonstration? {
-        messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstration
+        messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstrations?.first
     }
 
     /// Whether `showDemonstration` can show the response's demonstration now:
@@ -2231,7 +2233,7 @@ final class AppState {
     /// The latest response, when it carries a demonstration.
     var latestResponseDemonstrationID: UUID? {
         guard let response = messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" }),
-              response.demonstration != nil else { return nil }
+              response.demonstrations?.isEmpty == false else { return nil }
         return response.id
     }
 

@@ -432,10 +432,10 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
             }
             state.messages += [ChatMessage(role: "user", content: "Show me the box."),
                                ChatMessage(id: multipleID, role: "assistant", content: "Here it is.", phase: "response",
-                                           demonstration: multiple),
+                                           demonstrations: [multiple]),
                                ChatMessage(role: "user", content: "Which is the lid?"),
                                ChatMessage(id: singleID, role: "assistant", content: "This one.", phase: "response",
-                                           demonstration: single)]
+                                           demonstrations: [single])]
         }
 
         func cleanUp() {

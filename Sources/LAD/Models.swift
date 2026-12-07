@@ -183,8 +183,9 @@ struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     /// view belongs to.
     var originRevisionID: UUID? = nil
     /// What an assistant response can show in the viewport when the user
-    /// asks; never on commentary.
-    var demonstration: ProjectDemonstration? = nil
+    /// asks, in the order the agent first staged them: at most
+    /// `ProjectDemonstration.maximumPerResponse`, absent when none; never on commentary.
+    var demonstrations: [ProjectDemonstration]? = nil
 
     var requestRevisionID: UUID? { originRevisionID ?? requestView?.revisionID }
 }

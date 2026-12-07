@@ -122,8 +122,8 @@ final class AppStateDemonstrationTests: XCTestCase {
         let dimension = ProjectDemonstrationDimension(label: "Gap", from: .init(part: base, point: [0.2, 0.1, 0.1]),
                                                       to: .init(part: loose, point: [0, 0.1, 0.1]), value: 0.4)
         let response = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.responseID })
-        state.messages[response].demonstration = ProjectDemonstration(title: "The gap", revisionID: fixture.revisionID,
-            scriptedAspects: [.dimensions], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, dimensions: [dimension])])
+        state.messages[response].demonstrations = [ProjectDemonstration(title: "The gap", revisionID: fixture.revisionID,
+            scriptedAspects: [.dimensions], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, dimensions: [dimension])])]
         XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
         XCTAssertEqual(state.viewportAgentHighlight.dimensions, [CADAgentHighlight.Dimension(text: "Gap 0.4 mm",
             fromSolid: 0, from: SIMD3(0.2, 0.1, 0.1), toSolid: 2, to: SIMD3(0, 0.1, 0.1))])
@@ -146,8 +146,8 @@ final class AppStateDemonstrationTests: XCTestCase {
         let state = fixture.state
         let transforms = state.displayedSolidTransforms
         let response = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.responseID })
-        state.messages[response].demonstration = ProjectDemonstration(title: "Apart", revisionID: fixture.revisionID,
-            scriptedAspects: [.explode], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, explodeOffsets: ["arm": [0, 0, 5]])])
+        state.messages[response].demonstrations = [ProjectDemonstration(title: "Apart", revisionID: fixture.revisionID,
+            scriptedAspects: [.explode], steps: [ProjectDemonstrationStep(transition: 0, hold: 2, explodeOffsets: ["arm": [0, 0, 5]])])]
         XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
         let arm = try XCTUnwrap(state.viewportSolidTransforms[1])
         XCTAssertEqual(arm[11], (transforms[1] ?? AssemblyPose.identityTransform)[11] + 5, accuracy: 1e-12,
@@ -191,7 +191,7 @@ final class AppStateDemonstrationTests: XCTestCase {
             ProjectDemonstrationStep(transition: 1, hold: 1, jointPositions: ["slide": 9])])
         let responseID = UUID()
         state.messages.append(ChatMessage(id: responseID, role: "assistant", content: "Too far.", phase: "response",
-                                          demonstration: held))
+                                          demonstrations: [held]))
         XCTAssertTrue(state.showDemonstration(responseMessageID: responseID, at: 0.5))
         try await waitUntil { state.demonstrationDisplay?.pose?.positions["slide"] == 3 }
         let good = state.viewportSolidTransforms
@@ -375,7 +375,7 @@ final class AppStateDemonstrationTests: XCTestCase {
                                                                           driving: driving) }
             state.messages += [ChatMessage(id: requestID, role: "user", content: "How does it move?"),
                                ChatMessage(id: responseID, role: "assistant", content: "It slides.", phase: "response",
-                                           demonstration: demonstration)]
+                                           demonstrations: [demonstration])]
         }
 
         func cleanUp() {

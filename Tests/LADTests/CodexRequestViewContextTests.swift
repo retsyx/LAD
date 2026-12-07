@@ -156,11 +156,12 @@ final class CodexRequestViewContextTests: XCTestCase {
         defer { fixture.remove() }
         var view = ProjectRequestView(revisionID: UUID(), parts: [], features: [])
         let response = UUID()
-        view.demonstration = ProjectRequestDemonstration(responseMessageID: response, step: 2, ghostedPartIDs: ["case-lid"])
+        view.demonstration = ProjectRequestDemonstration(responseMessageID: response, demonstrationID: "lid-only", step: 2,
+                                                         ghostedPartIDs: ["case-lid"])
         _ = try await CodexService().generate(prompt: "Why is that part clear?", current: nil, history: [],
             executable: fixture.executable.path, model: "", onProgress: { _ in }, requestView: view, requestViewModel: .bracket)
         let request = try text(try fixture.turnRequest())
-        XCTAssertTrue(request.contains("while step 2 of the demonstration saved with response \(response.uuidString) was shown (step 3 as the user counts)"),
+        XCTAssertTrue(request.contains("while step 2 of demonstration lid-only saved with response \(response.uuidString) was shown (step 3 as the user counts)"),
                       "Tools count steps from 0; the user sees them counted from 1.")
         XCTAssertTrue(request.contains("lad_screenshot and lad_render with this request view draw them too"))
         let path = try reference("REQUEST VIEW FILE:", in: request)
@@ -175,17 +176,24 @@ final class CodexRequestViewContextTests: XCTestCase {
         let demonstration = ProjectDemonstration(title: "DEMONSTRATION_TITLE_STAYS_LOCAL", revisionID: UUID(),
             scriptedAspects: [.highlight], steps: [ProjectDemonstrationStep(caption: "CAPTION_STAYS_LOCAL", transition: 0, hold: 2,
                 highlight: [ProjectDemonstrationHighlightGroup(label: "Lid", parts: [part])])])
-        let answer = ChatMessage(role: "assistant", content: "The lid is highlighted.", phase: "response", demonstration: demonstration)
+        let alternative = ProjectDemonstration(id: "base", title: "SECOND_TITLE_STAYS_LOCAL", revisionID: demonstration.revisionID,
+            scriptedAspects: [.highlight], steps: demonstration.steps)
+        let answer = ChatMessage(role: "assistant", content: "The lid is highlighted.", phase: "response",
+                                 demonstrations: [demonstration, alternative])
         let history = [ChatMessage(role: "user", content: "Where is the lid?"), answer,
                        ChatMessage(role: "assistant", content: "Design ready.", phase: "final_answer")]
         _ = try await CodexService().generate(prompt: "Make it thicker", current: .bracket, history: history,
             executable: fixture.executable.path, model: "", onProgress: { _ in })
         let request = try text(try fixture.turnRequest())
         XCTAssertFalse(request.contains("DEMONSTRATION_TITLE_STAYS_LOCAL"))
+        XCTAssertFalse(request.contains("SECOND_TITLE_STAYS_LOCAL"))
         XCTAssertFalse(request.contains("CAPTION_STAYS_LOCAL"))
         let path = try reference("SAVED DEMONSTRATION MANIFEST FILE:", in: request)
         let manifest = try JSONDecoder().decode([CodexDemonstrationReference].self, from: fixture.capturedData(at: path))
-        XCTAssertEqual(manifest.map(\.responseMessageID), [answer.id], "Only responses with a demonstration are listed.")
+        XCTAssertEqual(manifest.map(\.responseMessageID), [answer.id, answer.id], "Only responses with demonstrations are listed.")
+        XCTAssertEqual(manifest.map(\.demonstrationID), [nil, "base"], "Each of a response's demonstrations is listed, in order.")
+        XCTAssertEqual(try JSONDecoder().decode(ProjectDemonstration.self, from: fixture.capturedData(at: manifest[1].demonstrationPath)),
+                       alternative)
         let entry = try XCTUnwrap(manifest.first)
         XCTAssertEqual(entry.title, demonstration.title)
         XCTAssertEqual(entry.revisionID, demonstration.revisionID)

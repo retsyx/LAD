@@ -45,6 +45,8 @@ struct CodexRequestViewHistoryReference: Codable, Sendable {
 /// demonstration stays in its own local file.
 struct CodexDemonstrationReference: Codable, Sendable {
     var responseMessageID: UUID
+    /// Its ID among the response's demonstrations; absent for the default one.
+    var demonstrationID: String?
     var messageDate: Date
     var revisionID: UUID
     var title: String
@@ -246,13 +248,15 @@ struct CodexFileContext: Sendable {
         }
         var demonstrations: [CodexDemonstrationReference] = []
         for message in history where message.role == "assistant" {
-            guard let demonstration = message.demonstration else { continue }
-            let workspace = try CADAgentWorkspace(directory: directory)
-            let path = try workspace.write(try Self.encoder.encode(demonstration),
-                                           path: "context/demonstrations/\(message.id.uuidString).json").path
-            demonstrations.append(CodexDemonstrationReference(responseMessageID: message.id, messageDate: message.date,
-                revisionID: demonstration.revisionID, title: demonstration.title, stepCount: demonstration.steps.count,
-                duration: demonstration.duration, scriptedAspects: demonstration.scriptedAspects, demonstrationPath: path))
+            for (index, demonstration) in (message.demonstrations ?? []).enumerated() {
+                let workspace = try CADAgentWorkspace(directory: directory)
+                let path = try workspace.write(try Self.encoder.encode(demonstration),
+                                               path: "context/demonstrations/\(message.id.uuidString)-\(index).json").path
+                demonstrations.append(CodexDemonstrationReference(responseMessageID: message.id, demonstrationID: demonstration.id,
+                    messageDate: message.date, revisionID: demonstration.revisionID, title: demonstration.title,
+                    stepCount: demonstration.steps.count, duration: demonstration.duration,
+                    scriptedAspects: demonstration.scriptedAspects, demonstrationPath: path))
+            }
         }
         if !demonstrations.isEmpty {
             let workspace = try CADAgentWorkspace(directory: directory)

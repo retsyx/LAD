@@ -292,16 +292,35 @@ struct ProjectDemonstrationVersion: Sendable {
 }
 
 /// A title plus ordered steps the agent stages with one assistant response,
-/// shown in the viewport only when the user asks. It is bound to the version
+/// shown in the viewport only when the user asks. A response carries up to
+/// `maximumPerResponse`, in the order first staged, each bound to the version
 /// the response ended on. Steps are resolved once, when staged; saved
 /// demonstrations are trusted.
 struct ProjectDemonstration: Codable, Sendable, Equatable {
+    /// The agent's short ID for it among its response's demonstrations; nil
+    /// for the default one, staged without an ID.
+    var id: String? = nil
     var title: String
     /// The new version of a design response, or the unchanged current version of an answer.
     var revisionID: UUID
     /// Sorted; see `ProjectDemonstrationAspect`.
     var scriptedAspects: [ProjectDemonstrationAspect]
     var steps: [ProjectDemonstrationStep]
+
+    static let maximumPerResponse = 5
+    static let maximumIDLength = 32
+
+    /// A short ID: letters, digits, hyphens and underscores.
+    static func isValidID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= maximumIDLength &&
+            id.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }
+    }
+
+    /// Whether two titles read the same to the user, who tells a response's demonstrations apart by title.
+    static func titlesMatch(_ first: String, _ second: String) -> Bool {
+        first.trimmingCharacters(in: .whitespacesAndNewlines)
+            .compare(second.trimmingCharacters(in: .whitespacesAndNewlines), options: [.caseInsensitive]) == .orderedSame
+    }
 
     static let maximumTitleLength = 120
     static let maximumCaptionLength = 200
@@ -534,6 +553,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         func seconds(_ value: Double) -> Bool { value.isFinite && (0...Self.maximumSeconds).contains(value) }
         guard text(title, maximum: Self.maximumTitleLength) else {
             throw LADError.message("A demonstration needs a one-line title of at most \(Self.maximumTitleLength) characters.")
+        }
+        guard id.map(Self.isValidID) ?? true else {
+            throw LADError.message("A demonstration's id is 1 to \(Self.maximumIDLength) letters, digits, hyphens or underscores.")
         }
         guard (1...Self.maximumSteps).contains(steps.count) else {
             throw LADError.message("A demonstration has 1 to \(Self.maximumSteps) steps.")

@@ -26,8 +26,8 @@ final class CADAgentTools {
         var print = false
         /// Printing orientations found for this artifact's own native geometry.
         var printOrientations: [Int: PrintOrientation] = [:]
-        /// The demonstration staged with lad_demonstrate, if any.
-        var demonstration: StagedDemonstration? = nil
+        /// The demonstrations staged with lad_demonstrate, in the order first staged.
+        var demonstrations: [StagedDemonstration] = []
     }
     /// A resolved demonstration with each step's solved pose, nil where the
     /// pose is not scripted.
@@ -358,18 +358,19 @@ final class CADAgentTools {
         return patch
     }
 
-    /// The demonstration a successful response saves: an answer's staged on
-    /// the current design, a design response's staged on the newest artifact
-    /// matching its final construction. Its version is set at commit.
-    func demonstration(for model: ModelSpec?) -> ProjectDemonstration? {
-        guard !cancelled else { return nil }
-        guard let model else { return artifacts["current"]?.demonstration?.demonstration }
+    /// The demonstrations a successful response saves, in the order first
+    /// staged: an answer's staged on the current design, a design response's
+    /// staged on the newest artifact matching its final construction that has
+    /// any. Their version is set at commit.
+    func demonstrations(for model: ModelSpec?) -> [ProjectDemonstration] {
+        guard !cancelled else { return [] }
+        guard let model else { return artifacts["current"]?.demonstrations.map(\.demonstration) ?? [] }
         for id in Array(artifactOrder.reversed()) + ["current"] {
             guard let artifact = artifacts[id], !artifact.print, constructionMatches(artifact.model, model),
-                  let staged = artifact.demonstration else { continue }
-            return staged.demonstration
+                  !artifact.demonstrations.isEmpty else { continue }
+            return artifact.demonstrations.map(\.demonstration)
         }
-        return nil
+        return []
     }
 
     func cancel() {
@@ -760,15 +761,22 @@ final class CADAgentTools {
             }
             return try await render(arguments, through: view, omitting: try omittedAspects(arguments))
         case "lad_demonstrate":
-            try allowed(arguments, ["artifactID", "title", "steps"])
+            try allowed(arguments, ["artifactID", "id", "title", "steps"])
             guard let steps = arguments["steps"] as? [Any], steps.count <= ProjectDemonstration.maximumSteps else {
-                throw LADError.message("Pass steps as a list of at most \(ProjectDemonstration.maximumSteps) demonstration steps; an empty list clears the staged demonstration.")
+                throw LADError.message("Pass steps as a list of at most \(ProjectDemonstration.maximumSteps) demonstration steps; an empty list removes the staged demonstration with this id.")
             }
+            let demonstrationID = try demonstrationID(arguments)
             let requestedID = try string("artifactID", arguments) ?? "current"
             if steps.isEmpty {
-                guard artifacts[requestedID] != nil else { throw LADError.message("The requested CAD artifact is unavailable in this task.") }
-                artifacts[requestedID]?.demonstration = nil
-                return try result(["artifactID": requestedID, "staged": false, "cleared": true])
+                guard let staged = artifacts[requestedID]?.demonstrations else {
+                    throw LADError.message("The requested CAD artifact is unavailable in this task.")
+                }
+                let kept = staged.filter { $0.demonstration.id != demonstrationID }
+                artifacts[requestedID]?.demonstrations = kept
+                var info: [String: Any] = ["artifactID": requestedID, "staged": false, "removed": kept.count < staged.count,
+                                           "demonstrations": Self.stagedList(kept)]
+                if let demonstrationID { info["id"] = demonstrationID }
+                return try result(info)
             }
             guard let title = arguments["title"] as? String else {
                 throw LADError.message("A demonstration needs a one-line title of at most \(ProjectDemonstration.maximumTitleLength) characters.")
@@ -777,7 +785,7 @@ final class CADAgentTools {
             guard !artifact.print else {
                 throw LADError.message("Demonstrate the design's ordinary build; its 3D printing version is not shown in demonstrations.")
             }
-            return try await stageDemonstration(title: title, steps: steps, artifact: artifact)
+            return try await stageDemonstration(id: demonstrationID, title: title, steps: steps, artifact: artifact)
         case "lad_check_motion":
             try allowed(arguments, ["artifactID", "joint", "from", "to", "steps", "pairs", "jointPositions"])
             let jointID = try string("joint", arguments, required: true)!
@@ -1015,7 +1023,7 @@ final class CADAgentTools {
             materialChanges: materialPatch.filter { physicalIDs.contains($0.partID) }, print: print)
         // Rebuilding an evicted artifact keeps what was staged on its geometry.
         if let previous, previous.print == print, constructionMatches(previous.model, model) {
-            artifact.demonstration = previous.demonstration
+            artifact.demonstrations = previous.demonstrations
         }
         _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys, .prettyPrinted]), path: "artifacts/\(id)/metadata.json")
         artifacts[id] = artifact
@@ -1604,13 +1612,19 @@ final class CADAgentTools {
         // A staged demonstration step supplies its scripted aspects that
         // explicit arguments leave out.
         var scene: DemonstrationScene?, demonstrated = Set<String>()
+        var shownDemonstration: ProjectDemonstration?
         if let shownStep {
-            guard let staged = artifact.demonstration else {
+            guard !artifact.demonstrations.isEmpty else {
                 throw LADError.message("Stage a demonstration on this artifact with lad_demonstrate before rendering one of its steps.")
+            }
+            guard let staged = artifact.demonstrations.first(where: { $0.demonstration.id == shownStep.id }) else {
+                throw LADError.message("No demonstration " + (shownStep.id.map { "with id ‘\($0)’" } ?? "without an id")
+                    + " is staged on this artifact; it has \(Self.describe(artifact.demonstrations)).")
             }
             guard staged.demonstration.steps.indices.contains(shownStep.step) else {
                 throw LADError.message("The staged demonstration has steps 0 to \(staged.demonstration.steps.count - 1).")
             }
+            shownDemonstration = staged.demonstration
             let shown = try await demonstrationScene(staged, step: shownStep.step, progress: shownStep.progress, artifact: artifact)
             scene = shown
             if let shownCamera = shown.camera, !explicitCamera {
@@ -1701,7 +1715,7 @@ final class CADAgentTools {
             highlight = ProjectDemonstrationTargets.highlight(groups.groups, nodes: artifact.parts, topology: preview.topology,
                                                               solidCount: preview.solids)
             highlightUnmapped = groups.unmapped
-        } else if let scene, artifact.demonstration?.demonstration.scripts(.highlight) == true {
+        } else if let scene, shownDemonstration?.scripts(.highlight) == true {
             highlight.groups = scene.highlight.groups
             demonstrated.insert("highlight")
         } else if let view, let shown = view.demonstration, !omit.contains("demonstration") {
@@ -1730,14 +1744,14 @@ final class CADAgentTools {
             if !highlight.isEmpty || !ghosted.isEmpty { applied.insert("demonstration") }
         }
         // A step's dimensions hold at the pose they were measured at.
-        if let scene, let staged = artifact.demonstration?.demonstration, staged.scripts(.dimensions),
+        if let scene, let staged = shownDemonstration, staged.scripts(.dimensions),
            !staged.scripts(.pose) || demonstrated.contains("pose") {
             highlight.dimensions = scene.highlight.dimensions
             demonstrated.insert("dimensions")
         }
         // An explode displaces parts after the pose, for display only.
         var solidOffsets = [Int: SIMD3<Double>]()
-        if !printLayout, let scene, artifact.demonstration?.demonstration.scripts(.explode) == true {
+        if !printLayout, let scene, shownDemonstration?.scripts(.explode) == true {
             solidOffsets = scene.solidOffsets
             demonstrated.insert("explode")
         } else if !printLayout, let view, let shown = view.demonstration, !omit.contains("demonstration") {
@@ -1792,6 +1806,7 @@ final class CADAgentTools {
         if !ghosted.isEmpty { metadata["ghostedSolidIndices"] = ghosted.sorted() }
         if let shownStep, let scene {
             var report: [String: Any] = ["step": shownStep.step, "progress": shownStep.progress, "applied": demonstrated.sorted()]
+            if let id = shownStep.id { report["id"] = id }
             if let caption = scene.frame.caption { report["caption"] = caption }
             metadata["demonstration"] = report
         }
@@ -1800,7 +1815,9 @@ final class CADAgentTools {
                                          "capturedAt": ISO8601DateFormatter().string(from: view.capturedAt),
                                          "applied": applied.sorted()]
             if let shown = view.demonstration {
-                report["demonstration"] = ["responseMessageID": shown.responseMessageID.uuidString, "step": shown.step] as [String: Any]
+                var demonstration: [String: Any] = ["responseMessageID": shown.responseMessageID.uuidString, "step": shown.step]
+                if let id = shown.demonstrationID { demonstration["id"] = id }
+                report["demonstration"] = demonstration
             }
             if !unmapped.isEmpty { report["unmapped"] = unmapped }
             metadata["requestView"] = report
@@ -1819,12 +1836,16 @@ final class CADAgentTools {
     // MARK: Demonstrations
 
     /// Validates and resolves a demonstration against the artifact's geometry
-    /// and stages it there, replacing any staged one. This is the only point a
+    /// and stages it there under `id`, replacing the one staged with the same
+    /// ID in its place or adding it after the others. This is the only point a
     /// demonstration is validated; saved demonstrations are trusted. Any flaw
-    /// rejects the whole call and leaves the staged demonstration as it was:
-    /// a pose the assembly cannot reach, at a step or on the way to one, or a
-    /// target LAD cannot find on the artifact.
-    private func stageDemonstration(title: String, steps rawSteps: [Any], artifact: Artifact) async throws -> CADAgentToolResult {
+    /// rejects the whole call and leaves the staged demonstrations as they
+    /// were: a pose the assembly cannot reach, at a step or on the way to one,
+    /// a target LAD cannot find on the artifact, a title another staged one
+    /// has, or no room for another.
+    private func stageDemonstration(id: String?, title: String, steps rawSteps: [Any], artifact: Artifact) async throws
+        -> CADAgentToolResult {
+        try Self.checkRoom(for: id, title: title, among: artifact.demonstrations)
         let preview = artifact.preview!
         var specs = [ProjectDemonstrationStepSpec](), applied = [[String]]()
         for (index, raw) in rawSteps.enumerated() {
@@ -1874,6 +1895,7 @@ final class CADAgentTools {
         var (demonstration, poses) = try await withTaskCancellationHandler(operation: { try await resolving.value },
                                                                           onCancel: { resolving.cancel() })
         try checkCancellation()
+        demonstration.id = id
         if demonstration.scripts(.dimensions) {
             // Each step's dimensions are measured at the pose it shows.
             let requests = ProjectDemonstration.dimensionRequests(specs)
@@ -1904,8 +1926,12 @@ final class CADAgentTools {
             frames.append((captured.png, "Step \(index)" + (step.caption.map { " · " + $0 } ?? "")))
         }
         let sheet = try CADAgentContactSheet.compose(frames, tileWidth: tile.width, tileHeight: tile.height)
+        // Another call may have staged meanwhile; the list stays within its limits.
+        var list = artifacts[artifact.id]?.demonstrations ?? []
+        try Self.checkRoom(for: id, title: demonstration.title, among: list)
         let url = try workspace.write(sheet, path: "renders/demonstration-\(UUID().uuidString).png")
-        artifacts[artifact.id]?.demonstration = staged
+        if let index = list.firstIndex(where: { $0.demonstration.id == id }) { list[index] = staged } else { list.append(staged) }
+        artifacts[artifact.id]?.demonstrations = list
 
         let starts = demonstration.stepStartTimes
         let reports = demonstration.steps.enumerated().map { index, step -> [String: Any] in
@@ -1923,12 +1949,52 @@ final class CADAgentTools {
             }
             return report
         }
-        return try imageResult(url, metadata: [
+        var metadata: [String: Any] = [
             "artifactID": artifact.id, "staged": true, "title": demonstration.title, "stepCount": demonstration.steps.count,
             "duration": demonstration.duration, "scriptedAspects": demonstration.scriptedAspects.map(\.rawValue),
-            "steps": reports,
+            "steps": reports, "demonstrations": Self.stagedList(list),
             "contactSheet": "One frame per step as it arrives, in step order, labelled with its step index and caption. Aspects no step scripts show LAD's defaults here and stay the user's in the viewport.",
-            "nextStep": "Staged on this artifact only; a new lad_demonstrate call replaces it and an empty steps list clears it. A successful answer saves the demonstration staged on current; a design response saves the one staged on an artifact matching its final program. The user starts it from the response."])
+            "nextStep": "Staged on this artifact only, with the demonstrations listed. A lad_demonstrate call with the same id replaces this one in place, an empty steps list removes it, and another id adds one, up to \(ProjectDemonstration.maximumPerResponse) with different titles. A successful answer saves the demonstrations staged on current; a design response saves those staged on an artifact matching its final program. The user starts each from the response."]
+        if let id { metadata["id"] = id }
+        return try imageResult(url, metadata: metadata)
+    }
+
+    /// lad_demonstrate's optional id; nil names the default demonstration.
+    private func demonstrationID(_ values: [String: Any]) throws -> String? {
+        guard let raw = values["id"] else { return nil }
+        guard let id = raw as? String, ProjectDemonstration.isValidID(id) else {
+            throw LADError.message("A demonstration's id is 1 to \(ProjectDemonstration.maximumIDLength) letters, digits, hyphens or underscores; omit it for the default demonstration.")
+        }
+        return id
+    }
+
+    /// Rejects staging a demonstration under `id` that would leave a response
+    /// with more demonstrations than it holds or two with the same title.
+    private static func checkRoom(for id: String?, title: String, among staged: [StagedDemonstration]) throws {
+        let others = staged.filter { $0.demonstration.id != id }
+        guard others.count < ProjectDemonstration.maximumPerResponse else {
+            throw LADError.message("A response holds at most \(ProjectDemonstration.maximumPerResponse) demonstrations, and this artifact has \(others.count) staged: \(describe(others)). Replace one by passing its id, or remove one with an empty steps list.")
+        }
+        if let same = others.first(where: { ProjectDemonstration.titlesMatch($0.demonstration.title, title) }) {
+            throw LADError.message("The staged demonstration \(describe([same])) already has this title; give each demonstration its own title, or pass its id to replace it.")
+        }
+    }
+
+    /// Staged demonstrations by ID and title, for messages.
+    private static func describe(_ staged: [StagedDemonstration]) -> String {
+        staged.map { ($0.demonstration.id.map { "id ‘\($0)’" } ?? "the default one") + " “\($0.demonstration.title)”" }
+            .joined(separator: ", ")
+    }
+
+    /// The demonstrations staged on an artifact, in order, for results.
+    private static func stagedList(_ staged: [StagedDemonstration]) -> [[String: Any]] {
+        staged.map { staged in
+            let demonstration = staged.demonstration
+            var item: [String: Any] = ["title": demonstration.title, "stepCount": demonstration.steps.count,
+                                       "duration": demonstration.duration]
+            if let id = demonstration.id { item["id"] = id }
+            return item
+        }
     }
 
     /// One staged step as the agent wrote it: validated, with cameras and
@@ -2250,14 +2316,16 @@ final class CADAgentTools {
             highlight: highlight, solidOffsets: ProjectDemonstrationTargets.solidOffsets(frame.explodeOffsets, in: nodes))
     }
 
-    /// lad_render's demonstration argument: a staged step, counted from 0, and
-    /// how far through its transition (1, the default, is arrived).
-    private func demonstrationArgument(_ values: [String: Any]) throws -> (step: Int, progress: Double)? {
+    /// lad_render's demonstration argument: which staged demonstration (nil
+    /// for the default one), a step counted from 0, and how far through its
+    /// transition (1, the default, is arrived).
+    private func demonstrationArgument(_ values: [String: Any]) throws -> (id: String?, step: Int, progress: Double)? {
         guard let raw = values["demonstration"] else { return nil }
         guard let shown = raw as? [String: Any], shown["step"] != nil else {
-            throw LADError.message("The demonstration argument is {step, progress} for a staged step.")
+            throw LADError.message("The demonstration argument is {id, step, progress} for a staged step.")
         }
-        try allowed(shown, ["step", "progress"])
+        try allowed(shown, ["id", "step", "progress"])
+        let id = try demonstrationID(shown)
         let step = try integer("step", shown, fallback: 0, range: 0...(ProjectDemonstration.maximumSteps - 1))
         var progress = 1.0
         if let value = shown["progress"] {
@@ -2267,7 +2335,7 @@ final class CADAgentTools {
             }
             progress = number.doubleValue
         }
-        return (step, progress)
+        return (id, step, progress)
     }
 
     private func renderCamera(_ values: [String: Any]) throws -> CADAgentCamera {

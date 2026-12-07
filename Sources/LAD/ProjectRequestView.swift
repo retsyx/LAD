@@ -98,6 +98,8 @@ struct ProjectRequestViewport: Codable, Sendable, Equatable {
 struct ProjectRequestDemonstration: Codable, Sendable, Equatable {
     /// The assistant response whose demonstration was shown.
     var responseMessageID: UUID
+    /// Which of the response's demonstrations: its ID, nil for the default one.
+    var demonstrationID: String? = nil
     /// The displayed step, counted from zero.
     var step: Int
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
@@ -302,6 +304,7 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
                   (demonstration.explodeOffsets ?? [:]).count <= Self.maximumParts,
                   (demonstration.explodeOffsets ?? [:]).allSatisfy({ text($0.key) && vector($0.value) }) else { throw invalid() }
             guard (0..<ProjectDemonstration.maximumSteps).contains(demonstration.step),
+                  demonstration.demonstrationID.map(ProjectDemonstration.isValidID) ?? true,
                   groups.count <= Self.maximumParts,
                   groups.reduce(0, { $0 + $1.parts.count + $1.features.count }) <= Self.maximumParts + Self.maximumFeatures,
                   groups.allSatisfy({ group in

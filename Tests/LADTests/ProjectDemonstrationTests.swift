@@ -523,13 +523,16 @@ final class ProjectDemonstrationTests: XCTestCase {
     func testDemonstrationsRoundTripWithTheirResponse() throws {
         let demonstration = try savedDemonstration()
         let revision = ProjectRevision(model: .bracket, parts: hierarchy)
+        let alternative = ProjectDemonstration(id: "lid", title: "The lid instead", revisionID: demonstration.revisionID,
+                                               scriptedAspects: [.highlight], steps: [demonstration.steps[1]])
         let response = ChatMessage(role: "assistant", content: "The short wall on the left.", phase: "response",
-                                   demonstration: demonstration)
+                                   demonstrations: [demonstration, alternative])
         var project = LADProject(messages: [ChatMessage(role: "user", content: "Which wall?"), response],
                                  revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())
         let restored = try ProjectStore.decode(ProjectStore.encode(project))
         XCTAssertEqual(restored.messages, project.messages)
-        XCTAssertEqual(restored.messages[1].demonstration?.steps[0].jointPositions?["lid"]?.sign, .minus)
+        XCTAssertEqual(restored.messages[1].demonstrations?.first?.steps[0].jointPositions?["lid"]?.sign, .minus)
+        XCTAssertEqual(restored.messages[1].demonstrations?.map(\.id), [nil, "lid"], "A response keeps its demonstrations in order.")
 
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -547,9 +550,9 @@ final class ProjectDemonstrationTests: XCTestCase {
         var writer = ProjectArchive.AssetWriter()
         let archived = try JSONEncoder().encode(ProjectArchive.ArchivedMessage(message, writer: &writer))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: archived) as? [String: Any])
-        XCTAssertNil(json["demonstration"])
+        XCTAssertNil(json["demonstrations"])
         let legacy = Data(#"{"id":"\#(message.id)","role":"assistant","content":"Ready.","date":0,"phase":"final_answer"}"#.utf8)
-        XCTAssertNil(try JSONDecoder().decode(ProjectArchive.ArchivedMessage.self, from: legacy).demonstration)
+        XCTAssertNil(try JSONDecoder().decode(ProjectArchive.ArchivedMessage.self, from: legacy).demonstrations)
     }
 
     func testRequestViewsRecordAShownDemonstrationApartFromTheSelection() throws {
@@ -566,6 +569,11 @@ final class ProjectDemonstrationTests: XCTestCase {
         var invalid = view
         invalid.demonstration?.step = -1
         XCTAssertThrowsError(try invalid.validate())
+        var named = view
+        named.demonstration?.demonstrationID = "lid-only"
+        XCTAssertNoThrow(try named.validate())
+        named.demonstration?.demonstrationID = "not/an id"
+        XCTAssertThrowsError(try named.validate())
         invalid = view
         invalid.demonstration?.highlight?[0].parts[0].path = ["line\nbreak"]
         XCTAssertThrowsError(try invalid.validate())

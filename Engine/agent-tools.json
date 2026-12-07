@@ -679,6 +679,12 @@
         "demonstration": {
           "type": "object",
           "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Id of the staged demonstration, as passed to lad_demonstrate; omit for the default one."
+            },
             "step": {
               "type": "integer",
               "minimum": 0,
@@ -697,7 +703,7 @@
             "step"
           ],
           "additionalProperties": false,
-          "description": "Render a step of the demonstration staged on this artifact with lad_demonstrate. The step supplies the aspects it scripts (camera, section, pose, explode, hidden and translucent parts, highlight, dimensions); explicit arguments override them. Cannot combine with requestView."
+          "description": "Render a step of a demonstration staged on this artifact with lad_demonstrate, named by its id. The step supplies the aspects it scripts (camera, section, pose, explode, hidden and translucent parts, highlight, dimensions); explicit arguments override them. Cannot combine with requestView."
         },
         "highlight": {
           "type": "array",
@@ -959,6 +965,12 @@
         "demonstration": {
           "type": "object",
           "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "description": "Id of the staged demonstration, as passed to lad_demonstrate; omit for the default one."
+            },
             "step": {
               "type": "integer",
               "minimum": 0,
@@ -977,7 +989,7 @@
             "step"
           ],
           "additionalProperties": false,
-          "description": "Render a step of the demonstration staged on this artifact with lad_demonstrate. The step supplies the aspects it scripts (camera, section, pose, explode, hidden and translucent parts, highlight, dimensions); explicit arguments override them. Cannot combine with requestView."
+          "description": "Render a step of a demonstration staged on this artifact with lad_demonstrate, named by its id. The step supplies the aspects it scripts (camera, section, pose, explode, hidden and translucent parts, highlight, dimensions); explicit arguments override them. Cannot combine with requestView."
         },
         "highlight": {
           "type": "array",
@@ -1222,7 +1234,7 @@
   },
   {
     "name": "lad_demonstrate",
-    "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts, exploded offsets that move parts apart for display, highlighted parts and features with callout labels, and dimensions LAD measures between parts or features, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. LAD checks the whole demonstration before staging it: every pose must be one the assembly can reach, at each step and at every moment of the moves between steps as playback eases them (into the first step from the design's own pose, and from the last step when it plays again), and every part, folder, feature, dimension end and explode part must exist on the artifact, with each highlight group showing something. Otherwise the call fails with an error naming the step, the item and the reason, stages nothing and keeps any demonstration already staged; correct it and call again. Returns a per-step report (what each step sets, solved joint positions, measured dimensions), the total duration and a contact sheet image with one frame per step. Review a step or a moment of its transition with lad_render demonstration. Step indices count from 0. A new call replaces the staged demonstration and an empty steps list clears it. A successful final response saves at most one demonstration: an answer saves the one staged on current, a design response the one staged on an artifact matching its final program.",
+    "description": "Stage a demonstration on an artifact: a title and ordered steps the user can play in the viewport from your response, to show what you explain. A response can carry up to 5 demonstrations with different titles, told apart by a short id: use the steps of one for a sequence, and separate demonstrations for alternatives or unrelated points. A step may set the camera, section, jointPositions, visible parts (hide or showOnly), translucent ghost parts, exploded offsets that move parts apart for display, highlighted parts and features with callout labels, and dimensions LAD measures between parts or features, plus a caption and timing. Each value carries forward to later steps until another step sets it; an aspect that no step sets stays the user's own. Highlighted parts are never hidden. LAD checks the whole demonstration before staging it: every pose must be one the assembly can reach, at each step and at every moment of the moves between steps as playback eases them (into the first step from the design's own pose, and from the last step when it plays again), and every part, folder, feature, dimension end and explode part must exist on the artifact, with each highlight group showing something. Otherwise the call fails with an error naming the step, the item and the reason, stages nothing and keeps the demonstrations already staged; correct it and call again. A sixth demonstration or a title another staged one has fails the same way. Returns a per-step report (what each step sets, solved joint positions, measured dimensions), the total duration and a contact sheet image with one frame per step, plus the demonstrations now staged on the artifact. Review a step or a moment of its transition with lad_render demonstration. Step indices count from 0. A call with the same id, or again without one, replaces that demonstration in place; another id adds one after those staged; an empty steps list removes the one with that id. The user sees them in the order first staged. A successful final response saves the demonstrations staged on one artifact: an answer those staged on current, a design response those staged on an artifact matching its final program.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1230,11 +1242,17 @@
           "type": "string",
           "description": "Artifact ID returned by lad_build/lad_import, or current for the existing design."
         },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Optional short id of letters, digits, hyphens and underscores telling this demonstration apart from others staged on the artifact. Omit it for the default demonstration."
+        },
         "title": {
           "type": "string",
           "minLength": 1,
           "maxLength": 120,
-          "description": "Short plain one-line title shown with the demonstration."
+          "description": "Short plain one-line title shown with the demonstration, different from the titles of the others staged on the artifact."
         },
         "steps": {
           "type": "array",
@@ -1574,7 +1592,7 @@
             },
             "additionalProperties": false
           },
-          "description": "Ordered steps; an empty list clears the staged demonstration."
+          "description": "Ordered steps; an empty list removes the staged demonstration with this id."
         }
       },
       "required": [
