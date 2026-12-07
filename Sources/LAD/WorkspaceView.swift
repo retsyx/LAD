@@ -462,7 +462,8 @@ private struct WorkspaceConversation: View {
             if !state.queuedRequests.isEmpty {
                 ProjectRequestQueueView(state: state).padding(.horizontal, 16).padding(.top, 6)
             }
-            WorkspaceComposer(state: state, promptFocused: $promptFocused, previewImageAttachment: $previewImageAttachment)
+            WorkspaceComposer(state: state, viewportReference: viewportReference, promptFocused: $promptFocused,
+                              previewImageAttachment: $previewImageAttachment)
         }.background(Palette.panel)
     }
 
@@ -755,6 +756,7 @@ private struct ConversationSearchBar: View {
 
 private struct WorkspaceComposer: View {
     @Bindable var state: AppState
+    let viewportReference: WorkspaceViewportReference
     @Binding var promptFocused: Bool
     @Binding var previewImageAttachment: SourceAttachment?
 
@@ -837,6 +839,17 @@ private struct WorkspaceComposer: View {
                         .disabled(state.isReadingPromptAttachments)
                         .help("Attach images or CAD source")
                         .accessibilityLabel("Attach files or images")
+                    if #available(macOS 14.4, *) {
+                        Button {
+                            guard let window = viewportReference.window ?? viewportReference.view?.window else { return }
+                            state.attachScreenshot(in: window); promptFocused = true
+                        } label: {
+                            Image(systemName: "camera").font(.system(size: 13)).frame(width: 16, height: 16)
+                        }
+                            .buttonStyle(.plain).foregroundStyle(Palette.muted)
+                            .help("Attach a screenshot")
+                            .accessibilityLabel("Attach screenshot")
+                    }
                     Spacer(minLength: 0)
                     reasoningSelector
                     if state.isWorking {

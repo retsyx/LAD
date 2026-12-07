@@ -1691,6 +1691,21 @@ final class AppState {
         readPromptAttachments(.images(images))
     }
 
+    @available(macOS 14.4, *)
+    func attachScreenshot(in window: NSWindow) {
+        let editID = editingQueuedRequestID, session = projectSessionID
+        Task { [weak self] in
+            do {
+                guard let image = try await PromptScreenshot.capture(in: window),
+                      let self, self.projectSessionID == session, self.editingQueuedRequestID == editID else { return }
+                self.attachPromptImages([image])
+            } catch {
+                guard let self, self.projectSessionID == session else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
     private func readPromptAttachments(_ input: PromptAttachmentInput) {
         guard promptAttachmentReads.count < SourceImport.maximumAttachmentCount else {
             error = "Too many attachments are being added. Wait for them to finish, then try again."
