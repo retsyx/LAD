@@ -111,6 +111,7 @@ struct CADViewport: NSViewRepresentable {
     var onShowAll: (() -> Void)? = nil
     var onSetHiddenSolids: ((Set<Int>) -> Void)? = nil
     var allowsVisibilityChanges = true
+    var allowsSelectionChanges = true
     var canExport = false
     var onExportSelectedPartsSTEP: (() -> Void)? = nil
     var onExportFaceDXF: ((CADFeatureID) -> Void)? = nil
@@ -137,6 +138,7 @@ struct CADViewport: NSViewRepresentable {
         view.onShowAll = onShowAll
         view.onSetHiddenSolids = onSetHiddenSolids
         view.allowsVisibilityChanges = allowsVisibilityChanges
+        view.allowsSelectionChanges = allowsSelectionChanges
         view.canSection = canSection
         view.onSectionFromFace = onSectionFromFace
         view.canExport = canExport
@@ -555,6 +557,11 @@ final class CADSceneView: NSView {
     var onSetHiddenSolids: ((Set<Int>) -> Void)?
     /// False while a demonstration scripts visibility.
     var allowsVisibilityChanges = true
+    /// False while the part color picker is open: the pointer neither
+    /// highlights nor selects.
+    var allowsSelectionChanges = true {
+        didSet { if allowsSelectionChanges != oldValue { refreshPointerFeedback() } }
+    }
     /// The window's undo manager logs part visibility changes while one mesh
     /// is shown; another mesh starts a new log.
     private var visibilityLogMesh: [String?]?
@@ -2408,7 +2415,7 @@ final class CADSceneView: NSView {
 
     private func refreshPointerFeedback() {
         updatePointerCursor()
-        guard let point = pointerPoint, !(assemblyGrabbingEnabled && commandPressed),
+        guard allowsSelectionChanges, let point = pointerPoint, !(assemblyGrabbingEnabled && commandPressed),
               !commandGrabGesture, !isAnimatingCamera, rightGesture == nil,
               NSEvent.pressedMouseButtons == 0 else {
             clearHover()
@@ -2459,6 +2466,7 @@ final class CADSceneView: NSView {
             assemblyGrab = AssemblyGrabGesture(solid: solid, start: point)
             return
         }
+        guard allowsSelectionChanges else { return }
         if event.modifierFlags.contains(.option) {
             let solid = part(at: point)
             setHover(solid: solid)
@@ -2686,7 +2694,7 @@ final class CADSceneView: NSView {
         menu.addItem(.separator())
         let deselect = menu.addItem(withTitle: "Deselect All", action: #selector(menuDeselect), keyEquivalent: "")
         deselect.target = self
-        deselect.isEnabled = !selectedSolids.isEmpty || !selectedFeatures.isEmpty
+        deselect.isEnabled = allowsSelectionChanges && (!selectedSolids.isEmpty || !selectedFeatures.isEmpty)
         menu.autoenablesItems = false
         return menu
     }

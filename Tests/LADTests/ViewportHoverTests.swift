@@ -330,6 +330,53 @@ final class ViewportHoverTests: XCTestCase {
     }
 
     @MainActor
+    func testAHeldSelectionStopsPointerHighlightingAndSelection() async throws {
+        let view = try makeView()
+        view.update(mesh: parts(), mode: .edges, grid: false, command: ViewportCommand(.top),
+                    selectedSolids: [0], hiddenSolids: [])
+        try await waitForPreparation(view)
+        var selections = [Set<Int>](), featureSelections = [[CADFeatureID]](), clears = 0
+        view.onSelectionChanged = { selections.append($0) }
+        view.onFeatureSelectionChanged = { featureSelections.append($0) }
+        view.onDeselectAll = { clears += 1 }
+        let right = point([11, 0, 0], in: view), empty = NSPoint(x: 2, y: 2)
+        let rightFace = CADFeatureID(kind: .face, solidIndex: 1, localIndex: 0)
+        let finish = try partColor(1, in: view)
+
+        view.mouseMoved(with: try event(.mouseMoved, at: right))
+        let hover = try node(rightFace, in: view)
+        try await waitForHighlight(hover)
+        view.allowsSelectionChanges = false
+        XCTAssertTrue(hover.isHidden, "Holding the selection clears the pointer's highlight.")
+        view.mouseMoved(with: try event(.mouseMoved, at: right))
+        XCTAssertTrue(hover.isHidden)
+        view.mouseMoved(with: try event(.mouseMoved, at: right, modifiers: .option))
+        assertEqualColor(try partColor(1, in: view), finish)
+        XCTAssertEqual(partMasks(in: view), [true], "Only the held selection is outlined.")
+
+        view.mouseDown(with: try event(.leftMouseDown, at: right, clickCount: 1))
+        view.mouseUp(with: try event(.leftMouseUp, at: right, clickCount: 1))
+        view.mouseDown(with: try event(.leftMouseDown, at: right, modifiers: .option, clickCount: 1))
+        view.mouseUp(with: try event(.leftMouseUp, at: right, modifiers: .option, clickCount: 1))
+        view.mouseDown(with: try event(.leftMouseDown, at: empty, clickCount: 2))
+        view.mouseUp(with: try event(.leftMouseUp, at: empty, clickCount: 2))
+        XCTAssertTrue(hover.isHidden)
+        assertEqualColor(try partColor(1, in: view), finish)
+        XCTAssertEqual(selections, [])
+        XCTAssertEqual(featureSelections, [])
+        XCTAssertEqual(clears, 0)
+        let menu = try XCTUnwrap(view.menu(for: try event(.rightMouseDown, at: empty)))
+        XCTAssertEqual(menu.item(withTitle: "Deselect All")?.isEnabled, false)
+
+        view.allowsSelectionChanges = true
+        view.mouseMoved(with: try event(.mouseMoved, at: right))
+        try await waitForHighlight(try node(rightFace, in: view))
+        view.mouseDown(with: try event(.leftMouseDown, at: right, clickCount: 1))
+        XCTAssertEqual(featureSelections, [[rightFace]])
+        XCTAssertEqual(view.menu(for: try event(.rightMouseDown, at: empty))?.item(withTitle: "Deselect All")?.isEnabled, true)
+    }
+
+    @MainActor
     private func readyView() async throws -> CADSceneView {
         let view = try makeView()
         view.update(mesh: mesh(), mode: .edges, grid: false, command: ViewportCommand(.top),

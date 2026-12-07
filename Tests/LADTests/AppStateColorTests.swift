@@ -76,7 +76,8 @@ final class AppStateColorTests: XCTestCase {
         XCTAssertEqual(state.recentPartColors, [])
 
         state.selectPartNodes(["lid"])
-        XCTAssertEqual(state.partColorEditorSolids, [0, 2], "Selecting other parts does not retarget an open editor.")
+        XCTAssertEqual(state.selectedSolids, [0, 2], "The selection does not change while the editor is open.")
+        XCTAssertEqual(state.partColorEditorSolids, [0, 2])
         state.applyPartColorEdit(PartColorChoice(hue: blue, opacity: nil), editor: editor.id)
         XCTAssertNil(state.partColorEditor)
         XCTAssertEqual(state.solidColors, [0: blue, 2: blue])

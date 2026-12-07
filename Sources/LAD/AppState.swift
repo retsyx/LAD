@@ -84,8 +84,8 @@ final class AppState {
         didSet { if projectName != oldValue { agentStateGeneration &+= 1 } }
     }
     private(set) var recentPartColors: [PartColor] = []
-    /// The open part color editor. It keeps the parts it opened for, so a
-    /// viewport selection made while it stays open does not retarget it.
+    /// The open part color editor and the parts it opened for. The
+    /// selection stays as it is until the editor closes.
     struct PartColorEditor {
         let id = UUID()
         /// The parts sidebar row presenting it.
@@ -96,6 +96,7 @@ final class AppState {
         let selection: PartColorSelection
     }
     private(set) var partColorEditor: PartColorEditor?
+    var allowsSelectionChanges: Bool { partColorEditor == nil }
     /// The open editor's uncommitted choice, shown only in the viewport.
     private(set) var partColorPreview: PartColorChoice?
     /// Materials defined for this design rather than LAD's material library.
@@ -1749,6 +1750,7 @@ final class AppState {
     }
 
     func selectParts(_ solids: Set<Int>, extending: Bool = false) {
+        guard allowsSelectionChanges else { return }
         pendingRequestSelection = nil
         let valid = solids.intersection(Set(0..<currentSolidCount))
         selectedSolids = extending ? selectedSolids.symmetricDifference(valid) : valid
@@ -1756,6 +1758,7 @@ final class AppState {
     }
 
     func selectPartNodes(_ ids: Set<String>, extending: Bool = false) {
+        guard allowsSelectionChanges else { return }
         pendingRequestSelection = nil
         let nodes = partTree.flatMap(\.flattened)
         let valid = ids.intersection(Set(nodes.map(\.id)))
@@ -1773,6 +1776,7 @@ final class AppState {
     }
 
     func togglePartNode(_ id: String, extendingRange: Bool = false) {
+        guard allowsSelectionChanges else { return }
         pendingRequestSelection = nil
         guard extendingRange else { selectPartNodes([id], extending: true); return }
         let tree = partTree
@@ -1794,6 +1798,7 @@ final class AppState {
     }
 
     func selectFeatures(_ features: [CADFeatureID]) {
+        guard allowsSelectionChanges else { return }
         pendingRequestSelection = nil
         guard let preview = displayedMesh, let topology = preview.topology else { return }
         var seen = Set<CADFeatureID>()
@@ -1807,6 +1812,12 @@ final class AppState {
     }
 
     func clearSelections() {
+        guard allowsSelectionChanges else { return }
+        deselectAll()
+    }
+
+    /// Hidden parts leave the selection even while it cannot otherwise change.
+    private func deselectAll() {
         pendingRequestSelection = nil
         selectedSolids = []
         selectedPartNodeIDs = []
@@ -3009,7 +3020,7 @@ final class AppState {
         let visibleSelection = selectedPartSolids.subtracting(hiddenSolids)
         guard !visibleSelection.isEmpty else { return }
         hiddenSolids.formUnion(visibleSelection)
-        clearSelections()
+        deselectAll()
         persistPartVisibility()
     }
 

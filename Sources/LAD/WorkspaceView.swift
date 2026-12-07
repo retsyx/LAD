@@ -319,7 +319,7 @@ private struct WorkspaceViewer: View {
                         onHideSelected: { state.hideSelectedParts() }, onHidePart: { state.hideParts([$0]) },
                         onHideOthers: { state.hideParts(otherThan: $0) }, onShowAll: { state.showAllParts() },
                         onSetHiddenSolids: { state.setHiddenSolids($0) },
-                        allowsVisibilityChanges: !visibilityScripted,
+                        allowsVisibilityChanges: !visibilityScripted, allowsSelectionChanges: state.allowsSelectionChanges,
                         canExport: state.canExport, onExportSelectedPartsSTEP: { state.exportSelectedPartsSTEP() },
                         onExportFaceDXF: { state.exportFaceDXF($0) },
                         onViewReady: { view in

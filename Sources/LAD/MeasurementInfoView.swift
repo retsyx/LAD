@@ -24,6 +24,7 @@ struct MeasurementInfoView: View {
                         .frame(width: 20, height: 20).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(Palette.muted)
+                .disabled(!state.allowsSelectionChanges)
                 .help("Clear selection").accessibilityLabel("Clear selection")
             }
 

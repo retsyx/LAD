@@ -199,7 +199,8 @@ private struct PartTreeItem: View {
         .onChange(of: state.featureSelectedSolids) { _, _ in closeEditors() }
     }
 
-    /// The color editor stays open across selections; it keeps its parts.
+    /// The color editor closes with its version, and the selection does not
+    /// change while it is open.
     private func closeEditors() {
         showingMaterialPicker = false
     }
@@ -359,7 +360,8 @@ private struct PartActionsMenu: View {
                 if let node, rowTarget != nil { state.selectPartNodes([node.id]) }
                 state.exportSelectedPartsSTEP()
             }
-            .disabled(!state.canExport || targetSolids.isEmpty)
+            // An unselected row exports by selecting itself.
+            .disabled(!state.canExport || targetSolids.isEmpty || (rowTarget != nil && !state.allowsSelectionChanges))
         }
         Section {
             if let node, !node.allSolidIndices.isEmpty {

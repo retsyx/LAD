@@ -21,6 +21,37 @@ final class AppStateFeatureSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testAnOpenColorEditorHoldsTheSelectionUntilItCloses() throws {
+        let state = try fixture()
+        defer { state.clearSelections() }
+        let face = feature(.face, 0, 0)
+        state.selectPartNodes(["board"])
+        state.selectFeatures([face])
+        state.beginPartColorEdit(for: "lid")
+        let editor = try XCTUnwrap(state.partColorEditor)
+        XCTAssertFalse(state.allowsSelectionChanges)
+        state.selectParts([1])
+        state.selectPartNodes(["lid"], extending: true)
+        state.togglePartNode("base", extendingRange: true)
+        state.selectFeatures([feature(.vertex, 1, 0)])
+        state.clearSelections()
+        XCTAssertEqual(state.selectedSolids, [2])
+        XCTAssertEqual(state.selectedPartNodeIDs, ["board"])
+        XCTAssertEqual(state.selectedFeatures, [face])
+
+        state.hideSelectedParts()
+        XCTAssertEqual(state.hiddenSolids, [0, 2])
+        XCTAssertEqual(state.selectedSolids, [], "Hidden parts still leave the selection.")
+        XCTAssertEqual(state.selectedFeatures, [])
+        XCTAssertNotNil(state.partColorEditor)
+
+        state.endPartColorEdit(editor.id)
+        XCTAssertTrue(state.allowsSelectionChanges)
+        state.selectPartNodes(["lid"])
+        XCTAssertEqual(state.selectedSolids, [1])
+    }
+
+    @MainActor
     func testOrderedFeatureUpdatesDeduplicateAndRejectHiddenOrMissingTopology() throws {
         let state = try fixture()
         state.hiddenSolids = [1]
