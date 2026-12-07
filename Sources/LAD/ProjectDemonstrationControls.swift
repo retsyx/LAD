@@ -33,8 +33,8 @@ struct ProjectDemonstrationResponseControls: View {
 /// A demonstration's control inside the assistant message that carries it.
 /// It starts from a play circle. While a multi-step demonstration plays or
 /// pauses, the circle widens into a pill of pause or play with stop beside
-/// it; once the demonstration holds its last frame, or a single step shows,
-/// it is a circle with stop alone.
+/// it, and once the demonstration holds its last frame, play again with
+/// stop. While a single step shows, it is a circle with stop alone.
 struct ProjectDemonstrationResponseControl: View {
     let state: AppState
     let messageID: UUID
@@ -46,7 +46,7 @@ struct ProjectDemonstrationResponseControl: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Phase { case idle, playing, paused, held }
+    private enum Phase { case idle, playing, paused, ended, shown }
 
     /// The leading controls' room: the pill's width, so the circle widens
     /// without moving the title.
@@ -58,8 +58,8 @@ struct ProjectDemonstrationResponseControl: View {
         let display = state.demonstrationDisplay.flatMap { $0.responseMessageID == messageID && $0.index == index ? $0 : nil }
         let live = state.isDemonstrationLive(responseMessageID: messageID, index: index)
         let enabled = live || state.canStartDemonstration(responseMessageID: messageID, index: index)
-        let phase: Phase = !live ? .idle : single ? .held
-            : display.map { $0.isPlaying ? .playing : $0.isAtEnd ? .held : .paused } ?? .playing
+        let phase: Phase = !live ? .idle : single ? .shown
+            : display.map { $0.isPlaying ? .playing : $0.isAtEnd ? .ended : .paused } ?? .playing
         let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9)
         HStack(spacing: compact ? 8 : 10) {
             controls(phase)
@@ -102,31 +102,34 @@ struct ProjectDemonstrationResponseControl: View {
     private func act(_ phase: Phase) {
         switch phase {
         case .idle: state.startDemonstration(responseMessageID: messageID, index: index)
-        case .playing, .paused: state.toggleDemonstrationPlayback()
-        case .held: state.endDemonstrationPlayback()
+        case .playing, .paused, .ended: state.toggleDemonstrationPlayback()
+        case .shown: state.endDemonstrationPlayback()
         }
     }
 
     private func controls(_ phase: Phase) -> some View {
-        let (symbol, label): (String, String) = switch phase {
-        case .idle, .paused: ("play.fill", "Play demonstration")
-        case .playing: ("pause.fill", "Pause demonstration")
-        case .held: ("stop.fill", "Stop demonstration")
+        let (symbol, weight, label): (String, Font.Weight, String) = switch phase {
+        case .idle, .paused: ("play.fill", .regular, "Play demonstration")
+        case .playing: ("pause.fill", .regular, "Pause demonstration")
+        case .ended: ("arrow.counterclockwise", .semibold, "Play demonstration again")
+        case .shown: ("xmark", .semibold, "Stop demonstration")
         }
         return HStack(spacing: 0) {
-            controlButton(symbol, label: label, width: 22) { act(phase) }
-            if phase == .playing || phase == .paused {
-                controlButton("stop.fill", label: "Stop demonstration", width: 20) { state.endDemonstrationPlayback() }
+            controlButton(symbol, weight: weight, label: label, width: 22) { act(phase) }
+            if phase != .idle && phase != .shown {
+                controlButton("xmark", weight: .semibold, label: "Stop demonstration", width: 20) {
+                    state.endDemonstrationPlayback()
+                }
                     .transition(.opacity)
             }
         }
         .background(Capsule().fill(Palette.agent.opacity(phase == .idle ? 0.14 : 0.22)))
     }
 
-    private func controlButton(_ symbol: String, label: String, width: CGFloat,
+    private func controlButton(_ symbol: String, weight: Font.Weight, label: String, width: CGFloat,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 9)).foregroundStyle(Palette.agent)
+            Image(systemName: symbol).font(.system(size: 9, weight: weight)).foregroundStyle(Palette.agent)
                 .frame(width: width, height: 22).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
