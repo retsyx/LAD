@@ -65,7 +65,7 @@ struct ProjectDemonstrationResponseControl: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .help(demonstration.title)
-        .accessibilityLabel(live ? "Stop demonstration" : single ? "Show demonstration" : "Play demonstration")
+        .accessibilityLabel(live ? "Stop demonstration" : "Play demonstration")
         .accessibilityValue(demonstration.title)
         .padding(.leading, 5).padding(.trailing, 10)
         .frame(height: compact ? 30 : 32)
@@ -88,20 +88,13 @@ struct ProjectDemonstrationResponseControl: View {
         .accessibilityLabel("Demonstration")
     }
 
-    /// Play, or a ring for a single step, and stop in its place while live.
-    @ViewBuilder
+    /// Play, and stop in its place while live.
     private func icon(live: Bool) -> some View {
-        if single && !live {
-            Circle().strokeBorder(Palette.agent, lineWidth: 1.5)
-                .frame(width: 11, height: 11)
-                .frame(width: 22, height: 22)
-        } else {
-            Image(systemName: live ? "stop.fill" : "play.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(Palette.agent)
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0.14)))
-        }
+        Image(systemName: live ? "stop.fill" : "play.fill")
+            .font(.system(size: 9))
+            .foregroundStyle(Palette.agent)
+            .frame(width: 22, height: 22)
+            .background(Circle().fill(Palette.agent.opacity(live ? 0.22 : 0.14)))
     }
 }
 
