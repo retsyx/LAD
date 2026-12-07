@@ -558,7 +558,11 @@ final class AppState {
         if let parts = revision.parts { return parts.flatMap { $0.allSolidIndices }.max().map { $0 + 1 } ?? 0 }
         return revision.preview?.solids ?? (partTree.flatMap { $0.allSolidIndices }.max().map { $0 + 1 } ?? 0)
     }
-    var canExport: Bool { mesh != nil && builtRevisionID == selectedRevisionID && !isWorking && !isSolvingAssembly }
+    /// A grab solves each pointer move separately, so it counts as one
+    /// change of pose from mouse-down through its final solve.
+    var canExport: Bool {
+        mesh != nil && builtRevisionID == selectedRevisionID && !isWorking && !isSolvingAssembly && !isGrabbingAssembly
+    }
     var canManipulateAssembly: Bool {
         !workBlocksAssemblyGrab && !showsPrintView && builtRevisionID == selectedRevisionID && mesh?.assemblyMotion != nil
             && demonstrationDisplay.map { !$0.demonstration.scripts(.pose) && !$0.demonstration.scripts(.explode) } ?? true

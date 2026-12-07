@@ -69,6 +69,25 @@ final class AppStateAssemblyGrabTests: XCTestCase {
     }
 
     @MainActor
+    func testExportStaysUnavailableFromGrabUntilRelease() async throws {
+        let gate = GrabSolveGate()
+        let fixture = try Fixture(gate: gate)
+        defer { fixture.cleanUp() }
+        let state = fixture.state, owner = UUID()
+        XCTAssertTrue(state.canExport)
+        XCTAssertTrue(fixture.begin(owner))
+        XCTAssertFalse(state.canExport)
+        state.moveAssemblyGrab(ownerID: owner, screenPoint: [250, 200])
+        try await waitForCalls(gate, 1)
+        await gate.release(0)
+        try await waitForIdle(state)
+        XCTAssertFalse(state.canExport, "Export must stay unavailable between pointer moves.")
+        state.endAssemblyGrab(ownerID: owner)
+        XCTAssertTrue(state.canExport)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testActualGrabChangesOnlyPoseAndRetainsSelectionsAndView() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
