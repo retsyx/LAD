@@ -420,6 +420,29 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testAnUnchangedScriptedCameraComesBackOnceTheUserNoLongerHasTheCamera() throws {
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let mesh = plate(path: "/tmp/demonstration-playback-a.step")
+        let scripted = ProjectDemonstrationCamera(target: [0.5, 0, 0], yaw: 0.4, elevation: 0.2, distance: 9)
+        func show(_ demonstration: CADViewportDemonstrationView) {
+            view.update(mesh: mesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        demonstrationView: demonstration)
+        }
+        show(CADViewportDemonstrationView(camera: scripted))
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), scripted)
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 40, wheel2: 0,
+                                           wheel3: 0).flatMap(NSEvent.init(cgEvent:)))
+        view.scrollWheel(with: scroll)
+        let moved = ProjectDemonstrationCamera(view.cameraRig)
+        XCTAssertNotEqual(moved, scripted)
+
+        show(CADViewportDemonstrationView(camera: scripted, leftScriptedCamera: true))
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), moved, "The user's camera stays while they have it.")
+        show(CADViewportDemonstrationView(camera: scripted))
+        XCTAssertEqual(ProjectDemonstrationCamera(view.cameraRig), scripted, "Playing again shows the scripted camera.")
+    }
+
+    @MainActor
     func testTheViewCommandGivesBackACameraAndTheCutSectionViewOpens() throws {
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         let cut = try XCTUnwrap(CADSectionPlane(point: SIMD3(0, 0.5, 0), normal: SIMD3(0, 1, 0), cameraRight: SIMD3(1, 0, 0)))

@@ -171,6 +171,9 @@ struct CADViewport: NSViewRepresentable {
 struct CADViewportDemonstrationView: Equatable {
     /// Nil leaves the camera to the user.
     var camera: ProjectDemonstrationCamera? = nil
+    /// The user moved the camera from `camera`: theirs stays until this is
+    /// false again, which shows `camera` even where it is unchanged.
+    var leftScriptedCamera = false
     /// Whether the section is scripted; `section` is then the cut shown, nil for none.
     var scriptsSection = false
     var section: CADSectionPlane? = nil
@@ -283,6 +286,7 @@ final class CADSceneView: NSView {
     var onDemonstrationKey: ((ViewportDemonstrationKey) -> Bool)?
     /// The user's camera while a demonstration's camera is shown.
     private var heldCameraRig: CameraRig?
+    /// The scripted camera shown; nil while the user's is.
     private var shownDemonstrationCamera: ProjectDemonstrationCamera?
     /// Whether a demonstration's section is shown, and the user's cut meanwhile.
     private var holdsSection = false
@@ -878,6 +882,10 @@ final class CADSceneView: NSView {
             held.usesOrthographicProjection = rig.usesOrthographicProjection
             held.adoptBounds(fittingBounds)
             if pendingMesh != nil { rig = held } else { transitionCamera(to: held) }
+            return
+        }
+        guard demonstrationView?.leftScriptedCamera != true else {
+            shownDemonstrationCamera = nil
             return
         }
         // An unchanged scripted camera leaves the user's camera input in place.

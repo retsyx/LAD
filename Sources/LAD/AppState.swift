@@ -2234,6 +2234,7 @@ final class AppState {
         guard let display = demonstrationDisplay else { return nil }
         let scriptsSection = display.demonstration.scripts(.section)
         return CADViewportDemonstrationView(camera: display.viewportCamera(reducingMotion: reducesMotion),
+                                            leftScriptedCamera: display.leftScriptedCamera,
                                             scriptsSection: scriptsSection,
                                             section: scriptsSection ? display.frame.section?.plane : nil)
     }
@@ -2250,8 +2251,8 @@ final class AppState {
     }
 
     /// Seconds the camera takes to ease back to a scripted one: the
-    /// viewport's short orientation transition, or none under Reduce Motion.
-    private var demonstrationCameraReturnDuration: Double { reducesMotion ? 0 : 0.32 }
+    /// viewport's short orientation transition. Reduce Motion cuts instead.
+    private let demonstrationCameraReturnDuration = 0.32
     private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     /// The latest response, when it carries demonstrations.
@@ -2367,7 +2368,8 @@ final class AppState {
             demonstrationEntry = shownDemonstrationEntry(display)
             display.time = 0
             display.cameraReturn = nil
-        } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
+        } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), !reducesMotion,
+                  let shown = viewportView?.cameraRig {
             display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
                                                                     duration: demonstrationCameraReturnDuration)
         }
@@ -2397,7 +2399,7 @@ final class AppState {
     func showDemonstrationStep(_ index: Int) {
         guard var display = demonstrationDisplay, display.demonstration.steps.count > 1 else { return }
         let index = min(max(index, 0), display.demonstration.steps.count - 1)
-        if display.demonstration.scripts(.camera), let shown = viewportView?.cameraRig {
+        if display.demonstration.scripts(.camera), !reducesMotion, let shown = viewportView?.cameraRig {
             display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
                                                                     duration: demonstrationCameraReturnDuration)
         }
