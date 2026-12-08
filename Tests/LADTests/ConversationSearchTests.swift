@@ -8,23 +8,36 @@ final class ConversationSearchTests: XCTestCase {
         let first = ChatMessage(role: "user", content: "Add a Bracket, then a second bracket.")
         let second = ChatMessage(role: "assistant", content: "No matching text here.")
         let third = ChatMessage(role: "assistant", content: "The brácket now has two holes.")
-        let matches = ConversationSearch.matches(in: [first, second, third], for: "bracket")
+        let matches = ConversationSearch.matches(in: [first, second, third], for: "bracket", displayedText: \.content)
         XCTAssertEqual(matches.map(\.messageID), [first.id, first.id, third.id])
-        XCTAssertEqual(matches.map { String(messageContent(matches, $0, [first, third])) }, ["Bracket", "bracket", "brácket"])
+        XCTAssertEqual(matches.map { messageContent($0, [first, third]) }, ["Bracket", "bracket", "brácket"])
+    }
+
+    func testMatchesFindTheTextMessagesDisplay() {
+        let request = ChatMessage(role: "user", content: "Make the **bracket** thicker.")
+        let reply = ChatMessage(role: "assistant", content: "The **bracket** is now `4 mm`.")
+        let displayed = { (message: ChatMessage) in ConversationText.attributedText(for: message).string }
+        let matches = ConversationSearch.matches(in: [request, reply], for: "bracket", displayedText: displayed)
+        XCTAssertEqual(matches, [ConversationSearchMatch(messageID: request.id, range: NSRange(location: 11, length: 7)),
+                                 ConversationSearchMatch(messageID: reply.id, range: NSRange(location: 4, length: 7))])
+        XCTAssertEqual(ConversationSearch.matches(in: [request, reply], for: "**", displayedText: displayed).map(\.messageID),
+                       [request.id, request.id], "A request shows its markdown as typed; a reply hides it.")
+        XCTAssertEqual(ConversationSearch.matches(in: [reply], for: "now 4 mm", displayedText: displayed).count, 1,
+                       "Matches run across formatting.")
     }
 
     func testRepeatedTextYieldsNonOverlappingMatches() {
         let message = ChatMessage(role: "assistant", content: "aaaa")
-        XCTAssertEqual(ConversationSearch.matches(in: [message], for: "aa").count, 2)
+        XCTAssertEqual(ConversationSearch.matches(in: [message], for: "aa", displayedText: \.content).count, 2)
     }
 
     func testBlankQueriesDoNotSearch() {
         let message = ChatMessage(role: "assistant", content: "Two words")
         for query in ["", " ", "\n\t"] {
             XCTAssertFalse(ConversationSearch.isActive(query))
-            XCTAssertTrue(ConversationSearch.matches(in: [message], for: query).isEmpty)
+            XCTAssertTrue(ConversationSearch.matches(in: [message], for: query, displayedText: \.content).isEmpty)
         }
-        XCTAssertEqual(ConversationSearch.matches(in: [message], for: " w").count, 1,
+        XCTAssertEqual(ConversationSearch.matches(in: [message], for: " w", displayedText: \.content).count, 1,
                        "Surrounding spaces remain part of a nonblank query.")
     }
 
@@ -43,10 +56,9 @@ final class ConversationSearchTests: XCTestCase {
         let paragraph = String(repeating: "wrapped prose ", count: 120)
         let lines = (1...40).map { "line \($0)" }.joined(separator: "\n")
         let content = paragraph + "\nmarker\n" + lines + "\nfinal"
-        let font = NSFont.systemFont(ofSize: 12)
-        func fraction(_ text: String) -> CGFloat {
-            let range = content.range(of: text)!
-            return ConversationSearch.verticalFraction(of: range, in: content, width: 300, font: font, lineSpacing: 5)
+        let text = ConversationText.plain(content)
+        func fraction(_ found: String) -> CGFloat {
+            ConversationSearch.verticalFraction(of: (content as NSString).range(of: found), in: text, width: 300)
         }
         let start = fraction("wrapped"), marker = fraction("marker"), end = fraction("final")
         XCTAssertLessThan(start, 0.05)
@@ -56,8 +68,7 @@ final class ConversationSearchTests: XCTestCase {
         XCTAssertLessThan(marker, characterFraction - 0.15, "Short lines occupy more height than their characters suggest.")
         XCTAssertGreaterThan(marker, start)
         XCTAssertLessThan(marker, end)
-        XCTAssertEqual(ConversationSearch.verticalFraction(of: content.range(of: "final")!, in: content, width: 0,
-                                                           font: font, lineSpacing: 5), 0)
+        XCTAssertEqual(ConversationSearch.verticalFraction(of: (content as NSString).range(of: "final"), in: text, width: 0), 0)
     }
 
     @MainActor
@@ -176,9 +187,8 @@ final class ConversationSearchTests: XCTestCase {
         XCTAssertEqual(fixture.state.prompt, fixture.draft, "Searching must not change the composer draft.")
     }
 
-    private func messageContent(_ matches: [ConversationSearchMatch], _ match: ConversationSearchMatch,
-                                _ messages: [ChatMessage]) -> Substring {
-        messages.first { $0.id == match.messageID }!.content[match.range]
+    private func messageContent(_ match: ConversationSearchMatch, _ messages: [ChatMessage]) -> String {
+        (messages.first { $0.id == match.messageID }!.content as NSString).substring(with: match.range)
     }
 
     private enum Key {

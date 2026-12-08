@@ -1,0 +1,140 @@
+import AppKit
+import XCTest
+@testable import LAD
+
+final class ConversationMarkdownTests: XCTestCase {
+    func testTextWithoutMarkdownShowsExactlyAsWritten() {
+        for content in ["Plain reply.", "First line\nsecond line\n\nAfter a blank line\n\n\nAfter two blank lines",
+                        "\nAfter a leading blank line", "Ends with a line break\n", "Unicode — émoji 🙂 and 中文 at 12.5 mm × 3"] {
+            let formatted = ConversationMarkdown.format(content)
+            XCTAssertEqual(formatted.string, content)
+            XCTAssertTrue(formatted.isEqual(to: ConversationText.plain(content)),
+                          "\(content.debugDescription) must look exactly like plain text.")
+        }
+    }
+
+    func testInlineStyles() throws {
+        let text = ConversationMarkdown.format("Make the **bracket** *thinner* with `fillet(2)` and ~~old~~ notes.")
+        XCTAssertEqual(text.string, "Make the bracket thinner with fillet(2) and old notes.")
+        XCTAssertTrue(font(text, "bracket").fontDescriptor.symbolicTraits.contains(.bold))
+        XCTAssertTrue(font(text, "thinner").fontDescriptor.symbolicTraits.contains(.italic))
+        XCTAssertTrue(font(text, "fillet(2)").isFixedPitch)
+        XCTAssertNotNil(attribute(.backgroundColor, text, "fillet(2)"), "Inline code has a background.")
+        XCTAssertEqual(attribute(.strikethroughStyle, text, "old") as? Int, NSUnderlineStyle.single.rawValue)
+        XCTAssertFalse(font(text, "notes").fontDescriptor.symbolicTraits.contains(.bold))
+    }
+
+    func testOnlyWebAndMailLinksOpen() {
+        let text = ConversationMarkdown.format(
+            "[a](https://example.com) [b](http://example.com) [c](mailto:a@example.com) [d](file:///etc/hosts) [e](lad://x) [f](notes/a.md)")
+        XCTAssertEqual(text.string, "a b c d e f")
+        for (label, opens) in [("a", true), ("b", true), ("c", true), ("d", false), ("e", false), ("f", false)] {
+            XCTAssertEqual(attribute(.link, text, label) != nil, opens, "Link \(label)")
+        }
+    }
+
+    func testHeadingsAndLineBreaksKeepTheirLines() {
+        let text = ConversationMarkdown.format("# Title\nA soft break follows\nA hard break follows  \nLast line\n\n## Section\n### Detail")
+        XCTAssertEqual(text.string, "Title\nA soft break follows\nA hard break follows\nLast line\n\nSection\nDetail")
+        XCTAssertEqual(font(text, "Title").pointSize, 16)
+        XCTAssertEqual(font(text, "Section").pointSize, 14)
+        XCTAssertEqual(font(text, "Detail").pointSize, 13)
+        XCTAssertTrue(font(text, "Title").fontDescriptor.symbolicTraits.contains(.bold))
+        XCTAssertEqual(font(text, "Last line").pointSize, 12)
+    }
+
+    func testListsHangTheirTextBesideMarkers() throws {
+        let text = ConversationMarkdown.format("- First item\n  continued\n  - Nested\n- [x] Done\n- [ ] Open\n\n3) Three\n4) Four")
+        XCTAssertEqual(text.string, "\t•\tFirst item\ncontinued\n\t◦\tNested\n\t☑\tDone\n\t☐\tOpen\n\n\t3)\tThree\n\t4)\tFour")
+        let first = style(text, "First item"), continued = style(text, "continued"), nested = style(text, "Nested")
+        XCTAssertEqual(first.firstLineHeadIndent, 0)
+        XCTAssertEqual(first.headIndent, ConversationMarkdown.listIndent, "Wrapped lines start under the item's text.")
+        XCTAssertEqual(first.tabStops.last?.location, ConversationMarkdown.listIndent)
+        XCTAssertEqual(continued.firstLineHeadIndent, ConversationMarkdown.listIndent)
+        XCTAssertEqual(nested.firstLineHeadIndent, ConversationMarkdown.listIndent)
+        XCTAssertEqual(nested.headIndent, 2 * ConversationMarkdown.listIndent)
+        XCTAssertEqual(style(text, "Three").headIndent, ConversationMarkdown.listIndent)
+    }
+
+    func testCodeBlockKeepsItsLinesInOneBox() throws {
+        let text = ConversationMarkdown.format("Intro\n```swift\nlet a = 1\n\n  let b = 2\n```\nAfter")
+        XCTAssertEqual(text.string, "Intro\nlet a = 1\n\n  let b = 2\nAfter", "Fences take no lines.")
+        let box = try XCTUnwrap(style(text, "let a").textBlocks.first as? ConversationCodeBlock)
+        XCTAssertTrue(style(text, "  let b").textBlocks.first === box)
+        let blank = (text.string as NSString).range(of: "\n\n").location + 1
+        XCTAssertTrue((text.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.first === box,
+                      "A blank line inside the code stays in its box.")
+        XCTAssertTrue(font(text, "let a").isFixedPitch)
+        XCTAssertTrue(style(text, "Intro").textBlocks.isEmpty)
+        XCTAssertTrue(style(text, "After").textBlocks.isEmpty)
+    }
+
+    func testTableFillsEveryCell() throws {
+        let text = ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n| Lid | 12 g |\n| Base |  |\n\nAfter")
+        XCTAssertEqual(text.string, "Part\nMass\nLid\n12 g\nBase\n\n\nAfter", "The empty cell keeps its place.")
+        let cells = ["Part", "Mass", "Lid", "12 g", "Base"].map { try? XCTUnwrap(style(text, $0).textBlocks.first as? ConversationTableCell) }
+        XCTAssertEqual(cells.map { $0?.startingRow }, [0, 0, 1, 1, 2])
+        XCTAssertEqual(cells.map { $0?.startingColumn }, [0, 1, 0, 1, 0])
+        let empty = (text.string as NSString).range(of: "Base\n").location + 5
+        let emptyCell = (text.attribute(.paragraphStyle, at: empty, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.first
+        XCTAssertEqual((emptyCell as? ConversationTableCell)?.startingColumn, 1)
+        XCTAssertEqual(style(text, "Mass").alignment, .right)
+        XCTAssertEqual(style(text, "12 g").alignment, .right)
+        XCTAssertTrue(font(text, "Part").fontDescriptor.symbolicTraits.contains(.bold), "The header row is bold.")
+        XCTAssertFalse(font(text, "Lid").fontDescriptor.symbolicTraits.contains(.bold))
+        let table = try XCTUnwrap(cells[0]?.table as? ConversationTable)
+        XCTAssertEqual(table.naturalWidths.count, 2)
+        XCTAssertTrue(style(text, "After").textBlocks.isEmpty)
+    }
+
+    func testTableColumnsFitTheirText() {
+        let table = ConversationTable()
+        table.numberOfColumns = 2
+        table.naturalWidths = [30, 300]
+        table.minimumWidths = [30, 60]
+        XCTAssertEqual(table.columnWidths(available: 500, inset: 10), [40, 310], "A table that fits keeps its natural widths.")
+        XCTAssertEqual(table.columnWidths(available: 200, inset: 10), [40, 160],
+                       "Short columns keep their words; long ones share the rest.")
+        XCTAssertEqual(table.columnWidths(available: 55, inset: 10), [20, 35])
+    }
+
+    func testBlockQuotesAndRules() throws {
+        let text = ConversationMarkdown.format("> Clearance\n>\n> Measured\n\n---\n\nEnd")
+        XCTAssertEqual(text.string, "Clearance\n\nMeasured\n\n\n\nEnd")
+        let quote = try XCTUnwrap(style(text, "Clearance").textBlocks.first)
+        XCTAssertTrue(style(text, "Measured").textBlocks.first === quote)
+        let blank = (text.string as NSString).range(of: "Clearance\n").length
+        XCTAssertTrue((text.attribute(.paragraphStyle, at: blank, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.first === quote,
+                      "The quote's blank line stays inside it.")
+        XCTAssertEqual(attribute(.foregroundColor, text, "Measured") as? NSColor, ConversationText.quoteColor)
+        let rule = (text.string as NSString).range(of: "Measured\n\n").upperBound
+        let ruleBlock = try XCTUnwrap((text.attribute(.paragraphStyle, at: rule, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.first)
+        XCTAssertGreaterThan(ruleBlock.width(for: .border, edge: .minY), 0)
+        XCTAssertTrue(style(text, "End").textBlocks.isEmpty)
+    }
+
+    func testOnlyAgentMessagesAreFormatted() {
+        let markdown = "Use **two** holes."
+        XCTAssertEqual(ConversationText.attributedText(for: ChatMessage(role: "assistant", content: markdown)).string, "Use two holes.")
+        XCTAssertEqual(ConversationText.attributedText(for: ChatMessage(role: "user", content: markdown)).string, markdown)
+        XCTAssertEqual(ConversationText.attributedText(for: ChatMessage(role: "system", content: markdown)).string, markdown)
+    }
+
+    private func location(_ text: NSAttributedString, _ substring: String) -> Int {
+        let range = (text.string as NSString).range(of: substring)
+        XCTAssertNotEqual(range.location, NSNotFound, "Missing \(substring)")
+        return range.location == NSNotFound ? 0 : range.location
+    }
+
+    private func attribute(_ key: NSAttributedString.Key, _ text: NSAttributedString, _ substring: String) -> Any? {
+        text.attribute(key, at: location(text, substring), effectiveRange: nil)
+    }
+
+    private func font(_ text: NSAttributedString, _ substring: String) -> NSFont {
+        attribute(.font, text, substring) as? NSFont ?? .systemFont(ofSize: 0)
+    }
+
+    private func style(_ text: NSAttributedString, _ substring: String) -> NSParagraphStyle {
+        attribute(.paragraphStyle, text, substring) as? NSParagraphStyle ?? .default
+    }
+}

@@ -496,21 +496,22 @@ private struct WorkspaceMessageList: View {
     let search: ConversationSearchController
     let onPreview: (SourceAttachment) -> Void
     @State private var textWidth = ConversationTextWidth()
+    @State private var texts = ConversationTextCache()
     /// Version navigation keeps its request in place instead of following
     /// replay activity to the bottom, until the conversation changes.
     @State private var heldMessageID: UUID?
     @State private var highlightedFocus: AppState.ConversationFocus?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let textFontSize: CGFloat = 12
-    private static let textLineSpacing: CGFloat = 5
     private static let userMessagePadding: CGFloat = 13
 
     private var searchMatches: [ConversationSearchMatch] {
-        search.isActive ? ConversationSearch.matches(in: state.messages, for: search.query) : []
+        guard search.isActive else { return [] }
+        return ConversationSearch.matches(in: state.messages, for: search.query) { texts.text(for: $0).string }
     }
 
     var body: some View {
+        texts.keep(state.messages)
         let matches = searchMatches
         let current = matches.isEmpty ? nil : min(search.index, matches.count - 1)
         let highlights = Dictionary(grouping: matches, by: \.messageID)
@@ -586,28 +587,10 @@ private struct WorkspaceMessageList: View {
         guard matches.indices.contains(index),
               let message = state.messages.first(where: { $0.id == matches[index].messageID }) else { return }
         let width = textWidth.value - (message.role == "user" ? 2 * Self.userMessagePadding : 0)
-        let fraction = ConversationSearch.verticalFraction(of: matches[index].range, in: message.content, width: width,
-                                                           font: .systemFont(ofSize: Self.textFontSize),
-                                                           lineSpacing: Self.textLineSpacing)
+        let fraction = ConversationSearch.verticalFraction(of: matches[index].range, in: texts.text(for: message), width: width)
         // Aligning the same relative point of the text and the visible area
         // keeps the match's line on screen even in messages taller than it.
         proxy.scrollTo(ConversationSearchTextID(messageID: message.id), anchor: UnitPoint(x: 0, y: fraction))
-    }
-
-    private func messageText(_ message: ChatMessage, highlights: [ConversationSearchMatch]?,
-                             current: ConversationSearchMatch?) -> Text {
-        guard let highlights else { return Text(message.content) }
-        var text = AttributedString(message.content)
-        for match in highlights {
-            guard let range = Range(match.range, in: text) else { continue }
-            if match == current {
-                text[range].backgroundColor = Palette.accent
-                text[range].foregroundColor = Palette.background
-            } else {
-                text[range].backgroundColor = Palette.accent.opacity(0.3)
-            }
-        }
-        return Text(text)
     }
 
     private func messageView(_ message: ChatMessage, highlights: [ConversationSearchMatch]?,
@@ -624,9 +607,8 @@ private struct WorkspaceMessageList: View {
                 Text(message.date, style: .time).font(.system(size: 9)).foregroundStyle(Palette.muted.opacity(0.6))
                 CopyButton(text: message.content, label: "Copy message")
             }
-            messageText(message, highlights: highlights, current: current)
-                .font(.system(size: Self.textFontSize)).lineSpacing(Self.textLineSpacing)
-                .foregroundStyle(Color.white.opacity(0.85)).textSelection(.enabled)
+            ConversationMessageText(text: texts.text(for: message), highlights: highlights?.map(\.range) ?? [],
+                                    current: current?.messageID == message.id ? current?.range : nil)
                 .id(ConversationSearchTextID(messageID: message.id))
             if let attachments = message.attachments, !attachments.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
