@@ -484,7 +484,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         guard let entry, !hasWindow(for: entry.state) else { return }
         if !isQuitting { entry.state.setActiveProject(false) }
         guard !isQuitting else { return }
-        entry.state.cancel(preservingAssemblyMotion: true)
+        entry.state.cancelForClosing(preservingAssemblyMotion: true)
         let token = UUID()
         var aliases = Set<URL>()
         if let url = entry.state.projectURL { aliases.insert(Self.canonicalURL(url)) }
@@ -507,6 +507,17 @@ final class ProjectWindowCoordinator: ObservableObject {
         closeTasks[token] = ClosingSession(state: entry.state, task: task)
     }
 
+    /// Open designs whose requests quitting would stop.
+    var projectsWithRequestsInProgress: [AppState] { uniqueStates().filter(\.hasRequestInProgress) }
+
+    /// The design whose request closing this window would stop. Its other
+    /// windows keep the request running.
+    func projectStoppedByClosing(_ id: UUID) -> AppState? {
+        guard !isQuitting, let state = entries[id]?.state, state.hasRequestInProgress,
+              !hasOtherWindow(for: state, excluding: id) else { return nil }
+        return state
+    }
+
     @discardableResult
     func prepareToQuit() async -> Bool {
         if let quitTask { return await quitTask.value }
@@ -515,7 +526,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         for id in Array(replacements.keys) { cancelReplacement(in: id) }
         let closing = Array(closeTasks.values)
         let sessions = uniqueStates()
-        for state in sessions { state.cancel(preservingAssemblyMotion: true) }
+        for state in sessions { state.cancelForClosing(preservingAssemblyMotion: true) }
         let task = Task { [closeSession, saveUnsavedProject] in
             for replacement in replacing { await replacement.value }
             for closingSession in closing { await closingSession.task.value }
@@ -713,6 +724,7 @@ final class ProjectWindowAnchor: NSView {
     private weak var windowCoordinator: ProjectWindowCoordinator?
     private weak var observedWindow: NSWindow?
     private var observers: [NSObjectProtocol] = []
+    private var closeConfirmation: ProjectWindowCloseConfirmation?
 
     func configure(id: UUID, state: AppState, coordinator: ProjectWindowCoordinator) {
         if projectID != id || windowCoordinator !== coordinator { disconnect() }
@@ -730,6 +742,10 @@ final class ProjectWindowAnchor: NSView {
     func disconnect() {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
+        if let closeConfirmation, observedWindow?.delegate === closeConfirmation {
+            observedWindow?.delegate = closeConfirmation.original
+        }
+        closeConfirmation = nil
         if let projectID { windowCoordinator?.unbind(observedWindow, id: projectID) }
         observedWindow = nil
     }
@@ -740,6 +756,7 @@ final class ProjectWindowAnchor: NSView {
         window.representedURL = state.projectURL
         window.isDocumentEdited = state.hasUnsavedChanges
         window.tabbingMode = .disallowed
+        defer { confirmClosing(window, id: projectID, coordinator: windowCoordinator) }
         guard observedWindow !== window else { return }
         disconnect()
         observedWindow = window
@@ -751,5 +768,15 @@ final class ProjectWindowAnchor: NSView {
         observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak windowCoordinator] _ in
             MainActor.assumeIsolated { windowCoordinator?.windowClosed(projectID) }
         })
+    }
+
+    /// Wraps the window's delegate again if something replaced the wrapper.
+    private func confirmClosing(_ window: NSWindow, id: UUID, coordinator: ProjectWindowCoordinator) {
+        guard closeConfirmation == nil || window.delegate !== closeConfirmation else { return }
+        let confirmation = ProjectWindowCloseConfirmation(original: window.delegate) { [weak coordinator] in
+            coordinator?.projectStoppedByClosing(id)
+        }
+        closeConfirmation = confirmation
+        window.delegate = confirmation
     }
 }

@@ -256,7 +256,8 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
         Task { @MainActor in
-            let shouldQuit = await projectWindows.prepareToQuit()
+            let shouldQuit = ProjectRequestStopConfirmation.confirmQuit(projectWindows.projectsWithRequestsInProgress)
+                ? await projectWindows.prepareToQuit() : false
             if shouldQuit { ExternalAgentServer.shared.stop() }
             else { isTerminating = false }
             sender.reply(toApplicationShouldTerminate: shouldQuit)

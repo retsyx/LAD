@@ -327,6 +327,7 @@ final class AppState {
             updateSystemSleepPrevention()
         }
     }
+    var hasRequestInProgress: Bool { generationFeedback != nil }
     /// A design request in progress keeps the Mac out of idle sleep, except
     /// while its agent waits for the user to answer a permission prompt.
     /// External agent tasks never keep the Mac awake.
@@ -756,10 +757,20 @@ final class AppState {
         }
     }
 
+    /// Ends a closing design's work. A request it cancels leaves the same
+    /// note in the conversation as stopping the request.
+    func cancelForClosing(preservingAssemblyMotion: Bool = false) {
+        let canceledRequest = hasRequestInProgress
+        cancel(preservingAssemblyMotion: preservingAssemblyMotion)
+        if canceledRequest {
+            messages.append(ChatMessage(role: "system", content: "Generation canceled. The last validated design is still available."))
+        }
+    }
+
     func prepareToQuit() async {
         onProjectAgentInvalidated?()
         await finishAssemblyMotion(cancelActiveGrab: true)
-        cancel()
+        cancelForClosing()
         codex.endConversation()
         cancelProjectThumbnail(clearImage: false)
         projectActivity.cancelPendingSave()
