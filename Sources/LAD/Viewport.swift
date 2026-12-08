@@ -125,6 +125,7 @@ struct CADViewport: NSViewRepresentable {
     var onAssemblyGrabCancelled: (() -> Void)? = nil
     var onCameraInput: (() -> Void)? = nil
     var onDemonstrationKey: ((ViewportDemonstrationKey) -> Bool)? = nil
+    var onEndDemonstration: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> CADSceneView {
         CADSceneView(frame: .zero)
@@ -156,6 +157,7 @@ struct CADViewport: NSViewRepresentable {
         view.assemblyGrabbingEnabled = assemblyGrabbingEnabled
         view.onCameraInput = onCameraInput
         view.onDemonstrationKey = onDemonstrationKey
+        view.onEndDemonstration = onEndDemonstration
         view.update(mesh: mesh, mode: displayMode, grid: showGrid, command: command,
                     selectedSolids: selectedSolids, hiddenSolids: hiddenSolids, projection: projectionMode,
                     solidColors: solidColors, colorEditedSolids: colorEditedSolids,
@@ -288,6 +290,8 @@ final class CADSceneView: NSView {
     /// Space, Left, Right and Escape while a demonstration shows; returns
     /// whether the demonstration took the key.
     var onDemonstrationKey: ((ViewportDemonstrationKey) -> Bool)?
+    /// Double-clicking empty space ends a shown demonstration as it deselects all.
+    var onEndDemonstration: (() -> Void)?
     /// The user's camera while a demonstration's camera is shown.
     private var heldCameraRig: CameraRig?
     /// The scripted camera shown; nil while the user's is.
@@ -2487,7 +2491,7 @@ final class CADSceneView: NSView {
             let solid = part(at: point)
             setHover(solid: solid)
             if event.clickCount >= 2 {
-                if solid == nil { deselectAll() }
+                if solid == nil { clearFromEmptySpace() }
                 return
             }
             if let solid { select(selectedSolids.symmetricDifference([solid])) }
@@ -2496,7 +2500,7 @@ final class CADSceneView: NSView {
         let feature = feature(at: point)
         setHover(feature: feature)
         if event.clickCount >= 2 {
-            if feature == nil && visibleHit(at: point) == nil { deselectAll() }
+            if feature == nil && visibleHit(at: point) == nil { clearFromEmptySpace() }
             return
         }
         if let feature { selectFeatures(ViewportFeaturePicking.toggling(feature, in: selectedFeatures)) }
@@ -2650,6 +2654,11 @@ final class CADSceneView: NSView {
         updateFeatureHighlights()
         onFeatureSelectionChanged?(features)
         requestRedraw()
+    }
+
+    private func clearFromEmptySpace() {
+        deselectAll()
+        onEndDemonstration?()
     }
 
     private func deselectAll() {

@@ -11,7 +11,7 @@ struct LADHelpView: View {
                 control("Right-drag", "Orbit")
                 control("Scroll", "Zoom")
                 control("Middle-drag / Control-right-drag / Control-scroll", "Pan")
-                control("Double-click empty space", "Deselect all")
+                control("Double-click empty space", "Deselect all and stop demonstration")
                 control("F", "Fit design")
                 control("Space", "Play or pause demonstration")
                 control("Left Arrow / Right Arrow", "Previous or next demonstration step")

@@ -98,23 +98,36 @@ final class ViewportFeatureTests: XCTestCase {
         try await waitForPreparation(view)
         var partSelections = [Set<Int>]()
         var featureSelections = [[CADFeatureID]]()
-        var clearCount = 0
+        var clearCount = 0, endCount = 0
         view.onSelectionChanged = { partSelections.append($0) }
         view.onFeatureSelectionChanged = { featureSelections.append($0) }
         view.onDeselectAll = { clearCount += 1 }
+        view.onEndDemonstration = { endCount += 1 }
         let camera = try XCTUnwrap(view.pointOfView)
         let before = camera.simdTransform
         let empty = NSPoint(x: 4, y: 4)
         view.mouseDown(with: try click(at: empty))
         XCTAssertTrue(partSelections.isEmpty)
         XCTAssertTrue(featureSelections.isEmpty)
+        XCTAssertEqual(endCount, 0)
         view.mouseDown(with: try click(at: empty, count: 2))
         XCTAssertEqual(partSelections, [[]])
         XCTAssertEqual(featureSelections, [[]])
         XCTAssertEqual(clearCount, 1)
+        XCTAssertEqual(endCount, 1, "Double-clicking empty space also ends a demonstration.")
+        view.mouseDown(with: try click(at: empty, count: 2, modifierFlags: .option))
+        XCTAssertEqual(endCount, 2, "So does Option-double-clicking it.")
         for column in 0..<4 {
             XCTAssertEqual(camera.simdTransform[column], before[column], "Double-clicking empty space must not fit or move the camera.")
         }
+
+        view.update(mesh: mesh(), mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [], hiddenSolids: [])
+        let projected = view.projectPoint(SCNVector3(0, 0, 0))
+        let design = NSPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
+        XCTAssertEqual(view.feature(at: design), face)
+        view.mouseDown(with: try click(at: design, count: 2))
+        view.mouseDown(with: try click(at: design, count: 2, modifierFlags: .option))
+        XCTAssertEqual(endCount, 2, "Double-clicking the design leaves it showing.")
     }
 
     @MainActor
@@ -282,8 +295,8 @@ final class ViewportFeatureTests: XCTestCase {
     }
 
     @MainActor
-    private func click(at point: NSPoint, count: Int = 1) throws -> NSEvent {
-        try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
+    private func click(at point: NSPoint, count: Int = 1, modifierFlags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: modifierFlags, timestamp: 0,
                                        windowNumber: 0, context: nil, eventNumber: 1, clickCount: count, pressure: 1))
     }
 
