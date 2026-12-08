@@ -1385,7 +1385,7 @@ final class AppState {
                 }
                 autosave()
                 guard vendor.resolveExecutable(path) != nil else { throw LADError.message(vendor.setupMessage) }
-                let result = try await codex.generate(vendor: vendor, prompt: text, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                let result = try await codex.generate(vendor: vendor, design: agentConversationKey, prompt: text, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,
@@ -1469,7 +1469,7 @@ final class AppState {
 
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
                     """
-                    let repairResult = try await codex.generate(vendor: vendor, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                    let repairResult = try await codex.generate(vendor: vendor, design: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
                                                      python: runtime, threads: cores, engine: engine, viewport: viewportView,
@@ -3628,6 +3628,13 @@ final class AppState {
         return safe.isEmpty ? "Design" : String(safe.prefix(100))
     }
     private var autosaveTitle: String { title }
+
+    /// Identifies this design's agent conversation on this Mac once it has a file.
+    private var agentConversationKey: AgentConversationKey? {
+        (autosavedProjectURL ?? projectURL).map {
+            AgentConversationKey(path: ProjectFileOrigin.canonicalURL($0).path, projectID: projectID)
+        }
+    }
 
     private func rememberAutosavedProject(_ url: URL) {
         guard projectReady else { return }

@@ -149,24 +149,36 @@ struct AgentConversationUnavailable: LocalizedError {
 /// One open design's continuing agent conversation and its private task
 /// workspace. Each request resumes the agent's own thread or session in the
 /// same workspace, so what the agent already read and analyzed stays in its
-/// context. Both end together when the design closes or is replaced, its agent
-/// changes, or the agent cannot continue the conversation; the workspace is
-/// removed then.
+/// context. Once this Mac's session cache holds it, closing the design keeps
+/// both for the design's next opening. Both end when its agent changes, the
+/// agent cannot continue the conversation, or the cache drops it; any other
+/// workspace is removed when the conversation closes.
 final class AgentConversation: @unchecked Sendable {
     let vendor: AgentVendor
     let workspace: URL
     /// The agent's thread or session; nil until a task has started one.
     var sessionID: String?
+    /// Set while the session cache refers to the workspace.
+    var keepsWorkspace = false
 
-    init(vendor: AgentVendor) throws {
+    init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor
-        workspace = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LAD-\(vendor.displayName)-\(UUID().uuidString)", isDirectory: true)
+        workspace = directory.appendingPathComponent("LAD-\(vendor.displayName)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    deinit { try? FileManager.default.removeItem(at: workspace) }
+    /// A cached conversation, which continues in its kept workspace.
+    init(vendor: AgentVendor, workspace: URL, sessionID: String) throws {
+        self.vendor = vendor
+        self.workspace = workspace
+        self.sessionID = sessionID
+        keepsWorkspace = true
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    deinit { if !keepsWorkspace { try? FileManager.default.removeItem(at: workspace) } }
 
     /// LAD restages its own folders for every request; the agent's files and
     /// any isolated environments elsewhere in the workspace remain.

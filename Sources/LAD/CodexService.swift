@@ -47,6 +47,13 @@ final class CodexService {
     private var activeVendor: AgentVendor = .codex
     /// The open design's continuing agent conversation, if one has started.
     private var conversation: AgentConversation?
+    /// This Mac's record of designs' conversations; without it a conversation
+    /// lasts only while its design is open.
+    private let sessions: AgentSessionCache?
+
+    init() { sessions = AgentSessionCache.shared }
+
+    init(sessions: AgentSessionCache?) { self.sessions = sessions }
 
     var canSteer: Bool { activeJob?.canSteer ?? false }
     var currentTurnID: String? { activeJob?.currentTurnID }
@@ -79,6 +86,7 @@ final class CodexService {
 
     func generate(
         vendor: AgentVendor = .codex,
+        design: AgentConversationKey? = nil,
         prompt: String,
         current: ModelSpec?,
         history: [ChatMessage],
@@ -125,8 +133,9 @@ final class CodexService {
 
         // A design keeps one conversation with one agent. Another agent cannot
         // resume it, and a conversation the agent cannot resume is replaced.
-        if conversation?.vendor != vendor { conversation = nil }
-        let continuing = try conversation ?? AgentConversation(vendor: vendor)
+        if let current = conversation, current.vendor != vendor { discard(current) }
+        let continuing = try conversation ?? design.flatMap { sessions?.conversation(for: $0, vendor: vendor) }
+            ?? newConversation(vendor)
         conversation = continuing
 
         func runTurn(in conversation: AgentConversation) async throws -> CodexProjectResult {
@@ -144,7 +153,7 @@ final class CodexService {
                     partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
-                if self.conversation === conversation { self.conversation = nil }
+                if self.conversation === conversation { discard(conversation) }
                 throw error
             }
             activeBridge = bridge
@@ -207,14 +216,14 @@ final class CodexService {
                 data = try await withTaskCancellationHandler {
                     try await job.run(input: Data(request.text.utf8), imagePaths: request.images)
                 } onCancel: { job.cancel() }
-                record(job, in: conversation)
+                record(job, in: conversation, design: design)
             } catch let unavailable as AgentConversationUnavailable {
-                if self.conversation === conversation { self.conversation = nil }
+                if self.conversation === conversation { discard(conversation) }
                 throw unavailable
             } catch {
                 // Stopped and failed tasks leave the agent's session intact, so
                 // the design's next request continues it.
-                record(job, in: conversation)
+                record(job, in: conversation, design: design)
                 guard let error = error as? CodexError else { throw error }
                 let diagnostic = error.localizedDescription
                 let lower = diagnostic.lowercased()
@@ -299,20 +308,35 @@ final class CodexService {
             onActivity(ProjectActivityEvent(id: "server:conversation:\(UUID().uuidString)", category: "lifecycle",
                 title: unavailable.reason == .missing ? "Earlier session not resumed" : "Session context full", status: "failed",
                 output: String(unavailable.detail.suffix(2_400)) + "\n\nThe request continues in a new session."))
-            let fresh = try AgentConversation(vendor: vendor)
+            let fresh = try newConversation(vendor)
             conversation = fresh
             return try await runTurn(in: fresh)
         }
     }
 
-    /// Keeps the agent's thread or session for the design's next request.
-    private func record(_ job: AgentTaskJob, in conversation: AgentConversation) {
-        guard self.conversation === conversation, let id = job.conversationID else { return }
-        conversation.sessionID = id
+    /// Keeps the agent's thread or session for the design's next request, and
+    /// on this Mac for the design's next opening.
+    private func record(_ job: AgentTaskJob, in conversation: AgentConversation, design: AgentConversationKey?) {
+        guard self.conversation === conversation else { return }
+        if let id = job.conversationID { conversation.sessionID = id }
+        if let design { sessions?.store(conversation, for: design) }
+    }
+
+    private func newConversation(_ vendor: AgentVendor) throws -> AgentConversation {
+        try AgentConversation(vendor: vendor, in: sessions?.directory ?? FileManager.default.temporaryDirectory)
+    }
+
+    /// Ends a conversation that will not continue. Its workspace is removed
+    /// once no task still uses it.
+    private func discard(_ conversation: AgentConversation) {
+        conversation.keepsWorkspace = false
+        sessions?.forget(conversation)
+        if self.conversation === conversation { self.conversation = nil }
     }
 
     /// Ends the design's agent conversation when the design closes or is
-    /// replaced. Its workspace is removed once no task still uses it.
+    /// replaced. A cached conversation keeps its workspace for the design's
+    /// next opening; any other workspace is removed once no task still uses it.
     func endConversation() {
         cancel()
         conversation = nil

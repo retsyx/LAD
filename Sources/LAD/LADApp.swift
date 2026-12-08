@@ -6,7 +6,10 @@ import UniformTypeIdentifiers
 struct LADApp: App {
     @NSApplicationDelegateAdaptor(LADAppDelegate.self) private var delegate
 
-    init() { CADGeometryCache.viewport = CADGeometryCache() }
+    init() {
+        CADGeometryCache.viewport = CADGeometryCache()
+        AgentSessionCache.shared = AgentSessionCache()
+    }
 
     var body: some Scene {
         WindowGroup("LAD", id: "project", for: ProjectWindowRequest.self) { $request in
