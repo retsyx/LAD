@@ -4,6 +4,68 @@ import XCTest
 
 final class AppStateRecentProjectTests: XCTestCase {
     @MainActor
+    func testNewDesignIsListedOnceItsInitialDesignNamesIt() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let recent = RecentProjects(defaults: fixture.defaults)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
+        state.newProjectWithSubmittedRequest()
+        await state.prepareToQuit()
+        let waitingURL = try XCTUnwrap(state.projectURL)
+        XCTAssertEqual(waitingURL.lastPathComponent, "Untitled design.lad")
+        state.noteProjectOpened()
+        state.loadProject(try ProjectStore.read(from: waitingURL), from: waitingURL)
+        await state.prepareToQuit()
+        XCTAssertTrue(recent.urls.isEmpty)
+
+        state.addInitialDesign(titled: "Cable clip")
+        await state.prepareToQuit()
+        let namedURL = try XCTUnwrap(state.projectURL)
+        XCTAssertEqual(namedURL.lastPathComponent, "Cable clip.lad")
+        XCTAssertEqual(recent.urls, [namedURL])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: waitingURL.path))
+    }
+
+    @MainActor
+    func testDesignNamedBeforeItsInitialDesignIsListedOnceTheDesignArrives() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let recent = RecentProjects(defaults: fixture.defaults)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
+        state.newProjectWithSubmittedRequest()
+        try state.renameProject(to: "Future enclosure")
+        await state.prepareToQuit()
+        let url = try XCTUnwrap(state.projectURL)
+        XCTAssertEqual(url.lastPathComponent, "Future enclosure.lad")
+        XCTAssertTrue(recent.urls.isEmpty)
+
+        state.addInitialDesign()
+        await state.prepareToQuit()
+        XCTAssertEqual(state.projectURL, url)
+        XCTAssertEqual(recent.urls, [url])
+    }
+
+    @MainActor
+    func testQuitCopyIsListedOnlyWithAnInitialDesign() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let recent = RecentProjects(defaults: fixture.defaults)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
+        state.newProjectWithSubmittedRequest()
+        try await state.saveProjectForQuit(to: fixture.directory.appendingPathComponent("Waiting copy.lad"))
+        XCTAssertTrue(recent.urls.isEmpty)
+
+        state.addInitialDesign()
+        let designedURL = fixture.directory.appendingPathComponent("Designed copy.lad")
+        try await state.saveProjectForQuit(to: designedURL)
+        XCTAssertEqual(recent.urls, [designedURL])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testClearedRecentListStaysEmptyThroughAutosavesAndCloseFlushUntilExplicitOpen() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -11,6 +73,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
+        state.addInitialDesign()
         await state.prepareToQuit()
         let savedURL = try XCTUnwrap(state.projectURL)
         XCTAssertEqual(recent.urls, [savedURL])
@@ -34,6 +97,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
+        state.addInitialDesign()
         await state.prepareToQuit()
         let originalURL = try XCTUnwrap(state.projectURL)
         let otherURL = fixture.directory.appendingPathComponent("Other.lad")
@@ -56,15 +120,19 @@ final class AppStateRecentProjectTests: XCTestCase {
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
+        state.addInitialDesign()
         await state.prepareToQuit()
         let firstURL = try XCTUnwrap(state.projectURL)
         state.newProjectWithSubmittedRequest()
+        state.addInitialDesign(titled: "Second design")
         await state.prepareToQuit()
         let secondURL = try XCTUnwrap(state.projectURL)
         XCTAssertEqual(recent.urls, [secondURL, firstURL])
 
         let loadedURL = fixture.directory.appendingPathComponent("Loaded design.lad")
-        let project = LADProject(messages: [], revisions: [], selectedRevisionID: nil, projectID: UUID(), projectName: "Loaded design")
+        let revision = ProjectRevision(model: .bracket)
+        let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id, projectID: UUID(),
+                                 projectName: "Loaded design")
         try ProjectStore.write(project, to: loadedURL)
         state.loadProject(try ProjectStore.read(from: loadedURL), from: loadedURL)
         await state.prepareToQuit()

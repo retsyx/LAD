@@ -836,9 +836,10 @@ final class AppState {
         guard canSaveProject else { return }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
+        let snapshot = projectSnapshot()
         do {
-            let origin = try await autosaveStore.writeCopy(projectSnapshot(), to: url)
-            onRecentProjectChanged?(url, nil)
+            let origin = try await autosaveStore.writeCopy(snapshot, to: url)
+            if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
             if projectSessionID == sessionID, autosaveSequence == sequence {
                 projectFileOrigin = origin
                 autosavedProjectURL = url
@@ -3388,7 +3389,7 @@ final class AppState {
         Task {
             do {
                 try await autosaveStore.writeCopy(snapshot, to: target)
-                onRecentProjectChanged?(target, nil)
+                if !snapshot.revisions.isEmpty { onRecentProjectChanged?(target, nil) }
                 guard projectSessionID == sessionID else { return }
                 autosave()
             } catch {
@@ -3640,7 +3641,7 @@ final class AppState {
         guard projectReady else { return }
         // Ordinary saves keep their established URL. Canonicalization and
         // recent-menu updates are needed only for a newly opened/moved file.
-        if url != lastRememberedProjectURL || (lastNotedRecentURL == nil && onRecentProjectChanged != nil) {
+        if url != lastRememberedProjectURL || (lastNotedRecentURL == nil && onRecentProjectChanged != nil && !revisions.isEmpty) {
             let canonical = ProjectFileOrigin.canonicalURL(url)
             if canonical != lastNotedRecentURL { noteRecentProject(at: canonical) }
             lastRememberedProjectURL = url
@@ -3660,8 +3661,10 @@ final class AppState {
         noteRecentProject(at: url)
     }
 
+    /// Open Recent lists a design once it contains its initial design, whose
+    /// title also names a new design's file.
     private func noteRecentProject(at url: URL) {
-        guard let onRecentProjectChanged else { return }
+        guard let onRecentProjectChanged, !revisions.isEmpty else { return }
         let canonical = ProjectFileOrigin.canonicalURL(url)
         let previous = lastNotedRecentURL.flatMap { $0 == canonical ? nil : $0 }
         onRecentProjectChanged(canonical, previous)
