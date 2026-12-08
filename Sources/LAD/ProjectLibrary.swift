@@ -326,8 +326,8 @@ struct ProjectLibrary: Sendable, Equatable {
 /// What a library may hold. Only listed document formats are accepted:
 /// a format the list leaves out can belong to an app that runs its contents
 /// when opened, such as Terminal settings, Automator workflows or Shortcuts.
-/// Formats that carry macros or scripts, such as HTML, SVG and macro-enabled
-/// or legacy Office files, are left out too. Programs and scripts are refused
+/// Formats that carry macros or scripts, such as HTML and macro-enabled or
+/// legacy Office files, are left out too. Programs and scripts are refused
 /// by name, by the system's type for the name, and by their contents.
 enum ProjectLibraryPolicy {
     static let maximumNameBytes = 255
@@ -335,7 +335,7 @@ enum ProjectLibraryPolicy {
     static let documentExtensions: Set<String> = [
         "pdf", "txt", "text", "md", "markdown", "rtf", "csv", "tsv", "json", "yaml", "yml", "toml",
         "docx", "xlsx", "pptx", "pages", "numbers", "key",
-        "png", "jpg", "jpeg", "gif", "tif", "tiff", "heic", "heif", "webp", "bmp", "avif",
+        "png", "jpg", "jpeg", "gif", "tif", "tiff", "heic", "heif", "webp", "bmp", "avif", "svg",
         "mov", "mp4", "m4v", "mp3", "m4a", "wav",
         "step", "stp", "stl", "obj", "3mf", "iges", "igs", "dxf"
     ]

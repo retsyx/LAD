@@ -6,6 +6,34 @@ import XCTest
 
 /// A design's library keeps long-term documents with it, never programs or
 /// scripts, and both the user and the agent arrange it.
+/// Files dragged from Finder, as a drop destination sees them.
+private final class FinderDrag: NSObject, NSDraggingInfo {
+    let draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("LAD-library-drop-\(UUID().uuidString)"))
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 0
+
+    init(_ urls: [URL]) {
+        super.init()
+        draggingPasteboard.clearContents()
+        draggingPasteboard.writeObjects(urls as [NSURL])
+    }
+
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggingLocation: NSPoint { .zero }
+    var draggedImageLocation: NSPoint { .zero }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes: [AnyClass],
+                                searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+}
+
 final class ProjectLibraryTests: XCTestCase {
     private static let pdf = Data("%PDF-1.7\n1 0 obj << >> endobj\n%%EOF\n".utf8)
     private static let machO = Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]) + Data(repeating: 0, count: 64)
@@ -21,7 +49,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     func testOnlyListedDocumentFormatsAreAccepted() throws {
         for name in ["Datasheet.pdf", "Notes.md", "Process.TXT", "Tolerances.csv", "Spec.docx", "Budget.xlsx", "Review.pptx",
-                     "Photo.jpeg", "Drawing.png", "Bracket.step", "Model.STL", "Flat pattern.dxf", "Machining.mov", "Memory.json"] {
+                     "Photo.jpeg", "Drawing.png", "Diagram.svg", "Bracket.step", "Model.STL", "Flat pattern.dxf", "Machining.mov", "Memory.json"] {
             XCTAssertNoThrow(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name)
         }
         for name in ["install.sh", "build.py", "Run.command", "Helper.app", "Setup.pkg", "Image.dmg", "Profile.terminal",
@@ -33,7 +61,7 @@ final class ProjectLibraryTests: XCTestCase {
         }
         // Formats that can carry scripts or macros, archives and unknown
         // types are not documents the library holds.
-        for name in ["Page.html", "Diagram.svg", "Archive.zip", "Legacy.doc", "Settings.plist", "Notes", "Board.kicad_pcb"] {
+        for name in ["Page.html", "Archive.zip", "Legacy.doc", "Settings.plist", "Notes", "Board.kicad_pcb"] {
             XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name) { error in
                 XCTAssertTrue(error.localizedDescription.contains("It holds documents such as"), "\(name): \(error.localizedDescription)")
             }
@@ -369,6 +397,63 @@ final class ProjectLibraryTests: XCTestCase {
                         ChatMessage(role: "assistant", content: "Noted.", phase: "response", libraryDocumentIDs: [])] {
             XCTAssertThrowsError(try ProjectStore.validate(LADProject(messages: [message], revisions: [], selectedRevisionID: nil)))
         }
+    }
+
+    @MainActor
+    func testFilesAndFoldersDroppedFromFinderAreAdded() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        let source = root.appendingPathComponent("Drawings", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#.utf8)
+        try svg.write(to: source.appendingPathComponent("Flat pattern.svg"))
+        try Self.pdf.write(to: root.appendingPathComponent("Datasheet.pdf"))
+        try Data("#!/bin/sh\n".utf8).write(to: root.appendingPathComponent("install.sh"))
+
+        let controller = ProjectLibraryPanelController()
+        controller.toggle(state: state, owner: nil)
+        defer { controller.close() }
+        let panel = try XCTUnwrap(controller.panel)
+        var outline: ProjectLibraryOutlineView?
+        let deadline = ContinuousClock.now + .seconds(5)
+        while outline == nil, ContinuousClock.now < deadline {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            outline = Self.outline(in: panel.contentView)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let view = try XCTUnwrap(outline)
+        let coordinator = try XCTUnwrap(view.dataSource as? ProjectLibraryOutline.Coordinator)
+        XCTAssertTrue(view.registeredDraggedTypes.contains(.fileURL))
+        // The empty library's placeholder lets drops through to the outline.
+        let content = try XCTUnwrap(panel.contentView)
+        let hit = try XCTUnwrap(content.hitTest(NSPoint(x: content.bounds.midX, y: content.bounds.midY)))
+        XCTAssertTrue(hit.isDescendant(of: try XCTUnwrap(view.enclosingScrollView)), "\(hit)")
+
+        let drop = FinderDrag([source, root.appendingPathComponent("Datasheet.pdf"), root.appendingPathComponent("install.sh")])
+        defer { drop.draggingPasteboard.releaseGlobally() }
+        XCTAssertEqual(coordinator.outlineView(view, validateDrop: drop, proposedItem: nil, proposedChildIndex: 0), .copy)
+        XCTAssertTrue(coordinator.outlineView(view, acceptDrop: drop, item: nil, childIndex: NSOutlineViewDropOnItemIndex))
+        while state.library.documentCount < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(Set(state.library.items.compactMap { state.library.path(of: $0.id) }),
+                       ["Drawings", "Drawings/Flat pattern.svg", "Datasheet.pdf"])
+        XCTAssertEqual(try state.library.item(atPath: "Drawings/Flat pattern.svg")?.data, svg)
+
+        // A drop on a folder adds into it.
+        try Self.pdf.write(to: root.appendingPathComponent("Bend table.pdf"))
+        let drawings = try XCTUnwrap(try state.library.item(atPath: "Drawings")?.id)
+        while view.numberOfRows < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let folder = try XCTUnwrap((0..<view.numberOfRows).lazy.compactMap { view.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node }
+            .first { $0.id == drawings })
+        let second = FinderDrag([root.appendingPathComponent("Bend table.pdf")])
+        defer { second.draggingPasteboard.releaseGlobally() }
+        XCTAssertTrue(coordinator.outlineView(view, acceptDrop: second, item: folder, childIndex: NSOutlineViewDropOnItemIndex))
+        while state.library.documentCount < 3, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNotNil(try state.library.item(atPath: "Drawings/Bend table.pdf"))
+        // Wait for the refusal alert, then dismiss it.
+        while panel.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        if let sheet = panel.attachedSheet { panel.endSheet(sheet) }
+        await state.prepareToQuit()
     }
 
     private static func outline(in view: NSView?) -> ProjectLibraryOutlineView? {
