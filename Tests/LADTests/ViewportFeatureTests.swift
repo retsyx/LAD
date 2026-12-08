@@ -156,6 +156,34 @@ final class ViewportFeatureTests: XCTestCase {
     }
 
     @MainActor
+    func testTheContextMenuAddsTheAgentHighlightToTheSelection() async throws {
+        let title = "Add Highlighted to Selection"
+        let view = try makeView()
+        view.update(mesh: mesh(), mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [], hiddenSolids: [])
+        try await waitForPreparation(view)
+        var added = 0
+        view.onAddHighlightToSelection = { added += 1 }
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 4, y: 4), modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        XCTAssertNil(view.menu(for: rightClick)?.item(withTitle: title), "Only an agent highlight offers it.")
+
+        view.update(mesh: mesh(), mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                    agentHighlight: CADAgentHighlight(groups: [.init(features: [face])]))
+        XCTAssertFalse(try XCTUnwrap(view.menu(for: rightClick)?.item(withTitle: title)).isEnabled)
+        view.canAddHighlightToSelection = true
+        let menu = try XCTUnwrap(view.menu(for: rightClick))
+        let item = try XCTUnwrap(menu.item(withTitle: title))
+        XCTAssertTrue(item.isEnabled)
+        XCTAssertEqual(menu.index(of: item) + 1, menu.indexOfItem(withTitle: "Deselect All"))
+        // The test runner has no NSApp to dispatch menu actions.
+        _ = (item.target as? NSObject)?.perform(try XCTUnwrap(item.action), with: item)
+        XCTAssertEqual(added, 1)
+        view.allowsSelectionChanges = false
+        XCTAssertFalse(try XCTUnwrap(view.menu(for: rightClick)?.item(withTitle: title)).isEnabled,
+                       "Not while the selection is held.")
+    }
+
+    @MainActor
     func testRightClickingTheOnlySelectedFlatFaceOffersDXFExport() async throws {
         let title = "Export DXF…"
         let view = try makeView()

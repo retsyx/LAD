@@ -105,6 +105,8 @@ struct CADViewport: NSViewRepresentable {
     var onSelectionChanged: ((Set<Int>) -> Void)? = nil
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)? = nil
     var onDeselectAll: (() -> Void)? = nil
+    var canAddHighlightToSelection = false
+    var onAddHighlightToSelection: (() -> Void)? = nil
     var onHideSelected: (() -> Void)? = nil
     var onHidePart: ((Int) -> Void)? = nil
     var onHideOthers: ((Set<Int>) -> Void)? = nil
@@ -132,6 +134,8 @@ struct CADViewport: NSViewRepresentable {
         view.onSelectionChanged = onSelectionChanged
         view.onFeatureSelectionChanged = onFeatureSelectionChanged
         view.onDeselectAll = onDeselectAll
+        view.canAddHighlightToSelection = canAddHighlightToSelection
+        view.onAddHighlightToSelection = onAddHighlightToSelection
         view.onHideSelected = onHideSelected
         view.onHidePart = onHidePart
         view.onHideOthers = onHideOthers
@@ -553,6 +557,10 @@ final class CADSceneView: NSView {
     var onSelectionChanged: ((Set<Int>) -> Void)?
     var onFeatureSelectionChanged: (([CADFeatureID]) -> Void)?
     var onDeselectAll: (() -> Void)?
+    /// Whether the agent's highlighted parts and features would add to the
+    /// selection; menu state only.
+    var canAddHighlightToSelection = false
+    var onAddHighlightToSelection: (() -> Void)?
     var onHideSelected: (() -> Void)?
     var onHidePart: ((Int) -> Void)?
     var onHideOthers: ((Set<Int>) -> Void)?
@@ -2700,6 +2708,12 @@ final class CADSceneView: NSView {
         if !visibilityItems.isEmpty { menu.addItem(.separator()) }
         visibilityItems.forEach(menu.addItem)
         menu.addItem(.separator())
+        if !agentHighlight.solids.isEmpty || !agentHighlight.features.isEmpty {
+            let add = menu.addItem(withTitle: "Add Highlighted to Selection", action: #selector(menuAddHighlightToSelection),
+                                   keyEquivalent: "")
+            add.target = self
+            add.isEnabled = allowsSelectionChanges && canAddHighlightToSelection
+        }
         let deselect = menu.addItem(withTitle: "Deselect All", action: #selector(menuDeselect), keyEquivalent: "")
         deselect.target = self
         deselect.isEnabled = allowsSelectionChanges && (!selectedSolids.isEmpty || !selectedFeatures.isEmpty)
@@ -2710,6 +2724,7 @@ final class CADSceneView: NSView {
     @objc private func menuFit() { perform(.fit) }
     @objc private func menuReset() { perform(.isometric); perform(.fit) }
     @objc private func menuDeselect() { deselectAll() }
+    @objc private func menuAddHighlightToSelection() { onAddHighlightToSelection?() }
     /// A clicked part outside the selection stands for itself; a selected
     /// part, or empty space, stands for the selection.
     private func visibilityMenuItems(clickedSolid: Int?) -> [NSMenuItem] {

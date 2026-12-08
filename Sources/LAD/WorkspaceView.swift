@@ -316,6 +316,8 @@ private struct WorkspaceViewer: View {
                         onSectionFromFace: { sectionControl.isEnabled = true },
                         onSelectionChanged: { state.selectParts($0) },
                         onFeatureSelectionChanged: { state.selectFeatures($0) }, onDeselectAll: { state.clearSelections() },
+                        canAddHighlightToSelection: state.canAddDemonstrationHighlightToSelection,
+                        onAddHighlightToSelection: { state.addDemonstrationHighlightToSelection() },
                         onHideSelected: { state.hideSelectedParts() }, onHidePart: { state.hideParts([$0]) },
                         onHideOthers: { state.hideParts(otherThan: $0) }, onShowAll: { state.showAllParts() },
                         onSetHiddenSolids: { state.setHiddenSolids($0) },

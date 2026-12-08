@@ -1831,6 +1831,36 @@ final class AppState {
         deselectAll()
     }
 
+    /// The shown demonstration's highlighted parts and features that the
+    /// user's selection lacks and can hold: none on a part the user hid.
+    private var demonstrationHighlightAdditions: (solids: Set<Int>, features: [CADFeatureID]) {
+        guard let highlight = demonstrationDisplay?.highlight else { return ([], []) }
+        let solids = highlight.solids.intersection(Set(0..<currentSolidCount)).subtracting(hiddenSolids).subtracting(selectedSolids)
+        let topology = displayedMesh?.topology
+        let features = highlight.features.filter {
+            !selectedFeatures.contains($0) && !hiddenSolids.contains($0.solidIndex) && topology?.contains($0) == true
+        }
+        return (solids, features)
+    }
+
+    var canAddDemonstrationHighlightToSelection: Bool {
+        let additions = demonstrationHighlightAdditions
+        return allowsSelectionChanges && (!additions.solids.isEmpty || !additions.features.isEmpty)
+    }
+
+    /// Adds the parts and features the shown demonstration highlights to
+    /// the user's selection, after what it holds.
+    func addDemonstrationHighlightToSelection() {
+        let additions = demonstrationHighlightAdditions
+        guard allowsSelectionChanges, !additions.solids.isEmpty || !additions.features.isEmpty else { return }
+        pendingRequestSelection = nil
+        if !additions.solids.isEmpty {
+            selectedSolids.formUnion(additions.solids)
+            selectedPartNodeIDs = PartSelection.nodeIDs(for: selectedSolids, keeping: selectedPartNodeIDs, in: partTree)
+        }
+        if !additions.features.isEmpty { selectFeatures(selectedFeatures + additions.features) }
+    }
+
     /// Hidden parts leave the selection even while it cannot otherwise change.
     private func deselectAll() {
         pendingRequestSelection = nil

@@ -209,6 +209,47 @@ final class AppStateDemonstrationTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    @MainActor
+    func testTheShownHighlightAddsToTheUsersSelection() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let version = ProjectDemonstrationVersion(revisionID: fixture.revisionID, parts: fixture.parts, preview: fixture.preview,
+                                                  pose: fixture.preview.assemblyPose)
+        let arm = ProjectSelectedPart(partID: "arm", name: "Arm", path: ["Arm"], solidIndex: 1)
+        let face = ProjectSelectedFeature(id: lidFace, partID: "loose", partName: "Loose", partPath: ["Loose"],
+                                          anchor: ProjectSelectionAnchor(geometryType: "PLANE"))
+        let demonstration = try ProjectDemonstration.resolve(title: "This face", steps: [
+            ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(parts: [arm], features: [face])], transition: 0)
+        ], version: version) { positions, _ in AssemblyPose(positions: positions, solidTransforms: [:]) }
+        let responseID = UUID()
+        state.messages.append(ChatMessage(id: responseID, role: "assistant", content: "This one.", phase: "response",
+                                          demonstrations: [demonstration]))
+        state.selectedSolids = [0]
+        XCTAssertFalse(state.canAddDemonstrationHighlightToSelection)
+
+        XCTAssertTrue(state.showDemonstration(responseMessageID: responseID, at: demonstration.duration))
+        XCTAssertTrue(state.canAddDemonstrationHighlightToSelection)
+        state.addDemonstrationHighlightToSelection()
+        XCTAssertEqual(state.selectedSolids, [0, 1], "The highlighted part joins the user's selection.")
+        XCTAssertEqual(state.selectedFeatures, [lidFace], "So does the highlighted face.")
+        XCTAssertFalse(state.canAddDemonstrationHighlightToSelection, "Nothing is left to add.")
+        state.stopDemonstration()
+        XCTAssertEqual(state.selectedSolids, [0, 1], "The selection is the user's once the demonstration ends.")
+        XCTAssertEqual(state.selectedFeatures, [lidFace])
+
+        state.clearSelections()
+        state.hiddenSolids = [1]
+        XCTAssertTrue(state.showDemonstration(responseMessageID: responseID, at: demonstration.duration))
+        state.addDemonstrationHighlightToSelection()
+        XCTAssertEqual(state.selectedSolids, [], "A part the user hid stays out of the selection while a demonstration shows it.")
+        XCTAssertEqual(state.selectedFeatures, [lidFace])
+        state.clearSelections()
+        state.hiddenSolids = [1, 2]
+        XCTAssertFalse(state.canAddDemonstrationHighlightToSelection)
+        await state.prepareToQuit()
+    }
+
     func testHighlightTargetsFollowPartsAcrossAReplay() {
         let nodes = [PartNode(id: "base", name: "Base", solidIndices: [2]), PartNode(id: "lid", name: "Lid", solidIndices: [0]),
                      PartNode(id: "pair", name: "Pair", solidIndices: [1, 3])]
