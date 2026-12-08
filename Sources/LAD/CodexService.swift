@@ -207,12 +207,14 @@ final class CodexService {
                 data = try await withTaskCancellationHandler {
                     try await job.run(input: Data(request.text.utf8), imagePaths: request.images)
                 } onCancel: { job.cancel() }
-                record(job, in: conversation, failed: false)
+                record(job, in: conversation)
+            } catch let unavailable as AgentConversationUnavailable {
+                if self.conversation === conversation { self.conversation = nil }
+                throw unavailable
             } catch {
-                // A stopped task can continue next time. After a failed task the
-                // next request starts a new conversation rather than resuming one
-                // that may not recover.
-                record(job, in: conversation, failed: !(error is CancellationError) && !Task.isCancelled)
+                // Stopped and failed tasks leave the agent's session intact, so
+                // the design's next request continues it.
+                record(job, in: conversation)
                 guard let error = error as? CodexError else { throw error }
                 let diagnostic = error.localizedDescription
                 let lower = diagnostic.lowercased()
@@ -290,10 +292,12 @@ final class CodexService {
 
         do {
             return try await runTurn(in: continuing)
-        } catch let unavailable as AgentConversationUnavailable {
+        } catch let unavailable as AgentConversationUnavailable where continuing.sessionID != nil {
+            // A resumed session that is gone or full cannot take this request;
+            // a new one can. A new session that is full would be full again.
             try Task.checkCancellation()
             onActivity(ProjectActivityEvent(id: "server:conversation:\(UUID().uuidString)", category: "lifecycle",
-                title: "Earlier session not resumed", status: "failed",
+                title: unavailable.reason == .missing ? "Earlier session not resumed" : "Session context full", status: "failed",
                 output: String(unavailable.detail.suffix(2_400)) + "\n\nThe request continues in a new session."))
             let fresh = try AgentConversation(vendor: vendor)
             conversation = fresh
@@ -302,10 +306,9 @@ final class CodexService {
     }
 
     /// Keeps the agent's thread or session for the design's next request.
-    private func record(_ job: AgentTaskJob, in conversation: AgentConversation, failed: Bool) {
-        guard self.conversation === conversation else { return }
-        if failed { self.conversation = nil; return }
-        if let id = job.conversationID { conversation.sessionID = id }
+    private func record(_ job: AgentTaskJob, in conversation: AgentConversation) {
+        guard self.conversation === conversation, let id = job.conversationID else { return }
+        conversation.sessionID = id
     }
 
     /// Ends the design's agent conversation when the design closes or is
@@ -316,9 +319,10 @@ final class CodexService {
     }
 
     /// LAD's design instructions travel as the agent's system or developer
-    /// instructions, not in this request. A resumed conversation already holds
-    /// the earlier requests and the agent's own work, so it receives only what
-    /// LAD recorded since the agent's last turn instead of recent conversation.
+    /// instructions, not in this request. The saved conversation is a staged
+    /// file the agent reads as needed. A resumed conversation already holds the
+    /// earlier requests and the agent's own work, so only what LAD recorded
+    /// since the agent's last turn is part of the request itself.
     nonisolated private static func makeRequest(prompt: String, current: ModelSpec?, history: [ChatMessage], files: CodexFileContext,
                                                 workspace: URL, python: String, versions: ProjectVersionContext,
                                                 vendor: AgentVendor = .codex, resuming: Bool = false) throws -> String {
@@ -378,23 +382,24 @@ final class CodexService {
             request += "SAVED DEMONSTRATION MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
             request += "This local index lists the demonstrations saved with earlier responses, in each response's order: response message IDs, demonstration ids (absent for a response's default demonstration), versions, titles, step counts, durations and scripted aspects, each with a reference to its complete resolved steps. Use it when the user refers to something an earlier response showed, or when a request view records a demonstration step that was on screen. No demonstration contents are embedded here.\n\n"
         }
-        // Keep milestones in the saved conversation, without letting them
-        // displace the user's design requirements from the bounded context.
-        let projectHistory = history.filter { $0.role != "assistant" || $0.phase != "commentary" }
-        let shown: ArraySlice<ChatMessage>
-        if resuming {
-            // LAD's outcome of the previous request: its validated result, a
-            // failure, cancellation or repair notice.
-            let previousRequest = projectHistory.lastIndex { $0.role == "user" }
-            shown = projectHistory[(previousRequest.map { $0 + 1 } ?? projectHistory.endIndex)...].suffix(16)
-            if !shown.isEmpty { request += "SINCE YOUR LAST TURN:\n" }
-        } else {
-            shown = projectHistory.suffix(16)
-            request += "RECENT CONVERSATION:\n"
+        if let path = files.conversationPath {
+            request += "CONVERSATION FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
+            request += "This local JSON Lines file holds this design's conversation before this request, one message per line, oldest first: its id, date, role, assistant phase, content, attachments and request view ID. Progress updates are left out. Its IDs match those in the other manifest files. Its contents are not embedded in this prompt. "
+            request += resuming
+                ? "Search it when you need an earlier exchange that you no longer have in full.\n\n"
+                : "Read its latest messages before acting on this request, and earlier ones as the request needs.\n\n"
         }
-        for message in shown {
-            let phase = message.role == "assistant" ? message.phase.map { " [\($0)]" } ?? "" : ""
-            request += "\(message.role.uppercased())\(phase): \(String(message.content.prefix(6_000)))\n\n"
+        if resuming {
+            // LAD's outcome of the previous request, which the agent has not
+            // seen: its validated result, a failure, cancellation or repair notice.
+            let saved = CodexFileContext.savedConversation(history)
+            let previousRequest = saved.lastIndex { $0.role == "user" }
+            let since = saved[(previousRequest.map { $0 + 1 } ?? saved.endIndex)...].suffix(16)
+            if !since.isEmpty { request += "SINCE YOUR LAST TURN:\n" }
+            for message in since {
+                let phase = message.role == "assistant" ? message.phase.map { " [\($0)]" } ?? "" : ""
+                request += "\(message.role.uppercased())\(phase): \(String(message.content.prefix(6_000)))\n\n"
+            }
         }
         request += "USER REQUEST:\n\(prompt)\n\nFor construction work, start with the brief user-facing plan described in LAD's instructions and provide useful progress commentary while working. "
         request += vendor == .claude

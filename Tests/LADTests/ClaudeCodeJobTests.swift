@@ -61,7 +61,8 @@ final class ClaudeCodeJobTests: XCTestCase {
         // Claude Code reports an unknown session as an error result without
         // starting a session.
         let fixture = try ClaudeFixture(scenario: """
-        send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'replacement', 'num_turns': 0})
+        send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'session-0', 'num_turns': 0,
+              'errors': ['No conversation found with session ID: session-0'], 'startup_failure_reason': 'resume_target_not_found'})
         sys.exit(1)
         """)
         defer { fixture.remove() }
@@ -69,9 +70,60 @@ final class ClaudeCodeJobTests: XCTestCase {
         do {
             _ = try await job.run(input: Data("Continue the design".utf8))
             XCTFail("An unresumable session must not complete.")
-        } catch is AgentConversationUnavailable {
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.reason, .missing)
         }
         XCTAssertNil(job.conversationID)
+    }
+
+    func testUnresumableSessionReportedOnlyInTextIsRecognized() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        sys.stderr.write('No conversation found with session ID: session-0\\n'); sys.stderr.flush()
+        sys.exit(1)
+        """)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job(resuming: true).run(input: Data("Continue the design".utf8))
+            XCTFail("An unresumable session must not complete.")
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.reason, .missing)
+        }
+    }
+
+    func testOtherFailureBeforeResumingKeepsTheSession() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'session-0', 'num_turns': 0,
+              'errors': ['Claude Code could not start.']})
+        sys.exit(1)
+        """)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job(resuming: true).run(input: Data("Continue the design".utf8))
+            XCTFail("The failed task must not complete.")
+        } catch is AgentConversationUnavailable {
+            XCTFail("Only the agent's report that the session is missing replaces the conversation.")
+        } catch let error as CodexError {
+            XCTAssertTrue(error.localizedDescription.contains("Claude Code could not start."))
+        }
+    }
+
+    func testFullContextIsReported() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        init()
+        send({'type': 'assistant', 'uuid': str(uuid.uuid4()), 'parent_tool_use_id': None, 'api_error': 'prompt_too_long',
+              'message': {'content': [{'type': 'text', 'text': 'Prompt is too long'}]}})
+        send({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Prompt is too long', 'num_turns': 1})
+        """)
+        defer { fixture.remove() }
+        let job = fixture.job(resuming: true)
+        do {
+            _ = try await job.run(input: Data("Continue the design".utf8))
+            XCTFail("A task whose context is full must not complete.")
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.reason, .full)
+            XCTAssertEqual(error.localizedDescription, "Prompt is too long")
+        }
+        XCTAssertEqual(job.conversationID, "session-1")
     }
 
     func testResumedSessionFailureAfterStartingIsAnOrdinaryFailure() async throws {

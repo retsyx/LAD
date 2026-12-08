@@ -15,7 +15,9 @@ final class CodexConversationContinuityTests: XCTestCase {
             executable: fixture.executable.path, model: "", onProgress: { _ in })
         let workspace = try workingDirectory(fixture)
         let first = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(first.contains("RECENT CONVERSATION:\nUSER: EARLIER_REQUEST_MARKER"))
+        XCTAssertFalse(first.contains("EARLIER_REQUEST_MARKER"), "The conversation is a file reference, not prompt text.")
+        XCTAssertTrue(first.contains("Read its latest messages before acting on this request"))
+        XCTAssertEqual(try fixture.stagedConversation(request: first).map(\.content), ["EARLIER_REQUEST_MARKER"])
         XCTAssertFalse(first.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
         let start = try XCTUnwrap(try fixture.rpcRequests().first { $0["method"] as? String == "thread/start" }?["params"] as? [String: Any])
         XCTAssertEqual(start["ephemeral"] as? Bool, false, "The app-server must save the thread so it can be resumed.")
@@ -44,9 +46,14 @@ final class CodexConversationContinuityTests: XCTestCase {
         let second = try String(contentsOf: fixture.inputURL, encoding: .utf8)
         XCTAssertTrue(second.hasPrefix("CONTINUING THIS DESIGN'S CONVERSATION\n"))
         XCTAssertTrue(second.contains("SINCE YOUR LAST TURN:\nASSISTANT [response]: The board outline is 80 x 50 mm.\n\nUSER REQUEST:\nAdd mounting holes"))
-        XCTAssertFalse(second.contains("RECENT CONVERSATION"))
         XCTAssertFalse(second.contains("EARLIER_REQUEST_MARKER"), "The resumed conversation already holds the earlier requests.")
         XCTAssertFalse(second.contains("Reading the board file."))
+        XCTAssertFalse(second.contains("Read its latest messages"))
+        let saved = try fixture.stagedConversation(request: second)
+        XCTAssertEqual(saved.map(\.content), ["EARLIER_REQUEST_MARKER", "Analyze the attached board", "The board outline is 80 x 50 mm."],
+                       "The whole conversation stays available to search, without progress updates.")
+        XCTAssertEqual(saved.map(\.id), [history[0].id, history[1].id, history[3].id])
+        XCTAssertEqual(saved.last?.phase, "response")
 
         service.endConversation()
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path),
@@ -74,8 +81,9 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertEqual(try fixture.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2,
                        "The request runs once, in the new conversation.")
         let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(request.contains("RECENT CONVERSATION:\nUSER: Analyze the attached board"),
-                      "A new conversation receives the recent conversation instead.")
+        XCTAssertTrue(request.contains("Read its latest messages before acting on this request"),
+                      "A new conversation reads the saved conversation instead.")
+        XCTAssertEqual(try fixture.stagedConversation(request: request).map(\.content), ["Analyze the attached board"])
         XCTAssertFalse(request.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
         let replacement = try workingDirectory(fixture)
         XCTAssertNotEqual(replacement, original)
@@ -84,10 +92,11 @@ final class CodexConversationContinuityTests: XCTestCase {
     }
 
     @MainActor
-    func testFailedTaskStartsTheNextRequestInANewConversation() async throws {
-        let fixture = try FakeCodex(body: "echo 'The model service failed.' >&2; exit 3")
+    func testFailedTaskKeepsTheConversation() async throws {
+        let fixture = try FakeCodex(body: "echo 'The model service failed.' >&2; exit 3", resumable: true)
         defer { fixture.remove() }
         let service = CodexService()
+        var workspaces: [URL] = []
         for prompt in ["Make a box", "Make a box again"] {
             do {
                 _ = try await service.generate(prompt: prompt, current: nil, history: [],
@@ -96,10 +105,88 @@ final class CodexConversationContinuityTests: XCTestCase {
             } catch let error as CodexError {
                 XCTAssertTrue(error.localizedDescription.contains("The model service failed."))
             }
+            workspaces.append(try workingDirectory(fixture))
         }
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume"],
+                       "A failed task does not make the agent's session unusable.")
+        XCTAssertEqual(workspaces[0], workspaces[1])
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testFailureBeforeResumingKeepsTheConversation() async throws {
+        let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
+        defer { fixture.remove() }
+        let service = CodexService()
+        _ = try await service.generate(prompt: "Analyze the attached board", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        let workspace = try workingDirectory(fixture)
+
+        try fixture.failNextResume()
+        let capture = ConversationActivityCapture()
+        do {
+            _ = try await service.generate(prompt: "Add mounting holes", current: nil, history: [],
+                executable: fixture.executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) })
+            XCTFail("The request must fail when the app-server stops before resuming.")
+        } catch let error as CodexError {
+            XCTAssertTrue(error.localizedDescription.contains("The app-server stopped before resuming."))
+        }
+        XCTAssertFalse(capture.events.contains { $0.title == "Earlier session not resumed" })
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume"],
+                       "Only the agent's refusal to resume replaces the conversation.")
+
+        _ = try await service.generate(prompt: "Add mounting holes", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/resume"])
+        XCTAssertEqual(try fixture.threadRequest()["threadId"] as? String, "thread")
+        XCTAssertEqual(try workingDirectory(fixture), workspace)
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testFullResumedConversationContinuesInANewConversation() async throws {
+        let fixture = try FakeCodex(body: try contextFullScenario(onCall: 1), resumable: true)
+        defer { fixture.remove() }
+        let service = CodexService()
+        _ = try await service.generate(prompt: "Analyze the attached board", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        let original = try workingDirectory(fixture)
+
+        let capture = ConversationActivityCapture()
+        let result = try await service.generate(prompt: "Add mounting holes", current: nil,
+            history: [ChatMessage(role: "user", content: "Analyze the attached board")],
+            executable: fixture.executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) })
+        XCTAssertEqual(result, .response("Ready."))
+        let notice = try XCTUnwrap(capture.events.first { $0.title == "Session context full" })
+        XCTAssertTrue(notice.output?.contains("The context window is full.") == true)
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/start"],
+                       "The request runs once more, in a new conversation.")
+        let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
+        XCTAssertTrue(request.contains("Read its latest messages before acting on this request"))
+        XCTAssertFalse(request.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
+        XCTAssertNotEqual(try workingDirectory(fixture), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testFullNewConversationIsNotRunAgain() async throws {
+        let fixture = try FakeCodex(body: try contextFullScenario(onCall: 0), resumable: true)
+        defer { fixture.remove() }
+        let service = CodexService()
+        do {
+            _ = try await service.generate(prompt: "Analyze the attached board", current: nil, history: [],
+                executable: fixture.executable.path, model: "", onProgress: { _ in })
+            XCTFail("A new conversation whose context is full must not complete.")
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.localizedDescription, "The context window is full.")
+        }
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start"], "A new conversation would be full again.")
+        _ = try await service.generate(prompt: "Analyze the attached board", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
         XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/start"],
-                       "A conversation whose task failed is not resumed.")
-        try fixture.assertJobWasCleanedUp()
+                       "The design's next request starts a new conversation.")
+        try fixture.assertJobWasCleanedUp(ending: service)
     }
 
     @MainActor
@@ -135,6 +222,22 @@ final class CodexConversationContinuityTests: XCTestCase {
     private func reply(_ message: String) throws -> String {
         let object: [String: Any] = ["status": "message", "message": message, "model": NSNull(), "assetIDs": []]
         return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    /// Each task of the fixture counts its call; the given one reports that
+    /// the context stayed full, and the others reply.
+    private func contextFullScenario(onCall full: Int) throws -> String {
+        let counter = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-FakeCodex-calls-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: counter) }
+        let failure: [String: Any] = ["method": "turn/completed", "params": ["threadId": "thread", "turn": [
+            "id": "turn", "status": "failed", "items": [Any](),
+            "error": ["message": "The context window is full.", "codexErrorInfo": "contextWindowExceeded"]]]]
+        let line = String(decoding: try JSONSerialization.data(withJSONObject: failure), as: UTF8.self)
+        return """
+        n=$(cat '\(counter.path)' 2>/dev/null || echo 0); echo $((n+1)) > '\(counter.path)'
+        if [ "$n" = \(full) ]; then echo '\(line)'; exit 0; fi
+        printf '%s' '\(try reply("Ready."))' > "$output"
+        """
     }
 
     private func workingDirectory(_ fixture: FakeCodex) throws -> URL {

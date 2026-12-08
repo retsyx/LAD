@@ -43,6 +43,28 @@ struct CodexRequestViewHistoryReference: Codable, Sendable {
     var requestViewPath: String
 }
 
+/// One saved conversation message, a line of the staged conversation file.
+/// Attachments and its request view are IDs into the other manifests.
+struct CodexConversationRecord: Codable, Sendable {
+    struct Attachment: Codable, Sendable {
+        var id: UUID
+        var name: String
+    }
+    var id: UUID
+    var date: Date
+    var role: String
+    var phase: String?
+    var content: String
+    var attachments: [Attachment]?
+    var requestViewID: UUID?
+
+    init(_ message: ChatMessage) {
+        id = message.id; date = message.date; role = message.role; phase = message.phase; content = message.content
+        attachments = message.attachments.map { $0.map { Attachment(id: $0.id, name: $0.name) } }
+        requestViewID = message.requestView?.id
+    }
+}
+
 /// A demonstration saved with an earlier response. The resolved
 /// demonstration stays in its own local file.
 struct CodexDemonstrationReference: Codable, Sendable {
@@ -76,6 +98,14 @@ struct CodexFileContext: Sendable {
     var requestViewOriginMatchesCurrent = false
     var requestViewManifestPath: String? = nil
     var demonstrationManifestPath: String? = nil
+    /// The saved conversation before this request; absent when it has none.
+    var conversationPath: String? = nil
+
+    /// The conversation an agent receives: progress updates stay in the
+    /// design's saved conversation only.
+    static func savedConversation(_ history: [ChatMessage]) -> [ChatMessage] {
+        history.filter { $0.role != "assistant" || $0.phase != "commentary" }
+    }
 
     static func prepare(current: ModelSpec?, history: [ChatMessage], attachments: [SourceAttachment], directory: URL,
                         partLayout: PartLayout? = nil, requestView: ProjectRequestView? = nil,
@@ -222,6 +252,20 @@ struct CodexFileContext: Sendable {
         var files = CodexFileContext(currentModelPath: modelPath, sources: references, images: currentImageReferences,
                                      imageManifestPath: imageManifestPath, currentImagePaths: currentImageReferences.map(\.readPath),
                                      partLayoutPath: layoutPath, inputAssetsPath: assetsPath)
+        let conversation = savedConversation(history)
+        if !conversation.isEmpty {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            encoder.dateEncodingStrategy = .iso8601
+            var data = Data()
+            for message in conversation {
+                data.append(try encoder.encode(CodexConversationRecord(message)))
+                data.append(0x0A)
+            }
+            let url = context.appendingPathComponent("conversation.jsonl")
+            try write(data, to: url)
+            files.conversationPath = url.path
+        }
         if let requestView {
             let origin = requestViewModel ?? revisionModels[requestView.revisionID]
             let staged = try stageRequestView(requestView, originModel: origin, current: current,

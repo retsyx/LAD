@@ -129,18 +129,29 @@ protocol AgentTaskJob: AnyObject, Sendable {
 
 extension CodexAppServerJob: AgentTaskJob {}
 
-/// A task asked to continue an earlier conversation that the agent could not
-/// resume. Nothing was started; the request can run in a new conversation.
+/// The agent cannot continue the design's conversation, so the request can run
+/// in a new one. Only the agent's own report decides this; any other failure
+/// leaves the conversation to continue.
 struct AgentConversationUnavailable: LocalizedError {
+    enum Reason: Sendable {
+        /// The agent does not have the session to resume. Nothing was started.
+        case missing
+        /// The session's context stayed full after the agent's own compaction.
+        case full
+    }
+    let reason: Reason
     let detail: String
-    var errorDescription: String? { "The earlier design conversation could not be resumed. \(detail)" }
+    var errorDescription: String? {
+        reason == .missing ? "The earlier design conversation could not be resumed. \(detail)" : detail
+    }
 }
 
 /// One open design's continuing agent conversation and its private task
 /// workspace. Each request resumes the agent's own thread or session in the
 /// same workspace, so what the agent already read and analyzed stays in its
 /// context. Both end together when the design closes or is replaced, its agent
-/// changes, or a task fails; the workspace is removed then.
+/// changes, or the agent cannot continue the conversation; the workspace is
+/// removed then.
 final class AgentConversation: @unchecked Sendable {
     let vendor: AgentVendor
     let workspace: URL

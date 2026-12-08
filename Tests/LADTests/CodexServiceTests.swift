@@ -105,7 +105,7 @@ final class CodexServiceTests: XCTestCase {
     }
 
     @MainActor
-    func testMilestoneHistoryDoesNotDisplaceProjectRequirementsOrFinalSummary() async throws {
+    func testConversationFileKeepsRequirementsAndFinalSummaryWithoutMilestones() async throws {
         var history = [ChatMessage(role: "user", content: "Preserve the 12 mm bore and the front mounting holes."),
                        ChatMessage(role: "assistant", content: "Created the bracket with a 12 mm bore.", phase: "final_answer")]
         history += (0..<40).map { ChatMessage(role: "assistant", content: "COMMENTARY_ONLY_MARKER milestone \($0)", phase: "commentary") }
@@ -114,8 +114,11 @@ final class CodexServiceTests: XCTestCase {
         _ = try await CodexService().generate(prompt: "Add a lid", current: .bracket, history: history,
                                               executable: fixture.executable.path, model: "", onProgress: { _ in })
         let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(request.contains("Preserve the 12 mm bore and the front mounting holes."))
-        XCTAssertTrue(request.contains("ASSISTANT [final_answer]: Created the bracket with a 12 mm bore."))
+        XCTAssertFalse(request.contains("Preserve the 12 mm bore"), "The conversation is a file reference, not prompt text.")
+        let conversation = try fixture.stagedConversation(request: request)
+        XCTAssertEqual(conversation.map(\.content), ["Preserve the 12 mm bore and the front mounting holes.",
+                                                     "Created the bracket with a 12 mm bore."])
+        XCTAssertEqual(conversation.map(\.phase), [nil, "final_answer"])
         XCTAssertFalse(request.contains("COMMENTARY_ONLY_MARKER"))
         XCTAssertFalse(try currentModelPath(request).isEmpty)
         XCTAssertTrue(request.contains("For construction work, start with the brief user-facing plan"))

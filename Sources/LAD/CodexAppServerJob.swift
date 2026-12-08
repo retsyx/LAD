@@ -33,7 +33,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         var continuation: CheckedContinuation<String, Error>?
     }
     private enum Terminal {
-        case completed(Data), failed(String), interrupted
+        case completed(Data), failed(String), contextFull(String), interrupted
     }
     private struct Message {
         var text: String
@@ -146,9 +146,7 @@ final class CodexAppServerJob: @unchecked Sendable {
                     let data = try execute(input: input, imagePaths: imagePaths)
                     continuation.resume(returning: data)
                 } catch {
-                    lock.lock(); let unresumed = resumeThreadID != nil && establishedThreadID == nil && !cancelled; lock.unlock()
-                    continuation.resume(throwing: unresumed && !(error is CancellationError)
-                        ? AgentConversationUnavailable(detail: error.localizedDescription) : error)
+                    continuation.resume(throwing: error)
                 }
             }
         }
@@ -287,6 +285,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         switch terminal {
         case .completed(let data): return data
         case .failed(let message): throw CodexError.failed(message)
+        case .contextFull(let message): throw AgentConversationUnavailable(reason: .full, detail: message)
         case .interrupted: throw CodexError.failed("The task was interrupted before the design was complete.")
         }
     }
@@ -377,6 +376,11 @@ final class CodexAppServerJob: @unchecked Sendable {
                 return
             }
             if request.purpose == .interrupt { return }
+            // The app-server refused to resume the saved thread, so nothing
+            // has started. Failures before it answers leave the thread to resume.
+            if request.purpose == .threadStart, resumeThreadID != nil {
+                throw AgentConversationUnavailable(reason: .missing, detail: message)
+            }
             throw CodexError.failed(message)
         }
         let result = object["result"] as? [String: Any] ?? [:]
@@ -583,7 +587,9 @@ final class CodexAppServerJob: @unchecked Sendable {
         else {
             let error = turn["error"] as? [String: Any]
             let detail = error.flatMap(CodexAppServerClient.modelUnavailableMessage) ?? error?["message"] as? String
-            ending = .failed(detail ?? "The task could not complete the design.")
+            let message = detail ?? "The task could not complete the design."
+            // Codex reports this when its own compaction cannot make room.
+            ending = error?["codexErrorInfo"] as? String == "contextWindowExceeded" ? .contextFull(message) : .failed(message)
         }
         lock.lock()
         if terminal == nil { terminal = ending; completedAt = Date(); turnID = nil }

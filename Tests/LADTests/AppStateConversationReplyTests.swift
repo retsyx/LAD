@@ -108,7 +108,8 @@ final class AppStateConversationReplyTests: XCTestCase {
         XCTAssertTrue(state.queuePaused)
         XCTAssertTrue(state.revisions.isEmpty)
         let input = try String(contentsOf: fixture.codex.inputURL, encoding: .utf8)
-        XCTAssertTrue(input.contains(question), "The answer's new turn must include the saved assistant question.")
+        XCTAssertTrue(try fixture.codex.stagedConversation(request: input).contains { $0.content.contains(question) },
+                      "The answer's new turn must include the saved assistant question.")
         XCTAssertTrue(input.contains(answer))
         XCTAssertTrue(input.contains("ATTACHED SOURCE FILE REFERENCES"))
         XCTAssertFalse(input.contains(source.content), "Source snapshots must remain local file references on replies too.")
@@ -207,7 +208,7 @@ final class AppStateConversationReplyTests: XCTestCase {
         XCTAssertFalse(inputs[0].contains("CURRENT MODEL FILE:\n"))
         XCTAssertTrue(inputs[1].contains("CURRENT MODEL FILE:\n"),
             "The queued request must receive the newly committed recipe as its current design.")
-        XCTAssertTrue(inputs[1].contains(answer))
+        XCTAssertTrue(try ready.stagedConversation(request: inputs[1]).contains { $0.role == "user" && $0.content == answer })
         XCTAssertFalse(inputs[1].contains(model.script.trimmingCharacters(in: .whitespacesAndNewlines)),
             "The queued turn must receive the new program by reference rather than embedding it in the prompt.")
         let pathSection = try XCTUnwrap(inputs[1].components(separatedBy: "CURRENT MODEL FILE:\n").last?
@@ -264,7 +265,8 @@ final class AppStateConversationReplyTests: XCTestCase {
                        ["Can you change the lettering font?", draft])
         XCTAssertEqual(reopened.queuedRequests, [queued])
         XCTAssertEqual(reopened.taskAudits.count, 2)
-        XCTAssertTrue(try String(contentsOf: fixture.codex.inputURL, encoding: .utf8).contains(question))
+        let input = try String(contentsOf: fixture.codex.inputURL, encoding: .utf8)
+        XCTAssertTrue(try fixture.codex.stagedConversation(request: input).contains { $0.content.contains(question) })
         await reopened.prepareToQuit()
     }
 

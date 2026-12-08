@@ -64,7 +64,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         return environment
     }
 
-    private enum Terminal { case completed(Data), failed(String) }
+    private enum Terminal { case completed(Data), failed(String), sessionMissing(String), contextFull(String) }
     private struct PendingSteer {
         var deadline: Date
         var continuation: CheckedContinuation<String, Error>
@@ -110,6 +110,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var emittedCommentary = 0
     private var toolUses: [String: ToolUse] = [:]
     private var structuredFallback: Data?
+    /// The session's context stayed full after Claude Code's own compaction.
+    private var contextFull = false
     private var resultCount = 0
     private static let maximumEventBytes = 32_000_000
     private static let maximumFinalBytes = 4_000_000
@@ -154,11 +156,13 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             DispatchQueue.global(qos: .utility).async { [self] in
                 do { continuation.resume(returning: try execute(input: input)) }
                 catch {
-                    // An unknown or unreadable session fails before the CLI
-                    // reports a started session.
+                    // Releases without startup_failure_reason report a session
+                    // they cannot find only in text, before starting one.
                     lock.lock(); let unresumed = resuming && establishedSessionID == nil && !cancelled; lock.unlock()
-                    continuation.resume(throwing: unresumed && !(error is CancellationError)
-                        ? AgentConversationUnavailable(detail: error.localizedDescription) : error)
+                    let missing = unresumed && error is CodexError
+                        && error.localizedDescription.contains("No conversation found with session ID")
+                    continuation.resume(throwing: missing
+                        ? AgentConversationUnavailable(reason: .missing, detail: error.localizedDescription) : error)
                 }
             }
         }
@@ -286,6 +290,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         switch terminal {
         case .completed(let data): return data
         case .failed(let message): throw CodexError.failed(message)
+        case .sessionMissing(let message): throw AgentConversationUnavailable(reason: .missing, detail: message)
+        case .contextFull(let message): throw AgentConversationUnavailable(reason: .full, detail: message)
         }
     }
 
@@ -395,9 +401,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     }
 
     private func handleAssistant(_ object: [String: Any]) {
+        let isRoot = object["parent_tool_use_id"] as? String == nil
+        // Claude Code reports these only after its own compaction did not help.
+        if isRoot, ["prompt_too_long", "autocompact_thrashing"].contains(object["api_error"] as? String ?? "") { contextFull = true }
         guard let message = object["message"] as? [String: Any],
               let content = message["content"] as? [[String: Any]] else { return }
-        let isRoot = object["parent_tool_use_id"] as? String == nil
         let eventID = object["uuid"] as? String ?? UUID().uuidString
         for (index, block) in content.enumerated() {
             switch block["type"] as? String {
@@ -475,7 +483,12 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             if let data = finalResponse(object), data.count <= Self.maximumFinalBytes { ending = .completed(data) }
             else { ending = .failed("The task completed without a bounded structured CAD response.") }
         } else {
-            ending = .failed(Self.failureMessage(object, subtype: subtype))
+            let message = Self.failureMessage(object, subtype: subtype)
+            if object["startup_failure_reason"] as? String == "resume_target_not_found" { ending = .sessionMissing(message) }
+            // The typed report can be absent; its text is then exactly this.
+            else if contextFull || (object["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "Prompt is too long" {
+                ending = .contextFull(message)
+            } else { ending = .failed(message) }
         }
         structuredFallback = nil
         lock.lock()

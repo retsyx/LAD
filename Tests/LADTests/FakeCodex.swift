@@ -19,9 +19,13 @@ struct FakeCodex {
     /// In "finish-before-released-ack" mode, the steering acknowledgement
     /// waits for `releaseSteeringAcknowledgement()`.
     let steeringReleaseURL: URL
+    /// While this file exists, the next thread/resume exits the app-server
+    /// before it answers.
+    let failNextResumeURL: URL
 
-    init(body: String) throws {
-        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: "ack")
+    /// `resumable` lets later app-server processes resume the saved thread.
+    init(body: String, resumable: Bool = false) throws {
+        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: "ack", resumable: resumable)
     }
 
     /// `resumable` lets later app-server processes resume the saved thread.
@@ -42,11 +46,12 @@ struct FakeCodex {
         rpcRequestsURL = directory.appendingPathComponent("rpc-requests.jsonl")
         steeringURL = directory.appendingPathComponent("steering.jsonl")
         steeringReleaseURL = directory.appendingPathComponent("steering-release")
+        failNextResumeURL = directory.appendingPathComponent("fail-next-resume")
         var configuration: [String: Any] = [
             "inputPath": inputURL.path, "argumentsPath": argumentsURL.path, "capturePath": captureURL.path,
             "workingPath": workingDirectoryURL.path, "threadPath": threadRequestURL.path,
             "turnPath": turnRequestURL.path, "rpcPath": rpcRequestsURL.path, "steeringPath": steeringURL.path,
-            "steeringReleasePath": steeringReleaseURL.path,
+            "steeringReleasePath": steeringReleaseURL.path, "failResumePath": failNextResumeURL.path,
             "delay": delay, "steeringMode": steeringMode, "resumable": resumable,
             "ignoreTerm": body?.contains("trap '' TERM") == true,
             "inheritOutput": body?.contains(" &") == true
@@ -77,6 +82,21 @@ struct FakeCodex {
 
     func releaseSteeringAcknowledgement() throws {
         try Data().write(to: steeringReleaseURL)
+    }
+
+    func failNextResume() throws {
+        try Data().write(to: failNextResumeURL)
+    }
+
+    /// The conversation file the latest request references, as its task read it.
+    func stagedConversation(request: String) throws -> [CodexConversationRecord] {
+        let start = try XCTUnwrap(request.range(of: "CONVERSATION FILE:\n")).upperBound
+        let line = try XCTUnwrap(request[start...].split(separator: "\n").first)
+        let path = try JSONDecoder().decode(String.self, from: Data(line.utf8))
+        XCTAssertTrue(path.hasSuffix("/context/conversation.jsonl"))
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        return try String(decoding: capturedData(at: path), as: UTF8.self).split(separator: "\n")
+            .map { try decoder.decode(CodexConversationRecord.self, from: Data($0.utf8)) }
     }
 
     func rpcRequests() throws -> [[String: Any]] {
@@ -255,6 +275,11 @@ try:
             reply(identity,{'thread':{'id':thread_id}})
         elif method=='thread/resume':
             record(CONFIG['threadPath'],params)
+            failure=pathlib.Path(CONFIG['failResumePath'])
+            if failure.exists():
+                failure.unlink()
+                sys.stderr.write('The app-server stopped before resuming.\n');sys.stderr.flush()
+                os._exit(1)
             if CONFIG['resumable'] and params.get('threadId')==thread_id:reply(identity,{'thread':{'id':thread_id}})
             else:frame({'id':identity,'error':{'code':-32600,'message':'No saved thread was found.'}})
         elif method=='turn/start':
