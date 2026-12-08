@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 /// No space is reserved for this view when the queue is empty.
 struct ProjectRequestQueueView: View {
     let state: AppState
-    @State private var contentHeight: CGFloat = 48
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -27,6 +26,7 @@ struct ProjectRequestQueueView: View {
                 Text(reason).font(.system(size: 9)).foregroundStyle(Palette.accent)
                     .lineLimit(2).textSelection(.enabled).help(reason)
             }
+            // The queue grows with its requests and scrolls once it reaches its limit.
             ScrollView {
                 VStack(spacing: 6) {
                     ForEach(Array(state.queuedRequests.enumerated()), id: \.element.id) { index, request in
@@ -35,22 +35,11 @@ struct ProjectRequestQueueView: View {
                                                  isNext: index == 0)
                     }
                 }
-                .background(GeometryReader { geometry in
-                    Color.clear.preference(key: ProjectQueueHeightKey.self, value: geometry.size.height)
-                })
             }
-            .frame(height: min(210, max(40, contentHeight)))
-            .onPreferenceChange(ProjectQueueHeightKey.self) { height in
-                if height.isFinite, height > 0, abs(contentHeight - height) >= 0.5 { contentHeight = height }
-            }
+            .frame(maxHeight: 210).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain).accessibilityLabel("Queued requests")
     }
-}
-
-private struct ProjectQueueHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private struct ProjectQueuedRequestCard: View {
@@ -70,63 +59,55 @@ private struct ProjectQueuedRequestCard: View {
     private var canReorder: Bool { editable && !isEditing && state.queuedRequests.count > 1 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .top, spacing: 6) {
-                dragHandle
-                if isEditing {
+        HStack(alignment: .top, spacing: 6) {
+            dragHandle
+            if isEditing {
+                requestText.hidden().overlay(alignment: .topLeading) {
                     Text("Editing in request box").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 3)
-                } else {
-                    Button { beginEditing() } label: {
-                        Text(request.content.isEmpty ? attachmentSummary : request.content)
-                            .font(.system(size: 11)).lineLimit(2).multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                    }
+                        .padding(.top, 3)
+                }
+            } else {
+                Button { beginEditing() } label: { requestText }
                     .buttonStyle(.plain).disabled(!editable)
-                    .help("Edit queued request").accessibilityLabel("Edit queued request: \(request.content.isEmpty ? attachmentSummary : request.content)")
-                }
-                CopyButton(text: isEditing ? state.prompt : request.content, label: "Copy queued request")
-                    .disabled((isEditing ? state.prompt : request.content).isEmpty)
-                if isSending {
-                    ProgressView().controlSize(.mini).frame(width: 20, height: 20)
-                        .accessibilityLabel("Adding request to current task")
-                } else {
-                    Button { state.sendQueuedRequestNow(id: request.id) } label: {
-                        Image(systemName: "arrow.turn.up.right").font(.system(size: 11, weight: .medium))
-                            .scaleEffect(x: 1, y: -1).frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Palette.muted)
-                    .keyboardShortcut(isNext ? KeyboardShortcut(.return, modifiers: .command) : nil)
-                    .disabled(!state.canSteerQueuedRequests || isPreparing || state.editingQueuedRequestID != nil)
-                    .help(isNext ? "Add to current request (⌘Return)" : "Add to current request")
-                    .accessibilityLabel("Add queued request to current request")
-                }
-                if !isEditing {
-                    Button { beginEditing() } label: { Image(systemName: "pencil").font(.system(size: 10)).frame(width: 20, height: 20) }
-                        .buttonStyle(.plain).foregroundStyle(Palette.muted).disabled(!editable)
-                        .help("Edit queued request").accessibilityLabel("Edit queued request")
-                }
-                Button { state.removeQueuedRequest(id: request.id) } label: {
-                    Image(systemName: "xmark").font(.system(size: 10)).frame(width: 20, height: 20)
-                }
-                .buttonStyle(.plain).foregroundStyle(Palette.muted).disabled(isSending)
-                .help("Remove queued request").accessibilityLabel("Remove queued request")
-            }
-
-            if isPreparing {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.mini)
-                    Text("Reading file references…").font(.system(size: 9)).foregroundStyle(Palette.muted)
-                }.padding(.leading, 22)
-            } else if !(request.attachments ?? []).isEmpty {
-                Label(attachmentSummary, systemImage: "paperclip").font(.system(size: 9)).foregroundStyle(Palette.muted)
-                    .lineLimit(1).truncationMode(.middle).padding(.leading, 22)
-                    .help((request.attachments ?? []).map(\.name).joined(separator: "\n"))
+                    .help("Edit queued request").accessibilityLabel("Edit queued request: \(summary)")
             }
             if let error = state.queuedRequestErrors[request.id] {
-                Text(error).font(.system(size: 9)).foregroundStyle(Palette.accent)
-                    .lineLimit(3).textSelection(.enabled).help(error).padding(.leading, 22)
+                Image(systemName: "exclamationmark.triangle").font(.system(size: 10)).foregroundStyle(Palette.accent)
+                    .frame(width: 20, height: 20).help(error)
+                    .accessibilityLabel("Queued request error").accessibilityValue(error)
             }
+            if isPreparing {
+                ProgressView().controlSize(.mini).frame(width: 20, height: 20)
+                    .help("Reading file references…").accessibilityLabel("Reading file references")
+            } else if !attachments.isEmpty {
+                attachmentIndicator
+            }
+            CopyButton(text: isEditing ? state.prompt : request.content, label: "Copy queued request")
+                .disabled((isEditing ? state.prompt : request.content).isEmpty)
+            if isSending {
+                ProgressView().controlSize(.mini).frame(width: 20, height: 20)
+                    .accessibilityLabel("Adding request to current task")
+            } else {
+                Button { state.sendQueuedRequestNow(id: request.id) } label: {
+                    Image(systemName: "arrow.turn.up.right").font(.system(size: 11, weight: .medium))
+                        .scaleEffect(x: 1, y: -1).frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain).foregroundStyle(Palette.muted)
+                .keyboardShortcut(isNext ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .disabled(!state.canSteerQueuedRequests || isPreparing || state.editingQueuedRequestID != nil)
+                .help(isNext ? "Add to current request (⌘Return)" : "Add to current request")
+                .accessibilityLabel("Add queued request to current request")
+            }
+            if !isEditing {
+                Button { beginEditing() } label: { Image(systemName: "pencil").font(.system(size: 10)).frame(width: 20, height: 20) }
+                    .buttonStyle(.plain).foregroundStyle(Palette.muted).disabled(!editable)
+                    .help("Edit queued request").accessibilityLabel("Edit queued request")
+            }
+            Button { state.removeQueuedRequest(id: request.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 10)).frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain).foregroundStyle(Palette.muted).disabled(isSending)
+            .help("Remove queued request").accessibilityLabel("Remove queued request")
         }
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         .background(Palette.raised.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
@@ -158,8 +139,33 @@ private struct ProjectQueuedRequestCard: View {
         } else { handle }
     }
 
+    /// Every queued request is two laid-out lines high, whatever its text or
+    /// attachments. `lineLimit(2, reservesSpace: true)` reserves slightly less.
+    private var requestText: some View {
+        Text(verbatim: " \n ").font(.system(size: 11)).hidden()
+            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            .overlay(alignment: .topLeading) {
+                Text(summary).font(.system(size: 11)).lineLimit(2).multilineTextAlignment(.leading)
+            }
+    }
+
+    private var attachmentIndicator: some View {
+        HStack(spacing: 1) {
+            Image(systemName: "paperclip")
+            if attachments.count > 1 { Text(attachments.count.formatted()).monospacedDigit() }
+        }
+        .font(.system(size: 10)).foregroundStyle(Palette.muted).frame(minWidth: 20, minHeight: 20)
+        .help(attachments.map(\.name).joined(separator: "\n"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(attachments.count == 1 ? "1 attached file" : "\(attachments.count) attached files")
+        .accessibilityValue(attachments.map(\.name).joined(separator: ", "))
+    }
+
+    private var attachments: [SourceAttachment] { request.attachments ?? [] }
+
+    private var summary: String { request.content.isEmpty ? attachmentSummary : request.content }
+
     private var attachmentSummary: String {
-        let attachments = request.attachments ?? []
         if attachments.count == 1 { return attachments[0].name }
         return "\(attachments.count) attached files"
     }

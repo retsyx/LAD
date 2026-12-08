@@ -212,6 +212,48 @@ final class ProjectRequestQueueViewTests: XCTestCase {
     }
 
     @MainActor
+    func testQueueGrowsByOneUniformRowPerRequestUntilItScrolls() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-queue-height-\(UUID().uuidString)", isDirectory: true)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        state.newProject()
+        state.isWorking = true // Queue without starting a Codex process or CAD worker.
+        let host = NSHostingView(rootView: ProjectRequestQueueView(state: state).frame(width: 400))
+        func queue(_ prompt: String, attachments: [SourceAttachment] = []) async throws -> CGFloat {
+            let count = state.queuedRequests.count
+            state.pendingAttachments = attachments
+            state.prompt = prompt
+            state.submit()
+            XCTAssertEqual(state.queuedRequests.count, count + 1)
+            var height: CGFloat = -1, unchanged = 0
+            while unchanged < 10 {
+                try await Task.sleep(for: .milliseconds(10))
+                host.layoutSubtreeIfNeeded()
+                let next = host.fittingSize.height
+                unchanged = next == height ? unchanged + 1 : 0
+                height = next
+            }
+            return height
+        }
+        let png = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?
+            .representation(using: .png, properties: [:]))
+        let one = try await queue("Round the corners")
+        let manyLines = try await queue("Add vents\nalong both sides\nwith a 2 mm margin\nand feet")
+        let attached = try await queue("Match this", attachments: [try SourceImport.imageAttachment(data: png, name: "Bracket.png")])
+        let oneLine = try await queue("Fillet the edges")
+        let row = manyLines - one
+        XCTAssertGreaterThan(row, 0, "Each queued request must add a row instead of clipping the queue.")
+        XCTAssertEqual(attached - manyLines, row, accuracy: 0.5, "Attachments must not change a queued request's height.")
+        XCTAssertEqual(oneLine - attached, row, accuracy: 0.5, "Every queued request is two lines high.")
+        var heights: [CGFloat] = []
+        for index in 0..<8 { heights.append(try await queue("Request \(index)")) }
+        XCTAssertEqual(heights.last, heights.dropLast().last, "A long queue scrolls instead of growing without limit.")
+        XCTAssertLessThan(try XCTUnwrap(heights.last) - oneLine, 8 * row)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testQueueHandlePayloadStaysPrivateAndRoundTripsOnlyToItsProject() async throws {
         let project = UUID(), request = UUID()
         let provider = ProjectRequestQueueDrag.provider(projectSessionID: project, requestID: request)
