@@ -58,6 +58,8 @@ final class CodexService {
     private(set) var partMaterialPatch = CADPartMaterialPatch()
     /// The demonstrations a successful response saves, staged like part colors.
     private(set) var demonstrations: [ProjectDemonstration] = []
+    /// The images a successful response saves, staged like demonstrations.
+    private(set) var responseImages: [SourceAttachment] = []
 
     /// Hands the final request's validated geometry to its caller once. The
     /// service keeps no geometry after that handoff; callers take it as soon
@@ -101,7 +103,7 @@ final class CodexService {
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
-        demonstrations = []
+        demonstrations = []; responseImages = []
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -237,6 +239,7 @@ final class CodexService {
                         partColorChanges = bridge.tools.partColorChanges(for: nil)
                         partMaterialPatch = bridge.tools.partMaterialPatch(for: nil)
                         demonstrations = bridge.tools.demonstrations(for: nil)
+                        responseImages = bridge.tools.responseImages()
                     }
                     return .response(message)
                 }
@@ -276,6 +279,7 @@ final class CodexService {
                 partColorChanges = bridge.tools.partColorChanges(for: specification)
                 partMaterialPatch = bridge.tools.partMaterialPatch(for: specification)
                 demonstrations = bridge.tools.demonstrations(for: specification)
+                responseImages = bridge.tools.responseImages()
                 return .ready(specification)
             } catch let error as CodexError {
                 throw error
@@ -350,7 +354,7 @@ final class CodexService {
         }
         if let path = files.imageManifestPath {
             request += "IMAGE REFERENCE MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
-            request += "This complete local JSON index includes every saved image occurrence, its attachment/message IDs and dates, and file.readPath for its extracted image bytes. It includes older log images even when their original files no longer exist. Inspect relevant referenced images with \(vendor == .claude ? "the Read tool" : "the image-viewing tool") as needed; keep inputs unchanged. The index and image bytes are not embedded in this text.\n\n"
+            request += "This complete local JSON index includes every saved image occurrence, its attachment/message IDs, message roles and dates, and file.readPath for its extracted image bytes. It includes older log images even when their original files no longer exist. Inspect relevant referenced images with \(vendor == .claude ? "the Read tool" : "the image-viewing tool") as needed; keep inputs unchanged. The index and image bytes are not embedded in this text.\n\n"
             if !files.images.isEmpty {
                 request += "CURRENT IMAGE FILE REFERENCES (JSON):\n"
                 request += String(decoding: try encoder.encode(files.images), as: UTF8.self) + "\n\n"
@@ -510,6 +514,7 @@ final class CodexService {
         partColorChanges = []
         partMaterialPatch = CADPartMaterialPatch()
         demonstrations = []
+        responseImages = []
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

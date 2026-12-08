@@ -1416,7 +1416,8 @@ final class AppState {
                                                       matching: previous, startedWith: materialContext.assignments)
                     addProjectMaterials(codex.partMaterialPatch.definitions)
                     finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
-                                                                                             revisionID: sourceRevisionID, model: previous))
+                                                                                             revisionID: sourceRevisionID, model: previous),
+                                               images: codex.responseImages)
                     return
                 }
                 activity = "Building solid geometry…"
@@ -1495,7 +1496,8 @@ final class AppState {
                                                           matching: previous, startedWith: materialContext.assignments)
                         addProjectMaterials(codex.partMaterialPatch.definitions)
                         finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
-                                                                                                 revisionID: sourceRevisionID, model: previous))
+                                                                                                 revisionID: sourceRevisionID, model: previous),
+                                                   images: codex.responseImages)
                         return
                     }
                     activity = "Validating the repaired geometry…"
@@ -1534,7 +1536,7 @@ final class AppState {
                            colorChanges: codex.partColorChanges,
                            startedColors: previousColors, materials: codex.partMaterialPatch,
                            previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
-                           demonstrations: codex.demonstrations)
+                           demonstrations: codex.demonstrations, images: codex.responseImages)
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -1570,7 +1572,8 @@ final class AppState {
         return demonstrations.map { var bound = $0; bound.revisionID = revisionID; return bound }
     }
 
-    private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = []) {
+    private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = [],
+                                            images: [SourceAttachment] = []) {
         // A question or explanation completes the turn without replacing the
         // design. Keep pending work paused so the next composer submission can
         // answer this response before unrelated queued refinements continue.
@@ -1578,16 +1581,18 @@ final class AppState {
         setSteeringAvailable(false)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
-        messages.append(ChatMessage(role: "assistant", content: response, phase: "response",
-                                    demonstrations: demonstrations.isEmpty ? nil : demonstrations))
+        messages.append(ChatMessage(role: "assistant", content: response, attachments: images.isEmpty ? nil : images,
+                                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
 
     private func commit(_ spec: ModelSpec, preview: PreviewMesh, previousLayout: PartLayout? = nil, previouslyHidden: Set<String> = [], userMessageID: UUID, previousColors: [String: PartColor] = [:], colorChanges: [CADPartColorChange] = [], startedColors: [String: PartColor] = [:],
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
-                        startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = []) throws {
-        var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.", phase: "final_answer")
+                        startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = [],
+                        images: [SourceAttachment] = []) throws {
+        var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.",
+                                   attachments: images.isEmpty ? nil : images, phase: "final_answer")
         let revisionID = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
             previouslyHidden: previouslyHidden, previousColors: previousColors, colorChanges: colorChanges,
             startedColors: startedColors, materialChanges: materials.changes, previousMaterials: previousMaterials,

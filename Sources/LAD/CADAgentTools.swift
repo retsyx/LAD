@@ -61,6 +61,10 @@ final class CADAgentTools {
     private let materialLibrary: [PartMaterial]
     /// Materials defined for the design during this task; committed only on success.
     private var definedMaterials: [PartMaterial] = []
+    /// The images lad_attach_image attached to the response, in the order
+    /// first attached, each known by its title.
+    private var attachedImages: [(title: String, image: SourceAttachment)] = []
+    static let maximumImageTitleLength = 120
     /// Candidate previews kept per task besides the current design's.
     static let retainedCandidatePreviews = 4
     private var artifacts: [String: Artifact] = [:]
@@ -371,6 +375,11 @@ final class CADAgentTools {
             return artifact.demonstrations.map(\.demonstration)
         }
         return []
+    }
+
+    /// The images a successful response saves, in the order first attached.
+    func responseImages() -> [SourceAttachment] {
+        cancelled ? [] : attachedImages.map(\.image)
     }
 
     func cancel() {
@@ -786,6 +795,9 @@ final class CADAgentTools {
                 throw LADError.message("Demonstrate the design's ordinary build; its 3D printing version is not shown in demonstrations.")
             }
             return try await stageDemonstration(id: demonstrationID, title: title, steps: steps, artifact: artifact)
+        case "lad_attach_image":
+            try allowed(arguments, ["path", "title"])
+            return try await attachImage(title: try imageTitle(arguments), path: try string("path", arguments))
         case "lad_check_motion":
             try allowed(arguments, ["artifactID", "joint", "from", "to", "steps", "pairs", "jointPositions"])
             let jointID = try string("joint", arguments, required: true)!
@@ -1995,6 +2007,57 @@ final class CADAgentTools {
             if let id = demonstration.id { item["id"] = id }
             return item
         }
+    }
+
+    // MARK: Response images
+
+    /// Attaches the workspace image at `path` under `title`, replacing the
+    /// image attached under that title, or removes that image when `path` is
+    /// nil. The image is kept as a response attachment the user sees.
+    private func attachImage(title: String, path: String?) async throws -> CADAgentToolResult {
+        func attached() -> Int? { attachedImages.firstIndex { ProjectDemonstration.titlesMatch($0.title, title) } }
+        guard let path else {
+            let index = attached()
+            if let index { attachedImages.remove(at: index) }
+            return try result(["title": title, "attached": false, "removed": index != nil,
+                               "images": attachedImages.map(\.title)])
+        }
+        let workspace = self.workspace
+        let reading = Task.detached(priority: .userInitiated) { () throws -> SourceAttachment in
+            let data = try workspace.read(path, maximumBytes: SourceImport.maximumImageFileBytes)
+            do { return try SourceImport.imageAttachment(data: data, path: try workspace.url(path).path) }
+            catch { throw LADError.message("The file is not a readable image: \(error.localizedDescription)") }
+        }
+        var image = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
+        try checkCancellation()
+        image.name = title + "." + image.fileExtension
+        // Another call may have changed the attached images during the read.
+        let index = attached()
+        let others = attachedImages.enumerated().filter { $0.offset != index }.map(\.element)
+        if let same = others.first(where: { $0.image.sha256 == image.sha256 }) {
+            throw LADError.message("This image is already attached as “\(same.title)”.")
+        }
+        guard others.count < SourceImport.maximumImages else {
+            throw LADError.message("A response holds at most \(SourceImport.maximumImages) images, and these are attached: "
+                + others.map { "“\($0.title)”" }.joined(separator: ", ")
+                + ". Attach under one of their titles to replace it, or pass a title without a path to remove that image.")
+        }
+        guard image.byteCount <= SourceImport.maximumImageTotalBytes - others.reduce(0, { $0 + $1.image.byteCount }) else {
+            throw LADError.message("A response's images total at most \(SourceImport.maximumImageTotalBytes / 1_048_576) MiB; attach a smaller image or remove one.")
+        }
+        if let index { attachedImages[index] = (title, image) } else { attachedImages.append((title, image)) }
+        return try result(["title": title, "attached": true, "replaced": index != nil, "byteCount": image.byteCount,
+                           "images": attachedImages.map(\.title),
+                           "nextStep": "Attached to your response, in the order listed. A successful final response saves these images; an unsupported response saves none."])
+    }
+
+    private func imageTitle(_ values: [String: Any]) throws -> String {
+        let title = (values["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty, title.count <= Self.maximumImageTitleLength,
+              title.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            throw LADError.message("An attached image needs a one-line title of at most \(Self.maximumImageTitleLength) characters.")
+        }
+        return title
     }
 
     /// One staged step as the agent wrote it: validated, with cameras and

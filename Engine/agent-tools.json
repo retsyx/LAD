@@ -1613,6 +1613,39 @@
     }
   },
   {
+    "name": "lad_attach_image",
+    "description": "Attach an image from the task workspace to your response, such as a lad_render image you reviewed, with a short title. The user sees the attached images with your response message, in the order first attached. A response can carry up to 10. A call with the title of an attached image replaces that image in place, and the title without path removes it. Returns the titles of the images now attached. A successful final response saves them; an unsupported response saves none.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PNG, JPEG or other image file in the task workspace, such as the path a lad_render result reports. Omit it to remove the attached image with this title."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Short plain one-line title naming what the image shows, different from the titles of the other attached images."
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "nativeOnly": true
+    }
+  },
+  {
     "name": "lad_check_motion",
     "description": "Sweep one independent movable joint of an artifact's assembly through evenly spaced positions, solving each pose with the design's joints, closed loops and couplings, and report exact OpenCascade minimum clearance between pairs of physical parts at every reachable pose. A zero distance includes the common volume, separating surface contact from interference. Returns per-pair minimum clearance with closest points and closestFeatures (the vertex, edge or face each lies on, with its owning part ID), contact and interference positions, the interferenceFeatures (faces of each part bounding the largest overlap) and where it occurs, unreachable positions and the coordinates of every joint that moves. Never changes the artifact, the live design or its pose.",
     "inputSchema": {

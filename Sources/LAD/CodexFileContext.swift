@@ -16,6 +16,8 @@ struct CodexSourceReference: Codable, Sendable {
 struct CodexImageReference: Codable, Sendable {
     var attachmentID: UUID
     var messageID: UUID?
+    /// user for the user's images, assistant for those a response attached.
+    var messageRole: String?
     var messageDate: Date?
     var isCurrent: Bool
     var file: CodexSourceReference
@@ -171,7 +173,7 @@ struct CodexFileContext: Sendable {
                 let reference = CodexSourceReference(name: attachment.name, path: attachment.path, readPath: path,
                                                      sha256: attachment.sha256, byteCount: data.count)
                 manifest.append(CodexImageReference(attachmentID: attachment.id, messageID: message?.id,
-                    messageDate: message?.date, isCurrent: message == nil, file: reference))
+                    messageRole: message?.role, messageDate: message?.date, isCurrent: message == nil, file: reference))
                 if message == nil { currentImageReferences.append(reference) }
             }
             for attachment in currentImages { try stage(attachment, message: nil) }
