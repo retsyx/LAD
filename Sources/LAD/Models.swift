@@ -186,6 +186,9 @@ struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     /// asks, in the order the agent first staged them: at most
     /// `ProjectDemonstration.maximumPerResponse`, absent when none; never on commentary.
     var demonstrations: [ProjectDemonstration]? = nil
+    /// The library documents the agent added during the request, which the
+    /// response shows for the user to find in the library. Absent when none.
+    var libraryDocumentIDs: [UUID]? = nil
 
     var requestRevisionID: UUID? { originRevisionID ?? requestView?.revisionID }
 }
@@ -280,6 +283,8 @@ struct LADProject: Codable, Sendable {
     var recentPartColors: [PartColor]? = nil
     /// Materials defined for this design rather than LAD's material library.
     var projectMaterials: [PartMaterial]? = nil
+    /// Long-term documents kept with this design; absent when it has none.
+    var library: [ProjectLibraryItem]? = nil
     /// Tool and command activity belongs to this project and survives reopening.
     var taskAudits: [ProjectTaskAudit]? = nil
     /// Pending turns and the current unsent composer travel with this project.
@@ -297,7 +302,7 @@ struct LADProject: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case formatVersion, messages, revisions, selectedRevisionID, projectID, codexSettings, projectName
-        case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, taskAudits, queuedRequests
+        case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, library, taskAudits, queuedRequests
         case draftPrompt, draftAttachments, queuePaused, partsPaneFraction
     }
 }

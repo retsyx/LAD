@@ -65,6 +65,11 @@ final class CADAgentTools {
     /// first attached, each known by its title.
     private var attachedImages: [(title: String, image: SourceAttachment)] = []
     static let maximumImageTitleLength = 120
+    /// The live library of the task's design; its edits apply at once.
+    private let library: ProjectLibraryConnection?
+    /// The library documents lad_library_add added or replaced, in the order
+    /// first added.
+    private var addedLibraryDocuments: [UUID] = []
     /// Candidate previews kept per task besides the current design's.
     static let retainedCandidatePreviews = 4
     private var artifacts: [String: Artifact] = [:]
@@ -99,8 +104,10 @@ final class CADAgentTools {
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
-         permissionController: AgentPermissionController? = nil, permissionWindow: NSWindow? = nil) throws {
+         permissionController: AgentPermissionController? = nil, permissionWindow: NSWindow? = nil,
+         library: ProjectLibraryConnection? = nil) throws {
         workspace = try CADAgentWorkspace(directory: directory)
+        self.library = library
         self.python = python
         self.threads = threads
         self.current = current
@@ -380,6 +387,13 @@ final class CADAgentTools {
     /// The images a successful response saves, in the order first attached.
     func responseImages() -> [SourceAttachment] {
         cancelled ? [] : attachedImages.map(\.image)
+    }
+
+    /// The documents this task added to the library that are still there,
+    /// for a successful response to show.
+    func responseLibraryDocuments() -> [UUID] {
+        guard !cancelled, let current = try? library?.library() else { return [] }
+        return addedLibraryDocuments.filter { current.item($0)?.isFolder == false }
     }
 
     func cancel() {
@@ -798,6 +812,42 @@ final class CADAgentTools {
         case "lad_attach_image":
             try allowed(arguments, ["path", "title"])
             return try await attachImage(title: try imageTitle(arguments), path: try string("path", arguments))
+        case "lad_library":
+            try allowed(arguments, ["path"])
+            return try await libraryContents(at: try string("path", arguments))
+        case "lad_library_add":
+            try allowed(arguments, ["path", "libraryPath", "replace"])
+            return try await addLibraryDocument(from: try string("path", arguments, required: true)!,
+                                                to: try string("libraryPath", arguments, required: true)!,
+                                                replacing: try bool("replace", arguments) ?? false)
+        case "lad_library_create_folder":
+            try allowed(arguments, ["libraryPath"])
+            let path = try string("libraryPath", arguments, required: true)!
+            return try editLibrary { library in
+                let existed = try library.item(atPath: path)
+                _ = try library.folder(atPath: ProjectLibrary.pathComponents(path), creatingFor: .agent)
+                return ["path": path, "created": existed == nil]
+            }
+        case "lad_library_move":
+            try allowed(arguments, ["from", "to"])
+            let from = try string("from", arguments, required: true)!, to = try string("to", arguments, required: true)!
+            return try editLibrary { library in
+                guard let item = try library.item(atPath: from) else { throw LADError.message("The library has no item at “\(from)”.") }
+                let components = try ProjectLibrary.pathComponents(to)
+                let folder = try library.folder(atPath: Array(components.dropLast()), creatingFor: .agent)
+                try library.move(item.id, to: folder, named: components.last!)
+                return ["from": from, "path": library.path(of: item.id) ?? to]
+            }
+        case "lad_library_remove":
+            try allowed(arguments, ["libraryPath"])
+            let path = try string("libraryPath", arguments, required: true)!
+            return try editLibrary { library in
+                guard let item = try library.item(atPath: path) else { throw LADError.message("The library has no item at “\(path)”.") }
+                let removed = library.subtree(of: item.id)
+                let documents = library.items.filter { removed.contains($0.id) && !$0.isFolder }.count
+                library.remove([item.id])
+                return ["removed": path, "documentsRemoved": documents, "foldersRemoved": removed.count - documents]
+            }
         case "lad_check_motion":
             try allowed(arguments, ["artifactID", "joint", "from", "to", "steps", "pairs", "jointPositions"])
             let jointID = try string("joint", arguments, required: true)!
@@ -2049,6 +2099,89 @@ final class CADAgentTools {
         return try result(["title": title, "attached": true, "replaced": index != nil, "byteCount": image.byteCount,
                            "images": attachedImages.map(\.title),
                            "nextStep": "Attached to your response, in the order listed. A successful final response saves these images; an unsupported response saves none."])
+    }
+
+    // MARK: Library
+
+    private func currentLibrary() throws -> (connection: ProjectLibraryConnection, library: ProjectLibrary) {
+        guard let library else { throw LADError.message("The design's library is unavailable to this task.") }
+        return (library, try library.library())
+    }
+
+    /// Edits a copy of the live library and publishes it only when the edit
+    /// succeeds, so a failed call changes nothing.
+    private func editLibrary(_ edit: (inout ProjectLibrary) throws -> [String: Any]) throws -> CADAgentToolResult {
+        var (connection, library) = try currentLibrary()
+        let original = library
+        var metadata = try edit(&library)
+        if library != original { try connection.update(library) }
+        metadata["documentCount"] = library.documentCount
+        metadata["nextStep"] = "The change is in the design's library now, where the user sees it."
+        return try result(metadata)
+    }
+
+    private static let libraryDates: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private func libraryEntry(_ item: ProjectLibraryItem, in library: ProjectLibrary) -> [String: Any] {
+        var entry: [String: Any] = ["path": library.path(of: item.id) ?? item.name, "kind": item.isFolder ? "folder" : "document",
+                                    "addedAt": Self.libraryDates.string(from: item.addedAt), "addedBy": item.addedBy.rawValue]
+        if !item.isFolder { entry["byteCount"] = item.byteCount; entry["sha256"] = item.sha256 }
+        return entry
+    }
+
+    /// Lists the library, or one folder of it, depth first in name order. A
+    /// document's path copies that document into the workspace for reading.
+    private func libraryContents(at path: String?) async throws -> CADAgentToolResult {
+        let library = try currentLibrary().library
+        let item = try path.map { path in
+            guard let item = try library.item(atPath: path) else { throw LADError.message("The library has no item at “\(path)”.") }
+            return item
+        }
+        if let item, let data = item.data, let sha256 = item.sha256 {
+            let workspace = self.workspace, name = item.name
+            let staging = Task.detached(priority: .userInitiated) {
+                try workspace.write(data, path: "context/library/\(sha256)/\(name)")
+            }
+            let url = try await withTaskCancellationHandler(operation: { try await staging.value }, onCancel: { staging.cancel() })
+            try checkCancellation()
+            var entry = libraryEntry(item, in: library)
+            entry["readPath"] = url.path
+            return try result(entry)
+        }
+        let children = library.childrenByFolder()
+        var entries = [[String: Any]]()
+        func list(_ folderID: UUID?) {
+            for child in children[folderID] ?? [] {
+                entries.append(libraryEntry(child, in: library))
+                if child.isFolder { list(child.id) }
+            }
+        }
+        list(item?.id)
+        return try result(["items": entries, "documentCount": library.documentCount, "folderCount": library.folderCount,
+                           "nextStep": entries.isEmpty ? "" : "Pass a document's path to lad_library to copy it into the task workspace, then read the copy."])
+    }
+
+    private func addLibraryDocument(from path: String, to libraryPath: String, replacing: Bool) async throws -> CADAgentToolResult {
+        let components = try ProjectLibrary.pathComponents(libraryPath)
+        try ProjectLibraryPolicy.validateDocumentName(components.last!)
+        _ = try currentLibrary()
+        let workspace = self.workspace
+        let reading = Task.detached(priority: .userInitiated) {
+            try workspace.read(path, maximumBytes: ProjectLibrary.maximumDocumentBytes)
+        }
+        let data = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
+        try checkCancellation()
+        return try editLibrary { library in
+            let folder = try library.folder(atPath: Array(components.dropLast()), creatingFor: .agent)
+            let replaced = library.child(named: components.last!, in: folder) != nil
+            let id = try library.addDocument(named: components.last!, data: data, in: folder, by: .agent, replacing: replacing)
+            if !addedLibraryDocuments.contains(id) { addedLibraryDocuments.append(id) }
+            return ["path": library.path(of: id) ?? libraryPath, "replaced": replaced, "byteCount": data.count]
+        }
     }
 
     private func imageTitle(_ values: [String: Any]) throws -> String {

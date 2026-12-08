@@ -1,0 +1,380 @@
+import AppKit
+import CryptoKit
+import Darwin
+import XCTest
+@testable import LAD
+
+/// A design's library keeps long-term documents with it, never programs or
+/// scripts, and both the user and the agent arrange it.
+final class ProjectLibraryTests: XCTestCase {
+    private static let pdf = Data("%PDF-1.7\n1 0 obj << >> endobj\n%%EOF\n".utf8)
+    private static let machO = Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]) + Data(repeating: 0, count: 64)
+
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-library-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url); ProjectPackage.clearSessionCache() }
+        return url
+    }
+
+    // MARK: Policy
+
+    func testOnlyListedDocumentFormatsAreAccepted() throws {
+        for name in ["Datasheet.pdf", "Notes.md", "Process.TXT", "Tolerances.csv", "Spec.docx", "Budget.xlsx", "Review.pptx",
+                     "Photo.jpeg", "Drawing.png", "Bracket.step", "Model.STL", "Flat pattern.dxf", "Machining.mov", "Memory.json"] {
+            XCTAssertNoThrow(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name)
+        }
+        for name in ["install.sh", "build.py", "Run.command", "Helper.app", "Setup.pkg", "Image.dmg", "Profile.terminal",
+                     "Automate.workflow", "Do it.shortcut", "Script.scpt", "Library.dylib", "Tool.jar", "Macro.docm",
+                     "Sheet.xlsm", "Main.swift", "Program.c", "Setup.exe", "Link.webloc", "Device.mobileconfig"] {
+            XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name) { error in
+                XCTAssertTrue(error.localizedDescription.contains("can't hold programs or scripts"), "\(name): \(error.localizedDescription)")
+            }
+        }
+        // Formats that can carry scripts or macros, archives and unknown
+        // types are not documents the library holds.
+        for name in ["Page.html", "Diagram.svg", "Archive.zip", "Legacy.doc", "Settings.plist", "Notes", "Board.kicad_pcb"] {
+            XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name) { error in
+                XCTAssertTrue(error.localizedDescription.contains("It holds documents such as"), "\(name): \(error.localizedDescription)")
+            }
+        }
+        XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: "Empty.md", data: Data()))
+    }
+
+    func testProgramsAndScriptsAreRefusedByContentWhateverTheirName() {
+        var windows = Data("MZ".utf8) + Data(repeating: 0, count: 0x3A)
+        windows += Data([0x40, 0, 0, 0]) + Data("PE\0\0".utf8) + Data(repeating: 0, count: 16)
+        let programs: [(Data, String)] = [
+            (Self.machO, "a compiled program"),
+            (Data([0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]), "a compiled program"),
+            (Data([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0]), "a compiled program"),
+            (windows, "a compiled program"),
+            (Data([0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0]), "a WebAssembly program"),
+            (Data("!<arch>\nlibrary".utf8), "a compiled library"),
+            (Data("#!/bin/sh\nrm -rf ~\n".utf8), "a script")
+        ]
+        for (data, kind) in programs {
+            XCTAssertEqual(ProjectLibraryPolicy.programContent(data), kind)
+            XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: "Notes.txt", data: data)) { error in
+                XCTAssertTrue(error.localizedDescription.contains(kind), error.localizedDescription)
+            }
+        }
+        // Text that only starts like a Windows program, and code in a note.
+        XCTAssertNil(ProjectLibraryPolicy.programContent(Data("MZ-80 restoration notes".utf8) + Data(repeating: 32, count: 80)))
+        XCTAssertNil(ProjectLibraryPolicy.programContent(Data("# Wiring\n\n```sh\n#!/bin/sh\n```\n".utf8)))
+    }
+
+    func testNamesAreValidAndUniqueInAFolderRegardlessOfCase() throws {
+        for name in ["", " Notes.md", "Notes.md ", ".hidden.md", "a/b.md", "a:b.md", "Line\nbreak.md"] {
+            XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocumentName(name), name)
+        }
+        var library = ProjectLibrary()
+        let folder = try library.addFolder(named: "Datasheets", in: nil, by: .user)
+        try library.addDocument(named: "Motor.pdf", data: Self.pdf, in: folder, by: .user)
+        XCTAssertThrowsError(try library.addDocument(named: "MOTOR.pdf", data: Self.pdf, in: folder, by: .agent))
+        XCTAssertThrowsError(try library.addFolder(named: "datasheets", in: nil, by: .agent))
+        // The same name can be in another folder.
+        XCTAssertNoThrow(try library.addDocument(named: "Motor.pdf", data: Self.pdf, in: nil, by: .agent))
+        XCTAssertEqual(library.availableName("Motor.pdf", in: folder), "Motor 2.pdf")
+        XCTAssertEqual(library.availableName("Datasheets", in: nil), "Datasheets 2")
+    }
+
+    // MARK: Editing
+
+    func testEditingKeepsAValidTree() throws {
+        var library = ProjectLibrary()
+        let process = try library.folder(atPath: ["Process", "Sheet metal"], creatingFor: .agent)
+        let notes = try library.addDocument(named: "Notes.md", data: Data("Bend radius 1 t".utf8), in: process, by: .agent)
+        XCTAssertEqual(library.path(of: notes), "Process/Sheet metal/Notes.md")
+        XCTAssertEqual(try library.item(atPath: "process/SHEET METAL/notes.md")?.id, notes)
+        XCTAssertNil(try library.item(atPath: "Process/Sheet metal/Notes.md/More"), "A document has no contents.")
+
+        // Replacing keeps the document's identity.
+        XCTAssertThrowsError(try library.addDocument(named: "Notes.md", data: Self.pdf, in: process, by: .user))
+        let replaced = try library.addDocument(named: "Notes.md", data: Data("Bend radius 2 t".utf8), in: process, by: .user, replacing: true)
+        XCTAssertEqual(replaced, notes)
+        XCTAssertEqual(library.item(notes)?.data, Data("Bend radius 2 t".utf8))
+        XCTAssertEqual(library.item(notes)?.addedBy, .user)
+        XCTAssertEqual(library.item(notes)?.sha256, SHA256.hexDigest(Data("Bend radius 2 t".utf8)))
+
+        // Renaming checks the document's new name.
+        XCTAssertThrowsError(try library.rename(notes, to: "Notes.sh"))
+        try library.rename(notes, to: "notes.MD")
+        XCTAssertEqual(library.path(of: notes), "Process/Sheet metal/notes.MD")
+
+        // A folder moves with its contents, never into itself.
+        let processID = try XCTUnwrap(try library.item(atPath: "Process")?.id)
+        XCTAssertThrowsError(try library.move([processID], to: process))
+        let archive = try library.addFolder(named: "Archive", in: nil, by: .user)
+        try library.move([processID, notes], to: archive)
+        XCTAssertEqual(library.path(of: notes), "Archive/Process/Sheet metal/notes.MD",
+                       "An item inside a moved folder stays in it.")
+        try library.move(notes, to: nil, named: "Bending.md")
+        XCTAssertEqual(library.path(of: notes), "Bending.md")
+
+        library.remove([archive])
+        XCTAssertEqual(library.items.map(\.id), [notes], "Removing a folder removes everything in it.")
+        XCTAssertNoThrow(try ProjectLibrary(validating: library.items))
+    }
+
+    func testFoldersNestOnlyToTheLimit() throws {
+        var library = ProjectLibrary()
+        let names = (1...ProjectLibrary.maximumDepth).map { "Level \($0)" }
+        let deepest = try library.folder(atPath: names, creatingFor: .user)
+        XCTAssertNoThrow(try library.addDocument(named: "Deep.md", data: Self.pdf, in: deepest, by: .user))
+        XCTAssertThrowsError(try library.addFolder(named: "Too deep", in: deepest, by: .user))
+        let other = try library.addFolder(named: "Other", in: nil, by: .user)
+        XCTAssertThrowsError(try library.move([other], to: deepest))
+    }
+
+    func testValidatingRefusesWhatALibraryCannotHold() throws {
+        let folder = ProjectLibraryItem(name: "Folder", addedBy: .user)
+        func document(_ name: String, _ data: Data, in parent: UUID? = nil) -> ProjectLibraryItem {
+            ProjectLibraryItem(parentID: parent, name: name, addedBy: .agent, data: data, sha256: SHA256.hexDigest(data))
+        }
+        XCTAssertNoThrow(try ProjectLibrary(validating: [folder, document("A.pdf", Self.pdf, in: folder.id)]))
+        XCTAssertThrowsError(try ProjectLibrary(validating: [document("A.pdf", Self.pdf, in: UUID())]), "A missing folder")
+        let file = document("A.pdf", Self.pdf)
+        XCTAssertThrowsError(try ProjectLibrary(validating: [file, document("B.pdf", Self.pdf, in: file.id)]), "A document as a folder")
+        var loop = ProjectLibraryItem(name: "Loop", addedBy: .user)
+        loop.parentID = loop.id
+        XCTAssertThrowsError(try ProjectLibrary(validating: [loop]), "A folder inside itself")
+        XCTAssertThrowsError(try ProjectLibrary(validating: [folder, folder]), "Duplicate items")
+        XCTAssertThrowsError(try ProjectLibrary(validating: [document("A.pdf", Self.pdf), document("a.PDF", Self.pdf)]))
+        XCTAssertThrowsError(try ProjectLibrary(validating: [document("Run.command", Self.pdf)]))
+        XCTAssertThrowsError(try ProjectLibrary(validating: [document("Datasheet.pdf", Self.machO)]))
+    }
+
+    // MARK: Saving
+
+    private func library() throws -> ProjectLibrary {
+        var library = ProjectLibrary()
+        let datasheets = try library.addFolder(named: "Datasheets", in: nil, by: .user)
+        try library.addDocument(named: "Motor.pdf", data: Self.pdf, in: datasheets, by: .user)
+        try library.addDocument(named: "Memory.md", data: Data("The user prefers M3 hardware.\n".utf8), in: nil, by: .agent)
+        try library.addFolder(named: "Empty", in: nil, by: .agent)
+        return library
+    }
+
+    private func project(_ library: ProjectLibrary) -> LADProject {
+        let revision = ProjectRevision(model: .bracket, parts: [PartNode(id: "body", name: "Body", solidIndices: [0])])
+        return LADProject(messages: [ChatMessage(role: "user", content: "Create a bracket")], revisions: [revision],
+                          selectedRevisionID: revision.id, projectID: UUID(), library: library.items)
+    }
+
+    func testTheLibrarySavesWithTheDesignAndStaysWithSaveNew() throws {
+        let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
+        let library = try library()
+        var design = project(library)
+        try ProjectStore.write(design, to: url)
+        ProjectPackage.clearSessionCache()
+        let restored = try ProjectStore.read(from: url)
+        XCTAssertEqual(restored.library, library.items)
+        XCTAssertEqual(restored.library?.compactMap(\.data), library.items.compactMap(\.data))
+        XCTAssertEqual(try ProjectArchive.split(restored).metadata, try ProjectArchive.split(design).metadata)
+
+        // Renaming and moving a document keeps its stored bytes.
+        var edited = library
+        let motor = try XCTUnwrap(try edited.item(atPath: "Datasheets/Motor.pdf")?.id)
+        try edited.move(motor, to: nil, named: "Stepper motor.pdf")
+        design.library = edited.items
+        var metrics = ProjectPackage.WriteMetrics()
+        try ProjectPackage.write(design, to: url, didFinish: { metrics = $0 })
+        XCTAssertEqual(metrics.compressedAssets, 0)
+        XCTAssertEqual(try ProjectStore.read(from: url).library, edited.items)
+
+        // Removing the last copy of a document removes its asset.
+        edited.remove([motor])
+        design.library = edited.items
+        try ProjectStore.write(design, to: url)
+        let asset = url.appendingPathComponent("assets/sha256/\(SHA256.hexDigest(Self.pdf).prefix(2))/\(SHA256.hexDigest(Self.pdf))")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: asset.path))
+
+        XCTAssertEqual(try SaveNewProject.snapshot(from: design).library, edited.items,
+                       "The library belongs to the design, so a new design from it keeps it.")
+    }
+
+    func testOpeningRefusesADesignWhoseLibraryHoldsAProgram() throws {
+        let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
+        try ProjectStore.write(project(try library()), to: url)
+        ProjectPackage.clearSessionCache()
+        // Someone renames a saved document so it would run when opened.
+        let manifestURL = url.appendingPathComponent("project.json")
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        var items = try XCTUnwrap(manifest["library"] as? [[String: Any]])
+        let index = try XCTUnwrap(items.firstIndex { $0["name"] as? String == "Memory.md" })
+        items[index]["name"] = "Memory.command"
+        manifest["library"] = items
+        try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys]).write(to: manifestURL)
+        XCTAssertThrowsError(try ProjectStore.read(from: url)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("can't hold programs or scripts"), error.localizedDescription)
+        }
+    }
+
+    // MARK: The user's files
+
+    @MainActor
+    func testAddingFilesKeepsTheirFoldersAndRefusesProgramsAndScripts() async throws {
+        let root = try temporaryDirectory()
+        let source = root.appendingPathComponent("Datasheets", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: source.appendingPathComponent("Motors"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: source.appendingPathComponent("Empty"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: source.appendingPathComponent("Helper.app/Contents"), withIntermediateDirectories: true)
+        try Self.pdf.write(to: source.appendingPathComponent("Controller.pdf"))
+        try Data("Torque 0.4 Nm".utf8).write(to: source.appendingPathComponent("Motors/Stepper.md"))
+        try Data("#!/bin/sh\necho hi\n".utf8).write(to: source.appendingPathComponent("install.sh"))
+        try Self.machO.write(to: source.appendingPathComponent("Manual.pdf"))
+        try Data().write(to: source.appendingPathComponent(".DS_Store"))
+        try manager.createSymbolicLink(at: source.appendingPathComponent("Shortcut.pdf"),
+                                       withDestinationURL: source.appendingPathComponent("Controller.pdf"))
+        let note = root.appendingPathComponent("Note.txt")
+        try Data("Anodize black".utf8).write(to: note)
+
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        let refusals = await state.addLibraryFiles([source, note], to: nil)
+        XCTAssertEqual(Set(state.library.items.compactMap { state.library.path(of: $0.id) }),
+                       ["Datasheets", "Datasheets/Controller.pdf", "Datasheets/Empty", "Datasheets/Motors",
+                        "Datasheets/Motors/Stepper.md", "Note.txt"])
+        XCTAssertTrue(state.library.items.allSatisfy { $0.addedBy == .user })
+        XCTAssertEqual(refusals.count, 4, refusals.joined(separator: "\n"))
+        XCTAssertTrue(refusals.contains { $0.contains("Helper.app") && $0.contains("programs or scripts") })
+        XCTAssertTrue(refusals.contains { $0.contains("install.sh") && $0.contains("programs or scripts") })
+        XCTAssertTrue(refusals.contains { $0.contains("Manual.pdf") && $0.contains("a compiled program") })
+        XCTAssertTrue(refusals.contains { $0.contains("Shortcut.pdf") && $0.contains("alias or link") })
+
+        // The same file again changes nothing; another with its name is kept beside it.
+        let datasheets = try XCTUnwrap(try state.library.item(atPath: "Datasheets")?.id)
+        let again = await state.addLibraryFiles([source.appendingPathComponent("Controller.pdf")], to: datasheets)
+        XCTAssertTrue(again.isEmpty)
+        XCTAssertEqual(state.library.children(of: datasheets).count, 3)
+        try Data("%PDF-1.7 revised".utf8).write(to: root.appendingPathComponent("Controller.pdf"))
+        _ = await state.addLibraryFiles([root.appendingPathComponent("Controller.pdf")], to: datasheets)
+        XCTAssertEqual(Set(state.library.children(of: datasheets).map(\.name)), ["Controller.pdf", "Controller 2.pdf", "Empty", "Motors"])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testADocumentOpensFromAReadOnlyCopyMarkedAsReceived() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        let file = root.appendingPathComponent("Datasheet.pdf")
+        try Self.pdf.write(to: file)
+        _ = await state.addLibraryFiles([file], to: nil)
+        var opened = [URL]()
+        state.openLibraryFile = { opened.append($0); return true }
+        let id = try XCTUnwrap(state.library.items.first?.id)
+        try await state.openLibraryDocument(id)
+        try await state.openLibraryDocument(id)
+        XCTAssertEqual(opened.count, 2)
+        XCTAssertEqual(opened[0], opened[1], "Opening again shows the same copy.")
+        let copy = try XCTUnwrap(opened.first)
+        XCTAssertEqual(copy.lastPathComponent, "Datasheet.pdf")
+        XCTAssertTrue(copy.path.hasPrefix(ProjectLibraryOpening.root.path))
+        XCTAssertEqual(try Data(contentsOf: copy), Self.pdf)
+        let permissions = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: copy.path)[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(permissions.intValue, 0o444, "The copy is read-only and never executable.")
+        XCTAssertGreaterThan(getxattr(copy.path, "com.apple.quarantine", nil, 0, 0, 0), 0, "The copy is marked as received.")
+
+        state.openLibraryFile = { _ in false }
+        do {
+            try await state.openLibraryDocument(id)
+            XCTFail("A document no app opens reports it.")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("No app"), error.localizedDescription) }
+        await state.prepareToQuit()
+    }
+
+    func testAProgramIsNeverStagedForOpening() {
+        XCTAssertThrowsError(try ProjectLibraryOpening.stagedCopy(name: "Datasheet.pdf", data: Self.machO,
+                                                                 sha256: SHA256.hexDigest(Self.machO)))
+        XCTAssertThrowsError(try ProjectLibraryOpening.stagedCopy(name: "Run.command", data: Self.pdf,
+                                                                 sha256: SHA256.hexDigest(Self.pdf)))
+        XCTAssertThrowsError(try ProjectLibraryOpening.stagedCopy(name: "Datasheet.pdf", data: Self.pdf, sha256: "../escape"))
+    }
+
+    // MARK: The pane
+
+    @MainActor
+    func testThePaneListsTheLibraryAndOpensTheSelectedDocument() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        let folder = root.appendingPathComponent("Datasheets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Self.pdf.write(to: folder.appendingPathComponent("Motor.pdf"))
+        try Data("Notes".utf8).write(to: root.appendingPathComponent("Notes.md"))
+        _ = await state.addLibraryFiles([folder, root.appendingPathComponent("Notes.md")], to: nil)
+        var opened = [URL]()
+        state.openLibraryFile = { opened.append($0); return true }
+
+        let controller = ProjectLibraryPanelController()
+        controller.toggle(state: state, owner: nil)
+        defer { controller.close() }
+        let panel = try XCTUnwrap(controller.panel)
+        XCTAssertEqual(panel.title, "Library")
+        var outline: ProjectLibraryOutlineView?
+        let deadline = ContinuousClock.now + .seconds(5)
+        while outline == nil, ContinuousClock.now < deadline {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            outline = Self.outline(in: panel.contentView)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let view = try XCTUnwrap(outline)
+        XCTAssertEqual(view.numberOfRows, 2, "The top level lists the folder and the note.")
+        view.expandItem(view.item(atRow: 0))
+        XCTAssertEqual(view.numberOfRows, 3)
+        view.selectRowIndexes([1], byExtendingSelection: false)
+        let open = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil, characters: "o", charactersIgnoringModifiers: "o",
+            isARepeat: false, keyCode: 31))
+        view.keyDown(with: open)
+        while opened.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(opened.map(\.lastPathComponent), ["Motor.pdf"])
+
+        // The pane follows library changes, keeping the folder open.
+        let motor = try XCTUnwrap(try state.library.item(atPath: "Datasheets/Motor.pdf")?.id)
+        try state.renameLibraryItem(motor, to: "Stepper.pdf")
+        while (view.item(atRow: 1) as? ProjectLibraryOutline.Coordinator.Node).flatMap({ state.library.item($0.id)?.name }) != "Stepper.pdf",
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(view.numberOfRows, 3)
+
+        // A response's document button reveals it, opening its folder.
+        view.collapseItem(view.item(atRow: 0))
+        view.deselectAll(nil)
+        controller.hide()
+        controller.reveal(motor, state: state, owner: nil)
+        XCTAssertTrue(controller.isVisible)
+        var revealed: [UUID] = []
+        while revealed != [motor], ContinuousClock.now < deadline {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let shown = Self.outline(in: panel.contentView)
+            revealed = shown.map { outline in
+                outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node)?.id }
+            } ?? []
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(revealed, [motor])
+        await state.prepareToQuit()
+    }
+
+    func testOnlyAResponseShowsLibraryDocuments() throws {
+        let response = ChatMessage(role: "assistant", content: "Noted.", phase: "response", libraryDocumentIDs: [UUID()])
+        XCTAssertNoThrow(try ProjectStore.validate(LADProject(messages: [response], revisions: [], selectedRevisionID: nil)))
+        for message in [ChatMessage(role: "user", content: "Hi", libraryDocumentIDs: [UUID()]),
+                        ChatMessage(role: "assistant", content: "Working", phase: "commentary", libraryDocumentIDs: [UUID()]),
+                        ChatMessage(role: "assistant", content: "Noted.", phase: "response", libraryDocumentIDs: [])] {
+            XCTAssertThrowsError(try ProjectStore.validate(LADProject(messages: [message], revisions: [], selectedRevisionID: nil)))
+        }
+    }
+
+    private static func outline(in view: NSView?) -> ProjectLibraryOutlineView? {
+        guard let view else { return nil }
+        if let outline = view as? ProjectLibraryOutlineView { return outline }
+        for subview in view.subviews { if let outline = outline(in: subview) { return outline } }
+        return nil
+    }
+}

@@ -29,24 +29,52 @@ final class ProjectActivityWindowAnchorView: NSView {
     }
 }
 
-/// Activity stays outside the document layout. It is created only after an
-/// explicit toggle, belongs to one workspace window, and never restores visible.
+/// Tool Activity stays outside the document layout.
 @MainActor
-final class ProjectActivityPanelController: NSObject, ObservableObject, NSWindowDelegate {
+final class ProjectActivityPanelController: ProjectPanelController {
+    init() { super.init(title: "Tool Activity", size: NSSize(width: 720, height: 560), minimumSize: NSSize(width: 480, height: 320)) }
+
+    override func content(state: AppState) -> AnyView { AnyView(ProjectActivityView(state: state)) }
+}
+
+/// A design window's nonmodal pane. It is created only after an explicit
+/// toggle, belongs to one workspace window, and never restores visible.
+@MainActor
+class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var isVisible = false
     private(set) var panel: NSPanel?
     private weak var owner: NSWindow?
+    private let title: String
+    private let size: NSSize
+    private let minimumSize: NSSize
+
+    init(title: String, size: NSSize, minimumSize: NSSize) {
+        self.title = title
+        self.size = size
+        self.minimumSize = minimumSize
+    }
 
     var hasPanel: Bool { panel != nil }
 
+    /// The pane's content for a design.
+    func content(state: AppState) -> AnyView { AnyView(EmptyView()) }
+
     func toggle(state: AppState, owner window: NSWindow?) {
-        if isVisible { hide(); return }
+        if isVisible { hide() } else { show(state: state, owner: window) }
+    }
+
+    /// Shows the pane, or brings it to the front when it is showing.
+    func show(state: AppState, owner window: NSWindow?) {
+        if isVisible, let panel {
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
         if panel == nil {
-            let panel = ProjectActivityPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 560),
-                                             styleMask: [.titled, .closable, .resizable],
-                                             backing: .buffered, defer: false)
-            panel.title = "Tool Activity"
-            panel.contentMinSize = NSSize(width: 480, height: 320)
+            let panel = ProjectUtilityPanel(contentRect: NSRect(origin: .zero, size: size),
+                                            styleMask: [.titled, .closable, .resizable],
+                                            backing: .buffered, defer: false)
+            panel.title = title
+            panel.contentMinSize = minimumSize
             panel.isReleasedWhenClosed = false
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = true
@@ -58,7 +86,7 @@ final class ProjectActivityPanelController: NSObject, ObservableObject, NSWindow
             self.panel = panel
         }
         guard let panel else { return }
-        let host = NSHostingView(rootView: ProjectActivityView(state: state)
+        let host = NSHostingView(rootView: content(state: state)
             .preferredColorScheme(.dark))
         // AppKit owns this user-resizable panel's frame. Intrinsic SwiftUI
         // sizing must not renegotiate its bounds during title-bar dragging or
@@ -72,7 +100,7 @@ final class ProjectActivityPanelController: NSObject, ObservableObject, NSWindow
         // limits even with empty sizingOptions. Keep that bridge one level down.
         container.addSubview(host)
         panel.contentView = container
-        panel.contentMinSize = NSSize(width: 480, height: 320)
+        panel.contentMinSize = minimumSize
         detachOwner()
         owner = window
         if let window {
@@ -139,7 +167,7 @@ final class ProjectActivityPanelController: NSObject, ObservableObject, NSWindow
     }
 }
 
-private final class ProjectActivityPanel: NSPanel {
+private final class ProjectUtilityPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }

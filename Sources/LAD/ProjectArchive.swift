@@ -43,6 +43,7 @@ enum ProjectArchive {
         let taskAudits = try project.taskAudits?.map { try ArchivedTaskAudit($0, writer: &writer) }
         let queuedRequests = try project.queuedRequests?.map { try ArchivedQueuedRequest($0, writer: &writer) }
         let draftAttachments = try project.draftAttachments?.map { try ArchivedAttachment($0, writer: &writer) }
+        let library = try project.library?.map { try ArchivedLibraryItem($0, writer: &writer) }
         let archive = Document(formatVersion: formatVersion, messages: messages,
                                revisions: revisions, selectedRevisionID: project.selectedRevisionID,
                                projectID: project.projectID, codexSettings: project.codexSettings,
@@ -51,7 +52,7 @@ enum ProjectArchive {
                                projectionMode: project.projectionMode, displayMode: project.displayMode,
                                partsPaneFraction: project.partsPaneFraction,
                                recentPartColors: project.recentPartColors, projectMaterials: project.projectMaterials,
-                               taskAudits: taskAudits,
+                               library: library, taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
                                draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: writer.assets)
         return archive
@@ -74,6 +75,7 @@ enum ProjectArchive {
         guard archive.messages.count <= 10_000, archive.revisions.count <= 1_000,
               (archive.queuedRequests?.count ?? 0) <= 10_000,
               (archive.draftAttachments?.count ?? 0) <= SourceImport.maximumAttachmentCount,
+              (archive.library?.count ?? 0) <= ProjectLibrary.maximumItems,
               archive.revisions.allSatisfy({ ($0.recipe.inputAssets?.count ?? 0) <= 256 }) else {
             throw invalid("Design contains too many revisions or messages.")
         }
@@ -92,6 +94,7 @@ enum ProjectArchive {
         let taskAudits = try archive.taskAudits?.map { try $0.restored(reader: &reader) }
         let queuedRequests = try archive.queuedRequests?.map { try $0.restored(reader: &reader) }
         let draftAttachments = try archive.draftAttachments?.map { try $0.restored(reader: &reader) }
+        let library = try archive.library?.map { try $0.restored(reader: &reader) }
         guard reader.usedAssets.count == archive.assets.count else {
             throw invalid("The design contains an unreferenced file asset.")
         }
@@ -104,7 +107,7 @@ enum ProjectArchive {
                           printVersionView: archive.printVersionView, printLayoutView: archive.printLayoutView,
                           projectionMode: archive.projectionMode,
                           displayMode: archive.displayMode, recentPartColors: archive.recentPartColors,
-                          projectMaterials: archive.projectMaterials, taskAudits: taskAudits, queuedRequests: queuedRequests,
+                          projectMaterials: archive.projectMaterials, library: library, taskAudits: taskAudits, queuedRequests: queuedRequests,
                           draftPrompt: archive.draftPrompt, draftAttachments: draftAttachments,
                           queuePaused: archive.queuePaused, partsPaneFraction: archive.partsPaneFraction ?? 0.75)
     }
@@ -125,6 +128,7 @@ enum ProjectArchive {
         var partsPaneFraction: Double?
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
+        var library: [ArchivedLibraryItem]?
         var taskAudits: [ArchivedTaskAudit]?
         var queuedRequests: [ArchivedQueuedRequest]?
         var draftPrompt: String?
@@ -359,6 +363,7 @@ enum ProjectArchive {
         var requestView: ProjectRequestView?
         var originRevisionID: UUID?
         var demonstrations: [ProjectDemonstration]?
+        var libraryDocumentIDs: [UUID]?
 
         /// Unchanged attachments keep their stored assets without hashing them again.
         init(_ message: ChatMessage, reusing old: (message: ChatMessage, record: ArchivedMessage)? = nil,
@@ -373,6 +378,7 @@ enum ProjectArchive {
             requestView = message.requestView
             originRevisionID = message.originRevisionID
             demonstrations = message.demonstrations
+            libraryDocumentIDs = message.libraryDocumentIDs
         }
 
         var assetKeys: [String] { attachments?.map(\.contentAsset) ?? [] }
@@ -380,7 +386,8 @@ enum ProjectArchive {
         func restored(reader: inout AssetReader) throws -> ChatMessage {
             let sources = try attachments?.map { try $0.restored(reader: &reader) }
             return ChatMessage(id: id, role: role, content: content, date: date, attachments: sources, phase: phase, requestView: requestView,
-                               originRevisionID: originRevisionID, demonstrations: demonstrations)
+                               originRevisionID: originRevisionID, demonstrations: demonstrations,
+                               libraryDocumentIDs: libraryDocumentIDs)
         }
     }
 
@@ -428,6 +435,37 @@ enum ProjectArchive {
             }
             let content = try reader.text(contentAsset, role: .attachment)
             return SourceAttachment(id: id, name: name, path: path, content: content, sha256: sha256)
+        }
+    }
+
+    /// A library folder or document. A document's bytes are an asset.
+    struct ArchivedLibraryItem: Codable, Equatable {
+        var id: UUID
+        var parentID: UUID?
+        var name: String
+        var addedAt: Date
+        var addedBy: ProjectLibraryContributor
+        /// A document's asset; absent for a folder.
+        var contentAsset: String?
+
+        /// A document with unchanged bytes keeps its stored asset without
+        /// hashing them again, also when it is renamed or moved.
+        init(_ item: ProjectLibraryItem, reusing old: (item: ProjectLibraryItem, record: ArchivedLibraryItem)? = nil,
+             writer: inout AssetWriter) throws {
+            id = item.id; parentID = item.parentID; name = item.name; addedAt = item.addedAt; addedBy = item.addedBy
+            if let old, let asset = old.record.contentAsset, old.item.sha256 == asset, item.sha256 == asset, item.data != nil {
+                contentAsset = asset
+            } else if let data = item.data {
+                contentAsset = try writer.store(data, role: .library)
+                guard contentAsset == item.sha256 else { throw invalid("A library document failed its integrity check.") }
+            }
+        }
+
+        var assetKeys: [String] { contentAsset.map { [$0] } ?? [] }
+
+        func restored(reader: inout AssetReader) throws -> ProjectLibraryItem {
+            ProjectLibraryItem(id: id, parentID: parentID, name: name, addedAt: addedAt, addedBy: addedBy,
+                               data: try contentAsset.map { try reader.data($0, role: .library) }, sha256: contentAsset)
         }
     }
 
@@ -597,7 +635,7 @@ enum ProjectArchive {
     }
 
     enum AssetRole: Equatable {
-        case attachment, image, script, step, input, activity, activityFile, activityImage
+        case attachment, image, script, step, input, activity, activityFile, activityImage, library
 
         var maximumBytes: Int {
             switch self {
@@ -609,6 +647,7 @@ enum ProjectArchive {
             case .activity: return ProjectStore.maximumActivityTextBytes
             case .activityFile: return ProjectActivityFile.maximumBytes
             case .activityImage: return ProjectActivityEvent.maximumImageBytes
+            case .library: return ProjectLibrary.maximumDocumentBytes
             }
         }
     }

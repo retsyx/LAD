@@ -101,6 +101,12 @@ final class AppState {
     private(set) var partColorPreview: PartColorChoice?
     /// Materials defined for this design rather than LAD's material library.
     private(set) var projectMaterials: [PartMaterial] = []
+    /// Long-term documents kept with this design, which the user and the
+    /// agent arrange.
+    private(set) var library = ProjectLibrary()
+    /// Hands a library document's staged copy to the app the system opens it
+    /// with. Tests observe it instead.
+    @ObservationIgnored var openLibraryFile: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
     private(set) var partsPaneFraction = 0.75
     var error: String?
     var displayMode: ViewportDisplayMode = .edges {
@@ -887,6 +893,7 @@ final class AppState {
         projectName = nil
         recentPartColors = []
         projectMaterials = []
+        library = ProjectLibrary()
         partsPaneFraction = 0.75
         showGrid = true
         printVersionView = false
@@ -1397,7 +1404,8 @@ final class AppState {
                         self.setSteeringAvailable(available)
                     }
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                   onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
+                   onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
+                   library: libraryConnection())
                 // Take the single-use validated geometry before any early exit,
                 // so the service never retains it past this request.
                 var validatedPreview: PreviewMesh?, validatedPrintPreview: PreviewMesh?
@@ -1418,7 +1426,8 @@ final class AppState {
                     addProjectMaterials(codex.partMaterialPatch.definitions)
                     finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
                                                                                              revisionID: sourceRevisionID, model: previous),
-                                               images: codex.responseImages)
+                                               images: codex.responseImages,
+                                               libraryDocuments: codex.responseLibraryDocuments)
                     return
                 }
                 activity = "Building solid geometry…"
@@ -1481,7 +1490,8 @@ final class AppState {
                             self.setSteeringAvailable(available)
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                       onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
+                       onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
+                       library: libraryConnection())
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
                     }
@@ -1498,7 +1508,8 @@ final class AppState {
                         addProjectMaterials(codex.partMaterialPatch.definitions)
                         finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
                                                                                                  revisionID: sourceRevisionID, model: previous),
-                                                   images: codex.responseImages)
+                                                   images: codex.responseImages,
+                                                   libraryDocuments: codex.responseLibraryDocuments)
                         return
                     }
                     activity = "Validating the repaired geometry…"
@@ -1537,7 +1548,8 @@ final class AppState {
                            colorChanges: codex.partColorChanges,
                            startedColors: previousColors, materials: codex.partMaterialPatch,
                            previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
-                           demonstrations: codex.demonstrations, images: codex.responseImages)
+                           demonstrations: codex.demonstrations, images: codex.responseImages,
+                           libraryDocuments: codex.responseLibraryDocuments)
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -1574,7 +1586,7 @@ final class AppState {
     }
 
     private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = [],
-                                            images: [SourceAttachment] = []) {
+                                            images: [SourceAttachment] = [], libraryDocuments: [UUID] = []) {
         // A question or explanation completes the turn without replacing the
         // design. Keep pending work paused so the next composer submission can
         // answer this response before unrelated queued refinements continue.
@@ -1583,7 +1595,8 @@ final class AppState {
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
         messages.append(ChatMessage(role: "assistant", content: response, attachments: images.isEmpty ? nil : images,
-                                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations))
+                                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations,
+                                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
@@ -1591,9 +1604,10 @@ final class AppState {
     private func commit(_ spec: ModelSpec, preview: PreviewMesh, previousLayout: PartLayout? = nil, previouslyHidden: Set<String> = [], userMessageID: UUID, previousColors: [String: PartColor] = [:], colorChanges: [CADPartColorChange] = [], startedColors: [String: PartColor] = [:],
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
                         startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = [],
-                        images: [SourceAttachment] = []) throws {
+                        images: [SourceAttachment] = [], libraryDocuments: [UUID] = []) throws {
         var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.",
-                                   attachments: images.isEmpty ? nil : images, phase: "final_answer")
+                                   attachments: images.isEmpty ? nil : images, phase: "final_answer",
+                                   libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
         let revisionID = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
             previouslyHidden: previouslyHidden, previousColors: previousColors, colorChanges: colorChanges,
             startedColors: startedColors, materialChanges: materials.changes, previousMaterials: previousMaterials,
@@ -2983,6 +2997,95 @@ final class AppState {
                                library: PartMaterialLibrary.shared.materials)
     }
 
+    // MARK: Library
+
+    /// Adds the user's files to a library folder, and folders with the files
+    /// in them, keeping their arrangement. A name already in use gets a
+    /// number, as Finder keeps both items. Returns why any file was refused.
+    func addLibraryFiles(_ urls: [URL], to folderID: UUID?) async -> [String] {
+        let session = projectSessionID
+        let reading = await Task.detached(priority: .userInitiated) { ProjectLibraryImport.read(urls) }.value
+        guard projectSessionID == session else { return [] }
+        if let folderID, library.item(folderID)?.isFolder != true { return ["That library folder no longer exists."] }
+        var edited = library, refusals = reading.refusals
+        let date = Date()
+        for folder in reading.folders {
+            do { _ = try edited.folder(atPath: folder, in: folderID, creatingFor: .user, at: date) }
+            catch { refusals.append(error.localizedDescription) }
+        }
+        for document in reading.documents {
+            do {
+                let parent = try edited.folder(atPath: document.folders, in: folderID, creatingFor: .user, at: date)
+                if let existing = edited.child(named: document.name, in: parent), existing.sha256 == document.sha256 { continue }
+                try edited.addDocument(named: edited.availableName(document.name, in: parent), data: document.data,
+                                       in: parent, by: .user, at: date)
+            } catch { refusals.append(error.localizedDescription) }
+        }
+        if edited != library { setLibrary(edited) }
+        return refusals
+    }
+
+    @discardableResult
+    func createLibraryFolder(named name: String, in folderID: UUID?) throws -> UUID {
+        var edited = library
+        let id = try edited.addFolder(named: name, in: folderID, by: .user)
+        setLibrary(edited)
+        return id
+    }
+
+    func renameLibraryItem(_ id: UUID, to name: String) throws {
+        var edited = library
+        try edited.rename(id, to: name)
+        if edited != library { setLibrary(edited) }
+    }
+
+    func moveLibraryItems(_ ids: [UUID], to folderID: UUID?) throws {
+        var edited = library
+        try edited.move(ids, to: folderID)
+        if edited != library { setLibrary(edited) }
+    }
+
+    func removeLibraryItems(_ ids: Set<UUID>) {
+        var edited = library
+        edited.remove(ids)
+        if edited != library { setLibrary(edited) }
+    }
+
+    /// Opens a document with the app the system opens its kind of file with,
+    /// from a read-only copy. Programs and scripts are never opened.
+    func openLibraryDocument(_ id: UUID) async throws {
+        guard let document = library.item(id), let data = document.data, let sha256 = document.sha256 else { return }
+        let name = document.name
+        let url = try await Task.detached(priority: .userInitiated) {
+            try ProjectLibraryOpening.stagedCopy(name: name, data: data, sha256: sha256)
+        }.value
+        guard openLibraryFile(url) else { throw LADError.message("No app on this Mac opens “\(name)”.") }
+    }
+
+    /// The live library an agent task reads and edits, as long as this
+    /// design stays open.
+    func libraryConnection() -> ProjectLibraryConnection {
+        let session = projectSessionID
+        func open(_ state: AppState?) throws -> AppState {
+            guard let state, state.projectSessionID == session, state.projectReady, !state.preserveUnreadableSession else {
+                throw LADError.message("The design this task belongs to is no longer open.")
+            }
+            return state
+        }
+        return ProjectLibraryConnection(
+            library: { [weak self] in try open(self).library },
+            update: { [weak self] edited in try open(self).setLibrary(edited) })
+    }
+
+    /// Library contents are worth keeping even before a design's first
+    /// request, so a change starts saving.
+    private func setLibrary(_ edited: ProjectLibrary) {
+        library = edited
+        guard projectReady, !preserveUnreadableSession else { return }
+        projectSavingEnabled = true
+        autosave()
+    }
+
     /// Apply only a successful turn's staged display edits to its captured
     /// source revision. Navigating history must not redirect those edits.
     func applyAgentPartColorChanges(_ changes: [CADPartColorChange], to sourceRevisionID: UUID?,
@@ -3700,6 +3803,8 @@ final class AppState {
         projectName = project.projectName
         recentPartColors = project.recentPartColors ?? []
         projectMaterials = project.projectMaterials ?? []
+        // Reading the design validated its library.
+        library = ProjectLibrary(validated: project.library ?? [])
         partsPaneFraction = project.partsPaneFraction
         projectActivity.restore(project.taskAudits ?? [])
         showGrid = project.showGrid ?? true
@@ -4040,6 +4145,7 @@ final class AppState {
                    projectionMode: projectionMode, displayMode: displayMode,
                    recentPartColors: recentPartColors.isEmpty ? nil : recentPartColors,
                    projectMaterials: projectMaterials.isEmpty ? nil : projectMaterials,
+                   library: library.isEmpty ? nil : library.items,
                    taskAudits: taskAudits.isEmpty ? nil : taskAudits,
                    queuedRequests: queuedRequests.isEmpty ? nil : queuedRequests,
                    draftPrompt: draftPrompt.isEmpty ? nil : draftPrompt,

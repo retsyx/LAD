@@ -1646,6 +1646,162 @@
     }
   },
   {
+    "name": "lad_library",
+    "description": "List the design's library: the long-term documents kept with the design, such as datasheets, process specifications, notes and your memories of the design, arranged in folders. Returns each folder and document depth first in name order, with its library path, size, when it was added and whether the user or an agent added it. With path naming a folder, lists only that folder's contents. With path naming a document, copies the document into the task workspace and returns its readPath to read.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "Optional library path of a folder or document, its folder names and name separated by \"/\", such as \"Datasheets/Stepper motor.pdf\"."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "read",
+      "nativeOnly": true
+    }
+  },
+  {
+    "name": "lad_library_add",
+    "description": "Add a document from the task workspace to the design's library. The library is strictly for long-term information that is important to the design, cannot be expressed in the design itself and should be kept with it, such as datasheets, process specifications, notes and your memories of the design. Never add scripts, programs, CAD programs, plans, progress reports, logs or scratch work. Scripts and source code may appear only as snippets inside a Markdown or PDF document. LAD accepts PDF, text, Markdown, RTF, CSV, TSV, JSON, YAML and TOML files, Word, Excel and PowerPoint (docx, xlsx, pptx), Pages, Numbers and Keynote documents, images, audio, video and STEP, STL, OBJ, 3MF, IGES and DXF files, and refuses programs, scripts and other files. Missing folders in libraryPath are created. With replace true, replaces the document already at libraryPath, such as notes you keep up to date. The change takes effect at once and the user sees it in the library. A successful response shows the documents you added during the request, for the user to find in the library.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "The document file in the task workspace."
+        },
+        "libraryPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "Where the document goes in the library: folder names and the document's name with its extension, separated by \"/\", such as \"Datasheets/Stepper motor.pdf\" or \"Notes.md\"."
+        },
+        "replace": {
+          "type": "boolean",
+          "description": "Replace the document already at libraryPath. Defaults to false, which refuses to replace it."
+        }
+      },
+      "required": [
+        "path",
+        "libraryPath"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "nativeOnly": true
+    }
+  },
+  {
+    "name": "lad_library_create_folder",
+    "description": "Create a folder in the design's library, with any missing folders above it. Creating a folder that exists changes nothing. The change takes effect at once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "libraryPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "The folder's library path: folder names separated by \"/\", such as \"Process/Sheet metal\"."
+        }
+      },
+      "required": [
+        "libraryPath"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "nativeOnly": true
+    }
+  },
+  {
+    "name": "lad_library_move",
+    "description": "Move or rename a document or folder of the design's library. A folder moves with everything in it. Missing folders in the new path are created. The change takes effect at once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "The item's current library path."
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "The item's new library path, ending in its name, such as \"Datasheets/Motors/Stepper motor.pdf\"."
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "nativeOnly": true
+    }
+  },
+  {
+    "name": "lad_library_remove",
+    "description": "Remove a document, or a folder with everything in it, from the design's library. The change takes effect at once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "libraryPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "The library path of the document or folder to remove."
+        }
+      },
+      "required": [
+        "libraryPath"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    },
+    "host": {
+      "capability": "build",
+      "nativeOnly": true
+    }
+  },
+  {
     "name": "lad_check_motion",
     "description": "Sweep one independent movable joint of an artifact's assembly through evenly spaced positions, solving each pose with the design's joints, closed loops and couplings, and report exact OpenCascade minimum clearance between pairs of physical parts at every reachable pose. A zero distance includes the common volume, separating surface contact from interference. Returns per-pair minimum clearance with closest points and closestFeatures (the vertex, edge or face each lies on, with its owning part ID), contact and interference positions, the interferenceFeatures (faces of each part bounding the largest overlap) and where it occurs, unreachable positions and the coordinates of every joint that moves. Never changes the artifact, the live design or its pose.",
     "inputSchema": {

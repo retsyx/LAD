@@ -67,6 +67,8 @@ final class CodexService {
     private(set) var demonstrations: [ProjectDemonstration] = []
     /// The images a successful response saves, staged like demonstrations.
     private(set) var responseImages: [SourceAttachment] = []
+    /// The library documents the agent added, which a successful response shows.
+    private(set) var responseLibraryDocuments: [UUID] = []
 
     /// Hands the final request's validated geometry to its caller once. The
     /// service keeps no geometry after that handoff; callers take it as soon
@@ -107,11 +109,12 @@ final class CodexService {
         requestView: ProjectRequestView? = nil, requestViewModel: ModelSpec? = nil,
         revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
         permissionController: AgentPermissionController? = nil,
-        onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in }
+        onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
+        library: ProjectLibraryConnection? = nil
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
-        demonstrations = []; responseImages = []
+        demonstrations = []; responseImages = []; responseLibraryDocuments = []
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -150,7 +153,8 @@ final class CodexService {
                     viewport: viewport, requestViews: history.compactMap(\.requestView) + (requestView.map { [$0] } ?? []),
                     hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
-                    partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController)
+                    partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController,
+                    library: library)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
                 if self.conversation === conversation { discard(conversation) }
@@ -169,6 +173,10 @@ final class CodexService {
                                                         instructions: instructions, resumeSessionID: resumeID)
             }
 
+            let libraryContents = try library.map { connection in
+                let current = try connection.library()
+                return ProjectLibrarySummary(documents: current.documentCount, folders: current.folderCount)
+            }
             let request = try await Task.detached(priority: .userInitiated) {
                 try SourceImport.validateAttachments(attachments.filter(\.isImage))
                 let contextLayout = partLayout.map { layout in
@@ -181,7 +189,7 @@ final class CodexService {
                     revisionModels: revisionModels)
                 return (text: try Self.makeRequest(prompt: prompt, current: current, history: history, files: files,
                                                    workspace: directory, python: taskRuntime, versions: versions, vendor: vendor,
-                                                   resuming: resumeID != nil),
+                                                   resuming: resumeID != nil, library: libraryContents),
                         images: files.currentImagePaths)
             }.value
 
@@ -251,6 +259,7 @@ final class CodexService {
                         partMaterialPatch = bridge.tools.partMaterialPatch(for: nil)
                         demonstrations = bridge.tools.demonstrations(for: nil)
                         responseImages = bridge.tools.responseImages()
+                        responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
                     }
                     return .response(message)
                 }
@@ -291,6 +300,7 @@ final class CodexService {
                 partMaterialPatch = bridge.tools.partMaterialPatch(for: specification)
                 demonstrations = bridge.tools.demonstrations(for: specification)
                 responseImages = bridge.tools.responseImages()
+                responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
                 return .ready(specification)
             } catch let error as CodexError {
                 throw error
@@ -342,6 +352,12 @@ final class CodexService {
         conversation = nil
     }
 
+    /// The size of a design's library, for a request.
+    struct ProjectLibrarySummary: Sendable {
+        var documents: Int
+        var folders: Int
+    }
+
     /// LAD's design instructions travel as the agent's system or developer
     /// instructions, not in this request. The saved conversation is a staged
     /// file the agent reads as needed. A resumed conversation already holds the
@@ -349,7 +365,8 @@ final class CodexService {
     /// since the agent's last turn is part of the request itself.
     nonisolated private static func makeRequest(prompt: String, current: ModelSpec?, history: [ChatMessage], files: CodexFileContext,
                                                 workspace: URL, python: String, versions: ProjectVersionContext,
-                                                vendor: AgentVendor = .codex, resuming: Bool = false) throws -> String {
+                                                vendor: AgentVendor = .codex, resuming: Bool = false,
+                                                library: ProjectLibrarySummary? = nil) throws -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var request = ""
         if resuming {
@@ -364,6 +381,12 @@ final class CodexService {
         request += "VERSION HISTORY: \(versions.versions.count) saved versions are available through lad_versions and lad_version."
         if let id = versions.selectedRevisionID { request += " The selected design version ID is \(id.uuidString)." }
         request += " These tools read a snapshot of this design's history for this task. Use them when the user refers to an older version, vN history position, or custom version name. Lookup leaves the current design and viewport unchanged and returns local program/input file references, never embedded source.\n\n"
+        if let library {
+            let documents = library.documents == 1 ? "1 document" : "\(library.documents) documents"
+            let folders = library.folders == 1 ? "1 folder" : "\(library.folders) folders"
+            request += "DESIGN LIBRARY: " + (library.documents + library.folders == 0 ? "empty." : "\(documents) and \(folders).")
+            request += " The library keeps long-term documents with this design. lad_library lists it and copies a document into the task workspace for reading; use it as LAD's instructions describe.\n\n"
+        }
         if let current, let modelPath = files.currentModelPath {
             request += "CURRENT MODEL FILE:\n" + String(decoding: try encoder.encode(modelPath), as: UTF8.self) + "\n\n"
             request += "Read this local JSON file before refining the current design. It contains the complete current CAD program. Its contents are not embedded in this prompt.\n\n"
@@ -544,6 +567,7 @@ final class CodexService {
         partMaterialPatch = CADPartMaterialPatch()
         demonstrations = []
         responseImages = []
+        responseLibraryDocuments = []
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

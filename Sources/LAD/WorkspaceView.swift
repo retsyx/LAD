@@ -84,6 +84,7 @@ struct WorkspaceView: View {
     @State private var isProgramExpanded = false
     @State private var previewImageAttachment: SourceAttachment?
     @StateObject private var activityPanel = ProjectActivityPanelController()
+    @StateObject private var libraryPanel = ProjectLibraryPanelController()
     @StateObject private var viewportReference = WorkspaceViewportReference()
     @StateObject private var sectionControl = ViewportSectionControl()
     @State private var conversationSearch: ConversationSearchController
@@ -101,7 +102,8 @@ struct WorkspaceView: View {
                 partsPanel.frame(minWidth: 180, idealWidth: 230, maxWidth: 340, maxHeight: .infinity)
                 WorkspaceViewer(state: state, viewportReference: viewportReference, sectionControl: sectionControl)
                     .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
-                WorkspaceConversation(state: state, activityPanel: activityPanel, viewportReference: viewportReference,
+                WorkspaceConversation(state: state, activityPanel: activityPanel, libraryPanel: libraryPanel,
+                                      viewportReference: viewportReference,
                                       search: conversationSearch,
                                       promptFocused: $promptFocused, previewImageAttachment: $previewImageAttachment)
                     .frame(minWidth: 340, idealWidth: 390, maxWidth: 520, maxHeight: .infinity)
@@ -123,13 +125,14 @@ struct WorkspaceView: View {
             isProgramExpanded = false
             previewImageAttachment = nil
             activityPanel.close()
+            libraryPanel.close()
             conversationSearch.hide()
         }
         .onChange(of: state.selectedRevisionID) { _, _ in sectionControl.isEnabled = state.returnsToSectionView }
         .onChange(of: state.printLayoutView) { _, enabled in
             if enabled { sectionControl.isEnabled = false }
         }
-        .onDisappear { activityPanel.close() }
+        .onDisappear { activityPanel.close(); libraryPanel.close() }
         .onChange(of: state.canRenameProject) { _, allowed in
             if !allowed { cancelProjectRename() }
         }
@@ -435,6 +438,7 @@ private struct WorkspaceViewer: View {
 private struct WorkspaceConversation: View {
     let state: AppState
     @ObservedObject var activityPanel: ProjectActivityPanelController
+    @ObservedObject var libraryPanel: ProjectLibraryPanelController
     @ObservedObject var viewportReference: WorkspaceViewportReference
     let search: ConversationSearchController
     @Binding var promptFocused: Bool
@@ -452,6 +456,12 @@ private struct WorkspaceConversation: View {
                 }
                 .buttonStyle(.plain).help(search.isVisible ? "Hide search" : "Search conversation (⌘F)")
                 .accessibilityLabel("Search Conversation").accessibilityValue(search.isVisible ? "Shown" : "Hidden")
+                Button { libraryPanel.toggle(state: state, owner: viewportReference.window ?? viewportReference.view?.window) } label: {
+                    Image(systemName: "books.vertical")
+                        .foregroundStyle(libraryPanel.isVisible ? Palette.accent : Palette.muted)
+                }
+                .buttonStyle(.plain).help(libraryPanel.isVisible ? "Hide library" : "Show library")
+                .accessibilityLabel("Library").accessibilityValue(libraryPanel.isVisible ? "Shown" : "Hidden")
                 Button { activityPanel.toggle(state: state, owner: viewportReference.window ?? viewportReference.view?.window) } label: {
                     Image(systemName: "list.bullet.rectangle")
                         .foregroundStyle(activityPanel.isVisible ? Palette.accent : Palette.muted)
@@ -460,7 +470,10 @@ private struct WorkspaceConversation: View {
                 .accessibilityLabel("Tool Activity").accessibilityValue(activityPanel.isVisible ? "Shown" : "Hidden")
             }.padding(.horizontal, 20).padding(.vertical, 19)
             Rectangle().fill(Palette.line).frame(height: 1)
-            WorkspaceMessageList(state: state, search: search, onPreview: { previewImageAttachment = $0 })
+            WorkspaceMessageList(state: state, search: search, onPreview: { previewImageAttachment = $0 },
+                                 onRevealLibraryDocument: { id in
+                libraryPanel.reveal(id, state: state, owner: viewportReference.window ?? viewportReference.view?.window)
+            })
             if let error = state.error { errorPanel(error) }
             if !state.queuedRequests.isEmpty {
                 ProjectRequestQueueView(state: state).padding(.horizontal, 16).padding(.top, 6)
@@ -495,6 +508,7 @@ private struct WorkspaceMessageList: View {
     let state: AppState
     let search: ConversationSearchController
     let onPreview: (SourceAttachment) -> Void
+    let onRevealLibraryDocument: (UUID) -> Void
     @State private var textWidth = ConversationTextWidth()
     @State private var texts = ConversationTextCache()
     /// Version navigation keeps its request in place instead of following
@@ -642,6 +656,9 @@ private struct WorkspaceMessageList: View {
             }
             if message.role == "assistant", let demonstrations = message.demonstrations, !demonstrations.isEmpty {
                 ProjectDemonstrationResponseControls(state: state, messageID: message.id, demonstrations: demonstrations)
+            }
+            if message.role == "assistant", let documents = message.libraryDocumentIDs, !documents.isEmpty {
+                ProjectLibraryResponseDocuments(library: state.library, ids: documents, onReveal: onRevealLibraryDocument)
             }
         }
         .padding(message.role == "user" ? Self.userMessagePadding : 0)

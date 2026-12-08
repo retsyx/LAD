@@ -15,6 +15,7 @@ You must have your own Codex or Claude (or equivalent) subscription. LAD does no
 - Simple design viewer for inspecting and measuring proposed designs.
 - Moving assemblies - drag parts to test design motion, or use precision inputs to select positions.
 - Attach reference images to the chat for the agent to use in modeling.
+- Keep datasheets, process specifications, notes and the agent's memories with each design in its library.
 - Reference external files (STL, STEP, KiCad, etc.) to guide the agent in modeling.
 - 3D printing views and STEP export: optional print-only features such as sacrificial bridges, and supports and parts oriented and laid out for printing.
 

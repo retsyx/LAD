@@ -105,6 +105,10 @@ enum ProjectStore {
             do { try PartMaterialState.validateDesignMaterials(materials) }
             catch { throw invalid("The saved design materials are invalid.") }
         }
+        if let library = project.library, validatedPrevious == nil || library != validatedPrevious?.library {
+            do { _ = try ProjectLibrary(validating: library) }
+            catch { throw invalid("The design's library is invalid. \(error.localizedDescription)") }
+        }
         guard project.revisions.count <= 1_000, project.messages.count <= 10_000 else {
             throw invalid("Design contains too many revisions or messages.")
         }
@@ -127,6 +131,12 @@ enum ProjectStore {
                 try view.validate()
                 guard message.originRevisionID.map({ $0 == view.revisionID }) ?? true else {
                     throw invalid("A request's view belongs to another version.")
+                }
+            }
+            if let documents = message.libraryDocumentIDs {
+                guard message.role == "assistant", ["response", "final_answer"].contains(message.phase),
+                      (1...ProjectLibrary.maximumItems).contains(documents.count), Set(documents).count == documents.count else {
+                    throw invalid("Chat history contains invalid library document references.")
                 }
             }
             if message.originRevisionID != nil, message.role != "user" {

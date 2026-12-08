@@ -321,7 +321,9 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertTrue(native.host.nativeOnly)
         XCTAssertTrue(native.host.returnsImage)
         XCTAssertNil(try AgentToolCatalog.external()["lad_demonstrate"])
-        XCTAssertEqual(try AgentToolCatalog.native().tools.filter(\.host.nativeOnly).map(\.name), ["lad_demonstrate", "lad_attach_image"])
+        XCTAssertEqual(try AgentToolCatalog.native().tools.filter(\.host.nativeOnly).map(\.name),
+                       ["lad_demonstrate", "lad_attach_image", "lad_library", "lad_library_add", "lad_library_create_folder",
+                        "lad_library_move", "lad_library_remove"])
         for name in ["lad_render", "lad_pick"] {
             let native = try XCTUnwrap(try AgentToolCatalog.native()[name])
             let external = try XCTUnwrap(try AgentToolCatalog.external()[name])

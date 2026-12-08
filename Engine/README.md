@@ -332,14 +332,16 @@ serves requests through private descriptor-confined filesystem IPC. Its tools
 are `lad_runtime`, `lad_request_permission`, `lad_versions`, `lad_version`, `lad_build`, `lad_inspect`,
 `lad_get_part_colors`, `lad_set_part_colors`, `lad_get_part_materials`,
 `lad_set_part_materials`, `lad_measure`, `lad_validate`,
-`lad_render`, `lad_pick`, `lad_demonstrate`, `lad_attach_image`, `lad_check_motion`, `lad_screenshot`, `lad_export_step` and `lad_import`.
+`lad_render`, `lad_pick`, `lad_demonstrate`, `lad_attach_image`, `lad_library`, `lad_library_add`,
+`lad_library_create_folder`, `lad_library_move`, `lad_library_remove`, `lad_check_motion`, `lad_screenshot`,
+`lad_export_step` and `lad_import`.
 
 `agent-tools.json` is the canonical CAD tool schema catalog shared by this
 adapter and LAD's native external-agent interface. Each tool's `host` object
 tells the native app how to authorize, route and audit its calls: the external
 capability it requires, image results, permission prompts, recorded source
 files, original-reference arguments and assigned export paths; `nativeOnly`
-keeps tools such as `lad_demonstrate` and `lad_attach_image` out of the external interface, and
+keeps tools such as `lad_demonstrate`, `lad_attach_image` and the library tools out of the external interface, and
 `nativeOnlyArguments` keeps arguments such as `lad_render`'s staged
 `demonstration` step out of its schema there. Agents
 never see it. When enabled in Settings,

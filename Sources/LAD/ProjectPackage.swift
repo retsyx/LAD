@@ -120,6 +120,7 @@ enum ProjectPackage {
         var partsPaneFraction: Double?
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
+        var library: [ProjectArchive.ArchivedLibraryItem]?
         var queuedRequests: [ProjectArchive.ArchivedQueuedRequest]?
         var draftPrompt: String?
         var draftAttachments: [ProjectArchive.ArchivedAttachment]?
@@ -442,11 +443,13 @@ enum ProjectPackage {
         save.prepare(previous: previous)
         let queue = try save.queue(portable.queuedRequests)
         let draftAttachments = try save.draftAttachments(portable.draftAttachments)
+        let library = try save.library(portable.library)
         let revisions: Reference, conversation: Reference, activity: Reference, catalog: Reference
         let assets: [String: Data]
         if let previous, save.current, !historyChanged,
            sameQueuedAttachments(portable.queuedRequests, previous.project.queuedRequests),
-           portable.draftAttachments == previous.project.draftAttachments, let previousCatalog = previous.manifest.catalog {
+           portable.draftAttachments == previous.project.draftAttachments, portable.library == previous.project.library,
+           let previousCatalog = previous.manifest.catalog {
             // Unchanged history and attachments keep every section and payload.
             save.sections = previous.sections
             save.files = previous.files
@@ -460,7 +463,7 @@ enum ProjectPackage {
             revisions = try save.revisions(portable.revisions)
             conversation = try save.conversation(portable.messages)
             activity = try save.activity(portable.taskAudits)
-            assets = try save.assets(queue: queue, draftAttachments: draftAttachments)
+            assets = try save.assets(queue: queue, draftAttachments: draftAttachments, library: library)
             catalog = try save.catalog(assets)
         }
         save.endPhase("sections")
@@ -476,7 +479,7 @@ enum ProjectPackage {
                                 printVersionView: portable.printVersionView, printLayoutView: portable.printLayoutView,
                                 projectionMode: portable.projectionMode, displayMode: portable.displayMode,
                                 partsPaneFraction: portable.partsPaneFraction, recentPartColors: portable.recentPartColors,
-                                projectMaterials: portable.projectMaterials, queuedRequests: queue, draftPrompt: portable.draftPrompt, draftAttachments: draftAttachments,
+                                projectMaterials: portable.projectMaterials, library: library, queuedRequests: queue, draftPrompt: portable.draftPrompt, draftAttachments: draftAttachments,
                                 queuePaused: portable.queuePaused, revisions: revisions, conversation: conversation,
                                 activity: activity, catalog: catalog, thumbnail: savedThumbnail?.reference,
                                 thumbnailIdentity: savedThumbnail == nil ? nil : identity)
@@ -634,6 +637,16 @@ enum ProjectPackage {
             return try attachments?.map { try ProjectArchive.ArchivedAttachment($0, writer: &writer) }
         }
 
+        func library(_ items: [ProjectLibraryItem]?) throws -> [ProjectArchive.ArchivedLibraryItem]? {
+            if let previous, items == previous.project.library { return previous.manifest.library }
+            let oldItems = Dictionary((previous?.project.library ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let oldRecords = Dictionary((previous?.manifest.library ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return try items?.map { item in
+                let old = oldItems[item.id].flatMap { old in oldRecords[item.id].map { (old, $0) } }
+                return try ProjectArchive.ArchivedLibraryItem(item, reusing: old, writer: &writer)
+            }
+        }
+
         func revisions(_ revisions: [ProjectRevision]) throws -> Reference {
             if let previous, current, sameRevisions(revisions, previous.project.revisions) {
                 sections.revisions = old.revisions
@@ -747,10 +760,12 @@ enum ProjectPackage {
         /// The exact payloads the new sections and inline state refer to, from
         /// the previous commit or newly stored bytes.
         func assets(queue: [ProjectArchive.ArchivedQueuedRequest]?,
-                    draftAttachments: [ProjectArchive.ArchivedAttachment]?) throws -> [String: Data] {
+                    draftAttachments: [ProjectArchive.ArchivedAttachment]?,
+                    library: [ProjectArchive.ArchivedLibraryItem]?) throws -> [String: Data] {
             var required = sections.assetKeys
             for request in queue ?? [] { required.formUnion(request.assetKeys) }
             for attachment in draftAttachments ?? [] { required.insert(attachment.contentAsset) }
+            for item in library ?? [] { required.formUnion(item.assetKeys) }
             var assets = [String: Data](), total = 0
             for key in required {
                 guard let bytes = writer.assets[key] ?? previous?.assets[key] else {
@@ -977,7 +992,7 @@ enum ProjectPackage {
             projectionMode: manifest.projectionMode,
             displayMode: manifest.displayMode, partsPaneFraction: manifest.partsPaneFraction,
             recentPartColors: manifest.recentPartColors, projectMaterials: manifest.projectMaterials,
-            taskAudits: tasks.isEmpty ? nil : tasks,
+            library: manifest.library, taskAudits: tasks.isEmpty ? nil : tasks,
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
             draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: assets)
         var project = try ProjectArchive.restore(document, verifiedAssets: true)

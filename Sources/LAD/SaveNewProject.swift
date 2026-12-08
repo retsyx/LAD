@@ -34,7 +34,7 @@ enum SaveNewProject {
                           printVersionView: original.printVersionView, printLayoutView: original.printLayoutView,
                           projectionMode: original.projectionMode, displayMode: original.displayMode,
                           recentPartColors: original.recentPartColors, projectMaterials: original.projectMaterials,
-                          partsPaneFraction: original.partsPaneFraction,
+                          library: original.library, partsPaneFraction: original.partsPaneFraction,
                           thumbnailData: revision.id == original.selectedRevisionID ? original.thumbnailData : nil)
     }
 }

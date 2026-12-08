@@ -11,7 +11,9 @@ final class AgentToolCatalogTests: XCTestCase {
         XCTAssertEqual(capabilities[.capture], ["lad_screenshot"])
         XCTAssertEqual(capabilities[.export], ["lad_export_step", "lad_mesh_export_step"])
         XCTAssertEqual(capabilities[.build], Set(["lad_attach_image", "lad_build", "lad_demonstrate", "lad_import",
-                                                  "lad_request_permission", "lad_set_part_colors", "lad_set_part_materials"])
+                                                  "lad_library_add", "lad_library_create_folder", "lad_library_move",
+                                                  "lad_library_remove", "lad_request_permission", "lad_set_part_colors",
+                                                  "lad_set_part_materials"])
             .union(mesh).subtracting(["lad_mesh_export_step"]))
         XCTAssertNil(capabilities[.commit], "Only the external transport commits candidates.")
         XCTAssertNil(capabilities[.manageProjects])
