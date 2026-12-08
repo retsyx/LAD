@@ -34,14 +34,14 @@ final class CopyButtonLazyTests: XCTestCase {
         XCTAssertEqual(evaluations, 0, "Native layout and movement must not assemble activity transcripts.")
 
         currentText = String(repeating: "Current complete CAD tool output λ\n", count: 5_000) + "final line"
-        XCTAssertTrue(button.writeText(to: pasteboard))
+        XCTAssertTrue(button.write(to: pasteboard))
         XCTAssertEqual(evaluations, 1, "One explicit copy must evaluate the provider exactly once.")
         XCTAssertEqual(pasteboard.string(forType: .string), currentText, "Copy must preserve the complete latest transcript.")
         host.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         XCTAssertEqual(evaluations, 1, "Subsequent layout must not reformat the transcript.")
         currentText = "Updated after the first copy"
-        XCTAssertTrue(button.writeText(to: pasteboard))
+        XCTAssertTrue(button.write(to: pasteboard))
         XCTAssertEqual(evaluations, 2)
         XCTAssertEqual(pasteboard.string(forType: .string), currentText, "Each explicit copy must read the current value.")
     }

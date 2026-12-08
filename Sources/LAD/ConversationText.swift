@@ -97,6 +97,8 @@ final class ConversationTextView: NSTextView {
     /// A text view does not own the text system it is given.
     private var ownedStorage: NSTextStorage?
     private var shown: NSAttributedString?
+    /// An agent's text, which copies as markdown and formatting.
+    private var hasMarkdown = false
     private var highlighted: (ranges: [NSRange], current: NSRange?) = ([], nil)
     /// Sizes measured for proposed widths since the text last changed. SwiftUI
     /// asks about several widths before placing the text at one of them.
@@ -139,6 +141,7 @@ final class ConversationTextView: NSTextView {
     func show(_ text: NSAttributedString) {
         guard text !== shown else { return }
         shown = text
+        hasMarkdown = ConversationCopy.hasMarkdown(text)
         fitted = []
         measuring = nil
         highlighted = ([], nil)
@@ -181,6 +184,38 @@ final class ConversationTextView: NSTextView {
         if container.size.width != width {
             container.size = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         }
+    }
+
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { ConversationCopy.types(markdown: hasMarkdown) }
+
+    override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+        selectionCopy.map { $0.write(to: pboard, types: types) } ?? false
+    }
+
+    override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        selectionCopy.map { $0.write(to: pboard, types: [type], declare: false) } ?? false
+    }
+
+    private var selectionCopy: ConversationCopy? {
+        guard let storage = textStorage else { return nil }
+        let ranges = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
+        return ranges.isEmpty ? nil : ConversationCopy(selection: ranges, in: storage)
+    }
+
+    /// Read-only text has nothing to check or substitute.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let menu = super.menu(for: event) else { return nil }
+        let hidden: Set<String> = ["showGuessPanel:", "orderFrontSubstitutionsPanel:"]
+        for item in menu.items where item.submenu?.items.contains(where: { $0.action.map { hidden.contains(NSStringFromSelector($0)) } ?? false }) == true {
+            menu.removeItem(item)
+        }
+        // Leave no separator at either end or beside another.
+        var previousSeparator = true
+        for item in menu.items {
+            if item.isSeparatorItem, previousSeparator { menu.removeItem(item) } else { previousSeparator = item.isSeparatorItem }
+        }
+        if let last = menu.items.last, last.isSeparatorItem { menu.removeItem(last) }
+        return menu
     }
 
     /// One message shows a selection at a time, as with SwiftUI text.

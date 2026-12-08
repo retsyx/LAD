@@ -6,8 +6,9 @@ final class ConversationMarkdownTests: XCTestCase {
     func testTextWithoutMarkdownShowsExactlyAsWritten() {
         for content in ["Plain reply.", "First line\nsecond line\n\nAfter a blank line\n\n\nAfter two blank lines",
                         "\nAfter a leading blank line", "Ends with a line break\n", "Unicode — émoji 🙂 and 中文 at 12.5 mm × 3"] {
-            let formatted = ConversationMarkdown.format(content)
+            let formatted = NSMutableAttributedString(attributedString: ConversationMarkdown.format(content))
             XCTAssertEqual(formatted.string, content)
+            formatted.removeAttribute(.markdownOrigin, range: NSRange(location: 0, length: formatted.length))
             XCTAssertTrue(formatted.isEqual(to: ConversationText.plain(content)),
                           "\(content.debugDescription) must look exactly like plain text.")
         }

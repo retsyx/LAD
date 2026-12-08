@@ -99,6 +99,58 @@ final class ConversationMessageTextTests: XCTestCase {
     }
 
     @MainActor
+    func testContextMenuLeavesOutSpellingAndSubstitutions() throws {
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A context menu needs a window.") }
+        let view = ConversationTextView()
+        view.show(ConversationText.plain("A reply to look up."))
+        view.setFrameSize(view.size(fitting: 300))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(view)
+        defer { window.close() }
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: view.convert(NSPoint(x: 5, y: 5), to: nil),
+                                                     modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                     eventNumber: 0, clickCount: 1, pressure: 1))
+        let menu = try XCTUnwrap(view.menu(for: event))
+        func actions(_ menu: NSMenu) -> [String] {
+            menu.items.flatMap { item in (item.action.map { [NSStringFromSelector($0)] } ?? []) + (item.submenu.map(actions) ?? []) }
+        }
+        let all = actions(menu)
+        XCTAssertTrue(all.contains("copy:"))
+        for hidden in ["showGuessPanel:", "toggleContinuousSpellChecking:", "orderFrontSubstitutionsPanel:", "toggleAutomaticQuoteSubstitution:"] {
+            XCTAssertFalse(all.contains(hidden), hidden)
+        }
+        XCTAssertFalse(menu.items.first?.isSeparatorItem ?? true)
+        XCTAssertFalse(menu.items.last?.isSeparatorItem ?? true)
+        XCTAssertFalse(zip(menu.items, menu.items.dropFirst()).contains { $0.isSeparatorItem && $1.isSeparatorItem })
+    }
+
+    @MainActor
+    func testCopyingSelectedTextCopiesItsMarkdown() throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("LAD-selection-copy-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let reply = ConversationTextView()
+        reply.show(ConversationMarkdown.format("Use **two** holes.\n\n- Fillet the edges"))
+        XCTAssertEqual(reply.writablePasteboardTypes, [.string, ConversationCopy.markdownType, .rtf, .html])
+        reply.setSelectedRange((reply.string as NSString).range(of: "two holes"))
+        XCTAssertTrue(reply.writeSelection(to: pasteboard, types: reply.writablePasteboardTypes))
+        XCTAssertEqual(pasteboard.string(forType: .string), "**two** holes")
+        XCTAssertEqual(pasteboard.string(forType: ConversationCopy.markdownType), "**two** holes")
+        XCTAssertNotNil(pasteboard.data(forType: .rtf))
+        reply.setSelectedRange((reply.string as NSString).range(of: "Fillet the edges"))
+        XCTAssertTrue(reply.writeSelection(to: pasteboard, types: reply.writablePasteboardTypes))
+        XCTAssertEqual(pasteboard.string(forType: .string), "- Fillet the edges")
+
+        let request = ConversationTextView()
+        request.show(ConversationText.plain("Make it **thicker**"))
+        XCTAssertEqual(request.writablePasteboardTypes, [.string])
+        request.setSelectedRange(NSRange(location: 8, length: 11))
+        XCTAssertTrue(request.writeSelection(to: pasteboard, types: request.writablePasteboardTypes))
+        XCTAssertEqual(pasteboard.string(forType: .string), "**thicker**")
+        XCTAssertNil(pasteboard.data(forType: .rtf), "Requests copy as plain text.")
+    }
+
+    @MainActor
     func testScrollingOverAMessageScrollsTheConversation() async throws {
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("Scrolling needs a window server.") }
         let messages = (0..<30).map { ConversationText.plain("Message \($0): the enclosure keeps its wall thickness and fillet radius.") }

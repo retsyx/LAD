@@ -3,35 +3,41 @@ import SwiftUI
 
 @MainActor
 struct CopyButton: View {
-    private let textProvider: @MainActor () -> String
+    private let writer: @MainActor (NSPasteboard) -> Bool
     var label: String
     @State private var copied = false
     @State private var resetTask: Task<Void, Never>?
 
     init(text: String, label: String = "Copy") {
-        self.textProvider = { text }
-        self.label = label
+        self.init(label: label) { text }
     }
 
     /// Large transcripts are assembled only for an explicit copy action, so
     /// measuring or moving the enclosing window never formats the whole log.
     init(label: String = "Copy", textProvider: @escaping @MainActor () -> String) {
-        self.textProvider = textProvider
+        self.init(label: label, write: { pasteboard in
+            let text = textProvider()
+            pasteboard.clearContents()
+            return pasteboard.setString(text, forType: .string)
+        })
+    }
+
+    /// Copies what `write` puts on the pasteboard, in as many types as it likes.
+    init(label: String = "Copy", write: @escaping @MainActor (NSPasteboard) -> Bool) {
+        writer = write
         self.label = label
     }
 
     /// Keep the data operation separate from visual copied feedback. This is
     /// also usable with a private pasteboard without touching the clipboard.
     @discardableResult
-    func writeText(to pasteboard: NSPasteboard) -> Bool {
-        let text = textProvider()
-        pasteboard.clearContents()
-        return pasteboard.setString(text, forType: .string)
+    func write(to pasteboard: NSPasteboard) -> Bool {
+        writer(pasteboard)
     }
 
     var body: some View {
         Button {
-            guard writeText(to: .general) else { return }
+            guard write(to: .general) else { return }
             resetTask?.cancel()
             copied = true
             resetTask = Task { @MainActor in

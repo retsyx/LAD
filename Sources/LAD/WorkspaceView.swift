@@ -605,7 +605,9 @@ private struct WorkspaceMessageList: View {
                 Spacer()
                 if message.role == "user" { RequestRevisionButton(state: state, message: message) }
                 Text(message.date, style: .time).font(.system(size: 9)).foregroundStyle(Palette.muted.opacity(0.6))
-                CopyButton(text: message.content, label: "Copy message")
+                CopyButton(label: "Copy message", write: { [texts] pasteboard in
+                    ConversationCopy(message: message, displayed: texts.text(for: message)).write(to: pasteboard)
+                })
             }
             ConversationMessageText(text: texts.text(for: message), highlights: highlights?.map(\.range) ?? [],
                                     current: current?.messageID == message.id ? current?.range : nil)
