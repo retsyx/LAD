@@ -1614,14 +1614,14 @@
   },
   {
     "name": "lad_attach_image",
-    "description": "Attach an image from the task workspace to your response, such as a lad_render image you reviewed, with a short title. The user sees the attached images with your response message, in the order first attached. A response can carry up to 10. A call with the title of an attached image replaces that image in place, and the title without path removes it. Returns the titles of the images now attached. A successful final response saves them; an unsupported response saves none.",
+    "description": "Attach an image from the task workspace to your response, with a short title. It can show anything relevant to the response, such as a lad_render image of the design, an illustration, a diagram or a chart. The user sees the attached images with your response message, in the order first attached. A response can carry up to 10. A call with the title of an attached image replaces that image in place, and the title without path removes it. Returns the titles of the images now attached. A successful final response saves them; an unsupported response saves none.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
           "minLength": 1,
-          "description": "PNG, JPEG or other image file in the task workspace, such as the path a lad_render result reports. Omit it to remove the attached image with this title."
+          "description": "PNG, JPEG or other image file in the task workspace, such as the path a lad_render result reports or an image you made. Omit it to remove the attached image with this title."
         },
         "title": {
           "type": "string",
