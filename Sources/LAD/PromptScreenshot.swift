@@ -38,16 +38,25 @@ enum PromptScreenshot {
         configuration.showsCursor = false
         configuration.colorSpaceName = CGColorSpace.sRGB
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        // Encoding a display-sized capture takes long enough to stall the interface.
+        return try await Task.detached(priority: .userInitiated) { try pngData(of: image) }.value
+    }
+
+    nonisolated static func pngData(of image: CGImage) throws -> Data {
         let encoded = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil) else {
             throw unavailable
         }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw unavailable }
+        guard encoded.length <= SourceImport.maximumImageFileBytes else {
+            throw LADError.message("The screenshot exceeds the \(SourceImport.maximumImageFileBytes / 1_048_576) MiB image limit. "
+                + "Drag a smaller region.")
+        }
         return encoded as Data
     }
 
-    private static var unavailable: LADError { .message("LAD could not take the screenshot.") }
+    private nonisolated static var unavailable: LADError { .message("LAD could not take the screenshot.") }
 
     private static func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
 }

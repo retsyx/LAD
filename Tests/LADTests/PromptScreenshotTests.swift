@@ -12,9 +12,9 @@ final class PromptScreenshotTests: XCTestCase {
                        NSRect(x: 350, y: 0, width: 50, height: 250))
     }
 
-    @available(macOS 14.4, *)
     @MainActor
     func testDraggedRegionIsAttachedAsAScreenshotIncludingLADPanelsOverIt() async throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("Screenshots require macOS 14.4.") }
         let fixture = Fixture()
         defer { fixture.close() }
         // A LAD panel over the region appears in the screenshot as on screen.
@@ -27,8 +27,10 @@ final class PromptScreenshotTests: XCTestCase {
         defer { panel.close() }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-screenshot-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        // Teardown blocks run in reverse order, so the state stops before its directory is removed, even after a failure.
+        addTeardownBlock { await state.prepareToQuit() }
         state.newProject()
         try await Task.sleep(for: .milliseconds(300))
 
@@ -59,7 +61,31 @@ final class PromptScreenshotTests: XCTestCase {
         XCTAssertGreaterThan(blue.blueComponent, 0.8); XCTAssertLessThan(blue.redComponent, 0.3)
         XCTAssertGreaterThan(red.redComponent, 0.8); XCTAssertLessThan(red.blueComponent, 0.4)
         XCTAssertGreaterThan(green.greenComponent, 0.6); XCTAssertLessThan(green.redComponent, 0.4)
-        await state.prepareToQuit()
+        // The selection's outline ran along the region's edges; they show only the window.
+        let edges = (0..<image.pixelsWide).flatMap { [($0, 0), ($0, image.pixelsHigh - 1)] } +
+            (0..<image.pixelsHigh).flatMap { [(0, $0), (image.pixelsWide - 1, $0)] }
+        let outlined = edges.first { x, y in
+            guard let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return true }
+            return CGFloat(x) < 100 * scale ? !(pixel.blueComponent > 0.8 && pixel.redComponent < 0.3)
+                : !(pixel.redComponent > 0.8 && pixel.blueComponent < 0.4)
+        }
+        XCTAssertNil(outlined, "An edge pixel differs from the window beneath the region.")
+    }
+
+    func testAScreenshotOverTheImageLimitAsksForASmallerRegion() throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("Screenshots require macOS 14.4.") }
+        // Noise doesn't compress, so 2,900 pixels square encode to over 20 MiB.
+        let side = 2_900
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        pixels.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: side * 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                          provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        XCTAssertThrowsError(try PromptScreenshot.pngData(of: image)) { error in
+            XCTAssertEqual(error.localizedDescription, "The screenshot exceeds the 20 MiB image limit. Drag a smaller region.")
+        }
     }
 
     @MainActor
