@@ -1,7 +1,7 @@
 import AppKit
 
-/// Quitting LAD, or closing a design's last window, stops a request in
-/// progress only after the user confirms.
+/// Quitting LAD, closing a design's last window, or opening another design in
+/// it stops a request in progress only after the user confirms.
 @MainActor
 enum ProjectRequestStopConfirmation {
     static func confirmQuit(_ projects: [AppState]) -> Bool {
@@ -15,6 +15,11 @@ enum ProjectRequestStopConfirmation {
         return await alert(text, action: "Stop and Close").beginSheetModal(for: window) == .alertFirstButtonReturn
     }
 
+    static func confirmOpen(_ url: URL, stopping project: AppState, in window: NSWindow) async -> Bool {
+        let text = openText(opening: url.deletingPathExtension().lastPathComponent, stopping: project.projectDisplayName)
+        return await alert(text, action: "Stop and Open").beginSheetModal(for: window) == .alertFirstButtonReturn
+    }
+
     static func quitText(naming names: [String]) -> (message: String, information: String) {
         let quoted = names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { "“\($0)”" }
         guard quoted.count > 1 else {
@@ -26,6 +31,10 @@ enum ProjectRequestStopConfirmation {
 
     static func closeText(naming name: String) -> (message: String, information: String) {
         ("Stop the request in progress and close?", "The agent is still working on “\(name)”.")
+    }
+
+    static func openText(opening incoming: String, stopping name: String) -> (message: String, information: String) {
+        ("Stop the request in progress and open “\(incoming)”?", "The agent is still working on “\(name)”.")
     }
 
     private static func alert(_ text: (message: String, information: String), action: String) -> NSAlert {
@@ -50,7 +59,7 @@ final class ProjectWindowCloseConfirmation: NSObject, NSWindowDelegate {
     private var isConfirmed = false
 
     init(original: NSWindowDelegate?, projectStoppedByClosing: @escaping @MainActor () -> AppState?,
-         confirm: @escaping @MainActor (AppState, NSWindow) async -> Bool = ProjectRequestStopConfirmation.confirmClose) {
+         confirm: @escaping @MainActor (AppState, NSWindow) async -> Bool) {
         self.original = original
         self.projectStoppedByClosing = projectStoppedByClosing
         self.confirm = confirm

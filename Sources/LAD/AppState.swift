@@ -766,13 +766,16 @@ final class AppState {
         }
     }
 
-    /// Ends a closing design's work. A request it cancels leaves the same
-    /// note in the conversation as stopping the request.
+    /// The conversation's note for a request that was stopped.
+    private static let canceledRequestNote = "Generation canceled. The last validated design is still available."
+
+    /// Ends the work of a design leaving its last window. A request it
+    /// cancels leaves the same note in the conversation as stopping the request.
     func cancelForClosing(preservingAssemblyMotion: Bool = false) {
         let canceledRequest = hasRequestInProgress
         cancel(preservingAssemblyMotion: preservingAssemblyMotion)
         if canceledRequest {
-            messages.append(ChatMessage(role: "system", content: "Generation canceled. The last validated design is still available."))
+            messages.append(ChatMessage(role: "system", content: Self.canceledRequestNote))
         }
     }
 
@@ -794,15 +797,11 @@ final class AppState {
     func flushForReplacement() async throws {
         onProjectAgentInvalidated?()
         await finishAssemblyMotion(cancelActiveGrab: true)
-        let wasGenerating = generationFeedback != nil
-        cancel()
+        cancelForClosing()
         cancelProjectThumbnail(clearImage: false)
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         await waitForPromptAttachments()
         await waitForQueuedSources()
-        if wasGenerating {
-            messages.append(ChatMessage(role: "system", content: "Generation canceled. The last validated design is still available."))
-        }
         try await flushProject()
         await autosaveStore.releaseCachedProjects()
     }
@@ -867,7 +866,7 @@ final class AppState {
 
     func stopGeneration() {
         cancel()
-        messages.append(ChatMessage(role: "system", content: "Generation canceled. The last validated design is still available."))
+        messages.append(ChatMessage(role: "system", content: Self.canceledRequestNote))
         activity = "Canceled"; autosave()
     }
 
@@ -1563,7 +1562,7 @@ final class AppState {
                     setSteeringAvailable(false)
                     finishGenerationFeedback()
                     finishTaskAudit(status: "canceled")
-                    messages.append(ChatMessage(role: "system", content: "Generation canceled. The last validated design is still available."))
+                    messages.append(ChatMessage(role: "system", content: Self.canceledRequestNote))
                     isWorking = false; activity = "Canceled"; operation = nil
                     autosave()
                 }

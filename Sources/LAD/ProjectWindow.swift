@@ -102,6 +102,10 @@ final class ProjectWindowCoordinator: ObservableObject {
     private let loadProject: @MainActor (LADProject, URL) -> AppState
     private let loadExistingProject: @MainActor (AppState, LADProject, URL) -> Void
     private let flushProject: @MainActor (AppState) async throws -> Void
+    fileprivate let confirmClose: @MainActor (AppState, NSWindow) async -> Bool
+    private let confirmOpen: @MainActor (URL, AppState, NSWindow?) async -> Bool
+    /// Windows asking whether to stop a request to open a dropped design.
+    private var confirmingOpens: Set<UUID> = []
     private var quitTask: Task<Bool, Never>?
     private var isQuitting = false
     var onReopenProjectWindow: (@MainActor (ProjectWindowRequest) -> Void)?
@@ -154,13 +158,20 @@ final class ProjectWindowCoordinator: ObservableObject {
          loadExistingProject: @escaping @MainActor (AppState, LADProject, URL) -> Void = { state, project, url in
              state.loadProject(project, from: url)
          },
-         flushProject: @escaping @MainActor (AppState) async throws -> Void = { try await $0.flushForReplacement() }) {
+         flushProject: @escaping @MainActor (AppState) async throws -> Void = { try await $0.flushForReplacement() },
+         confirmClose: @escaping @MainActor (AppState, NSWindow) async -> Bool = ProjectRequestStopConfirmation.confirmClose,
+         confirmOpen: @escaping @MainActor (URL, AppState, NSWindow?) async -> Bool = { url, project, window in
+             guard let window else { return false }
+             return await ProjectRequestStopConfirmation.confirmOpen(url, stopping: project, in: window)
+         }) {
         self.closeSession = closeSession
         self.saveUnsavedProject = saveUnsavedProject
         self.readProject = readProject
         self.loadProject = loadProject
         self.loadExistingProject = loadExistingProject
         self.flushProject = flushProject
+        self.confirmClose = confirmClose
+        self.confirmOpen = confirmOpen
         self.defaults = defaults
         windowsWereOpen = defaults.bool(forKey: Self.openWindowsDefaultsKey)
         recordedOpenWindows = windowsWereOpen
@@ -345,10 +356,20 @@ final class ProjectWindowCoordinator: ObservableObject {
         return true
     }
 
-    /// Open a dropped design in its receiving window. Keep the old document
-    /// intact until the incoming package validates and the outgoing save succeeds.
+    /// Open a dropped design in its receiving window, asking first if that
+    /// stops a request in progress. Keep the old document intact until the
+    /// incoming package validates and the outgoing save succeeds.
     func replaceProject(at url: URL, in id: UUID) {
-        replaceProject(at: url, in: id, sharingInitialRead: false)
+        guard let project = projectStoppedByOpening(url, in: id) else {
+            replaceProject(at: url, in: id, sharingInitialRead: false)
+            return
+        }
+        guard confirmingOpens.insert(id).inserted else { return }
+        Task { [self] in
+            let confirmed = await confirmOpen(url, project, windows[id]?.window)
+            confirmingOpens.remove(id)
+            if confirmed { replaceProject(at: url, in: id, sharingInitialRead: false) }
+        }
     }
 
     private func replaceProject(at url: URL, in id: UUID, sharingInitialRead: Bool) {
@@ -515,6 +536,14 @@ final class ProjectWindowCoordinator: ObservableObject {
     func projectStoppedByClosing(_ id: UUID) -> AppState? {
         guard !isQuitting, let state = entries[id]?.state, state.hasRequestInProgress,
               !hasOtherWindow(for: state, excluding: id) else { return nil }
+        return state
+    }
+
+    /// The design whose request opening another design in this window would
+    /// stop. Its other windows keep the request running.
+    private func projectStoppedByOpening(_ url: URL, in id: UUID) -> AppState? {
+        guard let state = projectStoppedByClosing(id), let entry = entries[id],
+              !matches(Self.canonicalURL(url), entry: entry) else { return nil }
         return state
     }
 
@@ -773,9 +802,11 @@ final class ProjectWindowAnchor: NSView {
     /// Wraps the window's delegate again if something replaced the wrapper.
     private func confirmClosing(_ window: NSWindow, id: UUID, coordinator: ProjectWindowCoordinator) {
         guard closeConfirmation == nil || window.delegate !== closeConfirmation else { return }
-        let confirmation = ProjectWindowCloseConfirmation(original: window.delegate) { [weak coordinator] in
+        let confirmation = ProjectWindowCloseConfirmation(original: window.delegate, projectStoppedByClosing: { [weak coordinator] in
             coordinator?.projectStoppedByClosing(id)
-        }
+        }, confirm: { [weak coordinator] project, window in
+            await coordinator?.confirmClose(project, window) ?? false
+        })
         closeConfirmation = confirmation
         window.delegate = confirmation
     }
