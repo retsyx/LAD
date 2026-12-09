@@ -13,10 +13,21 @@ private final class FinderDrag: NSObject, NSDraggingInfo {
     var animatesToDestination = false
     var numberOfValidItemsForDrop = 0
 
+    let draggingSource: Any?
+
     init(_ urls: [URL]) {
+        draggingSource = nil
         super.init()
         draggingPasteboard.clearContents()
         draggingPasteboard.writeObjects(urls as [NSURL])
+    }
+
+    /// Items dragged from a view of this app, such as the library's rows.
+    init(_ writers: [NSPasteboardWriting], from source: NSView) {
+        draggingSource = source
+        super.init()
+        draggingPasteboard.clearContents()
+        draggingPasteboard.writeObjects(writers)
     }
 
     var draggingDestinationWindow: NSWindow? { nil }
@@ -24,7 +35,6 @@ private final class FinderDrag: NSObject, NSDraggingInfo {
     var draggingLocation: NSPoint { .zero }
     var draggedImageLocation: NSPoint { .zero }
     var draggedImage: NSImage? { nil }
-    var draggingSource: Any? { nil }
     var draggingSequenceNumber: Int { 1 }
     var springLoadingHighlight: NSSpringLoadingHighlight { .none }
     func slideDraggedImage(to screenPoint: NSPoint) {}
@@ -143,11 +153,11 @@ final class ProjectLibraryTests: XCTestCase {
     }
 
     func testACopysNameCannotInjectIntoAnAppThatPutsItsPathIntoCode() throws {
-        XCTAssertEqual(ProjectLibraryPolicy.stagedName(##"Bracket");echo("x");import("Bracket.stl"##),
+        XCTAssertEqual(ProjectLibraryPolicy.fileName(##"Bracket");echo("x");import("Bracket.stl"##),
                        "Bracket_)_echo(_x_)_import(_Bracket.stl")
-        XCTAssertEqual(ProjectLibraryPolicy.stagedName("-rf $HOME `x` 'q'.pdf"), "_-rf _HOME _x_ _q_.pdf")
-        XCTAssertEqual(ProjectLibraryPolicy.stagedName("Motor (rev B), v2+.pdf"), "Motor (rev B), v2+.pdf")
-        XCTAssertEqual(ProjectLibraryPolicy.stagedName("Données ½ 図面.PDF"), "Données ½ 図面.PDF")
+        XCTAssertEqual(ProjectLibraryPolicy.fileName("-rf $HOME `x` 'q'.pdf"), "_-rf _HOME _x_ _q_.pdf")
+        XCTAssertEqual(ProjectLibraryPolicy.fileName("Motor (rev B), v2+.pdf"), "Motor (rev B), v2+.pdf")
+        XCTAssertEqual(ProjectLibraryPolicy.fileName("Données ½ 図面.PDF"), "Données ½ 図面.PDF")
         let copy = try ProjectLibraryOpening.stagedCopy(name: ##"a";b.pdf"##, data: Self.pdf, sha256: SHA256.hexDigest(Self.pdf))
         XCTAssertEqual(copy.lastPathComponent, "a__b.pdf")
     }
@@ -407,11 +417,11 @@ final class ProjectLibraryTests: XCTestCase {
         let data = Data("Anodize black.\n".utf8)
         let copy = try ProjectLibraryOpening.stagedCopy(name: "Finish.txt", data: data, sha256: SHA256.hexDigest(data))
         func outcome(_ application: URL?) -> String {
-            do { return try ProjectLibraryHandler.application(for: copy, resolve: { _ in application }).lastPathComponent }
+            do { return try ProjectLibraryHandler.application(for: copy, named: "Finish.txt", resolve: { _ in application }).lastPathComponent }
             catch { return error.localizedDescription }
         }
         XCTAssertEqual(outcome(URL(fileURLWithPath: "/System/Applications/TextEdit.app")), "TextEdit.app")
-        XCTAssertTrue(outcome(nil).contains("No app on this Mac opens"))
+        XCTAssertTrue(outcome(nil).contains("No app on this Mac opens “Finish.txt”. Choose one with Open With"), outcome(nil))
         for app in ["/System/Applications/Utilities/Terminal.app", "/System/Applications/Utilities/Script Editor.app",
                     "/System/Applications/Automator.app", "/System/Applications/Shortcuts.app",
                     "/System/Library/CoreServices/Installer.app"] {
@@ -441,10 +451,119 @@ final class ProjectLibraryTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
         for url in [executable, folder] {
-            XCTAssertThrowsError(try ProjectLibraryHandler.application(for: url, resolve: { _ in textEdit })) { error in
+            XCTAssertThrowsError(try ProjectLibraryHandler.application(for: url, named: url.lastPathComponent, resolve: { _ in textEdit })) { error in
                 XCTAssertTrue(error.localizedDescription.contains("doesn't see it as a document"), error.localizedDescription)
             }
         }
+    }
+
+    @MainActor
+    func testMessagesNameTheDocumentAsTheLibraryDoes() throws {
+        let data = Data("Bend radius 1 t\n".utf8)
+        let copy = try ProjectLibraryOpening.stagedCopy(name: "Driver's mount.txt", data: data, sha256: SHA256.hexDigest(data))
+        XCTAssertEqual(copy.lastPathComponent, "Driver_s mount.txt")
+        XCTAssertThrowsError(try ProjectLibraryHandler.application(for: copy, named: "Driver's mount.txt", resolve: { _ in nil })) { error in
+            XCTAssertTrue(error.localizedDescription.contains("“Driver's mount.txt”"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("Get Info in Finder"), error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    func testOpenWithListsOnlyAppsLADMayOpenTheDocumentWith() async throws {
+        let choice = ProjectLibraryHandler.applications(forDocumentsNamed: ["Notes.txt"])
+        let identifiers = choice.applications.compactMap { Bundle(url: $0)?.bundleIdentifier?.lowercased() }
+        XCTAssertTrue(identifiers.contains("com.apple.textedit"), "\(identifiers)")
+        XCTAssertFalse(identifiers.contains("com.apple.scripteditor2"), "Script Editor claims text files but runs scripts.")
+        XCTAssertEqual(Set(identifiers).count, identifiers.count, "Each app appears once.")
+        if let preferred = choice.defaultApplication { XCTAssertEqual(choice.applications.first, preferred) }
+
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        let file = root.appendingPathComponent("Notes.txt")
+        try Data("Anodize black.\n".utf8).write(to: file)
+        _ = await state.addLibraryFiles([file], to: nil)
+        let id = try XCTUnwrap(state.library.items.first?.id)
+        var applications = [URL]()
+        state.openLibraryFile = { _, application in applications.append(application) }
+        let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        try await state.openLibraryDocument(id, with: textEdit)
+        XCTAssertEqual(applications, [textEdit])
+        do {
+            try await state.openLibraryDocument(id, with: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+            XCTFail("A chosen app is checked like the default.")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("can run or install"), error.localizedDescription) }
+        XCTAssertEqual(applications, [textEdit])
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testDraggingOutWritesACopyAndKeepsTheItem() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        var library = state.library
+        let folder = try library.folder(atPath: ["Datasheets", "Motors"], creatingFor: .user)
+        try library.addDocument(named: "Driver's spec.pdf", data: Self.pdf, in: folder, by: .user)
+        try library.addDocument(named: #"Driver"s spec.pdf"#, data: Data("%PDF-1.7 other".utf8), in: folder, by: .user)
+        try state.libraryConnection().update(library)
+        let datasheets = try XCTUnwrap(try state.library.item(atPath: "Datasheets")?.id)
+
+        let controller = ProjectLibraryPanelController()
+        controller.toggle(state: state, owner: nil)
+        defer { controller.close() }
+        let panel = try XCTUnwrap(controller.panel)
+        var outline: ProjectLibraryOutlineView?
+        let deadline = ContinuousClock.now + .seconds(5)
+        while outline == nil, ContinuousClock.now < deadline {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            outline = Self.outline(in: panel.contentView)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let view = try XCTUnwrap(outline)
+        let coordinator = try XCTUnwrap(view.dataSource as? ProjectLibraryOutline.Coordinator)
+        while view.numberOfRows < 1, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let node = try XCTUnwrap(view.item(atRow: 0) as? ProjectLibraryOutline.Coordinator.Node)
+        XCTAssertEqual(node.id, datasheets)
+        let promise = try XCTUnwrap(coordinator.outlineView(view, pasteboardWriterForItem: node) as? ProjectLibraryFilePromise)
+
+        // Finder asks for the file name, then the folder's copy where it was dropped.
+        let destination = root.appendingPathComponent("Desktop", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let name = promise.filePromiseProvider(promise, fileNameForType: promise.fileType)
+        XCTAssertEqual(name, "Datasheets")
+        let written = expectation(description: "written")
+        var failure: Error?
+        promise.filePromiseProvider(promise, writePromiseTo: destination.appendingPathComponent(name)) { failure = $0; written.fulfill() }
+        await fulfillment(of: [written], timeout: 5)
+        XCTAssertNil(failure)
+        let motors = destination.appendingPathComponent("Datasheets/Motors")
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: motors.path)),
+                       ["Driver_s spec.pdf", "Driver_s spec 2.pdf"], "Copies get safe file names, kept apart.")
+        let copy = motors.appendingPathComponent("Driver_s spec.pdf")
+        XCTAssertTrue([Self.pdf, Data("%PDF-1.7 other".utf8)].contains(try Data(contentsOf: copy)))
+        let permissions = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: copy.path)[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(permissions.intValue, 0o644, "A dragged copy is the user's to edit, and never executable.")
+        XCTAssertGreaterThan(getxattr(copy.path, "com.apple.quarantine", nil, 0, 0, 0), 0, "It is marked as received.")
+        XCTAssertNotNil(try state.library.item(atPath: "Datasheets/Motors/Driver's spec.pdf"), "The library keeps what was dragged out.")
+
+        // A second drop at the same place replaces nothing.
+        let again = expectation(description: "refused")
+        promise.filePromiseProvider(promise, writePromiseTo: destination.appendingPathComponent(name)) { failure = $0; again.fulfill() }
+        await fulfillment(of: [again], timeout: 5)
+        XCTAssertNotNil(failure)
+
+        // Within the pane, the same drag still moves the item.
+        let otherFolder = try state.createLibraryFolder(named: "Archive", in: nil)
+        while view.numberOfRows < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let move = FinderDrag([promise], from: view)
+        defer { move.draggingPasteboard.releaseGlobally() }
+        let archive = try XCTUnwrap((0..<view.numberOfRows).lazy.compactMap { view.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node }
+            .first { $0.id == otherFolder })
+        XCTAssertEqual(coordinator.outlineView(view, validateDrop: move, proposedItem: archive, proposedChildIndex: NSOutlineViewDropOnItemIndex), .move)
+        XCTAssertTrue(coordinator.outlineView(view, acceptDrop: move, item: archive, childIndex: NSOutlineViewDropOnItemIndex))
+        XCTAssertNotNil(try state.library.item(atPath: "Archive/Datasheets/Motors/Driver's spec.pdf"))
+        await state.prepareToQuit()
     }
 
     func testAProgramIsNeverStagedForOpening() {

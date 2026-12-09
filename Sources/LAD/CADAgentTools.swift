@@ -2144,7 +2144,7 @@ final class CADAgentTools {
         if let item, let data = item.data, let sha256 = item.sha256 {
             let workspace = self.workspace, name = item.name
             let staging = Task.detached(priority: .userInitiated) {
-                try workspace.write(data, path: "context/library/\(sha256)/\(ProjectLibraryPolicy.stagedName(name))")
+                try workspace.write(data, path: "context/library/\(sha256)/\(ProjectLibraryPolicy.fileName(name))")
             }
             let url = try await withTaskCancellationHandler(operation: { try await staging.value }, onCancel: { staging.cancel() })
             try checkCancellation()

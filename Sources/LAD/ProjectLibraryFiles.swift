@@ -127,12 +127,13 @@ enum ProjectLibraryHandler {
     private static let programTypes: [UTType] = [.executable, .script, .sourceCode, .application, .applicationBundle, .bundle,
                                                  .package, .unixExecutable, .archive, .diskImage]
 
-    /// Checks the staged copy as macOS sees it, and returns the app to open
-    /// it with. `resolve` asks which app opens a file, without opening it.
+    /// Checks the staged copy of the document `name` as macOS sees it, and
+    /// returns the app to open it with: the chosen one, or the one macOS
+    /// would use, which `resolve` asks for without opening anything.
     @MainActor
-    static func application(for url: URL,
+    static func application(for url: URL, named name: String, choosing chosen: URL? = nil,
                             resolve: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }) throws -> URL {
-        let name = url.lastPathComponent, ext = url.pathExtension.lowercased()
+        let ext = url.pathExtension.lowercased()
         let values = try? url.resourceValues(forKeys: [.contentTypeKey, .isRegularFileKey, .isSymbolicLinkKey, .isExecutableKey,
                                                        .isApplicationKey, .isPackageKey])
         guard let values, values.isRegularFile == true, values.isSymbolicLink != true, values.isExecutable != true,
@@ -140,9 +141,36 @@ enum ProjectLibraryHandler {
               type == UTType(filenameExtension: ext), !programTypes.contains(where: { type.conforms(to: $0) }) else {
             throw LADError.message("LAD doesn't open “\(name)”: macOS doesn't see it as a document.")
         }
-        guard let application = resolve(url) else { throw LADError.message("No app on this Mac opens “\(name)”.") }
+        guard let application = chosen ?? resolve(url) else {
+            throw LADError.message("No app on this Mac opens “\(name)”. Choose one with Open With, or set one for this kind of file with Get Info in Finder.")
+        }
         try check(application, opening: type, extension: ext, name: name)
         return application
+    }
+
+    /// The apps that may open documents with these names, the default first
+    /// when they share one, and then in name order.
+    @MainActor
+    static func applications(forDocumentsNamed names: [String]) -> (applications: [URL], defaultApplication: URL?) {
+        var allowed: [URL]?, defaults = Set<URL>()
+        for name in names {
+            let ext = (name as NSString).pathExtension.lowercased()
+            guard let type = UTType(filenameExtension: ext) else { return ([], nil) }
+            var identifiers = Set<String>()
+            let candidates = NSWorkspace.shared.urlsForApplications(toOpen: type).filter { application in
+                // The same app can be installed in several places.
+                guard let identifier = Bundle(url: application)?.bundleIdentifier, identifiers.insert(identifier).inserted else { return false }
+                return (try? check(application, opening: type, extension: ext, name: name)) != nil
+            }.map(\.standardizedFileURL)
+            allowed = allowed.map { earlier in earlier.filter(candidates.contains) } ?? candidates
+            defaults.insert(NSWorkspace.shared.urlForApplication(toOpen: type)?.standardizedFileURL ?? URL(fileURLWithPath: "/"))
+        }
+        let applications = allowed ?? []
+        let defaultApplication = defaults.count == 1 ? defaults.first.flatMap { applications.contains($0) ? $0 : nil } : nil
+        let others = applications.filter { $0 != defaultApplication }.sorted {
+            FileManager.default.displayName(atPath: $0.path).localizedStandardCompare(FileManager.default.displayName(atPath: $1.path)) == .orderedAscending
+        }
+        return ((defaultApplication.map { [$0] } ?? []) + others, defaultApplication)
     }
 
     /// Refuses an app that runs what it opens, or doesn't list this kind of
@@ -166,7 +194,7 @@ enum ProjectLibraryHandler {
             throw LADError.message("LAD doesn't open “\(name)” with \(app), which runs this kind of file.")
         }
         guard roles.contains(where: { $0 == "Viewer" || $0 == "Editor" }) else {
-            throw LADError.message("LAD doesn't open “\(name)” with \(app), which doesn't list it as a document it opens. Choose another app for this kind of file with Get Info in Finder.")
+            throw LADError.message("LAD doesn't open “\(name)” with \(app), which doesn't list it as a document it opens. Choose another app with Open With, or for this kind of file with Get Info in Finder.")
         }
     }
 }
@@ -190,7 +218,7 @@ enum ProjectLibraryOpening {
         try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let folder = root.appendingPathComponent(sha256, isDirectory: true)
         try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let url = folder.appendingPathComponent(ProjectLibraryPolicy.stagedName(name), isDirectory: false)
+        let url = folder.appendingPathComponent(ProjectLibraryPolicy.fileName(name), isDirectory: false)
         // An earlier copy is reused only while it is still the marked, read-only document.
         if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
            values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == data.count,
@@ -203,11 +231,7 @@ enum ProjectLibraryOpening {
             throw LADError.message("“\(name)” could not be prepared for opening.")
         }
         do {
-            var values = URLResourceValues()
-            values.quarantineProperties = [kLSQuarantineAgentNameKey as String: "LAD",
-                                           kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
-            var marked = temporary
-            try marked.setResourceValues(values)
+            try markReceived(temporary)
             try manager.setAttributes([.posixPermissions: 0o444], ofItemAtPath: temporary.path)
             // An earlier copy, or anything else at its path, is replaced.
             if (try? manager.attributesOfItem(atPath: url.path)) != nil { try manager.removeItem(at: url) }
@@ -217,5 +241,108 @@ enum ProjectLibraryOpening {
             throw LADError.message("“\(name)” could not be prepared for opening.")
         }
         return url
+    }
+
+    /// Marks a file as received from elsewhere, as a download is.
+    static func markReceived(_ url: URL) throws {
+        var values = URLResourceValues()
+        values.quarantineProperties = [kLSQuarantineAgentNameKey as String: "LAD",
+                                       kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
+        var marked = url
+        try marked.setResourceValues(values)
+    }
+}
+
+/// A library item as files, for dragging a copy out of the library: a
+/// document, or a folder with everything in it, under safe file names.
+struct ProjectLibraryExport: Sendable {
+    var fileName: String
+    /// A document's bytes; nil for a folder.
+    var data: Data?
+    var children: [ProjectLibraryExport] = []
+
+    init?(_ id: UUID, in library: ProjectLibrary) {
+        guard let item = library.item(id) else { return nil }
+        self.init(item, children: library.childrenByFolder())
+    }
+
+    private init(_ item: ProjectLibraryItem, children: [UUID?: [ProjectLibraryItem]]) {
+        fileName = ProjectLibraryPolicy.fileName(item.name, isFolder: item.isFolder)
+        data = item.data
+        guard item.isFolder else { return }
+        var used = Set<String>()
+        self.children = (children[item.id] ?? []).map { child in
+            var export = ProjectLibraryExport(child, children: children)
+            // Different library names can have the same safe file name.
+            let ext = export.data == nil ? "" : (export.fileName as NSString).pathExtension
+            let stem = ext.isEmpty ? export.fileName : (export.fileName as NSString).deletingPathExtension
+            var candidate = export.fileName, number = 2
+            while !used.insert(candidate.precomposedStringWithCanonicalMapping.lowercased()).inserted {
+                candidate = ext.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(ext)"
+                number += 1
+            }
+            export.fileName = candidate
+            return export
+        }
+    }
+
+    /// Writes the item at `url`, never replacing anything there. A document
+    /// is checked again, is never executable and is marked as received
+    /// from elsewhere.
+    func write(to url: URL) throws {
+        let manager = FileManager.default
+        guard let data else {
+            try manager.createDirectory(at: url, withIntermediateDirectories: false)
+            for child in children {
+                try child.write(to: url.appendingPathComponent(child.fileName, isDirectory: child.data == nil))
+            }
+            return
+        }
+        try ProjectLibraryPolicy.validateDocument(name: fileName, data: data)
+        try data.write(to: url, options: .withoutOverwriting)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        try ProjectLibraryOpening.markReceived(url)
+    }
+}
+
+/// A library item dragged from the pane. Within the pane the drag moves the
+/// item; Finder or another app receives a copy written where it is dropped,
+/// and the library keeps the item.
+final class ProjectLibraryFilePromise: NSFilePromiseProvider, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    let itemID: UUID
+    let export: ProjectLibraryExport
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    init(itemID: UUID, export: ProjectLibraryExport) {
+        self.itemID = itemID
+        self.export = export
+        super.init()
+        fileType = export.data == nil ? UTType.folder.identifier
+            : (UTType(filenameExtension: (export.fileName as NSString).pathExtension) ?? .data).identifier
+        delegate = self
+    }
+
+    override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        [ProjectLibraryOutline.itemType] + super.writableTypes(for: pasteboard)
+    }
+
+    override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        type == ProjectLibraryOutline.itemType ? itemID.uuidString : super.pasteboardPropertyList(forType: type)
+    }
+
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { export.fileName }
+
+    func operationQueue(for provider: NSFilePromiseProvider) -> OperationQueue { queue }
+
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
+                             completionHandler: @escaping (Error?) -> Void) {
+        do {
+            try export.write(to: url)
+            completionHandler(nil)
+        } catch { completionHandler(error) }
     }
 }

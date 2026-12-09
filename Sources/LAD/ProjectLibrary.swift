@@ -389,17 +389,17 @@ enum ProjectLibraryPolicy {
         }
     }
 
-    /// The file name of a document's copy on disk: its library name with each
-    /// character that could end a quoted string or start a command or option,
-    /// in an app that puts the copy's path into code, replaced by "_".
-    static func stagedName(_ name: String) -> String {
-        let ext = (name as NSString).pathExtension
+    /// The file name of an item's copy on disk, opened or dragged out: its
+    /// library name with each character that could end a quoted string or
+    /// start a command or option, in an app that puts the file's path into
+    /// code, replaced by "_". A document keeps its extension.
+    static func fileName(_ name: String, isFolder: Bool = false) -> String {
+        let ext = isFolder ? "" : (name as NSString).pathExtension
+        let stem = isFolder ? name : (name as NSString).deletingPathExtension
         let kept = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_.,()+"))
-        var base = String(String.UnicodeScalarView((name as NSString).deletingPathExtension.unicodeScalars.map {
-            kept.contains($0) ? $0 : "_"
-        }))
+        var base = String(String.UnicodeScalarView(stem.unicodeScalars.map { kept.contains($0) ? $0 : "_" }))
         if base.isEmpty || base.hasPrefix("-") || base.hasPrefix(".") { base = "_" + base }
-        return base + "." + ext
+        return ext.isEmpty ? base : base + "." + ext
     }
 
     /// What kind of program the bytes start as, or nil for none LAD knows.

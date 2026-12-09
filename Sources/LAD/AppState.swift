@@ -3054,16 +3054,16 @@ final class AppState {
         if edited != library { setLibrary(edited) }
     }
 
-    /// Opens a document with the app the system opens its kind of file with,
-    /// from a read-only copy, once that app checks out. Programs and scripts
-    /// are never opened.
-    func openLibraryDocument(_ id: UUID) async throws {
+    /// Opens a document from a read-only copy with the chosen app, or the app
+    /// the system opens its kind of file with, once that app checks out.
+    /// Programs and scripts are never opened.
+    func openLibraryDocument(_ id: UUID, with chosen: URL? = nil) async throws {
         guard let document = library.item(id), let data = document.data, let sha256 = document.sha256 else { return }
         let name = document.name
         let url = try await Task.detached(priority: .userInitiated) {
             try ProjectLibraryOpening.stagedCopy(name: name, data: data, sha256: sha256)
         }.value
-        let application = try ProjectLibraryHandler.application(for: url)
+        let application = try ProjectLibraryHandler.application(for: url, named: name, choosing: chosen)
         try await openLibraryFile(url, application)
     }
 

@@ -194,6 +194,8 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         outline.backgroundColor = NSColor(Palette.background)
         outline.registerForDraggedTypes([Self.itemType, .fileURL])
         outline.setDraggingSourceOperationMask(.move, forLocal: true)
+        // Other apps receive a copy; the library keeps the item.
+        outline.setDraggingSourceOperationMask(.copy, forLocal: false)
         outline.setAccessibilityLabel("Library documents")
         let scroll = NSScrollView()
         scroll.documentView = outline
@@ -446,14 +448,50 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             } else { open([item.id]) }
         }
 
-        private func open(_ ids: [UUID]) {
+        private func open(_ ids: [UUID], with application: URL? = nil) {
             for id in ids where items[id]?.isFolder == false {
                 Task { [weak self] in
                     guard let self else { return }
-                    do { try await self.state.openLibraryDocument(id) }
+                    do { try await self.state.openLibraryDocument(id, with: application) }
                     catch { self.present(message: "The document couldn't be opened.", detail: error.localizedDescription) }
                 }
             }
+        }
+
+        /// Open With's menu: the apps LAD may open the documents with, the
+        /// default first, and Other… to choose any app, which LAD checks too.
+        private func openWithMenu(_ ids: [UUID]) -> NSMenu {
+            let menu = NSMenu()
+            let choice = ProjectLibraryHandler.applications(forDocumentsNamed: ids.compactMap { items[$0]?.name })
+            for application in choice.applications {
+                let name = FileManager.default.displayName(atPath: application.path)
+                let item = ProjectLibraryMenuAction.item(application == choice.defaultApplication ? "\(name) (default)" : name) {
+                    [weak self] in self?.open(ids, with: application)
+                }
+                let icon = NSWorkspace.shared.icon(forFile: application.path)
+                icon.size = NSSize(width: 16, height: 16)
+                item.image = icon
+                menu.addItem(item)
+                if application == choice.defaultApplication, choice.applications.count > 1 { menu.addItem(.separator()) }
+            }
+            if !choice.applications.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(ProjectLibraryMenuAction.item("Other…") { [weak self] in self?.chooseApplication(for: ids) })
+            return menu
+        }
+
+        private func chooseApplication(for ids: [UUID]) {
+            let panel = NSOpenPanel()
+            panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+            panel.allowedContentTypes = [.application]
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.prompt = "Open"
+            let open = { [weak self, weak panel] (response: NSApplication.ModalResponse) in
+                guard response == .OK, let application = panel?.url else { return }
+                self?.open(ids, with: application)
+            }
+            if let window = outline?.window { panel.beginSheetModal(for: window, completionHandler: open) }
+            else { open(panel.runModal()) }
         }
 
         // MARK: Editing
@@ -589,14 +627,13 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             let targets = clickedIDs()
             let clicked = targets.count == 1 ? items[targets[0]] : nil
             let folder = clicked.map { $0.isFolder ? $0.id : $0.parentID } ?? nil
-            func add(_ title: String, _ action: @escaping () -> Void) {
-                let item = NSMenuItem(title: title, action: #selector(ProjectLibraryMenuAction.run), keyEquivalent: "")
-                let target = ProjectLibraryMenuAction(action)
-                item.target = target
-                item.representedObject = target
-                menu.addItem(item)
+            func add(_ title: String, _ action: @escaping () -> Void) { menu.addItem(ProjectLibraryMenuAction.item(title, action)) }
+            if !targets.isEmpty, targets.allSatisfy({ items[$0]?.isFolder == false }) {
+                add("Open") { [weak self] in self?.open(targets) }
+                let openWith = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+                openWith.submenu = openWithMenu(targets)
+                menu.addItem(openWith)
             }
-            if !targets.isEmpty, targets.allSatisfy({ items[$0]?.isFolder == false }) { add("Open") { [weak self] in self?.open(targets) } }
             if let clicked { add("Rename") { [weak self] in self?.beginRename(clicked.id) } }
             if !targets.isEmpty { menu.addItem(.separator()) }
             add("New Folder…") { [weak self] in self?.newFolder(in: folder) }
@@ -610,10 +647,8 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         // MARK: Drag and drop
 
         func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-            guard let node = item as? Node, renamingID == nil else { return nil }
-            let writer = NSPasteboardItem()
-            writer.setString(node.id.uuidString, forType: ProjectLibraryOutline.itemType)
-            return writer
+            guard let node = item as? Node, renamingID == nil, let export = ProjectLibraryExport(node.id, in: library) else { return nil }
+            return ProjectLibraryFilePromise(itemID: node.id, export: export)
         }
 
         private func draggedIDs(_ info: NSDraggingInfo) -> [UUID]? {
@@ -667,4 +702,13 @@ private final class ProjectLibraryMenuAction: NSObject {
     private let action: () -> Void
     init(_ action: @escaping () -> Void) { self.action = action }
     @objc func run() { action() }
+
+    /// A menu item that keeps its action alive.
+    static func item(_ title: String, _ action: @escaping () -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(run), keyEquivalent: "")
+        let target = ProjectLibraryMenuAction(action)
+        item.target = target
+        item.representedObject = target
+        return item
+    }
 }
