@@ -310,7 +310,11 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         private func entry(_ object: Any?) -> ProjectLibraryItem? { (object as? Node).flatMap { items[$0.id] } }
 
         private static func contributor(_ contributor: ProjectLibraryContributor) -> String {
-            contributor == .user ? "User" : "Agent"
+            switch contributor {
+            case .user: "User"
+            case .agent: "Agent"
+            case .lad: "LAD"
+            }
         }
 
         // MARK: Selection

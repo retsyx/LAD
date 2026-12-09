@@ -896,7 +896,8 @@ final class AppState {
         projectName = nil
         recentPartColors = []
         projectMaterials = []
-        library = ProjectLibrary()
+        // The default folders alone don't start saving a new design.
+        library = ProjectLibrary.initial()
         partsPaneFraction = 0.75
         showGrid = true
         printVersionView = false

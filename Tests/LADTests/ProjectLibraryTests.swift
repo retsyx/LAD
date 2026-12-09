@@ -260,7 +260,7 @@ final class ProjectLibraryTests: XCTestCase {
     // MARK: Saving
 
     private func library() throws -> ProjectLibrary {
-        var library = ProjectLibrary()
+        var library = ProjectLibrary.initial()
         let datasheets = try library.addFolder(named: "Datasheets", in: nil, by: .user)
         try library.addDocument(named: "Motor.pdf", data: Self.pdf, in: datasheets, by: .user)
         try library.addDocument(named: "Memory.md", data: Data("The user prefers M3 hardware.\n".utf8), in: nil, by: .agent)
@@ -323,6 +323,24 @@ final class ProjectLibraryTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testANewDesignStartsWithTheDefaultFoldersWithoutSaving() async throws {
+        let autosaves = try temporaryDirectory().appendingPathComponent("autosaves")
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+        state.newProject()
+        XCTAssertEqual(state.library.children(of: nil).map(\.name), ["Hardware", "Manufacturing", "Memory"])
+        XCTAssertTrue(state.library.items.allSatisfy { $0.isFolder && $0.addedBy == .lad }, "LAD added them.")
+        XCTAssertFalse(state.canSaveProject, "The default folders alone don't start saving a new design.")
+        await state.prepareToQuit()
+        XCTAssertTrue((try? FileManager.default.contentsOfDirectory(atPath: autosaves.path))?.isEmpty ?? true)
+
+        // A design saved with them keeps who added them.
+        let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
+        try ProjectStore.write(project(ProjectLibrary.initial()), to: url)
+        ProjectPackage.clearSessionCache()
+        XCTAssertEqual(try ProjectStore.read(from: url).library?.map(\.addedBy), [.lad, .lad, .lad])
+    }
+
     // MARK: The user's files
 
     @MainActor
@@ -346,10 +364,11 @@ final class ProjectLibraryTests: XCTestCase {
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()
         let refusals = await state.addLibraryFiles([source, note], to: nil)
-        XCTAssertEqual(Set(state.library.items.compactMap { state.library.path(of: $0.id) }),
+        let added = state.library.items.filter { $0.addedBy != .lad }
+        XCTAssertEqual(Set(added.compactMap { state.library.path(of: $0.id) }),
                        ["Datasheets", "Datasheets/Controller.pdf", "Datasheets/Empty", "Datasheets/Motors",
                         "Datasheets/Motors/Stepper.md", "Note.txt"])
-        XCTAssertTrue(state.library.items.allSatisfy { $0.addedBy == .user })
+        XCTAssertTrue(added.allSatisfy { $0.addedBy == .user })
         XCTAssertEqual(refusals.count, 4, refusals.joined(separator: "\n"))
         XCTAssertTrue(refusals.contains { $0.contains("Helper.app") && $0.contains("programs or scripts") })
         XCTAssertTrue(refusals.contains { $0.contains("install.sh") && $0.contains("programs or scripts") })
@@ -377,7 +396,7 @@ final class ProjectLibraryTests: XCTestCase {
         _ = await state.addLibraryFiles([file], to: nil)
         var opened = [URL](), applications = [URL]()
         state.openLibraryFile = { opened.append($0); applications.append($1) }
-        let id = try XCTUnwrap(state.library.items.first?.id)
+        let id = try XCTUnwrap(try state.library.item(atPath: "Datasheet.pdf")?.id)
         try await state.openLibraryDocument(id)
         try await state.openLibraryDocument(id)
         XCTAssertEqual(opened.count, 2)
@@ -483,7 +502,7 @@ final class ProjectLibraryTests: XCTestCase {
         let file = root.appendingPathComponent("Notes.txt")
         try Data("Anodize black.\n".utf8).write(to: file)
         _ = await state.addLibraryFiles([file], to: nil)
-        let id = try XCTUnwrap(state.library.items.first?.id)
+        let id = try XCTUnwrap(try state.library.item(atPath: "Notes.txt")?.id)
         var applications = [URL]()
         state.openLibraryFile = { _, application in applications.append(application) }
         let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
@@ -555,11 +574,14 @@ final class ProjectLibraryTests: XCTestCase {
 
         // Within the pane, the same drag still moves the item.
         let otherFolder = try state.createLibraryFolder(named: "Archive", in: nil)
-        while view.numberOfRows < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        func archiveRow() -> ProjectLibraryOutline.Coordinator.Node? {
+            (0..<view.numberOfRows).lazy.compactMap { view.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node }
+                .first { $0.id == otherFolder }
+        }
+        while archiveRow() == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         let move = FinderDrag([promise], from: view)
         defer { move.draggingPasteboard.releaseGlobally() }
-        let archive = try XCTUnwrap((0..<view.numberOfRows).lazy.compactMap { view.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node }
-            .first { $0.id == otherFolder })
+        let archive = try XCTUnwrap(archiveRow())
         XCTAssertEqual(coordinator.outlineView(view, validateDrop: move, proposedItem: archive, proposedChildIndex: NSOutlineViewDropOnItemIndex), .move)
         XCTAssertTrue(coordinator.outlineView(view, acceptDrop: move, item: archive, childIndex: NSOutlineViewDropOnItemIndex))
         XCTAssertNotNil(try state.library.item(atPath: "Archive/Datasheets/Motors/Driver's spec.pdf"))
@@ -602,9 +624,9 @@ final class ProjectLibraryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let view = try XCTUnwrap(outline)
-        XCTAssertEqual(view.numberOfRows, 2, "The top level lists the folder and the note.")
+        XCTAssertEqual(view.numberOfRows, 5, "The top level lists the default folders, the added folder and the note.")
         view.expandItem(view.item(atRow: 0))
-        XCTAssertEqual(view.numberOfRows, 3)
+        XCTAssertEqual(view.numberOfRows, 6)
         view.selectRowIndexes([1], byExtendingSelection: false)
         let open = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
             windowNumber: panel.windowNumber, context: nil, characters: "o", charactersIgnoringModifiers: "o",
@@ -620,7 +642,7 @@ final class ProjectLibraryTests: XCTestCase {
               ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(view.numberOfRows, 3)
+        XCTAssertEqual(view.numberOfRows, 6)
 
         // A response's document button reveals it, opening its folder.
         view.collapseItem(view.item(atRow: 0))
@@ -656,6 +678,8 @@ final class ProjectLibraryTests: XCTestCase {
         let root = try temporaryDirectory()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()
+        // An empty library shows its placeholder.
+        state.removeLibraryItems(Set(state.library.items.map(\.id)))
         let source = root.appendingPathComponent("Drawings", isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#.utf8)

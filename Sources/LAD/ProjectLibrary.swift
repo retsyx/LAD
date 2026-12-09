@@ -2,9 +2,10 @@ import CryptoKit
 import Foundation
 import UniformTypeIdentifiers
 
-/// Who put an item in a design's library.
+/// Who put an item in a design's library: the user, an agent, or LAD,
+/// which starts a new design's library with its default folders.
 enum ProjectLibraryContributor: String, Codable, Sendable {
-    case user, agent
+    case user, agent, lad
 }
 
 /// A folder or document in a design's library. Items name their folder by
@@ -49,7 +50,19 @@ struct ProjectLibrary: Sendable, Equatable {
 
     private(set) var items: [ProjectLibraryItem] = []
 
+    /// The folders a new design's library starts with, so each kind of
+    /// document has the same place in every design: drawings and datasheets
+    /// of off-the-shelf parts, process details, and the agent's memories.
+    static let defaultFolders = ["Hardware", "Manufacturing", "Memory"]
+
     init() {}
+
+    /// A new design's library: its default folders.
+    static func initial(at date: Date = Date()) -> ProjectLibrary {
+        var library = ProjectLibrary()
+        for name in defaultFolders { _ = try? library.addFolder(named: name, in: nil, by: .lad, at: date) }
+        return library
+    }
 
     /// The items of a design that reading or saving already validated.
     init(validated items: [ProjectLibraryItem]) { self.items = items }

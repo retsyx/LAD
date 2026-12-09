@@ -72,6 +72,7 @@ INSTRUCTIONS = (
     "The design's library keeps long-term documents with the design, such as datasheets, process specifications, notes and your memories of the design. "
     "List and read it with lad_library, and add, arrange and remove documents and folders with lad_library_add, lad_library_create_folder, lad_library_move and lad_library_remove. "
     "It is strictly for long-term information that is important to the design, cannot be expressed in the design and should be kept with it: never add scripts, programs, plans, progress reports or scratch work. "
+    "File documents by kind: Hardware for drawings and datasheets of off-the-shelf parts, Manufacturing for process details, Memory for your memories of the design. "
     "Inputs and outputs are file references, never inline complete source files. Screenshots/render tools return actual PNG image content. "
     "For geometry changes, inspect and repair as many times as needed, then return the final complete program and its required assetIDs in the response schema."
 )
