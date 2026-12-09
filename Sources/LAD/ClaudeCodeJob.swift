@@ -64,7 +64,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         return environment
     }
 
-    private enum Terminal { case completed(Data), failed(String), sessionMissing(String), contextFull(String) }
+    private enum Terminal { case completed(Data), failed(String), unavailable(AgentConversationUnavailable.Reason, String) }
     private struct PendingSteer {
         var deadline: Date
         var continuation: CheckedContinuation<String, Error>
@@ -110,8 +110,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var emittedCommentary = 0
     private var toolUses: [String: ToolUse] = [:]
     private var structuredFallback: Data?
-    /// The session's context stayed full after Claude Code's own compaction.
-    private var contextFull = false
+    /// Why Claude Code reported that the session cannot take another turn.
+    private var unusableSession: AgentConversationUnavailable.Reason?
     private var resultCount = 0
     private static let maximumEventBytes = 32_000_000
     private static let maximumFinalBytes = 4_000_000
@@ -148,6 +148,9 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return establishedSessionID
     }
+
+    /// Claude Code starts its session for the request it read.
+    var receivedRequest: Bool { conversationID != nil }
 
     /// Image references are part of the text: Claude views the staged files
     /// with its file reader, so no image bytes enter the request.
@@ -290,8 +293,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         switch terminal {
         case .completed(let data): return data
         case .failed(let message): throw CodexError.failed(message)
-        case .sessionMissing(let message): throw AgentConversationUnavailable(reason: .missing, detail: message)
-        case .contextFull(let message): throw AgentConversationUnavailable(reason: .full, detail: message)
+        case .unavailable(let reason, let message): throw AgentConversationUnavailable(reason: reason, detail: message)
         }
     }
 
@@ -402,8 +404,15 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     private func handleAssistant(_ object: [String: Any]) {
         let isRoot = object["parent_tool_use_id"] as? String == nil
-        // Claude Code reports these only after its own compaction did not help.
-        if isRoot, ["prompt_too_long", "autocompact_thrashing"].contains(object["api_error"] as? String ?? "") { contextFull = true }
+        // Claude Code reports a full context only after its own compaction did
+        // not help. A rejected history fails the same way whenever it is sent.
+        if isRoot {
+            switch object["api_error"] as? String {
+            case "prompt_too_long", "autocompact_thrashing": unusableSession = .full
+            case "tool_history_mismatch": unusableSession = .rejected
+            default: break
+            }
+        }
         guard let message = object["message"] as? [String: Any],
               let content = message["content"] as? [[String: Any]] else { return }
         let eventID = object["uuid"] as? String ?? UUID().uuidString
@@ -484,10 +493,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             else { ending = .failed("The task completed without a bounded structured CAD response.") }
         } else {
             let message = Self.failureMessage(object, subtype: subtype)
-            if object["startup_failure_reason"] as? String == "resume_target_not_found" { ending = .sessionMissing(message) }
-            // The typed report can be absent; its text is then exactly this.
-            else if contextFull || (object["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "Prompt is too long" {
-                ending = .contextFull(message)
+            if object["startup_failure_reason"] as? String == "resume_target_not_found" { ending = .unavailable(.missing, message) }
+            else if let reason = unusableSession { ending = .unavailable(reason, message) }
+            // The typed report of a full context can be absent; its text is then exactly this.
+            else if (object["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "Prompt is too long" {
+                ending = .unavailable(.full, message)
             } else { ending = .failed(message) }
         }
         structuredFallback = nil

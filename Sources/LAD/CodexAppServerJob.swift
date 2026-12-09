@@ -51,6 +51,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var turnID: String?
     /// The started or resumed thread; unlike `threadID`, kept after shutdown.
     private var establishedThreadID: String?
+    /// The thread took the request into a turn.
+    private var startedTurn = false
     /// Turn sandboxes start without network access until a permission grant.
     private var networkAccess = false
     private var networkRestartPending = false
@@ -128,6 +130,10 @@ final class CodexAppServerJob: @unchecked Sendable {
     var conversationID: String? {
         lock.lock(); defer { lock.unlock() }
         return establishedThreadID
+    }
+    var receivedRequest: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return startedTurn
     }
 
     /// The app-server resolves each image file directly. Media bytes never
@@ -418,6 +424,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             guard let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String else {
                 throw CodexError.failed("The task returned an unreadable turn identifier.")
             }
+            lock.lock(); startedTurn = true; lock.unlock()
             activateTurn(id)
             if turn["status"] as? String != "inProgress" { completeTurn(turn) }
         case .steer:

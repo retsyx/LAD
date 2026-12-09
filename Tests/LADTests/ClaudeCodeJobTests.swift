@@ -74,6 +74,7 @@ final class ClaudeCodeJobTests: XCTestCase {
             XCTAssertEqual(error.reason, .missing)
         }
         XCTAssertNil(job.conversationID)
+        XCTAssertFalse(job.receivedRequest)
     }
 
     func testUnresumableSessionReportedOnlyInTextIsRecognized() async throws {
@@ -124,6 +125,25 @@ final class ClaudeCodeJobTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Prompt is too long")
         }
         XCTAssertEqual(job.conversationID, "session-1")
+        XCTAssertTrue(job.receivedRequest)
+    }
+
+    func testRejectedHistoryIsReported() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        init()
+        send({'type': 'assistant', 'uuid': str(uuid.uuid4()), 'parent_tool_use_id': None, 'api_error': 'tool_history_mismatch',
+              'message': {'content': [{'type': 'text', 'text': 'API Error: 400 tool_use ids were found without tool_result blocks'}]}})
+        send({'type': 'result', 'subtype': 'success', 'is_error': True,
+              'result': 'API Error: 400 tool_use ids were found without tool_result blocks', 'num_turns': 1})
+        """)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job(resuming: true).run(input: Data("Continue the design".utf8))
+            XCTFail("A session whose history the API refuses must not complete.")
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.reason, .rejected)
+            XCTAssertTrue(error.localizedDescription.contains("tool_use ids were found without tool_result blocks"))
+        }
     }
 
     func testResumedSessionFailureAfterStartingIsAnOrdinaryFailure() async throws {

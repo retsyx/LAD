@@ -88,6 +88,46 @@ final class AgentSessionCacheTests: XCTestCase {
     }
 
     @MainActor
+    func testReopenedProjectsSessionStillReceivesTheRequestThatNeverReachedIt() async throws {
+        let cache = AgentSessionCache(directory: try cacheDirectory())
+        let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
+        defer { fixture.remove() }
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let opened = CodexService(sessions: cache)
+        _ = try await opened.generate(project: project, prompt: "Analyze the board", current: nil, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        var history = [ChatMessage(role: "user", content: "Analyze the board"),
+                       ChatMessage(role: "assistant", content: "Ready.", phase: "response")]
+        try fixture.failNextResume()
+        do {
+            _ = try await opened.generate(project: project, prompt: "Add mounting holes", current: nil, history: history,
+                executable: fixture.executable.path, model: "", onProgress: { _ in })
+            XCTFail("The request must fail when the app-server stops before resuming.")
+        } catch {}
+        opened.endConversation()
+
+        history += [ChatMessage(role: "user", content: "Add mounting holes"),
+                    ChatMessage(role: "system", content: "Design could not be completed.")]
+        let reopened = CodexService(sessions: AgentSessionCache(directory: cache.directory))
+        _ = try await reopened.generate(project: project, prompt: "Try again", current: nil, history: history,
+            executable: fixture.executable.path, model: "", onProgress: { _ in })
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/resume"])
+        XCTAssertTrue(try String(contentsOf: fixture.inputURL, encoding: .utf8).contains(
+            "SINCE YOUR LAST TURN:\nASSISTANT [response]: Ready.\n\nUSER: Add mounting holes\n\nSYSTEM: Design could not be completed.\n\nUSER REQUEST:\nTry again"))
+        reopened.endConversation()
+    }
+
+    @MainActor
+    func testFailuresInARowOutlastReopening() throws {
+        let cache = AgentSessionCache(directory: try cacheDirectory())
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let failing = try conversation(in: cache, session: "s1")
+        failing.failedRequests = 1
+        cache.store(failing, for: project)
+        XCTAssertEqual(AgentSessionCache(directory: cache.directory).conversation(for: project, vendor: .codex)?.failedRequests, 1)
+    }
+
+    @MainActor
     func testEntriesExpireAfterThirtyDaysUnused() throws {
         let clock = TestClock()
         let cache = AgentSessionCache(directory: try cacheDirectory(), now: { clock.date })

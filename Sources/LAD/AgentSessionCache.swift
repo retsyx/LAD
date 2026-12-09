@@ -23,6 +23,9 @@ final class AgentSessionCache {
         /// The workspace folder's name in the cache directory.
         var workspace: String
         var lastUsed: Date
+        /// The conversation's own `unreceivedAfter` and `failedRequests`.
+        var unreceivedAfter: UUID?
+        var failedRequests: Int?
     }
 
     /// The app enables its cache once at launch, before any design opens.
@@ -74,6 +77,8 @@ final class AgentSessionCache {
         // A design keeps one conversation with one agent.
         if entry.vendor == vendor, let conversation = try? AgentConversation(vendor: vendor,
             workspace: directory.appendingPathComponent(entry.workspace, isDirectory: true), sessionID: entry.sessionID) {
+            conversation.unreceivedAfter = entry.unreceivedAfter
+            conversation.failedRequests = entry.failedRequests ?? 0
             return conversation
         }
         entries.remove(at: index)
@@ -87,7 +92,9 @@ final class AgentSessionCache {
         guard let sessionID = conversation.sessionID else { return }
         let workspace = conversation.workspace.lastPathComponent
         entries.removeAll { $0.key == key || $0.workspace == workspace }
-        entries.insert(Entry(key: key, vendor: conversation.vendor, sessionID: sessionID, workspace: workspace, lastUsed: now()), at: 0)
+        entries.insert(Entry(key: key, vendor: conversation.vendor, sessionID: sessionID, workspace: workspace, lastUsed: now(),
+                             unreceivedAfter: conversation.unreceivedAfter,
+                             failedRequests: conversation.failedRequests == 0 ? nil : conversation.failedRequests), at: 0)
         conversation.keepsWorkspace = true
         _ = prune()
         save()

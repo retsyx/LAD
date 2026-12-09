@@ -119,6 +119,8 @@ protocol AgentTaskJob: AnyObject, Sendable {
     /// it. It stays readable after the task ends so the design's next request
     /// can continue that conversation.
     var conversationID: String? { get }
+    /// Whether the agent took this task's request into its conversation.
+    var receivedRequest: Bool { get }
     func run(input: Data, imagePaths: [String]) async throws -> Data
     func steer(text: String, imagePaths: [String]) async throws -> String
     func cancel()
@@ -130,14 +132,18 @@ protocol AgentTaskJob: AnyObject, Sendable {
 extension CodexAppServerJob: AgentTaskJob {}
 
 /// The agent cannot continue the design's conversation, so the request can run
-/// in a new one. Only the agent's own report decides this; any other failure
-/// leaves the conversation to continue.
+/// in a new one. Only the agent's own report decides this. Other failures leave
+/// the conversation to continue, unless it keeps failing and a new session
+/// completes the request.
 struct AgentConversationUnavailable: LocalizedError {
     enum Reason: Sendable {
         /// The agent does not have the session to resume. Nothing was started.
         case missing
         /// The session's context stayed full after the agent's own compaction.
         case full
+        /// The model's API refuses the session's history, so every turn that
+        /// sends it fails the same way.
+        case rejected
     }
     let reason: Reason
     let detail: String
@@ -160,6 +166,12 @@ final class AgentConversation: @unchecked Sendable {
     var sessionID: String?
     /// Set while the session cache refers to the workspace.
     var keepsWorkspace = false
+    /// The last message the design had saved before the first request that
+    /// did not reach the session. The session's knowledge ends at the latest
+    /// user message up to this one; nil while every request reached it.
+    var unreceivedAfter: UUID?
+    /// Requests in a row that the session received and then failed.
+    var failedRequests = 0
 
     init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor

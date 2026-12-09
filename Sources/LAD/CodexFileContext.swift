@@ -9,6 +9,9 @@ struct CodexSourceReference: Codable, Sendable {
     var readPath: String
     var sha256: String
     var byteCount: Int
+    /// The saved attachment a source snapshot comes from, as the
+    /// conversation file names it.
+    var attachmentID: UUID? = nil
 }
 
 /// Complete image history is indexed locally, so a reference to an older log
@@ -44,11 +47,13 @@ struct CodexRequestViewHistoryReference: Codable, Sendable {
 }
 
 /// One saved conversation message, a line of the staged conversation file.
-/// Attachments and its request view are IDs into the other manifests.
+/// Attachment and request view IDs match those in the other manifests.
 struct CodexConversationRecord: Codable, Sendable {
     struct Attachment: Codable, Sendable {
         var id: UUID
         var name: String
+        /// The original location, which a newer snapshot of the same file shares.
+        var path: String
     }
     var id: UUID
     var date: Date
@@ -60,7 +65,7 @@ struct CodexConversationRecord: Codable, Sendable {
 
     init(_ message: ChatMessage) {
         id = message.id; date = message.date; role = message.role; phase = message.phase; content = message.content
-        attachments = message.attachments.map { $0.map { Attachment(id: $0.id, name: $0.name) } }
+        attachments = message.attachments.map { $0.map { Attachment(id: $0.id, name: $0.name, path: $0.path) } }
         requestViewID = message.requestView?.id
     }
 }
@@ -163,7 +168,8 @@ struct CodexFileContext: Sendable {
                 let data = source.data
                 try write(data, to: url)
                 let digest = SHA256.hexDigest(data)
-                let reference = CodexSourceReference(name: source.name, path: source.path, readPath: url.path, sha256: digest, byteCount: data.count)
+                let reference = CodexSourceReference(name: source.name, path: source.path, readPath: url.path, sha256: digest,
+                                                     byteCount: data.count, attachmentID: source.id)
                 references.append(reference)
             }
         }

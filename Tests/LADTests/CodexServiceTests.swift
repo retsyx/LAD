@@ -388,6 +388,13 @@ final class CodexServiceTests: XCTestCase {
         try assertReferencedSources([current, historic], request: request, fixture: fixture)
         XCTAssertFalse(request.contains("FINAL_FULL_SOURCE_SENTINEL"))
         XCTAssertFalse(request.contains("OLD_SOURCE_END_SENTINEL"))
+        // The earlier message's attachment leads to its staged snapshot.
+        let staged = try JSONDecoder().decode([CodexSourceReference].self,
+                                              from: contextSection("ATTACHED SOURCE FILE REFERENCES (JSON):", in: request))
+        XCTAssertEqual(staged.map(\.attachmentID), [current.id, historic.id])
+        let saved = try XCTUnwrap(try fixture.stagedConversation(request: request).first?.attachments?.first)
+        XCTAssertEqual(saved.id, historic.id)
+        XCTAssertEqual(saved.path, historic.path)
         try fixture.assertJobWasCleanedUp()
     }
 
