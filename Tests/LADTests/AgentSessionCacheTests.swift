@@ -5,24 +5,31 @@ import XCTest
 /// A design's agent conversation outlives the open design on this Mac.
 final class AgentSessionCacheTests: XCTestCase {
     @MainActor
-    func testReopenedDesignContinuesItsConversationInItsWorkspace() async throws {
+    func testReopenedProjectContinuesItsConversationInItsWorkspace() async throws {
         let cache = AgentSessionCache(directory: try cacheDirectory())
         let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
         defer { fixture.remove() }
-        let design = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
         let opened = CodexService(sessions: cache)
-        _ = try await opened.generate(design: design, prompt: "Analyze the board", current: nil, history: [],
+        _ = try await opened.generate(project: project, prompt: "Analyze the board", current: nil, history: [],
             executable: fixture.executable.path, model: "", onProgress: { _ in })
         let workspace = try workingDirectory(fixture)
         XCTAssertEqual(workspace.deletingLastPathComponent().resolvingSymlinksInPath(), cache.directory.resolvingSymlinksInPath())
+        let manager = FileManager.default
         try Data("outline 80 x 50".utf8).write(to: workspace.appendingPathComponent("notes.txt"))
+        try manager.createDirectory(at: workspace.appendingPathComponent("context"), withIntermediateDirectories: true)
+        try Data("partial".utf8).write(to: workspace.appendingPathComponent("tmp/scratch"))
         opened.endConversation()
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("notes.txt").path),
+        XCTAssertTrue(manager.fileExists(atPath: workspace.appendingPathComponent("notes.txt").path),
                       "Closing the design keeps its cached workspace.")
+        for name in AgentConversation.restagedFolders + ["tmp"] {
+            XCTAssertFalse(manager.fileExists(atPath: workspace.appendingPathComponent(name).path),
+                           "Closing the design leaves out \(name).")
+        }
 
         // The design reopens after LAD relaunches.
         let reopened = CodexService(sessions: AgentSessionCache(directory: cache.directory))
-        _ = try await reopened.generate(design: design, prompt: "Add mounting holes", current: nil,
+        _ = try await reopened.generate(project: project, prompt: "Add mounting holes", current: nil,
             history: [ChatMessage(role: "user", content: "Analyze the board")],
             executable: fixture.executable.path, model: "", onProgress: { _ in })
         XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume"])
@@ -34,7 +41,7 @@ final class AgentSessionCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testCopiesAndOtherDesignsAtTheSamePathStartTheirOwnConversations() async throws {
+    func testCopiesAndOtherProjectsAtTheSamePathStartTheirOwnConversations() async throws {
         let cache = AgentSessionCache(directory: try cacheDirectory())
         let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
         defer { fixture.remove() }
@@ -42,9 +49,9 @@ final class AgentSessionCacheTests: XCTestCase {
         let copy = AgentConversationKey(path: "/Designs/Bracket copy.lad", projectID: original.projectID)
         let replacement = AgentConversationKey(path: original.path, projectID: UUID())
         var workspaces: [URL] = []
-        for design in [original, copy, replacement] {
+        for project in [original, copy, replacement] {
             let service = CodexService(sessions: cache)
-            _ = try await service.generate(design: design, prompt: "Analyze the board", current: nil, history: [],
+            _ = try await service.generate(project: project, prompt: "Analyze the board", current: nil, history: [],
                 executable: fixture.executable.path, model: "", onProgress: { _ in })
             workspaces.append(try workingDirectory(fixture))
             service.endConversation()
@@ -57,11 +64,11 @@ final class AgentSessionCacheTests: XCTestCase {
     @MainActor
     func testCachedConversationTheAgentCannotResumeIsReplaced() async throws {
         let cache = AgentSessionCache(directory: try cacheDirectory())
-        let design = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
         let first = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
         defer { first.remove() }
         let opened = CodexService(sessions: cache)
-        _ = try await opened.generate(design: design, prompt: "Analyze the board", current: nil, history: [],
+        _ = try await opened.generate(project: project, prompt: "Analyze the board", current: nil, history: [],
             executable: first.executable.path, model: "", onProgress: { _ in })
         let original = try workingDirectory(first)
         opened.endConversation()
@@ -70,7 +77,7 @@ final class AgentSessionCacheTests: XCTestCase {
         let second = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: false)
         defer { second.remove() }
         let reopened = CodexService(sessions: cache)
-        _ = try await reopened.generate(design: design, prompt: "Add mounting holes", current: nil, history: [],
+        _ = try await reopened.generate(project: project, prompt: "Add mounting holes", current: nil, history: [],
             executable: second.executable.path, model: "", onProgress: { _ in })
         XCTAssertEqual(try threadMethods(second), ["thread/resume", "thread/start"])
         let replacement = try workingDirectory(second)
@@ -84,13 +91,13 @@ final class AgentSessionCacheTests: XCTestCase {
     func testEntriesExpireAfterThirtyDaysUnused() throws {
         let clock = TestClock()
         let cache = AgentSessionCache(directory: try cacheDirectory(), now: { clock.date })
-        let design = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
-        try cache.store(conversation(in: cache, session: "s1"), for: design)
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        try cache.store(conversation(in: cache, session: "s1"), for: project)
         clock.advance(days: 29)
-        XCTAssertEqual(cache.conversation(for: design, vendor: .codex)?.sessionID, "s1",
+        XCTAssertEqual(cache.conversation(for: project, vendor: .codex)?.sessionID, "s1",
                        "Opening a design does not count as using its conversation.")
         clock.advance(days: 2)
-        XCTAssertNil(cache.conversation(for: design, vendor: .codex))
+        XCTAssertNil(cache.conversation(for: project, vendor: .codex))
         XCTAssertTrue(cache.entries.isEmpty)
     }
 
@@ -99,13 +106,13 @@ final class AgentSessionCacheTests: XCTestCase {
         let clock = TestClock()
         let directory = try cacheDirectory()
         let cache = AgentSessionCache(directory: directory, maximumEntries: 2, now: { clock.date })
-        let designs = (0..<3).map { AgentConversationKey(path: "/Designs/\($0).lad", projectID: UUID()) }
+        let projects = (0..<3).map { AgentConversationKey(path: "/Designs/\($0).lad", projectID: UUID()) }
         let conversations = try (0..<3).map { try conversation(in: cache, session: "s\($0)") }
         for index in [0, 1, 0, 2] {
             clock.advance(days: 1)
-            cache.store(conversations[index], for: designs[index])
+            cache.store(conversations[index], for: projects[index])
         }
-        XCTAssertEqual(cache.entries.map(\.key), [designs[2], designs[0]],
+        XCTAssertEqual(cache.entries.map(\.key), [projects[2], projects[0]],
                        "Using a design's conversation again makes it the most recent.")
 
         // Relaunching removes the workspace that no entry refers to.
@@ -119,7 +126,7 @@ final class AgentSessionCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testRenamedDesignKeepsItsConversation() throws {
+    func testRenamedProjectKeepsItsConversation() throws {
         let cache = AgentSessionCache(directory: try cacheDirectory())
         let before = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
         let after = AgentConversationKey(path: "/Designs/Mount.lad", projectID: before.projectID)
@@ -134,10 +141,10 @@ final class AgentSessionCacheTests: XCTestCase {
     @MainActor
     func testAnotherAgentDoesNotContinueTheConversation() throws {
         let cache = AgentSessionCache(directory: try cacheDirectory())
-        let design = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
-        try cache.store(conversation(in: cache, session: "s1"), for: design)
-        XCTAssertNil(cache.conversation(for: design, vendor: .claude))
-        XCTAssertNil(cache.conversation(for: design, vendor: .codex), "A design keeps one conversation with one agent.")
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        try cache.store(conversation(in: cache, session: "s1"), for: project)
+        XCTAssertNil(cache.conversation(for: project, vendor: .claude))
+        XCTAssertNil(cache.conversation(for: project, vendor: .codex), "A design keeps one conversation with one agent.")
     }
 
     @MainActor

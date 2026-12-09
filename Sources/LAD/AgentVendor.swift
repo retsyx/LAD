@@ -178,7 +178,14 @@ final class AgentConversation: @unchecked Sendable {
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    deinit { if !keepsWorkspace { try? FileManager.default.removeItem(at: workspace) } }
+    /// A kept workspace keeps only the agent's own files and environments:
+    /// LAD restages its folders for every request, and the task's temporary
+    /// files end with the conversation.
+    deinit {
+        let manager = FileManager.default
+        guard keepsWorkspace else { try? manager.removeItem(at: workspace); return }
+        for name in Self.restagedFolders + ["tmp"] { try? manager.removeItem(at: workspace.appendingPathComponent(name)) }
+    }
 
     /// LAD restages its own folders for every request; the agent's files and
     /// any isolated environments elsewhere in the workspace remain.

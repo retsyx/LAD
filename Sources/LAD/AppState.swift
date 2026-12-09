@@ -1397,7 +1397,7 @@ final class AppState {
                 }
                 autosave()
                 guard vendor.resolveExecutable(path) != nil else { throw LADError.message(vendor.setupMessage) }
-                let result = try await codex.generate(vendor: vendor, design: agentConversationKey, prompt: text, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                let result = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: text, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,
@@ -1486,7 +1486,7 @@ final class AppState {
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
                     """
                     earlierLibraryDocuments = codex.responseLibraryDocuments
-                    let repairResult = try await codex.generate(vendor: vendor, design: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                    let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
                                                      python: runtime, threads: cores, engine: engine, viewport: viewportView,

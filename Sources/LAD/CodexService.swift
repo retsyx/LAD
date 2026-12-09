@@ -88,7 +88,7 @@ final class CodexService {
 
     func generate(
         vendor: AgentVendor = .codex,
-        design: AgentConversationKey? = nil,
+        project: AgentConversationKey? = nil,
         prompt: String,
         current: ModelSpec?,
         history: [ChatMessage],
@@ -137,7 +137,7 @@ final class CodexService {
         // A design keeps one conversation with one agent. Another agent cannot
         // resume it, and a conversation the agent cannot resume is replaced.
         if let current = conversation, current.vendor != vendor { discard(current) }
-        let continuing = try conversation ?? design.flatMap { sessions?.conversation(for: $0, vendor: vendor) }
+        let continuing = try conversation ?? project.flatMap { sessions?.conversation(for: $0, vendor: vendor) }
             ?? newConversation(vendor)
         conversation = continuing
 
@@ -224,14 +224,14 @@ final class CodexService {
                 data = try await withTaskCancellationHandler {
                     try await job.run(input: Data(request.text.utf8), imagePaths: request.images)
                 } onCancel: { job.cancel() }
-                record(job, in: conversation, design: design)
+                record(job, in: conversation, project: project)
             } catch let unavailable as AgentConversationUnavailable {
                 if self.conversation === conversation { discard(conversation) }
                 throw unavailable
             } catch {
                 // Stopped and failed tasks leave the agent's session intact, so
                 // the design's next request continues it.
-                record(job, in: conversation, design: design)
+                record(job, in: conversation, project: project)
                 guard let error = error as? CodexError else { throw error }
                 let diagnostic = error.localizedDescription
                 let lower = diagnostic.lowercased()
@@ -326,10 +326,10 @@ final class CodexService {
 
     /// Keeps the agent's thread or session for the design's next request, and
     /// on this Mac for the design's next opening.
-    private func record(_ job: AgentTaskJob, in conversation: AgentConversation, design: AgentConversationKey?) {
+    private func record(_ job: AgentTaskJob, in conversation: AgentConversation, project: AgentConversationKey?) {
         guard self.conversation === conversation else { return }
         if let id = job.conversationID { conversation.sessionID = id }
-        if let design { sessions?.store(conversation, for: design) }
+        if let project { sessions?.store(conversation, for: project) }
     }
 
     private func newConversation(_ vendor: AgentVendor) throws -> AgentConversation {
