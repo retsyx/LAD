@@ -105,9 +105,11 @@ final class CADAgentTools {
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
          permissionController: AgentPermissionController? = nil, permissionWindow: NSWindow? = nil,
-         library: ProjectLibraryConnection? = nil) throws {
+         library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = []) throws {
         workspace = try CADAgentWorkspace(directory: directory)
         self.library = library
+        // A repair continues the response, with the images it attached so far.
+        self.attachedImages = attachedImages.map { (Self.imageTitle(of: $0), $0) }
         self.python = python
         self.threads = threads
         self.current = current
@@ -551,7 +553,6 @@ final class CADAgentTools {
             let selected: [CADInputAsset]
             if let version {
                 let assets = version.model.inputAssets ?? []
-                try ProjectStore.validateInputAssets(assets)
                 selected = try resolveAssets(ids: ids, available: Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) }))
             } else { selected = try resolveAssets(ids: ids) }
             let model = ModelSpec(title: try boundedText("title", arguments, fallback: version?.model.title ?? "Untitled design", maximum: 160),
@@ -2080,7 +2081,7 @@ final class CADAgentTools {
         }
         var image = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
         try checkCancellation()
-        image.name = title + "." + image.fileExtension
+        image.name = Self.imageName(title: title, extension: image.fileExtension)
         // Another call may have changed the attached images during the read.
         let index = attached()
         let others = attachedImages.enumerated().filter { $0.offset != index }.map(\.element)
@@ -2184,13 +2185,27 @@ final class CADAgentTools {
         }
     }
 
+    /// The title and the image's "png" or "jpg" extension make its saved
+    /// name, which must keep that extension and fit the attachment name limit.
     private func imageTitle(_ values: [String: Any]) throws -> String {
         let title = (values["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !title.isEmpty, title.count <= Self.maximumImageTitleLength,
-              title.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        guard !title.isEmpty, title.count <= Self.maximumImageTitleLength, ProjectDemonstration.isOneLine(title) else {
             throw LADError.message("An attached image needs a one-line title of at most \(Self.maximumImageTitleLength) characters.")
         }
+        let name = Self.imageName(title: title, extension: "png")
+        guard name.utf8.count <= SourceImport.maximumNameBytes else {
+            throw LADError.message("The image title is too long; use a shorter one.")
+        }
+        guard (name as NSString).pathExtension == "png" else {
+            throw LADError.message("An image title can't end with “/”, and what follows its last “/” can't be only dots.")
+        }
         return title
+    }
+
+    private static func imageName(title: String, extension ext: String) -> String { title + "." + ext }
+
+    static func imageTitle(of image: SourceAttachment) -> String {
+        String(image.name.dropLast(image.fileExtension.count + 1))
     }
 
     /// One staged step as the agent wrote it: validated, with cameras and
@@ -2301,8 +2316,7 @@ final class CADAgentTools {
             var label: String?
             if let raw = values["label"] {
                 let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
-                guard let text = raw as? String, !text.isEmpty, text.count <= maximum,
-                      text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                guard let text = raw as? String, !text.isEmpty, text.count <= maximum, ProjectDemonstration.isOneLine(text) else {
                     throw LADError.message("A dimension label must be one line of at most \(maximum) characters.")
                 }
                 label = text
@@ -2403,8 +2417,7 @@ final class CADAgentTools {
             var label: String?
             if let raw = values["label"] {
                 let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
-                guard let text = raw as? String, !text.isEmpty, text.count <= maximum,
-                      text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                guard let text = raw as? String, !text.isEmpty, text.count <= maximum, ProjectDemonstration.isOneLine(text) else {
                     throw LADError.message("A highlight label must be one line of at most \(maximum) characters.")
                 }
                 label = text

@@ -70,6 +70,13 @@ final class CADAgentAttachImageToolTests: XCTestCase {
             ("outside the workspace", ["path": "/etc/hosts", "title": "Hosts"]),
             ("empty title", ["path": first.path, "title": "  "]),
             ("two-line title", ["path": first.path, "title": "Two\nlines"]),
+            ("line separator", ["path": first.path, "title": "Two\u{2028}lines"]),
+            ("paragraph separator", ["path": first.path, "title": "Two\u{2029}paragraphs"]),
+            ("title ending in a slash", ["path": first.path, "title": "Side A/"]),
+            ("title of dots", ["path": first.path, "title": ".."]),
+            ("dots after a slash", ["path": first.path, "title": "Side A/."]),
+            ("title past the saved name limit", ["path": first.path,
+                "title": String(repeating: "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", count: CADAgentTools.maximumImageTitleLength)]),
             ("long title", ["path": first.path, "title": String(repeating: "T", count: CADAgentTools.maximumImageTitleLength + 1)]),
             ("no title", ["path": first.path]),
             ("unknown argument", ["path": first.path, "title": "Other", "caption": "Extra"]),
@@ -95,6 +102,49 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": extra.path, "title": "First"])
         XCTAssertEqual(tools.responseImages().count, SourceImport.maximumImages, "Replacing one keeps room for it.")
         XCTAssertEqual(tools.responseImages().first?.imageData, try Data(contentsOf: extra))
+    }
+
+    @MainActor
+    func testATitleIsAnyOneLineTextThatNamesASavableImage() async throws {
+        let fixture = try AttachImageFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let titles = ["Front/back view", "Before / after", "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+                      "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{200F}\u{05E9}\u{05DC}\u{05D5}\u{05DD}", "Ends with a dot."]
+        for (index, title) in titles.enumerated() {
+            let url = try fixture.write(try image(red: UInt8(40 + index)), "title-\(index).png")
+            _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": url.path, "title": title])
+        }
+        let images = tools.responseImages()
+        XCTAssertEqual(images.map(\.fileExtension), Array(repeating: "png", count: titles.count))
+        XCTAssertEqual(images.map(CADAgentTools.imageTitle(of:)), titles)
+        try SourceImport.validateAttachments(images)
+        let longest = String(repeating: "\u{05E9}", count: CADAgentTools.maximumImageTitleLength)
+        XCTAssertLessThanOrEqual(longest.utf8.count + 4, SourceImport.maximumNameBytes)
+    }
+
+    @MainActor
+    func testARepairKeepsTheImagesItsResponseAttachedBefore() async throws {
+        let fixture = try AttachImageFixture()
+        defer { fixture.remove() }
+        let earlier = try (0..<SourceImport.maximumImages).map { index in
+            var image = try SourceImport.imageAttachment(data: try image(red: UInt8(index)), path: "/earlier/\(index).png")
+            image.name = "Image \(index).png"
+            return image
+        }
+        let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: nil,
+                                      currentPreview: nil, engine: EngineService(), attachedImages: earlier)
+        XCTAssertEqual(tools.responseImages(), earlier, "The repair starts with what its response attached.")
+        let replacement = try fixture.write(try image(red: 200), "replacement.png")
+        do {
+            _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": replacement.path, "title": "Another"])
+            XCTFail("The earlier images count toward the response's limit.")
+        } catch {}
+        let metadata = try await tools.handle(name: "lad_attach_image", arguments: ["path": replacement.path, "title": "image 3"]).metadata
+        XCTAssertEqual(metadata["replaced"] as? Bool, true)
+        XCTAssertEqual(tools.responseImages().map(\.name), earlier.indices.map { $0 == 3 ? "image 3.png" : "Image \($0).png" })
+        _ = try await tools.handle(name: "lad_attach_image", arguments: ["title": "Image 0"])
+        XCTAssertEqual(tools.responseImages().count, SourceImport.maximumImages - 1)
     }
 
     func testOnlyLADsOwnAgentCanAttachImages() throws {
@@ -138,6 +188,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
                 else { UserDefaults.standard.removeObject(forKey: "codexPath") }
             }
             let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")))
+            defer { await state.prepareToQuit() }
             state.newProject()
             state.prompt = "Show me the lid clearance."
             state.submit()
@@ -155,8 +206,36 @@ final class CADAgentAttachImageToolTests: XCTestCase {
             let project = LADProject(messages: state.messages, revisions: state.revisions, selectedRevisionID: state.selectedRevisionID)
             let restored = try ProjectStore.decode(ProjectStore.encode(project))
             XCTAssertEqual(restored.messages.last?.attachments, response.attachments, "The images are saved with the design.")
-            await state.prepareToQuit()
         }
+    }
+
+    @MainActor
+    func testARepairedDesignKeepsTheImagesItsFirstAttemptAttached() async throws {
+        let picture = try image(red: 75)
+        let fixture = try AgentImageTurnFixture(status: "ready", image: picture,
+                                                firstScript: "raise ValueError('The lid fillet is larger than the lid.')\n")
+        defer { fixture.remove() }
+        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
+        UserDefaults.standard.set(fixture.codex.executable.path, forKey: "codexPath")
+        defer {
+            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
+            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+        }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")))
+        defer { await state.prepareToQuit() }
+        state.newProject()
+        state.prompt = "Show me the lid clearance."
+        state.submit()
+        let deadline = ContinuousClock.now + .seconds(180)
+        while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(state.isWorking)
+        XCTAssertNil(state.error)
+        XCTAssertTrue(state.messages.contains { $0.role == "system" && $0.content.hasPrefix("CAD validation failed") },
+                      "The first attempt's design is repaired.")
+        let response = try XCTUnwrap(state.messages.last)
+        XCTAssertEqual(response.phase, "final_answer")
+        XCTAssertEqual(response.attachments?.map(\.name), ["Lid clearance.png"], "The repair attached nothing and kept the image.")
+        XCTAssertEqual(response.attachments?.map(\.imageData), [picture])
     }
 
     func testTheImageManifestTellsTheAgentWhichImagesItsResponsesAttached() throws {
@@ -174,7 +253,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         let manifest = try decoder.decode([CodexImageReference].self,
                                           from: Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(files.imageManifestPath))))
         XCTAssertEqual(manifest.map(\.attachmentID), [current.id, reference.id, illustration.id])
-        XCTAssertEqual(manifest.map(\.messageRole), [nil, "user", "assistant"])
+        XCTAssertEqual(manifest.map(\.messageRole), ["user", "user", "assistant"], "The request's own images are the user's.")
     }
 
     private func image(red: UInt8, type: UTType = .png) throws -> Data {
@@ -213,26 +292,40 @@ private struct AttachImageFixture {
 }
 
 /// An agent turn that attaches one workspace image, then answers with `status`
-/// or fails.
+/// or fails. With `firstScript`, that first design fails its final build and
+/// the repair turn that follows answers with the bracket, attaching nothing.
 private struct AgentImageTurnFixture {
     let directory: URL
     let codex: FakeCodex
 
-    init(status: String, image: Data) throws {
+    init(status: String, image: Data, firstScript: String? = nil) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AgentImageTurn-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let model = ModelSpec.bracket
+        func design(_ script: String) -> [String: Any] {
+            ["status": "ready", "message": "", "assetIDs": [],
+             "model": ["title": model.title, "summary": model.summary, "units": model.units, "script": script]]
+        }
+        func json(_ value: [String: Any]) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+        }
         let response: [String: Any] = status == "ready"
-            ? ["status": "ready", "message": "", "assetIDs": [],
-               "model": ["title": model.title, "summary": model.summary, "units": model.units, "script": model.script]]
+            ? design(firstScript ?? model.script)
             : ["status": status, "message": "The lid clears the base by 2 mm.", "assetIDs": [], "model": NSNull()]
         let configuration: [String: Any] = ["status": status, "image": image.base64EncodedString(),
-            "response": String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self)]
+            "response": try json(response), "repair": try json(design(model.script)),
+            "turns": directory.appendingPathComponent("turns").path]
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'PY'
         import base64, json, pathlib, sys, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
+        turns=pathlib.Path(config['turns'])
+        turn=int(turns.read_text()) if turns.exists() else 0
+        turns.write_text(str(turn+1))
+        if turn>0:
+            pathlib.Path('model.json').write_text(config['repair'])
+            sys.exit(0)
         pathlib.Path('renders').mkdir(exist_ok=True)
         pathlib.Path('renders/clearance.png').write_bytes(base64.b64decode(config['image']))
         identity=str(uuid.uuid4())

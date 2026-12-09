@@ -29,6 +29,7 @@ enum SourceImport {
     static let maximumImageFileBytes = 20 * 1_048_576
     static let maximumImageTotalBytes = 64 * 1_048_576
     static let maximumAttachmentCount = maximumFiles + maximumImages
+    static let maximumNameBytes = 1_024
     static let maximumImagePixels = 64_000_000
     static let maximumImageDimension = 16_384
     static let supportedExtensions: Set<String> = ["fs", "scad", "py", "json", "txt", "kicad_pcb"]
@@ -98,14 +99,10 @@ enum SourceImport {
         return result
     }
 
+    /// Checks a set of attachments against the per-request limits and each
+    /// one's record. Payloads are checked once, when `imageAttachment` or
+    /// `load` makes them, so saved attachments' bytes are trusted.
     static func validateAttachments(_ attachments: [SourceAttachment]) throws {
-        var verified: [String: Data] = [:]
-        try validateAttachments(attachments, verifiedPayloads: &verified)
-    }
-
-    /// A design can reference the same payload in its chat, queue and draft.
-    /// Validate shared bytes once without trusting a claimed hash alone.
-    static func validateAttachments(_ attachments: [SourceAttachment], verifiedPayloads: inout [String: Data]) throws {
         guard attachments.count <= maximumAttachmentCount, Set(attachments.map(\.id)).count == attachments.count else {
             throw LADError.message("The prompt contains too many attachments or duplicate attachment IDs.")
         }
@@ -118,36 +115,20 @@ enum SourceImport {
             throw LADError.message("Attach at most ten images, totaling no more than 64 MiB, per request.")
         }
         for attachment in attachments {
-            guard !attachment.name.isEmpty, attachment.name.utf8.count <= 1_024,
+            guard !attachment.name.isEmpty, attachment.name.utf8.count <= maximumNameBytes,
                   !attachment.path.isEmpty, attachment.path.utf8.count <= 16_384 else {
                 throw LADError.message("An attachment has an invalid name or file reference.")
             }
-            let bytes = attachment.data
-            let key = "\(attachment.isImage ? "image:\(attachment.fileExtension)" : "source"):\(attachment.sha256)"
             if attachment.isImage {
-                guard attachment.content.isEmpty, !bytes.isEmpty, bytes.count <= maximumImageFileBytes,
+                guard attachment.content.isEmpty, attachment.byteCount > 0, attachment.byteCount <= maximumImageFileBytes,
                       ["png", "jpg", "jpeg"].contains(attachment.fileExtension) else {
                     throw LADError.message("An attached image is empty, invalid, or exceeds the 20 MiB image limit.")
                 }
             } else {
-                guard !bytes.isEmpty, bytes.count <= maximumFileBytes, !attachment.content.contains("\0") else {
+                guard attachment.byteCount > 0, attachment.byteCount <= maximumFileBytes else {
                     throw LADError.message("An attached source file is empty, invalid, or exceeds the source size limit.")
                 }
             }
-            if let verified = verifiedPayloads[key] {
-                guard verified == bytes else { throw LADError.message("An attachment failed its integrity check.") }
-                continue
-            }
-            guard attachment.sha256 == SHA256.hexDigest(bytes) else { throw LADError.message("An attachment failed its integrity check.") }
-            if attachment.isImage {
-                let info = try imageSource(bytes)
-                let expected = attachment.fileExtension == "png" ? UTType.png.identifier : UTType.jpeg.identifier
-                guard info.type == expected, info.orientation == 1, CGImageSourceGetCount(info.source) == 1,
-                      thumbnail(info.source, maximumDimension: 256) != nil else {
-                    throw LADError.message("An attached image has an invalid or unsupported image payload.")
-                }
-            }
-            verifiedPayloads[key] = bytes
         }
     }
 

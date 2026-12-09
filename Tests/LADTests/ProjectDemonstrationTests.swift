@@ -182,6 +182,19 @@ final class ProjectDemonstrationTests: XCTestCase {
                              "A highlight group needs a part or a feature.")
     }
 
+    func testOneLineTextKeepsJoinersAndDirectionMarksButNoLineBreaks() throws {
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}"
+        for text in [persian, "Family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{200F}\u{05E9}\u{05DC}\u{05D5}\u{05DD}", "Soft\u{00AD}hyphen"] {
+            XCTAssertTrue(ProjectDemonstration.isOneLine(text), text)
+        }
+        for text in ["Two\nlines", "Two\u{2028}lines", "Two\u{2029}paragraphs", "Tab\there", "Bell\u{0007}"] {
+            XCTAssertFalse(ProjectDemonstration.isOneLine(text), text)
+        }
+        XCTAssertNoThrow(try ProjectDemonstration.resolve(title: persian, steps: [ProjectDemonstrationStepSpec(caption: persian)],
+                                                          version: version(), solve: Self.posed))
+        XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "Two\u{2028}lines")]))
+    }
+
     func testAStepsCameraFramesThePartsItShowsWhereItShowsThem() throws {
         let solids: [Int: [Double]] = [0: [-60, -40, 0, 0, 40, 20], 1: [-60, -40, 20, 0, 40, 36], 2: [0, -10, 0, 10, 10, 10],
                                        3: [10, -30, 0, 60, 30, 5]]

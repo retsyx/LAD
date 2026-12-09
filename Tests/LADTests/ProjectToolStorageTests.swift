@@ -138,18 +138,24 @@ final class ProjectToolStorageTests: XCTestCase {
     }
 
     func testAuditSourceSnapshotsRejectBinaryGeometryDisplayCachesAndUnsafeMetadata() throws {
-        let sources: [ProjectActivityFile] = [
-            ProjectActivityFile(name: "frame.png", path: "/workspace/frame.png", data: Data([0x89, 0x50, 0x4E, 0x47])),
-            ProjectActivityFile(name: "solid.step", path: "/workspace/solid.step", data: step),
+        // Recording a snapshot checks its contents; saving checks its record.
+        let contents: [ProjectActivityFile] = [
             ProjectActivityFile(name: "disguised.txt", path: "/workspace/disguised.txt", data: step),
             ProjectActivityFile(name: "disguised.json", path: "/workspace/disguised.json", data: Data("{\"vertices\":[],\"triangles\":[],\"stepPath\":\"/private/model.step\"}".utf8)),
             ProjectActivityFile(name: "bytes.py", path: "/workspace/bytes.py", data: Data([0xFF, 0xFE])),
-            ProjectActivityFile(name: "nul.py", path: "/workspace/nul.py", data: Data("result\0oops".utf8)),
+            ProjectActivityFile(name: "nul.py", path: "/workspace/nul.py", data: Data("result\0oops".utf8))
+        ]
+        let records: [ProjectActivityFile] = [
+            ProjectActivityFile(name: "frame.png", path: "/workspace/frame.png", data: Data([0x89, 0x50, 0x4E, 0x47])),
+            ProjectActivityFile(name: "solid.step", path: "/workspace/solid.step", data: step),
             ProjectActivityFile(name: "../program.py", path: "/workspace/program.py", data: Data("result = None".utf8)),
             ProjectActivityFile(name: "program.py", path: "", data: Data("result = None".utf8)),
             ProjectActivityFile(name: "program.py", path: "/workspace/program.py", data: Data(repeating: 0x20, count: ProjectActivityFile.maximumBytes + 1))
         ]
-        for source in sources {
+        for source in contents + records {
+            XCTAssertThrowsError(try ProjectStore.validateActivityFile(source), "Must reject \(source.name)")
+        }
+        for source in records {
             var project = fixture()
             project.taskAudits?[0].events[0].files = [source]
             XCTAssertThrowsError(try ProjectStore.encode(project), "Must reject \(source.name)")

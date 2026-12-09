@@ -104,9 +104,8 @@ final class ExternalAgentAuditTests: XCTestCase {
         for (index, corrupt) in corruptions.enumerated() {
             var changed = value
             corrupt(&changed)
-            var verified = [String: Data]()
-            try ProjectStore.validate(value, verifiedAttachmentPayloads: &verified)
-            XCTAssertThrowsError(try ProjectStore.validate(changed, verifiedAttachmentPayloads: &verified, validatedPrevious: value),
+            try ProjectStore.validate(value)
+            XCTAssertThrowsError(try ProjectStore.validate(changed, validatedPrevious: value),
                                  "Incremental validation must recheck receipt corruption \(index)")
         }
     }

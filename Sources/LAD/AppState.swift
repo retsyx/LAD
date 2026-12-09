@@ -1436,7 +1436,8 @@ final class AppState {
                 activity = "Building solid geometry…"
                 var preview: PreviewMesh
                 var printPreview: PreviewMesh?
-                // Documents the first attempt added stay with the response after a repair.
+                // Documents the first attempt added stay with the response after a
+                // repair, and its images stay attached for the repair to keep.
                 var earlierLibraryDocuments: [UUID] = []
                 do {
                     if let validated = validatedPreview {
@@ -1485,6 +1486,7 @@ final class AppState {
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
                     """
                     earlierLibraryDocuments = codex.responseLibraryDocuments
+                    let earlierImages = codex.responseImages
                     let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
@@ -1497,7 +1499,7 @@ final class AppState {
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
-                       library: libraryConnection())
+                       library: libraryConnection(), attachedImages: earlierImages)
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
                     }

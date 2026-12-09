@@ -93,22 +93,17 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertThrowsError(try SourceImport.validateAttachments(tooMuch))
     }
 
-    func testCorruptBinaryOversizedDimensionsAndMislabeledImageSnapshotsAreRejected() throws {
+    func testCorruptBinaryAndOversizedImagesAreRejectedWhenAttached() throws {
         XCTAssertThrowsError(try SourceImport.imageAttachment(data: Data("not an image".utf8)))
         XCTAssertThrowsError(try SourceImport.imageAttachment(data: Data()))
         let excessive = try imageData(type: .png, width: SourceImport.maximumImageDimension + 1, height: 1)
         XCTAssertThrowsError(try SourceImport.imageAttachment(data: excessive))
         var image = try SourceImport.imageAttachment(data: imageData(type: .png))
-        image.sha256 = String(repeating: "0", count: 64)
-        XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
-        image = try SourceImport.imageAttachment(data: imageData(type: .png))
         image.content = "Hidden alternate text payload"
         XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
-
-        let jpeg = try SourceImport.imageAttachment(data: imageData(type: .jpeg))
-        var mislabeled = jpeg; mislabeled.id = UUID(); mislabeled.name = "Wrong.png"
-        XCTAssertThrowsError(try SourceImport.validateAttachments([jpeg, mislabeled]),
-                             "A reused payload must still validate each attachment's declared file format.")
+        image = try SourceImport.imageAttachment(data: imageData(type: .png))
+        image.name = "Wrong.gif"
+        XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
     }
 
     func testZIPArchiveDeduplicatesImageBytesAcrossChatQueueAndDraftAndReloadsWithoutOriginals() throws {

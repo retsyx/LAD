@@ -26,14 +26,10 @@ enum CADAgentVersionFiles {
         return info
     }
 
+    /// Stages a saved version as it is: the design's versions are trusted.
     static func prepare(_ version: ProjectVersionContext.Version, workspace: CADAgentWorkspace) throws -> Prepared {
         try Task.checkCancellation()
         let model = version.model
-        guard !model.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              model.script.utf8.count <= 200_000, !model.script.contains("\0") else {
-            throw LADError.message("The saved version does not contain a valid complete CAD program.")
-        }
-        try ProjectStore.validateInputAssets(model.inputAssets ?? [])
         let base = "context/versions/\(version.id.uuidString)"
         var files: [File] = []
         var inputSizes: [String: Int] = [:]
@@ -84,7 +80,6 @@ enum CADAgentVersionFiles {
         manifest["inputAssets"] = assets
         if let source = model.sourceSTEP {
             let name = model.sourceName ?? "original.step"
-            try ProjectStore.validateInputAssets([CADInputAsset(id: "original-source", name: name, format: "step", data: source)])
             let original = try input(source, format: "step", name: name)
             info["sourceSTEP"] = original
             manifest["sourceSTEP"] = original

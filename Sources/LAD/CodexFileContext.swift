@@ -19,8 +19,9 @@ struct CodexSourceReference: Codable, Sendable {
 struct CodexImageReference: Codable, Sendable {
     var attachmentID: UUID
     var messageID: UUID?
-    /// user for the user's images, assistant for those a response attached.
-    var messageRole: String?
+    /// user for the user's images, including the current request's;
+    /// assistant for those a response attached.
+    var messageRole: String
     var messageDate: Date?
     var isCurrent: Bool
     var file: CodexSourceReference
@@ -175,7 +176,6 @@ struct CodexFileContext: Sendable {
         }
 
         let currentImages = attachments.filter(\.isImage)
-        try SourceImport.validateAttachments(currentImages)
         let historicalImages = history.flatMap { message in
             (message.attachments ?? []).filter(\.isImage).map { (attachment: $0, message: message) }
         }
@@ -184,17 +184,15 @@ struct CodexFileContext: Sendable {
         if !currentImages.isEmpty || !historicalImages.isEmpty {
             let folder = context.appendingPathComponent("images", isDirectory: true)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            var stored: [String: (path: String, data: Data)] = [:]
-            var verified: [String: Data] = [:]
+            // Saved and attached images were checked when they were added.
+            var stored: [String: String] = [:]
             var totalBytes = 0
             var manifest: [CodexImageReference] = []
             func stage(_ attachment: SourceAttachment, message: ChatMessage?) throws {
-                try SourceImport.validateAttachments([attachment], verifiedPayloads: &verified)
                 let data = attachment.data
                 let path: String
                 if let existing = stored[attachment.sha256] {
-                    guard existing.data == data else { throw LADError.message("An image reference failed its integrity check.") }
-                    path = existing.path
+                    path = existing
                 } else {
                     guard data.count <= maximumContextBytes - totalBytes else {
                         throw LADError.message("The image references exceed the design's 256 MB asset limit.")
@@ -204,12 +202,12 @@ struct CodexFileContext: Sendable {
                     let url = folder.appendingPathComponent("image-\(attachment.sha256).\(ext)")
                     try write(data, to: url)
                     path = url.path
-                    stored[attachment.sha256] = (path, data)
+                    stored[attachment.sha256] = path
                 }
                 let reference = CodexSourceReference(name: attachment.name, path: attachment.path, readPath: path,
                                                      sha256: attachment.sha256, byteCount: data.count)
                 manifest.append(CodexImageReference(attachmentID: attachment.id, messageID: message?.id,
-                    messageRole: message?.role, messageDate: message?.date, isCurrent: message == nil, file: reference))
+                    messageRole: message?.role ?? "user", messageDate: message?.date, isCurrent: message == nil, file: reference))
                 if message == nil { currentImageReferences.append(reference) }
             }
             for attachment in currentImages { try stage(attachment, message: nil) }
@@ -233,6 +231,7 @@ struct CodexFileContext: Sendable {
         }
         var assetsPath: String?
         if let assets = current?.inputAssets, !assets.isEmpty {
+            // Each input's format names its staged file.
             try ProjectStore.validateInputAssets(assets)
             let folder = context.appendingPathComponent("geometry-inputs", isDirectory: true)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -350,7 +349,6 @@ struct CodexFileContext: Sendable {
                 try stageInput(source, name: model.sourceName ?? "source.step", format: "step", id: nil, binding: "imported_model")
             }
             if let assets = model.inputAssets {
-                try ProjectStore.validateInputAssets(assets)
                 for asset in assets {
                     try stageInput(asset.data, name: asset.name, format: asset.format, id: asset.id, binding: "imported_assets[assetID]")
                 }

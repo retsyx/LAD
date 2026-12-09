@@ -180,8 +180,6 @@ final class ProjectStoreTests: XCTestCase {
     func testRejectsCorruptedEmbeddedGeometryBeforeItReachesViewport() throws {
         let corruptions: [(inout PreviewMesh) -> Void] = [
             { $0.vertices[0] = [0, 0] },
-            { $0.vertices[0][0] = 2_000_000 },
-            { $0.vertices[0][0] = 2 }, // outside declared bounds
             { $0.triangles[0] = [0, 1] },
             { $0.triangles[0][0] = -1 },
             { $0.triangles[0][0] = 4 }, // index equals vertex count
@@ -205,10 +203,19 @@ final class ProjectStoreTests: XCTestCase {
             corrupt(&value.revisions[0].preview!)
             XCTAssertThrowsError(try roundtrip(value), "Corruption \(index) was accepted")
         }
+        // A built preview's coordinates are checked when it is built; a saved one's are trusted.
+        let coordinates: [(inout PreviewMesh) -> Void] = [
+            { $0.vertices[0][0] = 2_000_000 },
+            { $0.vertices[0][0] = 2 }, // outside declared bounds
+            { $0.vertices[0][0] = .nan }
+        ]
+        for (index, corrupt) in coordinates.enumerated() {
+            var mesh = preview()
+            corrupt(&mesh)
+            XCTAssertThrowsError(try ProjectStore.validatePreview(mesh), "Coordinate corruption \(index) was accepted")
+        }
         var nonfinite = project()
-        nonfinite.revisions[0].preview!.vertices[0][0] = .nan
-        XCTAssertThrowsError(try ProjectStore.encode(nonfinite))
-        nonfinite = project(); nonfinite.revisions[0].preview!.bounds[0] = -.infinity
+        nonfinite.revisions[0].preview!.bounds[0] = -.infinity
         XCTAssertThrowsError(try ProjectStore.encode(nonfinite))
         var excessive = preview()
         excessive.vertices = Array(repeating: [0, 0, 0], count: 1_000_001)
@@ -270,8 +277,6 @@ final class ProjectStoreTests: XCTestCase {
         value = project(); value.messages[0].attachments = [source(String(repeating: "a", count: 1_048_577))]
         XCTAssertThrowsError(try roundtrip(value))
         value = project(); value.messages[0].attachments = [source("")]
-        XCTAssertThrowsError(try roundtrip(value))
-        value = project(); value.messages[0].attachments = [source("bad\0source")]
         XCTAssertThrowsError(try roundtrip(value))
         value = project(); value.messages[0].attachments = [source(String(repeating: "a", count: 800_000)), source(String(repeating: "b", count: 800_000)), source(String(repeating: "c", count: 800_000))]
         XCTAssertThrowsError(try roundtrip(value))
@@ -347,12 +352,10 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertNil(generated.revisions[0].model.sourceName)
     }
 
-    func testRejectsMalformedNativeSTEPSourceAndInvalidSourceNames() throws {
-        for source in [Data(), Data("Not STEP geometry".utf8), Data("ISO-10303-21;\ntruncated".utf8)] {
-            var value = project()
-            value.revisions[0].model.sourceSTEP = source
-            XCTAssertThrowsError(try roundtrip(value))
-        }
+    func testRejectsEmptyNativeSTEPSourceAndInvalidSourceNames() throws {
+        var empty = project()
+        empty.revisions[0].model.sourceSTEP = Data()
+        XCTAssertThrowsError(try roundtrip(empty))
         for name in ["", "   ", ".", "..", "/tmp/board.step", "parts/board.step", "parts\\board.step", "bad\0name.step", "bad\nname.step", String(repeating: "é", count: 129)] {
             var value = project()
             value.revisions[0].model.sourceName = name

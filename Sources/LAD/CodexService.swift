@@ -123,7 +123,8 @@ final class CodexService {
         revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
         permissionController: AgentPermissionController? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
-        library: ProjectLibraryConnection? = nil
+        library: ProjectLibraryConnection? = nil,
+        attachedImages: [SourceAttachment] = []
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
@@ -176,7 +177,7 @@ final class CodexService {
                     hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
                     partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController,
-                    library: library)
+                    library: library, attachedImages: attachedImages)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
                 if self.conversation === conversation { discard(conversation) }
@@ -205,6 +206,7 @@ final class CodexService {
                 return ProjectLibrarySummary(documents: current.documentCount, folders: current.folderCount)
             }
             let request = try await Task.detached(priority: .userInitiated) {
+                // The request's image limits; the images were checked when attached.
                 try SourceImport.validateAttachments(attachments.filter(\.isImage))
                 let contextLayout = partLayout.map { layout in
                     var copy = layout

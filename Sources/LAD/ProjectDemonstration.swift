@@ -322,6 +322,13 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             .compare(second.trimmingCharacters(in: .whitespacesAndNewlines), options: [.caseInsensitive]) == .orderedSame
     }
 
+    /// Whether a title, caption or label reads as one line: no control
+    /// characters or line or paragraph separators. Format characters, such as
+    /// joiners and direction marks, belong to ordinary text.
+    static func isOneLine(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { ![.control, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }
+    }
+
     static let maximumTitleLength = 120
     static let maximumCaptionLength = 200
     static let maximumSteps = 64
@@ -547,8 +554,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// Staging limits. Saved demonstrations are trusted and never validated again.
     func validate() throws {
         func text(_ value: String, maximum: Int) -> Bool {
-            !value.isEmpty && value.count <= maximum &&
-                value.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            !value.isEmpty && value.count <= maximum && Self.isOneLine(value)
         }
         func seconds(_ value: Double) -> Bool { value.isFinite && (0...Self.maximumSeconds).contains(value) }
         guard text(title, maximum: Self.maximumTitleLength) else {

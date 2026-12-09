@@ -24,9 +24,8 @@ final class ProjectIncrementalValidationTests: XCTestCase {
     }
 
     private func validate(_ changed: LADProject, after previous: LADProject) throws {
-        var verified = [String: Data]()
-        try ProjectStore.validate(previous, verifiedAttachmentPayloads: &verified)
-        try ProjectStore.validate(changed, verifiedAttachmentPayloads: &verified, validatedPrevious: previous)
+        try ProjectStore.validate(previous)
+        try ProjectStore.validate(changed, validatedPrevious: previous)
     }
 
     func testAppendingConversationPreservesUnchangedValidatedHistory() throws {
@@ -34,8 +33,7 @@ final class ProjectIncrementalValidationTests: XCTestCase {
         var changed = previous
         changed.messages.append(ChatMessage(role: "assistant", content: "Checking the next change", phase: "commentary"))
         XCTAssertNoThrow(try validate(changed, after: previous))
-        var verified = [String: Data]()
-        XCTAssertNoThrow(try ProjectStore.validate(changed, verifiedAttachmentPayloads: &verified, validatedPrevious: nil))
+        XCTAssertNoThrow(try ProjectStore.validate(changed))
     }
 
     func testMessageChangesRecheckUnchangedRevisionConversationLinks() throws {
@@ -76,7 +74,7 @@ final class ProjectIncrementalValidationTests: XCTestCase {
         let previous = project()
         let corruptions: [(inout ProjectRevision) -> Void] = [
             { $0.model.script = "\0" },
-            { $0.model.sourceSTEP = Data("invalid STEP".utf8) },
+            { $0.model.sourceSTEP = Data() },
             { $0.parts![0].solidIndices = [-1] },
             { $0.partLayout = PartLayout(nodes: [PartNode(id: "body", name: "Body", solidIndices: [0])], collapsedNodeIDs: ["body"]) },
             { $0.hiddenSolids = [1] },
@@ -99,7 +97,6 @@ final class ProjectIncrementalValidationTests: XCTestCase {
             { $0.events[0].category = "private_reasoning" },
             { $0.events[0].status = "unknown" },
             { $0.events[0].durationSeconds = -1 },
-            { $0.events[0].files![0].data = Data([0xff]) },
             { $0.events[0].files![0].name = "geometry.brep" },
             { $0.events.append($0.events[0]) },
             { $0.model = "invalid\nmodel" },
@@ -127,10 +124,8 @@ final class ProjectIncrementalValidationTests: XCTestCase {
         XCTAssertNoThrow(try ProjectStore.validate(renamed))
         XCTAssertNoThrow(try validate(renamed, after: previous))
         let corruptions: [(inout LADProject) -> Void] = [
-            { $0.messages[0].attachments![0].content = "different bytes with the old digest" },
             { $0.messages[2].phase = "unknown" },
             { $0.queuedRequests![0].content = ""; $0.queuedRequests![0].attachments = nil },
-            { $0.queuedRequests![0].attachments![0].sha256 = "invalid" },
             { $0.draftAttachments![0].name = "" },
             { $0.queuedRequests!.append($0.queuedRequests![0]) }
         ]
@@ -140,6 +135,16 @@ final class ProjectIncrementalValidationTests: XCTestCase {
             XCTAssertThrowsError(try ProjectStore.validate(changed), "Full validation, corruption \(index)")
             XCTAssertThrowsError(try validate(changed, after: previous), "Incremental validation, corruption \(index)")
         }
+    }
+
+    func testSavedImagePayloadsAreTrustedAndTheirRecordsChecked() throws {
+        let bytes = Data("checked when attached".utf8)
+        var value = project()
+        value.messages[0].attachments = [SourceAttachment(name: "Sketch.png", path: "/missing/Sketch.png", content: "",
+                                                          sha256: SHA256.hexDigest(bytes), imageData: bytes)]
+        XCTAssertNoThrow(try ProjectStore.validate(value), "Saving and opening don't decode a saved image again.")
+        value.messages[0].attachments![0].name = "Sketch.gif"
+        XCTAssertThrowsError(try ProjectStore.validate(value))
     }
 
     func testRemovingRecordsAndNilOrEmptyOptionalCollectionsRemainValid() throws {

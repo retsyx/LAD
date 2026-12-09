@@ -177,7 +177,7 @@ final class ProjectArchiveTests: XCTestCase {
         }
     }
 
-    func testSavedRecipeRejectsMissingOrInvalidImportedInputsAndPrograms() throws {
+    func testSavedRecipeRejectsMissingImportedInputsAndPrograms() throws {
         var value = project()
         value.revisions[0].model = program("result = imported_model", sourceSTEP: step)
         let json = try archive(value)
@@ -196,7 +196,8 @@ final class ProjectArchiveTests: XCTestCase {
             json["assets"] = assets
             try self.updateRevision(&json) { $0["sourceSTEPAsset"] = badKey }
         }
-        XCTAssertThrowsError(try ProjectStore.decode(corruptedSource), "Valid hash does not make invalid STEP usable")
+        // The build that imported an input checked its contents; a saved one is trusted.
+        XCTAssertNoThrow(try ProjectStore.decode(corruptedSource))
     }
 
     func testHistoryKeepsPartsLayoutVisibilityAndCADInstructionsWithoutGeneratedGeometry() throws {

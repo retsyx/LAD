@@ -117,13 +117,11 @@ struct ProjectLibrary: Sendable {
         reindex()
     }
 
-    /// A library of saved or proposed items, which must form a valid tree of
-    /// uniquely named folders and permitted documents. A document with the
-    /// same identity, bytes and extension in `previous`, which was validated
-    /// before, has only its name checked again.
-    init(validating items: [ProjectLibraryItem], trusting previous: [ProjectLibraryItem]? = nil) throws {
+    /// A library of saved items, which must form a valid tree of uniquely
+    /// named folders and documents. A document's contents were checked when
+    /// it was added, so only its name is checked again.
+    init(validating items: [ProjectLibraryItem]) throws {
         guard items.count <= Self.maximumItems else { throw Self.failure("The library holds at most \(Self.maximumItems.formatted()) items.") }
-        let trusted = Dictionary((previous ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var byID = [UUID: ProjectLibraryItem](), names = Set<String>(), total = 0
         for item in items {
             guard byID.updateValue(item, forKey: item.id) == nil else { throw Self.failure("The library contains duplicate items.") }
@@ -133,12 +131,10 @@ struct ProjectLibrary: Sendable {
             }
             if let data = item.data {
                 guard let hash = item.sha256, Self.validHash(hash) else { throw Self.failure("A library document has an invalid identity.") }
-                if let earlier = trusted[item.id], earlier.sha256 == hash, earlier.data != nil,
-                   ProjectLibraryDocument.sameExtension(earlier.name, item.name) {
-                    try ProjectLibraryPolicy.validateDocumentName(item.name)
-                } else {
-                    try ProjectLibraryPolicy.validateDocument(name: item.name, data: data)
+                guard !data.isEmpty, data.count <= Self.maximumDocumentBytes else {
+                    throw Self.failure("A library document is empty or larger than the document limit.")
                 }
+                try ProjectLibraryPolicy.validateDocumentName(item.name)
                 guard data.count <= Self.maximumTotalBytes - total else { throw Self.failure(Self.totalMessage(Self.maximumTotalBytes)) }
                 total += data.count
             } else {

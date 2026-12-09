@@ -40,16 +40,15 @@ enum ProjectStore {
         try ProjectPackage.write(project, to: url, thumbnail: thumbnail)
     }
 
-    static func validate(_ project: LADProject) throws {
-        var verified: [String: Data] = [:]
-        try validate(project, verifiedAttachmentPayloads: &verified)
-    }
-
+    /// Checks a design's structure: counts, identities, names, sizes and
+    /// links. Contents were checked when they were imported or built, so
+    /// saved attachments, library documents, inputs, previews and activity
+    /// snapshots are trusted beyond their records.
+    ///
     /// A previous value may be supplied only from a fully validated package
     /// session whose authoritative manifest bytes are still unchanged. Reuse
     /// record-local checks, while rechecking counts, identities and links.
-    static func validate(_ project: LADProject, verifiedAttachmentPayloads: inout [String: Data],
-                         validatedPrevious: LADProject? = nil) throws {
+    static func validate(_ project: LADProject, validatedPrevious: LADProject? = nil) throws {
         guard project.formatVersion == 1 else { throw invalid("Unsupported format version \(project.formatVersion).") }
         guard project.partsPaneFraction.isFinite, (0...1).contains(project.partsPaneFraction) else {
             throw invalid("The saved sidebar layout is invalid.")
@@ -64,7 +63,7 @@ enum ProjectStore {
         }
         if let attachments = project.draftAttachments,
            validatedPrevious == nil || attachments != validatedPrevious?.draftAttachments {
-            try validateAttachments(attachments, verifiedPayloads: &verifiedAttachmentPayloads)
+            try validateAttachments(attachments)
         }
         if let queue = project.queuedRequests {
             guard queue.count <= 10_000, Set(queue.map(\.id)).count == queue.count else {
@@ -77,7 +76,7 @@ enum ProjectStore {
                       request.date.timeIntervalSinceReferenceDate.isFinite else {
                     throw invalid("A queued request is empty, oversized, or invalid.")
                 }
-                if let attachments = request.attachments { try validateAttachments(attachments, verifiedPayloads: &verifiedAttachmentPayloads) }
+                if let attachments = request.attachments { try validateAttachments(attachments) }
                 if let settings = request.codexSettings { try validateCodexSettings(settings) }
                 if let view = request.requestView {
                     try view.validate()
@@ -106,7 +105,7 @@ enum ProjectStore {
             catch { throw invalid("The saved design materials are invalid.") }
         }
         if let library = project.library, validatedPrevious == nil || library != validatedPrevious?.library {
-            do { _ = try ProjectLibrary(validating: library, trusting: validatedPrevious?.library) }
+            do { _ = try ProjectLibrary(validating: library) }
             catch { throw invalid("The design's library is invalid. \(error.localizedDescription)") }
         }
         guard project.revisions.count <= 1_000, project.messages.count <= 10_000 else {
@@ -125,7 +124,7 @@ enum ProjectStore {
                   message.content.utf8.count <= 1_000_000, message.date.timeIntervalSinceReferenceDate.isFinite else {
                 throw invalid("Chat history contains an invalid message.")
             }
-            if let attachments = message.attachments { try validateAttachments(attachments, verifiedPayloads: &verifiedAttachmentPayloads) }
+            if let attachments = message.attachments { try validateAttachments(attachments) }
             if let view = message.requestView {
                 guard message.role == "user" else { throw invalid("Only user requests may contain a request view.") }
                 try view.validate()
@@ -189,7 +188,7 @@ enum ProjectStore {
                 validPartID($0.key) && $0.value.isFinite && abs($0.value) <= 1e9
             }) else { throw invalid("The saved assembly positions are invalid.") }
         }
-        if let preview = revision.preview { try validatePreview(preview) }
+        if let preview = revision.preview { try validatePreviewStructure(preview) }
         let parts = revision.parts ?? revision.preview?.parts
         let indices = parts?.flatMap(\.allSolidIndices) ?? []
         guard indices.allSatisfy({ (0..<4_096).contains($0) }) else { throw invalid("The saved parts contain invalid solid indices.") }
@@ -254,23 +253,15 @@ enum ProjectStore {
         }
     }
 
-    private static func validateAttachments(_ attachments: [SourceAttachment], verifiedPayloads: inout [String: Data]) throws {
-        do { try SourceImport.validateAttachments(attachments, verifiedPayloads: &verifiedPayloads) }
+    private static func validateAttachments(_ attachments: [SourceAttachment]) throws {
+        do { try SourceImport.validateAttachments(attachments) }
         catch { throw invalid(error.localizedDescription) }
     }
 
+    /// Checks a preview the engine built: its structure, and that its
+    /// vertices, edges and normals fit its bounds and are finite.
     static func validatePreview(_ mesh: PreviewMesh) throws {
-        guard mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
-              mesh.edgePoints.count.isMultiple(of: 6),
-              (1...1_000_000).contains(mesh.vertexCount),
-              (1...1_000_000).contains(mesh.triangleCount), mesh.edgeSegmentCount <= 250_000,
-              mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
-              (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
-              (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
-              mesh.volume.isFinite, mesh.volume > 0, mesh.area.isFinite, mesh.area > 0,
-              (1...4_096).contains(mesh.solids), mesh.faces > 0,
-              mesh.buildSeconds.isFinite, mesh.buildSeconds >= 0, (1...256).contains(mesh.threads),
-              mesh.stepPath.utf8.count <= 16_384 else { throw invalid("Embedded preview metadata is invalid.") }
+        try validatePreviewStructure(mesh)
         let span = (0..<3).map { mesh.bounds[$0 + 3] - mesh.bounds[$0] }.max() ?? 0
         let tolerance = max(0.0001, span * 0.000001)
         // Coordinates are packed xyz; the axis is the position within each triple.
@@ -282,11 +273,33 @@ enum ProjectStore {
             }
             return true
         }
-        let vertexCount = UInt32(mesh.vertexCount)
-        guard inBounds(mesh.positions), mesh.triangleIndices.allSatisfy({ $0 < vertexCount }), inBounds(mesh.edgePoints) else {
+        guard inBounds(mesh.positions), inBounds(mesh.edgePoints) else {
             throw invalid("Embedded preview contains invalid vertices, triangles or edges.")
         }
         if mesh.vertexNormals != nil, !mesh.hasValidNormals {
+            throw invalid("Preview surface normals are invalid.")
+        }
+    }
+
+    /// Checks the counts, indices and mappings that drawing and selecting a
+    /// preview rely on. A saved preview's geometry was checked when it was built.
+    private static func validatePreviewStructure(_ mesh: PreviewMesh) throws {
+        guard mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
+              mesh.edgePoints.count.isMultiple(of: 6),
+              (1...1_000_000).contains(mesh.vertexCount),
+              (1...1_000_000).contains(mesh.triangleCount), mesh.edgeSegmentCount <= 250_000,
+              mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
+              (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
+              (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
+              mesh.volume.isFinite, mesh.volume > 0, mesh.area.isFinite, mesh.area > 0,
+              (1...4_096).contains(mesh.solids), mesh.faces > 0,
+              mesh.buildSeconds.isFinite, mesh.buildSeconds >= 0, (1...256).contains(mesh.threads),
+              mesh.stepPath.utf8.count <= 16_384 else { throw invalid("Embedded preview metadata is invalid.") }
+        let vertexCount = UInt32(mesh.vertexCount)
+        guard mesh.triangleIndices.allSatisfy({ $0 < vertexCount }) else {
+            throw invalid("Embedded preview contains invalid vertices, triangles or edges.")
+        }
+        if let normals = mesh.vertexNormals, normals.count != mesh.positions.count {
             throw invalid("Preview surface normals are invalid.")
         }
         if let mapping = mesh.triangleSolids {
@@ -337,16 +350,6 @@ enum ProjectStore {
             name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
     }
 
-    private static func validateSTEP(_ data: Data) throws {
-        guard !data.isEmpty, data.count <= maximumSTEPBytes,
-              let header = String(data: data.prefix(512), encoding: .utf8),
-              header.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("ISO-10303-21;"),
-              let footer = String(data: data.suffix(512), encoding: .utf8),
-              footer.contains("END-ISO-10303-21;") else {
-            throw invalid("Embedded STEP asset is invalid or exceeds 512 MB.")
-        }
-    }
-
     static func validateModel(_ model: ModelSpec) throws {
         if let ids = model.reorganizePartIDs {
             guard ids.count <= 8_192, ids.allSatisfy(validPartID) else { throw invalid("The design contains invalid parts layout changes.") }
@@ -356,7 +359,9 @@ enum ProjectStore {
               model.units == "mm" else {
             throw invalid("A design contains invalid title, summary or units.")
         }
-        if let source = model.sourceSTEP { try validateSTEP(source) }
+        if let source = model.sourceSTEP, source.isEmpty || source.count > maximumSTEPBytes {
+            throw invalid("Embedded STEP asset is empty or exceeds 512 MB.")
+        }
         if let assets = model.inputAssets { try validateInputAssets(assets) }
         if let name = model.sourceName {
             guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -390,7 +395,6 @@ enum ProjectStore {
                 throw invalid("An imported design input has an invalid ID, filename, format, or size.")
             }
             total += asset.data.count
-            if asset.format == "step" || asset.format == "stp" { try validateSTEP(asset.data) }
         }
     }
 
@@ -465,25 +469,17 @@ enum ProjectStore {
                     guard files.count <= 64, Set(files.map(\.path)).count == files.count else {
                         throw invalid("A tool activity event contains too many source snapshots or duplicate paths.")
                     }
-                    for file in files { try validateActivityFile(file) }
+                    for file in files { try validateActivityFileRecord(file) }
                 }
             }
         }
     }
 
+    /// Checks a tool source snapshot as LAD records it. A saved snapshot's
+    /// contents were checked then, so saving and opening check its record.
     static func validateActivityFile(_ file: ProjectActivityFile) throws {
-        guard !file.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              file.name.utf8.count <= 256, file.name != ".", file.name != "..",
-              !file.name.contains("/"), !file.name.contains("\\"),
-              file.name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
-              !file.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              file.path.utf8.count <= 4_096,
-              file.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
-              ProjectActivityFile.supportedExtensions.contains((file.name as NSString).pathExtension.lowercased()),
-              file.data.count <= ProjectActivityFile.maximumBytes,
-              let text = String(data: file.data, encoding: .utf8), !text.contains("\0") else {
-            throw invalid("A tool source snapshot must be a supported UTF-8 source or dependency text file of at most 2 MB.")
-        }
+        try validateActivityFileRecord(file)
+        guard let text = String(data: file.data, encoding: .utf8), !text.contains("\0") else { throw invalidActivityFile }
         let prefix = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prefix.hasPrefix("ISO-10303-21;"), !prefix.hasPrefix("DBRep_DrawableShape"),
               !prefix.hasPrefix("CASCADE Topology") else {
@@ -494,6 +490,22 @@ enum ProjectStore {
            json["stepPath"] != nil || json["topology"] != nil || json["triangleSolids"] != nil {
             throw invalid("Derived display data cannot be stored as a tool source snapshot.")
         }
+    }
+
+    private static func validateActivityFileRecord(_ file: ProjectActivityFile) throws {
+        guard !file.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              file.name.utf8.count <= 256, file.name != ".", file.name != "..",
+              !file.name.contains("/"), !file.name.contains("\\"),
+              file.name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              !file.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              file.path.utf8.count <= 4_096,
+              file.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              ProjectActivityFile.supportedExtensions.contains((file.name as NSString).pathExtension.lowercased()),
+              file.data.count <= ProjectActivityFile.maximumBytes else { throw invalidActivityFile }
+    }
+
+    private static var invalidActivityFile: LADError {
+        invalid("A tool source snapshot must be a supported UTF-8 source or dependency text file of at most 2 MB.")
     }
 
     private static func validCoordinate(_ value: Double) -> Bool { value.isFinite && abs(value) <= coordinateLimit }

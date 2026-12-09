@@ -289,12 +289,11 @@ final class ProjectLibraryTests: XCTestCase {
         var library = ProjectLibrary(validated: [item])
         XCTAssertNoThrow(try library.rename(item.id, to: "Other notes.TXT"), "The same extension checks only the name.")
         XCTAssertThrowsError(try library.rename(item.id, to: "Other notes.md"), "Another extension checks the bytes again.")
-        // Saving trusts what an earlier save validated, by identity, bytes and extension.
-        XCTAssertThrowsError(try ProjectLibrary(validating: [item]))
-        XCTAssertNoThrow(try ProjectLibrary(validating: [item], trusting: [item]))
+        // Saving and opening trust the contents checked when a document was added, and check its name.
+        XCTAssertNoThrow(try ProjectLibrary(validating: [item]))
         var renamed = item
-        renamed.name = "Notes.md"
-        XCTAssertThrowsError(try ProjectLibrary(validating: [renamed], trusting: [item]))
+        renamed.name = "Notes.app"
+        XCTAssertThrowsError(try ProjectLibrary(validating: [renamed]))
     }
 
     func testAFolderCantBeNamedLikeAnAppOrPackage() throws {
@@ -420,7 +419,10 @@ final class ProjectLibraryTests: XCTestCase {
         XCTAssertThrowsError(try ProjectLibrary(validating: [folder, folder]), "Duplicate items")
         XCTAssertThrowsError(try ProjectLibrary(validating: [document("A.pdf", Self.pdf), document("a.PDF", Self.pdf)]))
         XCTAssertThrowsError(try ProjectLibrary(validating: [document("Run.command", Self.pdf)]))
-        XCTAssertThrowsError(try ProjectLibrary(validating: [document("Datasheet.pdf", Self.machO)]))
+        // A saved document's contents are trusted; opening it in an app checks them again.
+        let program = document("Datasheet.pdf", Self.machO)
+        XCTAssertNoThrow(try ProjectLibrary(validating: [program]))
+        XCTAssertThrowsError(try ProjectLibraryOpening.stagedCopy(name: program.name, data: Self.machO, sha256: try XCTUnwrap(program.sha256)))
     }
 
     // MARK: Saving

@@ -332,7 +332,6 @@ enum ProjectPackage {
         var rootData: Data
         var assets: [String: Data]
         var files: Set<String>
-        var verifiedAttachments: [String: Data]
         var sections: Sections
         /// The current-encoding identity of the retained thumbnail.
         var thumbnailIdentity: String?
@@ -428,16 +427,12 @@ enum ProjectPackage {
         save.endPhase("previous")
 
         let portable = try normalized(project)
-        var verified = previous?.verifiedAttachments ?? [:]
         let historyChanged = previous.map { !sameHistory(portable, $0.project) } ?? true
         guard portable.selectedRevisionID.map({ id in portable.revisions.contains { $0.id == id } }) ?? true else {
             throw invalid("The selected revision does not exist.")
         }
-        if historyChanged { try ProjectStore.validate(portable, verifiedAttachmentPayloads: &verified, validatedPrevious: previous?.project) }
-        else {
-            try ProjectStore.validate(inlineProject(portable), verifiedAttachmentPayloads: &verified,
-                                      validatedPrevious: previous.map { inlineProject($0.project) })
-        }
+        if historyChanged { try ProjectStore.validate(portable, validatedPrevious: previous?.project) }
+        else { try ProjectStore.validate(inlineProject(portable), validatedPrevious: previous.map { inlineProject($0.project) }) }
         save.endPhase("validation")
 
         save.prepare(previous: previous)
@@ -506,7 +501,7 @@ enum ProjectPackage {
         committed.fileOrigin = ProjectFileOrigin(url: url, data: data)
         committed.thumbnailData = savedThumbnail?.bytes
         remember(Session(project: committed, manifest: manifest, rootData: data, assets: assets, files: save.files,
-                         verifiedAttachments: verified, sections: save.sections,
+                         sections: save.sections,
                          thumbnailIdentity: savedThumbnail == nil ? nil : identity), key: key)
         // Cleanup follows publication and cannot invalidate an unsuccessful save.
         // The inactive index slot is retained for the next alternating write.
@@ -996,8 +991,7 @@ enum ProjectPackage {
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
             draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: assets)
         var project = try ProjectArchive.restore(document, verifiedAssets: true)
-        var verified = [String: Data]()
-        try ProjectStore.validate(project, verifiedAttachmentPayloads: &verified)
+        try ProjectStore.validate(project)
         project.fileOrigin = ProjectFileOrigin(url: url, data: data)
         // Canonical record bytes rebuild a chunk once one of its records changes.
         for message in messages.records { sections.messages[message.id] = Encoded(record: message, bytes: try encode(message)) }
@@ -1021,7 +1015,7 @@ enum ProjectPackage {
             }
         }
         let session = Session(project: project, manifest: manifest, rootData: data, assets: assets, files: reader.files,
-                              verifiedAttachments: verified, sections: sections, thumbnailIdentity: thumbnailIdentity)
+                              sections: sections, thumbnailIdentity: thumbnailIdentity)
         if caching { remember(session, key: sessionKey(url)) }
         return session
     }
