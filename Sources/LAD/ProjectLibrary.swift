@@ -51,9 +51,11 @@ struct ProjectLibrary: Sendable, Equatable {
     private(set) var items: [ProjectLibraryItem] = []
 
     /// The folders a new design's library starts with, so each kind of
-    /// document has the same place in every design: drawings and datasheets
-    /// of off-the-shelf parts, process details, and the agent's memories.
-    static let defaultFolders = ["Hardware", "Manufacturing", "Memory"]
+    /// document has the same place in every design: what the design must
+    /// meet, the context it responds to, drawings and datasheets of
+    /// off-the-shelf hardware and of other purchased parts, materials,
+    /// process details, and the agent's memories.
+    static let defaultFolders = ["Requirements", "References", "Hardware", "Components", "Materials", "Manufacturing", "Memory"]
 
     init() {}
 

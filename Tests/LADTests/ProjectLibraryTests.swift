@@ -328,7 +328,8 @@ final class ProjectLibraryTests: XCTestCase {
         let autosaves = try temporaryDirectory().appendingPathComponent("autosaves")
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
         state.newProject()
-        XCTAssertEqual(state.library.children(of: nil).map(\.name), ["Hardware", "Manufacturing", "Memory"])
+        XCTAssertEqual(state.library.children(of: nil).map(\.name),
+                       ["Components", "Hardware", "Manufacturing", "Materials", "Memory", "References", "Requirements"])
         XCTAssertTrue(state.library.items.allSatisfy { $0.isFolder && $0.addedBy == .lad }, "LAD added them.")
         XCTAssertFalse(state.canSaveProject, "The default folders alone don't start saving a new design.")
         await state.prepareToQuit()
@@ -338,7 +339,8 @@ final class ProjectLibraryTests: XCTestCase {
         let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
         try ProjectStore.write(project(ProjectLibrary.initial()), to: url)
         ProjectPackage.clearSessionCache()
-        XCTAssertEqual(try ProjectStore.read(from: url).library?.map(\.addedBy), [.lad, .lad, .lad])
+        XCTAssertEqual(try ProjectStore.read(from: url).library?.map(\.addedBy),
+                       Array(repeating: .lad, count: ProjectLibrary.defaultFolders.count))
     }
 
     // MARK: The user's files
@@ -541,9 +543,8 @@ final class ProjectLibraryTests: XCTestCase {
         }
         let view = try XCTUnwrap(outline)
         let coordinator = try XCTUnwrap(view.dataSource as? ProjectLibraryOutline.Coordinator)
-        while view.numberOfRows < 1, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        let node = try XCTUnwrap(view.item(atRow: 0) as? ProjectLibraryOutline.Coordinator.Node)
-        XCTAssertEqual(node.id, datasheets)
+        while Self.row(of: datasheets, in: view) == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let node = try XCTUnwrap(view.item(atRow: try XCTUnwrap(Self.row(of: datasheets, in: view))) as? ProjectLibraryOutline.Coordinator.Node)
         let promise = try XCTUnwrap(coordinator.outlineView(view, pasteboardWriterForItem: node) as? ProjectLibraryFilePromise)
 
         // Finder asks for the file name, then the folder's copy where it was dropped.
@@ -624,10 +625,12 @@ final class ProjectLibraryTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let view = try XCTUnwrap(outline)
-        XCTAssertEqual(view.numberOfRows, 5, "The top level lists the default folders, the added folder and the note.")
-        view.expandItem(view.item(atRow: 0))
-        XCTAssertEqual(view.numberOfRows, 6)
-        view.selectRowIndexes([1], byExtendingSelection: false)
+        let defaults = ProjectLibrary.defaultFolders.count
+        XCTAssertEqual(view.numberOfRows, defaults + 2, "The top level lists the default folders, the added folder and the note.")
+        let folderRow = try XCTUnwrap(Self.row(of: try XCTUnwrap(try state.library.item(atPath: "Datasheets")?.id), in: view))
+        view.expandItem(view.item(atRow: folderRow))
+        XCTAssertEqual(view.numberOfRows, defaults + 3)
+        view.selectRowIndexes([folderRow + 1], byExtendingSelection: false)
         let open = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
             windowNumber: panel.windowNumber, context: nil, characters: "o", charactersIgnoringModifiers: "o",
             isARepeat: false, keyCode: 31))
@@ -638,14 +641,14 @@ final class ProjectLibraryTests: XCTestCase {
         // The pane follows library changes, keeping the folder open.
         let motor = try XCTUnwrap(try state.library.item(atPath: "Datasheets/Motor.pdf")?.id)
         try state.renameLibraryItem(motor, to: "Stepper.pdf")
-        while (view.item(atRow: 1) as? ProjectLibraryOutline.Coordinator.Node).flatMap({ state.library.item($0.id)?.name }) != "Stepper.pdf",
+        while (view.item(atRow: folderRow + 1) as? ProjectLibraryOutline.Coordinator.Node).flatMap({ state.library.item($0.id)?.name }) != "Stepper.pdf",
               ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(view.numberOfRows, 6)
+        XCTAssertEqual(view.numberOfRows, defaults + 3)
 
         // A response's document button reveals it, opening its folder.
-        view.collapseItem(view.item(atRow: 0))
+        view.collapseItem(view.item(atRow: folderRow))
         view.deselectAll(nil)
         controller.hide()
         controller.reveal(motor, state: state, owner: nil)
@@ -730,6 +733,10 @@ final class ProjectLibraryTests: XCTestCase {
         while panel.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         if let sheet = panel.attachedSheet { panel.endSheet(sheet) }
         await state.prepareToQuit()
+    }
+
+    private static func row(of id: UUID, in view: NSOutlineView) -> Int? {
+        (0..<view.numberOfRows).first { (view.item(atRow: $0) as? ProjectLibraryOutline.Coordinator.Node)?.id == id }
     }
 
     private static func outline(in view: NSView?) -> ProjectLibraryOutlineView? {
