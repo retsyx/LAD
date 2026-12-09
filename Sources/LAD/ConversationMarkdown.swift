@@ -633,13 +633,13 @@ class ConversationTextBlock: NSTextBlock {
     }
 }
 
-/// A table whose columns fit their text: as wide as their widest cell when
-/// the table fits, otherwise as wide as their longest word, with the rest of
-/// the width shared by the columns that need it, as tables do on the web.
 final class ConversationQuoteBlock: ConversationTextBlock {}
 
 final class ConversationRuleBlock: ConversationTextBlock {}
 
+/// A table whose columns fit their text: as wide as their widest cell when
+/// the table fits, otherwise as wide as their longest word, with the rest of
+/// the width shared by the columns that need it, as tables do on the web.
 final class ConversationTable: NSTextTable {
     var naturalWidths: [CGFloat] = []
     var minimumWidths: [CGFloat] = []
