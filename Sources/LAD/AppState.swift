@@ -3003,13 +3003,52 @@ final class AppState {
 
     // MARK: Library
 
+    /// What to do with an added document that has the name of a different
+    /// document in its folder, as Finder asks.
+    enum LibraryNameConflictChoice { case replace, keepBoth, stop }
+
     /// Adds the user's files to a library folder, and folders with the files
-    /// in them, keeping their arrangement. A name already in use gets a
-    /// number, as Finder keeps both items. Returns why any file was refused.
-    func addLibraryFiles(_ urls: [URL], to folderID: UUID?) async -> [String] {
+    /// in them, keeping their arrangement; a folder of the same name takes
+    /// the added folder's contents. When an added document has the name of
+    /// a different document in its folder, `resolve` asks, as Finder does,
+    /// whether to replace that document's contents, keep both, the added one
+    /// numbered, or stop and add nothing; its answer can apply to the rest.
+    /// The same document again is left alone. Returns why any file was refused.
+    func addLibraryFiles(_ urls: [URL], to folderID: UUID?,
+                         resolve: @MainActor (_ name: String, _ remaining: Int) async
+                            -> (choice: LibraryNameConflictChoice, applyToAll: Bool) = { _, _ in (.keepBoth, true) }) async -> [String] {
         let session = projectSessionID
         let reading = await Task.detached(priority: .userInitiated) { ProjectLibraryImport.read(urls) }.value
         guard projectSessionID == session else { return [] }
+        if let folderID, library.item(folderID)?.isFolder != true { return ["That library folder no longer exists."] }
+        // Documents whose names are taken by different documents already
+        // in the library, in the order they are added.
+        func existingFolder(_ path: [String]) -> UUID?? {
+            var parent = folderID
+            for name in path {
+                guard let child = library.child(named: name, in: parent), child.isFolder else { return .none }
+                parent = child.id
+            }
+            return .some(parent)
+        }
+        let conflicts = reading.documents.indices.filter { index in
+            let document = reading.documents[index]
+            guard let parent = existingFolder(document.folders),
+                  let existing = library.child(named: document.name, in: parent) else { return false }
+            return !existing.isFolder && existing.sha256 != document.sha256
+        }
+        var replacing = Set<Int>(), answerForAll: LibraryNameConflictChoice?
+        for (offset, index) in conflicts.enumerated() {
+            var choice = answerForAll
+            if choice == nil {
+                let answer = await resolve(reading.documents[index].name, conflicts.count - offset)
+                guard projectSessionID == session else { return [] }
+                choice = answer.choice
+                if answer.applyToAll { answerForAll = answer.choice }
+            }
+            if choice == .stop { return [] }
+            if choice == .replace { replacing.insert(index) }
+        }
         if let folderID, library.item(folderID)?.isFolder != true { return ["That library folder no longer exists."] }
         var edited = library, refusals = reading.refusals
         let date = Date()
@@ -3017,12 +3056,16 @@ final class AppState {
             do { _ = try edited.folder(atPath: folder, in: folderID, creatingFor: .user, at: date) }
             catch { refusals.append(error.localizedDescription) }
         }
-        for document in reading.documents {
+        for (index, document) in reading.documents.enumerated() {
             do {
                 let parent = try edited.folder(atPath: document.folders, in: folderID, creatingFor: .user, at: date)
                 if let existing = edited.child(named: document.name, in: parent), existing.sha256 == document.sha256 { continue }
-                try edited.addDocument(named: edited.availableName(document.name, in: parent), data: document.data,
-                                       in: parent, by: .user, at: date)
+                if replacing.contains(index) {
+                    try edited.addDocument(named: document.name, data: document.data, in: parent, by: .user, at: date, replacing: true)
+                } else {
+                    try edited.addDocument(named: edited.availableName(document.name, in: parent), data: document.data,
+                                           in: parent, by: .user, at: date)
+                }
             } catch { refusals.append(error.localizedDescription) }
         }
         if edited != library { setLibrary(edited) }

@@ -496,12 +496,35 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         private func add(_ urls: [URL], to folderID: UUID?) {
             Task { [weak self] in
                 guard let self else { return }
-                let refusals = await self.state.addLibraryFiles(urls, to: folderID)
+                let refusals = await self.state.addLibraryFiles(urls, to: folderID) { [weak self] name, remaining in
+                    await self?.askToReplace(name, remaining: remaining) ?? (.stop, true)
+                }
                 if let folderID { self.outline?.expandItem(self.node(folderID)) }
                 guard !refusals.isEmpty else { return }
                 let shown = refusals.prefix(8).joined(separator: "\n")
                 self.present(message: refusals.count == 1 ? "An item wasn't added to the library." : "\(refusals.count) items weren't added to the library.",
                              detail: refusals.count > 8 ? shown + "\n…" : shown)
+            }
+        }
+
+        /// Finder's question when an added document has the name of another.
+        private func askToReplace(_ name: String, remaining: Int) async -> (choice: AppState.LibraryNameConflictChoice, applyToAll: Bool) {
+            let alert = NSAlert()
+            alert.messageText = "An item named “\(name)” already exists in this location. Do you want to replace it with the one you’re adding?"
+            alert.informativeText = "Replacing it will overwrite its current contents."
+            alert.addButton(withTitle: "Replace")
+            alert.addButton(withTitle: "Stop").keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: "Keep Both")
+            if remaining > 1 {
+                alert.showsSuppressionButton = true
+                alert.suppressionButton?.title = "Apply to All"
+            }
+            let response = await withCheckedContinuation { continuation in run(alert) { continuation.resume(returning: $0) } }
+            let applyToAll = alert.suppressionButton?.state == .on
+            switch response {
+            case .alertFirstButtonReturn: return (.replace, applyToAll)
+            case .alertThirdButtonReturn: return (.keepBoth, applyToAll)
+            default: return (.stop, applyToAll)
             }
         }
 

@@ -781,6 +781,91 @@ final class ProjectLibraryTests: XCTestCase {
         // Wait for the refusal alert, then dismiss it.
         while panel.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         if let sheet = panel.attachedSheet { panel.endSheet(sheet) }
+        while panel.attachedSheet != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+
+        // Dropping a different document of the same name asks, as Finder does.
+        let revised = root.appendingPathComponent("Revised", isDirectory: true)
+        try FileManager.default.createDirectory(at: revised, withIntermediateDirectories: true)
+        try Data("%PDF-1.7 revised".utf8).write(to: revised.appendingPathComponent("Datasheet.pdf"))
+        let third = FinderDrag([revised.appendingPathComponent("Datasheet.pdf")])
+        defer { third.draggingPasteboard.releaseGlobally() }
+        XCTAssertTrue(coordinator.outlineView(view, acceptDrop: third, item: nil, childIndex: NSOutlineViewDropOnItemIndex))
+        let question = ContinuousClock.now + .seconds(5)
+        while panel.attachedSheet == nil, ContinuousClock.now < question { try await Task.sleep(for: .milliseconds(20)) }
+        let sheet = try XCTUnwrap(panel.attachedSheet)
+        let buttons = Self.buttons(in: sheet.contentView)
+        XCTAssertEqual(Set(buttons.map(\.title)).intersection(["Replace", "Stop", "Keep Both"]), ["Replace", "Stop", "Keep Both"])
+        XCTAssertFalse(buttons.contains { $0.title == "Apply to All" && !$0.isHidden }, "One question has nothing to apply to.")
+        try XCTUnwrap(buttons.first { $0.title == "Replace" }).performClick(nil)
+        let replaced = ContinuousClock.now + .seconds(5)
+        while try state.library.item(atPath: "Datasheet.pdf")?.data != Data("%PDF-1.7 revised".utf8), ContinuousClock.now < replaced {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(try state.library.item(atPath: "Datasheet.pdf")?.data, Data("%PDF-1.7 revised".utf8))
+        XCTAssertNil(try state.library.item(atPath: "Datasheet 2.pdf"))
+        await state.prepareToQuit()
+    }
+
+    private static func buttons(in view: NSView?) -> [NSButton] {
+        guard let view else { return [] }
+        let own = (view as? NSButton).map { [$0] } ?? []
+        return own + view.subviews.flatMap { buttons(in: $0) }
+    }
+
+    @MainActor
+    func testAddingADocumentWithATakenNameAsksAsFinderDoes() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        var library = state.library
+        let hardware = try XCTUnwrap(try library.item(atPath: "Hardware")?.id)
+        let earlier = Date(timeIntervalSinceReferenceDate: 0)
+        let insert = try library.addDocument(named: "Insert.pdf", data: Self.pdf, in: hardware, by: .agent, at: earlier)
+        try state.libraryConnection().update(library)
+        let incoming = root.appendingPathComponent("Incoming", isDirectory: true)
+        try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        let revised = Data("%PDF-1.7 revised".utf8), nut = Data("%PDF-1.7 nut".utf8)
+        try revised.write(to: incoming.appendingPathComponent("Insert.pdf"))
+        try nut.write(to: incoming.appendingPathComponent("Nut.pdf"))
+        let files = [incoming.appendingPathComponent("Insert.pdf"), incoming.appendingPathComponent("Nut.pdf")]
+        var asked = [String]()
+        func answering(_ choice: AppState.LibraryNameConflictChoice, all: Bool = false)
+            -> @MainActor (String, Int) async -> (choice: AppState.LibraryNameConflictChoice, applyToAll: Bool) {
+            { name, remaining in asked.append("\(name) \(remaining)"); return (choice, all) }
+        }
+
+        var refusals = await state.addLibraryFiles(files, to: hardware, resolve: answering(.stop))
+        XCTAssertEqual(asked, ["Insert.pdf 1"])
+        XCTAssertTrue(refusals.isEmpty)
+        XCTAssertNil(try state.library.item(atPath: "Hardware/Nut.pdf"), "Stop adds nothing.")
+        XCTAssertEqual(state.library.item(insert)?.data, Self.pdf)
+
+        asked = []
+        refusals = await state.addLibraryFiles(files, to: hardware, resolve: answering(.keepBoth))
+        XCTAssertEqual(asked, ["Insert.pdf 1"])
+        XCTAssertEqual(try state.library.item(atPath: "Hardware/Insert 2.pdf")?.data, revised, "Keep Both numbers the added one.")
+        XCTAssertEqual(try state.library.item(atPath: "Hardware/Nut.pdf")?.data, nut)
+
+        asked = []
+        refusals = await state.addLibraryFiles([files[1]], to: hardware, resolve: answering(.replace))
+        XCTAssertEqual(asked, [], "The same document again is left alone without asking.")
+
+        refusals = await state.addLibraryFiles([files[0]], to: hardware, resolve: answering(.replace))
+        XCTAssertEqual(asked, ["Insert.pdf 1"])
+        let replaced = try XCTUnwrap(state.library.item(insert))
+        XCTAssertEqual(replaced.data, revised, "Replace keeps the document's place in the library.")
+        XCTAssertEqual(replaced.addedBy, .agent, "Who first added it stays.")
+        XCTAssertGreaterThan(replaced.modifiedAt, earlier, "Its date is the change's.")
+
+        // Apply to All answers the rest.
+        try Data("%PDF-1.7 third".utf8).write(to: files[0])
+        try Data("%PDF-1.7 other nut".utf8).write(to: files[1])
+        asked = []
+        refusals = await state.addLibraryFiles(files, to: hardware, resolve: answering(.keepBoth, all: true))
+        XCTAssertEqual(asked, ["Insert.pdf 2"])
+        XCTAssertNotNil(try state.library.item(atPath: "Hardware/Insert 3.pdf"))
+        XCTAssertNotNil(try state.library.item(atPath: "Hardware/Nut 2.pdf"))
+        XCTAssertTrue(refusals.isEmpty)
         await state.prepareToQuit()
     }
 
