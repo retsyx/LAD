@@ -1,6 +1,8 @@
+import AppKit
 import CoreServices
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// The live library of the design an agent task works on. Reads and edits
 /// fail once that design closes or another design replaces it in its window.
@@ -99,10 +101,81 @@ struct ProjectLibraryImport: Sendable {
     }
 }
 
+/// The app a library document opens with. macOS doesn't report whether an app
+/// runs what it opens, so before opening, LAD asks it how it sees the staged
+/// copy and which app would open it. The copy opens only as the document type
+/// its name gives, and only with an app that lists that kind of document as
+/// one it views or edits, doesn't declare itself its shell, and isn't one of
+/// the apps that run, install, mount or unpack what they open.
+enum ProjectLibraryHandler {
+    /// Apps that run, install, mount or unpack the files they open, by
+    /// lowercased bundle identifier.
+    static let refusedApplications: Set<String> = [
+        "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable", "net.kovidgoyal.kitty", "org.alacritty",
+        "com.github.wez.wezterm", "co.zeit.hyper", "com.mitchellh.ghostty",
+        "com.apple.scripteditor2", "com.apple.automator", "com.apple.automatorinstaller", "com.apple.automator.runner",
+        "com.apple.shortcuts", "com.apple.installer", "com.apple.archiveutility", "com.apple.diskimagemounter",
+        "com.apple.systempreferences", "com.apple.folderactionssetup", "com.apple.applescriptutility",
+        "com.apple.screensaver.engine", "org.python.pythonlauncher", "com.apple.jarlauncher", "com.tcltk.wish",
+        "com.codeweavers.crossover", "org.winehq.wine-stable", "org.winehq.wine-devel"
+    ]
+
+    /// Declarations so general that listing them says nothing about a kind of document.
+    private static let generalTypes: Set<String> = ["public.item", "public.data", "public.content", "public.composite-content"]
+
+    /// What a document must never open as.
+    private static let programTypes: [UTType] = [.executable, .script, .sourceCode, .application, .applicationBundle, .bundle,
+                                                 .package, .unixExecutable, .archive, .diskImage]
+
+    /// Checks the staged copy as macOS sees it, and returns the app to open
+    /// it with. `resolve` asks which app opens a file, without opening it.
+    @MainActor
+    static func application(for url: URL,
+                            resolve: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }) throws -> URL {
+        let name = url.lastPathComponent, ext = url.pathExtension.lowercased()
+        let values = try? url.resourceValues(forKeys: [.contentTypeKey, .isRegularFileKey, .isSymbolicLinkKey, .isExecutableKey,
+                                                       .isApplicationKey, .isPackageKey])
+        guard let values, values.isRegularFile == true, values.isSymbolicLink != true, values.isExecutable != true,
+              values.isApplication != true, values.isPackage != true, let type = values.contentType,
+              type == UTType(filenameExtension: ext), !programTypes.contains(where: { type.conforms(to: $0) }) else {
+            throw LADError.message("LAD doesn't open “\(name)”: macOS doesn't see it as a document.")
+        }
+        guard let application = resolve(url) else { throw LADError.message("No app on this Mac opens “\(name)”.") }
+        try check(application, opening: type, extension: ext, name: name)
+        return application
+    }
+
+    /// Refuses an app that runs what it opens, or doesn't list this kind of
+    /// document as one it views or edits.
+    static func check(_ application: URL, opening type: UTType, extension ext: String, name: String) throws {
+        let app = FileManager.default.displayName(atPath: application.path)
+        guard let bundle = Bundle(url: application), let identifier = bundle.bundleIdentifier?.lowercased(),
+              !refusedApplications.contains(identifier) else {
+            throw LADError.message("LAD doesn't open “\(name)” with \(app), which can run or install the files it opens.")
+        }
+        let documentTypes = bundle.infoDictionary?["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+        let roles = documentTypes.compactMap { entry -> String? in
+            let types = (entry["LSItemContentTypes"] as? [String] ?? []).filter { !generalTypes.contains($0.lowercased()) }
+            let extensions = (entry["CFBundleTypeExtensions"] as? [String] ?? []).map { $0.lowercased() }
+            let lists = extensions.contains(ext) || types.contains { declared in
+                declared.lowercased() == type.identifier.lowercased() || UTType(declared).map { type.conforms(to: $0) } == true
+            }
+            return lists ? entry["CFBundleTypeRole"] as? String ?? "Editor" : nil
+        }
+        if roles.contains("Shell") {
+            throw LADError.message("LAD doesn't open “\(name)” with \(app), which runs this kind of file.")
+        }
+        guard roles.contains(where: { $0 == "Viewer" || $0 == "Editor" }) else {
+            throw LADError.message("LAD doesn't open “\(name)” with \(app), which doesn't list it as a document it opens. Choose another app for this kind of file with Get Info in Finder.")
+        }
+    }
+}
+
 /// Library documents open from read-only copies in this user's temporary
 /// folder. Each copy is marked as received from elsewhere, so the system's
-/// checks for downloaded files apply to it. A copy is named by its content,
-/// so opening a document again shows the same file.
+/// checks for downloaded files apply to it. A copy is in a folder named by
+/// its content, under a safe form of its name, so opening a document again
+/// shows the same file.
 enum ProjectLibraryOpening {
     static var root: URL { FileManager.default.temporaryDirectory.appendingPathComponent("LAD Library", isDirectory: true) }
 
@@ -117,10 +190,12 @@ enum ProjectLibraryOpening {
         try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let folder = root.appendingPathComponent(sha256, isDirectory: true)
         try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let url = folder.appendingPathComponent(name, isDirectory: false)
+        let url = folder.appendingPathComponent(ProjectLibraryPolicy.stagedName(name), isDirectory: false)
+        // An earlier copy is reused only while it is still the marked, read-only document.
         if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
            values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == data.count,
-           (try? manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue == 0o444 {
+           (try? manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue == 0o444,
+           getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) > 0, (try? Data(contentsOf: url)) == data {
             return url
         }
         let temporary = folder.appendingPathComponent(".\(UUID().uuidString)", isDirectory: false)

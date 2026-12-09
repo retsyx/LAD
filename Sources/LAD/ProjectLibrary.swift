@@ -327,17 +327,19 @@ struct ProjectLibrary: Sendable, Equatable {
 /// a format the list leaves out can belong to an app that runs its contents
 /// when opened, such as Terminal settings, Automator workflows or Shortcuts.
 /// Formats that carry macros or scripts, such as HTML and macro-enabled or
-/// legacy Office files, are left out too. Programs and scripts are refused
-/// by name, by the system's type for the name, and by their contents.
+/// legacy Office files, are left out too, and so are 3MF slicer projects,
+/// whose settings can hold commands the slicer runs. An SVG must be a plain
+/// drawing (`ProjectLibrarySVG`). Programs and scripts are refused by name,
+/// by the system's type for the name, and by their contents.
 enum ProjectLibraryPolicy {
     static let maximumNameBytes = 255
 
     static let documentExtensions: Set<String> = [
-        "pdf", "txt", "text", "md", "markdown", "rtf", "csv", "tsv", "json", "yaml", "yml", "toml",
+        "pdf", "txt", "md", "markdown", "rtf", "csv", "tsv", "json", "yaml", "yml", "toml",
         "docx", "xlsx", "pptx", "pages", "numbers", "key",
         "png", "jpg", "jpeg", "gif", "tif", "tiff", "heic", "heif", "webp", "bmp", "avif", "svg",
         "mov", "mp4", "m4v", "mp3", "m4a", "wav",
-        "step", "stp", "stl", "obj", "3mf", "iges", "igs", "dxf"
+        "step", "stp", "stl", "obj", "iges", "igs", "dxf"
     ]
 
     /// Programs and scripts whose system types need not say so.
@@ -382,6 +384,22 @@ enum ProjectLibraryPolicy {
         if let program = programContent(data) {
             throw LADError.message("“\(name)” contains \(program). The library can't hold programs or scripts.")
         }
+        if (name as NSString).pathExtension.lowercased() == "svg", let content = ProjectLibrarySVG.activeContent(data) {
+            throw LADError.message("“\(name)” has \(content). The library holds SVG drawings without scripts or web content.")
+        }
+    }
+
+    /// The file name of a document's copy on disk: its library name with each
+    /// character that could end a quoted string or start a command or option,
+    /// in an app that puts the copy's path into code, replaced by "_".
+    static func stagedName(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension
+        let kept = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_.,()+"))
+        var base = String(String.UnicodeScalarView((name as NSString).deletingPathExtension.unicodeScalars.map {
+            kept.contains($0) ? $0 : "_"
+        }))
+        if base.isEmpty || base.hasPrefix("-") || base.hasPrefix(".") { base = "_" + base }
+        return base + "." + ext
     }
 
     /// What kind of program the bytes start as, or nil for none LAD knows.
@@ -395,7 +413,10 @@ enum ProjectLibraryPolicy {
         if starts([0x7F, 0x45, 0x4C, 0x46]) { return "a compiled program" }
         if starts([0x00, 0x61, 0x73, 0x6D]) { return "a WebAssembly program" }
         if starts(Array("!<arch>\n".utf8)) { return "a compiled library" }
-        if starts(Array("#!".utf8)) { return "a script" }
+        // A script, also behind a byte order mark or leading whitespace.
+        var text = data.prefix(256)[...]
+        if text.starts(with: [0xEF, 0xBB, 0xBF]) { text = text.dropFirst(3) }
+        if text.drop(while: { [0x20, 0x09, 0x0A, 0x0D, 0x0C].contains($0) }).starts(with: Array("#!".utf8)) { return "a script" }
         // A Windows program: "MZ", then the offset of its "PE" signature.
         if starts([0x4D, 0x5A]), data.count >= 0x40 {
             let start = data.startIndex

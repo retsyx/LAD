@@ -104,9 +104,12 @@ final class AppState {
     /// Long-term documents kept with this design, which the user and the
     /// agent arrange.
     private(set) var library = ProjectLibrary()
-    /// Hands a library document's staged copy to the app the system opens it
-    /// with. Tests observe it instead.
-    @ObservationIgnored var openLibraryFile: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Opens a library document's staged copy with the app LAD checked. Tests
+    /// observe it instead.
+    @ObservationIgnored var openLibraryFile: @MainActor (_ file: URL, _ application: URL) async throws -> Void = { file, application in
+        let configuration = NSWorkspace.OpenConfiguration()
+        _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: configuration)
+    }
     private(set) var partsPaneFraction = 0.75
     var error: String?
     var displayMode: ViewportDisplayMode = .edges {
@@ -3052,14 +3055,16 @@ final class AppState {
     }
 
     /// Opens a document with the app the system opens its kind of file with,
-    /// from a read-only copy. Programs and scripts are never opened.
+    /// from a read-only copy, once that app checks out. Programs and scripts
+    /// are never opened.
     func openLibraryDocument(_ id: UUID) async throws {
         guard let document = library.item(id), let data = document.data, let sha256 = document.sha256 else { return }
         let name = document.name
         let url = try await Task.detached(priority: .userInitiated) {
             try ProjectLibraryOpening.stagedCopy(name: name, data: data, sha256: sha256)
         }.value
-        guard openLibraryFile(url) else { throw LADError.message("No app on this Mac opens “\(name)”.") }
+        let application = try ProjectLibraryHandler.application(for: url)
+        try await openLibraryFile(url, application)
     }
 
     /// The live library an agent task reads and edits, as long as this

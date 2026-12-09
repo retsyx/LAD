@@ -49,7 +49,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     func testOnlyListedDocumentFormatsAreAccepted() throws {
         for name in ["Datasheet.pdf", "Notes.md", "Process.TXT", "Tolerances.csv", "Spec.docx", "Budget.xlsx", "Review.pptx",
-                     "Photo.jpeg", "Drawing.png", "Diagram.svg", "Bracket.step", "Model.STL", "Flat pattern.dxf", "Machining.mov", "Memory.json"] {
+                     "Photo.jpeg", "Drawing.png", "Bracket.step", "Model.STL", "Flat pattern.dxf", "Machining.mov", "Memory.json"] {
             XCTAssertNoThrow(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name)
         }
         for name in ["install.sh", "build.py", "Run.command", "Helper.app", "Setup.pkg", "Image.dmg", "Profile.terminal",
@@ -61,7 +61,8 @@ final class ProjectLibraryTests: XCTestCase {
         }
         // Formats that can carry scripts or macros, archives and unknown
         // types are not documents the library holds.
-        for name in ["Page.html", "Archive.zip", "Legacy.doc", "Settings.plist", "Notes", "Board.kicad_pcb"] {
+        for name in ["Page.html", "Archive.zip", "Legacy.doc", "Settings.plist", "Notes", "Board.kicad_pcb",
+                     "Plate.3mf", "Notes.text"] {
             XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: name, data: Self.pdf), name) { error in
                 XCTAssertTrue(error.localizedDescription.contains("It holds documents such as"), "\(name): \(error.localizedDescription)")
             }
@@ -79,7 +80,9 @@ final class ProjectLibraryTests: XCTestCase {
             (windows, "a compiled program"),
             (Data([0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0]), "a WebAssembly program"),
             (Data("!<arch>\nlibrary".utf8), "a compiled library"),
-            (Data("#!/bin/sh\nrm -rf ~\n".utf8), "a script")
+            (Data("#!/bin/sh\nrm -rf ~\n".utf8), "a script"),
+            (Data([0xEF, 0xBB, 0xBF]) + Data("#!/bin/sh\n".utf8), "a script"),
+            (Data("  \n#!/bin/sh\n".utf8), "a script")
         ]
         for (data, kind) in programs {
             XCTAssertEqual(ProjectLibraryPolicy.programContent(data), kind)
@@ -90,6 +93,77 @@ final class ProjectLibraryTests: XCTestCase {
         // Text that only starts like a Windows program, and code in a note.
         XCTAssertNil(ProjectLibraryPolicy.programContent(Data("MZ-80 restoration notes".utf8) + Data(repeating: 32, count: 80)))
         XCTAssertNil(ProjectLibraryPolicy.programContent(Data("# Wiring\n\n```sh\n#!/bin/sh\n```\n".utf8)))
+    }
+
+    func testAnSVGMustBeAPlainDrawing() {
+        func svg(_ body: String, prolog: String = "") -> Data {
+            Data((prolog + ##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"##
+                  + body + "</svg>").utf8)
+        }
+        let plain = [
+            svg(##"<rect width="10" height="10" fill="#f80"/><a xlink:href="https://example.com/datasheet"><text>Spec</text></a>"##),
+            // Illustrator's DTD and namespace entities.
+            svg(##"<g><path d="M0 0L10 10"/></g>"##, prolog: ##"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]>"##),
+            // Diagram labels in XHTML, as drawing apps export them.
+            svg(##"<foreignObject width="10" height="10"><div xmlns="http://www.w3.org/1999/xhtml">Label</div></foreignObject>"##)
+        ]
+        for data in plain {
+            XCTAssertNil(ProjectLibrarySVG.activeContent(data), String(decoding: data, as: UTF8.self))
+            XCTAssertNoThrow(try ProjectLibraryPolicy.validateDocument(name: "Diagram.svg", data: data))
+        }
+        let root = ##"<svg xmlns="http://www.w3.org/2000/svg""##
+        let active: [(String, Data)] = [
+            ("script", svg("<script>alert(1)</script>")),
+            ("namespaced script", Data(##"<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></s:svg>"##.utf8)),
+            ("event handler", svg(##"<rect onclick="alert(1)"/>"##)),
+            ("load handler", Data((root + ##" onload="alert(1)"/>"##).utf8)),
+            ("script link with a tab", svg(##"<a xlink:href="java&#x09;script:alert(1)"><text>x</text></a>"##)),
+            ("encoded script link", svg(##"<a href="&#106;avascript:alert(1)"><text>x</text></a>"##)),
+            ("nested drawing", svg(##"<image href="data:image/svg+xml;base64,PHN2Zy8+"/>"##)),
+            ("frame in a label", svg(##"<foreignObject><iframe xmlns="http://www.w3.org/1999/xhtml" src="https://example.com"/></foreignObject>"##)),
+            ("handler in a label", svg(##"<foreignObject><img xmlns="http://www.w3.org/1999/xhtml" src="x" onerror="alert(1)"/></foreignObject>"##)),
+            ("animated handler", svg(##"<set attributeName="onmouseover" to="alert(1)"/>"##)),
+            ("animated link", svg(##"<a><animate attributeName="href" values="javascript:alert(1)"/><text>x</text></a>"##)),
+            ("stylesheet", Data((##"<?xml-stylesheet type="text/xsl" href="evil.xsl"?>"## + root + "/>").utf8)),
+            ("attribute default", Data((##"<!DOCTYPE svg [<!ATTLIST svg onload CDATA "alert(1)">]>"## + root + "/>").utf8)),
+            ("entity with markup", Data((##"<!DOCTYPE svg [<!ENTITY x "<script>alert(1)</script>">]>"## + root + ">&x;</svg>").utf8)),
+            ("external entity", Data((##"<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/hosts">]>"## + root + "><text>&x;</text></svg>").utf8)),
+            ("parameter entity", Data((##"<!DOCTYPE svg [<!ENTITY % p SYSTEM "x.dtd"> %p;]>"## + root + "/>").utf8)),
+            ("declaration behind a commented one", Data((##"<!-- <!DOCTYPE x> --><!DOCTYPE svg [<!ATTLIST svg onload CDATA "alert(1)">]>"## + root + "/>").utf8)),
+            ("split script link", Data((##"<!DOCTYPE svg [<!ENTITY a "java"><!ENTITY b "script:">]>"## + root + ##"><a href="&a;&b;alert(1)"><text>x</text></a></svg>"##).utf8)),
+            ("XHTML page", Data(##"<html xmlns="http://www.w3.org/1999/xhtml"><body>Hi</body></html>"##.utf8)),
+            ("malformed", Data((root + "><rect>").utf8)),
+            ("Latin-1 declaration", Data((##"<?xml version="1.0" encoding="ISO-8859-1"?>"## + root + "/>").utf8)),
+            ("UTF-16", (root + "/>").data(using: .utf16)!)
+        ]
+        for (reason, data) in active {
+            XCTAssertNotNil(ProjectLibrarySVG.activeContent(data), reason)
+            XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: "Diagram.svg", data: data), reason)
+        }
+    }
+
+    func testACopysNameCannotInjectIntoAnAppThatPutsItsPathIntoCode() throws {
+        XCTAssertEqual(ProjectLibraryPolicy.stagedName(##"Bracket");echo("x");import("Bracket.stl"##),
+                       "Bracket_)_echo(_x_)_import(_Bracket.stl")
+        XCTAssertEqual(ProjectLibraryPolicy.stagedName("-rf $HOME `x` 'q'.pdf"), "_-rf _HOME _x_ _q_.pdf")
+        XCTAssertEqual(ProjectLibraryPolicy.stagedName("Motor (rev B), v2+.pdf"), "Motor (rev B), v2+.pdf")
+        XCTAssertEqual(ProjectLibraryPolicy.stagedName("Données ½ 図面.PDF"), "Données ½ 図面.PDF")
+        let copy = try ProjectLibraryOpening.stagedCopy(name: ##"a";b.pdf"##, data: Self.pdf, sha256: SHA256.hexDigest(Self.pdf))
+        XCTAssertEqual(copy.lastPathComponent, "a__b.pdf")
+    }
+
+    func testAChangedCopyIsWrittenAgainBeforeOpening() throws {
+        let data = Data("Bend radius 1 t\n".utf8)
+        let copy = try ProjectLibraryOpening.stagedCopy(name: "Bending.md", data: data, sha256: SHA256.hexDigest(data))
+        // Something rewrites the copy in place, keeping its size and mode.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: copy.path)
+        try Data("Bend radius 9 t\n".utf8).write(to: copy)
+        removexattr(copy.path, "com.apple.quarantine", 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: copy.path)
+        let again = try ProjectLibraryOpening.stagedCopy(name: "Bending.md", data: data, sha256: SHA256.hexDigest(data))
+        XCTAssertEqual(again, copy)
+        XCTAssertEqual(try Data(contentsOf: again), data)
+        XCTAssertGreaterThan(getxattr(again.path, "com.apple.quarantine", nil, 0, 0, 0), 0)
     }
 
     func testNamesAreValidAndUniqueInAFolderRegardlessOfCase() throws {
@@ -291,14 +365,16 @@ final class ProjectLibraryTests: XCTestCase {
         let file = root.appendingPathComponent("Datasheet.pdf")
         try Self.pdf.write(to: file)
         _ = await state.addLibraryFiles([file], to: nil)
-        var opened = [URL]()
-        state.openLibraryFile = { opened.append($0); return true }
+        var opened = [URL](), applications = [URL]()
+        state.openLibraryFile = { opened.append($0); applications.append($1) }
         let id = try XCTUnwrap(state.library.items.first?.id)
         try await state.openLibraryDocument(id)
         try await state.openLibraryDocument(id)
         XCTAssertEqual(opened.count, 2)
         XCTAssertEqual(opened[0], opened[1], "Opening again shows the same copy.")
         let copy = try XCTUnwrap(opened.first)
+        XCTAssertEqual(applications.first, NSWorkspace.shared.urlForApplication(toOpen: copy),
+                       "The copy opens with the app macOS would open it with, which LAD checked.")
         XCTAssertEqual(copy.lastPathComponent, "Datasheet.pdf")
         XCTAssertTrue(copy.path.hasPrefix(ProjectLibraryOpening.root.path))
         XCTAssertEqual(try Data(contentsOf: copy), Self.pdf)
@@ -306,12 +382,69 @@ final class ProjectLibraryTests: XCTestCase {
         XCTAssertEqual(permissions.intValue, 0o444, "The copy is read-only and never executable.")
         XCTAssertGreaterThan(getxattr(copy.path, "com.apple.quarantine", nil, 0, 0, 0), 0, "The copy is marked as received.")
 
-        state.openLibraryFile = { _ in false }
+        state.openLibraryFile = { _, _ in throw LADError.message("The app couldn't open it.") }
         do {
             try await state.openLibraryDocument(id)
-            XCTFail("A document no app opens reports it.")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("No app"), error.localizedDescription) }
+            XCTFail("A failed open is reported.")
+        } catch { XCTAssertEqual(error.localizedDescription, "The app couldn't open it.") }
         await state.prepareToQuit()
+    }
+
+    /// An app bundle that declares the document types it opens.
+    private func application(_ name: String, identifier: String, documentTypes: [[String: Any]]) throws -> URL {
+        let url = try temporaryDirectory().appendingPathComponent("\(name).app", isDirectory: true)
+        let contents = url.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleName": name, "CFBundlePackageType": "APPL",
+                                   "CFBundleDocumentTypes": documentTypes]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        return url
+    }
+
+    @MainActor
+    func testADocumentOpensOnlyWithAnAppThatViewsOrEditsIt() throws {
+        let data = Data("Anodize black.\n".utf8)
+        let copy = try ProjectLibraryOpening.stagedCopy(name: "Finish.txt", data: data, sha256: SHA256.hexDigest(data))
+        func outcome(_ application: URL?) -> String {
+            do { return try ProjectLibraryHandler.application(for: copy, resolve: { _ in application }).lastPathComponent }
+            catch { return error.localizedDescription }
+        }
+        XCTAssertEqual(outcome(URL(fileURLWithPath: "/System/Applications/TextEdit.app")), "TextEdit.app")
+        XCTAssertTrue(outcome(nil).contains("No app on this Mac opens"))
+        for app in ["/System/Applications/Utilities/Terminal.app", "/System/Applications/Utilities/Script Editor.app",
+                    "/System/Applications/Automator.app", "/System/Applications/Shortcuts.app",
+                    "/System/Library/CoreServices/Installer.app"] {
+            XCTAssertTrue(outcome(URL(fileURLWithPath: app)).contains("can run or install"), app)
+        }
+        // An app that declares itself the shell for a document runs it.
+        let shell = try application("Runner", identifier: "test.lad.runner", documentTypes: [
+            ["CFBundleTypeRole": "Shell", "LSItemContentTypes": ["public.plain-text"]]])
+        XCTAssertTrue(outcome(shell).contains("runs this kind of file"))
+        // Claiming any file does not list a kind of document.
+        let anything = try application("Anything", identifier: "test.lad.anything", documentTypes: [
+            ["CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.data"]],
+            ["CFBundleTypeRole": "Viewer", "CFBundleTypeExtensions": ["*"]]])
+        XCTAssertTrue(outcome(anything).contains("doesn't list it as a document it opens"))
+        let viewer = try application("Notes Viewer", identifier: "test.lad.viewer", documentTypes: [
+            ["CFBundleTypeRole": "Viewer", "CFBundleTypeExtensions": ["TXT"]]])
+        XCTAssertEqual(outcome(viewer), "Notes Viewer.app")
+    }
+
+    @MainActor
+    func testOnlyAFileMacOSSeesAsItsDocumentTypeOpens() throws {
+        let root = try temporaryDirectory()
+        let executable = root.appendingPathComponent("Notes.txt")
+        try Data("Notes\n".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let folder = root.appendingPathComponent("Folder.txt", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        for url in [executable, folder] {
+            XCTAssertThrowsError(try ProjectLibraryHandler.application(for: url, resolve: { _ in textEdit })) { error in
+                XCTAssertTrue(error.localizedDescription.contains("doesn't see it as a document"), error.localizedDescription)
+            }
+        }
     }
 
     func testAProgramIsNeverStagedForOpening() {
@@ -335,7 +468,7 @@ final class ProjectLibraryTests: XCTestCase {
         try Data("Notes".utf8).write(to: root.appendingPathComponent("Notes.md"))
         _ = await state.addLibraryFiles([folder, root.appendingPathComponent("Notes.md")], to: nil)
         var opened = [URL]()
-        state.openLibraryFile = { opened.append($0); return true }
+        state.openLibraryFile = { file, _ in opened.append(file) }
 
         let controller = ProjectLibraryPanelController()
         controller.toggle(state: state, owner: nil)
