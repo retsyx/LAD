@@ -115,19 +115,34 @@ final class ViewportFeatureTests: XCTestCase {
         XCTAssertEqual(featureSelections, [[]])
         XCTAssertEqual(clearCount, 1)
         XCTAssertEqual(endCount, 1, "Double-clicking empty space also ends a demonstration.")
-        view.mouseDown(with: try click(at: empty, count: 2, modifierFlags: .option))
+        try doubleClick(view, at: empty, modifierFlags: .option)
         XCTAssertEqual(endCount, 2, "So does Option-double-clicking it.")
+        XCTAssertEqual(clearCount, 2)
         for column in 0..<4 {
             XCTAssertEqual(camera.simdTransform[column], before[column], "Double-clicking empty space must not fit or move the camera.")
         }
+
+        view.mouseDown(with: try click(at: empty, count: 2))
+        XCTAssertEqual(endCount, 2, "A double-click whose first click landed elsewhere, such as on an overlay control, is not the viewport's.")
+        view.mouseDown(with: try click(at: empty))
+        view.mouseDown(with: try click(at: empty, count: 2, timestamp: NSEvent.doubleClickInterval + 1))
+        XCTAssertEqual(endCount, 2, "Nor is one whose earlier click here came long before.")
+        XCTAssertEqual(clearCount, 2)
+
+        view.allowsSelectionChanges = false
+        try doubleClick(view, at: empty)
+        XCTAssertEqual(endCount, 3, "An open editor holds the selection, not a demonstration.")
+        XCTAssertEqual(clearCount, 2)
+        XCTAssertEqual(partSelections, [[]])
+        view.allowsSelectionChanges = true
 
         view.update(mesh: mesh(), mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [], hiddenSolids: [])
         let projected = view.projectPoint(SCNVector3(0, 0, 0))
         let design = NSPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
         XCTAssertEqual(view.feature(at: design), face)
-        view.mouseDown(with: try click(at: design, count: 2))
-        view.mouseDown(with: try click(at: design, count: 2, modifierFlags: .option))
-        XCTAssertEqual(endCount, 2, "Double-clicking the design leaves it showing.")
+        try doubleClick(view, at: design)
+        try doubleClick(view, at: design, modifierFlags: .option)
+        XCTAssertEqual(endCount, 3, "Double-clicking the design leaves it showing.")
     }
 
     @MainActor
@@ -295,9 +310,17 @@ final class ViewportFeatureTests: XCTestCase {
     }
 
     @MainActor
-    private func click(at point: NSPoint, count: Int = 1, modifierFlags: NSEvent.ModifierFlags = []) throws -> NSEvent {
-        try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: modifierFlags, timestamp: 0,
+    private func click(at point: NSPoint, count: Int = 1, modifierFlags: NSEvent.ModifierFlags = [],
+                       timestamp: TimeInterval = 0) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: modifierFlags, timestamp: timestamp,
                                        windowNumber: 0, context: nil, eventNumber: 1, clickCount: count, pressure: 1))
+    }
+
+    /// Both clicks of a double-click land in the viewport.
+    @MainActor
+    private func doubleClick(_ view: CADSceneView, at point: NSPoint, modifierFlags: NSEvent.ModifierFlags = []) throws {
+        view.mouseDown(with: try click(at: point, modifierFlags: modifierFlags))
+        view.mouseDown(with: try click(at: point, count: 2, modifierFlags: modifierFlags))
     }
 
     @MainActor

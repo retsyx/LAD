@@ -80,6 +80,44 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
     }
 
     @MainActor
+    func testDoubleClickingEmptySpaceEndsAShownDemonstrationAndReturnsWithNothingSelected() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.selectRevision(fixture.firstID)
+        state.selectedSolids = [0]
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        XCTAssertEqual(state.selectedRevisionID, fixture.secondID)
+        // The viewport deselects all, then ends the demonstration.
+        state.clearSelections()
+        state.endDemonstrationFromEmptySpace()
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertEqual(state.selectedRevisionID, fixture.firstID, "It returns to the version the user had.")
+        XCTAssertEqual(state.selectedSolids, [], "The user's earlier selection stays deselected.")
+
+        state.selectedSolids = [0]
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        state.beginPartColorEdit(for: "base")
+        XCTAssertFalse(state.allowsSelectionChanges)
+        state.clearSelections()
+        state.endDemonstrationFromEmptySpace()
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertEqual(state.selectedRevisionID, fixture.firstID)
+        XCTAssertEqual(state.selectedSolids, [0], "An open editor held the selection, so it comes back as with Stop.")
+
+        let second = try XCTUnwrap(state.revisions.firstIndex { $0.id == fixture.secondID })
+        state.revisions[second].preview = nil
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        XCTAssertNil(state.demonstrationDisplay)
+        XCTAssertTrue(state.isDemonstrationLive(responseMessageID: fixture.singleID))
+        state.endDemonstrationFromEmptySpace()
+        XCTAssertTrue(state.isDemonstrationLive(responseMessageID: fixture.singleID),
+                      "A demonstration still waiting for its version keeps waiting.")
+        XCTAssertEqual(state.selectedRevisionID, fixture.secondID)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testASiblingStartsDirectlyAndStopReturnsToWhatTheUserHad() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

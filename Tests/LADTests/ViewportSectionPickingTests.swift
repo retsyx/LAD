@@ -50,6 +50,17 @@ final class ViewportSectionPickingTests: XCTestCase {
         let cap = point(at: SCNVector3Zero, in: view)
         XCTAssertFalse(view.hitTest(cap, options: [.categoryBitMask: CADViewportCategory.sectionCaps]).isEmpty)
         XCTAssertNil(view.feature(at: cap), "The visible synthetic cap must not pick a native face behind it.")
+        var clears = 0, ends = 0
+        view.onDeselectAll = { clears += 1 }
+        view.onEndDemonstration = { ends += 1 }
+        for modifierFlags: NSEvent.ModifierFlags in [[], .option] {
+            for count in 1...2 { view.mouseDown(with: try click(at: cap, count: count, modifierFlags: modifierFlags)) }
+        }
+        XCTAssertEqual(clears, 0, "Double-clicking the cut face is not double-clicking empty space.")
+        XCTAssertEqual(ends, 0)
+        for count in 1...2 { view.mouseDown(with: try click(at: NSPoint(x: 2, y: 2), count: count)) }
+        XCTAssertEqual(clears, 1)
+        XCTAssertEqual(ends, 1)
 
         view.update(mesh: mesh, mode: .edges, grid: false, command: nil,
                     selectedSolids: [], hiddenSolids: [0], projection: .isometric, sectionEnabled: true)
@@ -198,6 +209,12 @@ final class ViewportSectionPickingTests: XCTestCase {
     private func point(at world: SCNVector3, in view: CADSceneView) -> NSPoint {
         let projected = view.projectPoint(world)
         return NSPoint(x: CGFloat(projected.x), y: CGFloat(projected.y))
+    }
+
+    @MainActor
+    private func click(at point: NSPoint, count: Int, modifierFlags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: modifierFlags, timestamp: 0,
+                                         windowNumber: 0, context: nil, eventNumber: 1, clickCount: count, pressure: 1))
     }
 
     @MainActor

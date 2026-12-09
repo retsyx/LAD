@@ -326,6 +326,10 @@ final class CADSceneView: NSView {
     }
     private var commandGrabGesture = false
     private var assemblyGrab: AssemblyGrabGesture?
+    /// The last left click here: its click count and when its button last
+    /// went down or up. The window counts clicks across its views, so a
+    /// double-click is the viewport's own only when its earlier click was too.
+    private var lastClick: (count: Int, time: TimeInterval)?
     private var pointerPoint: NSPoint?
     private var commandPressed = false
     private var optionPressed = false
@@ -2467,6 +2471,10 @@ final class CADSceneView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let ownDoubleClick = event.clickCount >= 2 && lastClick.map {
+            $0.count == event.clickCount - 1 && event.timestamp - $0.time <= NSEvent.doubleClickInterval
+        } == true
+        lastClick = (event.clickCount, event.timestamp)
         revealPointer()
         trackPointer(with: event)
         cancelAssemblyGrab()
@@ -2486,26 +2494,28 @@ final class CADSceneView: NSView {
             assemblyGrab = AssemblyGrabGesture(solid: solid, start: point)
             return
         }
+        let option = event.modifierFlags.contains(.option)
+        if event.clickCount >= 2 {
+            let solid = option ? part(at: point) : nil
+            let feature = option ? nil : feature(at: point)
+            if allowsSelectionChanges { setHover(feature: feature, solid: solid) }
+            // A section's cut faces are the design too.
+            if ownDoubleClick, solid == nil, feature == nil, surfaceHit(at: point) == nil { clearFromEmptySpace() }
+            return
+        }
         guard allowsSelectionChanges else { return }
-        if event.modifierFlags.contains(.option) {
+        if option {
             let solid = part(at: point)
             setHover(solid: solid)
-            if event.clickCount >= 2 {
-                if solid == nil { clearFromEmptySpace() }
-                return
-            }
             if let solid { select(selectedSolids.symmetricDifference([solid])) }
             return
         }
         let feature = feature(at: point)
         setHover(feature: feature)
-        if event.clickCount >= 2 {
-            if feature == nil && visibleHit(at: point) == nil { clearFromEmptySpace() }
-            return
-        }
         if let feature { selectFeatures(ViewportFeaturePicking.toggling(feature, in: selectedFeatures)) }
     }
     override func mouseUp(with event: NSEvent) {
+        lastClick?.time = event.timestamp
         trackPointer(with: event)
         if commandGrabGesture {
             deliverAssemblyGrab(at: convert(event.locationInWindow, from: nil))
@@ -2656,8 +2666,10 @@ final class CADSceneView: NSView {
         requestRedraw()
     }
 
+    /// Double-clicking empty space deselects all, unless an open editor
+    /// holds the selection, and ends a shown demonstration either way.
     private func clearFromEmptySpace() {
-        deselectAll()
+        if allowsSelectionChanges { deselectAll() }
         onEndDemonstration?()
     }
 

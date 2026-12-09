@@ -2441,6 +2441,16 @@ final class AppState {
         applyPendingRequestSelection()
     }
 
+    /// Double-clicking empty space in the viewport: ends a shown
+    /// demonstration like Stop. The double-click deselected all unless an
+    /// open editor holds the selection, so the user's earlier selection does
+    /// not come back with their version.
+    func endDemonstrationFromEmptySpace() {
+        guard demonstrationDisplay != nil else { return }
+        if allowsSelectionChanges { demonstrationReturn?.selection = nil }
+        endDemonstrationPlayback()
+    }
+
     /// Plays the shown demonstration on from where it is, from the beginning
     /// once it has ended. A camera the user moved first eases back to the
     /// scripted one.
