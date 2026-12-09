@@ -11,9 +11,9 @@ extension AppState {
         cancel()
     }
 
-    /// Give a requested design its initial design without Codex or CAD workers.
+    /// Give a requested design its initial revision without Codex or CAD workers.
     @MainActor
-    func addInitialDesign(titled title: String = ModelSpec.bracket.title) {
+    func addInitialRevision(titled title: String = ModelSpec.bracket.title) {
         var model = ModelSpec.bracket
         model.title = title
         revisions.append(ProjectRevision(model: model))

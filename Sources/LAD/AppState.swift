@@ -3855,8 +3855,6 @@ final class AppState {
 
     private func rememberAutosavedProject(_ url: URL) {
         guard projectReady else { return }
-        // Ordinary saves keep their established URL. Canonicalization and
-        // recent-menu updates are needed only for a newly opened/moved file.
         if url != lastRememberedProjectURL || (lastNotedRecentURL == nil && onRecentProjectChanged != nil && !revisions.isEmpty) {
             let canonical = ProjectFileOrigin.canonicalURL(url)
             if canonical != lastNotedRecentURL { noteRecentProject(at: canonical) }
