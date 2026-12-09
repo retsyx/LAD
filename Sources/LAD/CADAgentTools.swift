@@ -2128,7 +2128,7 @@ final class CADAgentTools {
 
     private func libraryEntry(_ item: ProjectLibraryItem, in library: ProjectLibrary) -> [String: Any] {
         var entry: [String: Any] = ["path": library.path(of: item.id) ?? item.name, "kind": item.isFolder ? "folder" : "document",
-                                    "addedAt": Self.libraryDates.string(from: item.addedAt), "addedBy": item.addedBy.rawValue]
+                                    "modifiedAt": Self.libraryDates.string(from: item.modifiedAt), "addedBy": item.addedBy.rawValue]
         if !item.isFolder { entry["byteCount"] = item.byteCount; entry["sha256"] = item.sha256 }
         return entry
     }

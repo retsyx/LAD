@@ -47,6 +47,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
         XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Datasheets", "Datasheets/Motor.pdf"])
         XCTAssertEqual(items.compactMap { $0["kind"] as? String }, ["folder", "document"])
         XCTAssertEqual(items.last?["addedBy"] as? String, "user")
+        XCTAssertNotNil(items.last?["modifiedAt"] as? String)
         XCTAssertEqual(items.last?["byteCount"] as? Int, Self.pdf.count)
         XCTAssertNil(items.last?["readPath"], "Listing copies nothing.")
 

@@ -176,15 +176,13 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             column.title = title
             column.width = width
             column.minWidth = minimum
-            column.sortDescriptorPrototype = NSSortDescriptor(key: id, ascending: true)
             outline.addTableColumn(column)
             return column
         }
         outline.outlineTableColumn = column("name", "Name", width: 260, minimum: 120)
-        _ = column("addedAt", "Date Added", width: 150, minimum: 90)
+        _ = column("modifiedAt", "Date Modified", width: 150, minimum: 90)
         _ = column("addedBy", "Added By", width: 74, minimum: 60)
         _ = column("size", "Size", width: 70, minimum: 50)
-        outline.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
         outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outline.style = .fullWidth
         outline.rowHeight = 22
@@ -268,7 +266,8 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         }
 
         private func reload(expanded: [UUID], selected: [UUID]) {
-            children = Dictionary(grouping: library.items, by: \.parentID).mapValues { $0.sorted(by: ordered) }
+            // Each level lists its folders and documents together in name order, as Finder does.
+            children = Dictionary(grouping: library.items, by: \.parentID).mapValues { $0.sorted(by: ProjectLibrary.nameOrder) }
             guard let outline else { return }
             outline.reloadData()
             // Parents first, so each folder is in the outline when expanded.
@@ -282,22 +281,6 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             var depth = 0, next = items[id]?.parentID
             while let current = next { depth += 1; next = items[current]?.parentID }
             return depth
-        }
-
-        private func ordered(_ lhs: ProjectLibraryItem, _ rhs: ProjectLibraryItem) -> Bool {
-            for descriptor in outline?.sortDescriptors ?? [] {
-                let result: ComparisonResult
-                switch descriptor.key {
-                case "addedAt": result = lhs.addedAt == rhs.addedAt ? .orderedSame : lhs.addedAt < rhs.addedAt ? .orderedAscending : .orderedDescending
-                case "addedBy": result = Self.contributor(lhs.addedBy).localizedStandardCompare(Self.contributor(rhs.addedBy))
-                case "size":
-                    let left = lhs.isFolder ? -1 : lhs.byteCount, right = rhs.isFolder ? -1 : rhs.byteCount
-                    result = left == right ? .orderedSame : left < right ? .orderedAscending : .orderedDescending
-                default: result = lhs.name.localizedStandardCompare(rhs.name)
-                }
-                if result != .orderedSame { return descriptor.ascending == (result == .orderedAscending) }
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
 
         private func node(_ id: UUID) -> Node {
@@ -386,11 +369,6 @@ struct ProjectLibraryOutline: NSViewRepresentable {
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { entry(item)?.isFolder == true }
 
-        func outlineView(_ outlineView: NSOutlineView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-            let expanded = nodes.values.filter { outlineView.isItemExpanded($0) }.map(\.id)
-            reload(expanded: expanded, selected: selectedIDs())
-        }
-
         // MARK: Cells
 
         func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? { ProjectLibraryRowView() }
@@ -406,7 +384,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
                 text.textColor = outlineView.isRowSelected(outlineView.row(forItem: item))
                     ? NSColor(Palette.accent) : NSColor.white.withAlphaComponent(0.86)
                 cell.imageView?.image = ProjectLibraryIcon.image(for: entry)
-            case "addedAt": text.stringValue = entry.addedAt.formatted(date: .abbreviated, time: .shortened)
+            case "modifiedAt": text.stringValue = entry.modifiedAt.formatted(date: .abbreviated, time: .shortened)
             case "addedBy": text.stringValue = Self.contributor(entry.addedBy)
             default: text.stringValue = entry.isFolder ? "--" : ByteCountFormatter.string(fromByteCount: Int64(entry.byteCount), countStyle: .file)
             }

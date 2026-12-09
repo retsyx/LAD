@@ -206,7 +206,7 @@ final class ProjectLibraryTests: XCTestCase {
         let replaced = try library.addDocument(named: "Notes.md", data: Data("Bend radius 2 t".utf8), in: process, by: .user, replacing: true)
         XCTAssertEqual(replaced, notes)
         XCTAssertEqual(library.item(notes)?.data, Data("Bend radius 2 t".utf8))
-        XCTAssertEqual(library.item(notes)?.addedBy, .user)
+        XCTAssertEqual(library.item(notes)?.addedBy, .agent, "Who first added a document stays.")
         XCTAssertEqual(library.item(notes)?.sha256, SHA256.hexDigest(Data("Bend radius 2 t".utf8)))
 
         // Renaming checks the document's new name.
@@ -227,6 +227,33 @@ final class ProjectLibraryTests: XCTestCase {
         library.remove([archive])
         XCTAssertEqual(library.items.map(\.id), [notes], "Removing a folder removes everything in it.")
         XCTAssertNoThrow(try ProjectLibrary(validating: library.items))
+    }
+
+    func testDatesChangeAsFinderDatesFiles() throws {
+        let times = (0...6).map { Date(timeIntervalSinceReferenceDate: Double($0) * 60) }
+        var library = ProjectLibrary()
+        let hardware = try library.addFolder(named: "Hardware", in: nil, by: .lad, at: times[0])
+        let archive = try library.addFolder(named: "Archive", in: nil, by: .user, at: times[0])
+        func date(_ id: UUID) -> Date? { library.item(id)?.modifiedAt }
+
+        let insert = try library.addDocument(named: "Insert.pdf", data: Self.pdf, in: hardware, by: .user, at: times[1])
+        XCTAssertEqual(date(hardware), times[1], "Adding to a folder changes it.")
+        try library.addDocument(named: "Insert.pdf", data: Data("%PDF-1.7 revised".utf8), in: hardware, by: .agent,
+                                at: times[2], replacing: true)
+        XCTAssertEqual(date(insert), times[2], "Changing a document's contents changes its date.")
+        XCTAssertEqual(library.item(insert)?.addedBy, .user, "Who first added it stays.")
+        XCTAssertEqual(date(hardware), times[1], "Changing a document's contents leaves its folder.")
+
+        try library.rename(insert, to: "M3 insert.pdf", at: times[3])
+        XCTAssertEqual(date(insert), times[2], "Renaming leaves the document's date.")
+        XCTAssertEqual(date(hardware), times[3], "Renaming changes its folder.")
+        try library.move([insert], to: archive, at: times[4])
+        XCTAssertEqual(date(insert), times[2], "Moving leaves the document's date.")
+        XCTAssertEqual([date(hardware), date(archive)], [times[4], times[4]], "Both folders change.")
+        try library.move([archive], to: nil, at: times[5])
+        XCTAssertEqual(date(archive), times[4], "An item that stays where it is doesn't change.")
+        library.remove([insert], at: times[6])
+        XCTAssertEqual(date(archive), times[6], "Removing from a folder changes it.")
     }
 
     func testFoldersNestOnlyToTheLimit() throws {
@@ -627,6 +654,28 @@ final class ProjectLibraryTests: XCTestCase {
         let view = try XCTUnwrap(outline)
         let defaults = ProjectLibrary.defaultFolders.count
         XCTAssertEqual(view.numberOfRows, defaults + 2, "The top level lists the default folders, the added folder and the note.")
+        XCTAssertTrue(view.tableColumns.allSatisfy { $0.sortDescriptorPrototype == nil }, "Columns don't reorder the library.")
+        // Each level lists its folders and documents together in name order.
+        for name in ["part 2.md", "Part 10.md", "alpha.md"] {
+            try Data("Notes".utf8).write(to: root.appendingPathComponent(name))
+        }
+        _ = await state.addLibraryFiles(["part 2.md", "Part 10.md", "alpha.md"].map { root.appendingPathComponent($0) }, to: nil)
+        func topLevel() -> [String] {
+            (0..<view.numberOfRows).compactMap { row in
+                guard view.level(forRow: row) == 0, let node = view.item(atRow: row) as? ProjectLibraryOutline.Coordinator.Node else { return nil }
+                return state.library.item(node.id)?.name
+            }
+        }
+        while topLevel().count < defaults + 5, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let names = topLevel()
+        XCTAssertEqual(names, ["alpha.md", "Components", "Datasheets", "Hardware", "Manufacturing", "Materials", "Memory",
+                               "Notes.md", "part 2.md", "Part 10.md", "References", "Requirements"])
+        for added in ["alpha.md", "part 2.md", "Part 10.md"] {
+            state.removeLibraryItems([try XCTUnwrap(try state.library.item(atPath: added)?.id)])
+        }
+        while (0..<view.numberOfRows).filter({ view.level(forRow: $0) == 0 }).count > defaults + 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let folderRow = try XCTUnwrap(Self.row(of: try XCTUnwrap(try state.library.item(atPath: "Datasheets")?.id), in: view))
         view.expandItem(view.item(atRow: folderRow))
         XCTAssertEqual(view.numberOfRows, defaults + 3)

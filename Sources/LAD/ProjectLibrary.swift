@@ -15,7 +15,10 @@ struct ProjectLibraryItem: Codable, Sendable, Identifiable {
     /// The containing folder; nil at the top level.
     var parentID: UUID?
     var name: String
-    var addedAt = Date()
+    /// When the item last changed, as Finder dates files: a document's
+    /// contents, or what a folder directly holds.
+    var modifiedAt = Date()
+    /// Who first added the item.
     var addedBy: ProjectLibraryContributor
     /// A document's exact bytes; nil for a folder.
     var data: Data?
@@ -31,7 +34,7 @@ extension ProjectLibraryItem: Equatable {
     /// compare document bytes. Only ProjectLibrary creates documents, with
     /// the hash of their bytes; archiving checks it again.
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.id == rhs.id && lhs.parentID == rhs.parentID && lhs.name == rhs.name && lhs.addedAt == rhs.addedAt &&
+        lhs.id == rhs.id && lhs.parentID == rhs.parentID && lhs.name == rhs.name && lhs.modifiedAt == rhs.modifiedAt &&
             lhs.addedBy == rhs.addedBy && lhs.sha256 == rhs.sha256 && (lhs.data == nil) == (rhs.data == nil)
     }
 }
@@ -76,7 +79,7 @@ struct ProjectLibrary: Sendable, Equatable {
         var byID = [UUID: ProjectLibraryItem](), names = Set<String>(), total = 0
         for item in items {
             guard byID.updateValue(item, forKey: item.id) == nil else { throw Self.failure("The library contains duplicate items.") }
-            guard item.addedAt.timeIntervalSinceReferenceDate.isFinite else { throw Self.failure("A library item has an invalid date.") }
+            guard item.modifiedAt.timeIntervalSinceReferenceDate.isFinite else { throw Self.failure("A library item has an invalid date.") }
             guard names.insert(Self.nameKey(item.name, in: item.parentID)).inserted else {
                 throw Self.failure("A library folder contains two items named “\(item.name)”.")
             }
@@ -174,13 +177,15 @@ struct ProjectLibrary: Sendable, Equatable {
         guard depth(of: folderID) < Self.maximumDepth else { throw Self.failure("The library's folders are nested too deeply.") }
         try requireAvailable(name, in: folderID)
         guard items.count < Self.maximumItems else { throw Self.failure("The library holds at most \(Self.maximumItems.formatted()) items.") }
-        let folder = ProjectLibraryItem(parentID: folderID, name: name, addedAt: date, addedBy: contributor)
+        let folder = ProjectLibraryItem(parentID: folderID, name: name, modifiedAt: date, addedBy: contributor)
         items.append(folder)
+        touch(folderID, at: date)
         return folder.id
     }
 
-    /// Adds a document, or with `replacing` replaces the document of that
-    /// name in the folder, keeping its identity.
+    /// Adds a document, or with `replacing` replaces the contents of the
+    /// document of that name in the folder, keeping its identity and who
+    /// added it.
     @discardableResult
     mutating func addDocument(named name: String, data: Data, in folderID: UUID?, by contributor: ProjectLibraryContributor,
                               at date: Date = Date(), replacing: Bool = false) throws -> UUID {
@@ -202,36 +207,37 @@ struct ProjectLibrary: Sendable, Equatable {
             items[replaced].name = name
             items[replaced].data = data
             items[replaced].sha256 = hash
-            items[replaced].addedAt = date
-            items[replaced].addedBy = contributor
+            items[replaced].modifiedAt = date
             return items[replaced].id
         }
-        let document = ProjectLibraryItem(parentID: folderID, name: name, addedAt: date, addedBy: contributor, data: data, sha256: hash)
+        let document = ProjectLibraryItem(parentID: folderID, name: name, modifiedAt: date, addedBy: contributor, data: data, sha256: hash)
         items.append(document)
+        touch(folderID, at: date)
         return document.id
     }
 
-    mutating func rename(_ id: UUID, to name: String) throws {
+    mutating func rename(_ id: UUID, to name: String, at date: Date = Date()) throws {
         guard let item = item(id) else { throw Self.missing }
-        try move(id, to: item.parentID, named: name)
+        try move(id, to: item.parentID, named: name, at: date)
     }
 
     /// Moves items into a folder, or to the top level for nil. Nothing moves
     /// unless every item can.
-    mutating func move(_ ids: [UUID], to folderID: UUID?) throws {
+    mutating func move(_ ids: [UUID], to folderID: UUID?, at date: Date = Date()) throws {
         var moved = self
         // An item inside another moved folder moves with that folder.
         let subtrees = Dictionary(ids.map { ($0, subtree(of: $0)) }, uniquingKeysWith: { first, _ in first })
         for id in ids where !subtrees.contains(where: { $0.key != id && $0.value.contains(id) }) {
             guard let item = moved.item(id) else { throw Self.missing }
-            try moved.move(id, to: folderID, named: item.name)
+            try moved.move(id, to: folderID, named: item.name, at: date)
         }
         self = moved
     }
 
     /// Moves an item into a folder, or to the top level for nil, under a
-    /// name. A folder moves with everything inside it.
-    mutating func move(_ id: UUID, to folderID: UUID?, named name: String) throws {
+    /// name. A folder moves with everything inside it. As in Finder, the
+    /// item's own date stays, and the folders it leaves and enters change.
+    mutating func move(_ id: UUID, to folderID: UUID?, named name: String, at date: Date = Date()) throws {
         guard let index = items.firstIndex(where: { $0.id == id }) else { throw Self.missing }
         let item = items[index]
         if let data = item.data { try ProjectLibraryPolicy.validateDocument(name: name, data: data) }
@@ -246,15 +252,26 @@ struct ProjectLibrary: Sendable, Equatable {
                 throw Self.failure("The library's folders are nested too deeply.")
             }
         }
+        guard item.parentID != folderID || item.name != name else { return }
         items[index].parentID = folderID
         items[index].name = name
+        touch(item.parentID, at: date)
+        touch(folderID, at: date)
     }
 
-    /// Removes items with everything inside them.
-    mutating func remove(_ ids: Set<UUID>) {
+    /// Removes items with everything inside them; the folders they were in change.
+    mutating func remove(_ ids: Set<UUID>, at date: Date = Date()) {
         var removed = Set<UUID>()
         for id in ids where !removed.contains(id) { removed.formUnion(subtree(of: id)) }
+        let parents = Set(items.filter { removed.contains($0.id) }.compactMap(\.parentID)).subtracting(removed)
         items.removeAll { removed.contains($0.id) }
+        for parent in parents { touch(parent, at: date) }
+    }
+
+    /// Dates a folder's change to what it directly holds.
+    private mutating func touch(_ folderID: UUID?, at date: Date) {
+        guard let folderID, let index = items.firstIndex(where: { $0.id == folderID }) else { return }
+        items[index].modifiedAt = date
     }
 
     /// The folder that path components name inside `base`, creating missing

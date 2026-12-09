@@ -443,7 +443,7 @@ enum ProjectArchive {
         var id: UUID
         var parentID: UUID?
         var name: String
-        var addedAt: Date
+        var modifiedAt: Date
         var addedBy: ProjectLibraryContributor
         /// A document's asset; absent for a folder.
         var contentAsset: String?
@@ -452,7 +452,7 @@ enum ProjectArchive {
         /// hashing them again, also when it is renamed or moved.
         init(_ item: ProjectLibraryItem, reusing old: (item: ProjectLibraryItem, record: ArchivedLibraryItem)? = nil,
              writer: inout AssetWriter) throws {
-            id = item.id; parentID = item.parentID; name = item.name; addedAt = item.addedAt; addedBy = item.addedBy
+            id = item.id; parentID = item.parentID; name = item.name; modifiedAt = item.modifiedAt; addedBy = item.addedBy
             if let old, let asset = old.record.contentAsset, old.item.sha256 == asset, item.sha256 == asset, item.data != nil {
                 contentAsset = asset
             } else if let data = item.data {
@@ -464,7 +464,7 @@ enum ProjectArchive {
         var assetKeys: [String] { contentAsset.map { [$0] } ?? [] }
 
         func restored(reader: inout AssetReader) throws -> ProjectLibraryItem {
-            ProjectLibraryItem(id: id, parentID: parentID, name: name, addedAt: addedAt, addedBy: addedBy,
+            ProjectLibraryItem(id: id, parentID: parentID, name: name, modifiedAt: modifiedAt, addedBy: addedBy,
                                data: try contentAsset.map { try reader.data($0, role: .library) }, sha256: contentAsset)
         }
     }
