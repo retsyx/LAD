@@ -127,6 +127,12 @@ class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func hide() {
+        // A sheet still on the pane ends as canceled, so whatever waits on
+        // it, such as a question about an added document, finishes.
+        for _ in 0..<8 {
+            guard let panel, let sheet = panel.attachedSheet else { break }
+            panel.endSheet(sheet, returnCode: .cancel)
+        }
         panel?.orderOut(nil)
         panel?.contentView = nil
         detachOwner()

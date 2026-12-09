@@ -1437,6 +1437,8 @@ final class AppState {
                 activity = "Building solid geometry…"
                 var preview: PreviewMesh
                 var printPreview: PreviewMesh?
+                // Documents the first attempt added stay with the response after a repair.
+                var earlierLibraryDocuments: [UUID] = []
                 do {
                     if let validated = validatedPreview {
                         if validated.pendingValidationHash != nil {
@@ -1483,6 +1485,7 @@ final class AppState {
 
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
                     """
+                    earlierLibraryDocuments = codex.responseLibraryDocuments
                     let repairResult = try await codex.generate(vendor: vendor, design: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
@@ -1513,7 +1516,7 @@ final class AppState {
                         finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
                                                                                                  revisionID: sourceRevisionID, model: previous),
                                                    images: codex.responseImages,
-                                                   libraryDocuments: codex.responseLibraryDocuments)
+                                                   libraryDocuments: responseLibraryDocuments(after: earlierLibraryDocuments))
                         return
                     }
                     activity = "Validating the repaired geometry…"
@@ -1553,7 +1556,7 @@ final class AppState {
                            startedColors: previousColors, materials: codex.partMaterialPatch,
                            previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
                            demonstrations: codex.demonstrations, images: codex.responseImages,
-                           libraryDocuments: codex.responseLibraryDocuments)
+                           libraryDocuments: responseLibraryDocuments(after: earlierLibraryDocuments))
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -3013,7 +3016,8 @@ final class AppState {
     /// a different document in its folder, `resolve` asks, as Finder does,
     /// whether to replace that document's contents, keep both, the added one
     /// numbered, or stop and add nothing; its answer can apply to the rest.
-    /// The same document again is left alone. Returns why any file was refused.
+    /// The same document again is left alone. The design's overall file limit
+    /// bounds what is added. Returns why any file was refused.
     func addLibraryFiles(_ urls: [URL], to folderID: UUID?,
                          resolve: @MainActor (_ name: String, _ remaining: Int) async
                             -> (choice: LibraryNameConflictChoice, applyToAll: Bool) = { _, _ in (.keepBoth, true) }) async -> [String] {
@@ -3032,10 +3036,10 @@ final class AppState {
             return .some(parent)
         }
         let conflicts = reading.documents.indices.filter { index in
-            let document = reading.documents[index]
-            guard let parent = existingFolder(document.folders),
-                  let existing = library.child(named: document.name, in: parent) else { return false }
-            return !existing.isFolder && existing.sha256 != document.sha256
+            let incoming = reading.documents[index]
+            guard let parent = existingFolder(incoming.folders),
+                  let existing = library.child(named: incoming.name, in: parent) else { return false }
+            return !existing.isFolder && existing.sha256 != incoming.document.sha256
         }
         var replacing = Set<Int>(), answerForAll: LibraryNameConflictChoice?
         for (offset, index) in conflicts.enumerated() {
@@ -3046,30 +3050,81 @@ final class AppState {
                 choice = answer.choice
                 if answer.applyToAll { answerForAll = answer.choice }
             }
-            if choice == .stop { return [] }
+            // Stop adds nothing, but still says what reading refused.
+            if choice == .stop { return Self.distinct(reading.refusals) }
             if choice == .replace { replacing.insert(index) }
         }
         if let folderID, library.item(folderID)?.isFolder != true { return ["That library folder no longer exists."] }
         var edited = library, refusals = reading.refusals
+        edited.capacity = libraryCapacity()
         let date = Date()
         for folder in reading.folders {
             do { _ = try edited.folder(atPath: folder, in: folderID, creatingFor: .user, at: date) }
             catch { refusals.append(error.localizedDescription) }
         }
-        for (index, document) in reading.documents.enumerated() {
+        for (index, incoming) in reading.documents.enumerated() {
             do {
-                let parent = try edited.folder(atPath: document.folders, in: folderID, creatingFor: .user, at: date)
-                if let existing = edited.child(named: document.name, in: parent), existing.sha256 == document.sha256 { continue }
+                let parent = try edited.folder(atPath: incoming.folders, in: folderID, creatingFor: .user, at: date)
+                if let existing = edited.child(named: incoming.name, in: parent), existing.sha256 == incoming.document.sha256 { continue }
                 if replacing.contains(index) {
-                    try edited.addDocument(named: document.name, data: document.data, in: parent, by: .user, at: date, replacing: true)
+                    try edited.addDocument(incoming.document, in: parent, by: .user, at: date, replacing: true)
                 } else {
-                    try edited.addDocument(named: edited.availableName(document.name, in: parent), data: document.data,
+                    try edited.addDocument(incoming.document.named(edited.availableName(incoming.name, in: parent)),
                                            in: parent, by: .user, at: date)
                 }
             } catch { refusals.append(error.localizedDescription) }
         }
-        if edited != library { setLibrary(edited) }
-        return refusals
+        if edited != library {
+            setLibrary(edited, addsDocuments: edited.documentCount > library.documentCount || !replacing.isEmpty)
+        }
+        return Self.distinct(refusals)
+    }
+
+    private func responseLibraryDocuments(after earlier: [UUID]) -> [UUID] {
+        Self.responseLibraryDocuments(earlier, then: codex.responseLibraryDocuments, in: library)
+    }
+
+    /// The library documents a response shows: those an attempt before its
+    /// repair added, then the latest attempt's, each once, while still in
+    /// the library.
+    nonisolated static func responseLibraryDocuments(_ earlier: [UUID], then latest: [UUID], in library: ProjectLibrary) -> [UUID] {
+        var seen = Set<UUID>()
+        return (earlier + latest).filter { library.item($0)?.isFolder == false && seen.insert($0).inserted }
+    }
+
+    /// Each refusal once: a folder's problem is met again by every document in it.
+    private static func distinct(_ refusals: [String]) -> [String] {
+        var seen = Set<String>()
+        return refusals.filter { seen.insert($0).inserted }
+    }
+
+    /// The room the design's overall file limit leaves its library documents,
+    /// after the files its versions, conversation, queue, draft and activity
+    /// store, each counted once as the design stores it.
+    private func libraryCapacity() -> Int {
+        var attachments = Set<String>(), scripts = Set<String>(), inputs = Set<String>(), steps = Set<String>(), total = 0
+        for attachment in messages.flatMap({ $0.attachments ?? [] }) + queuedRequests.flatMap({ $0.attachments ?? [] }) + pendingAttachments
+        where attachments.insert(attachment.sha256).inserted {
+            total += attachment.byteCount
+        }
+        for revision in revisions {
+            if scripts.insert(revision.model.script).inserted { total += revision.model.script.utf8.count }
+            if let step = revision.model.sourceSTEP,
+               steps.insert("\(step.count):\(step.prefix(64).base64EncodedString()):\(step.suffix(64).base64EncodedString())").inserted {
+                total += step.count
+            }
+            for input in revision.model.inputAssets ?? [] where inputs.insert("\(input.id):\(input.data.count)").inserted {
+                total += input.data.count
+            }
+        }
+        for task in taskAudits {
+            total += task.request?.utf8.count ?? 0
+            for event in task.events {
+                total += (event.input?.utf8.count ?? 0) + (event.output?.utf8.count ?? 0) + (event.imageData?.count ?? 0)
+                total += (event.files ?? []).reduce(0) { $0 + $1.data.count }
+            }
+        }
+        return min(ProjectLibrary.maximumTotalBytes, ProjectStore.maximumFileBytes - total)
     }
 
     @discardableResult
@@ -3123,15 +3178,24 @@ final class AppState {
         }
         return ProjectLibraryConnection(
             library: { [weak self] in try open(self).library },
-            update: { [weak self] edited in try open(self).setLibrary(edited) })
+            update: { [weak self] edited in
+                let state = try open(self)
+                // Growing documents must fit the design's overall file limit.
+                if edited.totalBytes > state.library.totalBytes {
+                    let capacity = state.libraryCapacity()
+                    guard edited.totalBytes <= capacity else { throw ProjectLibrary.capacityFailure(capacity) }
+                }
+                state.setLibrary(edited, addsDocuments: edited.documentCount > state.library.documentCount)
+            })
     }
 
-    /// Library contents are worth keeping even before a design's first
-    /// request, so a change starts saving.
-    private func setLibrary(_ edited: ProjectLibrary) {
+    /// A document added to the library is worth keeping even before the
+    /// design's first request, so it starts saving; other library changes
+    /// wait for something that does.
+    private func setLibrary(_ edited: ProjectLibrary, addsDocuments: Bool = false) {
         library = edited
         guard projectReady, !preserveUnreadableSession else { return }
-        projectSavingEnabled = true
+        if addsDocuments { projectSavingEnabled = true }
         autosave()
     }
 

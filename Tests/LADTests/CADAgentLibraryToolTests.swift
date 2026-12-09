@@ -42,10 +42,17 @@ final class CADAgentLibraryToolTests: XCTestCase {
                                       currentPreview: nil, engine: EngineService(), library: live.connection)
         let workspace = try CADAgentWorkspace(directory: directory)
 
+        // One folder level at a time: the top level, then a folder.
         var metadata = try await tools.handle(name: "lad_library", arguments: [:]).metadata
         var items = try XCTUnwrap(metadata["items"] as? [[String: Any]])
-        XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Datasheets", "Datasheets/Motor.pdf"])
-        XCTAssertEqual(items.compactMap { $0["kind"] as? String }, ["folder", "document"])
+        XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Datasheets"])
+        XCTAssertEqual(items.first?["kind"] as? String, "folder")
+        XCTAssertEqual(items.first?["documentsInside"] as? Int, 1)
+        metadata = try await tools.handle(name: "lad_library", arguments: ["path": "Datasheets"]).metadata
+        XCTAssertEqual(metadata["path"] as? String, "Datasheets")
+        items = try XCTUnwrap(metadata["items"] as? [[String: Any]])
+        XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Datasheets/Motor.pdf"])
+        XCTAssertEqual(items.last?["kind"] as? String, "document")
         XCTAssertEqual(items.last?["addedBy"] as? String, "user")
         XCTAssertNotNil(items.last?["modifiedAt"] as? String)
         XCTAssertEqual(items.last?["byteCount"] as? Int, Self.pdf.count)
@@ -92,7 +99,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
         XCTAssertEqual(live.updates, updates + 1)
         let listing = try await tools.handle(name: "lad_library", arguments: [:]).metadata
         items = try XCTUnwrap(listing["items"] as? [[String: Any]])
-        XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Agent notes", "Agent notes/Memory.md", "Process", "Process/CNC"])
+        XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Agent notes", "Process"])
 
         _ = try await tools.handle(name: "lad_library_remove", arguments: ["libraryPath": "Agent notes/Memory.md"])
         XCTAssertEqual(tools.responseLibraryDocuments(), [], "A response shows only documents still in the library.")
@@ -127,11 +134,14 @@ final class CADAgentLibraryToolTests: XCTestCase {
         _ = try await tools.handle(name: "lad_library_add", arguments: ["path": "real.md", "libraryPath": "Notes.md"])
         let renamed = await failure(tools, "lad_library_move", ["from": "Notes.md", "to": "Notes.sh"])
         XCTAssertNotNil(renamed)
+        // Nor a folder macOS would treat as an app once dragged out.
+        let folder = await failure(tools, "lad_library_create_folder", ["libraryPath": "Helper.app"])
+        XCTAssertTrue(folder?.contains("app or package") == true, folder ?? "")
         XCTAssertEqual(live.library.items.map(\.name), ["Notes.md"])
     }
 
     @MainActor
-    func testATaskWithoutTheDesignHasNoLibrary() async throws {
+    func testATaskWithoutTheProjectHasNoLibrary() async throws {
         let tools = try CADAgentTools(directory: try temporaryDirectory(), python: "/missing/python", threads: 1, current: nil,
                                       currentPreview: nil, engine: EngineService())
         let message = await failure(tools, "lad_library", [:])
@@ -173,7 +183,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
     /// The design's own agent adds a note during a request; it saves with the
     /// design as an agent's document.
     @MainActor
-    func testADesignRequestsAgentAddsToTheDesignsLibrary() async throws {
+    func testAProjectRequestsAgentAddsToTheProjectsLibrary() async throws {
         let directory = try temporaryDirectory()
         let codex = try FakeCodex(body: """
         python3 - <<'PY'

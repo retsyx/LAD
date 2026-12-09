@@ -131,21 +131,32 @@ final class ProjectLibraryOutlineController {
     }
 }
 
-/// Finder's list view keys: Return renames, Delete deletes and Command-O or
-/// Command-Down Arrow opens.
+/// Return, Enter or Command-Down Arrow opens the highlighted documents, or
+/// opens or closes a highlighted folder; Delete deletes. Command-O stays the
+/// app's Open Design.
 final class ProjectLibraryOutlineView: NSOutlineView {
     var onOpen: (() -> Void)?
-    var onRename: (() -> Void)?
     var onDelete: (() -> Void)?
 
-    override func keyDown(with event: NSEvent) {
+    private func handle(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
         let key = event.charactersIgnoringModifiers ?? ""
-        if modifiers == .command, key == "o" || key == String(UnicodeScalar(NSDownArrowFunctionKey)!) { onOpen?(); return }
+        if modifiers.isEmpty, key == "\r" || key == "\u{3}" { onOpen?(); return true }
+        if modifiers == .command, key == String(UnicodeScalar(NSDownArrowFunctionKey)!) { onOpen?(); return true }
         if modifiers.isEmpty || modifiers == .command,
-           key == "\u{7F}" || key == String(UnicodeScalar(NSDeleteFunctionKey)!) { onDelete?(); return }
-        if modifiers.isEmpty, key == "\r" || key == "\u{3}" { onRename?(); return }
-        super.keyDown(with: event)
+           key == "\u{7F}" || key == String(UnicodeScalar(NSDeleteFunctionKey)!) { onDelete?(); return true }
+        return false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if !handle(event) { super.keyDown(with: event) }
+    }
+
+    /// Command keys reach the menus before keyDown; the outline answers its
+    /// own while it has focus.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, event.modifierFlags.contains(.command) else { return super.performKeyEquivalent(with: event) }
+        return handle(event) || super.performKeyEquivalent(with: event)
     }
 }
 
@@ -244,11 +255,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             let menu = NSMenu()
             menu.delegate = self
             outline.menu = menu
-            outline.onOpen = { [weak self] in self?.open(self?.selectedIDs() ?? []) }
-            outline.onRename = { [weak self] in
-                guard let self, let id = self.selectedIDs().first, self.selectedIDs().count == 1 else { return }
-                self.beginRename(id)
-            }
+            outline.onOpen = { [weak self] in self?.openSelection() }
             outline.onDelete = { [weak self] in self?.confirmRemoval(self?.selectedIDs() ?? []) }
         }
 
@@ -428,6 +435,17 @@ struct ProjectLibraryOutline: NSViewRepresentable {
                 let node = node(item.id)
                 if outline.isItemExpanded(node) { outline.collapseItem(node) } else { outline.expandItem(node) }
             } else { open([item.id]) }
+        }
+
+        /// Opens the highlighted documents, or opens or closes a highlighted folder.
+        private func openSelection() {
+            let selected = selectedIDs()
+            if selected.count == 1, let folder = items[selected[0]], folder.isFolder, let outline {
+                let node = node(folder.id)
+                if outline.isItemExpanded(node) { outline.collapseItem(node) } else { outline.expandItem(node) }
+                return
+            }
+            open(selected)
         }
 
         private func open(_ ids: [UUID], with application: URL? = nil) {
@@ -652,8 +670,8 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         // MARK: Drag and drop
 
         func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-            guard let node = item as? Node, renamingID == nil, let export = ProjectLibraryExport(node.id, in: library) else { return nil }
-            return ProjectLibraryFilePromise(itemID: node.id, export: export)
+            guard let node = item as? Node, renamingID == nil else { return nil }
+            return ProjectLibraryFilePromise(itemID: node.id, in: library)
         }
 
         private func draggedIDs(_ info: NSDraggingInfo) -> [UUID]? {

@@ -70,7 +70,7 @@ INSTRUCTIONS = (
     "Use lad_check_motion to sweep an independent joint and check exact clearance, contact and interference between engaging parts before the final answer. "
     "When seeing would make a response clearer, stage a demonstration of verified results with lad_demonstrate on the artifact the response delivers, or attach an image of anything relevant, such as a render, an illustration or a diagram, with lad_attach_image; the user plays a demonstration from the response and sees its attached images with it. "
     "The design's library keeps long-term documents with the design, such as datasheets, process specifications, notes and your memories of the design. "
-    "List and read it with lad_library, and add, arrange and remove documents and folders with lad_library_add, lad_library_create_folder, lad_library_move and lad_library_remove. "
+    "List it one folder level at a time and read documents with lad_library, and add, arrange and remove documents and folders with lad_library_add, lad_library_create_folder, lad_library_move and lad_library_remove. "
     "It is strictly for long-term information that is important to the design, cannot be expressed in the design and should be kept with it: never add scripts, programs, plans, progress reports or scratch work. "
     "File documents by kind: Requirements for what the design must meet, References for context such as photos, mating parts and similar products, "
     "Hardware for drawings and datasheets of off-the-shelf fasteners and fittings, Components for other purchased parts, Materials for material datasheets and finishes, "

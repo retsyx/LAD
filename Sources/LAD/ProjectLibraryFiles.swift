@@ -20,9 +20,9 @@ struct ProjectLibraryImport: Sendable {
     struct Document: Sendable {
         /// Folder names from an added folder down to the document's folder.
         var folders: [String]
-        var name: String
-        var data: Data
-        var sha256: String
+        /// Checked and hashed while reading, away from the main actor.
+        var document: ProjectLibraryDocument
+        var name: String { document.name }
     }
 
     /// Each added folder and the folders inside it, as folder names from the
@@ -52,7 +52,7 @@ struct ProjectLibraryImport: Sendable {
                     } catch { result.refusals.append(error.localizedDescription) }
                     return
                 }
-                do { try ProjectLibraryPolicy.validateName(name) } catch {
+                do { try ProjectLibraryPolicy.validateFolderName(name) } catch {
                     result.refusals.append(error.localizedDescription)
                     return
                 }
@@ -87,9 +87,9 @@ struct ProjectLibraryImport: Sendable {
                     throw LADError.message("The library holds at most \(ProjectLibrary.maximumTotalBytes / 1_000_000) MB of documents.")
                 }
                 let data = try Data(contentsOf: url)
-                try ProjectLibraryPolicy.validateDocument(name: name, data: data)
+                let document = try ProjectLibraryDocument(name: name, data: data)
                 total += data.count
-                result.documents.append(Document(folders: folders, name: name, data: data, sha256: SHA256.hexDigest(data)))
+                result.documents.append(Document(folders: folders, document: document))
             } catch let error as LADError {
                 result.refusals.append(error.localizedDescription)
             } catch {
@@ -206,6 +206,7 @@ enum ProjectLibraryHandler {
 /// shows the same file.
 enum ProjectLibraryOpening {
     static var root: URL { FileManager.default.temporaryDirectory.appendingPathComponent("LAD Library", isDirectory: true) }
+    private static let staging = NSLock()
 
     /// Writes, or reuses, the copy an app opens. A design can come from
     /// anyone, so the document is checked again here.
@@ -214,6 +215,9 @@ enum ProjectLibraryOpening {
         guard sha256.utf8.count == 64, sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw LADError.message("“\(name)” has an invalid identity.")
         }
+        // One copy at a time: two opens of the same document share its path.
+        staging.lock()
+        defer { staging.unlock() }
         let manager = FileManager.default
         try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let folder = root.appendingPathComponent(sha256, isDirectory: true)
@@ -310,19 +314,24 @@ struct ProjectLibraryExport: Sendable {
 /// and the library keeps the item.
 final class ProjectLibraryFilePromise: NSFilePromiseProvider, NSFilePromiseProviderDelegate, @unchecked Sendable {
     let itemID: UUID
-    let export: ProjectLibraryExport
+    /// The library when the drag began. Its files are made only if the item
+    /// is dropped outside the pane, so dragging many rows stays quick.
+    private let library: ProjectLibrary
+    private let fileName: String
     private let queue: OperationQueue = {
         let queue = OperationQueue()
         queue.qualityOfService = .userInitiated
         return queue
     }()
 
-    init(itemID: UUID, export: ProjectLibraryExport) {
+    init?(itemID: UUID, in library: ProjectLibrary) {
+        guard let item = library.item(itemID) else { return nil }
         self.itemID = itemID
-        self.export = export
+        self.library = library
+        fileName = ProjectLibraryPolicy.fileName(item.name, isFolder: item.isFolder)
         super.init()
-        fileType = export.data == nil ? UTType.folder.identifier
-            : (UTType(filenameExtension: (export.fileName as NSString).pathExtension) ?? .data).identifier
+        fileType = item.isFolder ? UTType.folder.identifier
+            : (UTType(filenameExtension: (item.name as NSString).pathExtension) ?? .data).identifier
         delegate = self
     }
 
@@ -334,13 +343,14 @@ final class ProjectLibraryFilePromise: NSFilePromiseProvider, NSFilePromiseProvi
         type == ProjectLibraryOutline.itemType ? itemID.uuidString : super.pasteboardPropertyList(forType: type)
     }
 
-    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { export.fileName }
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { fileName }
 
     func operationQueue(for provider: NSFilePromiseProvider) -> OperationQueue { queue }
 
     func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
                              completionHandler: @escaping (Error?) -> Void) {
         do {
+            guard let export = ProjectLibraryExport(itemID, in: library) else { throw LADError.message("That library item no longer exists.") }
             try export.write(to: url)
             completionHandler(nil)
         } catch { completionHandler(error) }

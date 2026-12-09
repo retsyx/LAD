@@ -2152,17 +2152,15 @@ final class CADAgentTools {
             entry["readPath"] = url.path
             return try result(entry)
         }
-        let children = library.childrenByFolder()
-        var entries = [[String: Any]]()
-        func list(_ folderID: UUID?) {
-            for child in children[folderID] ?? [] {
-                entries.append(libraryEntry(child, in: library))
-                if child.isFolder { list(child.id) }
-            }
+        // One level at a time keeps a large library's listing small.
+        let entries = library.children(of: item?.id).map { child in
+            var entry = libraryEntry(child, in: library)
+            if child.isFolder { entry["documentsInside"] = library.documentCount(inside: child.id) }
+            return entry
         }
-        list(item?.id)
-        return try result(["items": entries, "documentCount": library.documentCount, "folderCount": library.folderCount,
-                           "nextStep": entries.isEmpty ? "" : "Pass a document's path to lad_library to copy it into the task workspace, then read the copy."])
+        return try result(["path": item.flatMap { library.path(of: $0.id) } ?? "", "items": entries,
+                           "documentCount": library.documentCount, "folderCount": library.folderCount,
+                           "nextStep": entries.isEmpty ? "" : "Pass a folder's path to lad_library to list it, or a document's path to copy it into the task workspace, then read the copy."])
     }
 
     private func addLibraryDocument(from path: String, to libraryPath: String, replacing: Bool) async throws -> CADAgentToolResult {
@@ -2170,17 +2168,19 @@ final class CADAgentTools {
         try ProjectLibraryPolicy.validateDocumentName(components.last!)
         _ = try currentLibrary()
         let workspace = self.workspace
+        let name = components.last!
+        // Checking and hashing a large document happens off the main actor.
         let reading = Task.detached(priority: .userInitiated) {
-            try workspace.read(path, maximumBytes: ProjectLibrary.maximumDocumentBytes)
+            try ProjectLibraryDocument(name: name, data: workspace.read(path, maximumBytes: ProjectLibrary.maximumDocumentBytes))
         }
-        let data = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
+        let document = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
         try checkCancellation()
         return try editLibrary { library in
             let folder = try library.folder(atPath: Array(components.dropLast()), creatingFor: .agent)
-            let replaced = library.child(named: components.last!, in: folder) != nil
-            let id = try library.addDocument(named: components.last!, data: data, in: folder, by: .agent, replacing: replacing)
+            let replaced = library.child(named: name, in: folder) != nil
+            let id = try library.addDocument(document, in: folder, by: .agent, replacing: replacing)
             if !addedLibraryDocuments.contains(id) { addedLibraryDocuments.append(id) }
-            return ["path": library.path(of: id) ?? libraryPath, "replaced": replaced, "byteCount": data.count]
+            return ["path": library.path(of: id) ?? libraryPath, "replaced": replaced, "byteCount": document.data.count]
         }
     }
 

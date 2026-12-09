@@ -1087,8 +1087,7 @@ enum ProjectPackage {
     // MARK: - Files
 
     private static func compressedAsset(_ data: Data) throws -> (bytes: Data, codec: String) {
-        guard data.count >= 1_024,
-              !data.starts(with: [137, 80, 78, 71]), !data.starts(with: [255, 216, 255]) else { return (data, "raw") }
+        guard data.count >= 1_024, !alreadyCompressed(data) else { return (data, "raw") }
         var capacity = compressBound(uLong(data.count))
         var result = Data(count: Int(capacity))
         let status = result.withUnsafeMutableBytes { destination in
@@ -1100,6 +1099,18 @@ enum ProjectPackage {
         guard status == Z_OK else { throw invalid("A design asset could not be compressed.") }
         result.count = Int(capacity)
         return result.count + 32 < data.count ? (result, "zlib") : (data, "raw")
+    }
+
+    /// Formats whose bytes are compressed already, which zlib would only
+    /// spend time on: PNG, JPEG, GIF, PDF, ZIP containers such as Office and
+    /// iWork documents, gzip, MP3, WebP, and MPEG-4, QuickTime, HEIF and AVIF.
+    private static func alreadyCompressed(_ data: Data) -> Bool {
+        let head = [UInt8](data.prefix(12))
+        func starts(_ magic: [UInt8]) -> Bool { head.starts(with: magic) }
+        if [[137, 80, 78, 71], [255, 216, 255], Array("GIF8".utf8), Array("%PDF".utf8), [0x50, 0x4B, 0x03, 0x04],
+            [0x1F, 0x8B], Array("ID3".utf8)].contains(where: starts) { return true }
+        guard head.count == 12 else { return false }
+        return head[4..<8].elementsEqual("ftyp".utf8) || (starts(Array("RIFF".utf8)) && head[8..<12].elementsEqual("WEBP".utf8))
     }
 
     private static func expandedAsset(_ data: Data, codec: String, byteCount: Int) throws -> Data {

@@ -1647,7 +1647,7 @@
   },
   {
     "name": "lad_library",
-    "description": "List the design's library: the long-term documents kept with the design, such as datasheets, process specifications, notes and your memories of the design, arranged in folders. Returns each folder and document depth first in name order, with its library path, size, when it last changed and who added it: user, agent, or lad for the folders a new design starts with. With path naming a folder, lists only that folder's contents. With path naming a document, copies the document into the task workspace and returns its readPath to read.",
+    "description": "List the design's library: the long-term documents kept with the design, such as datasheets, process specifications, notes and your memories of the design, arranged in folders. Lists one folder level at a time, in name order: without path the top level, and with path naming a folder that folder's folders and documents. Each has its library path, size, when it last changed and who added it: user, agent, or lad for the folders a new design starts with; a folder also has documentsInside, the documents at any depth inside it. With path naming a document, copies the document into the task workspace and returns its readPath to read.",
     "inputSchema": {
       "type": "object",
       "properties": {

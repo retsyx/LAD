@@ -385,7 +385,7 @@ final class CodexService {
             let documents = library.documents == 1 ? "1 document" : "\(library.documents) documents"
             let folders = library.folders == 1 ? "1 folder" : "\(library.folders) folders"
             request += "DESIGN LIBRARY: " + (library.documents + library.folders == 0 ? "empty." : "\(documents) and \(folders).")
-            request += " The library keeps long-term documents with this design. lad_library lists it and copies a document into the task workspace for reading; use it as LAD's instructions describe.\n\n"
+            request += " The library keeps long-term documents with this design. lad_library lists it one folder level at a time and copies a document into the task workspace for reading; use it as LAD's instructions describe.\n\n"
         }
         if let current, let modelPath = files.currentModelPath {
             request += "CURRENT MODEL FILE:\n" + String(decoding: try encoder.encode(modelPath), as: UTF8.self) + "\n\n"

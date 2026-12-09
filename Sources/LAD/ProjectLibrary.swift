@@ -39,11 +39,45 @@ extension ProjectLibraryItem: Equatable {
     }
 }
 
+/// A document's name and bytes that passed `ProjectLibraryPolicy`, with
+/// their hash. They are checked and hashed when one is made, which can be
+/// off the main actor, so adding it to a library doesn't repeat that work.
+struct ProjectLibraryDocument: Sendable {
+    let name: String
+    let data: Data
+    let sha256: String
+
+    init(name: String, data: Data) throws {
+        try ProjectLibraryPolicy.validateDocument(name: name, data: data)
+        self.init(name: name, data: data, sha256: SHA256.hexDigest(data))
+    }
+
+    private init(name: String, data: Data, sha256: String) {
+        self.name = name
+        self.data = data
+        self.sha256 = sha256
+    }
+
+    /// The same document under another name. Only another extension checks
+    /// the bytes again, since what they may hold depends on it.
+    func named(_ other: String) throws -> ProjectLibraryDocument {
+        guard other != name else { return self }
+        if Self.sameExtension(name, other) { try ProjectLibraryPolicy.validateDocumentName(other) }
+        else { try ProjectLibraryPolicy.validateDocument(name: other, data: data) }
+        return ProjectLibraryDocument(name: other, data: data, sha256: sha256)
+    }
+
+    static func sameExtension(_ lhs: String, _ rhs: String) -> Bool {
+        (lhs as NSString).pathExtension.lowercased() == (rhs as NSString).pathExtension.lowercased()
+    }
+}
+
 /// A design's library: long-term documents kept with the design, such as
 /// datasheets, process specifications, notes and the agent's memories,
 /// arranged in folders. Every document passes `ProjectLibraryPolicy`, which
-/// keeps programs and scripts out.
-struct ProjectLibrary: Sendable, Equatable {
+/// keeps programs and scripts out. Lookups by identity, name and folder use
+/// indexes that every edit keeps, so editing a large library stays fast.
+struct ProjectLibrary: Sendable {
     static let maximumItems = 10_000
     /// Folders nest at most this deep, so a document is inside at most this
     /// many folders.
@@ -51,14 +85,22 @@ struct ProjectLibrary: Sendable, Equatable {
     static let maximumDocumentBytes = 256_000_000
     static let maximumTotalBytes = 512_000_000
 
-    private(set) var items: [ProjectLibraryItem] = []
-
     /// The folders a new design's library starts with, so each kind of
     /// document has the same place in every design: what the design must
     /// meet, the context it responds to, drawings and datasheets of
     /// off-the-shelf hardware and of other purchased parts, materials,
     /// process details, and the agent's memories.
     static let defaultFolders = ["Requirements", "References", "Hardware", "Components", "Materials", "Manufacturing", "Memory"]
+
+    private(set) var items: [ProjectLibraryItem] = []
+    private(set) var totalBytes = 0
+    private(set) var documentCount = 0
+    /// The most the documents may total. The design's other files share its
+    /// overall limit, so its owner can lower this for an edit.
+    var capacity = maximumTotalBytes
+    private var positions = [UUID: Int]()
+    private var names = [String: UUID]()
+    private var contents = [UUID?: Set<UUID>]()
 
     init() {}
 
@@ -70,12 +112,18 @@ struct ProjectLibrary: Sendable, Equatable {
     }
 
     /// The items of a design that reading or saving already validated.
-    init(validated items: [ProjectLibraryItem]) { self.items = items }
+    init(validated items: [ProjectLibraryItem]) {
+        self.items = items
+        reindex()
+    }
 
     /// A library of saved or proposed items, which must form a valid tree of
-    /// uniquely named folders and permitted documents.
-    init(validating items: [ProjectLibraryItem]) throws {
+    /// uniquely named folders and permitted documents. A document with the
+    /// same identity, bytes and extension in `previous`, which was validated
+    /// before, has only its name checked again.
+    init(validating items: [ProjectLibraryItem], trusting previous: [ProjectLibraryItem]? = nil) throws {
         guard items.count <= Self.maximumItems else { throw Self.failure("The library holds at most \(Self.maximumItems.formatted()) items.") }
+        let trusted = Dictionary((previous ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var byID = [UUID: ProjectLibraryItem](), names = Set<String>(), total = 0
         for item in items {
             guard byID.updateValue(item, forKey: item.id) == nil else { throw Self.failure("The library contains duplicate items.") }
@@ -84,13 +132,18 @@ struct ProjectLibrary: Sendable, Equatable {
                 throw Self.failure("A library folder contains two items named “\(item.name)”.")
             }
             if let data = item.data {
-                try ProjectLibraryPolicy.validateDocument(name: item.name, data: data)
                 guard let hash = item.sha256, Self.validHash(hash) else { throw Self.failure("A library document has an invalid identity.") }
-                guard data.count <= Self.maximumTotalBytes - total else { throw Self.totalFailure }
+                if let earlier = trusted[item.id], earlier.sha256 == hash, earlier.data != nil,
+                   ProjectLibraryDocument.sameExtension(earlier.name, item.name) {
+                    try ProjectLibraryPolicy.validateDocumentName(item.name)
+                } else {
+                    try ProjectLibraryPolicy.validateDocument(name: item.name, data: data)
+                }
+                guard data.count <= Self.maximumTotalBytes - total else { throw Self.failure(Self.totalMessage(Self.maximumTotalBytes)) }
                 total += data.count
             } else {
                 guard item.sha256 == nil else { throw Self.failure("A library folder has a document identity.") }
-                try ProjectLibraryPolicy.validateName(item.name)
+                try ProjectLibraryPolicy.validateFolderName(item.name)
             }
         }
         for item in items {
@@ -103,14 +156,13 @@ struct ProjectLibrary: Sendable, Equatable {
             }
         }
         self.items = items
+        reindex()
     }
 
     var isEmpty: Bool { items.isEmpty }
-    var documentCount: Int { items.lazy.filter { !$0.isFolder }.count }
     var folderCount: Int { items.count - documentCount }
-    var totalBytes: Int { items.reduce(0) { $0 + $1.byteCount } }
 
-    func item(_ id: UUID) -> ProjectLibraryItem? { items.first { $0.id == id } }
+    func item(_ id: UUID) -> ProjectLibraryItem? { positions[id].map { items[$0] } }
 
     /// Each folder's items, nil for the top level, in name order.
     func childrenByFolder() -> [UUID?: [ProjectLibraryItem]] {
@@ -118,7 +170,7 @@ struct ProjectLibrary: Sendable, Equatable {
     }
 
     func children(of folderID: UUID?) -> [ProjectLibraryItem] {
-        items.filter { $0.parentID == folderID }.sorted(by: Self.nameOrder)
+        (contents[folderID] ?? []).compactMap(item).sorted(by: Self.nameOrder)
     }
 
     static func nameOrder(_ lhs: ProjectLibraryItem, _ rhs: ProjectLibraryItem) -> Bool {
@@ -153,18 +205,21 @@ struct ProjectLibrary: Sendable, Equatable {
     }
 
     func child(named name: String, in folderID: UUID?) -> ProjectLibraryItem? {
-        let key = Self.nameKey(name, in: folderID)
-        return items.first { $0.parentID == folderID && Self.nameKey($0.name, in: $0.parentID) == key }
+        names[Self.nameKey(name, in: folderID)].flatMap(item)
     }
 
     /// The item and everything inside it.
     func subtree(of id: UUID) -> Set<UUID> {
         var result: Set = [id], frontier = [id]
-        let children = Dictionary(grouping: items, by: \.parentID)
         while let next = frontier.popLast() {
-            for child in children[next] ?? [] where result.insert(child.id).inserted { frontier.append(child.id) }
+            for child in contents[next] ?? [] where result.insert(child).inserted { frontier.append(child) }
         }
         return result
+    }
+
+    /// The documents inside a folder, at any depth.
+    func documentCount(inside folderID: UUID) -> Int {
+        subtree(of: folderID).reduce(0) { $0 + (item($1)?.isFolder == false ? 1 : 0) }
     }
 
     // MARK: - Editing
@@ -172,48 +227,55 @@ struct ProjectLibrary: Sendable, Equatable {
     @discardableResult
     mutating func addFolder(named name: String, in folderID: UUID?, by contributor: ProjectLibraryContributor,
                             at date: Date = Date()) throws -> UUID {
-        try ProjectLibraryPolicy.validateName(name)
+        try ProjectLibraryPolicy.validateFolderName(name)
         try requireFolder(folderID)
         guard depth(of: folderID) < Self.maximumDepth else { throw Self.failure("The library's folders are nested too deeply.") }
         try requireAvailable(name, in: folderID)
         guard items.count < Self.maximumItems else { throw Self.failure("The library holds at most \(Self.maximumItems.formatted()) items.") }
         let folder = ProjectLibraryItem(parentID: folderID, name: name, modifiedAt: date, addedBy: contributor)
-        items.append(folder)
+        append(folder)
         touch(folderID, at: date)
         return folder.id
     }
 
-    /// Adds a document, or with `replacing` replaces the contents of the
-    /// document of that name in the folder, keeping its identity and who
-    /// added it.
+    /// Adds a document that `ProjectLibraryDocument` checked, or with
+    /// `replacing` puts its contents in the document of that name in the
+    /// folder, keeping that document's identity and who added it.
     @discardableResult
-    mutating func addDocument(named name: String, data: Data, in folderID: UUID?, by contributor: ProjectLibraryContributor,
+    mutating func addDocument(_ document: ProjectLibraryDocument, in folderID: UUID?, by contributor: ProjectLibraryContributor,
                               at date: Date = Date(), replacing: Bool = false) throws -> UUID {
-        try ProjectLibraryPolicy.validateDocument(name: name, data: data)
         try requireFolder(folderID)
         var replaced: Int?
-        if let existing = child(named: name, in: folderID) {
+        if let existing = child(named: document.name, in: folderID) {
             guard replacing, !existing.isFolder else {
                 throw Self.failure("The library already contains an item named “\(existing.name)” there.")
             }
-            replaced = items.firstIndex { $0.id == existing.id }
+            replaced = positions[existing.id]
         }
-        guard data.count <= Self.maximumTotalBytes - (totalBytes - (replaced.map { items[$0].byteCount } ?? 0)) else { throw Self.totalFailure }
+        let freed = replaced.map { items[$0].byteCount } ?? 0
+        guard document.data.count <= capacity - (totalBytes - freed) else { throw Self.failure(Self.totalMessage(capacity)) }
         guard replaced != nil || items.count < Self.maximumItems else {
             throw Self.failure("The library holds at most \(Self.maximumItems.formatted()) items.")
         }
-        let hash = SHA256.hexDigest(data)
         if let replaced {
-            items[replaced].name = name
-            items[replaced].data = data
-            items[replaced].sha256 = hash
+            items[replaced].name = document.name
+            items[replaced].data = document.data
+            items[replaced].sha256 = document.sha256
             items[replaced].modifiedAt = date
+            totalBytes += document.data.count - freed
             return items[replaced].id
         }
-        let document = ProjectLibraryItem(parentID: folderID, name: name, modifiedAt: date, addedBy: contributor, data: data, sha256: hash)
-        items.append(document)
+        let item = ProjectLibraryItem(parentID: folderID, name: document.name, modifiedAt: date, addedBy: contributor,
+                                      data: document.data, sha256: document.sha256)
+        append(item)
         touch(folderID, at: date)
-        return document.id
+        return item.id
+    }
+
+    @discardableResult
+    mutating func addDocument(named name: String, data: Data, in folderID: UUID?, by contributor: ProjectLibraryContributor,
+                              at date: Date = Date(), replacing: Bool = false) throws -> UUID {
+        try addDocument(ProjectLibraryDocument(name: name, data: data), in: folderID, by: contributor, at: date, replacing: replacing)
     }
 
     mutating func rename(_ id: UUID, to name: String, at date: Date = Date()) throws {
@@ -224,10 +286,18 @@ struct ProjectLibrary: Sendable, Equatable {
     /// Moves items into a folder, or to the top level for nil. Nothing moves
     /// unless every item can.
     mutating func move(_ ids: [UUID], to folderID: UUID?, at date: Date = Date()) throws {
-        var moved = self
+        let moving = Set(ids)
         // An item inside another moved folder moves with that folder.
-        let subtrees = Dictionary(ids.map { ($0, subtree(of: $0)) }, uniquingKeysWith: { first, _ in first })
-        for id in ids where !subtrees.contains(where: { $0.key != id && $0.value.contains(id) }) {
+        func insideAnother(_ id: UUID) -> Bool {
+            var next = item(id)?.parentID
+            while let current = next {
+                if moving.contains(current) { return true }
+                next = item(current)?.parentID
+            }
+            return false
+        }
+        var moved = self
+        for id in ids where !insideAnother(id) {
             guard let item = moved.item(id) else { throw Self.missing }
             try moved.move(id, to: folderID, named: item.name, at: date)
         }
@@ -238,23 +308,31 @@ struct ProjectLibrary: Sendable, Equatable {
     /// name. A folder moves with everything inside it. As in Finder, the
     /// item's own date stays, and the folders it leaves and enters change.
     mutating func move(_ id: UUID, to folderID: UUID?, named name: String, at date: Date = Date()) throws {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { throw Self.missing }
+        guard let index = positions[id] else { throw Self.missing }
         let item = items[index]
-        if let data = item.data { try ProjectLibraryPolicy.validateDocument(name: name, data: data) }
-        else { try ProjectLibraryPolicy.validateName(name) }
+        if item.isFolder { try ProjectLibraryPolicy.validateFolderName(name) }
+        else if name != item.name, let data = item.data {
+            // The bytes were checked for their extension; only another one checks them again.
+            if ProjectLibraryDocument.sameExtension(item.name, name) { try ProjectLibraryPolicy.validateDocumentName(name) }
+            else { try ProjectLibraryPolicy.validateDocument(name: name, data: data) }
+        }
         try requireFolder(folderID)
         if let existing = child(named: name, in: folderID), existing.id != id {
             throw Self.failure("The library already contains an item named “\(existing.name)” there.")
         }
         if item.parentID != folderID {
-            if let folderID, subtree(of: id).contains(folderID) { throw Self.failure("A folder can't be moved into itself.") }
+            if let folderID, isInside(folderID, id) { throw Self.failure("A folder can't be moved into itself.") }
             guard depth(of: folderID) + height(of: id) <= Self.maximumDepth else {
                 throw Self.failure("The library's folders are nested too deeply.")
             }
         }
         guard item.parentID != folderID || item.name != name else { return }
+        names.removeValue(forKey: Self.nameKey(item.name, in: item.parentID))
+        contents[item.parentID]?.remove(id)
         items[index].parentID = folderID
         items[index].name = name
+        names[Self.nameKey(name, in: folderID)] = id
+        contents[folderID, default: []].insert(id)
         touch(item.parentID, at: date)
         touch(folderID, at: date)
     }
@@ -262,16 +340,12 @@ struct ProjectLibrary: Sendable, Equatable {
     /// Removes items with everything inside them; the folders they were in change.
     mutating func remove(_ ids: Set<UUID>, at date: Date = Date()) {
         var removed = Set<UUID>()
-        for id in ids where !removed.contains(id) { removed.formUnion(subtree(of: id)) }
-        let parents = Set(items.filter { removed.contains($0.id) }.compactMap(\.parentID)).subtracting(removed)
+        for id in ids where !removed.contains(id) && positions[id] != nil { removed.formUnion(subtree(of: id)) }
+        guard !removed.isEmpty else { return }
+        let parents = Set(removed.compactMap { item($0)?.parentID }).subtracting(removed)
         items.removeAll { removed.contains($0.id) }
+        reindex()
         for parent in parents { touch(parent, at: date) }
-    }
-
-    /// Dates a folder's change to what it directly holds.
-    private mutating func touch(_ folderID: UUID?, at date: Date) {
-        guard let folderID, let index = items.firstIndex(where: { $0.id == folderID }) else { return }
-        items[index].modifiedAt = date
     }
 
     /// The folder that path components name inside `base`, creating missing
@@ -312,6 +386,32 @@ struct ProjectLibrary: Sendable, Equatable {
         return components
     }
 
+    // MARK: - Indexes
+
+    private mutating func append(_ item: ProjectLibraryItem) {
+        items.append(item)
+        index(item, at: items.count - 1)
+    }
+
+    private mutating func index(_ item: ProjectLibraryItem, at position: Int) {
+        positions[item.id] = position
+        names[Self.nameKey(item.name, in: item.parentID)] = item.id
+        contents[item.parentID, default: []].insert(item.id)
+        totalBytes += item.byteCount
+        if !item.isFolder { documentCount += 1 }
+    }
+
+    private mutating func reindex() {
+        positions = [:]; names = [:]; contents = [:]; totalBytes = 0; documentCount = 0
+        for (position, item) in items.enumerated() { index(item, at: position) }
+    }
+
+    /// Dates a folder's change to what it directly holds.
+    private mutating func touch(_ folderID: UUID?, at date: Date) {
+        guard let folderID, let index = positions[folderID] else { return }
+        items[index].modifiedAt = date
+    }
+
     // MARK: - Checks
 
     private func requireFolder(_ id: UUID?) throws {
@@ -326,6 +426,16 @@ struct ProjectLibrary: Sendable, Equatable {
         }
     }
 
+    /// Whether `folderID` is the item `id` or inside it.
+    private func isInside(_ folderID: UUID, _ id: UUID) -> Bool {
+        var next: UUID? = folderID
+        while let current = next {
+            if current == id { return true }
+            next = item(current)?.parentID
+        }
+        return false
+    }
+
     /// The number of folders down to and including `id`; 0 at the top level.
     private func depth(of id: UUID?) -> Int {
         var depth = 0, next = id
@@ -337,7 +447,7 @@ struct ProjectLibrary: Sendable, Equatable {
     /// empty folder.
     private func height(of id: UUID) -> Int {
         guard item(id)?.isFolder == true else { return 0 }
-        return 1 + (items.filter { $0.parentID == id }.map { height(of: $0.id) }.max() ?? 0)
+        return 1 + ((contents[id] ?? []).map { height(of: $0) }.max() ?? 0)
     }
 
     /// Names are unique in a folder regardless of case or Unicode composition,
@@ -350,9 +460,21 @@ struct ProjectLibrary: Sendable, Equatable {
         hash.utf8.count == 64 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
+    static func capacityFailure(_ capacity: Int) -> LADError { failure(totalMessage(capacity)) }
+
+    private static func totalMessage(_ capacity: Int) -> String {
+        capacity < maximumTotalBytes
+            ? "The design has room for \(max(0, capacity) / 1_000_000) MB of library documents beside its other files, which share its 1,024 MB limit."
+            : "The library holds at most \(maximumTotalBytes / 1_000_000) MB of documents."
+    }
+
     private static let missing = failure("That library item no longer exists.")
-    private static let totalFailure = failure("The library holds at most \(maximumTotalBytes / 1_000_000) MB of documents.")
     private static func failure(_ message: String) -> LADError { .message(message) }
+}
+
+extension ProjectLibrary: Equatable {
+    /// The indexes and capacity follow from the items.
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.items == rhs.items }
 }
 
 /// What a library may hold. Only listed document formats are accepted:
@@ -385,6 +507,24 @@ enum ProjectLibraryPolicy {
 
     private static let programTypes: [UTType] = [.executable, .script, .sourceCode, .application, .applicationBundle,
                                                  .bundle, .package, .unixExecutable]
+
+    /// Folders macOS would treat as a package once dragged out, besides
+    /// apps and other program bundles.
+    private static let packageExtensions: Set<String> = ["lad", "rtfd", "pages", "numbers", "key", "photoslibrary", "xcodeproj",
+                                                         "xcworkspace", "playground", "swiftpm"]
+
+    /// Checks a folder's name: besides being a valid name, it must not make
+    /// macOS treat the folder, once dragged out, as an app or other package.
+    static func validateFolderName(_ name: String) throws {
+        try validateName(name)
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty else { return }
+        let directoryType = UTType(filenameExtension: ext, conformingTo: .directory)
+        if programExtensions.contains(ext) || packageExtensions.contains(ext) || isProgramType(ext)
+            || directoryType.map({ $0.conforms(to: .package) || $0.conforms(to: .bundle) }) == true {
+            throw LADError.message("“\(name)” can't name a folder: macOS treats a folder with that extension as an app or package.")
+        }
+    }
 
     static func validateName(_ name: String) throws {
         guard !name.isEmpty, name == name.trimmingCharacters(in: .whitespacesAndNewlines),

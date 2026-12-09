@@ -106,7 +106,7 @@ enum ProjectStore {
             catch { throw invalid("The saved design materials are invalid.") }
         }
         if let library = project.library, validatedPrevious == nil || library != validatedPrevious?.library {
-            do { _ = try ProjectLibrary(validating: library) }
+            do { _ = try ProjectLibrary(validating: library, trusting: validatedPrevious?.library) }
             catch { throw invalid("The design's library is invalid. \(error.localizedDescription)") }
         }
         guard project.revisions.count <= 1_000, project.messages.count <= 10_000 else {

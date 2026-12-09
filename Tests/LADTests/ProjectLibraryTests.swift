@@ -256,6 +256,145 @@ final class ProjectLibraryTests: XCTestCase {
         XCTAssertEqual(date(archive), times[6], "Removing from a folder changes it.")
     }
 
+    func testLookupsFollowEveryEdit() throws {
+        var library = ProjectLibrary.initial()
+        let hardware = try XCTUnwrap(try library.item(atPath: "Hardware")?.id)
+        var documents = [UUID]()
+        for number in 1...40 {
+            documents.append(try library.addDocument(named: "Part \(number).md", data: Data("Part \(number)".utf8),
+                                                     in: number.isMultiple(of: 2) ? hardware : nil, by: .user))
+        }
+        let fasteners = try library.folder(atPath: ["Hardware", "Fasteners"], creatingFor: .user)
+        try library.move(Array(documents.prefix(10)), to: fasteners)
+        try library.rename(documents[10], to: "Renamed.md")
+        try library.addDocument(named: "part 12.md", data: Data("Replaced".utf8), in: hardware, by: .agent, replacing: true)
+        library.remove([documents[20], documents[21]])
+        let rebuilt = ProjectLibrary(validated: library.items)
+        for item in library.items {
+            XCTAssertEqual(library.child(named: item.name.uppercased(), in: item.parentID)?.id, item.id)
+            XCTAssertEqual(library.item(item.id), item)
+            XCTAssertEqual(library.children(of: item.parentID).map(\.id), rebuilt.children(of: item.parentID).map(\.id))
+            XCTAssertEqual(library.path(of: item.id), rebuilt.path(of: item.id))
+        }
+        XCTAssertEqual(library.totalBytes, library.items.reduce(0) { $0 + $1.byteCount })
+        XCTAssertEqual(library.documentCount, library.items.filter { !$0.isFolder }.count)
+        XCTAssertEqual(library.totalBytes, rebuilt.totalBytes)
+        XCTAssertNil(library.item(documents[20]))
+        XCTAssertEqual(library.documentCount(inside: hardware), library.items.filter { !$0.isFolder && library.path(of: $0.id)!.hasPrefix("Hardware/") }.count)
+    }
+
+    func testOnlyAnotherExtensionChecksADocumentsContentsAgain() throws {
+        // A document read as validated whose bytes start like a program.
+        let item = ProjectLibraryItem(name: "Notes.txt", addedBy: .user, data: Self.machO, sha256: SHA256.hexDigest(Self.machO))
+        var library = ProjectLibrary(validated: [item])
+        XCTAssertNoThrow(try library.rename(item.id, to: "Other notes.TXT"), "The same extension checks only the name.")
+        XCTAssertThrowsError(try library.rename(item.id, to: "Other notes.md"), "Another extension checks the bytes again.")
+        // Saving trusts what an earlier save validated, by identity, bytes and extension.
+        XCTAssertThrowsError(try ProjectLibrary(validating: [item]))
+        XCTAssertNoThrow(try ProjectLibrary(validating: [item], trusting: [item]))
+        var renamed = item
+        renamed.name = "Notes.md"
+        XCTAssertThrowsError(try ProjectLibrary(validating: [renamed], trusting: [item]))
+    }
+
+    func testAFolderCantBeNamedLikeAnAppOrPackage() throws {
+        var library = ProjectLibrary()
+        for name in ["Helper.app", "Thing.workflow", "Other.lad", "Notes.rtfd", "Scripts.py"] {
+            XCTAssertThrowsError(try library.addFolder(named: name, in: nil, by: .user), name)
+        }
+        let folder = try library.addFolder(named: "Datasheets v2.1", in: nil, by: .user)
+        XCTAssertThrowsError(try library.rename(folder, to: "Datasheets.app"))
+        XCTAssertThrowsError(try ProjectLibrary(validating: [ProjectLibraryItem(name: "Helper.app", addedBy: .user)]))
+    }
+
+    func testTheDesignsLimitBoundsAddedDocuments() throws {
+        var library = ProjectLibrary()
+        library.capacity = 64
+        try library.addDocument(named: "Small.md", data: Data(repeating: 65, count: 40), in: nil, by: .user)
+        XCTAssertThrowsError(try library.addDocument(named: "Large.md", data: Data(repeating: 65, count: 40), in: nil, by: .user)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("1,024 MB"), error.localizedDescription)
+        }
+        XCTAssertNoThrow(try library.addDocument(named: "Small.md", data: Data(repeating: 66, count: 60), in: nil, by: .user, replacing: true),
+                         "Replacing frees the replaced bytes first.")
+    }
+
+    func testAResponseShowsDocumentsAddedBeforeItsRepair() throws {
+        var library = ProjectLibrary()
+        let memory = try library.addDocument(named: "Memory.md", data: Data("M".utf8), in: nil, by: .agent)
+        let spec = try library.addDocument(named: "Spec.md", data: Data("S".utf8), in: nil, by: .agent)
+        let folder = try library.addFolder(named: "Notes", in: nil, by: .agent)
+        XCTAssertEqual(AppState.responseLibraryDocuments([memory, UUID()], then: [spec, memory, folder], in: library), [memory, spec])
+    }
+
+    func testOpeningADocumentTwiceAtOnceSharesOneCopy() async throws {
+        for _ in 0..<10 {
+            let data = Data("Concurrent \(UUID().uuidString)".utf8), sha256 = SHA256.hexDigest(data)
+            let urls = try await withThrowingTaskGroup(of: URL.self) { group in
+                for _ in 0..<12 { group.addTask { try ProjectLibraryOpening.stagedCopy(name: "Same.txt", data: data, sha256: sha256) } }
+                var urls = [URL]()
+                for try await url in group { urls.append(url) }
+                return urls
+            }
+            XCTAssertEqual(Set(urls).count, 1)
+            XCTAssertEqual(try Data(contentsOf: urls[0]), data)
+        }
+    }
+
+    func testCompressedFormatsAreStoredAsTheyAre() throws {
+        let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
+        var library = ProjectLibrary()
+        let scan = Data("%PDF-1.7\n".utf8) + Data(repeating: 65, count: 4_096)
+        let notes = Data(repeating: 65, count: 4_096)
+        try library.addDocument(named: "Scan.pdf", data: scan, in: nil, by: .user)
+        try library.addDocument(named: "Notes.md", data: notes, in: nil, by: .user)
+        try ProjectStore.write(project(library), to: url)
+        var codecs = [String: String]()
+        for file in try FileManager.default.contentsOfDirectory(at: url.appendingPathComponent("catalog"), includingPropertiesForKeys: nil)
+        where file.lastPathComponent.hasPrefix("assets-") {
+            let bucket = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: Any]])
+            for (hash, descriptor) in bucket { codecs[hash] = descriptor["codec"] as? String }
+        }
+        XCTAssertEqual(codecs[SHA256.hexDigest(scan)], "raw", "A PDF is compressed already.")
+        XCTAssertEqual(codecs[SHA256.hexDigest(notes)], "zlib")
+    }
+
+    @MainActor
+    func testOnlyAddingADocumentStartsSavingANewProject() async throws {
+        let root = try temporaryDirectory()
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        state.newProject()
+        try state.renameLibraryItem(try XCTUnwrap(try state.library.item(atPath: "Memory")?.id), to: "Notes")
+        let drawings = try state.createLibraryFolder(named: "Drawings", in: nil)
+        state.removeLibraryItems([drawings])
+        XCTAssertFalse(state.canSaveProject, "Arranging the default folders doesn't start saving.")
+        let file = root.appendingPathComponent("Spec.md")
+        try Data("Spec".utf8).write(to: file)
+        _ = await state.addLibraryFiles([file], to: nil)
+        XCTAssertTrue(state.canSaveProject)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testHidingThePaneEndsAQuestionOnIt() async throws {
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryDirectory()))
+        state.newProject()
+        let controller = ProjectLibraryPanelController()
+        controller.toggle(state: state, owner: nil)
+        let panel = try XCTUnwrap(controller.panel)
+        let alert = NSAlert()
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Stop")
+        var response: NSApplication.ModalResponse?
+        alert.beginSheetModal(for: panel) { response = $0 }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while panel.attachedSheet == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNotNil(panel.attachedSheet)
+        controller.close()
+        while response == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(response, .cancel, "Whatever waits on the question finishes.")
+        await state.prepareToQuit()
+    }
+
     func testFoldersNestOnlyToTheLimit() throws {
         var library = ProjectLibrary()
         let names = (1...ProjectLibrary.maximumDepth).map { "Level \($0)" }
@@ -301,7 +440,7 @@ final class ProjectLibraryTests: XCTestCase {
                           selectedRevisionID: revision.id, projectID: UUID(), library: library.items)
     }
 
-    func testTheLibrarySavesWithTheDesignAndStaysWithSaveNew() throws {
+    func testTheLibrarySavesWithTheProjectAndStaysWithSaveNew() throws {
         let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
         let library = try library()
         var design = project(library)
@@ -333,7 +472,7 @@ final class ProjectLibraryTests: XCTestCase {
                        "The library belongs to the design, so a new design from it keeps it.")
     }
 
-    func testOpeningRefusesADesignWhoseLibraryHoldsAProgram() throws {
+    func testOpeningRefusesAProjectWhoseLibraryHoldsAProgram() throws {
         let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
         try ProjectStore.write(project(try library()), to: url)
         ProjectPackage.clearSessionCache()
@@ -351,7 +490,7 @@ final class ProjectLibraryTests: XCTestCase {
     }
 
     @MainActor
-    func testANewDesignStartsWithTheDefaultFoldersWithoutSaving() async throws {
+    func testANewProjectStartsWithTheDefaultFoldersWithoutSaving() async throws {
         let autosaves = try temporaryDirectory().appendingPathComponent("autosaves")
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
         state.newProject()
@@ -680,12 +819,21 @@ final class ProjectLibraryTests: XCTestCase {
         view.expandItem(view.item(atRow: folderRow))
         XCTAssertEqual(view.numberOfRows, defaults + 3)
         view.selectRowIndexes([folderRow + 1], byExtendingSelection: false)
-        let open = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
-            windowNumber: panel.windowNumber, context: nil, characters: "o", charactersIgnoringModifiers: "o",
-            isARepeat: false, keyCode: 31))
-        view.keyDown(with: open)
+        func key(_ characters: String, _ modifiers: NSEvent.ModifierFlags = [], code: UInt16) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: code))
+        }
+        panel.makeFirstResponder(view)
+        XCTAssertFalse(view.performKeyEquivalent(with: try key("o", .command, code: 31)), "Command-O stays the app's Open Design.")
+        view.keyDown(with: try key("\r", code: 36))
         while opened.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertEqual(opened.map(\.lastPathComponent), ["Motor.pdf"])
+        XCTAssertEqual(opened.map(\.lastPathComponent), ["Motor.pdf"], "Return opens the highlighted document.")
+        // Command-Down Arrow reaches the outline before any menu.
+        XCTAssertTrue(view.performKeyEquivalent(with: try key(String(UnicodeScalar(NSDownArrowFunctionKey)!), .command, code: 125)))
+        while opened.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(opened.count, 2)
+        opened = []
 
         // The pane follows library changes, keeping the folder open.
         let motor = try XCTUnwrap(try state.library.item(atPath: "Datasheets/Motor.pdf")?.id)
@@ -834,9 +982,12 @@ final class ProjectLibraryTests: XCTestCase {
             { name, remaining in asked.append("\(name) \(remaining)"); return (choice, all) }
         }
 
-        var refusals = await state.addLibraryFiles(files, to: hardware, resolve: answering(.stop))
+        let script = incoming.appendingPathComponent("install.sh")
+        try Data("echo\n".utf8).write(to: script)
+        var refusals = await state.addLibraryFiles(files + [script], to: hardware, resolve: answering(.stop))
         XCTAssertEqual(asked, ["Insert.pdf 1"])
-        XCTAssertTrue(refusals.isEmpty)
+        XCTAssertEqual(refusals.count, 1, "Stop still says what was refused.")
+        XCTAssertTrue(refusals.first?.contains("install.sh") == true)
         XCTAssertNil(try state.library.item(atPath: "Hardware/Nut.pdf"), "Stop adds nothing.")
         XCTAssertEqual(state.library.item(insert)?.data, Self.pdf)
 
