@@ -13,6 +13,9 @@ enum ConversationMarkdown {
     static let linkSchemes: Set<String> = ["http", "https", "mailto"]
 
     static func format(_ markdown: String) -> NSAttributedString {
+        // The parser ends lines at CR and CRLF as well as LF; the writer
+        // finds the same lines only at LF.
+        let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible,
             languageCode: nil, appliesSourcePositionAttributes: true)
@@ -231,12 +234,19 @@ private enum MarkdownUnit {
 
     private static func blocks(in parsed: AttributedString, source: MarkdownSource) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
+        var html = 0
         for run in parsed.runs {
             let components = run.presentationIntent?.components ?? []
-            let path = components.isEmpty ? [MarkdownNode(kind: .paragraph, identity: -1)] :
-                components.reversed().map { MarkdownNode(kind: $0.kind, identity: $0.identity) }
-            var piece = MarkdownRun(text: String(parsed[run.range].characters), inline: run.inlinePresentationIntent ?? [],
-                                    link: run.link)
+            var text = String(parsed[run.range].characters)
+            var path = components.reversed().map { MarkdownNode(kind: $0.kind, identity: $0.identity) }
+            // An HTML block has no intent, and its text ends with the line
+            // break the next line shows.
+            if path.isEmpty {
+                html -= 1
+                path = [MarkdownNode(kind: .paragraph, identity: html)]
+                if text.hasSuffix("\n") { text.removeLast() }
+            }
+            var piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link)
             if let position = run.markdownSourcePosition {
                 let start = source.offset(line: position.startLine, column: position.startColumn)
                 // Columns end with the run's last byte; column 0 is the line break before.
@@ -272,7 +282,8 @@ private enum MarkdownUnit {
 private struct MarkdownContext {
     var quotes: [Int] = []
     var listLevel = 0
-    var item: (identity: Int, ordinal: Int, ordered: Bool)?
+    /// Outermost first.
+    var items: [(identity: Int, ordinal: Int, ordered: Bool, level: Int)] = []
 
     init(_ path: [MarkdownNode]) {
         var ordered = false
@@ -281,11 +292,14 @@ private struct MarkdownContext {
             case .blockQuote: quotes.append(node.identity)
             case .orderedList: ordered = true; listLevel += 1
             case .unorderedList: ordered = false; listLevel += 1
-            case .listItem(let ordinal): item = (node.identity, ordinal, ordered)
+            case .listItem(let ordinal): items.append((node.identity, ordinal, ordered, listLevel))
             default: break
             }
         }
     }
+
+    /// The indent of text in the innermost list item.
+    var listIndent: CGFloat { CGFloat(listLevel) * ConversationMarkdown.listIndent }
 }
 
 private struct MarkdownWriter {
@@ -307,7 +321,8 @@ private struct MarkdownWriter {
         writeBlankLines(1..<first, quotes: [])
         var previous: MarkdownUnit?
         let last = units.compactMap(\.lines).last?.upperBound ?? lines.count
-        let trailing = ((last + 1)..<(lines.count + 1)).filter { MarkdownSource.isBlank(lines[$0 - 1]) }.count
+        let after = (last + 1)..<max(last + 1, lines.count + 1)
+        let trailing = after.filter { MarkdownSource.isBlank(lines[$0 - 1]) }.count
         for (index, unit) in units.enumerated() {
             if let previous, let before = previous.lines?.upperBound, let after = unit.lines?.lowerBound, before < after {
                 let shared = zip(MarkdownContext(previous.path).quotes, MarkdownContext(unit.path).quotes)
@@ -321,7 +336,7 @@ private struct MarkdownWriter {
             }
             previous = unit
         }
-        writeBlankLines((last + 1)..<(lines.count + 1), quotes: [])
+        writeBlankLines(after, quotes: [])
     }
 
     private mutating func writeBlankLines(_ range: Range<Int>, quotes: [Int]) {
@@ -338,9 +353,10 @@ private struct MarkdownWriter {
         let context = MarkdownContext(block.path)
         switch block.leaf.kind {
         case .codeBlock:
-            if let item = context.item { markedItems.insert(item.identity) }
+            writeItemStart(context, line: block.lines?.lowerBound)
             writeCode(block, context: context, final: final)
         case .thematicBreak:
+            writeItemStart(context, line: block.lines?.lowerBound)
             writeRule(context)
         case .header(let level):
             let size = level <= ConversationMarkdown.headingSizes.count ? ConversationMarkdown.headingSizes[level - 1] : ConversationText.font.pointSize
@@ -352,20 +368,15 @@ private struct MarkdownWriter {
 
     private mutating func writeText(_ block: MarkdownBlock, context: MarkdownContext, font: NSFont) {
         var runs = block.runs
-        var marker: String?
-        if let item = context.item, markedItems.insert(item.identity).inserted {
-            if item.ordered {
-                marker = "\(item.ordinal)\(delimiter(onLine: block.lines?.lowerBound))"
-            } else if let check = Self.taskMarker(runs.first?.text) {
-                marker = check.marker
-                runs[0].text.removeFirst(check.length)
-                runs[0].source = runs[0].source.map { NSRange(location: $0.location + check.length, length: max(0, $0.length - check.length)) }
-            } else {
-                marker = ["•", "◦", "▪"][min(context.listLevel, 3) - 1]
-            }
+        var start = startItems(context, line: block.lines?.lowerBound)
+        if var items = start, context.items.last?.ordered == false, let check = Self.taskMarker(runs.first?.text) {
+            items.markers[items.markers.count - 1] = check.marker
+            start = items
+            runs[0].text.removeFirst(check.length)
+            runs[0].source = runs[0].source.map { NSRange(location: $0.location + check.length, length: max(0, $0.length - check.length)) }
         }
-        startLine(paragraph(context, markerLine: marker != nil), font: font)
-        if let marker { append("\t\(marker)\t", font: font, context: context) }
+        startLine(paragraph(context, markerLevel: start?.level), font: font)
+        if let start { append(start.markers.map { "\t\($0)\t" }.joined(), font: font, context: context) }
         let wrappers = Self.wrappers(of: runs)
         for (index, run) in runs.enumerated() {
             if !run.inline.isDisjoint(with: [.softBreak, .lineBreak]) {
@@ -414,11 +425,48 @@ private struct MarkdownWriter {
         return wrappers.map { $0.sorted { ($0.content.location, -$0.content.length) < ($1.content.location, -$1.content.length) } }
     }
 
-    /// An ordered item's "." or ")", as written on its first line.
-    private func delimiter(onLine number: Int?) -> String {
-        guard let number, number >= 1, number <= lines.count else { return "." }
-        let marker = lines[number - 1].drop { $0 == " " || $0 == "\t" || $0 == ">" }.drop { $0.isASCII && $0.isNumber }
-        return marker.first == ")" ? ")" : "."
+    /// The markers of the list items a block starts, outermost first, and
+    /// the list level of the first. An item starts with its first block,
+    /// which may also start items nested in it.
+    private mutating func startItems(_ context: MarkdownContext, line number: Int?) -> (markers: [String], level: Int)? {
+        let items = context.items.filter { !markedItems.contains($0.identity) }
+        guard let first = items.first else { return nil }
+        markedItems.formUnion(items.map(\.identity))
+        // The markers written on the line end with the starting items'.
+        let delimiters = number.map { containers(ofLine: $0).delimiters } ?? []
+        let markers = items.enumerated().map { index, item in
+            guard item.ordered else { return ["•", "◦", "▪"][min(item.level, 3) - 1] }
+            let written = delimiters.count - items.count + index
+            return "\(item.ordinal)\(delimiters.indices.contains(written) && !delimiters[written].isEmpty ? delimiters[written] : ".")"
+        }
+        return (markers, first.level)
+    }
+
+    /// Shows the markers of the items a code block, table or rule starts on
+    /// a line of their own, which stands for the source line holding them.
+    private mutating func writeItemStart(_ context: MarkdownContext, line number: Int?) {
+        guard let start = startItems(context, line: number) else { return }
+        startLine(paragraph(context, markerLevel: start.level), font: ConversationText.font)
+        append(start.markers.map { "\t\($0)\t" }.joined(), font: ConversationText.font, context: context,
+               origin: number.map { MarkdownOrigin(source: source, range: source.line($0), exact: false) })
+    }
+
+    /// The list markers at the start of a line, as their delimiters: "."
+    /// or ")" for an ordered item, "" for a bullet; and the rest of the line
+    /// after them and any block quote markers.
+    private func containers(ofLine number: Int) -> (delimiters: [String], rest: Substring) {
+        guard number >= 1, number <= lines.count else { return ([], "") }
+        var rest = lines[number - 1][...]
+        var delimiters: [String] = []
+        while true {
+            rest = rest.drop { $0 == " " || $0 == "\t" || $0 == ">" }
+            let digits = rest.prefix { $0.isASCII && $0.isNumber }
+            let marker = rest.dropFirst(digits.count)
+            guard let delimiter = marker.first, digits.isEmpty ? "-+*".contains(delimiter) : ".)".contains(delimiter),
+                  marker.dropFirst().first.map({ $0 == " " || $0 == "\t" }) ?? true else { return (delimiters, rest) }
+            delimiters.append(digits.isEmpty ? "" : String(delimiter))
+            rest = marker.dropFirst()
+        }
     }
 
     private static func taskMarker(_ text: String?) -> (marker: String, length: Int)? {
@@ -434,7 +482,7 @@ private struct MarkdownWriter {
         let box = ConversationCodeBlock()
         box.backgroundColor = ConversationText.codeBackground
         box.setContentWidth(100, type: .percentageValueType)
-        box.setWidth(CGFloat(context.listLevel) * ConversationMarkdown.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
+        box.setWidth(context.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
         box.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
         box.setWidth(10, type: .absoluteValueType, for: .padding, edge: .maxX)
         box.setWidth(ConversationText.codePadding, type: .absoluteValueType, for: .padding, edge: .minY)
@@ -456,12 +504,15 @@ private struct MarkdownWriter {
     /// The source lines of a code block's text, and its fences.
     private func codeLines(_ block: MarkdownBlock, count: Int) -> (numbers: [Int], wrapper: MarkdownWrapper)? {
         guard let span = block.lines else { return nil }
+        // A fence may follow the markers of the list items and quotes it is in.
         func fence(_ number: Int) -> String? {
-            let line = lines[number - 1].trimmingCharacters(in: .whitespaces)
+            let line = containers(ofLine: number).rest.trimmingCharacters(in: .whitespaces)
             return line.hasPrefix("```") || line.hasPrefix("~~~") ? line : nil
         }
         let opening = fence(span.lowerBound)
-        let closing = opening != nil && span.upperBound > span.lowerBound ? fence(span.upperBound) : nil
+        // The closing fence copies with the markers of its containers.
+        let closing = opening != nil && span.upperBound > span.lowerBound && fence(span.upperBound) != nil ?
+            String(lines[span.upperBound - 1]) : nil
         let first = span.lowerBound + (opening == nil ? 0 : 1)
         let last = span.upperBound - (closing == nil ? 0 : 1)
         let numbers = first <= last ? Array(first...last) : []
@@ -485,6 +536,7 @@ private struct MarkdownWriter {
     private mutating func writeRule(_ context: MarkdownContext) {
         let rule = ConversationRuleBlock()
         rule.setContentWidth(100, type: .percentageValueType)
+        rule.setWidth(context.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
         rule.setWidth(1, type: .absoluteValueType, for: .border, edge: .minY)
         rule.setBorderColor(ConversationText.ruleColor, for: .minY)
         rule.setWidth(8, type: .absoluteValueType, for: .margin, edge: .minY)
@@ -494,11 +546,13 @@ private struct MarkdownWriter {
 
     private mutating func write(_ table: MarkdownTable) {
         let context = MarkdownContext(table.path)
+        writeItemStart(context, line: table.lines?.lowerBound)
         let textTable = ConversationTable()
         textTable.numberOfColumns = table.columns.count
         textTable.layoutAlgorithm = .automaticLayoutAlgorithm
         textTable.collapsesBorders = true
         textTable.hidesEmptyCells = false
+        textTable.setWidth(context.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
         var cellText: [[NSRange]] = Array(repeating: [], count: table.columns.count)
         let rows = (table.cells.keys.max() ?? 0) + 1
         let header = table.lines.map { lines in
@@ -586,18 +640,23 @@ private struct MarkdownWriter {
         output.append(NSAttributedString(string: text, attributes: attributes))
     }
 
-    private mutating func paragraph(_ context: MarkdownContext, markerLine: Bool = false, spacing: CGFloat = ConversationText.lineSpacing,
+    /// A line's paragraph style. A line that starts list items starts at the
+    /// marker of the first, at `markerLevel`.
+    private mutating func paragraph(_ context: MarkdownContext, markerLevel: Int? = nil, spacing: CGFloat = ConversationText.lineSpacing,
                                     alignment: NSTextAlignment = .natural, blocks: [NSTextBlock] = []) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = spacing
         style.lineBreakStrategy = .standard
         style.alignment = alignment
         if context.listLevel > 0 {
-            let indent = CGFloat(context.listLevel) * ConversationMarkdown.listIndent
-            style.headIndent = indent
-            style.firstLineHeadIndent = markerLine ? indent - ConversationMarkdown.listIndent : indent
-            // The marker ends just before the item's text.
-            style.tabStops = [NSTextTab(textAlignment: .right, location: indent - 6), NSTextTab(textAlignment: .left, location: indent)]
+            let first = markerLevel ?? context.listLevel
+            style.headIndent = context.listIndent
+            style.firstLineHeadIndent = markerLevel.map { CGFloat($0 - 1) * ConversationMarkdown.listIndent } ?? context.listIndent
+            // Each marker ends just before its item's text.
+            style.tabStops = (first...context.listLevel).flatMap { level in
+                let text = CGFloat(level) * ConversationMarkdown.listIndent
+                return [NSTextTab(textAlignment: .right, location: text - 6), NSTextTab(textAlignment: .left, location: text)]
+            }
             style.defaultTabInterval = 28
         }
         let quotes = context.quotes.map { identity in
@@ -662,8 +721,10 @@ final class ConversationTable: NSTextTable {
         // Collapsed borders are shared by neighboring cells.
         let leading = block.width(for: .padding, edge: .minX) + block.width(for: .border, edge: .minX) / 2
         let trailing = block.width(for: .padding, edge: .maxX) + block.width(for: .border, edge: .maxX) / 2
-        let widths = columnWidths(available: rect.width, inset: leading + trailing)
-        placed.origin.x = rect.minX + widths[..<block.startingColumn].reduce(0, +) + leading
+        // A table in a list item starts under the item's text.
+        let indent = width(for: .margin, edge: .minX)
+        let widths = columnWidths(available: rect.width - indent, inset: leading + trailing)
+        placed.origin.x = rect.minX + indent + widths[..<block.startingColumn].reduce(0, +) + leading
         placed.size.width = widths[block.startingColumn..<(block.startingColumn + block.columnSpan)].reduce(0, +) - leading - trailing
         return placed
     }

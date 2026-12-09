@@ -58,6 +58,16 @@ final class ConversationCopyTests: XCTestCase {
                        "| Part | Mass |\n|:-----|-----:|\n| Base | 31 g |\n\n```python\nresult = box\n```")
     }
 
+    func testCodeInListItemsAndQuotesCopiesItsLines() {
+        let markdown = "- ```python\n  result = box(1)\n  lid = 2\n  ```\n- next\n\n> ```\n> quoted\n> ```"
+        let shown = ConversationMarkdown.format(markdown)
+        let text = shown.string as NSString
+        XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: shown.length), in: shown), markdown)
+        XCTAssertEqual(ConversationMarkdown.markdown(for: text.range(of: "lid = 2"), in: shown), "lid = 2")
+        XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: NSMaxRange(text.range(of: "lid = 2"))), in: shown),
+                       "- ```python\n  result = box(1)\n  lid = 2\n  ```", "The item's marker line copies its fence.")
+    }
+
     func testTableSelectionsCopyWholeRows() {
         XCTAssertEqual(markdown(from: "Lid", to: "Lid", after: "Mass"), "Lid", "One cell copies its text.")
         XCTAssertEqual(markdown(from: "Lid", to: "12 g", after: "Mass"), "| Part | Mass |\n|:-----|-----:|\n| Lid  | 12 g |")

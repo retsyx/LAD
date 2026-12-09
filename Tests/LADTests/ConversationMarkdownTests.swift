@@ -57,6 +57,55 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(style(text, "Three").headIndent, ConversationMarkdown.listIndent)
     }
 
+    func testItemsThatStartWithANestedListShowEveryMarker() {
+        let text = ConversationMarkdown.format("- - Inner\n  more\n- Outer\n\n1. - x\n2. y\n\n- 1) z")
+        XCTAssertEqual(text.string, "\t•\t\t◦\tInner\nmore\n\t•\tOuter\n\n\t1.\t\t◦\tx\n\t2.\ty\n\n\t•\t\t1)\tz")
+        let indent = ConversationMarkdown.listIndent
+        let inner = style(text, "\t•\t\t◦\tInner")
+        XCTAssertEqual(inner.firstLineHeadIndent, 0)
+        XCTAssertEqual(inner.headIndent, 2 * indent)
+        XCTAssertEqual(inner.tabStops.map(\.location), [indent - 6, indent, 2 * indent - 6, 2 * indent],
+                       "Each marker ends before its item's text.")
+        XCTAssertEqual(style(text, "more").firstLineHeadIndent, 2 * indent)
+    }
+
+    func testItemsThatStartWithCodeTablesOrRulesShowTheirMarkers() throws {
+        let text = ConversationMarkdown.format("- ```\n  code\n  ```\n- | a |\n  |---|\n  | 1 |\n- ***\n- end")
+        XCTAssertEqual(text.string, "\t•\t\ncode\n\t•\t\na\n1\n\t•\t\n\n\t•\tend", "Each marker takes its item's first line.")
+        let indent = ConversationMarkdown.listIndent
+        let code = try XCTUnwrap(style(text, "code").textBlocks.last as? ConversationCodeBlock)
+        XCTAssertEqual(code.width(for: .margin, edge: .minX), indent)
+        let table = try XCTUnwrap((style(text, "a").textBlocks.last as? ConversationTableCell)?.table as? ConversationTable)
+        XCTAssertEqual(table.width(for: .margin, edge: .minX), indent)
+        let ruleLine = (text.string as NSString).range(of: "\n\t•\tend").location
+        let rule = try XCTUnwrap((text.attribute(.paragraphStyle, at: ruleLine, effectiveRange: nil) as? NSParagraphStyle)?
+            .textBlocks.last as? ConversationRuleBlock)
+        XCTAssertEqual(rule.width(for: .margin, edge: .minX), indent)
+    }
+
+    func testTablesInListItemsStartUnderTheItemsText() {
+        func cellX(_ markdown: String) -> CGFloat {
+            let text = ConversationMarkdown.format(markdown)
+            let layout = ConversationTextLayout(text, width: 400)
+            let glyph = layout.manager.glyphIndexForCharacter(at: (text.string as NSString).range(of: "Mass").location)
+            return layout.manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minX + layout.manager.location(forGlyphAt: glyph).x
+        }
+        XCTAssertEqual(cellX("- Item\n\n  | Part | Mass |\n  |---|---|\n  | Lid | 12 g |") - cellX("| Part | Mass |\n|---|---|\n| Lid | 12 g |"),
+                       ConversationMarkdown.listIndent, accuracy: 0.01)
+    }
+
+    func testEveryKindOfLineBreakKeepsItsLine() {
+        for lineBreak in ["\r\n", "\r"] {
+            let content = ["Plain line", "", "- Item", "```", "code", "```", "Last"].joined(separator: lineBreak)
+            XCTAssertEqual(ConversationMarkdown.format(content).string, "Plain line\n\n\t•\tItem\ncode\nLast", lineBreak.debugDescription)
+        }
+    }
+
+    func testHTMLShowsAsWritten() {
+        let html = "<details>\n<summary>More</summary>\n\nHidden body\n\n</details>\n\n<div>a</div>\n\n<div>b</div>"
+        XCTAssertEqual(ConversationMarkdown.format(html).string, html)
+    }
+
     func testCodeBlockKeepsItsLinesInOneBox() throws {
         let text = ConversationMarkdown.format("Intro\n```swift\nlet a = 1\n\n  let b = 2\n```\nAfter")
         XCTAssertEqual(text.string, "Intro\nlet a = 1\n\n  let b = 2\nAfter", "Fences take no lines.")
