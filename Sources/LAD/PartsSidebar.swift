@@ -107,6 +107,10 @@ private struct PartTreeItem: View {
     /// The width macOS gives a folder row's disclosure chevron. A part row
     /// starts after it, so its icon lines up with its sibling folders' icons.
     private static let disclosureWidth: CGFloat = 11.5
+    /// How far short of a folder's trailing edge macOS ends its row. The row
+    /// extends over it, so folder and part rows end together and their eye
+    /// buttons share a column.
+    private static let disclosureTrailingInset: CGFloat = 4
     /// How far a folder's contents sit to the right of the folder.
     private static let indent: CGFloat = 8
     /// The center of a folder row's chevron, where its guide line runs.
@@ -183,7 +187,7 @@ private struct PartTreeItem: View {
                     .padding(.top, 3)
                     .padding(.bottom, node.children?.isEmpty == false ? Self.groupGap : 0)
                 } label: {
-                    row
+                    row.padding(.trailing, -Self.disclosureTrailingInset)
                 }
                 .tint(Palette.muted)
                 // The folder's complete area, including its parts, receives
