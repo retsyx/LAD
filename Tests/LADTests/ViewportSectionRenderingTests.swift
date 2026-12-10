@@ -38,6 +38,30 @@ final class ViewportSectionRenderingTests: XCTestCase {
     }
 
     @MainActor
+    func testSectionFromAFaceCapsOnlyMaterialTheCutPassesThrough() async throws {
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 320))
+        let preview = step()
+        let face = CADFeatureID(kind: .face, solidIndex: 0, localIndex: 6)
+        view.update(mesh: preview, mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [],
+                    hiddenSolids: [], projection: .isometric, selectedFeatures: [face])
+        let original = try await capture(view)
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [],
+                    hiddenSolids: [], projection: .isometric, selectedFeatures: [face], sectionEnabled: true)
+        let section = try await capture(view)
+        XCTAssertEqual(view.sectionPlane?.normal, SIMD3(0, 0, 1))
+        for x in [2.5, 5.0, 7.5] {
+            let sample = SCNVector3(x, 5, 8.6)
+            let before = try pixelBlock(view, original, around: sample, radius: 3).map(\.redComponent)
+            let after = try pixelBlock(view, section, around: sample, radius: 3).map(\.redComponent)
+            for (first, second) in zip(before, after) {
+                XCTAssertEqual(first, second, accuracy: 0.025, "The face that seeds the cut must not be capped.")
+            }
+        }
+        let cut = try pixelBlock(view, section, around: SCNVector3(15, 5, 8.6), radius: 5).map(\.redComponent)
+        XCTAssertGreaterThan(try XCTUnwrap(cut.max()) - XCTUnwrap(cut.min()), 0.02, "The cut through the taller block is hatched.")
+    }
+
+    @MainActor
     func testLiveCaptureClipsFacesOrdinaryEdgesAndPartOutlines() async throws {
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 320))
         let preview = PreviewMesh(positions: [-10, -10, 0, 10, -10, 0, 10, 10, 0, -10, 10, 0],
@@ -591,6 +615,39 @@ final class ViewportSectionRenderingTests: XCTestCase {
             PartNode(id: "tube", name: "Tube", solidIndices: [0]),
             PartNode(id: "bar", name: "Bar", solidIndices: [1])
         ])]
+        return preview
+    }
+
+    /// A closed step extruded along y. Face 6 is its lower top, at a height
+    /// a float cannot represent exactly.
+    private func step() -> PreviewMesh {
+        let profile: [SIMD2<Double>] = [.init(0, 0), .init(20, 0), .init(20, 12.3),
+                                        .init(10, 12.3), .init(10, 8.6), .init(0, 8.6)]
+        let points = [0.0, 10].flatMap { y in profile.map { SIMD3($0.x, y, $0.y) } }
+        let front: [UInt32] = [0, 1, 4, 0, 4, 5, 1, 2, 3, 1, 3, 4]
+        let back: [UInt32] = [6, 10, 7, 6, 11, 10, 7, 9, 8, 7, 10, 9]
+        var indices = front + back
+        var triangleFaces = Array(repeating: 0, count: 4) + Array(repeating: 1, count: 4)
+        var faces: [(normal: SIMD3<Double>, area: Double, corners: [Int])] = [
+            (SIMD3(0, -1, 0), 209, Array(0..<6)), (SIMD3(0, 1, 0), 209, Array(6..<12))
+        ]
+        for i in 0..<6 {
+            let j = (i + 1) % 6
+            let side: [Int] = [i, i + 6, j + 6, i, j + 6, j]
+            indices += side.map { UInt32($0) }
+            triangleFaces += [faces.count, faces.count]
+            let edge = profile[j] - profile[i]
+            faces.append((simd_normalize(SIMD3(edge.y, 0, -edge.x)), simd_length(edge) * 10, [i, j, j + 6, i + 6]))
+        }
+        var preview = PreviewMesh(positions: points.flatMap { [Float($0.x), Float($0.y), Float($0.z)] },
+                                  triangleIndices: indices, bounds: [0, 0, 0, 20, 10, 12.3], volume: 2_090, area: 1_064,
+                                  solids: 1, faces: faces.count, buildSeconds: 0, threads: 1, stepPath: "section-step")
+        preview.topology = CADTopology(vertices: [], edges: [], faces: faces.enumerated().map { index, face in
+            let center = face.corners.reduce(SIMD3<Double>.zero) { $0 + points[$1] } / Double(face.corners.count)
+            return CADFace(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: index), type: "PLANE", area: face.area,
+                           center: [center.x, center.y, center.z], normal: [face.normal.x, face.normal.y, face.normal.z])
+        }, parts: [])
+        preview.triangleFaces = triangleFaces
         return preview
     }
 

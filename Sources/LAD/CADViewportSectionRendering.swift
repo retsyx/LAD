@@ -310,6 +310,13 @@ struct CADSectionCapMesh: Sendable {
             func vertex(_ i: Int) -> SIMD4<Double> {
                 SIMD4(SIMD3<Double>(mesh.mesh.position(Int(indices[i]))), 1)
             }
+            // A vertex the clipped scene keeps despite roundoff lies on the
+            // cut, so a face in the plane bounds the cap rather than capping itself.
+            func distance(_ p: SIMD4<Double>) -> Double {
+                let distance = simd_dot(localPlane, p)
+                let roundoff = Double(CADSectionPlane.renderRoundoff) * max(1, simd_dot(abs(p), abs(localPlane)))
+                return abs(distance) <= roundoff ? 0 : distance
+            }
             func crossing(_ a: SIMD4<Double>, _ da: Double, _ b: SIMD4<Double>, _ db: Double) -> SIMD2<Double>? {
                 // Always interpolate in retained-to-removed order so the
                 // shared edge of adjacent triangles rounds identically.
@@ -322,7 +329,7 @@ struct CADSectionCapMesh: Sendable {
             for index in stride(from: 0, to: indices.count, by: 3) {
                 if index.isMultiple(of: 768) { try Task.checkCancellation() }
                 let a = vertex(index), b = vertex(index + 1), c = vertex(index + 2)
-                let da = simd_dot(localPlane, a), db = simd_dot(localPlane, b), dc = simd_dot(localPlane, c)
+                let da = distance(a), db = distance(b), dc = distance(c)
                 retained = retained || min(da, db, dc) < 0
                 guard min(da, db, dc) <= 0, max(da, db, dc) > 0 else { continue }
                 if let start = crossing(a, da, b, db) {
