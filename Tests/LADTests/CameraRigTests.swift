@@ -173,6 +173,54 @@ final class CameraRigTests: XCTestCase {
         }
     }
 
+    func testOrthographicZoomKeepsTheEyeAheadOfTheDesign() {
+        var rig = CameraRig()
+        rig.usesOrthographicProjection = true
+        let bounds = [115.0, -107, -6, 177, -75, 8]
+        rig.fit(bounds: bounds, width: 1200, height: 800)
+        XCTAssertEqual(rig.eye, rig.position, "A fitted view is drawn from its own position.")
+        let corners = (0..<8).map { corner in
+            SIMD3(bounds[corner & 1 == 0 ? 0 : 3], bounds[corner & 2 == 0 ? 1 : 4], bounds[corner & 4 == 0 ? 2 : 5])
+        }
+        let anchor = SIMD3<Double>(165, -80, 7)
+        let cursor = rig.project(anchor, width: 1200, height: 800)
+        var depths = [Double]()
+        for _ in 0..<60 {
+            rig.zoom(factor: 0.8, anchor: anchor)
+            for corner in corners {
+                XCTAssertGreaterThan(simd_dot(rig.eye - corner, rig.backward), rig.radius * 0.5)
+            }
+            let projected = rig.project(anchor, width: 1200, height: 800)
+            XCTAssertEqual(projected.x, cursor.x, accuracy: 1e-6)
+            XCTAssertEqual(projected.y, cursor.y, accuracy: 1e-6)
+            depths.append(simd_dot(rig.eye, rig.backward))
+        }
+        XCTAssertEqual(rig.distance, rig.radius * 0.003, accuracy: 1e-12)
+        XCTAssertLessThan(simd_dot(rig.position - anchor, rig.backward), rig.radius * 0.01,
+                          "The close-up must bring the perspective eye inside the design.")
+        XCTAssertEqual(depths[59], depths[20], accuracy: 1e-9, "Close up, zooming in must only magnify a parallel view.")
+
+        rig.usesOrthographicProjection = false
+        XCTAssertEqual(rig.eye, rig.position)
+    }
+
+    func testOrthographicEmptySpaceZoomKeepsTheDepthReachedOnTheDesign() {
+        var rig = CameraRig()
+        rig.usesOrthographicProjection = true
+        rig.fit(bounds: [-3, -4, -1, 3, 4, 2], width: 480, height: 360)
+        // The top of a block well in front of the design center.
+        let surface = SIMD3<Double>(0, -3.05, 2)
+        for _ in 0..<20 { rig.zoom(factor: 0.79, anchor: surface) }
+        let targetDepth = simd_dot(rig.target - surface, rig.backward)
+        // The pointer just past the block's back edge, where nothing is hit.
+        let beyond = rig.project(SIMD3(0, -2.995, 2), width: 480, height: 360)
+        let anchor = rig.planeAnchor(x: beyond.x, y: beyond.y, width: 480, height: 360)
+        rig.zoom(factor: 0.79, anchor: anchor)
+        XCTAssertEqual(simd_dot(rig.target - surface, rig.backward), targetDepth, accuracy: 1e-9)
+        XCTAssertGreaterThan(simd_dot(rig.position - surface, rig.backward), 0,
+                             "Perspective must still see the surface from in front.")
+    }
+
     func testFitAccountsForNarrowViewport() {
         var wide = CameraRig()
         wide.fit(bounds: [-50, -20, 0, 50, 20, 35], width: 1200, height: 800)

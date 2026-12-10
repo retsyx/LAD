@@ -28,6 +28,18 @@ struct CameraRig: Equatable {
     var right: SIMD3<Double> { viewAxes.right }
     var up: SIMD3<Double> { viewAxes.up }
     var position: SIMD3<Double> { target + backward * distance }
+    /// Where the view is drawn from. A parallel projection looks the same from
+    /// anywhere on its sightline, so its eye stays clear of the design. Zooming
+    /// in then only magnifies, and never takes the eye into the design, where
+    /// the near plane would cut it away.
+    var eye: SIMD3<Double> { position + backward * orthographicSetback }
+    /// How far a parallel projection's eye stands behind `position`. The design
+    /// lies within `radius` of its center; the same again keeps parts moved
+    /// since it was framed ahead of the eye.
+    var orthographicSetback: Double {
+        guard usesOrthographicProjection else { return 0 }
+        return max(simd_dot(orbitCenter - target, backward) + 2 * radius - distance, 0)
+    }
     var tangent: Double { tan(fieldOfView * .pi / 360) }
     /// Half the visible vertical extent, matching perspective at the target.
     var orthographicScale: Double { distance * tangent }
@@ -55,13 +67,23 @@ struct CameraRig: Equatable {
     }
 
     /// Intersect a screen ray at design-center depth while it is ahead of the
-    /// camera. Surface zoom can move `target` far behind the design;
+    /// camera, or in a parallel view at the target's depth while that lies on
+    /// the design. Surface zoom can move `target` far behind the design;
     /// using that target's depth after a missed hit can zoom past the design.
     func planeAnchor(x: Double, y: Double, width: Double, height: Double) -> SIMD3<Double> {
         let centerOffset = simd_dot(orbitCenter - target, backward)
-        // A close surface zoom can intentionally pass the design center.
-        // Keep the fallback in front of the camera in that case.
-        let depthOffset = distance > centerOffset ? centerOffset : 0
+        let depthOffset: Double
+        if usesOrthographicProjection {
+            // Depth leaves a parallel view unchanged, but perspective is seen
+            // from `distance` in front of the target. Keep the depth surface
+            // zoom reached on the design, so a missed hit close up does not
+            // sink the target into it.
+            depthOffset = abs(centerOffset) <= radius ? 0 : centerOffset
+        } else {
+            // A close surface zoom can intentionally pass the design center.
+            // Keep the fallback in front of the camera in that case.
+            depthOffset = distance > centerOffset ? centerOffset : 0
+        }
         let extent = usesOrthographicProjection ? orthographicScale : (distance - depthOffset) * tangent
         let units = 2 * extent / max(height, 1)
         return target + backward * depthOffset
@@ -127,7 +149,7 @@ struct CameraRig: Equatable {
     /// Snapshot of this pose's projection. Evaluating the trigonometric basis
     /// once keeps repeated projection of many points cheap.
     func projection(width: Double, height: Double) -> Projection {
-        Projection(position: position, right: right, up: up, backward: backward, tangent: tangent,
+        Projection(position: eye, right: right, up: up, backward: backward, tangent: tangent,
                    orthographic: usesOrthographicProjection, orthographicScale: orthographicScale,
                    width: width, height: height)
     }

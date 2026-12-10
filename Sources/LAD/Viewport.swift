@@ -2103,12 +2103,13 @@ final class CADSceneView: NSView {
         needsInitialFit = false
         projectedFeatures = nil
         clearHover()
+        let eye = pose.position + pose.backward * rig.orthographicSetback
         SCNTransaction.begin()
         SCNTransaction.animationDuration = 0
         SCNTransaction.disableActions = true
         cameraNode.simdTransform = simd_float4x4(columns: (
             SIMD4(SIMD3<Float>(pose.right), 0), SIMD4(SIMD3<Float>(pose.up), 0),
-            SIMD4(SIMD3<Float>(pose.backward), 0), SIMD4(SIMD3<Float>(pose.position), 1)))
+            SIMD4(SIMD3<Float>(pose.backward), 0), SIMD4(SIMD3<Float>(eye), 1)))
         cameraNode.camera?.usesOrthographicProjection = rig.usesOrthographicProjection
         cameraNode.camera?.orthographicScale = pose.orthographicScale
         sceneSource.synchronizeCameras()
@@ -2126,7 +2127,7 @@ final class CADSceneView: NSView {
         let right = SIMD3<Float>(rig.right)
         let up = SIMD3<Float>(rig.up)
         let backward = SIMD3<Float>(rig.backward)
-        let position = SIMD3<Float>(rig.position)
+        let position = SIMD3<Float>(rig.eye)
         // Commit the camera atomically without implicit animation. This
         // keeps pointer motion immediate without flushing unrelated changes.
         SCNTransaction.begin()
