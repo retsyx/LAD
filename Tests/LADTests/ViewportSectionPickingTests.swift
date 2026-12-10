@@ -166,6 +166,24 @@ final class ViewportSectionPickingTests: XCTestCase {
     }
 
     @MainActor
+    func testSectionFromAFacePicksTheFeaturesInItsPlane() async throws {
+        let view = try makeView()
+        var mesh = preview()
+        // An exact centroid can differ from the face's own vertices by roundoff.
+        mesh.topology?.faces[1].center[2] = (4.0).nextDown
+        view.update(mesh: mesh, mode: .edges, grid: false, command: ViewportCommand(.top), selectedSolids: [],
+                    hiddenSolids: [], projection: .isometric, selectedFeatures: [top])
+        try await ready(view)
+        view.update(mesh: mesh, mode: .edges, grid: false, command: nil, selectedSolids: [],
+                    hiddenSolids: [], projection: .isometric, selectedFeatures: [top], sectionEnabled: true)
+        try await ready(view)
+        XCTAssertEqual(view.sectionPlane?.normal, SIMD3(0, 0, 1))
+        XCTAssertEqual(view.feature(at: point(at: SCNVector3(4, 0, 4), in: view)), top)
+        XCTAssertEqual(view.feature(at: point(at: SCNVector3(3, -5, 4), in: view)), frontEdge)
+        XCTAssertEqual(view.feature(at: point(at: SCNVector3(8, -5, 4), in: view)), frontCorner)
+    }
+
+    @MainActor
     func testMultiFaceAndCurvedSelectionsUseTheDefaultSection() async throws {
         let right = CADFeatureID(kind: .face, solidIndex: 0, localIndex: 3)
         var curved = preview()

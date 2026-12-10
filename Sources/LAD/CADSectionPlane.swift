@@ -144,15 +144,28 @@ struct CADSectionPlane: Equatable, Sendable {
         simd_dot(point - origin, normal)
     }
 
+    /// The signed distance of `point` from `plane`, which is zero where the
+    /// rendered cut keeps the point despite roundoff: a feature in the plane
+    /// lies on the cut, as when the cut starts from its face.
+    static func renderedDistance(of point: SIMD4<Double>, from plane: SIMD4<Double>) -> Double {
+        let distance = simd_dot(plane, point)
+        let roundoff = Double(renderRoundoff) * max(1, simd_dot(abs(point), abs(plane)))
+        return abs(distance) <= roundoff ? 0 : distance
+    }
+
+    private func renderedDistance(to point: SIMD3<Double>) -> Double {
+        Self.renderedDistance(of: SIMD4(point, 1), from: SIMD4(normal, -simd_dot(origin, normal)))
+    }
+
     func contains(_ point: SIMD3<Double>) -> Bool {
-        signedDistance(to: point) <= 0
+        renderedDistance(to: point) <= 0
     }
 
     /// Clip a native feature segment in world space before projecting it.
     func clippedSegment(from start: SIMD3<Double>, to end: SIMD3<Double>)
         -> (from: SIMD3<Double>, to: SIMD3<Double>)? {
-        let fromDistance = signedDistance(to: start)
-        let toDistance = signedDistance(to: end)
+        let fromDistance = renderedDistance(to: start)
+        let toDistance = renderedDistance(to: end)
         if fromDistance <= 0 && toDistance <= 0 { return (start, end) }
         if fromDistance > 0 && toDistance > 0 { return nil }
         let crossing = start + (end - start) * (fromDistance / (fromDistance - toDistance))
