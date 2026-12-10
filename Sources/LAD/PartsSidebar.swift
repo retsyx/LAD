@@ -104,6 +104,16 @@ struct PartsSidebar: View {
 }
 
 private struct PartTreeItem: View {
+    /// The width macOS gives a folder row's disclosure chevron. A part row
+    /// starts after it, so its icon lines up with its sibling folders' icons.
+    private static let disclosureWidth: CGFloat = 11.5
+    /// How far a folder's contents sit to the right of the folder.
+    private static let indent: CGFloat = 8
+    /// The center of a folder row's chevron, where its guide line runs.
+    private static let guideX: CGFloat = 3
+    /// The space after an expanded folder's last row.
+    private static let groupGap: CGFloat = 6
+
     let node: PartNode
     let state: AppState
     /// Read once by the tree rather than once per folder row.
@@ -165,7 +175,13 @@ private struct PartTreeItem: View {
                                          onNewFolder: onNewFolder, onRename: onRename)
                         }
                     }
+                    .padding(.leading, Self.indent)
+                    // A line down from the folder's chevron spans its contents.
+                    .background(alignment: .leading) {
+                        Rectangle().fill(Palette.line).frame(width: 1).padding(.leading, Self.guideX - 0.5)
+                    }
                     .padding(.top, 3)
+                    .padding(.bottom, node.children?.isEmpty == false ? Self.groupGap : 0)
                 } label: {
                     row
                 }
@@ -177,7 +193,7 @@ private struct PartTreeItem: View {
                     partDrop.folderFrames[node.id] = $0
                 }
             } else {
-                row.padding(.leading, 17)
+                row.padding(.leading, Self.disclosureWidth)
             }
         }
         .contextMenu {
