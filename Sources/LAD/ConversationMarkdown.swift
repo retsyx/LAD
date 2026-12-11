@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 /// Formats an agent's markdown message for the conversation, or a library's
@@ -9,28 +10,166 @@ import SwiftUI
 /// reflows: a paragraph's lines join, as a markdown reader shows them, and
 /// blocks are a blank line apart at most. Lines that are only syntax, such
 /// as code fences and table delimiter rows, take no space.
+///
+/// A long document is formatted in pieces at once, which show exactly as
+/// the whole would (`MarkdownPieces`). Formatting runs on any thread.
 enum ConversationMarkdown {
     static let listIndent: CGFloat = 20
     static let headingSizes: [CGFloat] = [16, 14, 13]
     /// Only web and mail links open from the conversation.
     static let linkSchemes: Set<String> = ["http", "https", "mailto"]
 
-    static func format(_ markdown: String, reflowing: Bool = false) -> NSAttributedString {
+    /// `pieceLength` is the length, in UTF-16 units, a reflowed document's
+    /// pieces reach before the next safe place to split. A document in
+    /// pieces hands its first piece's text to `opening` before formatting
+    /// the rest; the whole text starts with it.
+    static func format(_ markdown: String, reflowing: Bool = false, pieceLength: Int = 16_384,
+                       opening: ((NSAttributedString) -> Void)? = nil) -> NSAttributedString {
         // The parser ends lines at CR and CRLF as well as LF; the writer
         // finds the same lines only at LF.
         let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let source = MarkdownSource(markdown)
+        let pieces = reflowing ? MarkdownPieces.split(source, length: pieceLength) : [1..<(source.lines.count + 1)]
+        guard pieces.count > 1 else {
+            return format(source, lines: pieces[0], reflowing: reflowing, final: true)?.output ?? ConversationText.plain(markdown)
+        }
+        let results = UnsafeMutableBufferPointer<MarkdownWriter.Result?>.allocate(capacity: pieces.count)
+        results.initialize(repeating: nil)
+        defer { results.deinitialize(); results.deallocate() }
+        results[0] = format(source, lines: pieces[0], reflowing: true, final: false)
+        if let first = results[0], let opening { opening(first.output) }
+        DispatchQueue.concurrentPerform(iterations: pieces.count - 1) { index in
+            results[index + 1] = format(source, lines: pieces[index + 1], reflowing: true, final: index + 2 == pieces.count, follows: true)
+        }
+        guard results.allSatisfy({ $0 != nil }) else {
+            return format(source, lines: 1..<(source.lines.count + 1), reflowing: true, final: true)?.output ?? ConversationText.plain(markdown)
+        }
+        // A piece starts with the blank line before it; its line break takes the previous line's attributes.
+        let output = NSMutableAttributedString()
+        for (index, result) in results.enumerated() {
+            guard let result else { continue }
+            if index > 0, let line = results[index - 1]?.line { output.append(NSAttributedString(string: "\n", attributes: line)) }
+            output.append(result.output)
+        }
+        return output
+    }
+
+    /// Formats source lines, counted from 1; nil when they have no markdown
+    /// structure. `final` lines end the text; `follows` lines start with the
+    /// blank line that separates them from earlier ones.
+    private static func format(_ source: MarkdownSource, lines: Range<Int>, reflowing: Bool, final: Bool,
+                               follows: Bool = false) -> MarkdownWriter.Result? {
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible,
             languageCode: nil, appliesSourcePositionAttributes: true)
-        guard let parsed = try? AttributedString(markdown: markdown, options: options) else {
-            return ConversationText.plain(markdown)
-        }
-        let source = MarkdownSource(markdown)
-        let units = MarkdownUnit.units(in: parsed, source: source)
-        guard !units.isEmpty else { return ConversationText.plain(markdown) }
-        var writer = MarkdownWriter(source: source, reflowing: reflowing)
+        guard let parsed = try? AttributedString(markdown: source.text(of: lines), options: options) else { return nil }
+        let units = MarkdownUnit.units(in: parsed, source: source, after: lines.lowerBound - 1)
+        guard !units.isEmpty else { return nil }
+        var writer = MarkdownWriter(source: source, reflowing: reflowing, final: final, follows: follows)
         writer.write(units)
-        return writer.output
+        return writer.result
+    }
+}
+
+/// Where a reflowed document splits into pieces that format alone exactly
+/// as they do in the whole document: before a line that starts a top-level
+/// paragraph, heading, table, code fence or HTML block after a blank line,
+/// outside fenced code and multi-line HTML. Lines after a blank line that
+/// are indented, or start a list item or a quote, may continue the block
+/// before. Link reference definitions apply anywhere in a document, so a
+/// document with them stays whole.
+enum MarkdownPieces {
+    static func split(_ source: MarkdownSource, length: Int) -> [Range<Int>] {
+        let lines = source.lines
+        guard lines.count > 1, source.text.length > length else { return [1..<(lines.count + 1)] }
+        var pieces = [Range<Int>](), start = 1
+        var fence: (marker: UInt8, count: Int)?, htmlEnd: [String]?, afterBlank = false
+        for number in 1...lines.count {
+            let line = lines[number - 1]
+            if isReferenceDefinition(line) { return [1..<(lines.count + 1)] }
+            if let open = fence {
+                if closes(line, open) { fence = nil }
+                afterBlank = false
+                continue
+            }
+            if let ends = htmlEnd {
+                let lowered = line.lowercased()
+                if ends.contains(where: lowered.contains) { htmlEnd = nil }
+                afterBlank = false
+                continue
+            }
+            if afterBlank, startsPiece(line), NSMaxRange(source.line(number - 1)) - source.line(start).location >= length {
+                pieces.append(start..<number)
+                start = number
+            }
+            fence = opensFence(line)
+            htmlEnd = fence == nil ? opensHTML(line) : nil
+            afterBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
+        }
+        pieces.append(start..<(lines.count + 1))
+        return pieces
+    }
+
+    private static func startsPiece(_ line: Substring) -> Bool {
+        guard let first = line.utf8.first, first != 0x20, first != 0x09, first != UInt8(ascii: ">") else { return false }
+        let bytes = Array(line.utf8.prefix(12))
+        // A bullet or an ordinal and its delimiter, then a space, a tab or the line's end.
+        var marker = 0
+        if [UInt8(ascii: "-"), UInt8(ascii: "*"), UInt8(ascii: "+")].contains(first) { marker = 1 }
+        else {
+            let digits = bytes.prefix { (48...57).contains($0) }.count
+            if digits > 0, digits < bytes.count, bytes[digits] == UInt8(ascii: ".") || bytes[digits] == UInt8(ascii: ")") { marker = digits + 1 }
+        }
+        return marker == 0 || (marker < bytes.count && bytes[marker] != 0x20 && bytes[marker] != 0x09)
+    }
+
+    /// Up to three spaces, then text from `[` to `]:`.
+    private static func isReferenceDefinition(_ line: Substring) -> Bool {
+        let content = indented(line)
+        return content?.first == UInt8(ascii: "[") && line.contains("]:")
+    }
+
+    /// The line after up to three spaces, or nil when more indent it.
+    private static func indented(_ line: Substring) -> Substring.UTF8View.SubSequence? {
+        let content = line.utf8.drop { $0 == 0x20 }
+        return line.utf8.count - content.count <= 3 ? content : nil
+    }
+
+    /// Up to three spaces, then at least three backticks or tildes; backticks
+    /// with no backtick after them.
+    private static func opensFence(_ line: Substring) -> (marker: UInt8, count: Int)? {
+        guard let bytes = indented(line), let marker = bytes.first,
+              marker == UInt8(ascii: "`") || marker == UInt8(ascii: "~") else { return nil }
+        let count = bytes.prefix { $0 == marker }.count
+        guard count >= 3 else { return nil }
+        if marker == UInt8(ascii: "`"), bytes.dropFirst(count).contains(marker) { return nil }
+        return (marker, count)
+    }
+
+    private static func closes(_ line: Substring, _ open: (marker: UInt8, count: Int)) -> Bool {
+        guard let bytes = indented(line) else { return false }
+        let count = bytes.prefix { $0 == open.marker }.count
+        return count >= open.count && bytes.dropFirst(count).allSatisfy { $0 == 0x20 || $0 == 0x09 }
+    }
+
+    /// The ends of an HTML block that may hold blank lines, which the line
+    /// starts and doesn't end.
+    private static func opensHTML(_ line: Substring) -> [String]? {
+        guard let bytes = indented(line), bytes.first == UInt8(ascii: "<") else { return nil }
+        let lowered = String(Substring(bytes)).lowercased()
+        var ends: [String]?
+        for tag in ["pre", "script", "style", "textarea"] where lowered.hasPrefix("<\(tag)") {
+            let next = lowered.dropFirst(tag.count + 1).first
+            if next == nil || next == ">" || next == " " || next == "\t" { ends = ["</pre>", "</script>", "</style>", "</textarea>"] }
+        }
+        if ends == nil {
+            if lowered.hasPrefix("<!--") { ends = ["-->"] }
+            else if lowered.hasPrefix("<?") { ends = ["?>"] }
+            else if lowered.hasPrefix("<![cdata[") { ends = ["]]>"] }
+            else if lowered.hasPrefix("<!"), lowered.dropFirst(2).first?.isLetter == true { ends = [">"] }
+        }
+        guard let ends else { return nil }
+        return ends.contains(where: lowered.dropFirst(2).contains) ? nil : ends
     }
 }
 
@@ -60,6 +199,13 @@ final class MarkdownSource {
         guard line <= lines.count else { return text.length }
         let content = lines[line - 1]
         return content.utf8.index(content.startIndex, offsetBy: max(0, min(column - 1, content.utf8.count))).utf16Offset(in: string)
+    }
+
+    /// Lines, from 1, without the last one's line break.
+    func text(of lines: Range<Int>) -> String {
+        guard !lines.isEmpty else { return "" }
+        let start = line(lines.lowerBound).location
+        return text.substring(with: NSRange(location: start, length: NSMaxRange(line(lines.upperBound - 1)) - start))
     }
 
     /// A line, from 1, without its line break.
@@ -193,9 +339,10 @@ private enum MarkdownUnit {
         }
     }
 
-    static func units(in parsed: AttributedString, source: MarkdownSource) -> [MarkdownUnit] {
+    /// The units of source parsed from its lines after line `skipped`.
+    static func units(in parsed: AttributedString, source: MarkdownSource, after skipped: Int = 0) -> [MarkdownUnit] {
         var units: [MarkdownUnit] = []
-        for block in blocks(in: parsed, source: source) {
+        for block in blocks(in: parsed, source: source, after: skipped) {
             guard let index = block.path.firstIndex(where: { if case .table = $0.kind { return true }; return false }),
                   case .table(let columns) = block.path[index].kind else {
                 units.append(.block(block))
@@ -224,7 +371,7 @@ private enum MarkdownUnit {
         // A thematic break carries no source position: it is the first
         // nonblank line after the preceding block.
         let lines = source.lines
-        var next = 1
+        var next = skipped + 1
         for index in units.indices {
             if units[index].lines == nil,
                let line = (next...max(next, lines.count)).first(where: { $0 <= lines.count && !MarkdownSource.isBlank(lines[$0 - 1]) }) {
@@ -235,7 +382,7 @@ private enum MarkdownUnit {
         return units
     }
 
-    private static func blocks(in parsed: AttributedString, source: MarkdownSource) -> [MarkdownBlock] {
+    private static func blocks(in parsed: AttributedString, source: MarkdownSource, after skipped: Int) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         var html = 0
         for run in parsed.runs {
@@ -250,19 +397,22 @@ private enum MarkdownUnit {
                 if text.hasSuffix("\n") { text.removeLast() }
             }
             var piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link)
-            if let position = run.markdownSourcePosition {
-                let start = source.offset(line: position.startLine, column: position.startColumn)
+            let position = run.markdownSourcePosition
+            let startLine = position.map { $0.startLine + skipped }, endLine = position.map { $0.endLine + skipped }
+            if let position, let startLine, let endLine {
+                let start = source.offset(line: startLine, column: position.startColumn)
                 // Columns end with the run's last byte; column 0 is the line break before.
-                let end = position.endColumn == 0 ? source.offset(line: position.endLine, column: 1) :
-                    source.offset(line: position.endLine, column: position.endColumn + 1)
+                let end = position.endColumn == 0 ? source.offset(line: endLine, column: 1) :
+                    source.offset(line: endLine, column: position.endColumn + 1)
                 let range = NSRange(location: start, length: max(0, end - start))
                 piece.source = range
                 piece.exact = source.text.substring(with: range) == piece.text
             }
-            let lines = run.markdownSourcePosition.map { position -> ClosedRange<Int> in
+            var lines: ClosedRange<Int>?
+            if let position, let startLine, let endLine {
                 // A position ending at column 0 ends with the previous line's break.
-                let end = position.endColumn == 0 ? position.endLine - 1 : position.endLine
-                return position.startLine...max(position.startLine, end)
+                let end = position.endColumn == 0 ? endLine - 1 : endLine
+                lines = startLine...max(startLine, end)
             }
             if let last = blocks.last, last.leaf.identity == path[path.count - 1].identity {
                 blocks[blocks.count - 1].runs.append(piece)
@@ -306,24 +456,62 @@ private struct MarkdownContext {
 }
 
 private struct MarkdownWriter {
+    /// The text, and the attributes its last line's break takes.
+    struct Result {
+        let output: NSAttributedString
+        let line: [NSAttributedString.Key: Any]?
+    }
+
     private static let cellPadding: CGFloat = 8
     let output = NSMutableAttributedString()
     private let source: MarkdownSource
     private let reflowing: Bool
+    private let final: Bool
+    private let follows: Bool
+    /// Words measured for table columns, by text and font.
+    private var wordWidths: [WordKey: CGFloat] = [:]
+    /// Fonts and paragraph styles made so far, which are slow to make.
+    private var fonts: [FontKey: NSFont] = [:]
+    private var styles: [StyleKey: NSParagraphStyle] = [:]
     private var lines: [Substring] { source.lines }
     /// The current line's paragraph attributes; its line break takes them.
     private var line: [NSAttributedString.Key: Any]?
     private var quoteBlocks: [Int: NSTextBlock] = [:]
     private var markedItems: Set<Int> = []
 
-    init(source: MarkdownSource, reflowing: Bool) {
+    private struct WordKey: Hashable {
+        let word: String
+        let font: NSFont
+    }
+
+    private struct FontKey: Hashable {
+        let base: NSFont
+        let code: Bool
+        let traits: UInt32
+    }
+
+    private struct StyleKey: Hashable {
+        let listLevel: Int
+        let markerLevel: Int?
+        let spacing: CGFloat
+        let alignment: Int
+        let quotes: [Int]
+        let blocks: [ObjectIdentifier]
+    }
+
+    init(source: MarkdownSource, reflowing: Bool, final: Bool = true, follows: Bool = false) {
         self.source = source
         self.reflowing = reflowing
+        self.final = final
+        self.follows = follows
     }
+
+    var result: Result { Result(output: output, line: line) }
 
     mutating func write(_ units: [MarkdownUnit]) {
         let first = units.compactMap(\.lines).first?.lowerBound ?? 1
         if !reflowing { writeBlankLines(1..<first, quotes: []) }
+        if follows { startLine(paragraph(MarkdownContext([])), font: ConversationText.font) }
         var previous: MarkdownUnit?
         let last = units.compactMap(\.lines).last?.upperBound ?? lines.count
         let after = (last + 1)..<max(last + 1, lines.count + 1)
@@ -334,7 +522,7 @@ private struct MarkdownWriter {
                     .prefix { pair in pair.0 == pair.1 }.map { $0.0 }
                 writeBlankLines((before + 1)..<after, quotes: shared)
             }
-            let final = index == units.count - 1 && trailing == 0
+            let final = final && index == units.count - 1 && trailing == 0
             switch unit {
             case .block(let block): write(block, final: final)
             case .table(let table): write(table)
@@ -596,22 +784,40 @@ private struct MarkdownWriter {
                 cellText[column].append(NSRange(location: start, length: output.length - start))
             }
         }
-        textTable.naturalWidths = cellText.map { $0.map { ceil(output.attributedSubstring(from: $0).size().width) }.max() ?? 0 }
-        textTable.minimumWidths = cellText.map { $0.map(longestWord).max() ?? 0 }
+        textTable.naturalWidths = cellText.map { $0.map { ceil(width(of: $0)) }.max() ?? 0 }
+        textTable.minimumWidths = cellText.map { cells in cells.map { longestWord(in: $0) }.max() ?? 0 }
+    }
+
+    /// The width of text on one line, as AppKit draws it.
+    private func width(of range: NSRange) -> CGFloat {
+        guard range.length > 0 else { return 0 }
+        return CTLineGetTypographicBounds(CTLineCreateWithAttributedString(output.attributedSubstring(from: range)), nil, nil, nil)
     }
 
     /// The widest run of text between spaces, which a column cannot wrap.
-    private func longestWord(in range: NSRange) -> CGFloat {
-        let text = output.string as NSString
+    private mutating func longestWord(in range: NSRange) -> CGFloat {
+        let text = output.mutableString
         var widest: CGFloat = 0, start = range.location
         for index in range.location...NSMaxRange(range) {
             guard index == NSMaxRange(range) || text.character(at: index) == 0x20 else { continue }
-            if index > start {
-                widest = max(widest, ceil(output.attributedSubstring(from: NSRange(location: start, length: index - start)).size().width))
-            }
+            if index > start { widest = max(widest, ceil(wordWidth(NSRange(location: start, length: index - start)))) }
             start = index + 1
         }
         return widest
+    }
+
+    /// A word in one font measures as its text in that font, once.
+    private mutating func wordWidth(_ range: NSRange) -> CGFloat {
+        var uniform = NSRange()
+        let word = output.mutableString.substring(with: range)
+        guard let font = output.attribute(.font, at: range.location, longestEffectiveRange: &uniform, in: range) as? NSFont,
+              uniform == range, !word.contains("\t") else { return width(of: range) }
+        let key = WordKey(word: word, font: font)
+        if let width = wordWidths[key] { return width }
+        let width = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(NSAttributedString(string: word, attributes: [.font: font])),
+                                               nil, nil, nil)
+        wordWidths[key] = width
+        return width
     }
 
     // MARK: Lines and text
@@ -621,15 +827,15 @@ private struct MarkdownWriter {
         line = [.font: font, .foregroundColor: ConversationText.color, .paragraphStyle: style]
     }
 
-    private func append(_ text: String, font: NSFont, context: MarkdownContext, run: MarkdownRun? = nil,
-                        origin: MarkdownOrigin? = nil) {
+    private mutating func append(_ text: String, font: NSFont, context: MarkdownContext, run: MarkdownRun? = nil,
+                                 origin: MarkdownOrigin? = nil) {
         guard !text.isEmpty, var attributes = line else { return }
         if let origin { attributes[.markdownOrigin] = origin }
-        var font = font
+        var code = false
         var traits: NSFontDescriptor.SymbolicTraits = []
         if let run {
             if run.inline.contains(.code) {
-                font = .monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                code = true
                 attributes[.backgroundColor] = ConversationText.codeBackground
             }
             if run.inline.contains(.stronglyEmphasized) { traits.insert(.bold) }
@@ -639,19 +845,32 @@ private struct MarkdownWriter {
                 attributes[.link] = link
             }
         }
-        if !traits.isEmpty {
-            let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(traits))
-            font = NSFont(descriptor: descriptor, size: font.pointSize) ?? font
-        }
-        attributes[.font] = font
+        attributes[.font] = styled(font, code: code, traits: traits)
         if !context.quotes.isEmpty { attributes[.foregroundColor] = ConversationText.quoteColor }
         output.append(NSAttributedString(string: text, attributes: attributes))
     }
 
+    /// Inline code's font, or a font with the traits of bold or emphasized text.
+    private mutating func styled(_ font: NSFont, code: Bool, traits: NSFontDescriptor.SymbolicTraits) -> NSFont {
+        guard code || !traits.isEmpty else { return font }
+        let key = FontKey(base: font, code: code, traits: traits.rawValue)
+        if let styled = fonts[key] { return styled }
+        var styled = code ? NSFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular) : font
+        if !traits.isEmpty {
+            let descriptor = styled.fontDescriptor.withSymbolicTraits(styled.fontDescriptor.symbolicTraits.union(traits))
+            styled = NSFont(descriptor: descriptor, size: styled.pointSize) ?? styled
+        }
+        fonts[key] = styled
+        return styled
+    }
+
     /// A line's paragraph style. A line that starts list items starts at the
-    /// marker of the first, at `markerLevel`.
+    /// marker of the first, at `markerLevel`. Lines laid out alike share one.
     private mutating func paragraph(_ context: MarkdownContext, markerLevel: Int? = nil, spacing: CGFloat = ConversationText.lineSpacing,
                                     alignment: NSTextAlignment = .natural, blocks: [NSTextBlock] = []) -> NSParagraphStyle {
+        let key = StyleKey(listLevel: context.listLevel, markerLevel: context.listLevel > 0 ? markerLevel : nil, spacing: spacing,
+                           alignment: alignment.rawValue, quotes: context.quotes, blocks: blocks.map(ObjectIdentifier.init))
+        if let style = styles[key] { return style }
         let style = NSMutableParagraphStyle()
         style.lineSpacing = spacing
         style.lineBreakStrategy = .standard
@@ -678,6 +897,7 @@ private struct MarkdownWriter {
             return block
         }
         if !quotes.isEmpty || !blocks.isEmpty { style.textBlocks = quotes + blocks }
+        styles[key] = style
         return style
     }
 }

@@ -2,19 +2,20 @@ import AppKit
 import SwiftUI
 
 /// How the conversation shows message text. Agents write markdown; user
-/// requests and status messages show exactly as written.
+/// requests and status messages show exactly as written. Fonts and colors
+/// are made once: making them is slow, and only one thread at a time can.
 enum ConversationText {
-    static var font: NSFont { .systemFont(ofSize: 12) }
+    static let font: NSFont = NSFont.systemFont(ofSize: 12)
     static let lineSpacing: CGFloat = 5
-    static var color: NSColor { NSColor(Color.white.opacity(0.85)) }
-    static var quoteColor: NSColor { NSColor(Palette.muted) }
-    static var quoteBorder: NSColor { NSColor(Color.white.opacity(0.2)) }
-    static var ruleColor: NSColor { NSColor(Color.white.opacity(0.15)) }
-    static var codeFont: NSFont { .monospacedSystemFont(ofSize: 11, weight: .regular) }
-    static var codeBackground: NSColor { NSColor(Color.white.opacity(0.07)) }
+    static let color: NSColor = NSColor(Color.white.opacity(0.85))
+    static let quoteColor: NSColor = NSColor(Palette.muted)
+    static let quoteBorder: NSColor = NSColor(Color.white.opacity(0.2))
+    static let ruleColor: NSColor = NSColor(Color.white.opacity(0.15))
+    static let codeFont: NSFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    static let codeBackground: NSColor = NSColor(Color.white.opacity(0.07))
     static let codeLineSpacing: CGFloat = 3
     static let codePadding: CGFloat = 7
-    static var tableHeaderBackground: NSColor { NSColor(Color.white.opacity(0.05)) }
+    static let tableHeaderBackground: NSColor = NSColor(Color.white.opacity(0.05))
     static let tableLineSpacing: CGFloat = 2
 
     static func attributedText(for message: ChatMessage) -> NSAttributedString {
@@ -232,7 +233,7 @@ class ConversationTextView: NSTextView {
 
 /// Highlights selections and found text like SwiftUI text: from the top
 /// to the bottom of the font on each line, across only its text.
-final class ConversationLayoutManager: NSLayoutManager {
+class ConversationLayoutManager: NSLayoutManager {
     /// Set while a text block draws its own borders and background.
     private var decoratingBlock = false
 
