@@ -6,8 +6,21 @@ import UniformTypeIdentifiers
 @MainActor
 final class ProjectLibraryPanelController: ProjectPanelController {
     private let outline = ProjectLibraryOutlineController()
+    /// The documents opened in LAD, which stay open when the pane hides.
+    let viewers = ProjectLibraryViewers()
 
-    init() { super.init(title: "Library", size: NSSize(width: 640, height: 460), minimumSize: NSSize(width: 460, height: 280)) }
+    init() {
+        super.init(title: "Library", size: NSSize(width: 640, height: 460), minimumSize: NSSize(width: 460, height: 280))
+        outline.onView = { [weak self] id, state in
+            guard let self else { return }
+            self.viewers.show(id, state: state, owner: self.owner)
+        }
+    }
+
+    override func close() {
+        viewers.closeAll()
+        super.close()
+    }
 
     override func content(state: AppState) -> AnyView {
         // A new outline replaces the one hidden with the pane's last content.
@@ -23,7 +36,8 @@ final class ProjectLibraryPanelController: ProjectPanelController {
 }
 
 /// Browses and arranges a design's library. Double-clicking a document opens
-/// it in the app the system opens its kind of file with.
+/// it: a Markdown document in LAD, others in the app the system opens their
+/// kind of file with.
 struct ProjectLibraryView: View {
     let state: AppState
     let outline: ProjectLibraryOutlineController
@@ -112,6 +126,8 @@ enum ProjectLibraryIcon {
 @MainActor
 final class ProjectLibraryOutlineController {
     weak var coordinator: ProjectLibraryOutline.Coordinator?
+    /// Shows a document LAD opens itself.
+    var onView: ((UUID, AppState) -> Void)?
     /// A document to reveal once the outline lists it.
     private var pendingReveal: UUID?
 
@@ -213,6 +229,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.appearance = NSAppearance(named: .darkAqua)
         context.coordinator.attach(outline)
+        context.coordinator.controller = controller
         controller.coordinator = context.coordinator
         context.coordinator.show(library)
         controller.revealPending()
@@ -221,6 +238,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.state = state
+        context.coordinator.controller = controller
         controller.coordinator = context.coordinator
         context.coordinator.show(library)
         controller.revealPending()
@@ -235,6 +253,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         }
 
         var state: AppState
+        weak var controller: ProjectLibraryOutlineController?
         private weak var outline: ProjectLibraryOutlineView?
         private var library = ProjectLibrary()
         private var items = [UUID: ProjectLibraryItem]()
@@ -448,8 +467,13 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             open(selected)
         }
 
+        /// Opens documents, each a Markdown document in LAD unless an app is chosen.
         private func open(_ ids: [UUID], with application: URL? = nil) {
             for id in ids where items[id]?.isFolder == false {
+                if application == nil, let name = items[id]?.name, ProjectLibraryViewers.shows(name) {
+                    controller?.onView?(id, state)
+                    continue
+                }
                 Task { [weak self] in
                     guard let self else { return }
                     do { try await self.state.openLibraryDocument(id, with: application) }
@@ -458,40 +482,24 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             }
         }
 
-        /// Open With's menu: the apps LAD may open the documents with, the
-        /// default first, and Other… to choose any app, which LAD checks too.
         private func openWithMenu(_ ids: [UUID]) -> NSMenu {
             let menu = NSMenu()
-            let choice = ProjectLibraryHandler.applications(forDocumentsNamed: ids.compactMap { items[$0]?.name })
-            for application in choice.applications {
-                let name = FileManager.default.displayName(atPath: application.path)
-                let item = ProjectLibraryMenuAction.item(application == choice.defaultApplication ? "\(name) (default)" : name) {
-                    [weak self] in self?.open(ids, with: application)
+            for choice in ProjectLibraryOpenWith.choices(forDocumentsNamed: ids.compactMap { items[$0]?.name }) {
+                switch choice {
+                case .application(let application):
+                    let item = ProjectLibraryMenuAction.item(application.title) { [weak self] in self?.open(ids, with: application.url) }
+                    item.image = application.icon
+                    menu.addItem(item)
+                case .separator:
+                    menu.addItem(.separator())
+                case .other:
+                    menu.addItem(ProjectLibraryMenuAction.item("Other…") { [weak self] in
+                        guard let self else { return }
+                        ProjectLibraryOpenWith.chooseApplication(in: self.outline?.window) { [weak self] in self?.open(ids, with: $0) }
+                    })
                 }
-                let icon = NSWorkspace.shared.icon(forFile: application.path)
-                icon.size = NSSize(width: 16, height: 16)
-                item.image = icon
-                menu.addItem(item)
-                if application == choice.defaultApplication, choice.applications.count > 1 { menu.addItem(.separator()) }
             }
-            if !choice.applications.isEmpty { menu.addItem(.separator()) }
-            menu.addItem(ProjectLibraryMenuAction.item("Other…") { [weak self] in self?.chooseApplication(for: ids) })
             return menu
-        }
-
-        private func chooseApplication(for ids: [UUID]) {
-            let panel = NSOpenPanel()
-            panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
-            panel.allowedContentTypes = [.application]
-            panel.canChooseDirectories = false
-            panel.allowsMultipleSelection = false
-            panel.prompt = "Open"
-            let open = { [weak self, weak panel] (response: NSApplication.ModalResponse) in
-                guard response == .OK, let application = panel?.url else { return }
-                self?.open(ids, with: application)
-            }
-            if let window = outline?.window { panel.beginSheetModal(for: window, completionHandler: open) }
-            else { open(panel.runModal()) }
         }
 
         // MARK: Editing
@@ -716,6 +724,57 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             add(files, to: folder)
             return true
         }
+    }
+}
+
+/// Open With's choices: the apps LAD may open documents with, the default
+/// first, and Other… to choose any app, which LAD checks too.
+@MainActor
+enum ProjectLibraryOpenWith {
+    struct Application {
+        let url: URL
+        let name: String
+        let icon: NSImage
+        let isDefault: Bool
+
+        var title: String { isDefault ? "\(name) (default)" : name }
+    }
+
+    enum Choice {
+        case application(Application)
+        case separator
+        case other
+    }
+
+    static func choices(forDocumentsNamed names: [String]) -> [Choice] {
+        let found = ProjectLibraryHandler.applications(forDocumentsNamed: names)
+        var choices = [Choice]()
+        for url in found.applications {
+            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            icon.size = NSSize(width: 16, height: 16)
+            let isDefault = url == found.defaultApplication
+            choices.append(.application(Application(url: url, name: FileManager.default.displayName(atPath: url.path), icon: icon,
+                                                    isDefault: isDefault)))
+            if isDefault, found.applications.count > 1 { choices.append(.separator) }
+        }
+        if !found.applications.isEmpty { choices.append(.separator) }
+        return choices + [.other]
+    }
+
+    /// Asks for any app, on `window` when there is one.
+    static func chooseApplication(in window: NSWindow?, then open: @escaping (URL) -> Void) {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        let chosen = { [weak panel] (response: NSApplication.ModalResponse) in
+            guard response == .OK, let application = panel?.url else { return }
+            open(application)
+        }
+        if let window { panel.beginSheetModal(for: window, completionHandler: chosen) }
+        else { chosen(panel.runModal()) }
     }
 }
 

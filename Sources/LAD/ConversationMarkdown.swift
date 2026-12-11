@@ -1,18 +1,21 @@
 import AppKit
 import SwiftUI
 
-/// Formats an agent's markdown message for the conversation.
+/// Formats an agent's markdown message for the conversation, or a library's
+/// markdown document.
 ///
-/// Every line break and blank line stays where the agent wrote it, so a
-/// message without markdown reads exactly as written. Lines that are only
-/// syntax, such as code fences and table delimiter rows, take no space.
+/// In a message, every line break and blank line stays where the agent wrote
+/// it, so a message without markdown reads exactly as written. A document
+/// reflows: a paragraph's lines join, as a markdown reader shows them, and
+/// blocks are a blank line apart at most. Lines that are only syntax, such
+/// as code fences and table delimiter rows, take no space.
 enum ConversationMarkdown {
     static let listIndent: CGFloat = 20
     static let headingSizes: [CGFloat] = [16, 14, 13]
     /// Only web and mail links open from the conversation.
     static let linkSchemes: Set<String> = ["http", "https", "mailto"]
 
-    static func format(_ markdown: String) -> NSAttributedString {
+    static func format(_ markdown: String, reflowing: Bool = false) -> NSAttributedString {
         // The parser ends lines at CR and CRLF as well as LF; the writer
         // finds the same lines only at LF.
         let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -25,7 +28,7 @@ enum ConversationMarkdown {
         let source = MarkdownSource(markdown)
         let units = MarkdownUnit.units(in: parsed, source: source)
         guard !units.isEmpty else { return ConversationText.plain(markdown) }
-        var writer = MarkdownWriter(source: source)
+        var writer = MarkdownWriter(source: source, reflowing: reflowing)
         writer.write(units)
         return writer.output
     }
@@ -306,23 +309,25 @@ private struct MarkdownWriter {
     private static let cellPadding: CGFloat = 8
     let output = NSMutableAttributedString()
     private let source: MarkdownSource
+    private let reflowing: Bool
     private var lines: [Substring] { source.lines }
     /// The current line's paragraph attributes; its line break takes them.
     private var line: [NSAttributedString.Key: Any]?
     private var quoteBlocks: [Int: NSTextBlock] = [:]
     private var markedItems: Set<Int> = []
 
-    init(source: MarkdownSource) {
+    init(source: MarkdownSource, reflowing: Bool) {
         self.source = source
+        self.reflowing = reflowing
     }
 
     mutating func write(_ units: [MarkdownUnit]) {
         let first = units.compactMap(\.lines).first?.lowerBound ?? 1
-        writeBlankLines(1..<first, quotes: [])
+        if !reflowing { writeBlankLines(1..<first, quotes: []) }
         var previous: MarkdownUnit?
         let last = units.compactMap(\.lines).last?.upperBound ?? lines.count
         let after = (last + 1)..<max(last + 1, lines.count + 1)
-        let trailing = after.filter { MarkdownSource.isBlank(lines[$0 - 1]) }.count
+        let trailing = reflowing ? 0 : after.filter { MarkdownSource.isBlank(lines[$0 - 1]) }.count
         for (index, unit) in units.enumerated() {
             if let previous, let before = previous.lines?.upperBound, let after = unit.lines?.lowerBound, before < after {
                 let shared = zip(MarkdownContext(previous.path).quotes, MarkdownContext(unit.path).quotes)
@@ -336,13 +341,14 @@ private struct MarkdownWriter {
             }
             previous = unit
         }
-        writeBlankLines(after, quotes: [])
+        if !reflowing { writeBlankLines(after, quotes: []) }
     }
 
     private mutating func writeBlankLines(_ range: Range<Int>, quotes: [Int]) {
         var context = MarkdownContext([])
         context.quotes = quotes
-        for number in range where number >= 1 && number <= lines.count && MarkdownSource.isBlank(lines[number - 1]) {
+        let blank = range.filter { $0 >= 1 && $0 <= lines.count && MarkdownSource.isBlank(lines[$0 - 1]) }
+        for _ in blank.prefix(reflowing ? 1 : blank.count) {
             startLine(paragraph(context), font: ConversationText.font)
         }
     }
@@ -380,7 +386,9 @@ private struct MarkdownWriter {
         let wrappers = Self.wrappers(of: runs)
         for (index, run) in runs.enumerated() {
             if !run.inline.isDisjoint(with: [.softBreak, .lineBreak]) {
-                startLine(paragraph(context), font: font)
+                // A reflowed line break that isn't hard shows as the space the parser gives it.
+                if reflowing, !run.inline.contains(.lineBreak) { append(run.text, font: font, context: context, run: run) }
+                else { startLine(paragraph(context), font: font) }
                 continue
             }
             let origin = origin(of: run, wrappers: wrappers[index])

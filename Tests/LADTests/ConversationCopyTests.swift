@@ -32,6 +32,16 @@ final class ConversationCopyTests: XCTestCase {
         XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: shown.length), in: shown), reply)
     }
 
+    func testAReflowedDocumentCopiesItsLinesAsWritten() {
+        let document = "# Notes\n\nA paragraph that\nwraps over **three\nlines**.\n\n- Item that\n  wraps"
+        let shown = ConversationMarkdown.format(document, reflowing: true)
+        XCTAssertEqual(shown.string, "Notes\n\nA paragraph that wraps over three lines.\n\n\t•\tItem that wraps")
+        XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: shown.length), in: shown), document)
+        let start = (shown.string as NSString).range(of: "that wraps").location
+        let end = NSMaxRange((shown.string as NSString).range(of: "over thr"))
+        XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: start, length: end - start), in: shown), "that\nwraps over **thr**")
+    }
+
     func testSelectionsCloseTheFormattingTheyCut() {
         XCTAssertEqual(markdown(from: "hinge pin", to: "hinge pin"), "**hinge pin**")
         XCTAssertEqual(markdown(from: "nge pin", to: "nge pin out"), "**nge pin** out")

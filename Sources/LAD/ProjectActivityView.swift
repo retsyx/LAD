@@ -43,8 +43,10 @@ final class ProjectActivityPanelController: ProjectPanelController {
 class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var isVisible = false
     private(set) var panel: NSPanel?
-    private weak var owner: NSWindow?
-    private let title: String
+    private(set) weak var owner: NSWindow?
+    var title: String {
+        didSet { panel?.title = title }
+    }
     private let size: NSSize
     private let minimumSize: NSSize
 
@@ -114,8 +116,7 @@ class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
             NotificationCenter.default.addObserver(self, selector: #selector(ownerRestored),
                                                    name: NSWindow.didDeminiaturizeNotification, object: window)
             let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
-            var origin = NSPoint(x: window.frame.maxX - panel.frame.width - 20,
-                                 y: window.frame.maxY - panel.frame.height - 70)
+            var origin = self.origin(of: panel.frame.size, beside: window)
             if let visible {
                 origin.x = max(visible.minX, min(origin.x, visible.maxX - panel.frame.width))
                 origin.y = max(visible.minY, min(origin.y, visible.maxY - panel.frame.height))
@@ -124,6 +125,11 @@ class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
         } else { panel.center() }
         isVisible = true
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    /// Where the pane first shows: at the top right of its window.
+    func origin(of size: NSSize, beside window: NSWindow) -> NSPoint {
+        NSPoint(x: window.frame.maxX - size.width - 20, y: window.frame.maxY - size.height - 70)
     }
 
     func hide() {

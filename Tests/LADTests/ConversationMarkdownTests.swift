@@ -44,6 +44,18 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertEqual(font(text, "Last line").pointSize, 12)
     }
 
+    func testADocumentJoinsItsParagraphsLinesAndKeepsBlocksABlankLineApart() {
+        let markdown = "\n\n# Title\nA paragraph that\nwraps **in the\nmiddle** of bold.\nA hard break follows  \nNext line\n\n\n\n"
+            + "- First item\n  continued\n- Second\n\n> Quoted\n> lines\n>\n>\n> Last\n\n```\ncode\n\n\nkept\n```\n\n\n"
+        let text = ConversationMarkdown.format(markdown, reflowing: true)
+        XCTAssertEqual(text.string, "Title\nA paragraph that wraps in the middle of bold. A hard break follows\nNext line\n\n"
+                       + "\t•\tFirst item continued\n\t•\tSecond\n\nQuoted lines\n\nLast\n\ncode\n\n\nkept")
+        XCTAssertTrue(font(text, " middle").fontDescriptor.symbolicTraits.contains(.bold), "A joined line keeps its formatting.")
+        XCTAssertEqual(font(text, "Title").pointSize, 16)
+        XCTAssertNotNil(style(text, "Last").textBlocks.first, "A quote's paragraphs stay in it.")
+        XCTAssertEqual(ConversationMarkdown.format("Line one\nline two").string, "Line one\nline two", "A message keeps its lines.")
+    }
+
     func testListsHangTheirTextBesideMarkers() throws {
         let text = ConversationMarkdown.format("- First item\n  continued\n  - Nested\n- [x] Done\n- [ ] Open\n\n3) Three\n4) Four")
         XCTAssertEqual(text.string, "\t•\tFirst item\ncontinued\n\t◦\tNested\n\t☑\tDone\n\t☐\tOpen\n\n\t3)\tThree\n\t4)\tFour")

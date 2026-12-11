@@ -93,7 +93,7 @@ struct ConversationMessageText: NSViewRepresentable {
     }
 }
 
-final class ConversationTextView: NSTextView {
+class ConversationTextView: NSTextView {
     /// A text view does not own the text system it is given.
     private var ownedStorage: NSTextStorage?
     private var shown: NSAttributedString?
@@ -180,7 +180,7 @@ final class ConversationTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         guard let container = textContainer else { return }
-        let width = fitted.last(where: { $0.size == newSize })?.width ?? newSize.width
+        let width = fitted.last(where: { $0.size == newSize })?.width ?? newSize.width - 2 * textContainerInset.width
         if container.size.width != width {
             container.size = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         }
