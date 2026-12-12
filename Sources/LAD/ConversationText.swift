@@ -263,8 +263,17 @@ class ConversationLayoutManager: NSLayoutManager {
         context?.shouldAntialias = true
         defer { context?.shouldAntialias = antialiased }
         color.setFill()
-        for rect in highlightRects(for: charRange) {
-            rect.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y).fill(using: .sourceOver)
+        let highlights = highlightRects(for: charRange).map { $0.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y) }
+        assert(Self.highlights(highlights, lieWithin: UnsafeBufferPointer(start: rectArray, count: rectCount)),
+               "A highlight lies outside the area AppKit fills for its text.")
+        for rect in highlights { rect.fill(using: .sourceOver) }
+    }
+
+    /// Whether each highlight lies within the rectangles AppKit fills for the
+    /// same text, to within a point of rounding.
+    static func highlights(_ highlights: [NSRect], lieWithin filled: UnsafeBufferPointer<NSRect>) -> Bool {
+        highlights.allSatisfy { highlight in
+            highlight.isEmpty || filled.contains { $0.insetBy(dx: -1, dy: -1).contains(highlight) }
         }
     }
 

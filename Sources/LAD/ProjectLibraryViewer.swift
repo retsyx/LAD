@@ -222,7 +222,10 @@ private struct ProjectLibraryOpenElsewhereButton: View {
 struct ProjectLibraryDocumentText: NSViewRepresentable {
     let text: NSAttributedString
 
-    func makeNSView(context: Context) -> NSScrollView {
+    func makeNSView(context: Context) -> NSScrollView { Self.makeScrollView() }
+
+    /// The scrolling text view the pane shows its document in.
+    static func makeScrollView() -> NSScrollView {
         let view = ProjectLibraryDocumentTextView()
         view.isVerticallyResizable = true
         view.autoresizingMask = [.width]
