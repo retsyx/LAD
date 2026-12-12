@@ -390,7 +390,11 @@ final class ExternalAgentServer: ObservableObject {
         case "lad_project_open":
             try only(arguments, [])
             guard current.projectIDs == nil, let coordinator else { throw ProjectAgentError.denied }
-            let panel = NSOpenPanel()
+            // macOS makes no panel at times, such as while the display sleeps, which
+            // `NSOpenPanel()` cannot report; a nil panel never calls back.
+            guard let panel = NSOpenPanel.perform(NSSelectorFromString("openPanel"))?.takeUnretainedValue() as? NSOpenPanel else {
+                throw LADError.message("macOS could not show the Open panel.")
+            }
             panel.title = "Open Design for \(current.name)"
             panel.allowedContentTypes = [ProjectPackage.contentType]
             panel.allowsMultipleSelection = false

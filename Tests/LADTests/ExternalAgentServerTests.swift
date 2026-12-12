@@ -423,6 +423,27 @@ final class ExternalAgentServerTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
 
+    /// macOS makes no panel at times, such as while the display sleeps.
+    @MainActor
+    func testOpeningADesignFailsWhenMacOSMakesNoOpenPanel() async throws {
+        let fixture = try makeFixture()
+        let client = try fixture.server.access.create(name: "Manager", capabilities: [.manageProjects]).client
+        let method = try XCTUnwrap(class_getInstanceMethod(NSOpenPanel.self, NSSelectorFromString("initWithContentRect:styleMask:backing:defer:")))
+        let noPanel: @convention(block) (AnyObject, NSRect, UInt, UInt, Bool) -> AnyObject? = { _, _, _, _, _ in nil }
+        let original = method_setImplementation(method, imp_implementationWithBlock(noPanel))
+        defer { method_setImplementation(method, original) }
+        final class Outcome { var error: Error?; var returned = false }
+        let outcome = Outcome(), finished = expectation(description: "The request returns.")
+        Task { @MainActor in
+            do { _ = try await fixture.server.call(name: "lad_project_open", arguments: [:], client: client) } catch { outcome.error = error }
+            outcome.returned = true
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertTrue(outcome.returned, "The request must not wait for a panel macOS never made.")
+        XCTAssertEqual(outcome.error?.localizedDescription, "macOS could not show the Open panel.")
+    }
+
     private func candidate() -> ProjectAgentCandidate {
         let model = ModelSpec(title: "External box", summary: "A box created by an external agent.", units: "mm", script: "result = cq.Solid.makeBox(2, 3, 4)\n")
         let preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0, 0, 0, 2, 3, 4], volume: 24, area: 52,
