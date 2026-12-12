@@ -65,6 +65,29 @@ final class ProjectLibraryViewerTests: XCTestCase {
         XCTAssertEqual(NSMaxRange(shown), text.length, "The end of the document shows.")
     }
 
+    /// Inline code, selections and found text draw under their text, past
+    /// the margin around the document.
+    func testTextBackgroundsDrawUnderTheirText() throws {
+        let view = ProjectLibraryDocumentTextView()
+        view.textContainerInset = NSSize(width: 20, height: 16)
+        view.frame = NSRect(x: 0, y: 0, width: 300, height: 80)
+        view.show(NSAttributedString(string: "Highlighted", attributes: [.font: ConversationText.font, .foregroundColor: NSColor.clear,
+                                                                         .backgroundColor: NSColor.red]))
+        let manager = try XCTUnwrap(view.layoutManager as? ConversationLayoutManager)
+        manager.ensureLayout(for: try XCTUnwrap(view.textContainer))
+        let laidOut = try XCTUnwrap(manager.highlightRects(for: NSRange(location: 0, length: 11)).first)
+        let drawn = laidOut.offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+        XCTAssertFalse(drawn.contains(NSPoint(x: laidOut.midX, y: laidOut.midY)))
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+        func alpha(at point: NSPoint) -> CGFloat {
+            bitmap.colorAt(x: Int(point.x * scale), y: Int(point.y * scale))?.alphaComponent ?? 0
+        }
+        XCTAssertEqual(alpha(at: NSPoint(x: drawn.midX, y: drawn.midY)), 1, accuracy: 0.01)
+        XCTAssertEqual(alpha(at: NSPoint(x: laidOut.midX, y: laidOut.midY)), 0, accuracy: 0.01)
+    }
+
     func testAMarkdownDocumentOpensInLADAndFollowsTheLibrary() async throws {
         let (state, root) = try await makeState()
         try Data("# Notes\nAnodize\nblack.\n".utf8).write(to: root.appendingPathComponent("Notes.md"))

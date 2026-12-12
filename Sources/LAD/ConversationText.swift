@@ -236,11 +236,18 @@ class ConversationTextView: NSTextView {
 class ConversationLayoutManager: NSLayoutManager {
     /// Set while a text block draws its own borders and background.
     private var decoratingBlock = false
+    /// Where the text container's origin draws in the view, past the view's inset.
+    private var drawingOrigin = NSPoint.zero
 
     func decorateBlock(_ draw: () -> Void) {
         decoratingBlock = true
         defer { decoratingBlock = false }
         draw()
+    }
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        drawingOrigin = origin
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
     }
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int,
@@ -256,7 +263,9 @@ class ConversationLayoutManager: NSLayoutManager {
         context?.shouldAntialias = true
         defer { context?.shouldAntialias = antialiased }
         color.setFill()
-        for rect in highlightRects(for: charRange) { rect.fill(using: .sourceOver) }
+        for rect in highlightRects(for: charRange) {
+            rect.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y).fill(using: .sourceOver)
+        }
     }
 
     func highlightRects(for characters: NSRange) -> [NSRect] {
