@@ -986,11 +986,36 @@ final class ConversationTable: NSTextTable {
     }
 }
 
+/// A table cell, drawn as AppKit draws the cells of a table with collapsed
+/// borders: its background inside its borders, then its left, top, right and
+/// bottom borders, each centered on its edge. AppKit's own drawing asks each
+/// block around the cell for its table, which a block quote around a table
+/// does not have.
 final class ConversationTableCell: NSTextTableBlock {
     override func drawBackground(withFrame frameRect: NSRect, in controlView: NSView?, characterRange charRange: NSRange,
                                  layoutManager: NSLayoutManager) {
-        let draw = { super.drawBackground(withFrame: frameRect, in: controlView, characterRange: charRange, layoutManager: layoutManager) }
+        let draw = { self.draw(frameRect, characterRange: charRange, layoutManager: layoutManager) }
         if let manager = layoutManager as? ConversationLayoutManager { manager.decorateBlock(draw) } else { draw() }
+    }
+
+    private func draw(_ frame: NSRect, characterRange: NSRange, layoutManager: NSLayoutManager) {
+        let left = width(for: .border, edge: .minX) / 2, top = width(for: .border, edge: .minY) / 2
+        let right = width(for: .border, edge: .maxX) / 2, bottom = width(for: .border, edge: .maxY) / 2
+        let inside = NSRect(x: frame.minX + left, y: frame.minY + top, width: frame.width - left - right, height: frame.height - top - bottom)
+        let fills: [(NSRect, NSColor?)] = [
+            (inside, backgroundColor),
+            (NSRect(x: frame.minX - left, y: frame.minY - top, width: 2 * left, height: frame.height + top + bottom), borderColor(for: .minX)),
+            (NSRect(x: inside.minX, y: frame.minY - top, width: inside.width, height: 2 * top), borderColor(for: .minY)),
+            (NSRect(x: inside.maxX, y: frame.minY - top, width: 2 * right, height: frame.height + top + bottom), borderColor(for: .maxX)),
+            (NSRect(x: inside.minX, y: inside.maxY, width: inside.width, height: 2 * bottom), borderColor(for: .maxY))
+        ]
+        for (rect, color) in fills {
+            guard let color, rect.width > 0, rect.height > 0 else { continue }
+            var rect = rect
+            // The layout manager fills with the current color.
+            color.setFill()
+            layoutManager.fillBackgroundRectArray(&rect, count: 1, forCharacterRange: characterRange, color: color)
+        }
     }
 }
 

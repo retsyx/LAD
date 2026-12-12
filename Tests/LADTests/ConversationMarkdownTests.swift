@@ -183,6 +183,67 @@ final class ConversationMarkdownTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testATableInABlockQuoteDrawsInsideTheQuote() throws {
+        let text = NSMutableAttributedString(attributedString: ConversationMarkdown.format("> | Part | Mass |\n> |---|---|\n> | Lid | 12 g |"))
+        let all = NSRange(location: 0, length: text.length)
+        var cells: [(cell: ConversationTableCell, range: NSRange)] = []
+        text.enumerateAttribute(.paragraphStyle, in: all) { value, range, _ in
+            for block in (value as? NSParagraphStyle)?.textBlocks ?? [] {
+                if let cell = block as? ConversationTableCell {
+                    cell.setBorderColor(.red)
+                    if cell.startingRow == 0 { cell.backgroundColor = .green }
+                    if cells.last?.cell !== cell { cells.append((cell, range)) }
+                } else if block is ConversationQuoteBlock {
+                    block.setBorderColor(.blue, for: .minX)
+                }
+            }
+        }
+        text.addAttribute(.foregroundColor, value: NSColor.clear, range: all)
+        let view = ConversationTextView()
+        view.frame = NSRect(x: 0, y: 0, width: 300, height: 100)
+        view.drawsBackground = true
+        view.backgroundColor = .black
+        view.show(text)
+        let manager = try XCTUnwrap(view.layoutManager)
+        manager.ensureLayout(for: try XCTUnwrap(view.textContainer))
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+        /// The sentinel color at a point, if it shows one.
+        func color(_ x: CGFloat, _ y: CGFloat) -> NSColor? {
+            guard let pixel = bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) else { return nil }
+            switch [pixel.redComponent, pixel.greenComponent, pixel.blueComponent].map({ $0 > 0.8 ? 1 : $0 < 0.3 ? 0 : -1 }) {
+            case [1, 0, 0]: return .red
+            case [0, 1, 0]: return .green
+            case [0, 0, 1]: return .blue
+            case [0, 0, 0]: return .black
+            default: return nil
+            }
+        }
+        let origin = view.textContainerOrigin
+        let bounds = cells.map {
+            manager.boundsRect(for: $0.cell, glyphRange: manager.glyphRange(forCharacterRange: $0.range, actualCharacterRange: nil))
+                .offsetBy(dx: origin.x, dy: origin.y)
+        }
+        XCTAssertEqual(bounds.count, 4)
+        let header = bounds[0], body = bounds[2]
+        XCTAssertGreaterThan(header.minX, origin.x + 4, "The table starts inside the quote.")
+        XCTAssertEqual(color(origin.x + 1, header.midY), .blue, "The quote's bar runs beside the table.")
+        XCTAssertEqual(color(origin.x + 4, header.midY), .black)
+        XCTAssertEqual(color(header.midX, header.midY), .green, "The header row has its background.")
+        XCTAssertEqual(color(body.midX, body.midY), .black)
+        // Borders straddle the cells' edges.
+        func border(_ x: CGFloat, _ y: CGFloat, vertical: Bool) -> Bool {
+            [-0.25, 0.25].contains { color(x + (vertical ? $0 : 0), y + (vertical ? 0 : $0)) == .red }
+        }
+        XCTAssertTrue(border(header.minX, header.midY, vertical: true), "The table's left border.")
+        XCTAssertTrue(border(header.midX, header.minY, vertical: false), "The table's top border.")
+        XCTAssertTrue(border(body.midX, body.minY, vertical: false), "The border between the rows.")
+        XCTAssertTrue(border(body.maxX, body.midY, vertical: true), "The border between the columns.")
+        XCTAssertTrue(border(body.midX, body.maxY, vertical: false), "The table's bottom border.")
+    }
+
     func testTableColumnsFitTheirText() {
         let table = ConversationTable()
         table.numberOfColumns = 2

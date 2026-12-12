@@ -51,6 +51,10 @@ final class TextSurfaceRenderTests: XCTestCase {
     > ```
     > code in a quote
     > ```
+    >
+    > | Quoted | Table |
+    > |:--|--:|
+    > | Lid | 32 g |
 
     ```python
     result = (cq.Workplane("XY").box(10, 20, 3)
