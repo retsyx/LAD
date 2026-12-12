@@ -27,6 +27,14 @@
 - All LAD branding icons (application, project documents, and the iCloud folder badge) must use the single logo rendered by `Scripts/make-icon.swift`: the `cube.transparent.fill` symbol with light weight in the `Palette.accent` gold. Do not use an alternate cube or letter emblem. The application icon places the logo on a graphite rounded square that fills the macOS app icon grid, so macOS never adds its gray backdrop; never replace the icon at runtime. Design files keep the bare logo, and the iCloud folder badge draws it on the system folder.
 - Let macOS supply `.lad` file icons from the app's document-type registration; never write per-document custom-icon metadata. For the ordinary iCloud LAD folder, apply the custom icon only when Finder's persistent custom-icon flag is absent, preserving existing user icons across launches. Serialize this folder-only AppKit work on the main actor after file coordination, without blocking autosave.
 
+## UI verification
+
+- A UI change is not done until you have looked at it. Render the changed surface to an image in a temporary test and view it. A clean build and passing tests say nothing about what the user sees.
+- Render the surface as it ships: in its real window or pane, with its real insets, scroll view, appearance and representative content. A component that is right on its own can be wrong in its host.
+- Exercise every interaction the change touches (select, drag, scroll, resize, find, hover, focus, appearance changes). Capture what the window keeps afterwards, not only a fresh full redraw, which hides partial-redraw bugs.
+- Check the extremes: narrowest and widest sizes, empty and very long content, and every kind of content the surface can show.
+- Back each UI fix with a test that draws and checks pixels at known positions, using sentinel colors rather than reference images. Confirm the test fails without the fix.
+
 ## Design file context
 
 - CadQuery/OCP Python programs are the only design-construction interface. Do not reintroduce feature-node graph generation, schema fields, validation, or execution. Programs assign their final geometry to `result`.
