@@ -88,6 +88,29 @@ final class ProjectLibraryViewerTests: XCTestCase {
         XCTAssertEqual(alpha(at: NSPoint(x: laidOut.midX, y: laidOut.midY)), 0, accuracy: 0.01)
     }
 
+    func testTheEndOfALongTableShowsWithoutTheRowsAbove() throws {
+        let rows = (1...4_000).map { "| Lid \($0) | PETG | \($0) g |" }.joined(separator: "\n")
+        let text = ConversationMarkdown.format("| Part | Material | Mass |\n|:--|:--|--:|\n\(rows)\n", reflowing: true)
+        let view = ProjectLibraryDocumentTextView()
+        let manager = try XCTUnwrap(view.layoutManager)
+        view.isVerticallyResizable = true
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 500))
+        scroll.documentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 600, height: 500)
+        view.show(text)
+        let container = try XCTUnwrap(view.textContainer)
+        for width: CGFloat in [600, 500] {
+            view.setFrameSize(NSSize(width: width, height: view.frame.height))
+            view.scrollToEndOfDocument(nil)
+            manager.ensureLayout(forBoundingRect: scroll.documentVisibleRect, in: container)
+            let shown = manager.characterRange(forGlyphRange: manager.glyphRange(forBoundingRect: scroll.documentVisibleRect, in: container),
+                                               actualGlyphRange: nil)
+            XCTAssertEqual(NSMaxRange(shown), text.length, "The end of the table shows at width \(width).")
+            XCTAssertLessThan(manager.firstUnlaidCharacterIndex(), text.length / 2, "The rows above are left for later at width \(width).")
+        }
+    }
+
     func testAMarkdownDocumentOpensInLADAndFollowsTheLibrary() async throws {
         let (state, root) = try await makeState()
         try Data("# Notes\nAnodize\nblack.\n".utf8).write(to: root.appendingPathComponent("Notes.md"))

@@ -108,15 +108,18 @@ struct ConversationCopy {
             var blocks: [NSTextBlock] = []
             for block in style.textBlocks {
                 if let cell = block as? NSTextTableBlock {
-                    let table = tables[ObjectIdentifier(cell.table)] ?? {
+                    // A long table's parts copy as one table.
+                    let part = cell.table as? ConversationTable
+                    let whole = part?.first ?? cell.table
+                    let table = tables[ObjectIdentifier(whole)] ?? {
                         let table = NSTextTable()
                         table.numberOfColumns = cell.table.numberOfColumns
                         table.layoutAlgorithm = .automaticLayoutAlgorithm
                         table.collapsesBorders = true
-                        tables[ObjectIdentifier(cell.table)] = table
+                        tables[ObjectIdentifier(whole)] = table
                         return table
                     }()
-                    let copy = NSTextTableBlock(table: table, startingRow: cell.startingRow, rowSpan: cell.rowSpan,
+                    let copy = NSTextTableBlock(table: table, startingRow: (part?.firstRow ?? 0) + cell.startingRow, rowSpan: cell.rowSpan,
                                                 startingColumn: cell.startingColumn, columnSpan: cell.columnSpan)
                     copy.setWidth(1, type: .absoluteValueType, for: .border)
                     copy.setBorderColor(.gray)

@@ -149,6 +149,40 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertTrue(style(text, "After").textBlocks.isEmpty)
     }
 
+    func testALongTableIsMadeOfPartsThatJoinAsOneTable() throws {
+        let rows = (1...24).map { "| Bracket \($0) | \($0) g |" }.joined(separator: "\n")
+        let text = ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n\(rows)\n\nAfter", reflowing: true)
+        var cells: [(cell: ConversationTableCell, range: NSRange)] = []
+        text.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? ConversationTableCell else { return }
+            if cells.last?.cell !== cell { cells.append((cell, range)) }
+        }
+        XCTAssertEqual(cells.count, 50)
+        var parts: [ConversationTable] = []
+        for (cell, _) in cells {
+            let part = try XCTUnwrap(cell.table as? ConversationTable)
+            if parts.last !== part { parts.append(part) }
+        }
+        XCTAssertEqual(parts.map(\.firstRow), [0, 10, 20])
+        XCTAssertNil(parts[0].first)
+        XCTAssertTrue(parts.dropFirst().allSatisfy { $0.first === parts[0] })
+        XCTAssertTrue(parts.allSatisfy { $0.naturalWidths == parts[0].naturalWidths && $0.minimumWidths == parts[0].minimumWidths },
+                      "The parts' columns line up.")
+        XCTAssertEqual(cells.map { ($0.cell.table as! ConversationTable).firstRow + $0.cell.startingRow }, (0..<25).flatMap { [$0, $0] })
+
+        let storage = NSTextStorage(attributedString: text)
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        let bounds = cells.map { manager.boundsRect(for: $0.cell, glyphRange: manager.glyphRange(forCharacterRange: $0.range, actualCharacterRange: nil)) }
+        for row in 1..<25 {
+            XCTAssertEqual(bounds[2 * row].minY, bounds[2 * row - 1].maxY, "Row \(row) starts where the row above ends.")
+            XCTAssertEqual(bounds[2 * row + 1].minY, bounds[2 * row].minY, "Row \(row)'s cells line up.")
+        }
+    }
+
     func testTableColumnsFitTheirText() {
         let table = ConversationTable()
         table.numberOfColumns = 2

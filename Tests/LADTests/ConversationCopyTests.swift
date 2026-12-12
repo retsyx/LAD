@@ -126,6 +126,18 @@ final class ConversationCopyTests: XCTestCase {
         XCTAssertNil(html.range(of: "background-color"))
     }
 
+    func testALongTableCopiesAsOneTable() {
+        let rows = (1...24).map { "| Bracket \($0) | \($0) g |" }.joined(separator: "\n")
+        let portable = ConversationCopy.portable(ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n\(rows)"))
+        var cells: [NSTextTableBlock] = []
+        portable.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: portable.length)) { value, _, _ in
+            guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock else { return }
+            if cells.last !== cell { cells.append(cell) }
+        }
+        XCTAssertEqual(Set(cells.map { ObjectIdentifier($0.table) }).count, 1)
+        XCTAssertEqual(cells.map(\.startingRow), (0..<25).flatMap { [$0, $0] })
+    }
+
     func testFormattedCopyUsesPlainStyles() throws {
         let portable = ConversationCopy.portable(ConversationMarkdown.format(reply))
         let all = NSRange(location: 0, length: portable.length)

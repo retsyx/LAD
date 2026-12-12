@@ -153,7 +153,8 @@ final class MarkdownPiecesTests: XCTestCase {
             if let cell = block as? NSTextTableBlock {
                 parts.append("cell \(cell.startingRow) \(cell.startingColumn)")
                 if let table = cell.table as? ConversationTable {
-                    parts.append("table \(table.numberOfColumns) \(table.naturalWidths) \(table.minimumWidths) \(table.width(for: .margin, edge: .minX))")
+                    parts.append("table \(table.numberOfColumns) \(table.naturalWidths) \(table.minimumWidths) \(table.width(for: .margin, edge: .minX)) "
+                                 + "part \(table.firstRow) \(table.first != nil)")
                 }
             }
             return parts.joined(separator: " ")

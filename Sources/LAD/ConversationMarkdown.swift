@@ -463,6 +463,8 @@ private struct MarkdownWriter {
     }
 
     private static let cellPadding: CGFloat = 8
+    /// The rows in each part of a long table (`ConversationTable`).
+    private static let tableRowsPerPart = 10
     let output = NSMutableAttributedString()
     private let source: MarkdownSource
     private let reflowing: Bool
@@ -743,22 +745,30 @@ private struct MarkdownWriter {
     private mutating func write(_ table: MarkdownTable) {
         let context = MarkdownContext(table.path)
         writeItemStart(context, line: table.lines?.lowerBound)
-        let textTable = ConversationTable()
-        textTable.numberOfColumns = table.columns.count
-        textTable.layoutAlgorithm = .automaticLayoutAlgorithm
-        textTable.collapsesBorders = true
-        textTable.hidesEmptyCells = false
-        textTable.setWidth(context.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
+        var parts: [ConversationTable] = []
         var cellText: [[NSRange]] = Array(repeating: [], count: table.columns.count)
         let rows = (table.cells.keys.max() ?? 0) + 1
         let header = table.lines.map { lines in
             [lines.lowerBound, lines.lowerBound + 1].map { source.text.substring(with: source.line($0)) }.joined(separator: "\n")
         }
         for row in 0..<rows {
+            if row % Self.tableRowsPerPart == 0 {
+                let part = ConversationTable()
+                part.numberOfColumns = table.columns.count
+                part.layoutAlgorithm = .automaticLayoutAlgorithm
+                part.collapsesBorders = true
+                part.hidesEmptyCells = false
+                part.setWidth(context.listIndent, type: .absoluteValueType, for: .margin, edge: .minX)
+                part.first = parts.first
+                part.firstRow = row
+                parts.append(part)
+            }
+            let part = parts[parts.count - 1]
             let rowLine = table.cells[row]?.values.lazy.flatMap { $0 }.compactMap(\.source).first.map { source.line(source.lineNumber(at: $0.location)) }
             let sourceRow = rowLine.map { MarkdownTableRow(line: $0, header: row == 0 ? nil : header) }
             for (column, format) in table.columns.enumerated() {
-                let cell = ConversationTableCell(table: textTable, startingRow: row, rowSpan: 1, startingColumn: column, columnSpan: 1)
+                let cell = ConversationTableCell(table: part, startingRow: row - part.firstRow, rowSpan: 1, startingColumn: column,
+                                                 columnSpan: 1)
                 cell.setWidth(1, type: .absoluteValueType, for: .border)
                 cell.setBorderColor(ConversationText.ruleColor)
                 cell.setWidth(Self.cellPadding, type: .absoluteValueType, for: .padding, edge: .minX)
@@ -784,8 +794,12 @@ private struct MarkdownWriter {
                 cellText[column].append(NSRange(location: start, length: output.length - start))
             }
         }
-        textTable.naturalWidths = cellText.map { $0.map { ceil(width(of: $0)) }.max() ?? 0 }
-        textTable.minimumWidths = cellText.map { cells in cells.map { longestWord(in: $0) }.max() ?? 0 }
+        let naturalWidths = cellText.map { $0.map { ceil(width(of: $0)) }.max() ?? 0 }
+        let minimumWidths = cellText.map { cells in cells.map { longestWord(in: $0) }.max() ?? 0 }
+        for part in parts {
+            part.naturalWidths = naturalWidths
+            part.minimumWidths = minimumWidths
+        }
     }
 
     /// The width of text on one line, as AppKit draws it.
@@ -927,9 +941,17 @@ final class ConversationRuleBlock: ConversationTextBlock {}
 /// A table whose columns fit their text: as wide as their widest cell when
 /// the table fits, otherwise as wide as their longest word, with the rest of
 /// the width shared by the columns that need it, as tables do on the web.
+///
+/// A long table is made of parts of a few rows each, which draw as one
+/// table. AppKit lays out a row only after the rows above it in its table,
+/// so showing the end of one long table would lay out all of it.
 final class ConversationTable: NSTextTable {
     var naturalWidths: [CGFloat] = []
     var minimumWidths: [CGFloat] = []
+    /// The table's first part, when this part continues it.
+    var first: ConversationTable?
+    /// The row of the whole table that this part starts with.
+    var firstRow = 0
 
     func columnWidths(available: CGFloat, inset: CGFloat) -> [CGFloat] {
         let natural = naturalWidths.map { $0 + inset }, minimum = minimumWidths.map { $0 + inset }
@@ -945,6 +967,12 @@ final class ConversationTable: NSTextTable {
     override func rect(for block: NSTextTableBlock, layoutAt startingPoint: NSPoint, in rect: NSRect,
                        textContainer: NSTextContainer, characterRange charRange: NSRange) -> NSRect {
         var placed = super.rect(for: block, layoutAt: startingPoint, in: rect, textContainer: textContainer, characterRange: charRange)
+        // A table leaves half its top border above its first row. A later
+        // part shares the border of the row above it, as the next row would;
+        // the rest of a row lines up with its first cell.
+        if first != nil, block.startingRow == 0, block.startingColumn == 0 {
+            placed.origin.y -= block.width(for: .border, edge: .minY) / 2
+        }
         guard naturalWidths.count == numberOfColumns, block.startingColumn + block.columnSpan <= numberOfColumns else { return placed }
         // Collapsed borders are shared by neighboring cells.
         let leading = block.width(for: .padding, edge: .minX) + block.width(for: .border, edge: .minX) / 2
