@@ -166,29 +166,32 @@ final class TextSurfaceRenderTests: XCTestCase {
             let (window, view) = try message(text, width: 300)
             defer { window.close() }
             let backdrop = try XCTUnwrap(window.contentView)
-            let image = try render(backdrop)
             let manager = try XCTUnwrap(view.layoutManager)
             let origin = view.textContainerOrigin
-            /// Whether a border a point wide, centered on an edge, shows across
-            /// its whole width at a place along the edge.
-            func showsBorder(across edge: CGFloat, at along: CGFloat, vertical: Bool) -> Bool {
-                let band = vertical ? NSRect(x: edge - 0.5, y: along, width: 1, height: 0) : NSRect(x: along, y: edge - 0.5, width: 0, height: 1)
-                let pixels = image.pixels(of: view.convert(band, to: backdrop), in: backdrop)
-                let (low, high, limit) = vertical ? (pixels.minX, pixels.maxX, image.pixelsWide) : (pixels.minY, pixels.maxY, image.pixelsHigh)
-                let across = Int(low.rounded(.up))..<Int(high.rounded(.down))
-                guard low >= 0, high <= CGFloat(limit), !across.isEmpty else { return false }
-                let line = Int(vertical ? pixels.minY : pixels.minX)
-                return across.allSatisfy { image.shows(.red, x: vertical ? $0 : line, y: vertical ? line : $0) }
-            }
-            for (index, table) in tables.enumerated() {
-                let frame = table.map {
-                    manager.boundsRect(for: $0.cell, glyphRange: manager.glyphRange(forCharacterRange: $0.characters, actualCharacterRange: nil))
-                }.reduce(NSRect.null) { $0.union($1) }.offsetBy(dx: origin.x, dy: origin.y)
-                let name = "Table \(index) of \(tables.count)"
-                XCTAssertTrue(showsBorder(across: frame.minX, at: frame.midY, vertical: true), "\(name) shows its left border.")
-                XCTAssertTrue(showsBorder(across: frame.maxX, at: frame.midY, vertical: true), "\(name) shows its right border.")
-                XCTAssertTrue(showsBorder(across: frame.minY, at: frame.midX, vertical: false), "\(name) shows its top border.")
-                XCTAssertTrue(showsBorder(across: frame.maxY, at: frame.midX, vertical: false), "\(name) shows its bottom border.")
+            for scale: CGFloat in [1, 2] {
+                let image = try render(backdrop, scale: scale)
+                /// Whether a border a point wide, centered on an edge, shows across
+                /// its whole width at a place along the edge: on every pixel whose
+                /// center it covers, since at 1x it can lie across two pixels.
+                func showsBorder(across edge: CGFloat, at along: CGFloat, vertical: Bool) -> Bool {
+                    let band = vertical ? NSRect(x: edge - 0.5, y: along, width: 1, height: 0) : NSRect(x: along, y: edge - 0.5, width: 0, height: 1)
+                    let pixels = image.pixels(of: view.convert(band, to: backdrop), in: backdrop)
+                    let (low, high, limit) = vertical ? (pixels.minX, pixels.maxX, image.pixelsWide) : (pixels.minY, pixels.maxY, image.pixelsHigh)
+                    let across = Int((low - 0.5).rounded(.up))..<Int((high - 0.5).rounded(.up))
+                    guard low >= 0, high <= CGFloat(limit), !across.isEmpty else { return false }
+                    let line = Int(vertical ? pixels.minY : pixels.minX)
+                    return across.allSatisfy { image.shows(.red, x: vertical ? $0 : line, y: vertical ? line : $0) }
+                }
+                for (index, table) in tables.enumerated() {
+                    let frame = table.map {
+                        manager.boundsRect(for: $0.cell, glyphRange: manager.glyphRange(forCharacterRange: $0.characters, actualCharacterRange: nil))
+                    }.reduce(NSRect.null) { $0.union($1) }.offsetBy(dx: origin.x, dy: origin.y)
+                    let name = "Table \(index) of \(tables.count) at \(Int(scale))x"
+                    XCTAssertTrue(showsBorder(across: frame.minX, at: frame.midY, vertical: true), "\(name) shows its left border.")
+                    XCTAssertTrue(showsBorder(across: frame.maxX, at: frame.midY, vertical: true), "\(name) shows its right border.")
+                    XCTAssertTrue(showsBorder(across: frame.minY, at: frame.midX, vertical: false), "\(name) shows its top border.")
+                    XCTAssertTrue(showsBorder(across: frame.maxY, at: frame.midX, vertical: false), "\(name) shows its bottom border.")
+                }
             }
         }
     }
@@ -368,10 +371,17 @@ final class TextSurfaceRenderTests: XCTestCase {
 
     // MARK: Images
 
-    /// The view drawn whole.
-    private func render(_ view: NSView) throws -> NSBitmapImageRep {
+    /// The view drawn whole, at its window's scale or another.
+    private func render(_ view: NSView, scale: CGFloat? = nil) throws -> NSBitmapImageRep {
         view.layoutSubtreeIfNeeded()
-        let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        var image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        if let scale {
+            let scaled = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int((view.bounds.width * scale).rounded(.up)),
+                pixelsHigh: Int((view.bounds.height * scale).rounded(.up)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: image.colorSpace))
+            scaled.size = view.bounds.size
+            image = scaled
+        }
         view.cacheDisplay(in: view.bounds, to: image)
         return image
     }
