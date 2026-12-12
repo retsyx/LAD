@@ -977,10 +977,12 @@ final class ConversationTable: NSTextTable {
         // Collapsed borders are shared by neighboring cells.
         let leading = block.width(for: .padding, edge: .minX) + block.width(for: .border, edge: .minX) / 2
         let trailing = block.width(for: .padding, edge: .maxX) + block.width(for: .border, edge: .maxX) / 2
-        // A table in a list item starts under the item's text.
-        let indent = width(for: .margin, edge: .minX)
-        let widths = columnWidths(available: rect.width - indent, inset: leading + trailing)
-        placed.origin.x = rect.minX + indent + widths[..<block.startingColumn].reduce(0, +) + leading
+        // A table in a list item starts under the item's text. Its outer
+        // borders lie within the text's width, as other blocks' edges do;
+        // a table's borders are alike all around.
+        let start = width(for: .margin, edge: .minX) + block.width(for: .border, edge: .minX) / 2
+        let widths = columnWidths(available: rect.width - start - block.width(for: .border, edge: .maxX) / 2, inset: leading + trailing)
+        placed.origin.x = rect.minX + start + widths[..<block.startingColumn].reduce(0, +) + leading
         placed.size.width = widths[block.startingColumn..<(block.startingColumn + block.columnSpan)].reduce(0, +) - leading - trailing
         return placed
     }

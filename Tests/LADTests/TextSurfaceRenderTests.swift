@@ -132,6 +132,67 @@ final class TextSurfaceRenderTests: XCTestCase {
         }
     }
 
+    /// A conversation message shows its tables' borders whole, wherever its
+    /// tables are and however wide.
+    func testConversationTablesShowTheirBordersWhole() throws {
+        let alone = "| A | B |\n|---|---|\n| 1 | 2 |"
+        let among = """
+        \(alone)
+
+        A table as wide as the message, with text after it:
+
+        | Part | Notes |
+        |---|---|
+        | Lid | A note long enough to wrap in the message, so that its table is as wide as the message |
+
+        After.
+
+        | Last | Table |
+        |---|---|
+        | 3 | 4 |
+        """
+        for markdown in [alone, among] {
+            let text = NSMutableAttributedString(attributedString: ConversationMarkdown.format(markdown))
+            let all = NSRange(location: 0, length: text.length)
+            text.addAttribute(.foregroundColor, value: NSColor.clear, range: all)
+            var tables: [[(cell: NSTextTableBlock, characters: NSRange)]] = []
+            text.enumerateAttribute(.paragraphStyle, in: all) { value, range, _ in
+                guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock else { return }
+                cell.setBorderColor(.red)
+                cell.backgroundColor = nil
+                if cell.startingRow == 0, cell.startingColumn == 0 { tables.append([]) }
+                tables[tables.count - 1].append((cell, range))
+            }
+            let (window, view) = try message(text, width: 300)
+            defer { window.close() }
+            let backdrop = try XCTUnwrap(window.contentView)
+            let image = try render(backdrop)
+            let manager = try XCTUnwrap(view.layoutManager)
+            let origin = view.textContainerOrigin
+            /// Whether a border a point wide, centered on an edge, shows across
+            /// its whole width at a place along the edge.
+            func showsBorder(across edge: CGFloat, at along: CGFloat, vertical: Bool) -> Bool {
+                let band = vertical ? NSRect(x: edge - 0.5, y: along, width: 1, height: 0) : NSRect(x: along, y: edge - 0.5, width: 0, height: 1)
+                let pixels = image.pixels(of: view.convert(band, to: backdrop), in: backdrop)
+                let (low, high, limit) = vertical ? (pixels.minX, pixels.maxX, image.pixelsWide) : (pixels.minY, pixels.maxY, image.pixelsHigh)
+                let across = Int(low.rounded(.up))..<Int(high.rounded(.down))
+                guard low >= 0, high <= CGFloat(limit), !across.isEmpty else { return false }
+                let line = Int(vertical ? pixels.minY : pixels.minX)
+                return across.allSatisfy { image.shows(.red, x: vertical ? $0 : line, y: vertical ? line : $0) }
+            }
+            for (index, table) in tables.enumerated() {
+                let frame = table.map {
+                    manager.boundsRect(for: $0.cell, glyphRange: manager.glyphRange(forCharacterRange: $0.characters, actualCharacterRange: nil))
+                }.reduce(NSRect.null) { $0.union($1) }.offsetBy(dx: origin.x, dy: origin.y)
+                let name = "Table \(index) of \(tables.count)"
+                XCTAssertTrue(showsBorder(across: frame.minX, at: frame.midY, vertical: true), "\(name) shows its left border.")
+                XCTAssertTrue(showsBorder(across: frame.maxX, at: frame.midY, vertical: true), "\(name) shows its right border.")
+                XCTAssertTrue(showsBorder(across: frame.minY, at: frame.midX, vertical: false), "\(name) shows its top border.")
+                XCTAssertTrue(showsBorder(across: frame.maxY, at: frame.midX, vertical: false), "\(name) shows its bottom border.")
+            }
+        }
+    }
+
     // MARK: Selection
 
     /// A selection dragged across list items shows on every line it covers,

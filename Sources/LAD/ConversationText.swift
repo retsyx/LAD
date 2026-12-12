@@ -35,6 +35,8 @@ struct ConversationTextLayout {
     let storage: NSTextStorage
     let manager: NSLayoutManager
     let container: NSTextContainer
+    /// Each table's last cell, which reaches its right and bottom edges.
+    private let lastCells: [(cell: NSTextTableBlock, characters: NSRange)]
 
     init(_ text: NSAttributedString, width: CGFloat) {
         storage = NSTextStorage(attributedString: text)
@@ -43,14 +45,28 @@ struct ConversationTextLayout {
         container.lineFragmentPadding = 0
         manager.addTextContainer(container)
         storage.addLayoutManager(manager)
+        var lastCells: [ObjectIdentifier: (NSTextTableBlock, NSRange)] = [:]
+        text.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock else { return }
+            lastCells[ObjectIdentifier((cell.table as? ConversationTable)?.first ?? cell.table)] = (cell, range)
+        }
+        self.lastCells = Array(lastCells.values)
         manager.ensureLayout(for: container)
     }
 
-    /// The text's size at a width: as wide as its widest line, like SwiftUI text.
+    /// The text's size at a width: as wide as its widest line, like SwiftUI
+    /// text, and as wide and tall as its tables' outer borders, which reach
+    /// past the text in their cells.
     func size(width: CGFloat) -> CGSize {
         container.size = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
         manager.ensureLayout(for: container)
-        let used = manager.usedRect(for: container)
+        var used = manager.usedRect(for: container)
+        for (cell, characters) in lastCells {
+            let bounds = manager.boundsRect(for: cell, glyphRange: manager.glyphRange(forCharacterRange: characters, actualCharacterRange: nil))
+            // A cell's border straddles its edge.
+            used = used.union(NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width + cell.width(for: .border, edge: .maxX) / 2,
+                                     height: bounds.height + cell.width(for: .border, edge: .maxY) / 2))
+        }
         return CGSize(width: ceil(used.maxX), height: ceil(used.maxY))
     }
 }
