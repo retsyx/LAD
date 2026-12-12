@@ -9,7 +9,7 @@ final class STEPExportOptionsTests: XCTestCase {
         let suite = "LADSTEPExportOptionsTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let firstPanel = panel(named: "Tentacle PCB Case.step")
+        let firstPanel = try panel(named: "Tentacle PCB Case.step")
         let first = STEPExportOptionsView(panel: firstPanel, projectName: "Tentacle PCB Case", defaults: defaults)
         XCTAssertFalse(first.for3DPrinting)
         XCTAssertFalse(first.exportIndividualParts)
@@ -18,7 +18,7 @@ final class STEPExportOptionsTests: XCTestCase {
 
         // Reopening a dialog for another design uses the same app preferences,
         // while the destination remains specific to the current design.
-        let secondPanel = panel(named: "Étagère selected parts.step")
+        let secondPanel = try panel(named: "Étagère selected parts.step")
         let second = STEPExportOptionsView(panel: secondPanel, projectName: "Étagère", defaults: defaults)
         XCTAssertTrue(second.for3DPrinting)
         XCTAssertTrue(second.exportIndividualParts)
@@ -33,7 +33,7 @@ final class STEPExportOptionsTests: XCTestCase {
         let suite = "LADSTEPExportOptionsTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let savePanel = panel(named: "My selected parts.step")
+        let savePanel = try panel(named: "My selected parts.step")
         let types = savePanel.allowedContentTypes
         let label = savePanel.nameFieldLabel
         let view = STEPExportOptionsView(panel: savePanel, projectName: "Tentacle PCB Case", defaults: defaults)
@@ -47,7 +47,7 @@ final class STEPExportOptionsTests: XCTestCase {
         XCTAssertFalse(savePanel.allowsOtherFileTypes)
         XCTAssertEqual(savePanel.nameFieldLabel, label)
 
-        let nextPanel = panel(named: "Another.step")
+        let nextPanel = try panel(named: "Another.step")
         let next = STEPExportOptionsView(panel: nextPanel, projectName: "Another", defaults: defaults)
         XCTAssertTrue(next.for3DPrinting)
         XCTAssertFalse(next.exportIndividualParts)
@@ -55,9 +55,13 @@ final class STEPExportOptionsTests: XCTestCase {
         XCTAssertEqual(nextPanel.allowedContentTypes, types)
     }
 
+    /// A save panel. macOS makes none at times, such as while the display
+    /// sleeps, which `NSSavePanel()` cannot report; the test is skipped then.
     @MainActor
-    private func panel(named filename: String) -> NSSavePanel {
-        let panel = NSSavePanel()
+    private func panel(named filename: String) throws -> NSSavePanel {
+        guard let panel = NSSavePanel.perform(NSSelectorFromString("savePanel"))?.takeUnretainedValue() as? NSSavePanel else {
+            throw XCTSkip("macOS made no save panel.")
+        }
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.allowsOtherFileTypes = false
         panel.nameFieldStringValue = filename
