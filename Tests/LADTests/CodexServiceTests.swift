@@ -121,7 +121,11 @@ final class CodexServiceTests: XCTestCase {
         XCTAssertEqual(conversation.map(\.phase), [nil, "final_answer"])
         XCTAssertFalse(request.contains("COMMENTARY_ONLY_MARKER"))
         XCTAssertFalse(try currentModelPath(request).isEmpty)
-        XCTAssertTrue(request.contains("For construction work, start with the brief user-facing plan"))
+        XCTAssertTrue(request.hasSuffix("USER REQUEST:\nAdd a lid"),
+                      "How to report progress and finish is in the design instructions, not repeated with every request.")
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("send a brief commentary message"))
+        XCTAssertTrue(instructions.contains("When you have a structured output tool, deliver it through that tool"))
     }
 
     @MainActor
@@ -321,9 +325,8 @@ final class CodexServiceTests: XCTestCase {
                 history: [], executable: fixture.executable.path, model: "", onProgress: { _ in })
             XCTAssertEqual(result, .response(reply))
             XCTAssertNil(service.validatedPreview(for: .bracket), "A conversation reply must not supply replacement geometry.")
-            let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-            XCTAssertTrue(request.contains("using status message for an answer or clarification that does not change geometry"))
             let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+            XCTAssertTrue(instructions.contains("using status message for an answer or clarification that does not change geometry"))
             XCTAssertTrue(instructions.contains("Do not create or change geometry merely to answer a question."))
             XCTAssertTrue(instructions.contains("Questions, explanations and clarification do not require a CAD build or render"))
             let schema = try XCTUnwrap(try fixture.turnRequest()["outputSchema"] as? [String: Any])

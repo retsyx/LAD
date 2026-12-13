@@ -221,7 +221,7 @@ final class CodexService {
                                                  requestView: $0.requestView, requestViewModel: $0.requestViewModel)
                 }
                 return (text: try Self.makeRequest(prompt: prompt, current: current, history: history, files: files,
-                                                   workspace: directory, python: taskRuntime, versions: versions, vendor: vendor,
+                                                   workspace: directory, python: taskRuntime, versions: versions,
                                                    resuming: resumeID != nil, unreceivedAfter: unreceivedAfter,
                                                    additions: additions.map(\.text), library: libraryContents),
                         images: files.currentImagePaths + additions.flatMap(\.images))
@@ -460,7 +460,7 @@ final class CodexService {
     /// since the agent's last turn is part of the request itself.
     nonisolated private static func makeRequest(prompt: String, current: ModelSpec?, history: [ChatMessage], files: CodexFileContext,
                                                 workspace: URL, python: String, versions: ProjectVersionContext,
-                                                vendor: AgentVendor = .codex, resuming: Bool = false, unreceivedAfter: UUID? = nil,
+                                                resuming: Bool = false, unreceivedAfter: UUID? = nil,
                                                 additions: [String] = [], library: ProjectLibrarySummary? = nil) throws -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var request = ""
@@ -524,12 +524,8 @@ final class CodexService {
                 request += "\(message.role.uppercased())\(phase): \(String(message.content.prefix(6_000)))\n\n"
             }
         }
-        request += "USER REQUEST:\n\(prompt)\n\n"
-        for addition in additions { request += addition + "\n\n" }
-        request += "For construction work, start with the brief user-facing plan described in LAD's instructions and provide useful progress commentary while working. "
-        request += vendor == .claude
-            ? "Finish by delivering the response JSON through the structured output tool, using status message for an answer or clarification that does not change geometry. Do not restate the final response as text."
-            : "Finish with only the response JSON, using status message for an answer or clarification that does not change geometry."
+        request += "USER REQUEST:\n\(prompt)"
+        for addition in additions { request += "\n\n" + addition }
         guard request.utf8.count <= maximumRequestBytes else {
             throw CodexError.failed("The design request is too long to send. Shorten the message or reference a local source file instead of pasting its contents. No request was sent; the current design is preserved.")
         }
