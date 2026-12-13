@@ -130,7 +130,7 @@ struct FakeCodex {
     func remove() { try? FileManager.default.removeItem(at: directory) }
 
     private static let adapter = #"""
-import os, pathlib, shutil, signal, stat, subprocess, sys, threading, time
+import os, pathlib, shutil, signal, stat, subprocess, sys, threading, time, uuid
 
 pathlib.Path(CONFIG['argumentsPath']).write_text('\n'.join(sys.argv[1:])+'\n')
 write_lock=threading.Lock()
@@ -193,11 +193,46 @@ def public_line(raw):
         if source.get('type')=='agentMessage':
             if source.get('phase') is None and source.get('channel') is not None:source['phase']=source['channel']
             text=source.get('text','').strip()
-            if kind=='item.completed' and (source.get('phase')=='final_answer' or (source.get('phase') is None and text.startswith('{'))):final_seen=True
+            if kind=='item.completed' and (source.get('phase')=='final_answer' or (source.get('phase') is None and text.startswith('{'))):
+                final_seen=True
+                source['text']=deliver(source.get('text',''))
         item(source,kind=='item.completed')
     elif kind in ('turn.failed','error'):
         error_text=value.get('error',{}).get('message') or value.get('message') or 'The task failed.'
         notify('error',{'threadId':thread_id,'turnId':turn_id,'error':{'message':error_text}})
+
+def call_tool(root,name,arguments):
+    identity=str(uuid.uuid4())
+    pending=root/'.lad-tools'/'requests'/(identity+'.pending')
+    pending.write_text(json.dumps({'id':identity,'name':name,'arguments':arguments}))
+    pending.rename(pending.with_suffix('.json'))
+    response=root/'.lad-tools'/'responses'/(identity+'.json')
+    deadline=time.monotonic()+120
+    while not response.exists():
+        if time.monotonic()>deadline:return None
+        time.sleep(0.01)
+    envelope=json.loads(response.read_text())
+    if envelope.get('isError'):return None
+    return json.loads(next(block['text'] for block in envelope['content'] if block['type']=='text'))
+
+# Tests name a ready design by its program. Like a real agent, the fake builds
+# that program with lad_build and delivers the build; a program that does not
+# build is delivered as an artifact LAD never made.
+def deliver(text):
+    try:value=json.loads(text)
+    except (TypeError,ValueError):return text
+    if not isinstance(value,dict) or value.get('status')!='ready':return text
+    model=value.get('model')
+    root=pathlib.Path.cwd()
+    if not isinstance(model,dict) or 'script' not in model or not (root/'.lad-tools'/'requests').is_dir():return text
+    program=root/('fixture-program-%s.py'%uuid.uuid4().hex)
+    program.write_text(model['script'])
+    arguments={'programPath':str(program)}
+    if isinstance(value.get('assetIDs'),list):arguments['assetIDs']=value['assetIDs']
+    built=call_tool(root,'lad_build',arguments)
+    delivery={'artifactID':(built or {}).get('artifactID','unbuilt'),'title':model.get('title',''),
+              'summary':model.get('summary',''),'reorganizePartIDs':model.get('reorganizePartIDs') or []}
+    return json.dumps({'status':'ready','message':value.get('message',''),'model':delivery})
 
 def safe_final():
     output=pathlib.Path.cwd()/'model.json'
@@ -219,7 +254,7 @@ def finish(status='completed',message=None):
             if text is None:text=safe_final()
             if text is None:
                 completion('failed',{'message':'Codex completed without a bounded structured CAD response.'});return
-            item({'id':'final','type':'agentMessage','phase':'final_answer','text':text})
+            item({'id':'final','type':'agentMessage','phase':'final_answer','text':deliver(text)})
             final_seen=True
         completion()
 

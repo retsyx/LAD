@@ -41,7 +41,7 @@ class PartColorMCPToolTests(unittest.TestCase):
         self.assertEqual(set(rgb["properties"]), {"red", "green", "blue", "alpha"})
         for component in rgb["properties"].values():
             self.assertEqual(component, {"type": "number", "minimum": 0, "maximum": 1})
-        for phrase in ("atomic batch", "conflicting overlaps", "color:null", "matching artifact patch", "alpha", "opaque"):
+        for phrase in ("atomic batch", "conflicting overlaps", "color:null", "artifact it delivers", "alpha", "opaque"):
             self.assertIn(phrase, description)
         self.assertIn("without rebuilding geometry", INSTRUCTIONS)
         self.assertIn("one current RGBA value", INSTRUCTIONS)

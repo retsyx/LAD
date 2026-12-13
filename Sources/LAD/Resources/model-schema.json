@@ -4,8 +4,7 @@
   "required": [
     "status",
     "message",
-    "model",
-    "assetIDs"
+    "model"
   ],
   "properties": {
     "status": {
@@ -28,12 +27,6 @@
           "type": "null"
         }
       ]
-    },
-    "assetIDs": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
     }
   },
   "$defs": {
@@ -41,18 +34,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "artifactID",
         "title",
         "summary",
-        "units",
-        "script",
         "reorganizePartIDs"
       ],
       "properties": {
-        "reorganizePartIDs": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "artifactID": {
+          "type": "string"
         },
         "title": {
           "type": "string"
@@ -60,14 +49,11 @@
         "summary": {
           "type": "string"
         },
-        "units": {
-          "type": "string",
-          "enum": [
-            "mm"
-          ]
-        },
-        "script": {
-          "type": "string"
+        "reorganizePartIDs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }

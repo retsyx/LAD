@@ -276,12 +276,33 @@ final class CADAgentTools {
 
     /// External agents commit a named candidate, never arbitrary source paired
     /// with another candidate's geometry. This boundary applies the same final
-    /// replay and reconstruction checks as an internal Codex response.
+    /// replay and reconstruction checks as an internal agent's response.
     func validatedCandidate(artifactID: String) throws
         -> (model: ModelSpec, preview: PreviewMesh, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
+        let candidate = try candidate(artifactID: artifactID)
+        guard let preview = candidate.preview else {
+            throw LADError.message("Build and validate this CAD candidate before committing it.")
+        }
+        return (candidate.model, preview, candidate.colorChanges, candidate.materials)
+    }
+
+    /// The design an internal agent's response delivers: the named build's
+    /// exact program and inputs, with the response's title, summary and part
+    /// reorganization. The preview is nil when the build's display cache was
+    /// evicted; the caller then builds the same program again.
+    func deliveredCandidate(artifactID: String, title: String, summary: String, reorganizePartIDs: [String]?) throws
+        -> (model: ModelSpec, preview: PreviewMesh?, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
+        try candidate(artifactID: artifactID) { model in
+            model.title = title
+            model.summary = summary
+            model.reorganizePartIDs = reorganizePartIDs
+        }
+    }
+
+    private func candidate(artifactID: String, describing describe: (inout ModelSpec) -> Void = { _ in }) throws
+        -> (model: ModelSpec, preview: PreviewMesh?, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
         try checkCancellation()
-        guard let artifact = artifacts[artifactID], let preview = artifact.preview,
-              let nativePath = preview.brepPath, FileManager.default.fileExists(atPath: nativePath) else {
+        guard let artifact = artifacts[artifactID] else {
             throw LADError.message("Build and validate this CAD candidate before committing it.")
         }
         guard artifact.versionID == nil else {
@@ -290,11 +311,22 @@ final class CADAgentTools {
         guard !artifact.print else {
             throw LADError.message("Commit the program's ordinary build, not its 3D printing version. LAD derives the printing version from the same program.")
         }
-        var model = resolvingReconstructionInputs(in: artifact.model)
+        var model = artifact.model
+        describe(&model)
+        // Validate the description first: the disclosure below replaces a
+        // summary too long to share space with it.
+        try ProjectStore.validateModel(model)
+        model = resolvingReconstructionInputs(in: model)
         model = try resolvingFinalDelivery(in: model)
         try ProjectStore.validateModel(model)
         guard constructionMatches(artifact.model, model) else {
-            throw LADError.message("The final CAD program no longer matches its validated geometry. Build it again before committing.")
+            // A reconstruction replays without the inputs lad_build gave it.
+            throw LADError.message(reconstructionPrograms.contains(artifact.model.script)
+                ? "Deliver this reconstruction by the artifactID its lad_mesh tool returned, not a lad_build of its program."
+                : "The final CAD program no longer matches its validated geometry. Build it again before committing.")
+        }
+        let preview = artifact.preview.flatMap { preview in
+            preview.brepPath.map { FileManager.default.fileExists(atPath: $0) } == true ? preview : nil
         }
         // Construction matching permits geometry reuse, but speculative color
         // patches belong to one exact artifact. A later matching candidate must
@@ -325,65 +357,27 @@ final class CADAgentTools {
         return result
     }
 
-    /// Only the chosen construction's speculative color patch crosses the
-    /// successful task boundary. Other candidates and history remain isolated.
-    func partColorChanges(for model: ModelSpec?) -> [CADPartColorChange] {
+    /// Only the delivered artifact's speculative color patch crosses the
+    /// successful task boundary: current's for an answer. Other candidates
+    /// remain isolated.
+    func partColorChanges(on artifactID: String = "current") -> [CADPartColorChange] {
         guard !cancelled else { return [] }
-        guard let model else { return artifacts["current"]?.colorChanges ?? [] }
-        for id in Array(artifactOrder.reversed()) + ["current"] {
-            guard let artifact = artifacts[id], constructionMatches(artifact.model, model) else { continue }
-            guard artifact.versionID != nil else { return artifact.colorChanges }
-            // Choosing a historical construction must also restore the exact
-            // current colors that were reviewed.
-            var changes: [String: CADPartColorChange] = [:]
-            for id in Self.physicalIDs(in: artifact.parts) where artifact.partColors[id] != initialPartColors[id] {
-                changes[id] = CADPartColorChange(partID: id, color: artifact.partColors[id])
-            }
-            for change in artifact.colorChanges { changes[change.partID] = change }
-            return changes.values.sorted { $0.partID < $1.partID }
-        }
-        return []
+        return artifacts[artifactID]?.colorChanges ?? []
     }
 
     /// Material assignments follow the same artifact isolation as colors.
     /// Materials defined for the design accompany any successful response.
-    func partMaterialPatch(for model: ModelSpec?) -> CADPartMaterialPatch {
+    func partMaterialPatch(on artifactID: String = "current") -> CADPartMaterialPatch {
         guard !cancelled else { return CADPartMaterialPatch() }
-        var patch = CADPartMaterialPatch(definitions: definedMaterials)
-        guard let model else {
-            patch.changes = artifacts["current"]?.materialChanges ?? []
-            return patch
-        }
-        for id in Array(artifactOrder.reversed()) + ["current"] {
-            guard let artifact = artifacts[id], constructionMatches(artifact.model, model) else { continue }
-            guard artifact.versionID != nil else {
-                patch.changes = artifact.materialChanges
-                return patch
-            }
-            var changes: [String: CADPartMaterialChange] = [:]
-            for id in Self.physicalIDs(in: artifact.parts) where artifact.partMaterials[id] != initialPartMaterials[id] {
-                changes[id] = CADPartMaterialChange(partID: id, material: artifact.partMaterials[id])
-            }
-            for change in artifact.materialChanges { changes[change.partID] = change }
-            patch.changes = changes.values.sorted { $0.partID < $1.partID }
-            return patch
-        }
-        return patch
+        return CADPartMaterialPatch(changes: artifacts[artifactID]?.materialChanges ?? [], definitions: definedMaterials)
     }
 
     /// The demonstrations a successful response saves, in the order first
-    /// staged: an answer's staged on the current design, a design response's
-    /// staged on the newest artifact matching its final construction that has
-    /// any. Their version is set at commit.
-    func demonstrations(for model: ModelSpec?) -> [ProjectDemonstration] {
-        guard !cancelled else { return [] }
-        guard let model else { return artifacts["current"]?.demonstrations.map(\.demonstration) ?? [] }
-        for id in Array(artifactOrder.reversed()) + ["current"] {
-            guard let artifact = artifacts[id], !artifact.print, constructionMatches(artifact.model, model),
-                  !artifact.demonstrations.isEmpty else { continue }
-            return artifact.demonstrations.map(\.demonstration)
-        }
-        return []
+    /// staged on the artifact it delivers: current for an answer. Their version
+    /// is set at commit.
+    func demonstrations(on artifactID: String = "current") -> [ProjectDemonstration] {
+        guard !cancelled, let artifact = artifacts[artifactID], !artifact.print else { return [] }
+        return artifact.demonstrations.map(\.demonstration)
     }
 
     /// The images a successful response saves, in the order first attached.
@@ -613,7 +607,7 @@ final class CADAgentTools {
             var info = try colorPage(artifact, offset: 0, limit: 100)
             info["staged"] = true
             info["changedPartCount"] = normalized.count
-            info["nextStep"] = "Colors are staged for this artifact only. Use lad_render to review them when needed. A successful final response applies only the current design's patch or the final replacement program's matching artifact patch."
+            info["nextStep"] = "Colors are staged for this artifact only. Use lad_render to review them when needed. A successful final response applies only the patch staged on current or on the artifact it delivers."
             return try result(info)
         case "lad_get_part_materials":
             try allowed(arguments, ["artifactID", "offset", "limit"])
@@ -646,7 +640,7 @@ final class CADAgentTools {
                 info = materialCatalog(for: artifacts[(try string("artifactID", arguments)) ?? "current"])
             }
             info["definedMaterialCount"] = definitions.count
-            info["nextStep"] = "Material definitions and assignments are staged for this task. A successful final response saves the defined materials with this design only, and applies only the current design's assignments or the final replacement program's matching artifact assignments."
+            info["nextStep"] = "Material definitions and assignments are staged for this task. A successful final response saves the defined materials with this design only, and applies only the assignments staged on current or on the artifact it delivers."
             return try result(info)
         case "lad_inspect":
             try allowed(arguments, Set(["artifactID", "kind", "solidIndices", "offset", "limit"]).union(CADAgentInspectFilter.argumentNames))

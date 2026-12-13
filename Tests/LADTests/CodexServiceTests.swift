@@ -185,9 +185,52 @@ final class CodexServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testAReadyResponseDeliversItsNamedBuildWithoutRepeatingTheProgram() async throws {
+        let fixture = try FakeCodex(body: outputBody(try readyResponse(.bracket)))
+        defer { fixture.remove() }
+        let service = CodexService()
+        let result = try await service.generate(prompt: "Create a bracket", current: nil, history: [],
+                                                executable: fixture.executable.path, model: "", onProgress: { _ in })
+        guard case .ready(let delivered) = result else { return XCTFail("Expected the delivered build.") }
+        XCTAssertEqual(delivered.script, ModelSpec.bracket.script, "LAD saves the named build's exact program.")
+        XCTAssertEqual(delivered.title, ModelSpec.bracket.title)
+        XCTAssertNotNil(service.validatedPreview(for: delivered), "The delivered build's geometry is reused.")
+        let schema = try XCTUnwrap(try fixture.turnRequest()["outputSchema"] as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(schema["properties"] as? [String: Any]).keys), ["status", "message", "model"])
+        let definitions = try XCTUnwrap(schema["$defs"] as? [String: Any])
+        let design = try XCTUnwrap(definitions["model"] as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(design["properties"] as? [String: Any]).keys),
+                       ["artifactID", "title", "summary", "reorganizePartIDs"], "The response names a build instead of carrying its program.")
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testAReadyResponseNamingNoBuildOfItsTaskIsRejected() async throws {
+        let response = try jsonText(["status": "ready", "message": "", "model": ["artifactID": "never-built", "title": "Bracket",
+                                                                                 "summary": "A bracket.", "reorganizePartIDs": []]])
+        let fixture = try FakeCodex(responseJSON: response, delay: 0.01)
+        defer { fixture.remove() }
+        let service = CodexService()
+        do {
+            _ = try await service.generate(prompt: "Create a bracket", current: nil, history: [],
+                                           executable: fixture.executable.path, model: "", onProgress: { _ in })
+            XCTFail("A response must deliver a build made in its task.")
+        } catch let error as CodexError {
+            guard case .invalidModel = error else { return XCTFail("Expected an invalid design, received \(error).") }
+        }
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
     func testNativeSTEPDataStaysLocalAndIsCarriedIntoRefinedPrograms() async throws {
         let marker = "NATIVE_STEP_BINARY_MUST_STAY_LOCAL"
-        let step = Data("ISO-10303-21;\n\(marker)\nEND-ISO-10303-21;".utf8)
+        // The refined program is built, so the native STEP must be a real solid.
+        let engine = EngineService()
+        let board = try await engine.buildPreview(ModelSpec(title: "Board", summary: "A board.", units: "mm",
+            script: "result = cq.Solid.makeBox(4, 3, 1)"), python: EngineService.defaultPython, threads: 2)
+        let exported = String(decoding: try await engine.exportSTEP(board, python: EngineService.defaultPython, threads: 2), as: UTF8.self)
+        let header = try XCTUnwrap(exported.range(of: "HEADER;"))
+        let step = Data(exported.replacingCharacters(in: header, with: "HEADER;\n/* \(marker) */").utf8)
         let current = ModelSpec(title: "Native PCB", summary: "Exact imported PCB.", units: "mm", script: "result = imported_model", sourceSTEP: step, sourceName: "pcb.step")
         let refined = ModelSpec(title: "PCB clearance", summary: "A design using actual native geometry.", units: "mm", script: "result = imported_model.translate((10, 0, 0))")
         let fixture = try FakeCodex(body: outputBody(try readyResponse(refined)))

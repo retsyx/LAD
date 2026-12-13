@@ -26,7 +26,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
         let library = try decoded(page["libraryMaterials"])
         XCTAssertTrue(library.contains(custom))
         XCTAssertTrue(library.contains(abs))
-        XCTAssertEqual(tools.partMaterialPatch(for: nil), CADPartMaterialPatch())
+        XCTAssertEqual(tools.partMaterialPatch(), CADPartMaterialPatch())
     }
 
     @MainActor
@@ -42,7 +42,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
         _ = try await set(tools, ["changes": [["partID": "other", "material": NSNull()]]])
         page = try await materials(tools)
         XCTAssertTrue(try item("other", in: page)["material"] is NSNull)
-        let staged = tools.partMaterialPatch(for: nil)
+        let staged = tools.partMaterialPatch()
         XCTAssertEqual(staged.changes, [CADPartMaterialChange(partID: "base", material: oldABS),
                                         CADPartMaterialChange(partID: "lid", material: aluminum),
                                         CADPartMaterialChange(partID: "other", material: nil)])
@@ -59,7 +59,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
         ]
         for arguments in invalid {
             do { _ = try await set(tools, arguments); XCTFail("Invalid material change accepted: \(arguments)") } catch {}
-            XCTAssertEqual(tools.partMaterialPatch(for: nil), staged, "\(arguments)")
+            XCTAssertEqual(tools.partMaterialPatch(), staged, "\(arguments)")
         }
     }
 
@@ -79,7 +79,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
         let wood = PartMaterial(name: "Oak", density: 0.75)
         _ = try await set(tools, ["artifactID": "unknown", "materials": [["name": "Oak", "density": 0.75],
                                                                          ["name": "Tough resin", "density": 1.18]]])
-        let patch = tools.partMaterialPatch(for: nil)
+        let patch = tools.partMaterialPatch()
         XCTAssertEqual(patch.definitions, [glass, wood])
         XCTAssertEqual(patch.changes, [CADPartMaterialChange(partID: "lid", material: glass)])
 
@@ -89,9 +89,9 @@ final class CADAgentPartMaterialTests: XCTestCase {
                                           ["name": "Glass", "density": 2.5, "color": "green"]] {
             do { _ = try await set(tools, ["materials": [definition]]); XCTFail("Accepted \(definition)") } catch {}
         }
-        XCTAssertEqual(tools.partMaterialPatch(for: nil), patch)
+        XCTAssertEqual(tools.partMaterialPatch(), patch)
         tools.cancel()
-        XCTAssertEqual(tools.partMaterialPatch(for: nil), CADPartMaterialPatch(), "Cancellation discards staged materials")
+        XCTAssertEqual(tools.partMaterialPatch(), CADPartMaterialPatch(), "Cancellation discards staged materials")
     }
 
     @MainActor

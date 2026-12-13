@@ -51,9 +51,9 @@ INSTRUCTIONS = (
     "If you decide completion is not achievable and keeping useful interim results is appropriate, explicitly call lad_mesh_set_delivery for that exact committed revision with mode=intermediate, a reason and unresolved items. No user approval is required for that decision. "
     "LAD then permits that exact intermediate program and saves a clear limitation disclosure; this choice does not authorize another recipe or verified STEP export. Otherwise continue editing or return message/unsupported while preserving the current design. "
     "Use lad_mesh_export_step with the exact committed revision and accepted comparison for checked STEP readback. "
-    "Render successful preview artifactIDs and use their complete self-contained programPath for final CAD; never import generated geometry. "
+    "Render successful preview artifactIDs and deliver a reconstruction by its artifactID; never import generated geometry. "
     "Use lad_get_part_colors for effective sRGB colors with alpha opacity and stable part IDs, and lad_set_part_colors to stage color assignments or null resets without rebuilding geometry. "
-    "Colors on candidate artifacts remain speculative; only the current patch or the final program's matching artifact patch is committed on success. "
+    "Colors on candidate artifacts remain speculative; only the patch on current or on the delivered artifact is committed on success. "
     "Part colors have one current RGBA value; the last successful color assignment applies. Alpha defaults to 1 (opaque); "
     "a part with lower alpha renders translucent in the shaded and edges displays. CadQuery Assembly color=cq.Color(r,g,b,a) seeds colors for new parts. "
     "Use lad_get_part_materials for assigned part materials, design materials and LAD's material library, and lad_set_part_materials to define design-only materials and stage assignments or null unassignments by name. "
@@ -76,7 +76,7 @@ INSTRUCTIONS = (
     "Hardware for drawings and datasheets of off-the-shelf fasteners and fittings, Components for other purchased parts, Materials for material datasheets and finishes, "
     "Manufacturing for process details, Memory for your memories of the design. "
     "Inputs and outputs are file references, never inline complete source files. Screenshots/render tools return actual PNG image content. "
-    "For geometry changes, inspect and repair as many times as needed, then return the final complete program and its required assetIDs in the response schema."
+    "For geometry changes, inspect and repair as many times as needed, then deliver the final build's artifactID in the response schema."
 )
 
 

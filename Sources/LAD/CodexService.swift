@@ -291,50 +291,36 @@ final class CodexService {
                         throw CodexError.invalidModel("A conversational response must include a message of at most 1 MB.")
                     }
                     if response.status == "message" {
-                        partColorChanges = bridge.tools.partColorChanges(for: nil)
-                        partMaterialPatch = bridge.tools.partMaterialPatch(for: nil)
-                        demonstrations = bridge.tools.demonstrations(for: nil)
+                        partColorChanges = bridge.tools.partColorChanges()
+                        partMaterialPatch = bridge.tools.partMaterialPatch()
+                        demonstrations = bridge.tools.demonstrations()
                         responseImages = bridge.tools.responseImages()
                         responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
                     }
                     return .response(message)
                 }
-                guard var specification = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
-                if specification.reorganizePartIDs?.isEmpty == true { specification.reorganizePartIDs = nil }
-                if let ids = specification.reorganizePartIDs {
+                guard let delivery = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
+                let reorganizePartIDs = delivery.reorganizePartIDs?.isEmpty == true ? nil : delivery.reorganizePartIDs
+                if let ids = reorganizePartIDs {
                     guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
                         throw CodexError.invalidModel("The requested parts layout changes are invalid.")
                     }
                 }
-                specification.sourceSTEP = current?.sourceSTEP
-                specification.sourceName = current?.sourceName
-                let assets = try bridge.tools.resolveAssets(ids: response.assetIDs ?? current?.inputAssets?.map(\.id) ?? [])
-                specification.inputAssets = assets.isEmpty ? nil : assets
-                specification = bridge.tools.resolvingReconstructionInputs(in: specification)
-                guard specification.units == "mm" else {
-                    throw CodexError.invalidModel("The response uses unsupported units.")
-                }
-                guard !specification.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      specification.script.utf8.count <= 200_000 else {
-                    throw CodexError.invalidModel("The response must include a CAD program of at most 200,000 UTF-8 bytes.")
-                }
+                // The response names the build it delivers; LAD saves that
+                // build's exact program and inputs, which the agent need not repeat.
+                let candidate = try bridge.tools.deliveredCandidate(artifactID: delivery.artifactID, title: delivery.title,
+                                                                    summary: delivery.summary, reorganizePartIDs: reorganizePartIDs)
+                let specification = candidate.model
                 if attachments.contains(where: { !$0.isImage }), let current,
                    specification.script == current.script {
                     throw CodexError.unsupported("Source file references were provided, but the existing design was returned without importing their geometry. The current design has been preserved. Try describing the features you want translated, or request an approximation explicitly.")
                 }
-                // Construction reuse skips the worker. Validate the complete final
-                // metadata here so every accepted revision can be saved.
-                try ProjectStore.validateModel(specification)
-                // Retain any explicit intermediate classification and complete
-                // limitation in the saved design, including native preview reuse.
-                specification = try bridge.tools.resolvingFinalDelivery(in: specification)
-                try ProjectStore.validateModel(specification)
                 validatedModel = specification
-                validatedMesh = bridge.tools.validatedPreview(for: specification)
+                validatedMesh = candidate.preview
                 validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
-                partColorChanges = bridge.tools.partColorChanges(for: specification)
-                partMaterialPatch = bridge.tools.partMaterialPatch(for: specification)
-                demonstrations = bridge.tools.demonstrations(for: specification)
+                partColorChanges = candidate.colorChanges
+                partMaterialPatch = candidate.materials
+                demonstrations = bridge.tools.demonstrations(on: delivery.artifactID)
                 responseImages = bridge.tools.responseImages()
                 responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
                 return .ready(specification)
@@ -667,18 +653,24 @@ final class CodexService {
 }
 
 private struct CodexProjectResponse: Decodable {
+    /// A ready response's design: the build it delivers and how to describe it.
+    struct Delivery: Decodable {
+        let artifactID: String
+        let title: String
+        let summary: String
+        let reorganizePartIDs: [String]?
+    }
+
     let status: String
     let message: String
-    let model: ModelSpec?
-    let assetIDs: [String]?
+    let model: Delivery?
 
-    private enum CodingKeys: String, CodingKey { case status, message, model, assetIDs }
+    private enum CodingKeys: String, CodingKey { case status, message, model }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         status = try values.decode(String.self, forKey: .status)
         message = try values.decode(String.self, forKey: .message)
-        model = try values.decode(ModelSpec?.self, forKey: .model)
-        assetIDs = try values.decodeIfPresent([String].self, forKey: .assetIDs)
+        model = try values.decode(Delivery?.self, forKey: .model)
     }
 }

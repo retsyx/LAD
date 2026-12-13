@@ -31,7 +31,7 @@ final class CADAgentPartColorTests: XCTestCase {
         let second = try await colors(tools, arguments: ["offset": 1, "limit": 1])
         XCTAssertEqual((second["items"] as? [[String: Any]])?.first?["partID"] as? String, "base")
         XCTAssertEqual(second["hasMore"] as? Bool, true)
-        XCTAssertTrue(tools.partColorChanges(for: nil).isEmpty)
+        XCTAssertTrue(tools.partColorChanges().isEmpty)
     }
 
     @MainActor
@@ -43,17 +43,17 @@ final class CADAgentPartColorTests: XCTestCase {
         var page = try await colors(tools)
         XCTAssertEqual(try color("base", in: page), red)
         XCTAssertEqual(try color("lid", in: page), red)
-        XCTAssertEqual(tools.partColorChanges(for: nil).map(\.partID), ["base", "lid"])
+        XCTAssertEqual(tools.partColorChanges().map(\.partID), ["base", "lid"])
         _ = try await set(tools, changes: [assignment("base", nil)])
         page = try await colors(tools)
         XCTAssertEqual(try color("base", in: page), PartColorState.defaultFinish,
                        "Null selects the neutral finish regardless of the part's earlier supplied color.")
-        let before = tools.partColorChanges(for: nil)
+        let before = tools.partColorChanges()
         for batch in [[assignment("other", green), assignment("missing", red)],
                       [assignment("case", red), assignment("base", blue)]] {
             do { _ = try await set(tools, changes: batch); XCTFail("An invalid batch must not be partially applied.") }
             catch {}
-            XCTAssertEqual(tools.partColorChanges(for: nil), before)
+            XCTAssertEqual(tools.partColorChanges(), before)
         }
         let currentColors = try await colors(tools)
         XCTAssertEqual(try color("other", in: currentColors), PartColorState.defaultFinish)
@@ -75,7 +75,7 @@ final class CADAgentPartColorTests: XCTestCase {
         page = try await colors(tools)
         XCTAssertEqual(try color("base", in: page), translucentRed)
         XCTAssertEqual(try color("lid", in: page), translucentRed)
-        XCTAssertEqual(tools.partColorChanges(for: nil), [CADPartColorChange(partID: "base", color: translucentRed),
+        XCTAssertEqual(tools.partColorChanges(), [CADPartColorChange(partID: "base", color: translucentRed),
                                                           CADPartColorChange(partID: "lid", color: translucentRed)])
         _ = try await set(tools, changes: [assignment("base", blue), assignment("lid", nil)])
         page = try await colors(tools)
@@ -103,7 +103,7 @@ final class CADAgentPartColorTests: XCTestCase {
         let page = try await colors(tools)
         XCTAssertEqual(try color("case", in: page), red)
         XCTAssertEqual(try color("lid", in: page), blue)
-        let patch = tools.partColorChanges(for: nil)
+        let patch = tools.partColorChanges()
         XCTAssertEqual(patch, [CADPartColorChange(partID: "case", color: red), CADPartColorChange(partID: "lid", color: blue)])
         let committed = try PartColorState.applyingPhysical(changes: patch, to: [:], in: nodes)
         XCTAssertEqual(committed, ["case": red, "lid": blue],
@@ -133,22 +133,21 @@ final class CADAgentPartColorTests: XCTestCase {
             do { _ = try await tools.handle(name: "lad_set_part_colors", arguments: arguments); XCTFail("Invalid colors accepted: \(arguments)") }
             catch {}
         }
-        XCTAssertTrue(tools.partColorChanges(for: nil).isEmpty)
+        XCTAssertTrue(tools.partColorChanges().isEmpty)
         for arguments in [["offset": -1], ["limit": 501], ["limit": true]] as [[String: Any]] {
             do { _ = try await colors(tools, arguments: arguments); XCTFail("Invalid pagination accepted.") }
             catch {}
         }
         _ = try await set(tools, changes: [assignment("base", red)])
-        XCTAssertFalse(tools.partColorChanges(for: nil).isEmpty)
+        XCTAssertFalse(tools.partColorChanges().isEmpty)
         tools.cancel()
-        XCTAssertTrue(tools.partColorChanges(for: nil).isEmpty)
-        XCTAssertTrue(tools.partColorChanges(for: fixture.model).isEmpty)
+        XCTAssertTrue(tools.partColorChanges().isEmpty)
         do { _ = try await colors(tools); XCTFail("Canceled tools must not return colors.") }
         catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
     }
 
     @MainActor
-    func testCandidateInheritsCurrentPatchByStableIDAndOnlyMatchingArtifactIsHandedOff() async throws {
+    func testCandidateInheritsCurrentPatchByStableIDAndOnlyTheDeliveredArtifactsPatchIsHandedOff() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let tools = try fixture.tools()
@@ -160,17 +159,22 @@ final class CADAgentPartColorTests: XCTestCase {
         _ = try await set(tools, artifactID: id, changes: [assignment("other", green)])
         let currentColors = try await colors(tools)
         XCTAssertEqual(try color("other", in: currentColors), PartColorState.defaultFinish)
-        XCTAssertEqual(tools.partColorChanges(for: nil), [CADPartColorChange(partID: "base", color: red)])
-        XCTAssertEqual(tools.partColorChanges(for: fixture.model).map(\.partID), ["base", "other"])
-        var unrelated = fixture.model; unrelated.script += "\n# Unrelated construction"
-        XCTAssertTrue(tools.partColorChanges(for: unrelated).isEmpty)
+        XCTAssertEqual(tools.partColorChanges(), [CADPartColorChange(partID: "base", color: red)])
+        XCTAssertEqual(tools.partColorChanges(on: id).map(\.partID), ["base", "other"])
+        let delivered = try tools.deliveredCandidate(artifactID: id, title: "Box", summary: "A box.", reorganizePartIDs: nil)
+        XCTAssertEqual(delivered.colorChanges.map(\.partID), ["base", "other"])
+        let rebuilt = try content(try await tools.handle(name: "lad_build", arguments: ["programPath": "program.py"]))
+        let other = try XCTUnwrap(rebuilt["artifactID"] as? String)
+        XCTAssertNotEqual(other, id)
+        XCTAssertEqual(tools.partColorChanges(on: other), [CADPartColorChange(partID: "base", color: red)],
+                       "Another build of the same program keeps only what was staged on it.")
         let inspected = try content(try await tools.handle(name: "lad_inspect", arguments: ["artifactID": id, "kind": "parts"]))
         XCTAssertEqual(try color("base", in: inspected), red)
         XCTAssertNil(try item("base", in: inspected)["colorSource"])
     }
 
     @MainActor
-    func testHistoricalReplayUsesSavedCurrentColorsAndRequiresMatchingFinalConstruction() async throws {
+    func testHistoricalReplayShowsSavedColorsAndCannotBeDelivered() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let revision = ProjectRevision(model: fixture.model, partLayout: PartLayout(nodes: fixture.parts),
@@ -183,12 +187,10 @@ final class CADAgentPartColorTests: XCTestCase {
         let currentColors = try await colors(tools)
         XCTAssertEqual(try color("lid", in: historicalColors), green)
         XCTAssertEqual(try color("lid", in: currentColors), red)
-        XCTAssertEqual(tools.partColorChanges(for: fixture.model), [CADPartColorChange(partID: "base", color: blue),
-            CADPartColorChange(partID: "lid", color: green)], "The final replay must match the saved current RGB values.")
         _ = try await set(tools, artifactID: id, changes: [assignment("other", blue)])
-        XCTAssertTrue(tools.partColorChanges(for: nil).isEmpty)
-        XCTAssertEqual(tools.partColorChanges(for: fixture.model), [CADPartColorChange(partID: "base", color: blue),
-            CADPartColorChange(partID: "lid", color: green), CADPartColorChange(partID: "other", color: blue)])
+        XCTAssertTrue(tools.partColorChanges().isEmpty)
+        XCTAssertThrowsError(try tools.deliveredCandidate(artifactID: id, title: "Box", summary: "A box.", reorganizePartIDs: nil),
+                             "A design is delivered from a build with its current inputs, not a historical replay.")
     }
 
     @MainActor

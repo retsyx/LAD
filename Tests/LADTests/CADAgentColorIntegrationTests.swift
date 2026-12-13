@@ -36,7 +36,7 @@ final class CADAgentColorIntegrationTests: XCTestCase {
         _ = try await tools.handle(name: "lad_set_part_colors", arguments: ["artifactID": id, "changes": [
             ["partID": "red", "color": ["red": blue.red, "green": blue.green, "blue": blue.blue]]
         ]])
-        let patch = tools.partColorChanges(for: model)
+        let patch = tools.partColorChanges(on: id)
         XCTAssertEqual(patch, [CADPartColorChange(partID: "red", color: blue)])
         let captured = try content(try await tools.handle(name: "lad_render", arguments: [
             "artifactID": id, "view": "top", "display": "shaded", "width": 320, "height": 256]))

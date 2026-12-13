@@ -35,6 +35,38 @@ final class CADAgentToolsTests: XCTestCase {
     }
 
     @MainActor
+    func testADeliveredBuildKeepsItsProgramAndInputsWithTheResponsesDescription() throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let native = root.appendingPathComponent("model.brep")
+        try Data("DBRep_DrawableShape\n".utf8).write(to: native)
+        let input = CADInputAsset(id: "input", name: "input.obj", format: "obj", data: Data("source".utf8))
+        let model = ModelSpec(title: "Current", summary: "Current shape", units: "mm", script: "result=imported_assets['input']", inputAssets: [input])
+        let preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0,0,0,1,1,1], volume: 1,
+                                  area: 6, solids: 1, faces: 6, buildSeconds: 0, threads: 1,
+                                  stepPath: root.appendingPathComponent("model.step").path, brepPath: native.path)
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: model,
+                                      currentPreview: preview, engine: EngineService())
+        let delivered = try tools.deliveredCandidate(artifactID: "current", title: "Renamed", summary: "New prose",
+                                                     reorganizePartIDs: ["lid"])
+        XCTAssertEqual(delivered.model.script, model.script)
+        XCTAssertEqual(delivered.model.inputAssets, [input])
+        XCTAssertEqual(delivered.model.title, "Renamed")
+        XCTAssertEqual(delivered.model.summary, "New prose")
+        XCTAssertEqual(delivered.model.reorganizePartIDs, ["lid"])
+        XCTAssertEqual(delivered.preview?.brepPath, native.path)
+        XCTAssertThrowsError(try tools.deliveredCandidate(artifactID: "never-built", title: "Renamed", summary: "New prose",
+                                                          reorganizePartIDs: nil))
+        XCTAssertThrowsError(try tools.deliveredCandidate(artifactID: "current", title: "", summary: "New prose",
+                                                          reorganizePartIDs: nil), "The response's description is validated.")
+        try FileManager.default.removeItem(at: native)
+        let evicted = try tools.deliveredCandidate(artifactID: "current", title: "Renamed", summary: "New prose",
+                                                   reorganizePartIDs: nil)
+        XCTAssertNil(evicted.preview, "The caller builds a delivered program again when its display cache was evicted.")
+        XCTAssertEqual(evicted.model.script, model.script)
+    }
+
+    @MainActor
     func testToolArgumentsFailBeforeRuntimeAndFinalReuseRequiresMatchingConstruction() async throws {
         let root = temporary()
         defer { try? FileManager.default.removeItem(at: root) }

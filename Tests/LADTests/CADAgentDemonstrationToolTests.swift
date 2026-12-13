@@ -44,7 +44,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertEqual(metadata["path"] as? String, result.image?.path)
 
         // The staged demonstration is saved fully resolved.
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         XCTAssertEqual(staged.title, "How the lid slides")
         let lid = try XCTUnwrap(staged.steps[0].highlight?.first)
         XCTAssertEqual(lid.label, "Lid")
@@ -75,7 +75,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
             ["showOnly": ["base"]]
         ] as [[String: Any]]])
         XCTAssertEqual(result.metadata["scriptedAspects"] as? [String], ["camera", "pose", "explode", "visibility"])
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         func fitted(_ bounds: [Double], view: String = "isometric", camera: CADAgentCamera = CADAgentCamera()) throws
             -> ProjectDemonstrationCamera {
             ProjectDemonstrationCamera(try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig)
@@ -154,16 +154,16 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
             do { _ = try await tools.handle(name: "lad_demonstrate", arguments: arguments); XCTFail("Accepted \(arguments)") }
             catch {}
         }
-        XCTAssertNil(tools.demonstrations(for: nil).first, "Nothing invalid is staged.")
+        XCTAssertNil(tools.demonstrations().first, "Nothing invalid is staged.")
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("renders").path))
 
         _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "First", "steps": [["caption": "One."]]])
         _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Second", "steps": [["caption": "Two."]]])
-        XCTAssertEqual(tools.demonstrations(for: nil).map(\.title), ["Second"], "A new call replaces the staged demonstration.")
+        XCTAssertEqual(tools.demonstrations().map(\.title), ["Second"], "A new call replaces the staged demonstration.")
         let cleared = try await tools.handle(name: "lad_demonstrate", arguments: ["steps": [] as [Any]])
         XCTAssertEqual(cleared.metadata["removed"] as? Bool, true)
         XCTAssertNil(cleared.image)
-        XCTAssertEqual(tools.demonstrations(for: nil), [])
+        XCTAssertEqual(tools.demonstrations(), [])
     }
 
     @MainActor
@@ -192,9 +192,9 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
 
         _ = try await stage("base", "The base, ghosted", [["ghost": ["base"]]])
         _ = try await stage(nil, "The lid again")
-        XCTAssertEqual(tools.demonstrations(for: nil).map(\.title), ["The lid again", "The base, ghosted", "How it slides"],
+        XCTAssertEqual(tools.demonstrations().map(\.title), ["The lid again", "The base, ghosted", "How it slides"],
                        "The same id, or none again, replaces a demonstration in its place.")
-        XCTAssertEqual(tools.demonstrations(for: nil).map(\.id), [nil, "base", "slide"])
+        XCTAssertEqual(tools.demonstrations().map(\.id), [nil, "base", "slide"])
 
         // lad_render shows a step of the demonstration its id names.
         for (step, slide) in [(0, 3.0), (1, 0.0)] {
@@ -212,16 +212,16 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         }
 
         // Titles differ within a response, at most five fit, and a flawed call changes nothing.
-        let staged = tools.demonstrations(for: nil)
+        let staged = tools.demonstrations()
         await rejects("other", " the LID again ", expecting: "already has this title")
         await rejects("base", "The base, ghosted", steps: [["hide": ["gone"]]], expecting: "‘gone’ in hide")
         await rejects("not an id", "Unnamed", expecting: "letters, digits")
-        XCTAssertEqual(tools.demonstrations(for: nil), staged, "A rejected call keeps every staged demonstration.")
+        XCTAssertEqual(tools.demonstrations(), staged, "A rejected call keeps every staged demonstration.")
         _ = try await stage("four", "Four")
         _ = try await stage("five", "Five")
         await rejects("six", "Six", expecting: "at most 5 demonstrations")
         _ = try await stage("five", "Five again")
-        XCTAssertEqual(tools.demonstrations(for: nil).count, ProjectDemonstration.maximumPerResponse, "A full list still replaces.")
+        XCTAssertEqual(tools.demonstrations().count, ProjectDemonstration.maximumPerResponse, "A full list still replaces.")
 
         // An empty steps list removes the one with that id; a later one goes last.
         let removed = try await tools.handle(name: "lad_demonstrate", arguments: ["id": "base", "steps": [] as [Any]]).metadata
@@ -230,7 +230,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let absent = try await tools.handle(name: "lad_demonstrate", arguments: ["id": "base", "steps": [] as [Any]]).metadata
         XCTAssertEqual(absent["removed"] as? Bool, false)
         _ = try await stage("base", "The base")
-        XCTAssertEqual(tools.demonstrations(for: nil).map(\.id), [nil, "slide", "four", "five", "base"])
+        XCTAssertEqual(tools.demonstrations().map(\.id), [nil, "slide", "four", "five", "base"])
     }
 
     @MainActor
@@ -240,7 +240,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let tools = try fixture.tools()
         let accepted: [[String: Any]] = [["jointPositions": ["slide": -4], "caption": "Back."], ["jointPositions": ["slide": 0.5]]]
         _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Staged", "steps": accepted])
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         let renders = fixture.directory.appendingPathComponent("renders").path
         let sheets = try FileManager.default.contentsOfDirectory(atPath: renders)
         let swing = "The position of Swing is outside its motion limits."
@@ -277,7 +277,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
                 XCTAssertTrue(error.localizedDescription.contains(expected), "\(steps): \(error.localizedDescription)")
             }
         }
-        XCTAssertEqual(tools.demonstrations(for: nil).first, staged, "A rejected call keeps the staged demonstration.")
+        XCTAssertEqual(tools.demonstrations().first, staged, "A rejected call keeps the staged demonstration.")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: renders), sheets, "A rejected call draws nothing.")
 
         // Cuts never pass through the poses between.
@@ -305,15 +305,15 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertNotEqual(candidate, "current")
         _ = try await tools.handle(name: "lad_demonstrate", arguments: ["artifactID": candidate, "title": "On the candidate",
                                                                         "steps": [["ghost": ["lid"]]]])
-        XCTAssertEqual(tools.demonstrations(for: nil).first?.title, "On the current design", "An answer takes the one staged on current.")
-        XCTAssertEqual(tools.demonstrations(for: fixture.model).first?.title, "On the candidate",
-                       "A design response takes the newest one staged on an artifact matching its program.")
-        var other = fixture.model
-        other.script = "result = cq.Workplane().box(9, 9, 9)"
-        XCTAssertNil(tools.demonstrations(for: other).first)
+        XCTAssertEqual(tools.demonstrations().first?.title, "On the current design", "An answer takes the one staged on current.")
+        XCTAssertEqual(tools.demonstrations(on: candidate).first?.title, "On the candidate",
+                       "A design response takes the one staged on the artifact it delivers.")
+        let rebuilt = try await tools.handle(name: "lad_build", arguments: ["programPath": "candidate.py"])
+        let other = try XCTUnwrap(rebuilt.metadata["artifactID"] as? String)
+        XCTAssertNil(tools.demonstrations(on: other).first, "Another build of the same program has none of its own.")
         tools.cancel()
-        XCTAssertNil(tools.demonstrations(for: nil).first, "A canceled task saves nothing.")
-        XCTAssertNil(tools.demonstrations(for: fixture.model).first)
+        XCTAssertNil(tools.demonstrations().first, "A canceled task saves nothing.")
+        XCTAssertNil(tools.demonstrations(on: candidate).first)
     }
 
     func testOnlyLADsOwnAgentCanDemonstrate() throws {
@@ -346,7 +346,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let steps = try XCTUnwrap(result.metadata["steps"] as? [[String: Any]])
         XCTAssertEqual(steps[0]["applied"] as? [String], ["explode"])
         XCTAssertEqual(steps.map { $0["transition"] as? Double }, [1, 1])
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         XCTAssertEqual(staged.steps.map(\.explodeOffsets), [["lid": [0, 0, 4]], [:]])
         XCTAssertNil(staged.steps[0].jointPositions, "An explode leaves the pose alone.")
 
@@ -393,7 +393,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertEqual(reported["between"] as? [String], ["vertex:0:0", "vertex:1:0"])
         XCTAssertEqual(reported["shows"] as? String, "Gap 2 mm")
         XCTAssertNil(steps[2]["dimensions"])
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         let dimension = try XCTUnwrap(staged.steps[0].dimensions?.first)
         XCTAssertEqual(dimension.from.point, [-1, -2, 1])
         XCTAssertEqual(dimension.to.point, [1, -2, 1])
@@ -466,7 +466,7 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let values = try steps.map { try XCTUnwrap(($0["dimensions"] as? [[String: Any]])?.first?["value"] as? Double) }
         XCTAssertEqual(values[0], 5, accuracy: 1e-6)
         XCTAssertEqual(values[1], 9, accuracy: 1e-6, "Each step's dimension is measured at the pose it shows.")
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         let moved = try XCTUnwrap(staged.steps[1].dimensions?.first)
         XCTAssertEqual(moved.to.part?.partID, "slider")
         XCTAssertEqual(moved.to.point[0], 15, accuracy: 1e-6, "Closest points stay on their part, in its built coordinates.")
@@ -518,7 +518,7 @@ final class CADAgentDemonstrationRenderTests: XCTestCase {
             ["highlight": [["parts": ["lid"]]], "caption": "The lid."],
             ["camera": ["view": "front"], "jointPositions": ["slide": 3], "ghost": ["base"], "transition": 2]
         ] as [[String: Any]]])
-        let staged = try XCTUnwrap(tools.demonstrations(for: nil).first)
+        let staged = try XCTUnwrap(tools.demonstrations().first)
         let arrived = try await tools.handle(name: "lad_render", arguments: ["demonstration": ["step": 1], "width": 320, "height": 256])
         let report = try XCTUnwrap(arrived.metadata["demonstration"] as? [String: Any])
         XCTAssertEqual(report["step"] as? Int, 1)
@@ -757,7 +757,7 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
     enum Rejected: String { case none, afterStaging, only }
 
     /// Runs one agent turn that stages a demonstration on the design it
-    /// answers about, or on a rebuilt candidate it returns.
+    /// answers about, or on a rebuilt candidate it delivers.
     @MainActor
     private func respond(status: String, rejected: Rejected = .none, several: Bool = false) async throws
         -> (AppState, UUID, DemonstrationToolFixture) {
@@ -796,8 +796,8 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
             assert value.get('isError') and 'steps[1]' in value['content'][0]['text'], value
         model=None
         if config['status']=='ready':
-            model={'title':'Slider','summary':'Unchanged slider.','units':'mm','script':config['script'],'reorganizePartIDs':[]}
-        pathlib.Path('model.json').write_text(json.dumps({'status':config['status'],'message':'Shown.','model':model,'assetIDs':[]}))
+            model={'artifactID':artifact,'title':'Slider','summary':'Unchanged slider.','reorganizePartIDs':[]}
+        pathlib.Path('model.json').write_text(json.dumps({'status':config['status'],'message':'Shown.','model':model}))
         PY
         """)
         let oldCodex = UserDefaults.standard.object(forKey: "codexPath")

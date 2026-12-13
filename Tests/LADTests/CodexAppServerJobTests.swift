@@ -334,8 +334,7 @@ final class CodexAppServerJobTests: XCTestCase {
 
     @MainActor
     func testServiceSteeringStagesPortableSourceReferencesWithoutInliningTheirContents() async throws {
-        let response: [String: Any] = ["status": "ready", "message": "Created the design.", "model": [
-            "title": ModelSpec.bracket.title, "summary": ModelSpec.bracket.summary, "units": "mm", "script": ModelSpec.bracket.script]]
+        let response: [String: Any] = ["status": "message", "message": "Noted the reference.", "model": NSNull()]
         let responseText = String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self)
         let encodedLiteral = String(decoding: try JSONSerialization.data(withJSONObject: responseText, options: .fragmentsAllowed), as: UTF8.self)
         let fixture = try AppServerFixture(onSteer: """
@@ -368,7 +367,7 @@ final class CodexAppServerJobTests: XCTestCase {
         let accepted = try await service.steer(prompt: "Use this reference", attachments: [source])
         XCTAssertEqual(accepted, "turn-1")
         let model = try await task.value
-        XCTAssertEqual(model, .ready(.bracket))
+        XCTAssertEqual(model, .response("Noted the reference."))
         let input = try String(contentsOf: fixture.directory.appendingPathComponent("steer-input.txt"), encoding: .utf8)
         XCTAssertTrue(input.contains("Use this reference"))
         XCTAssertTrue(input.contains(source.path))

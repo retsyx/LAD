@@ -213,7 +213,11 @@ final class CADAgentAttachImageToolTests: XCTestCase {
     func testARepairedDesignKeepsTheImagesItsFirstAttemptAttached() async throws {
         let picture = try image(red: 75)
         let fixture = try AgentImageTurnFixture(status: "ready", image: picture,
-                                                firstScript: "raise ValueError('The lid fillet is larger than the lid.')\n")
+                                                firstScript: """
+            result = cq.Workplane('XY').box(10, 10, 10)
+            if lad.print:
+                result = result.union(cq.Workplane('XY').box(1, 1, 1).translate((20, 0, 0)))
+            """)
         defer { fixture.remove() }
         let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
         UserDefaults.standard.set(fixture.codex.executable.path, forKey: "codexPath")
@@ -292,8 +296,9 @@ private struct AttachImageFixture {
 }
 
 /// An agent turn that attaches one workspace image, then answers with `status`
-/// or fails. With `firstScript`, that first design fails its final build and
-/// the repair turn that follows answers with the bracket, attaching nothing.
+/// or fails. With `firstScript`, that first design builds but fails LAD's
+/// final checks, and the repair turn that follows answers with the bracket,
+/// attaching nothing.
 private struct AgentImageTurnFixture {
     let directory: URL
     let codex: FakeCodex
