@@ -169,8 +169,12 @@ final class CADAgentLibraryToolTests: XCTestCase {
                                                executable: fixture.executable.path, model: "", onProgress: { _ in },
                                                library: live.connection)
         let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(request.contains("DESIGN LIBRARY: 1 document and 1 folder."), request)
+        XCTAssertTrue(request.contains("DESIGN LIBRARY: 1 document and 1 folder.\n\n"), request)
         XCTAssertFalse(request.contains("Motor.pdf"), "The request names no library contents.")
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("The request states how many documents the library holds."))
+        XCTAssertFalse(request.contains("lad_library"),
+                       "How to use the library is in the design instructions, not repeated with every request.")
 
         let empty = try FakeCodex(responseJSON: response, delay: 0)
         defer { empty.remove() }

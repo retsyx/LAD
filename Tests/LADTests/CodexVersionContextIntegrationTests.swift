@@ -48,8 +48,11 @@ final class CodexVersionContextIntegrationTests: XCTestCase {
                        historicalAsset.base64EncodedString(), historicalSTEP.base64EncodedString()] {
             XCTAssertFalse(request.contains(marker), "The initial prompt must contain references rather than historical source or bytes.")
         }
-        XCTAssertTrue(request.contains("lad_versions"))
-        XCTAssertTrue(request.contains("lad_version"))
+        XCTAssertTrue(request.contains("VERSION HISTORY: \(revisions.count) saved versions. The selected design version ID is \(selected.id.uuidString).\n\n"))
+        let instructions = try XCTUnwrap(try harness.codex.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("use lad_versions to discover saved history"))
+        XCTAssertFalse(request.contains("lad_version"),
+                       "How to look up versions is in the design instructions, not repeated with every request.")
         let completed = capture.events.filter { $0.category == "tool" && $0.status == "completed" }
         XCTAssertEqual(completed.map(\.title), ["lad_versions", "lad_version"])
         XCTAssertTrue(completed.last?.input?.contains("v3") == true)

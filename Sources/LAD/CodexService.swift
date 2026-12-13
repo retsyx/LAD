@@ -469,14 +469,14 @@ final class CodexService {
         if resuming { request += "CONTINUING THIS DESIGN'S CONVERSATION\n\n" }
         request += "DESIGN CONTEXT\n"
         request += "TASK WORKSPACE: \(workspace.path)\nLAD PYTHON RUNTIME: \(python)\n\n"
-        request += "VERSION HISTORY: \(versions.versions.count) saved versions are available through lad_versions and lad_version."
+        let count = versions.versions.count
+        request += "VERSION HISTORY: " + (count == 1 ? "1 saved version." : "\(count) saved versions.")
         if let id = versions.selectedRevisionID { request += " The selected design version ID is \(id.uuidString)." }
-        request += " These tools read a snapshot of this design's history for this task. Use them when the user refers to an older version, vN history position, or custom version name. Lookup leaves the current design and viewport unchanged and returns local program/input file references, never embedded source.\n\n"
+        request += "\n\n"
         if let library {
             let documents = library.documents == 1 ? "1 document" : "\(library.documents) documents"
             let folders = library.folders == 1 ? "1 folder" : "\(library.folders) folders"
-            request += "DESIGN LIBRARY: " + (library.documents + library.folders == 0 ? "empty." : "\(documents) and \(folders).")
-            request += " The library keeps long-term documents with this design. lad_library lists it one folder level at a time and copies a document into the task workspace for reading; use it as LAD's instructions describe.\n\n"
+            request += "DESIGN LIBRARY: " + (library.documents + library.folders == 0 ? "empty." : "\(documents) and \(folders).") + "\n\n"
         }
         if let current, let modelPath = files.currentModelPath {
             request += "CURRENT MODEL FILE:\n" + String(decoding: try encoder.encode(modelPath), as: UTF8.self) + "\n\n"
