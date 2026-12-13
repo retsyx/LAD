@@ -481,7 +481,7 @@ final class CodexService {
             if current.sourceSTEP != nil {
                 request += "NATIVE STEP GEOMETRY AVAILABLE: \(current.sourceName ?? "source.step"), as `imported_model`.\n\n"
             }
-        } else { request += "No design exists yet. Create a design only when the user asks for one.\n\n" }
+        }
         if let path = files.inputAssetsPath {
             request += "GEOMETRY INPUT MANIFEST FILE:\n" + String(decoding: try encoder.encode(path), as: UTF8.self) + "\n\n"
         }
