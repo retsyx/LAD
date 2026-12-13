@@ -44,7 +44,11 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: workspace.appendingPathComponent("board-notes.txt"), encoding: .utf8), "outline 80 x 50",
                        "Files the agent wrote stay available to its next request.")
         let second = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(second.hasPrefix("CONTINUING THIS DESIGN'S CONVERSATION\n"))
+        XCTAssertTrue(second.hasPrefix("CONTINUING THIS DESIGN'S CONVERSATION\n\nDESIGN CONTEXT\n"),
+                      "The rules for a continued conversation are in the design instructions, not repeated with every turn.")
+        XCTAssertTrue(instructions.contains("A request that begins with CONTINUING THIS DESIGN'S CONVERSATION continues your earlier conversation"))
+        XCTAssertTrue(instructions.contains("LAD tool artifact IDs from earlier turns are no longer valid"))
+        XCTAssertFalse(second.contains("artifact IDs"))
         XCTAssertTrue(second.contains("SINCE YOUR LAST TURN:\nASSISTANT [response]: The board outline is 80 x 50 mm.\n\nUSER REQUEST:\nAdd mounting holes"))
         XCTAssertFalse(second.contains("EARLIER_REQUEST_MARKER"), "The resumed conversation already holds the earlier requests.")
         XCTAssertFalse(second.contains("Reading the board file."))

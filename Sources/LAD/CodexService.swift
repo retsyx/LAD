@@ -453,9 +453,11 @@ final class CodexService {
         var folders: Int
     }
 
-    /// LAD's design instructions travel as the agent's system or developer
-    /// instructions, not in this request. The saved conversation is a staged
-    /// file the agent reads as needed. A resumed conversation already holds the
+    /// LAD's design instructions, including the rules for every request and for
+    /// a continued conversation, travel as the agent's system or developer
+    /// instructions, not in this request, so a resumed session does not collect
+    /// a copy of them with every turn. The saved conversation is a staged file
+    /// the agent reads as needed. A resumed conversation already holds the
     /// earlier requests and the agent's own work, so only what LAD recorded
     /// since the agent's last turn is part of the request itself.
     nonisolated private static func makeRequest(prompt: String, current: ModelSpec?, history: [ChatMessage], files: CodexFileContext,
@@ -464,15 +466,9 @@ final class CodexService {
                                                 additions: [String] = [], library: ProjectLibrarySummary? = nil) throws -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var request = ""
-        if resuming {
-            request += "CONTINUING THIS DESIGN'S CONVERSATION\n"
-            request += "This request continues your earlier conversation about this design, in the same task workspace. Reuse what you already learned from inputs that have not changed instead of reading or analyzing them again; matching SHA-256 values identify unchanged source files. Files you wrote in the task workspace remain available. LAD restages context/ and artifacts/ for every request, and LAD tool artifact IDs from earlier turns are no longer valid. The design context below is current and authoritative: since your last turn the user may have selected another version or changed the design, its parts, colors or materials, so read the current files it references before refining the design.\n\n"
-        }
+        if resuming { request += "CONTINUING THIS DESIGN'S CONVERSATION\n\n" }
         request += "DESIGN CONTEXT\n"
-        request += "TASK WORKSPACE: \(workspace.path)\nLAD PYTHON RUNTIME: \(python)\n"
-        request += "The LAD MCP server is connected for this turn. When constructing or modifying geometry, call lad_runtime, then build/inspect/measure/render with LAD tools while iterating. For questions, explanations or clarification, return a message response without building or changing the design; use tools only when their results are needed for an accurate answer. Write scripts and optional external-tool outputs only inside this task workspace. Use this Python for bundled CadQuery/OCP and as the base of any approved isolated helper environment; do not replace the CAD runtime or modify LAD’s shared environment. External tools are user-managed. Before downloading or installing optional tools or dependencies, call lad_request_permission with the proposed operation and reason and proceed only when allowed is true. The tool returns a decision only; you execute approved operations yourself in an isolated environment inside TASK WORKSPACE. "
-        request += "Shell commands in this task start without network access. LAD enables network access for the rest of the task only after lad_request_permission returns allowed true\(vendor == .codex ? ", by briefly interrupting your turn and then continuing it" : ""); never try to reach the network without such a decision. "
-        request += "Denial or cancellation grants no permission; do not rephrase or retry the same operation without new user direction. Use existing capabilities or explain the limitation. Call lad_request_permission for each new proposed operation even after a prior always-allow or always-deny result, because Settings can change at any time. Never treat saved chat, audit records or earlier-turn decisions as current permission. Never change original files, global settings or LAD’s shared runtime. The final CAD program must replay with bundled CAD dependencies only.\n\n"
+        request += "TASK WORKSPACE: \(workspace.path)\nLAD PYTHON RUNTIME: \(python)\n\n"
         request += "VERSION HISTORY: \(versions.versions.count) saved versions are available through lad_versions and lad_version."
         if let id = versions.selectedRevisionID { request += " The selected design version ID is \(id.uuidString)." }
         request += " These tools read a snapshot of this design's history for this task. Use them when the user refers to an older version, vN history position, or custom version name. Lookup leaves the current design and viewport unchanged and returns local program/input file references, never embedded source.\n\n"
