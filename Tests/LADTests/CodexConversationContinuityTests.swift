@@ -316,6 +316,64 @@ final class CodexConversationContinuityTests: XCTestCase {
                        "Replacing a linked folder must not touch its destination.")
     }
 
+    @MainActor
+    func testARejectedResponseIsCorrectedInTheSameSessionWithItsBuilds() async throws {
+        let fixture = try CorrectionFixture(answers: ["not-a-build", CorrectionFixture.built])
+        defer { fixture.remove() }
+        let service = CodexService()
+        let capture = ConversationActivityCapture()
+        let result = try await service.generate(prompt: "Create a bracket", current: nil, history: [],
+            executable: fixture.codex.executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) })
+        guard case .ready(let delivered) = result else { return XCTFail("Expected the corrected design.") }
+        XCTAssertEqual(delivered.script, ModelSpec.bracket.script)
+        XCTAssertNotNil(service.validatedPreview(for: delivered), "The correction delivers a build from the same turn's tools.")
+        XCTAssertEqual(try threadMethods(fixture.codex), ["thread/start", "thread/resume"],
+                       "The correction resumes the session that gave the rejected response.")
+        XCTAssertEqual(try fixture.codex.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2)
+        let correction = try String(contentsOf: fixture.codex.inputURL, encoding: .utf8)
+        XCTAssertTrue(correction.hasPrefix("LAD could not accept your final response: This task has no build ‘not-a-build’."), correction)
+        XCTAssertFalse(correction.contains("DESIGN CONTEXT"), "A correction restages nothing.")
+        let notice = try XCTUnwrap(capture.events.first { $0.title == "Response not accepted" })
+        XCTAssertEqual(notice.status, "failed")
+        try fixture.codex.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testAResponseRejectedAgainAfterItsCorrectionFailsTheRequest() async throws {
+        let fixture = try CorrectionFixture(answers: ["not-a-build", "still-not-a-build"])
+        defer { fixture.remove() }
+        let service = CodexService()
+        do {
+            _ = try await service.generate(prompt: "Create a bracket", current: nil, history: [],
+                executable: fixture.codex.executable.path, model: "", onProgress: { _ in })
+            XCTFail("A response rejected after its correction must fail the request.")
+        } catch let error as CodexError {
+            guard case .invalidModel(let reason) = error else { return XCTFail("Expected an invalid design, received \(error).") }
+            XCTAssertTrue(reason.contains("still-not-a-build"), reason)
+        }
+        XCTAssertEqual(try fixture.codex.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2,
+                       "A response gets one correction.")
+        try fixture.codex.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
+    func testACorrectionThatCannotResumeTheSessionFailsWithTheRejection() async throws {
+        let response = #"{"status":"ready","message":"","model":{"artifactID":"not-a-build","title":"Bracket","summary":"A bracket.","reorganizePartIDs":[]}}"#
+        let fixture = try FakeCodex(responseJSON: response, delay: 0.01, resumable: false)
+        defer { fixture.remove() }
+        let service = CodexService()
+        do {
+            _ = try await service.generate(prompt: "Create a bracket", current: nil, history: [],
+                executable: fixture.executable.path, model: "", onProgress: { _ in })
+            XCTFail("The rejected response must stand.")
+        } catch let error as CodexError {
+            guard case .invalidModel(let reason) = error else { return XCTFail("Expected the rejection, received \(error).") }
+            XCTAssertTrue(reason.contains("not-a-build"), reason)
+        }
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume"], "The request is not run again in a new session.")
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
     private func reply(_ message: String) throws -> String {
         let object: [String: Any] = ["status": "message", "message": message, "model": NSNull(), "assetIDs": []]
         return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
@@ -364,6 +422,52 @@ final class CodexConversationContinuityTests: XCTestCase {
     private func threadMethods(_ fixture: FakeCodex) throws -> [String] {
         try fixture.rpcRequests().compactMap { $0["method"] as? String }.filter { $0.hasPrefix("thread/") }
     }
+}
+
+/// An agent that builds the bracket in its first run and delivers
+/// `answers[0]`, then `answers[1]` when LAD asks for a correction. `built`
+/// stands for the artifactID of that first run's build.
+private struct CorrectionFixture {
+    static let built = "BUILT"
+    let directory: URL
+    let codex: FakeCodex
+
+    init(answers: [String]) throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-ResponseCorrection-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let configuration: [String: Any] = ["script": ModelSpec.bracket.script, "answers": answers,
+            "turns": directory.appendingPathComponent("turns").path, "built": directory.appendingPathComponent("built").path]
+        let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
+        codex = try FakeCodex(body: """
+        python3 - <<'PY'
+        import base64, json, os, pathlib, time, uuid
+        config=json.loads(base64.b64decode('\(encoded)'))
+        turns=pathlib.Path(config['turns'])
+        turn=int(turns.read_text()) if turns.exists() else 0
+        turns.write_text(str(turn+1))
+        built=pathlib.Path(config['built'])
+        if turn==0:
+            control=pathlib.Path('.lad-tools')
+            identity=str(uuid.uuid4())
+            pending=control/'requests'/f'{identity}.tmp'
+            pending.write_text(json.dumps({'id':identity,'name':'lad_build','arguments':{'programPath':'bracket.py'}}))
+            pathlib.Path('bracket.py').write_text(config['script'])
+            pending.replace(pending.with_suffix('.json'))
+            response=control/'responses'/f'{identity}.json'
+            deadline=time.monotonic()+60
+            while not response.exists() and time.monotonic()<deadline: time.sleep(0.01)
+            value=json.loads(response.read_text())
+            assert not value.get('isError'), value
+            built.write_text(json.loads(value['content'][0]['text'])['artifactID'])
+        answer=config['answers'][min(turn,1)]
+        artifact=built.read_text() if answer=='\(Self.built)' else answer
+        model={'artifactID':artifact,'title':'Bracket','summary':'A bracket.','reorganizePartIDs':[]}
+        pathlib.Path(os.environ['output']).write_text(json.dumps({'status':'ready','message':'','model':model}))
+        PY
+        """, resumable: true)
+    }
+
+    func remove() { codex.remove(); try? FileManager.default.removeItem(at: directory) }
 }
 
 private final class ConversationActivityCapture: @unchecked Sendable {

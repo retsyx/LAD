@@ -188,16 +188,18 @@ final class CodexService {
                 try bridge.tools.registerReferenceAssets(item.requestViewModel?.inputAssets ?? [])
                 if let view = item.requestView { bridge.tools.registerRequestView(view) }
             }
-            let arguments: [String]
-            switch vendor {
-            case .codex:
-                arguments = ["app-server", "--listen", "stdio://"]
-                    + (try CADAgentBridge.codexArguments(workspace: directory, python: taskRuntime, server: server))
-            case .claude:
-                arguments = try ClaudeCodeJob.arguments(model: selectedModel, effort: effort, schema: schema,
-                                                        workspace: directory, python: taskRuntime, server: server,
-                                                        instructions: instructions, resumeSessionID: resumeID)
+            func arguments(resuming sessionID: String?) throws -> [String] {
+                switch vendor {
+                case .codex:
+                    return ["app-server", "--listen", "stdio://"]
+                        + (try CADAgentBridge.codexArguments(workspace: directory, python: taskRuntime, server: server))
+                case .claude:
+                    return try ClaudeCodeJob.arguments(model: selectedModel, effort: effort, schema: schema,
+                                                       workspace: directory, python: taskRuntime, server: server,
+                                                       instructions: instructions, resumeSessionID: sessionID)
+                }
             }
+            let firstArguments = try arguments(resuming: resumeID)
 
             let unreceivedAfter = conversation.unreceivedAfter
             let libraryContents = try library.map { connection in
@@ -232,102 +234,132 @@ final class CodexService {
             let taskEnvironment = ["LAD_PYTHON": taskRuntime, "LAD_WORKSPACE": directory.path, "TMPDIR": temporary.path,
                                    "XDG_CACHE_HOME": cache.path, "PIP_CACHE_DIR": cache.appendingPathComponent("pip").path,
                                    "MPLCONFIGDIR": cache.appendingPathComponent("matplotlib").path, "PYTHONDONTWRITEBYTECODE": "1"]
-            let job: AgentTaskJob
-            switch vendor {
-            case .codex:
-                job = CodexAppServerJob(executable: executableURL, arguments: arguments, directory: directory,
-                    model: selectedModel, effort: effort, schema: schema, instructions: instructions, resumeThreadID: resumeID,
-                    onProgress: onProgress, onMessage: onMessage,
-                    onActivity: onActivity, onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
-            case .claude:
-                job = ClaudeCodeJob(executable: executableURL, arguments: arguments, directory: directory, resuming: resumeID != nil,
-                    onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
-                    onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
+
+            /// What LAD makes of the agent's final response: a design or an
+            /// answer, or `CodexError.invalidModel` with what the agent must correct.
+            func accept(_ data: Data) throws -> CodexProjectResult {
+                do {
+                    let response = try JSONDecoder().decode(CodexProjectResponse.self, from: data)
+                    guard ["ready", "message", "unsupported"].contains(response.status) else {
+                        throw CodexError.invalidModel("The response has an unknown design status.")
+                    }
+                    if response.status != "ready" {
+                        guard response.model == nil else {
+                            throw CodexError.invalidModel("A conversational response must not contain a replacement design.")
+                        }
+                        let message = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !message.isEmpty, message.utf8.count <= 1_000_000 else {
+                            throw CodexError.invalidModel("A conversational response must include a message of at most 1 MB.")
+                        }
+                        if response.status == "message" {
+                            partColorChanges = bridge.tools.partColorChanges()
+                            partMaterialPatch = bridge.tools.partMaterialPatch()
+                            demonstrations = bridge.tools.demonstrations()
+                            responseImages = bridge.tools.responseImages()
+                            responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
+                        }
+                        return .response(message)
+                    }
+                    guard let delivery = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
+                    let reorganizePartIDs = delivery.reorganizePartIDs?.isEmpty == true ? nil : delivery.reorganizePartIDs
+                    if let ids = reorganizePartIDs {
+                        guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
+                            throw CodexError.invalidModel("The requested parts layout changes are invalid.")
+                        }
+                    }
+                    // The response names the build it delivers; LAD saves that
+                    // build's exact program and inputs, which the agent need not repeat.
+                    let candidate = try bridge.tools.deliveredCandidate(artifactID: delivery.artifactID, title: delivery.title,
+                                                                        summary: delivery.summary, reorganizePartIDs: reorganizePartIDs)
+                    let specification = candidate.model
+                    if attachments.contains(where: { !$0.isImage }), let current,
+                       specification.script == current.script {
+                        throw CodexError.unsupported("Source file references were provided, but the existing design was returned without importing their geometry. The current design has been preserved. Try describing the features you want translated, or request an approximation explicitly.")
+                    }
+                    validatedModel = specification
+                    validatedMesh = candidate.preview
+                    validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
+                    partColorChanges = candidate.colorChanges
+                    partMaterialPatch = candidate.materials
+                    demonstrations = bridge.tools.demonstrations(on: delivery.artifactID)
+                    responseImages = bridge.tools.responseImages()
+                    responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
+                    return .ready(specification)
+                } catch let error as CodexError {
+                    throw error
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw CodexError.invalidModel(error.localizedDescription)
+                }
             }
-            // Network access in the task sandbox follows allowed permission decisions.
-            bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
+
             bridge.tools.onPermissionPending = onPermissionPending
-            activeJob = job
-            activeWorkspace = directory
-            defer { if activeJob === job { activeJob = nil; activeWorkspace = nil } }
             try Task.checkCancellation()
             bridge.start()
-            let data: Data
-            do {
-                data = try await withTaskCancellationHandler {
-                    try await job.run(input: Data(request.text.utf8), imagePaths: request.images)
-                } onCancel: { job.cancel() }
-                record(job, in: conversation, project: project, outcome: .completed)
-                agentOutcome = .completed
-            } catch let unavailable as AgentConversationUnavailable {
-                if self.conversation === conversation { discard(conversation) }
-                throw unavailable
-            } catch {
-                // Stopped and failed tasks leave the agent's session intact, so
-                // the design's next request continues it.
-                let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
-                record(job, in: conversation, project: project, outcome: outcome)
-                if job.receivedRequest { agentOutcome = outcome }
-                guard let error = error as? CodexError else { throw error }
-                let diagnostic = error.localizedDescription
-                let lower = diagnostic.lowercased()
-                if ["unauthorized", "not logged in", "authentication", "401", "sign in", "login required", "/login", "invalid api key"].contains(where: lower.contains) {
-                    throw CodexError.failed("Configuration and sign-in are required. Complete setup in your installed app or CLI, then try again.\n\n\(String(diagnostic.suffix(1_600)))")
+            var input = (text: request.text, images: request.images)
+            // A response LAD cannot accept gets one correction in the same
+            // session, with this turn's tools, so its builds stay valid.
+            var rejection: String?
+            while true {
+                let correcting = rejection != nil
+                let sessionID = correcting ? conversation.sessionID : resumeID
+                let job: AgentTaskJob
+                switch vendor {
+                case .codex:
+                    job = CodexAppServerJob(executable: executableURL, arguments: firstArguments, directory: directory,
+                        model: selectedModel, effort: effort, schema: schema, instructions: instructions, resumeThreadID: sessionID,
+                        onProgress: onProgress, onMessage: onMessage,
+                        onActivity: onActivity, onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
+                case .claude:
+                    job = ClaudeCodeJob(executable: executableURL, arguments: correcting ? try arguments(resuming: sessionID) : firstArguments,
+                        directory: directory, resuming: sessionID != nil,
+                        onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
+                        onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
                 }
-                throw error
-            }
-            try Task.checkCancellation()
-            do {
-                let response = try JSONDecoder().decode(CodexProjectResponse.self, from: data)
-                guard ["ready", "message", "unsupported"].contains(response.status) else {
-                    throw CodexError.invalidModel("The response has an unknown design status.")
-                }
-                if response.status != "ready" {
-                    guard response.model == nil else {
-                        throw CodexError.invalidModel("A conversational response must not contain a replacement design.")
+                // Network access in the task sandbox follows allowed permission decisions.
+                bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
+                activeJob = job
+                activeWorkspace = directory
+                defer { if activeJob === job { activeJob = nil; activeWorkspace = nil } }
+                try Task.checkCancellation()
+                let data: Data
+                do {
+                    data = try await withTaskCancellationHandler {
+                        try await job.run(input: Data(input.text.utf8), imagePaths: input.images)
+                    } onCancel: { job.cancel() }
+                    record(job, in: conversation, project: project, outcome: .completed)
+                    agentOutcome = .completed
+                } catch let unavailable as AgentConversationUnavailable {
+                    if self.conversation === conversation { discard(conversation) }
+                    // A correction that cannot resume the session leaves the
+                    // rejected response as the outcome; the request is not run again.
+                    if let rejection { throw CodexError.invalidModel(rejection) }
+                    throw unavailable
+                } catch {
+                    // Stopped and failed tasks leave the agent's session intact, so
+                    // the design's next request continues it.
+                    let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
+                    record(job, in: conversation, project: project, outcome: outcome)
+                    if job.receivedRequest { agentOutcome = outcome }
+                    guard let error = error as? CodexError else { throw error }
+                    let diagnostic = error.localizedDescription
+                    let lower = diagnostic.lowercased()
+                    if ["unauthorized", "not logged in", "authentication", "401", "sign in", "login required", "/login", "invalid api key"].contains(where: lower.contains) {
+                        throw CodexError.failed("Configuration and sign-in are required. Complete setup in your installed app or CLI, then try again.\n\n\(String(diagnostic.suffix(1_600)))")
                     }
-                    let message = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !message.isEmpty, message.utf8.count <= 1_000_000 else {
-                        throw CodexError.invalidModel("A conversational response must include a message of at most 1 MB.")
-                    }
-                    if response.status == "message" {
-                        partColorChanges = bridge.tools.partColorChanges()
-                        partMaterialPatch = bridge.tools.partMaterialPatch()
-                        demonstrations = bridge.tools.demonstrations()
-                        responseImages = bridge.tools.responseImages()
-                        responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
-                    }
-                    return .response(message)
+                    throw error
                 }
-                guard let delivery = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
-                let reorganizePartIDs = delivery.reorganizePartIDs?.isEmpty == true ? nil : delivery.reorganizePartIDs
-                if let ids = reorganizePartIDs {
-                    guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
-                        throw CodexError.invalidModel("The requested parts layout changes are invalid.")
-                    }
+                try Task.checkCancellation()
+                do {
+                    return try accept(data)
+                } catch CodexError.invalidModel(let reason) where !correcting {
+                    onActivity(ProjectActivityEvent(id: "server:response:\(UUID().uuidString)", category: "lifecycle",
+                        title: "Response not accepted", status: "failed",
+                        output: String(reason.suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
+                    input = (Self.correctionRequest(reason), [])
+                    rejection = reason
                 }
-                // The response names the build it delivers; LAD saves that
-                // build's exact program and inputs, which the agent need not repeat.
-                let candidate = try bridge.tools.deliveredCandidate(artifactID: delivery.artifactID, title: delivery.title,
-                                                                    summary: delivery.summary, reorganizePartIDs: reorganizePartIDs)
-                let specification = candidate.model
-                if attachments.contains(where: { !$0.isImage }), let current,
-                   specification.script == current.script {
-                    throw CodexError.unsupported("Source file references were provided, but the existing design was returned without importing their geometry. The current design has been preserved. Try describing the features you want translated, or request an approximation explicitly.")
-                }
-                validatedModel = specification
-                validatedMesh = candidate.preview
-                validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
-                partColorChanges = candidate.colorChanges
-                partMaterialPatch = candidate.materials
-                demonstrations = bridge.tools.demonstrations(on: delivery.artifactID)
-                responseImages = bridge.tools.responseImages()
-                responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
-                return .ready(specification)
-            } catch let error as CodexError {
-                throw error
-            } catch {
-                throw CodexError.invalidModel(error.localizedDescription)
             }
         }
 
@@ -516,6 +548,12 @@ final class CodexService {
             throw CodexError.failed("The design request is too long to send. Shorten the message or reference a local source file instead of pasting its contents. No request was sent; the current design is preserved.")
         }
         return request
+    }
+
+    /// Asks the agent to correct a final response LAD could not accept. The
+    /// turn's tools keep running, so its builds and staged changes remain.
+    nonisolated static func correctionRequest(_ reason: String) -> String {
+        "LAD could not accept your final response: \(reason)\nThis turn's builds, artifact IDs and staged changes are still available. Send a corrected final response."
     }
 
     /// Adds references and user text to the same active turn. A successful

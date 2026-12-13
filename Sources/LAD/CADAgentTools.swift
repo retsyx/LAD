@@ -303,7 +303,7 @@ final class CADAgentTools {
         -> (model: ModelSpec, preview: PreviewMesh?, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
         try checkCancellation()
         guard let artifact = artifacts[artifactID] else {
-            throw LADError.message("Build and validate this CAD candidate before committing it.")
+            throw LADError.message("This task has no build ‘\(artifactID)’. Build and validate the CAD candidate before committing it.")
         }
         guard artifact.versionID == nil else {
             throw LADError.message("Historical builds use read-only saved input bindings. Register any required original reference files and build the final complete CAD program without versionID before committing it.")
