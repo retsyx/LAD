@@ -140,7 +140,10 @@ final class CodexServiceTests: XCTestCase {
         XCTAssertEqual(saved, expected)
         XCTAssertFalse(request.contains(marker))
         XCTAssertFalse(request.contains("stable-body"))
-        XCTAssertTrue(request.contains("reorganizePartIDs"))
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("reuse the exact stable part IDs"))
+        XCTAssertTrue(instructions.contains("reorganizePartIDs"))
+        XCTAssertFalse(request.contains("reorganizePartIDs"), "How to use the parts layout is in the design instructions.")
     }
 
     @MainActor

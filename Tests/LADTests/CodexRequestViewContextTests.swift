@@ -19,7 +19,10 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertEqual(file.originRecipeStatus, "available")
         XCTAssertFalse(file.originMatchesCurrent)
         XCTAssertTrue(request.contains("1 whole parts and 1 native features"))
-        XCTAssertTrue(request.contains("never reuse them blindly"))
+        XCTAssertTrue(request.contains("Its selection was not made on the current design"))
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("Their native indices apply only to that origin recipe"))
+        XCTAssertFalse(request.contains("native indices"), "How to use a selection is in the design instructions.")
         XCTAssertFalse(request.contains("SELECTION_NAME_STAYS_LOCAL"))
         XCTAssertFalse(request.contains("ORIGIN_PROGRAM_STAYS_LOCAL"))
         XCTAssertFalse(request.contains("ORIGINAL_STEP_STAYS_LOCAL"))
@@ -144,10 +147,25 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, empty)
         XCTAssertTrue(request.contains("request view \(empty.id.uuidString)"))
         XCTAssertTrue(request.contains("nothing selected"))
-        XCTAssertFalse(request.contains("never reuse them blindly"))
+        XCTAssertFalse(request.contains("Its selection"))
         XCTAssertFalse(request.contains("SAVED REQUEST VIEW MANIFEST FILE:\n"))
         let inputs = try XCTUnwrap(params["input"] as? [[String: Any]])
         XCTAssertEqual(inputs.compactMap { $0["type"] as? String }, ["text"])
+    }
+
+    @MainActor
+    func testRequestSaysWhenTheSelectionWasMadeOnTheCurrentDesign() async throws {
+        let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
+        defer { fixture.remove() }
+        _ = try await CodexService().generate(prompt: "Round the selected edge", current: .bracket, history: [],
+            executable: fixture.executable.path, model: "", onProgress: { _ in },
+            requestView: target(), requestViewModel: .bracket)
+        let request = try text(try fixture.turnRequest())
+        let path = try reference("REQUEST VIEW FILE:", in: request)
+        XCTAssertTrue(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).originMatchesCurrent)
+        XCTAssertTrue(request.contains("Its selection was made on the current design.\n"))
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("When the request says the selection was made on the current design, verify topology"))
     }
 
     @MainActor
@@ -163,7 +181,9 @@ final class CodexRequestViewContextTests: XCTestCase {
         let request = try text(try fixture.turnRequest())
         XCTAssertTrue(request.contains("while step 2 of demonstration lid-only saved with response \(response.uuidString) was shown (step 3 as the user counts)"),
                       "Tools count steps from 0; the user sees them counted from 1.")
-        XCTAssertTrue(request.contains("lad_screenshot and lad_render with this request view draw them too"))
+        let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
+        XCTAssertTrue(instructions.contains("drawn by lad_screenshot and lad_render through the view"))
+        XCTAssertFalse(request.contains("lad_screenshot"), "How to see a request view is in the design instructions.")
         let path = try reference("REQUEST VIEW FILE:", in: request)
         XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)
     }

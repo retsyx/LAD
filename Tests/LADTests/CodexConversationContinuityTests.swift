@@ -16,13 +16,15 @@ final class CodexConversationContinuityTests: XCTestCase {
         let workspace = try workingDirectory(fixture)
         let first = try String(contentsOf: fixture.inputURL, encoding: .utf8)
         XCTAssertFalse(first.contains("EARLIER_REQUEST_MARKER"), "The conversation is a file reference, not prompt text.")
-        XCTAssertTrue(first.contains("Read its latest messages before acting on this request"))
+        XCTAssertTrue(first.hasPrefix("DESIGN CONTEXT\n"), "A new conversation's request is not marked as continuing.")
         XCTAssertEqual(try fixture.stagedConversation(request: first).map(\.content), ["EARLIER_REQUEST_MARKER"])
         XCTAssertFalse(first.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
         let start = try XCTUnwrap(try fixture.rpcRequests().first { $0["method"] as? String == "thread/start" }?["params"] as? [String: Any])
         XCTAssertEqual(start["ephemeral"] as? Bool, false, "The app-server must save the thread so it can be resumed.")
         let instructions = try XCTUnwrap(start["developerInstructions"] as? String)
         XCTAssertTrue(instructions.contains("You are the CAD designer inside LAD"))
+        XCTAssertTrue(instructions.contains("In a new conversation, read its latest messages before acting on the request"))
+        XCTAssertFalse(first.contains("JSON Lines"), "The conversation file is described in the design instructions.")
         XCTAssertFalse(first.contains("You are the CAD designer inside LAD"),
                        "Design instructions are developer instructions, which survive the agent's context compaction.")
         // Analysis the agent wrote during the first request.
@@ -85,8 +87,7 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertEqual(try fixture.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2,
                        "The request runs once, in the new conversation.")
         let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(request.contains("Read its latest messages before acting on this request"),
-                      "A new conversation reads the saved conversation instead.")
+        XCTAssertTrue(request.hasPrefix("DESIGN CONTEXT\n"), "A new conversation reads the saved conversation instead.")
         XCTAssertEqual(try fixture.stagedConversation(request: request).map(\.content), ["Analyze the attached board"])
         XCTAssertFalse(request.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
         let replacement = try workingDirectory(fixture)
@@ -173,8 +174,7 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/start"],
                        "The request runs once more, in a new conversation.")
         let request = try String(contentsOf: fixture.inputURL, encoding: .utf8)
-        XCTAssertTrue(request.contains("Read its latest messages before acting on this request"))
-        XCTAssertFalse(request.contains("CONTINUING THIS DESIGN'S CONVERSATION"))
+        XCTAssertTrue(request.hasPrefix("DESIGN CONTEXT\n"), "A new conversation reads the saved conversation instead.")
         XCTAssertNotEqual(try workingDirectory(fixture), original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
         try fixture.assertJobWasCleanedUp(ending: service)
