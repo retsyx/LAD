@@ -7,6 +7,7 @@ import XCTest
 final class ProjectOpeningProfileTests: XCTestCase {
     @MainActor
     func testProfileOpening() async throws {
+        TestScreen.hold()
         guard let path = ProcessInfo.processInfo.environment["LAD_PROFILE_PROJECT"] else {
             throw XCTSkip("Set LAD_PROFILE_PROJECT to a saved design to profile opening.")
         }

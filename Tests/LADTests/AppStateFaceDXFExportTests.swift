@@ -33,8 +33,9 @@ final class AppStateFaceDXFExportTests: XCTestCase {
         }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-face-DXF-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let oldThreads = UserDefaults.standard.object(forKey: "workerThreads")
-        UserDefaults.standard.set(2, forKey: "workerThreads")
+        let preferences = TestPreferences()
+        defer { preferences.remove() }
+        preferences.defaults.set(2, forKey: "workerThreads")
         let model = ModelSpec(title: "Face DXF fixture", summary: "A box and a pin.", units: "mm", script: """
         result=cq.Assembly(name='Parts', metadata={'lad_id':'parts'})
         result.add(cq.Solid.makeCylinder(1,2), name='Pin', metadata={'lad_id':'pin'})
@@ -42,12 +43,11 @@ final class AppStateFaceDXFExportTests: XCTestCase {
         """)
         let engine = EngineService()
         let preview = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")),
+                             defaults: preferences.defaults)
         defer {
             state.cancel()
             engine.cancel()
-            if let oldThreads { UserDefaults.standard.set(oldThreads, forKey: "workerThreads") }
-            else { UserDefaults.standard.removeObject(forKey: "workerThreads") }
             try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent())
             try? FileManager.default.removeItem(at: directory)
         }

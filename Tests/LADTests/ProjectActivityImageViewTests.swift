@@ -7,6 +7,7 @@ import XCTest
 final class ProjectActivityImageViewTests: XCTestCase {
     @MainActor
     func testExpandedToolResultShowsItsOwnPNGAndUpdatesWithoutAnotherRender() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let images = ProjectActivityImages()
         let taskID = UUID()
@@ -44,6 +45,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
     @MainActor
     func testScreenshotResultUsesTheSameExpandedImagePresentation() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let images = ProjectActivityImages()
         let taskID = UUID()
@@ -61,6 +63,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
     @MainActor
     func testSavedRenderImageShowsAndOpensWithoutASessionImage() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         NSApplication.shared.activate(ignoringOtherApps: true)
         var opened = [URL]()
@@ -81,6 +84,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
     @MainActor
     func testLargeImageViewPreviewsFitThePaneAndDecodeOnlyABoundedBitmap() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         for (width, height, orientation) in [(6_000, 2_000, 1), (3_000, 2_000, 6)] {
             let original = try jpeg(width: width, height: height, orientation: orientation)
@@ -119,6 +123,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
     @MainActor
     func testDoubleClickOpensTheExactOriginalForImageViewAndRenderResults() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         NSApplication.shared.activate(ignoringOtherApps: true)
         for title in ["imageView", "lad_render"] {
@@ -182,6 +187,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
     @MainActor
     func testToolActivityRemainsNonmodalIsolatedAndReleasesContentWhenHidden() throws {
+        TestScreen.hold()
         try requireWindowServer()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-activity-pane-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

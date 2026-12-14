@@ -149,7 +149,7 @@ final class AppStateConversationReplyTests: XCTestCase {
 
         // The first fixture asks the question; both following calls return a
         // complete recipe that LAD's real worker must validate before commit.
-        UserDefaults.standard.set(ready.executable.path, forKey: "codexPath")
+        fixture.preferences.defaults.set(ready.executable.path, forKey: CodexExecutable.preferenceKey)
         var committedRevisionsAtQueuedDispatch: Int?
         let observation = ObservationRecorder({ state.messages }) { messages in
             if messages.last?.role == "user", messages.last?.content == queuedText {
@@ -334,7 +334,7 @@ final class AppStateConversationReplyTests: XCTestCase {
     private struct Fixture {
         let codex: FakeCodex
         let autosaves: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
 
         init(status: String = "message", message: String, delay: Double = 0.05) throws {
             let data = try JSONSerialization.data(withJSONObject: ["status": status, "message": message,
@@ -348,12 +348,11 @@ final class AppStateConversationReplyTests: XCTestCase {
             self.codex = codex
             autosaves = codex.directory.appendingPathComponent("autosaves", isDirectory: true)
             try FileManager.default.createDirectory(at: autosaves, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
+            preferences = TestPreferences(codex: codex.executable.path)
         }
 
         func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves), defaults: preferences.defaults)
             state.newProject()
             state.selectCodexModel("conversation-fixture-model")
             state.selectCodexReasoningEffort("high")
@@ -375,8 +374,7 @@ final class AppStateConversationReplyTests: XCTestCase {
         }
 
         func cleanUp() {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
     }

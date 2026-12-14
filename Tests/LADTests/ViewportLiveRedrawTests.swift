@@ -8,6 +8,7 @@ import XCTest
 final class ViewportLiveRedrawTests: XCTestCase {
     @MainActor
     func testWheelZoomRecoversAfterSurfaceAnchorBecomesTooSmallToHit() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let application = NSApplication.shared
@@ -85,6 +86,7 @@ final class ViewportLiveRedrawTests: XCTestCase {
 
     @MainActor
     func testSwitchingBetweenReadyDisplaysKeepsPresentingTheModel() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let application = NSApplication.shared
@@ -144,6 +146,7 @@ final class ViewportLiveRedrawTests: XCTestCase {
 
     @MainActor
     func testIdleNativeViewportRendersDisplayAndCameraChangesIntoItsWindow() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         // XCTest does not run LAD's application launch lifecycle. Initialize

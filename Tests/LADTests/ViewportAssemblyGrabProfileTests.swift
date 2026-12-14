@@ -9,6 +9,7 @@ import XCTest
 final class ViewportAssemblyGrabProfileTests: XCTestCase {
     @MainActor
     func testProfileRepresentativeAssemblyCommandGrab() async throws {
+        TestScreen.hold()
         guard let path = ProcessInfo.processInfo.environment["LAD_ASSEMBLY_GRAB_PROFILE_PREVIEW"] else {
             throw XCTSkip("Set LAD_ASSEMBLY_GRAB_PROFILE_PREVIEW to the native 64-part moving-assembly fixture.")
         }

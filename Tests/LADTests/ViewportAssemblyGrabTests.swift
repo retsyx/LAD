@@ -182,6 +182,7 @@ final class ViewportAssemblyGrabTests: XCTestCase {
 
     @MainActor
     func testCommandDragAfterIdleMovesPreparedGeometryInFreshLiveFrames() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live assembly grabbing.") }
         let app = NSApplication.shared
         let policy = app.activationPolicy()
@@ -228,6 +229,7 @@ final class ViewportAssemblyGrabTests: XCTestCase {
 
     @MainActor
     func testHostedCommandGrabDrivesRealJointPickingMeasurementsAndPortableSave() async throws {
+        TestScreen.hold()
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native constrained grabbing.")
         }

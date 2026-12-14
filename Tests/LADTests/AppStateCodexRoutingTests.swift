@@ -84,7 +84,7 @@ final class AppStateCodexRoutingTests: XCTestCase {
         let input: URL
         let capturedContext: URL
         let autosaves: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
 
         init() throws {
             codex = try FakeCodex(responseJSON: "{\"status\":\"unsupported\",\"message\":\"AGENT_ROUTING_RESPONSE\",\"model\":null,\"assetIDs\":[]}", delay: 0.05)
@@ -94,12 +94,11 @@ final class AppStateCodexRoutingTests: XCTestCase {
             capturedContext = codex.captureURL.appendingPathComponent("context", isDirectory: true)
             autosaves = directory.appendingPathComponent("autosaves", isDirectory: true)
             try FileManager.default.createDirectory(at: autosaves, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(executable.path, forKey: "codexPath")
+            preferences = TestPreferences(codex: executable.path)
         }
 
         func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves), defaults: preferences.defaults)
             state.newProject()
             state.selectCodexModel("routing-model")
             state.selectCodexReasoningEffort("high")
@@ -122,8 +121,7 @@ final class AppStateCodexRoutingTests: XCTestCase {
         }
 
         func cleanUp() {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
     }

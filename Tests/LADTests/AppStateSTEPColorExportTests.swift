@@ -408,7 +408,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         let staleSTEP: Data
         let state: AppState
         let engine: EngineService
-        let oldThreads: Any?
+        let preferences = TestPreferences()
 
         init() async throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppState-STEP-colors-\(UUID().uuidString)")
@@ -423,16 +423,15 @@ final class AppStateSTEPColorExportTests: XCTestCase {
             let stale = PartColor(red: 0.8, green: 0.1, blue: 0.8)
             staleSTEP = try await engine.exportSTEP(preview, solidColors: [0: stale, 1: stale],
                                                     python: EngineService.defaultPython, threads: 2)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")))
-            oldThreads = UserDefaults.standard.object(forKey: "workerThreads")
-            UserDefaults.standard.set(2, forKey: "workerThreads")
+            preferences.defaults.set(2, forKey: "workerThreads")
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")),
+                             defaults: preferences.defaults)
         }
 
         func cleanUp() {
             state.cancel()
             engine.cancel()
-            if let oldThreads { UserDefaults.standard.set(oldThreads, forKey: "workerThreads") }
-            else { UserDefaults.standard.removeObject(forKey: "workerThreads") }
+            preferences.remove()
             let paths = Set([preview.stepPath, state.mesh?.stepPath].compactMap { $0 })
             for path in paths where !path.hasPrefix(directory.path) {
                 try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())

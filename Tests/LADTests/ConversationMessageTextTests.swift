@@ -152,6 +152,7 @@ final class ConversationMessageTextTests: XCTestCase {
 
     @MainActor
     func testScrollingOverAMessageScrollsTheConversation() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("Scrolling needs a window server.") }
         let messages = (0..<30).map { ConversationText.plain("Message \($0): the enclosure keeps its wall thickness and fillet radius.") }
         let host = NSHostingView(rootView: ScrollView {

@@ -275,13 +275,8 @@ final class AppStateAssemblyGrabTests: XCTestCase {
         \(String(decoding: try JSONSerialization.data(withJSONObject: response), as: UTF8.self))
         LAD_MODEL
         """)
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(agent.executable.path, forKey: "codexPath")
-        defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-            agent.remove()
-        }
+        fixture.preferences.defaults.set(agent.executable.path, forKey: CodexExecutable.preferenceKey)
+        defer { agent.remove() }
         state.selectAgentVendor(.codex)
         XCTAssertTrue(fixture.begin(owner))
         state.prompt = "Lengthen the arm"; state.submit()
@@ -450,6 +445,7 @@ final class AppStateAssemblyGrabTests: XCTestCase {
     @MainActor
     private final class Fixture {
         let directory: URL
+        let preferences = TestPreferences()
         let state: AppState
         let gate: GrabSolveGate?
         let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]),
@@ -477,9 +473,11 @@ final class AppStateAssemblyGrabTests: XCTestCase {
             let store = ProjectAutosaveStore(rootDirectory: directory)
             if let gate {
                 state = AppState(autosaveStore: store, python: python, thumbnailRenderer: { _, _ in throw CancellationError() },
-                    assemblyGrabSolver: { context, positions, point in await gate.solve(context, positions: positions, screenPoint: point) })
+                    assemblyGrabSolver: { context, positions, point in await gate.solve(context, positions: positions, screenPoint: point) },
+                    defaults: preferences.defaults)
             } else {
-                state = AppState(autosaveStore: store, python: python, thumbnailRenderer: { _, _ in throw CancellationError() })
+                state = AppState(autosaveStore: store, python: python, thumbnailRenderer: { _, _ in throw CancellationError() },
+                                 defaults: preferences.defaults)
             }
             let motion = AssemblyMotion(grounded: ["base"], connectors: [
                 .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
@@ -510,6 +508,7 @@ final class AppStateAssemblyGrabTests: XCTestCase {
         func cleanUp() {
             state.cancel()
             if let gate { Task { await gate.releaseAll() } }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

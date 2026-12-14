@@ -108,6 +108,7 @@ final class ViewportAssemblyMotionTests: XCTestCase {
 
     @MainActor
     func testMotionAfterIdleProducesFreshLiveFramesAndReturnsToIdle() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live assembly motion.") }
         let app = NSApplication.shared
         let policy = app.activationPolicy()

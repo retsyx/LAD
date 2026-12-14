@@ -7,6 +7,7 @@ import XCTest
 final class WorkspaceHeaderTests: XCTestCase {
     @MainActor
     func testWindowButtonsStayCenteredInHeaderAcrossResizeAndTitleChanges() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(name: "Header controls check")
         defer { fixture.close() }
         try await fixture.assertWindowButtonsCentered()
@@ -19,6 +20,7 @@ final class WorkspaceHeaderTests: XCTestCase {
 
     @MainActor
     func testFullScreenLeavesTitleBarToAppKitAndRestoresHeader() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for the design header.") }
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
@@ -95,6 +97,7 @@ final class WorkspaceHeaderTests: XCTestCase {
 
     @MainActor
     func testLongDesignNameStaysCenteredClearOfActionsAndWhileRenaming() async throws {
+        TestScreen.hold()
         let name = "Enclosure " + String(repeating: "with a very long descriptive design name ", count: 5)
             .trimmingCharacters(in: .whitespaces)
         let fixture = try Fixture(name: name)
@@ -127,7 +130,7 @@ final class WorkspaceHeaderTests: XCTestCase {
         let host: NSHostingView<WorkspaceView>
         let window: NSWindow
         private let previousPolicy: NSApplication.ActivationPolicy
-        private let oldCodex: Any?
+        let preferences: TestPreferences
 
         init(name: String) throws {
             guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for the design header.") }
@@ -138,13 +141,12 @@ final class WorkspaceHeaderTests: XCTestCase {
             directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LAD-header-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
             let project = LADProject(messages: [ChatMessage(role: "user", content: "Design an enclosure.")], revisions: [],
                                      selectedRevisionID: nil, projectID: UUID(), projectName: name)
             let source = directory.appendingPathComponent("\(name).lad")
             try ProjectStore.write(project, to: source)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.loadProject(project, from: source)
             host = NSHostingView(rootView: WorkspaceView(state: state))
             host.sizingOptions = []
@@ -168,8 +170,7 @@ final class WorkspaceHeaderTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
             try? FileManager.default.removeItem(at: directory)
         }

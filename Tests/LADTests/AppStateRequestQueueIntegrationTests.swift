@@ -202,7 +202,7 @@ final class AppStateRequestQueueIntegrationTests: XCTestCase {
         let codex: FakeCodex
         let directory: URL
         let autosaves: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
 
         init(delay: Double, steeringMode: String = "ack", translateAttachedDimensions: Bool = false) throws {
             let model = ModelSpec(title: "Queue integration fixture", summary: "Validated the requested design change.", units: "mm",
@@ -235,12 +235,11 @@ final class AppStateRequestQueueIntegrationTests: XCTestCase {
             directory = codex.directory
             autosaves = directory.appendingPathComponent("autosaves", isDirectory: true)
             try FileManager.default.createDirectory(at: autosaves, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
+            preferences = TestPreferences(codex: codex.executable.path)
         }
 
         func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves), defaults: preferences.defaults)
             state.newProject()
             return state
         }
@@ -259,8 +258,7 @@ final class AppStateRequestQueueIntegrationTests: XCTestCase {
         }
 
         func cleanUp() {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
     }

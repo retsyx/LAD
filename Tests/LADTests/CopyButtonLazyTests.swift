@@ -6,6 +6,7 @@ import XCTest
 final class CopyButtonLazyTests: XCTestCase {
     @MainActor
     func testLayoutAndWindowMovesDoNotFormatTextAndCopyWritesTheCurrentCompleteValue() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to verify native copy actions.") }
         _ = NSApplication.shared
         let pasteboard = NSPasteboard.withUniqueName()

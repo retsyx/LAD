@@ -212,6 +212,7 @@ final class ViewportPartOpacityTests: XCTestCase {
     /// passes; every published frame must complete and the view must go idle.
     @MainActor
     func testLiveViewportCompletesEveryFrameWithPartiallyOpaqueParts() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let application = NSApplication.shared

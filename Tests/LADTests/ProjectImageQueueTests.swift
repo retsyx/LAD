@@ -39,7 +39,7 @@ final class ProjectImageQueueTests: XCTestCase {
         XCTAssertTrue(state.messages.isEmpty)
         await state.prepareToQuit()
         let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: fixture.preferences.defaults)
         reopened.loadProject(saved, from: try XCTUnwrap(state.projectURL))
         XCTAssertEqual(reopened.pendingAttachments, [draft])
         XCTAssertEqual(reopened.queuedRequests.first?.attachments, [second])
@@ -86,14 +86,13 @@ final class ProjectImageQueueTests: XCTestCase {
     private struct Fixture {
         let directory: URL
         let state: AppState
-        private let originalCodex: Any?
+        let preferences: TestPreferences
 
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-image-queue-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            originalCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.newProject()
         }
 
@@ -104,8 +103,7 @@ final class ProjectImageQueueTests: XCTestCase {
 
         func cleanUp() {
             state.cancel()
-            if let originalCodex { UserDefaults.standard.set(originalCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

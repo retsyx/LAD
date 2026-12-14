@@ -47,6 +47,7 @@ final class ProjectFileDropTests: XCTestCase {
 
     @MainActor
     func testNativeEditableTextViewsAndRenameFieldEditorsKeepTextDropInsertion() throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: false)

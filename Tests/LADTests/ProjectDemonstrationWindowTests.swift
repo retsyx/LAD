@@ -9,6 +9,7 @@ import XCTest
 final class ProjectDemonstrationWindowTests: XCTestCase {
     @MainActor
     func testStoppingEasesBackToTheUsersCameraAndKeysReachItThroughTheWindow() async throws {
+        TestScreen.hold()
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal is required for viewport window tests.") }
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)

@@ -5,6 +5,7 @@ import XCTest
 final class LADHelpWindowTests: XCTestCase {
     @MainActor
     func testHelpWindowIsLazyAndRepeatedOpeningReusesOneNonmodalWindow() throws {
+        TestScreen.hold()
         try requireWindowServer()
         let controller = LADHelpWindowController()
         XCTAssertNil(controller.window, "Help must create a window only when requested.")
@@ -31,6 +32,7 @@ final class LADHelpWindowTests: XCTestCase {
 
     @MainActor
     func testClosingAndReopeningHelpPreservesTheProjectWindow() throws {
+        TestScreen.hold()
         try requireWindowServer()
         let owner = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 720, height: 520),
                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -61,6 +63,7 @@ final class LADHelpWindowTests: XCTestCase {
 
     @MainActor
     func testHelpCommandRestoresItsMinimizedWindow() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let controller = LADHelpWindowController()
         defer { controller.close() }

@@ -94,9 +94,10 @@ final class CodexVersionContextIntegrationTests: XCTestCase {
         let harness = try VersionHarness(queries: [["name": "lad_versions", "arguments": [:]],
             ["name": "lad_version", "arguments": ["reference": "v3"]]], waitsForResume: true)
         defer { harness.remove() }
-        let preferences = VersionPreferences(codex: harness.codex.executable.path)
-        defer { preferences.restore() }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: harness.directory.appendingPathComponent("autosaves")), python: harness.python.path)
+        let preferences = TestPreferences(codex: harness.codex.executable.path)
+        defer { preferences.remove() }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: harness.directory.appendingPathComponent("autosaves")), python: harness.python.path,
+                             defaults: preferences.defaults)
         state.newProject()
         defer { state.cancel() }
         let revisions = historicalRevisions()
@@ -216,17 +217,6 @@ private final class VersionActivityCapture: @unchecked Sendable {
     private var storage: [ProjectActivityEvent] = []
     var events: [ProjectActivityEvent] { lock.lock(); defer { lock.unlock() }; return storage }
     func append(_ event: ProjectActivityEvent) { lock.lock(); storage.append(event); lock.unlock() }
-}
-
-private struct VersionPreferences {
-    private let previousCodex = UserDefaults.standard.object(forKey: "codexPath")
-    init(codex: String) {
-        UserDefaults.standard.set(codex, forKey: "codexPath")
-    }
-    func restore() {
-        if let previousCodex { UserDefaults.standard.set(previousCodex, forKey: "codexPath") }
-        else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-    }
 }
 
 /// The mock Codex process exercises LAD's real task bridge and reads only the

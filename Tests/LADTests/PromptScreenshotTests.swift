@@ -14,6 +14,7 @@ final class PromptScreenshotTests: XCTestCase {
 
     @MainActor
     func testDraggedRegionIsAttachedAsAScreenshotIncludingLADPanelsOverIt() async throws {
+        TestScreen.hold()
         guard #available(macOS 14.4, *) else { throw XCTSkip("Screenshots require macOS 14.4.") }
         let fixture = Fixture()
         defer { fixture.close() }
@@ -90,6 +91,7 @@ final class PromptScreenshotTests: XCTestCase {
 
     @MainActor
     func testEscapeAClickOrClosingTheWindowCancelsTheSelection() throws {
+        TestScreen.hold()
         let fixture = Fixture()
         defer { fixture.close() }
         var results: [NSRect?] = []

@@ -165,6 +165,7 @@ final class PromptImageAttachmentTests: XCTestCase {
 
     @MainActor
     func testArchivedImageReachesActualQuickLookPreviewAndCleansUpWhenClosed() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -229,6 +230,7 @@ final class PromptImageAttachmentTests: XCTestCase {
 
     @MainActor
     func testMultipleImageCardsRenderAndTheirRemoveButtonsTargetOnlyOneImage() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         let red = try SourceImport.imageAttachment(data: png(.systemRed), name: "Red view")
         let blue = try SourceImport.imageAttachment(data: png(.systemBlue), name: "Blue view")
@@ -263,6 +265,7 @@ final class PromptImageAttachmentTests: XCTestCase {
 
     @MainActor
     func testEmptyHostedPromptKeepsItsEntireHeightEditable() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         let state = EditorFixtureState()
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 400, height: 130),

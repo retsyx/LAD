@@ -98,14 +98,10 @@ final class AppStateMaterialTests: XCTestCase {
     func testSuccessfulMaterialTurnCommitsDesignMaterialsWithoutChangingTheLibrary() async throws {
         let fixture = try AgentMaterialTurnFixture(delay: 0.3)
         defer { fixture.remove() }
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(fixture.codex.executable.path, forKey: "codexPath")
-        defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-        }
+        let preferences = TestPreferences(codex: fixture.codex.executable.path)
+        defer { preferences.remove() }
         let library = PartMaterialLibrary.shared.customMaterials
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         state.newProject()
         let source = ProjectRevision(model: .bracket, partLayout: fixture.layout, parts: fixture.layout.nodes)
         state.revisions = [source]

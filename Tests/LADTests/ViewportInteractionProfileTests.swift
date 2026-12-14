@@ -11,6 +11,7 @@ import XCTest
 final class ViewportInteractionProfileTests: XCTestCase {
     @MainActor
     func testProfileRealPreviewNavigationAndFeaturePicking() async throws {
+        TestScreen.hold()
         guard let path = ProcessInfo.processInfo.environment["LAD_VIEWPORT_PROFILE_PREVIEW"], !path.isEmpty else {
             throw XCTSkip("Set LAD_VIEWPORT_PROFILE_PREVIEW to a native preview result.json to profile interaction.")
         }

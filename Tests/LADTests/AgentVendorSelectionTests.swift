@@ -24,41 +24,39 @@ final class AgentVendorSelectionTests: XCTestCase {
 
     @MainActor
     func testUnsentNewDesignsFollowTheAgentForNewDesignsUntilOneIsChosenForThem() {
-        let key = AgentVendorPreference.preferenceKey
-        let old = UserDefaults.standard.object(forKey: key)
+        let preferences = TestPreferences(), defaults = preferences.defaults
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-agent-\(UUID().uuidString)")
         defer {
-            if let old { UserDefaults.standard.set(old, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
-        AgentVendorPreference.choose(.codex)
-        let following = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("following")))
+        AgentVendorPreference.choose(.codex, defaults: defaults)
+        let following = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("following")),
+                                 defaults: defaults)
         following.newProject()
-        let chosen = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("chosen")))
+        let chosen = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("chosen")),
+                              defaults: defaults)
         chosen.newProject()
         chosen.selectAgentVendor(.claude)
 
-        AgentVendorPreference.choose(.claude)
+        AgentVendorPreference.choose(.claude, defaults: defaults)
         XCTAssertEqual(following.agentVendor, .claude)
-        AgentVendorPreference.choose(.codex)
+        AgentVendorPreference.choose(.codex, defaults: defaults)
         XCTAssertEqual(following.agentVendor, .codex)
         XCTAssertEqual(chosen.agentVendor, .claude)
 
         // A new design restarts from the current choice.
         chosen.newProject()
-        AgentVendorPreference.choose(.claude)
+        AgentVendorPreference.choose(.claude, defaults: defaults)
         XCTAssertEqual(chosen.agentVendor, .claude)
     }
 
     func testAnExplicitExecutableKeepsItsAgentAvailableEvenWhenItsFileIsMissing() {
-        let key = ClaudeExecutable.preferenceKey
-        let old = UserDefaults.standard.object(forKey: key)
-        defer {
-            if let old { UserDefaults.standard.set(old, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
-        }
-        UserDefaults.standard.set("/nonexistent/LAD-test/claude", forKey: key)
-        XCTAssertFalse(AgentVendor.claude.isInstalled)
-        XCTAssertTrue(AgentVendor.claude.isAvailable)
+        let preferences = TestPreferences()
+        defer { preferences.remove() }
+        preferences.defaults.set("/nonexistent/LAD-test/claude", forKey: ClaudeExecutable.preferenceKey)
+        XCTAssertFalse(AgentVendor.claude.isInstalled(defaults: preferences.defaults))
+        XCTAssertTrue(AgentVendor.claude.isAvailable(defaults: preferences.defaults))
     }
 
     func testSelectionsSavedBeforeAgentChoiceRemainCodexSelections() throws {

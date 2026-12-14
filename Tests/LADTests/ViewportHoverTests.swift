@@ -161,6 +161,7 @@ final class ViewportHoverTests: XCTestCase {
 
     @MainActor
     func testHoverIgnoresThePointerOverAnotherLADWindow() async throws {
+        TestScreen.hold()
         let view = try await readyView()
         let screen = try XCTUnwrap(NSScreen.main).visibleFrame
         let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: screen.midX - 320, y: screen.midY - 240), size: view.frame.size),

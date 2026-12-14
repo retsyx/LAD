@@ -160,6 +160,7 @@ final class ViewportOrientationCubeTests: XCTestCase {
 
     @MainActor
     func testDetachmentAndWindowDeactivationCancelPendingClicks() throws {
+        TestScreen.hold()
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
         application.setActivationPolicy(.regular)

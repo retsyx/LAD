@@ -61,15 +61,9 @@ final class SystemSleepPreventionTests: XCTestCase {
 
     @MainActor
     func testPermissionPromptLetsTheMacSleepUntilItIsAnswered() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for the native permission prompt.") }
-        let permissions = AgentPermissionController.shared
-        let originalPolicy = UserDefaults.standard.object(forKey: AgentPermissionController.preferenceKey)
-        defer {
-            if let originalPolicy { UserDefaults.standard.set(originalPolicy, forKey: AgentPermissionController.preferenceKey) }
-            else { UserDefaults.standard.removeObject(forKey: AgentPermissionController.preferenceKey) }
-        }
-        permissions.policy = .ask
         // The agent asks LAD's MCP server for permission, then keeps working
         // briefly after the decision before answering.
         let server = ResourcePaths.root.appendingPathComponent("Engine/agent_server.py").path
@@ -83,7 +77,9 @@ final class SystemSleepPreventionTests: XCTestCase {
         LAD_MODEL
         """))
         defer { fixture.cleanUp() }
-        let state = fixture.state()
+        let permissions = AgentPermissionController(defaults: fixture.preferences.defaults)
+        XCTAssertEqual(permissions.policy, .ask)
+        let state = fixture.state(permissionController: permissions)
         defer { state.cancel() }
         state.prompt = "How thick are the walls?"; state.submit()
         try await waitUntil("The permission prompt did not appear.") { Self.permissionPanel() != nil }
@@ -139,26 +135,25 @@ final class SystemSleepPreventionTests: XCTestCase {
     private struct RequestFixture {
         let codex: FakeCodex
         let autosaves: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
 
         init(codex: FakeCodex) throws {
             self.codex = codex
             autosaves = codex.directory.appendingPathComponent("autosaves", isDirectory: true)
             try FileManager.default.createDirectory(at: autosaves, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
+            preferences = TestPreferences(codex: codex.executable.path)
         }
 
-        func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+        func state(permissionController: AgentPermissionController? = nil) -> AppState {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves), defaults: preferences.defaults,
+                                 permissionController: permissionController)
             state.newProject()
             state.selectAgentVendor(.codex)
             return state
         }
 
         func cleanUp() {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
     }

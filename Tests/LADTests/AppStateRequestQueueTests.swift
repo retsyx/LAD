@@ -443,24 +443,22 @@ final class AppStateRequestQueueTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let directory: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
 
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-request-queue-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
         }
 
         func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.newProject()
             return state
         }
 
         func cleanUp() {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

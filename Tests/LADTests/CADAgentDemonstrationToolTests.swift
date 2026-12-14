@@ -800,15 +800,13 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
         pathlib.Path('model.json').write_text(json.dumps({'status':config['status'],'message':'Shown.','model':model}))
         PY
         """)
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
+        let preferences = TestPreferences(codex: codex.executable.path)
         defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")),
-                             thumbnailRenderer: { _, _ in throw CancellationError() })
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: preferences.defaults)
         state.newProject()
         let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, partLayout: PartLayout(nodes: fixture.parts),
                                        parts: fixture.parts)

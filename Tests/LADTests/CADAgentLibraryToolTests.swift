@@ -210,13 +210,9 @@ final class CADAgentLibraryToolTests: XCTestCase {
         PY
         """)
         defer { codex.remove() }
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
-        defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-        }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")))
+        let preferences = TestPreferences(codex: codex.executable.path)
+        defer { preferences.remove() }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         state.newProject()
         state.prompt = "Remember that I want a black anodized finish."
         state.submit()

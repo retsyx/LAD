@@ -6,6 +6,7 @@ import XCTest
 final class PartsSidebarInteractionTests: XCTestCase {
     @MainActor
     func testPlainLeftClickSelectsAndDeselectsRenderedPartRow() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -30,6 +31,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testPlainLeftClickRemovesOnlyClickedPartFromMultipleSelection() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         // Prepare a multi-selection, then exercise the rendered row's actual
@@ -49,6 +51,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testPlainLeftClickRemovesChildSelectedThroughRenderedFolderRow() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -65,6 +68,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testShiftClickSelectsRenderedPartRangeInEitherDirection() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -83,6 +87,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testShiftClickDeselectsRenderedPartRangeInEitherDirection() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -100,6 +105,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testShiftClickPreservesSelectedPartsOutsideRenderedRange() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.selectPartNodes(["base", "board"])
@@ -114,6 +120,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testShiftClickSelectsRenderedFolderRangeInEitherDirection() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(separateFolders: true)
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -133,6 +140,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testShiftClickDeselectsRenderedFolderRangeInEitherDirection() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(separateFolders: true)
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state)
@@ -151,6 +159,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testNativeTextDropsMatchingPartIDsCannotReorganizeTheSidebar() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.selectPartNodes(["lid"])
@@ -219,6 +228,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testDroppingDraggedPartsMovesThemBetweenFoldersAndTheTopLevel() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state
@@ -298,6 +308,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
 
     @MainActor
     func testRowContextMenuHidesItsPartsTheSelectionOrTheOtherParts() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state

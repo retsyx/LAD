@@ -6,6 +6,7 @@ import XCTest
 final class AgentPermissionNativeTests: XCTestCase {
     @MainActor
     func testNativeSheetDisplaysRequestAndReturnsAllowAndDeny() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let preferences = try NativePermissionTestPreferences()
         defer { preferences.remove() }
@@ -39,6 +40,7 @@ final class AgentPermissionNativeTests: XCTestCase {
 
     @MainActor
     func testNativeRememberChoicePersistsInInjectedPreferences() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let preferences = try NativePermissionTestPreferences()
         defer { preferences.remove() }
@@ -71,6 +73,7 @@ final class AgentPermissionNativeTests: XCTestCase {
 
     @MainActor
     func testTaskCancellationDismissesNativeSheetWithoutRemembering() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let preferences = try NativePermissionTestPreferences()
         defer { preferences.remove() }
@@ -92,6 +95,7 @@ final class AgentPermissionNativeTests: XCTestCase {
 
     @MainActor
     func testClosingFallbackPanelPreservesAnExistingOwnerSheetAndGrantsNothing() async throws {
+        TestScreen.hold()
         try requireWindowServer()
         let preferences = try NativePermissionTestPreferences()
         defer { preferences.remove() }

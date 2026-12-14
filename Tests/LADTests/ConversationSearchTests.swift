@@ -108,6 +108,7 @@ final class ConversationSearchTests: XCTestCase {
 
     @MainActor
     func testSearchFieldRevealsAndStepsThroughMatchesWithoutFollowingNewMessages() async throws {
+        TestScreen.hold()
         let search = ConversationSearchController()
         let fixture = try Fixture(search: search)
         defer { fixture.close() }
@@ -302,7 +303,7 @@ final class ConversationSearchTests: XCTestCase {
         let host: NSHostingView<WorkspaceView>
         let window: NSWindow
         let directory: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
         let previousPolicy: NSApplication.ActivationPolicy
         let draft = "An unsent draft stays put."
 
@@ -315,8 +316,7 @@ final class ConversationSearchTests: XCTestCase {
             directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LAD-conversation-search-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
             let filler = String(repeating: "The enclosure keeps its wall thickness and fillet radius. ", count: 6)
             var messages = [ChatMessage(role: "user", content: "Design a mounting bracket with two holes.")]
             // Three matches: first, middle and last, so previous and next
@@ -333,7 +333,7 @@ final class ConversationSearchTests: XCTestCase {
             project.draftPrompt = draft
             let source = directory.appendingPathComponent("Conversation search check.lad")
             try ProjectStore.write(project, to: source)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.loadProject(project, from: source)
             host = NSHostingView(rootView: WorkspaceView(state: state, conversationSearch: search))
             host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -356,8 +356,7 @@ final class ConversationSearchTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
             try? FileManager.default.removeItem(at: directory)
         }

@@ -24,12 +24,12 @@ enum AgentVendor: String, Codable, CaseIterable, Sendable, Identifiable {
 
     /// An explicit (hidden) path preference is authoritative; otherwise the
     /// supported installations are discovered automatically.
-    var configuredExecutable: String {
+    func configuredExecutable(defaults: UserDefaults) -> String {
         switch self {
         case .codex:
-            return CodexExecutable.configuredPath(override: UserDefaults.standard.string(forKey: CodexExecutable.preferenceKey))
+            return CodexExecutable.configuredPath(override: defaults.string(forKey: CodexExecutable.preferenceKey))
         case .claude:
-            return ClaudeExecutable.configuredPath(override: UserDefaults.standard.string(forKey: ClaudeExecutable.preferenceKey))
+            return ClaudeExecutable.configuredPath(override: defaults.string(forKey: ClaudeExecutable.preferenceKey))
         }
     }
 
@@ -40,7 +40,7 @@ enum AgentVendor: String, Codable, CaseIterable, Sendable, Identifiable {
         }
     }
 
-    var isInstalled: Bool { resolveExecutable(configuredExecutable) != nil }
+    func isInstalled(defaults: UserDefaults) -> Bool { resolveExecutable(configuredExecutable(defaults: defaults)) != nil }
 
     private var preferenceKey: String {
         switch self {
@@ -52,9 +52,9 @@ enum AgentVendor: String, Codable, CaseIterable, Sendable, Identifiable {
     /// An explicit executable preference is authoritative even after its file
     /// disappears, so that agent remains a deliberate choice rather than being
     /// silently replaced by another installation or account.
-    var isAvailable: Bool {
-        let explicit = UserDefaults.standard.string(forKey: preferenceKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return !explicit.isEmpty || isInstalled
+    func isAvailable(defaults: UserDefaults) -> Bool {
+        let explicit = defaults.string(forKey: preferenceKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !explicit.isEmpty || isInstalled(defaults: defaults)
     }
 }
 
@@ -65,12 +65,12 @@ enum AgentVendorPreference {
     static let preferenceKey = "agentVendor"
     static let changed = Notification.Name("LADAgentVendorPreferenceChanged")
 
-    static var stored: AgentVendor? {
-        UserDefaults.standard.string(forKey: preferenceKey).flatMap(AgentVendor.init(rawValue:))
+    static func stored(defaults: UserDefaults) -> AgentVendor? {
+        defaults.string(forKey: preferenceKey).flatMap(AgentVendor.init(rawValue:))
     }
 
-    static func availableVendors() -> Set<AgentVendor> {
-        Set(AgentVendor.allCases.filter(\.isAvailable))
+    static func availableVendors(defaults: UserDefaults) -> Set<AgentVendor> {
+        Set(AgentVendor.allCases.filter { $0.isAvailable(defaults: defaults) })
     }
 
     /// An explicit choice is authoritative, like an explicit executable path.
@@ -81,14 +81,16 @@ enum AgentVendorPreference {
         return .codex
     }
 
-    static var defaultVendor: AgentVendor { defaultVendor(stored: stored, available: availableVendors()) }
+    static func defaultVendor(defaults: UserDefaults) -> AgentVendor {
+        defaultVendor(stored: stored(defaults: defaults), available: availableVendors(defaults: defaults))
+    }
 
     static func needsChoice(stored: AgentVendor?, available: Set<AgentVendor>) -> Bool {
         stored == nil && available.count > 1
     }
 
-    static func choose(_ vendor: AgentVendor) {
-        UserDefaults.standard.set(vendor.rawValue, forKey: preferenceKey)
+    static func choose(_ vendor: AgentVendor, defaults: UserDefaults) {
+        defaults.set(vendor.rawValue, forKey: preferenceKey)
         NotificationCenter.default.post(name: changed, object: nil)
     }
 }
@@ -97,8 +99,8 @@ enum AgentVendorPreference {
 enum AgentVendorChoicePrompt {
     /// Ask once, at the first launch that finds both agents installed.
     static func presentIfNeeded() {
-        let available = AgentVendorPreference.availableVendors()
-        guard AgentVendorPreference.needsChoice(stored: AgentVendorPreference.stored, available: available) else { return }
+        let available = AgentVendorPreference.availableVendors(defaults: .standard)
+        guard AgentVendorPreference.needsChoice(stored: AgentVendorPreference.stored(defaults: .standard), available: available) else { return }
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Choose an agent for new designs"
@@ -106,7 +108,7 @@ enum AgentVendorChoicePrompt {
         alert.addButton(withTitle: "Codex")
         alert.addButton(withTitle: "Claude")
         let response = alert.runModal()
-        AgentVendorPreference.choose(response == .alertSecondButtonReturn ? .claude : .codex)
+        AgentVendorPreference.choose(response == .alertSecondButtonReturn ? .claude : .codex, defaults: .standard)
     }
 }
 

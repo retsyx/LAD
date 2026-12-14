@@ -6,6 +6,7 @@ import XCTest
 final class ProjectResponseViewTests: XCTestCase {
     @MainActor
     func testAssistantQuestionUsesAndFocusesTheExistingComposerWithoutLosingItsDraft() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(queued: true)
         defer { fixture.close() }
         let editor = try await composer(in: fixture.host, showing: fixture.draft)
@@ -40,6 +41,7 @@ final class ProjectResponseViewTests: XCTestCase {
 
     @MainActor
     func testActualErrorsKeepTheExistingComposerEditable() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(queued: false)
         defer { fixture.close() }
         fixture.state.error = "The CAD runtime could not be started."
@@ -89,7 +91,7 @@ final class ProjectResponseViewTests: XCTestCase {
         let host: NSHostingView<WorkspaceView>
         let window: NSWindow
         let directory: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
         let previousPolicy: NSApplication.ActivationPolicy
         let draft = "Keep this unsent draft while Codex asks a question."
 
@@ -101,8 +103,7 @@ final class ProjectResponseViewTests: XCTestCase {
             application.finishLaunching()
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-response-ui-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
             var project = LADProject(messages: [ChatMessage(role: "user", content: "Can you change the lettering?")],
                 revisions: [], selectedRevisionID: nil, projectID: UUID(), projectName: "Reply composer check")
             project.draftPrompt = draft
@@ -112,7 +113,7 @@ final class ProjectResponseViewTests: XCTestCase {
             }
             let source = directory.appendingPathComponent("Reply composer check.lad")
             try ProjectStore.write(project, to: source)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.loadProject(project, from: source)
             host = NSHostingView(rootView: WorkspaceView(state: state))
             host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -135,8 +136,7 @@ final class ProjectResponseViewTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
             try? FileManager.default.removeItem(at: directory)
         }

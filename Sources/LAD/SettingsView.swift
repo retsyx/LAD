@@ -49,7 +49,7 @@ struct LADSettingsView: View {
     }
 
     private func refreshAvailableAgents() async {
-        availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors() }.value
+        availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors(defaults: .standard) }.value
     }
 
     var body: some View {
@@ -81,7 +81,7 @@ struct LADSettingsView: View {
             }
             Section("Agent") {
                 Picker("New designs", selection: Binding(get: { newDesignAgent },
-                                                         set: { AgentVendorPreference.choose($0) })) {
+                                                         set: { AgentVendorPreference.choose($0, defaults: .standard) })) {
                     ForEach(AgentVendor.allCases) { agent in
                         Text(agent.displayName).tag(agent).disabled(!canChooseAgent(agent))
                     }
@@ -207,7 +207,7 @@ struct CodexModelMenu: View {
                 }
                 Button("Refresh models") {
                     Task {
-                        availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors() }.value
+                        availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors(defaults: .standard) }.value
                         await catalog.refresh(executable: state.executable, force: true)
                         state.normalizeCodexSelection()
                     }
@@ -231,7 +231,7 @@ struct CodexModelMenu: View {
             state.normalizeCodexSelection()
         }
         .task(id: "\(codexPath)|\(claudePath)") {
-            availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors() }.value
+            availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors(defaults: .standard) }.value
         }
         .onChange(of: codexCatalog.models) { _, _ in state.normalizeCodexSelection() }
         .onChange(of: claudeCatalog.models) { _, _ in state.normalizeCodexSelection() }

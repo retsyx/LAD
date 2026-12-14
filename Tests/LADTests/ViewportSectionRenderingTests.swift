@@ -437,6 +437,7 @@ final class ViewportSectionRenderingTests: XCTestCase {
 
     @MainActor
     func testMovingPartKeepsRenderedPoseAndCapTogether() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live section movement.") }
         let app = NSApplication.shared
         let policy = app.activationPolicy()

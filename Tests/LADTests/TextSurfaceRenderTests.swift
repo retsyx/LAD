@@ -201,6 +201,7 @@ final class TextSurfaceRenderTests: XCTestCase {
     /// A selection dragged across list items shows on every line it covers,
     /// and nowhere else, as the window keeps it after drawing only what changed.
     func testDraggedSelectionShowsOnEveryLine() throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("Dragging needs a window server.") }
         let markdown = """
         - The case is printed, and the user checks real printed parts against the drawings.

@@ -39,14 +39,10 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         PY
         """)
         defer { codex.remove() }
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
-        defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-        }
+        let preferences = TestPreferences(codex: codex.executable.path)
+        defer { preferences.remove() }
 
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         defer { state.cancel() }
         state.newProject()
         let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]

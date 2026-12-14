@@ -185,6 +185,7 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
 
     @MainActor
     func testLiveFaceFlipAndCornerClicksWakeAnIdleViewportWhileDraggingDoesNot() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()

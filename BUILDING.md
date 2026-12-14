@@ -12,6 +12,8 @@ The build-time payload preparation uses the pinned dependencies in `Engine/requi
 
 You can also open `Package.swift` in Xcode to work on the native target. `LAD_BUILD_CONFIGURATION=debug Scripts/build-app.sh` packages a debug build. LAD supports **Apple Silicon (arm64) only**, on macOS 14 or later. All build and release tooling targets that architecture.
 
+`Scripts/test.sh` runs the Swift tests in parallel, each test in a process of its own. A test therefore keeps the preferences it sets in a domain of its own (`TestPreferences`, handed to `AppState(defaults:)`) rather than in the standard domain the processes share, and a test that shows windows on screen first calls `TestScreen.hold()`, so that one test process at a time activates itself and makes its windows key.
+
 ## Downloadable releases
 
 `Scripts/build-app.sh` creates the local development app. `Scripts/release.sh` builds a versioned DMG, signs the runtime and app, notarizes them, staples tickets, and verifies the actual app copied out of the mounted DMG. End users drag `LAD.app` onto the DMG's Applications shortcut; CAD dependencies are provisioned offline from the app's payload.

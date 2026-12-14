@@ -13,6 +13,7 @@ final class ViewportOrthographicZoomTests: XCTestCase {
     /// nearer the viewer than the floor by many times the zoomed distance.
     @MainActor
     func testCloseZoomDrawsTheWallInFrontOfTheZoomedFloor() async throws {
+        TestScreen.hold()
         let (view, window) = try await showIsometric(plateAndWall(), colors: [0: green, 1: red])
         defer { close(window) }
         let cursor = screen(SCNVector3(-1, 1.7, 0), in: view)
@@ -30,6 +31,7 @@ final class ViewportOrthographicZoomTests: XCTestCase {
     /// into the design, where switching to perspective would look from.
     @MainActor
     func testSwitchingToPerspectiveAfterACloseZoomPastAnEdgeKeepsTheSurface() async throws {
+        TestScreen.hold()
         let (view, window) = try await showIsometric(twoBlocks(), colors: [:])
         defer { close(window) }
         let top = SCNVector3(0, -3.05, 2)

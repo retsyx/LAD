@@ -375,6 +375,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     @MainActor
     func testHidingThePaneEndsAQuestionOnIt() async throws {
+        TestScreen.hold()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryDirectory()))
         state.newProject()
         let controller = ProjectLibraryPanelController()
@@ -706,6 +707,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     @MainActor
     func testDraggingOutWritesACopyAndKeepsTheItem() async throws {
+        TestScreen.hold()
         let root = try temporaryDirectory()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()
@@ -787,6 +789,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     @MainActor
     func testThePaneListsTheLibraryAndOpensTheSelectedDocument() async throws {
+        TestScreen.hold()
         let root = try temporaryDirectory()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()
@@ -885,6 +888,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     @MainActor
     func testThePaneKeepsFoldersOpenAsTheUserLeftThem() async throws {
+        TestScreen.hold()
         let root = try temporaryDirectory()
         let store = ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves"))
         let state = AppState(autosaveStore: store)
@@ -965,6 +969,7 @@ final class ProjectLibraryTests: XCTestCase {
 
     @MainActor
     func testFilesAndFoldersDroppedFromFinderAreAdded() async throws {
+        TestScreen.hold()
         let root = try temporaryDirectory()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()

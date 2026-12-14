@@ -69,6 +69,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
 
     @MainActor
     func testWindowAsksBeforeClosingStopsARequestAndForwardsItsOtherDelegateMessages() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to close a window.") }
         let state = AppState()
@@ -125,7 +126,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
             XCTFail("Both designs save")
             return false
         }, loadProject: { project, url in
-            let incoming = AppState(autosaveStore: fixture.autosaveStore())
+            let incoming = AppState(autosaveStore: fixture.autosaveStore(), defaults: fixture.preferences.defaults)
             incoming.loadProject(project, from: url)
             return incoming
         }, confirmOpen: { url, project, _ in
@@ -160,6 +161,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
 
     @MainActor
     func testWindowAnchorWrapsTheWindowsDelegateToAskBeforeClosingStopsItsRequest() async throws {
+        TestScreen.hold()
         _ = NSApplication.shared
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to close a window.") }
         let fixture = try RequestFixture()
@@ -257,29 +259,27 @@ private struct RequestFixture {
     private static let response = #"{"status":"message","message":"The walls are 2 mm thick.","model":null,"assetIDs":[]}"#
     let codex: FakeCodex
     let autosaves: URL
-    let oldCodex: Any?
+    let preferences: TestPreferences
     var directory: URL { codex.directory }
 
     init() throws {
         codex = try FakeCodex(responseJSON: Self.response, delay: 60)
         autosaves = codex.directory.appendingPathComponent("autosaves", isDirectory: true)
         try FileManager.default.createDirectory(at: autosaves, withIntermediateDirectories: false)
-        oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
+        preferences = TestPreferences(codex: codex.executable.path)
     }
 
     func autosaveStore() -> ProjectAutosaveStore { ProjectAutosaveStore(rootDirectory: autosaves) }
 
     func state() -> AppState {
-        let state = AppState(autosaveStore: autosaveStore())
+        let state = AppState(autosaveStore: autosaveStore(), defaults: preferences.defaults)
         state.newProject()
         state.selectAgentVendor(.codex)
         return state
     }
 
     func cleanUp() {
-        if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-        else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+        preferences.remove()
         codex.remove()
     }
 }

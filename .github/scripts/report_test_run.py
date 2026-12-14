@@ -3,11 +3,11 @@
 usage: report_test_run.py OUTCOME TEST_LOG MEMORY_LOG
 
 A successful run gets one notice with its peak memory use. A failed run gets
-one error listing failed XCTest cases and Python tests, the XCTest case that
-was running if the test process died, the crash reports, new diagnostic
-reports and relevant system log lines from around its end, memory samples
-and the end of the output. The complete system log window goes to the job
-log.
+one error listing failed XCTest cases and Python tests, the XCTest cases whose
+test process died, the crash reports, new diagnostic reports, relevant system
+log lines from around the end when the run itself ended inside a test, memory
+samples and the end of the output. The complete system log window goes to the
+job log.
 """
 import glob
 import json
@@ -19,6 +19,8 @@ import time
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 XCTEST_CASE = re.compile(r"^Test Case '-\[(.+?)\]' (started|passed|failed|skipped)")
+# A parallel run gives each test a process of its own and names the test when that process dies.
+XCTEST_EXIT = re.compile(r"^error: Process '\S*/xctest -XCTest (\S+) .*' (exited with .*)$")
 PYTHON_FAILURE = re.compile(r"^(?:FAIL|ERROR): \w+ \(")
 SAMPLE_FIELD = re.compile(r"(\w+)=(-?\d+)")
 CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
@@ -142,25 +144,35 @@ if outcome == "success":
     sys.exit(0)
 
 lines = read_lines(log_path)
-failed, running = [], None
+failed, ended, running = [], [], None
 for line in lines:
     if match := XCTEST_CASE.match(line):
         name, state = match.groups()
         running = name if state == "started" else None
         if state == "failed" and name not in failed:
             failed.append(name)
+    elif match := XCTEST_EXIT.match(line):
+        name, exit = match.groups()
+        ended.append((name.replace("/", " "), exit))
 failed += [line for line in lines if PYTHON_FAILURE.match(line)]
+# A parallel run prints a dead test's output among the others; its exit line names it.
+if running in {name for name, _ in ended}:
+    running = None
 
 report = []
 if failed:
     report += ["Failed tests:"] + [f"  {name}" for name in failed]
-if running:
+if ended:
+    report += ["Test processes that ended during their test:"] + [f"  {name}: {exit}" for name, exit in ended]
+if running or ended:
     since = os.stat(log_path).st_birthtime
-    report.append(f"Test process ended while running: {running}")
+    if running:
+        report.append(f"Test process ended while running: {running}")
     for path in crash_reports(since):
         report += describe_crash(path)
     report += ["New diagnostic reports:"] + new_diagnostic_reports(since)
-    report += ["System log around the end:"] + system_events(os.stat(log_path).st_mtime)
+    if running:
+        report += ["System log around the end:"] + system_events(os.stat(log_path).st_mtime)
 report += ["Memory: " + memory_peaks(samples)] + [f"  {line}" for line in samples[-MEMORY_LINES:]]
 report += ["Last output:"] + lines[-TAIL_LINES:]
 annotate("error", "Test failures", "\n".join(line[:LINE_LIMIT] for line in report))

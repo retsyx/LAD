@@ -8,6 +8,7 @@ import XCTest
 final class AssemblyMotionSliderInteractionTests: XCTestCase {
     @MainActor
     func testReleasingAtEitherEndRecentersAContinuousRevoluteSlider() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state, motion: fixture.motion)

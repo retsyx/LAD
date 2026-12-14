@@ -181,13 +181,9 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         for status in ["message", "ready"] {
             let fixture = try AgentImageTurnFixture(status: status, image: picture)
             defer { fixture.remove() }
-            let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(fixture.codex.executable.path, forKey: "codexPath")
-            defer {
-                if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-                else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-            }
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")))
+            let preferences = TestPreferences(codex: fixture.codex.executable.path)
+            defer { preferences.remove() }
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
             defer { await state.prepareToQuit() }
             state.newProject()
             state.prompt = "Show me the lid clearance."
@@ -219,13 +215,9 @@ final class CADAgentAttachImageToolTests: XCTestCase {
                 result = result.union(cq.Workplane('XY').box(1, 1, 1).translate((20, 0, 0)))
             """)
         defer { fixture.remove() }
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(fixture.codex.executable.path, forKey: "codexPath")
-        defer {
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
-        }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")))
+        let preferences = TestPreferences(codex: fixture.codex.executable.path)
+        defer { preferences.remove() }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         defer { await state.prepareToQuit() }
         state.newProject()
         state.prompt = "Show me the lid clearance."

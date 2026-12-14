@@ -6,6 +6,7 @@ import XCTest
 final class ProjectSidebarLayoutTests: XCTestCase {
     @MainActor
     func testCombinedInformationScrollLeavesProgramSpaceAndKeepsNativeBounds() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.selectedSolids = [0]
@@ -63,6 +64,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
 
     @MainActor
     func testExpandedProgramFillsTheDesignPaneAndScrollsCompleteLongSource() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(width: 360, height: 700)
@@ -170,7 +172,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let directory: URL
-        let oldCodex: Any?
+        let preferences: TestPreferences
         let state: AppState
         let model: ModelSpec
 
@@ -179,8 +181,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
             _ = NSApplication.shared
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-sidebar-layout-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-            UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
             let source = (0..<220).map { "# Source line \($0): " + String(repeating: "complete source remains scrollable ", count: 8) }.joined(separator: "\n")
                 + "\nresult = cq.Workplane('XY').box(10, 20, 5)\n# FINAL_SOURCE_LINE\n"
             model = ModelSpec(title: "Sidebar layout fixture", summary: "Native layout checks", units: "mm", script: source)
@@ -192,7 +193,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
             preview.topology = CADTopology(vertices: [], edges: [], faces: [],
                 parts: [CADPart(solidIndex: 0, area: 700, volume: 1000, bounds: preview.bounds, centroid: [5,10,2.5])])
             let revision = ProjectRevision(model: model, preview: preview, parts: parts)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
             state.revisions = [revision]
             state.selectedRevisionID = revision.id
             state.mesh = preview
@@ -200,8 +201,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
 
         func cleanUp() {
             state.cancel()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

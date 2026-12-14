@@ -6,6 +6,7 @@ import XCTest
 final class ProjectSidebarSplitViewTests: XCTestCase {
     @MainActor
     func testEmptyDesignAlwaysMountsTwoPanesAtDefaultFraction() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(empty: true)
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state, program: fixture.program)
@@ -18,6 +19,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
 
     @MainActor
     func testSelectionProgramAndContentUpdatesRetainNativeHostsAndDivider() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(state: fixture.state, program: fixture.program)
@@ -48,6 +50,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
 
     @MainActor
     func testNativeDividerAndExternalFractionChangesStaySynchronizedAcrossResize() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.setPartsPaneFraction(0.6)
@@ -70,6 +73,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
 
     @MainActor
     func testPixelMinimumNeverOverwritesStoredFractionDuringHeightOrWidthResize() async throws {
+        TestScreen.hold()
         let fixture = try Fixture(empty: true)
         defer { fixture.cleanUp() }
         fixture.state.setPartsPaneFraction(0.99)
@@ -89,6 +93,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
 
     @MainActor
     func testSharedDesignWindowsSynchronizeNativeDividerChanges() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let first = makeWindow(state: fixture.state, program: fixture.program)
@@ -108,6 +113,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
 
     @MainActor
     func testReplacingProjectResetsFractionWithoutReplacingNativePaneHosts() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.setPartsPaneFraction(0.42)

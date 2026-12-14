@@ -7,6 +7,7 @@ import XCTest
 final class ViewportCommandCursorTests: XCTestCase {
     @MainActor
     func testStationaryCommandPressImmediatelyClearsHoverAndDrawsAfterIdle() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -35,6 +36,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testCommandEnterAndMovementSuppressHoverAndExitRestoresArrow() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -54,6 +56,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testModifierReleaseKeepsAcceptedGrabAliveAndMouseUpHonorsHeldCommand() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -88,6 +91,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testLocalModifierMonitorWorksWithComposerFirstResponderAndStopsOnDetach() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -124,6 +128,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testModifierEventsBelongToTheirKeyWindowAndDeactivationClearsHand() async throws {
+        TestScreen.hold()
         let first = try Host(origin: NSPoint(x: 50, y: 50))
         defer { first.close() }
         try await first.ready()
@@ -152,6 +157,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testCommandClearsHoverWithoutClearingSelectedFeature() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -167,6 +173,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testFlippedContentUsesNativePointerOwnershipNearViewportBoundary() async throws {
+        TestScreen.hold()
         let host = try Host(flipped: true)
         defer { host.close() }
         try await host.ready()
@@ -180,6 +187,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testStaleViewportFeedbackDoesNotReplaceAnotherControlsIBeam() async throws {
+        TestScreen.hold()
         let host = try Host()
         defer { host.close() }
         try await host.ready()
@@ -206,6 +214,7 @@ final class ViewportCommandCursorTests: XCTestCase {
 
     @MainActor
     func testNavigationHandStillClearsOnWindowDeactivation() async throws {
+        TestScreen.hold()
         for middleButton in [false, true] {
             let host = try Host()
             defer { host.close() }

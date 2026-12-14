@@ -430,6 +430,9 @@ final class AppState {
     private var autosaveWrite: AutosaveWrite?
     private var preserveUnreadableSession = false
     private let autosaveStore: ProjectAutosaveStore
+    /// The app preferences this design reads and writes.
+    private let defaults: UserDefaults
+    private let permissionController: AgentPermissionController?
     private let runtimeOverride: String?
     private var isActiveProject = false
     private var lastNotedRecentURL: URL?
@@ -453,8 +456,11 @@ final class AppState {
          assemblyGrabSolver: @escaping @Sendable (AssemblyGrabContext, [String: Double], [Double]) async throws -> AssemblyPose = {
              try $0.solve(positions: $1, screenPoint: $2)
          },
-         geometryCache: CADGeometryCache? = CADGeometryCache.viewport) {
+         geometryCache: CADGeometryCache? = CADGeometryCache.viewport,
+         defaults: UserDefaults = .standard, permissionController: AgentPermissionController? = nil) {
         self.autosaveStore = autosaveStore
+        self.defaults = defaults
+        self.permissionController = permissionController
         self.geometryCache = geometryCache
         runtimeOverride = python
         projectThumbnailRenderer = thumbnailRenderer
@@ -485,13 +491,13 @@ final class AppState {
     private func adoptPreferredAgentIfUnused() {
         guard agentFollowsNewDesignPreference, projectReady, !projectSavingEnabled, messages.isEmpty, revisions.isEmpty,
               queuedRequests.isEmpty, !isWorking, editingQueuedRequestID == nil else { return }
-        switchAgentVendor(to: AgentVendorPreference.defaultVendor)
+        switchAgentVendor(to: AgentVendorPreference.defaultVendor(defaults: defaults))
     }
 
     private static let recentProjectPathKey = "lastAutosavedProjectPath"
     private static let recentProjectIDKey = "lastAutosavedProjectID"
-    static var recentProjectURL: URL? {
-        UserDefaults.standard.string(forKey: recentProjectPathKey).map { URL(fileURLWithPath: $0) }
+    static func recentProjectURL(defaults: UserDefaults) -> URL? {
+        defaults.string(forKey: recentProjectPathKey).map { URL(fileURLWithPath: $0) }
     }
 
     var posedPreview: PreviewMesh? {
@@ -599,7 +605,7 @@ final class AppState {
     var canSaveNew: Bool { canSaveProject && !revisions.isEmpty && !isWorking }
     var python: String { runtimeOverride ?? EngineService.defaultPython }
     var agentVendor: AgentVendor { codexSettings.vendor }
-    var executable: String { agentVendor.configuredExecutable }
+    var executable: String { agentVendor.configuredExecutable(defaults: defaults) }
     var model: String { codexSettings.model }
     var reasoningEffort: CodexReasoningEffort {
         let effort = CodexReasoningEffort(rawValue: codexSettings.reasoningEffort) ?? .defaultConfiguration
@@ -613,7 +619,7 @@ final class AppState {
         let fallback = CodexModelSelection.normalizedEffort(effort.rawValue, for: selected) ?? ""
         return CodexReasoningEffort(rawValue: fallback) ?? .defaultConfiguration
     }
-    var threads: Int { let count = UserDefaults.standard.integer(forKey: "workerThreads"); return count > 0 ? count : ProcessInfo.processInfo.activeProcessorCount }
+    var threads: Int { let count = defaults.integer(forKey: "workerThreads"); return count > 0 ? count : ProcessInfo.processInfo.activeProcessorCount }
     var activityStatus: String {
         guard let runningCodexSelection else { return activity }
         return "\(activity) · \(runningCodexSelection)"
@@ -700,7 +706,7 @@ final class AppState {
 
     private func normalizedCodexSettings(_ settings: CodexProjectSettings) -> CodexProjectSettings {
         let catalog = CodexModelCatalog.catalog(for: settings.vendor)
-        guard catalog.matches(executable: settings.vendor.configuredExecutable), !catalog.isLoading else { return settings }
+        guard catalog.matches(executable: settings.vendor.configuredExecutable(defaults: defaults)), !catalog.isLoading else { return settings }
         return Self.normalizedCodexSettings(settings, models: catalog.models,
                                             configuredModelID: catalog.configuredModelID,
                                             configuredReasoningEffort: catalog.configuredReasoningEffort)
@@ -732,8 +738,8 @@ final class AppState {
         if let url { openProject(url, restoringProjectID: restoringProjectID); return }
         if !restoringRecent { newProject(); return }
         let token = UUID()
-        let recentURL = Self.recentProjectURL
-        let recentID = UserDefaults.standard.string(forKey: Self.recentProjectIDKey).flatMap(UUID.init(uuidString:))
+        let recentURL = Self.recentProjectURL(defaults: defaults)
+        let recentID = defaults.string(forKey: Self.recentProjectIDKey).flatMap(UUID.init(uuidString:))
         operationID = token; isWorking = true; activity = "Restoring session…"
         operation = Task {
             do {
@@ -908,7 +914,7 @@ final class AppState {
         resetPrintGeometry()
         projectionMode = .perspective
         displayMode = .edges
-        codexSettings = normalizedCodexSettings(CodexProjectSettings(vendor: AgentVendorPreference.defaultVendor))
+        codexSettings = normalizedCodexSettings(CodexProjectSettings(vendor: AgentVendorPreference.defaultVendor(defaults: defaults)))
         agentFollowsNewDesignPreference = true
         messages = []; revisions = []; selectedRevisionID = nil; recentPreviewRevisionIDs = []
         conversationFocus = nil; pendingRequestSelection = nil
@@ -1356,7 +1362,7 @@ final class AppState {
         error = nil; notice = nil; isWorking = true; activity = "Designing…"
         let settings = request.codexSettings ?? codexSettings
         let vendor = settings.vendor
-        let path = vendor.configuredExecutable, modelName = settings.model, runtime = python, cores = threads
+        let path = vendor.configuredExecutable(defaults: defaults), modelName = settings.model, runtime = python, cores = threads
         let effort = CodexReasoningEffort(rawValue: settings.reasoningEffort) ?? .defaultConfiguration
         let catalog = CodexModelCatalog.catalog(for: vendor)
         let modelStatus = vendor.displayName + " · " + CodexModelSelection.statusLabel(modelID: modelName, effort: effort,
@@ -1411,6 +1417,7 @@ final class AppState {
                         self.setSteeringAvailable(available)
                     }
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
+                   permissionController: permissionController,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                    library: libraryConnection())
                 // Take the single-use validated geometry before any early exit,
@@ -1502,6 +1509,7 @@ final class AppState {
                             self.setSteeringAvailable(available)
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
+                       permissionController: permissionController,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                        library: libraryConnection(), attachedImages: earlierImages)
                     if case .ready(let candidate) = repairResult {
@@ -3688,7 +3696,7 @@ final class AppState {
         panel.title = "Export design"
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = "\(safeName(title)).step"
-        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title))
+        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
         panel.accessoryView = options
         guard SavePanelPresentation.runModal(panel) == .OK, let url = panel.url else { return }
         exportSTEP(to: url, for3DPrinting: options.for3DPrinting,
@@ -3706,7 +3714,7 @@ final class AppState {
         panel.title = "Export selected parts"
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(safeName(title)) selected parts.step"
-        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title))
+        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
         panel.accessoryView = options
         guard SavePanelPresentation.runModal(panel) == .OK, let url = panel.url,
               revisionID == selectedRevisionID, sessionID == projectSessionID else { return }
@@ -3884,11 +3892,11 @@ final class AppState {
             lastRememberedProjectURL = url
         }
         guard isActiveProject else { return }
-        if UserDefaults.standard.string(forKey: Self.recentProjectPathKey) != url.path {
-            UserDefaults.standard.set(url.path, forKey: Self.recentProjectPathKey)
+        if defaults.string(forKey: Self.recentProjectPathKey) != url.path {
+            defaults.set(url.path, forKey: Self.recentProjectPathKey)
         }
-        if UserDefaults.standard.string(forKey: Self.recentProjectIDKey) != projectID.uuidString {
-            UserDefaults.standard.set(projectID.uuidString, forKey: Self.recentProjectIDKey)
+        if defaults.string(forKey: Self.recentProjectIDKey) != projectID.uuidString {
+            defaults.set(projectID.uuidString, forKey: Self.recentProjectIDKey)
         }
     }
 

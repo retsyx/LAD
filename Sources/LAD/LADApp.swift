@@ -85,7 +85,7 @@ private struct ProjectWindowRoot: View {
                 let restoreRecent = coordinator.claimInitialRestore(
                     forDefaultWindow: source == nil && request == nil && !restoredWindow)
                 let shouldStart = coordinator.register(session, id: windowID,
-                    sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL : nil),
+                    sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL(defaults: .standard) : nil),
                     isImplicitWindow: request == nil && storedFilePath.isEmpty)
                 configureOpenHandler()
                 let openedExternal = coordinator.startInitialExternalProject(in: windowID)
@@ -243,7 +243,7 @@ private struct ProjectCommands: Commands {
 @MainActor
 final class LADAppDelegate: NSObject, NSApplicationDelegate {
     let projectWindows = ProjectWindowCoordinator()
-    let recentProjects = RecentProjects(initialURL: AppState.recentProjectURL)
+    let recentProjects = RecentProjects(initialURL: AppState.recentProjectURL(defaults: .standard))
     let helpWindow = LADHelpWindowController()
     private var isTerminating = false
 

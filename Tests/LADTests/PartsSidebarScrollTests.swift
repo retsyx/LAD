@@ -6,6 +6,7 @@ import XCTest
 final class PartsSidebarScrollTests: XCTestCase {
     @MainActor
     func testNewRevisionDiscardsThePreviousRevisionsClampedScrollAnchor() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(PartsSidebar(state: fixture.state), size: NSSize(width: 340, height: 420))
@@ -31,6 +32,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testNestedChildSelectionAndDeselectionPreserveMiddleScrollPosition() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(PartsSidebar(state: fixture.state), size: NSSize(width: 340, height: 420))
@@ -61,6 +63,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testClickingVisibleNestedChildDoesNotJumpItsScrolledPane() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(PartsSidebar(state: fixture.state), size: NSSize(width: 340, height: 420))
@@ -82,6 +85,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testNearBottomSelectionPreservesOffsetExceptForRealViewportClamping() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(PartsSidebar(state: fixture.state), size: NSSize(width: 340, height: 420))
@@ -103,6 +107,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testExplicitScrollAfterViewportClampReplacesThePreviousAnchor() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(PartsSidebar(state: fixture.state), size: NSSize(width: 340, height: 420))
@@ -130,6 +135,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testWorkspaceMeasurementsAndDividerResizeKeepTwoPanesAndScrolledContent() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let window = makeWindow(WorkspaceView(state: fixture.state), size: NSSize(width: 1280, height: 1000))
@@ -184,6 +190,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testScrolledPartDropUsesTheInnermostFolderUnderThePointer() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state
@@ -242,6 +249,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testStationaryDragScrollsAtBothEdgesAndStopsOnExit() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state
@@ -286,6 +294,7 @@ final class PartsSidebarScrollTests: XCTestCase {
 
     @MainActor
     func testHoverOpensClosedFolderAndRetargetsTheSameDrag() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let state = fixture.state

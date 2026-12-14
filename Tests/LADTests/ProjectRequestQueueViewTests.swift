@@ -8,12 +8,12 @@ import XCTest
 final class ProjectRequestQueueViewTests: XCTestCase {
     @MainActor
     func testQueuedEditingUsesTheSingleMainComposerAndRestoresItsDraft() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to check the native composer.") }
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-queue-composer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(directory.appendingPathComponent("missing-codex").path, forKey: "codexPath")
+        let preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
         let first = ProjectQueuedRequest(content: "Add ventilation slots to the lid", codexSettings:
             CodexProjectSettings(model: "queued-fixture-model", reasoningEffort: "high"))
         let second = ProjectQueuedRequest(content: "Round the enclosure corners")
@@ -25,7 +25,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         project.queuePaused = true
         let projectURL = directory.appendingPathComponent("Queued composer check.lad")
         try ProjectStore.write(project, to: projectURL)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
         state.loadProject(project, from: projectURL)
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -39,8 +39,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -90,6 +89,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
 
     @MainActor
     func testComposerReturnQueuesTheDraftAndOptionReturnAddsANewline() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to check the native composer.") }
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-composer-keys-\(UUID().uuidString)", isDirectory: true)
@@ -141,13 +141,13 @@ final class ProjectRequestQueueViewTests: XCTestCase {
 
     @MainActor
     func testCommandReturnDispatchesTheFirstQueuedRequestAfterReorderingAndKeepsTheDraft() async throws {
+        TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to check the native composer.") }
         _ = NSApplication.shared
         let codex = try FakeCodex(responseJSON: #"{"status":"message","message":"Ready for more information.","assetIDs":[],"model":null}"#,
                                   delay: 10)
-        let oldCodex = UserDefaults.standard.object(forKey: "codexPath")
-        UserDefaults.standard.set(codex.executable.path, forKey: "codexPath")
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: codex.directory))
+        let preferences = TestPreferences(codex: codex.executable.path)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: codex.directory), defaults: preferences.defaults)
         state.newProject()
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -157,8 +157,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         defer {
             state.cancel()
             window.orderOut(nil); window.contentView = nil; window.close()
-            if let oldCodex { UserDefaults.standard.set(oldCodex, forKey: "codexPath") }
-            else { UserDefaults.standard.removeObject(forKey: "codexPath") }
+            preferences.remove()
             codex.remove()
         }
         window.makeKeyAndOrderFront(nil)

@@ -89,6 +89,7 @@ final class ProjectLibraryViewerTests: XCTestCase {
     }
 
     func testAMarkdownDocumentOpensInLADAndFollowsTheLibrary() async throws {
+        TestScreen.hold()
         let (state, root) = try await makeState()
         try Data("# Notes\nAnodize\nblack.\n".utf8).write(to: root.appendingPathComponent("Notes.md"))
         try Data("Plain\n".utf8).write(to: root.appendingPathComponent("Plan.markdown"))

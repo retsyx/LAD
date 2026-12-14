@@ -6,6 +6,7 @@ import XCTest
 final class ProjectActivityPanelMovementTests: XCTestCase {
     @MainActor
     func testMovingPanelRetainsRequestedFramesWhileLogAndRenderContentChanges() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.close() }
         let panel = fixture.panel
@@ -65,6 +66,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
 
     @MainActor
     func testMovingAndResizingOwnerLeavesIndependentActivityFrameUnchanged() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.close() }
         let panel = fixture.panel
@@ -93,6 +95,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
 
     @MainActor
     func testOwnerMinimizeRestoresOnlyAnExplicitlyOpenActivityPanel() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.close() }
         let panel = fixture.panel
@@ -131,6 +134,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
 
     @MainActor
     func testNativeUserResizeAndSizeConstraintsSurviveSubsequentContentMeasurement() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.close() }
         let panel = fixture.panel

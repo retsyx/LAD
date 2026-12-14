@@ -6,6 +6,7 @@ import XCTest
 final class ProjectRevisionPickerViewTests: XCTestCase {
     @MainActor
     func testClickingAVersionRowSelectsOnlyTheRequestedRevision() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let third = fixture.state.revisions[2].id
@@ -31,6 +32,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
 
     @MainActor
     func testReturnRenamesInactiveAndActiveRowsWithoutNavigating() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let first = fixture.state.revisions[0].id
@@ -66,6 +68,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
 
     @MainActor
     func testEscapeDiscardsAnInlineNameAndDoesNotNavigate() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let first = fixture.state.revisions[0].id
@@ -96,6 +99,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
 
     @MainActor
     func testVersionNamingRemainsAvailableWhileHistoryNavigationIsBlocked() async throws {
+        TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         fixture.state.isWorking = true
