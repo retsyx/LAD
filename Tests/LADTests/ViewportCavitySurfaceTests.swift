@@ -26,10 +26,11 @@ final class ViewportCavitySurfaceTests: XCTestCase {
         XCTAssertFalse(innerFaces.isEmpty)
         var checked = 0, inverted = [Int]()
         func vector(_ values: [Double]) -> SIMD3<Double> { SIMD3(values[0], values[1], values[2]) }
+        let vertices = preview.vertices
         for (index, triangle) in preview.triangles.enumerated() where innerFaces.contains(triangleFaces[index]) {
-            let a = vector(preview.vertices[triangle[0]])
-            let b = vector(preview.vertices[triangle[1]])
-            let c = vector(preview.vertices[triangle[2]])
+            let a = vector(vertices[triangle[0]])
+            let b = vector(vertices[triangle[1]])
+            let c = vector(vertices[triangle[2]])
             let plane = simd_cross(b - a, c - a)
             guard simd_length_squared(plane) > 1e-20 else { continue }
             let outward = triangle.reduce(SIMD3<Double>.zero) { $0 + vector(normals[$1]) }
@@ -95,10 +96,11 @@ final class ViewportCavitySurfaceTests: XCTestCase {
         var checked = 0, inverted = [Int](), meshArea = 0.0
         var meshAreaByFace = Array(repeating: 0.0, count: topology.faces.count)
         func vector(_ values: [Double]) -> SIMD3<Double> { SIMD3(values[0], values[1], values[2]) }
+        let vertices = preview.vertices
         for (index, triangle) in preview.triangles.enumerated() {
-            let a = vector(preview.vertices[triangle[0]])
-            let b = vector(preview.vertices[triangle[1]])
-            let c = vector(preview.vertices[triangle[2]])
+            let a = vector(vertices[triangle[0]])
+            let b = vector(vertices[triangle[1]])
+            let c = vector(vertices[triangle[2]])
             let plane = simd_cross(b - a, c - a)
             let twiceArea = simd_length(plane)
             guard twiceArea > 1e-10 else { continue }
