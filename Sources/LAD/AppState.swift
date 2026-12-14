@@ -104,6 +104,9 @@ final class AppState {
     /// Long-term documents kept with this design, which the user and the
     /// agent arrange.
     private(set) var library = ProjectLibrary()
+    /// The library folders left open in the library pane. A folder inside a
+    /// closed folder stays open for when that folder opens again.
+    private(set) var libraryExpandedFolderIDs = Set<UUID>()
     /// Opens a library document's staged copy with the app LAD checked. Tests
     /// observe it instead.
     @ObservationIgnored var openLibraryFile: @MainActor (_ file: URL, _ application: URL) async throws -> Void = { file, application in
@@ -897,6 +900,7 @@ final class AppState {
         projectMaterials = []
         // The default folders alone don't start saving a new design.
         library = ProjectLibrary.initial()
+        libraryExpandedFolderIDs = []
         partsPaneFraction = 0.75
         showGrid = true
         printVersionView = false
@@ -3164,6 +3168,12 @@ final class AppState {
         if edited != library { setLibrary(edited) }
     }
 
+    func setLibraryFolderExpanded(_ id: UUID, isExpanded: Bool) {
+        guard library.item(id)?.isFolder == true, libraryExpandedFolderIDs.contains(id) != isExpanded else { return }
+        if isExpanded { libraryExpandedFolderIDs.insert(id) } else { libraryExpandedFolderIDs.remove(id) }
+        autosave()
+    }
+
     /// Opens a document from a read-only copy with the chosen app, or the app
     /// the system opens its kind of file with, once that app checks out.
     /// Programs and scripts are never opened.
@@ -3205,6 +3215,8 @@ final class AppState {
     /// wait for something that does.
     private func setLibrary(_ edited: ProjectLibrary, addsDocuments: Bool = false) {
         library = edited
+        let expanded = libraryExpandedFolderIDs.filter { edited.item($0)?.isFolder == true }
+        if expanded.count != libraryExpandedFolderIDs.count { libraryExpandedFolderIDs = expanded }
         guard projectReady, !preserveUnreadableSession else { return }
         if addsDocuments { projectSavingEnabled = true }
         autosave()
@@ -3927,6 +3939,7 @@ final class AppState {
         projectMaterials = project.projectMaterials ?? []
         // Reading the design validated its library.
         library = ProjectLibrary(validated: project.library ?? [])
+        libraryExpandedFolderIDs = Set(project.libraryExpandedFolderIDs ?? [])
         partsPaneFraction = project.partsPaneFraction
         projectActivity.restore(project.taskAudits ?? [])
         showGrid = project.showGrid ?? true
@@ -4268,6 +4281,8 @@ final class AppState {
                    recentPartColors: recentPartColors.isEmpty ? nil : recentPartColors,
                    projectMaterials: projectMaterials.isEmpty ? nil : projectMaterials,
                    library: library.isEmpty ? nil : library.items,
+                   libraryExpandedFolderIDs: libraryExpandedFolderIDs.isEmpty ? nil
+                       : library.items.compactMap { libraryExpandedFolderIDs.contains($0.id) ? $0.id : nil },
                    taskAudits: taskAudits.isEmpty ? nil : taskAudits,
                    queuedRequests: queuedRequests.isEmpty ? nil : queuedRequests,
                    draftPrompt: draftPrompt.isEmpty ? nil : draftPrompt,

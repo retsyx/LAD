@@ -52,7 +52,8 @@ enum ProjectArchive {
                                projectionMode: project.projectionMode, displayMode: project.displayMode,
                                partsPaneFraction: project.partsPaneFraction,
                                recentPartColors: project.recentPartColors, projectMaterials: project.projectMaterials,
-                               library: library, taskAudits: taskAudits,
+                               library: library, libraryExpandedFolderIDs: project.libraryExpandedFolderIDs,
+                               taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
                                draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: writer.assets)
         return archive
@@ -107,7 +108,8 @@ enum ProjectArchive {
                           printVersionView: archive.printVersionView, printLayoutView: archive.printLayoutView,
                           projectionMode: archive.projectionMode,
                           displayMode: archive.displayMode, recentPartColors: archive.recentPartColors,
-                          projectMaterials: archive.projectMaterials, library: library, taskAudits: taskAudits, queuedRequests: queuedRequests,
+                          projectMaterials: archive.projectMaterials, library: library,
+                          libraryExpandedFolderIDs: archive.libraryExpandedFolderIDs, taskAudits: taskAudits, queuedRequests: queuedRequests,
                           draftPrompt: archive.draftPrompt, draftAttachments: draftAttachments,
                           queuePaused: archive.queuePaused, partsPaneFraction: archive.partsPaneFraction ?? 0.75)
     }
@@ -129,6 +131,7 @@ enum ProjectArchive {
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
         var library: [ArchivedLibraryItem]?
+        var libraryExpandedFolderIDs: [UUID]?
         var taskAudits: [ArchivedTaskAudit]?
         var queuedRequests: [ArchivedQueuedRequest]?
         var draftPrompt: String?

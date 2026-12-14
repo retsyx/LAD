@@ -58,7 +58,8 @@ struct ProjectLibraryView: View {
                     .help("New folder").accessibilityLabel("New Folder")
             }.padding(16)
             Divider()
-            ProjectLibraryOutline(state: state, library: state.library, controller: outline)
+            ProjectLibraryOutline(state: state, library: state.library, expandedFolderIDs: state.libraryExpandedFolderIDs,
+                                  controller: outline)
                 .overlay {
                     if state.library.isEmpty {
                         ContentUnavailableView("No documents", systemImage: "books.vertical").allowsHitTesting(false)
@@ -153,6 +154,15 @@ final class ProjectLibraryOutlineController {
 final class ProjectLibraryOutlineView: NSOutlineView {
     var onOpen: (() -> Void)?
     var onDelete: (() -> Void)?
+    /// A folder about to close, and whether the open folders inside it close
+    /// too, as Option makes them; otherwise they open again with it.
+    var onCollapse: ((_ item: Any?, _ withFolders: Bool) -> Void)?
+
+    /// Clicking, the keyboard and Option all close folders here.
+    override func collapseItem(_ item: Any?, collapseChildren: Bool) {
+        onCollapse?(item, collapseChildren)
+        super.collapseItem(item, collapseChildren: collapseChildren)
+    }
 
     private func handle(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
@@ -190,6 +200,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
     let state: AppState
     /// Read by the pane's body, so a library change updates the outline.
     let library: ProjectLibrary
+    let expandedFolderIDs: Set<UUID>
     let controller: ProjectLibraryOutlineController
 
     static let itemType = NSPasteboard.PasteboardType("studio.lad.library-item")
@@ -231,7 +242,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         context.coordinator.attach(outline)
         context.coordinator.controller = controller
         controller.coordinator = context.coordinator
-        context.coordinator.show(library)
+        context.coordinator.show(library, expanded: expandedFolderIDs)
         controller.revealPending()
         return scroll
     }
@@ -240,7 +251,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         context.coordinator.state = state
         context.coordinator.controller = controller
         controller.coordinator = context.coordinator
-        context.coordinator.show(library)
+        context.coordinator.show(library, expanded: expandedFolderIDs)
         controller.revealPending()
     }
 
@@ -259,9 +270,14 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         private var items = [UUID: ProjectLibraryItem]()
         private var children = [UUID?: [ProjectLibraryItem]]()
         private var nodes = [UUID: Node]()
+        /// The folders the design keeps open, including those inside a
+        /// closed folder.
+        private var expanded = Set<UUID>()
+        /// Reloading collapses and reopens folders without the user.
+        private var isReloading = false
         /// The item being renamed, and a library change that waits for it.
         private var renamingID: UUID?
-        private var waitingLibrary: ProjectLibrary?
+        private var waiting: (library: ProjectLibrary, expanded: Set<UUID>)?
 
         init(state: AppState) { self.state = state }
 
@@ -276,31 +292,65 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             outline.menu = menu
             outline.onOpen = { [weak self] in self?.openSelection() }
             outline.onDelete = { [weak self] in self?.confirmRemoval(self?.selectedIDs() ?? []) }
+            outline.onCollapse = { [weak self] item, withFolders in self?.collapsing(item, withFolders: withFolders) }
         }
 
         // MARK: Contents
 
-        func show(_ library: ProjectLibrary) {
-            guard library != self.library else { return }
-            guard renamingID == nil else { waitingLibrary = library; return }
-            let expanded = nodes.values.filter { outline?.isItemExpanded($0) == true }.map(\.id)
+        func show(_ library: ProjectLibrary, expanded: Set<UUID>) {
+            guard library != self.library || expanded != self.expanded else { return }
+            guard renamingID == nil else { waiting = (library, expanded); return }
             let selected = selectedIDs()
             self.library = library
+            self.expanded = expanded
             items = Dictionary(uniqueKeysWithValues: library.items.map { ($0.id, $0) })
             nodes = nodes.filter { items[$0.key] != nil }
-            reload(expanded: expanded, selected: selected)
+            reload(selected: selected)
         }
 
-        private func reload(expanded: [UUID], selected: [UUID]) {
+        /// Shows the design's library as it is now.
+        private func refresh() { show(state.library, expanded: state.libraryExpandedFolderIDs) }
+
+        private func reload(selected: [UUID]) {
             // Each level lists its folders and documents together in name order, as Finder does.
             children = Dictionary(grouping: library.items, by: \.parentID).mapValues { $0.sorted(by: ProjectLibrary.nameOrder) }
             guard let outline else { return }
+            isReloading = true
             outline.reloadData()
+            // The outline keeps its items' expansion; the design's open folders replace it.
+            for node in nodes.values where outline.isItemExpanded(node) && !isOpen(node.id) {
+                outline.collapseItem(node, collapseChildren: true)
+            }
             // Parents first, so each folder is in the outline when expanded.
-            for id in expanded.filter({ items[$0] != nil }).sorted(by: { depth($0) < depth($1) }) {
+            for id in expanded.filter(isOpen).sorted(by: { depth($0) < depth($1) }) {
                 outline.expandItem(node(id))
             }
+            isReloading = false
             select(selected)
+        }
+
+        /// Whether a folder shows open: it and every folder around it are open.
+        private func isOpen(_ id: UUID) -> Bool {
+            guard items[id]?.isFolder == true, expanded.contains(id) else { return false }
+            return items[id]?.parentID.map(isOpen) ?? true
+        }
+
+        func outlineViewItemDidExpand(_ notification: Notification) {
+            guard !isReloading, let id = (notification.userInfo?["NSObject"] as? Node)?.id else { return }
+            expanded.insert(id)
+            state.setLibraryFolderExpanded(id, isExpanded: true)
+            // Folders left open inside it open with it.
+            for child in children[id] ?? [] where expanded.contains(child.id) { outline?.expandItem(node(child.id)) }
+        }
+
+        /// The outline reports the open folders inside a closing folder as
+        /// closing too, though it opens them again with it, so closing is
+        /// recorded as it starts.
+        private func collapsing(_ item: Any?, withFolders: Bool) {
+            guard !isReloading, let node = item as? Node, outline?.isItemExpanded(node) == true else { return }
+            for id in withFolders ? library.subtree(of: node.id) : [node.id] where expanded.remove(id) != nil {
+                state.setLibraryFolderExpanded(id, isExpanded: false)
+            }
         }
 
         private func depth(_ id: UUID) -> Int {
@@ -570,7 +620,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
                 guard !name.isEmpty else { return }
                 do {
                     let id = try self.state.createLibraryFolder(named: name, in: folderID)
-                    self.show(self.state.library)
+                    self.refresh()
                     self.reveal(id)
                 } catch { self.present(message: "The folder couldn't be created.", detail: error.localizedDescription) }
             }
@@ -607,7 +657,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             guard !name.isEmpty, name != item.name else { field.stringValue = item.name; return }
             do {
                 try state.renameLibraryItem(id, to: name)
-                show(state.library)
+                refresh()
             } catch {
                 field.stringValue = item.name
                 present(message: "The item couldn't be renamed.", detail: error.localizedDescription)
@@ -619,9 +669,9 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             field.isSelectable = false
             renamingID = nil
             updateSelectionColors()
-            if let waiting = waitingLibrary {
-                waitingLibrary = nil
-                show(waiting)
+            if let waiting {
+                self.waiting = nil
+                show(waiting.library, expanded: waiting.expanded)
             }
         }
 
@@ -713,7 +763,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             if let ids = draggedIDs(info) {
                 do {
                     try state.moveLibraryItems(ids, to: folder)
-                    show(state.library)
+                    refresh()
                     if let folder { outlineView.expandItem(node(folder)) }
                     select(ids)
                 } catch { present(message: "The items couldn't be moved.", detail: error.localizedDescription) }

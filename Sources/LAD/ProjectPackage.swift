@@ -121,6 +121,7 @@ enum ProjectPackage {
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
         var library: [ProjectArchive.ArchivedLibraryItem]?
+        var libraryExpandedFolderIDs: [UUID]?
         var queuedRequests: [ProjectArchive.ArchivedQueuedRequest]?
         var draftPrompt: String?
         var draftAttachments: [ProjectArchive.ArchivedAttachment]?
@@ -474,7 +475,8 @@ enum ProjectPackage {
                                 printVersionView: portable.printVersionView, printLayoutView: portable.printLayoutView,
                                 projectionMode: portable.projectionMode, displayMode: portable.displayMode,
                                 partsPaneFraction: portable.partsPaneFraction, recentPartColors: portable.recentPartColors,
-                                projectMaterials: portable.projectMaterials, library: library, queuedRequests: queue, draftPrompt: portable.draftPrompt, draftAttachments: draftAttachments,
+                                projectMaterials: portable.projectMaterials, library: library,
+                                libraryExpandedFolderIDs: portable.libraryExpandedFolderIDs, queuedRequests: queue, draftPrompt: portable.draftPrompt, draftAttachments: draftAttachments,
                                 queuePaused: portable.queuePaused, revisions: revisions, conversation: conversation,
                                 activity: activity, catalog: catalog, thumbnail: savedThumbnail?.reference,
                                 thumbnailIdentity: savedThumbnail == nil ? nil : identity)
@@ -987,7 +989,8 @@ enum ProjectPackage {
             projectionMode: manifest.projectionMode,
             displayMode: manifest.displayMode, partsPaneFraction: manifest.partsPaneFraction,
             recentPartColors: manifest.recentPartColors, projectMaterials: manifest.projectMaterials,
-            library: manifest.library, taskAudits: tasks.isEmpty ? nil : tasks,
+            library: manifest.library, libraryExpandedFolderIDs: manifest.libraryExpandedFolderIDs,
+            taskAudits: tasks.isEmpty ? nil : tasks,
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
             draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: assets)
         var project = try ProjectArchive.restore(document, verifiedAssets: true)

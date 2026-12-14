@@ -285,6 +285,8 @@ struct LADProject: Codable, Sendable {
     var projectMaterials: [PartMaterial]? = nil
     /// Long-term documents kept with this design; absent when it has none.
     var library: [ProjectLibraryItem]? = nil
+    /// The library folders left open in the library pane, in library order.
+    var libraryExpandedFolderIDs: [UUID]? = nil
     /// Tool and command activity belongs to this project and survives reopening.
     var taskAudits: [ProjectTaskAudit]? = nil
     /// Pending turns and the current unsent composer travel with this project.
@@ -302,7 +304,8 @@ struct LADProject: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case formatVersion, messages, revisions, selectedRevisionID, projectID, codexSettings, projectName
-        case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, library, taskAudits, queuedRequests
+        case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, library, libraryExpandedFolderIDs
+        case taskAudits, queuedRequests
         case draftPrompt, draftAttachments, queuePaused, partsPaneFraction
     }
 }

@@ -108,6 +108,12 @@ enum ProjectStore {
             do { _ = try ProjectLibrary(validating: library) }
             catch { throw invalid("The design's library is invalid. \(error.localizedDescription)") }
         }
+        if let expanded = project.libraryExpandedFolderIDs {
+            let folders = Set((project.library ?? []).lazy.filter(\.isFolder).map(\.id))
+            guard expanded.count <= folders.count, Set(expanded).count == expanded.count, expanded.allSatisfy(folders.contains) else {
+                throw invalid("The library's open folders are invalid.")
+            }
+        }
         guard project.revisions.count <= 1_000, project.messages.count <= 10_000 else {
             throw invalid("Design contains too many revisions or messages.")
         }

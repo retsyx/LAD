@@ -474,6 +474,24 @@ final class ProjectLibraryTests: XCTestCase {
                        "The library belongs to the design, so a new design from it keeps it.")
     }
 
+    func testOpenFoldersSaveWithTheDesign() throws {
+        let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
+        let library = try library()
+        let datasheets = try XCTUnwrap(try library.item(atPath: "Datasheets")?.id)
+        var design = project(library)
+        design.libraryExpandedFolderIDs = [datasheets]
+        try ProjectStore.write(design, to: url)
+        ProjectPackage.clearSessionCache()
+        XCTAssertEqual(try ProjectStore.read(from: url).libraryExpandedFolderIDs, [datasheets])
+        XCTAssertEqual(try SaveNewProject.snapshot(from: design).libraryExpandedFolderIDs, [datasheets])
+
+        let motor = try XCTUnwrap(try library.item(atPath: "Datasheets/Motor.pdf")?.id)
+        for invalid in [[motor], [UUID()], [datasheets, datasheets]] {
+            design.libraryExpandedFolderIDs = invalid
+            XCTAssertThrowsError(try ProjectStore.validate(design), "Only the library's folders open, each once.")
+        }
+    }
+
     func testOpeningRefusesAProjectWhoseLibraryHoldsAProgram() throws {
         let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
         try ProjectStore.write(project(try library()), to: url)
@@ -863,6 +881,76 @@ final class ProjectLibraryTests: XCTestCase {
         }
         XCTAssertEqual(revealed, [motor])
         await state.prepareToQuit()
+    }
+
+    @MainActor
+    func testThePaneKeepsFoldersOpenAsTheUserLeftThem() async throws {
+        let root = try temporaryDirectory()
+        let store = ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves"))
+        let state = AppState(autosaveStore: store)
+        state.newProject()
+        var library = state.library
+        let motors = try XCTUnwrap(try library.folder(atPath: ["Datasheets", "Motors"], creatingFor: .user))
+        try library.addDocument(named: "Driver.pdf", data: Self.pdf, in: motors, by: .user)
+        try state.libraryConnection().update(library)
+        let datasheets = try XCTUnwrap(try state.library.item(atPath: "Datasheets")?.id)
+        let driver = try XCTUnwrap(try state.library.item(atPath: "Datasheets/Motors/Driver.pdf")?.id)
+
+        let controller = ProjectLibraryPanelController()
+        defer { controller.close() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        func shown(_ state: AppState) async throws -> ProjectLibraryOutlineView {
+            controller.show(state: state, owner: nil)
+            var outline: ProjectLibraryOutlineView?
+            while outline.map({ Self.row(of: datasheets, in: $0) == nil }) ?? true, ContinuousClock.now < deadline {
+                controller.panel?.contentView?.layoutSubtreeIfNeeded()
+                outline = Self.outline(in: controller.panel?.contentView)
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return try XCTUnwrap(outline)
+        }
+        func item(_ id: UUID, in view: NSOutlineView) throws -> Any {
+            try XCTUnwrap(view.item(atRow: try XCTUnwrap(Self.row(of: id, in: view))))
+        }
+
+        var view = try await shown(state)
+        XCTAssertNil(Self.row(of: motors, in: view))
+        view.expandItem(try item(datasheets, in: view))
+        view.expandItem(try item(motors, in: view))
+        XCTAssertEqual(state.libraryExpandedFolderIDs, [datasheets, motors])
+        // Option closes the folders inside too.
+        view.collapseItem(try item(datasheets, in: view), collapseChildren: true)
+        XCTAssertEqual(state.libraryExpandedFolderIDs, [])
+        view.expandItem(try item(datasheets, in: view))
+        XCTAssertNil(Self.row(of: driver, in: view))
+        view.expandItem(try item(motors, in: view))
+        // A folder inside a closed folder stays open for when it opens again.
+        view.collapseItem(try item(datasheets, in: view))
+        XCTAssertEqual(state.libraryExpandedFolderIDs, [motors])
+        controller.hide()
+        view = try await shown(state)
+        XCTAssertNil(Self.row(of: motors, in: view))
+        view.expandItem(try item(datasheets, in: view))
+        XCTAssertEqual(Self.row(of: driver, in: view), try XCTUnwrap(Self.row(of: datasheets, in: view)) + 2)
+        controller.hide()
+        view = try await shown(state)
+        XCTAssertEqual(Self.row(of: driver, in: view), try XCTUnwrap(Self.row(of: datasheets, in: view)) + 2)
+        controller.hide()
+
+        // Reopening the design opens the same folders.
+        await state.prepareToQuit()
+        let url = try XCTUnwrap(state.projectURL)
+        let saved = try ProjectStore.read(from: url)
+        XCTAssertEqual(saved.libraryExpandedFolderIDs, [datasheets, motors])
+        let reopened = AppState(autosaveStore: store)
+        reopened.loadProject(saved, from: url)
+        view = try await shown(reopened)
+        XCTAssertEqual(Self.row(of: driver, in: view), try XCTUnwrap(Self.row(of: datasheets, in: view)) + 2)
+
+        // A deleted folder is forgotten.
+        reopened.removeLibraryItems([motors])
+        XCTAssertEqual(reopened.libraryExpandedFolderIDs, [datasheets])
+        await reopened.prepareToQuit()
     }
 
     func testOnlyAResponseShowsLibraryDocuments() throws {
