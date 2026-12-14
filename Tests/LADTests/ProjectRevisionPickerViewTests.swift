@@ -46,7 +46,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
 
         try click(try await rowFrames(in: host)[0].rename, in: host)
         let field = try await nameField(in: host)
-        try replaceName(in: field, with: "Initial shell", window: window)
+        try replaceName(in: field, with: "Initial shell")
         try snapshot(host, to: "/tmp/lad-version-picker-edit.png")
         try key(.returnKey, in: window)
         _ = try await rowFrames(in: host)
@@ -82,7 +82,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
 
         try click(try await rowFrames(in: host)[0].rename, in: host)
         let field = try await nameField(in: host)
-        try replaceName(in: field, with: "Discard this name", window: window)
+        try replaceName(in: field, with: "Discard this name")
         try key(.escape, in: window)
         _ = try await rowFrames(in: host)
         XCTAssertEqual(fixture.state.revisionName(for: first), "Initial design")
@@ -126,14 +126,13 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
         let host = try XCTUnwrap(window.contentView)
         try click(try await rowFrames(in: host)[row].rename, in: host)
         let field = try await nameField(in: host)
-        try replaceName(in: field, with: name, window: window)
+        try replaceName(in: field, with: name)
         try key(.returnKey, in: window)
         _ = try await rowFrames(in: host)
     }
 
     @MainActor
-    private func replaceName(in field: NSTextField, with name: String, window: NSWindow) throws {
-        XCTAssertTrue(window.makeFirstResponder(field))
+    private func replaceName(in field: NSTextField, with name: String) throws {
         let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
         editor.setSelectedRange(NSRange(location: 0, length: editor.string.utf16.count))
         editor.insertText(name, replacementRange: editor.selectedRange())
@@ -149,9 +148,6 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
     @MainActor
     private func key(_ key: Key, in window: NSWindow) throws {
         window.makeKey()
-        if key == .escape {
-            print("Version rename Escape: ownerIsKey=\(window.isKeyWindow), appKeyIsOwner=\(NSApplication.shared.keyWindow === window), firstResponder=\(String(describing: window.firstResponder))")
-        }
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             characters: key.characters, charactersIgnoringModifiers: key.characters, isARepeat: false, keyCode: key.code))
@@ -229,17 +225,17 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
             host.layoutSubtreeIfNeeded()
+            // The production field takes its SwiftUI focus in a task after
+            // mounting, and only then handles Escape. Wait for that focus to
+            // reach AppKit as the field's editor before sending a command.
             if let field = descendants(host).compactMap({ $0 as? NSTextField }).first(where: {
-                $0.isEditable && !$0.isHiddenOrHasHiddenAncestor
+                $0.isEditable && !$0.isHiddenOrHasHiddenAncestor && $0.currentEditor() != nil
             }) {
-                // The production field schedules its SwiftUI focus after
-                // mounting. Let that task finish before sending a command.
-                try await Task.sleep(for: .milliseconds(20))
                 return field
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTFail("Renaming must present a native inline text field.")
+        XCTFail("Renaming must present and focus a native inline text field.")
         return try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextField }.first { $0.isEditable })
     }
 
