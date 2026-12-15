@@ -150,6 +150,27 @@ class PreviewShadingTests(unittest.TestCase):
                                      {key: value.tolist() for key, value in parameters.items()}, calls))
                 self.assertEqual(results[0], results[1], (trial, nodes_left))
 
+    def test_block_samples_match_samples_read_one_by_one(self):
+        from OCP.gp import gp_Pnt, gp_Vec
+
+        def sample(u, v, point, vector):
+            if u in (0.0, 1023.0, 1024.0, 2047.0, 2500.0):
+                raise RuntimeError("singular")
+            point.SetCoord(u, v, u * v)
+            vector.SetCoord(v, -u, 1 / (1 + u))
+        parameters = np.column_stack((np.arange(2600.0), np.linspace(-3.0, 7.0, 2600)))
+        expected = []
+        for u, v in parameters.tolist():
+            point, vector = gp_Pnt(), gp_Vec()
+            try:
+                sample(u, v, point, vector)
+            except RuntimeError:
+                expected.append([np.nan] * 7)
+                continue
+            expected.append([*point.Coord(), *vector.Coord(), vector.Magnitude()])
+        np.testing.assert_array_equal(worker._preview_surface_samples(sample, parameters), expected)
+        self.assertEqual(worker._preview_surface_samples(sample, np.empty((0, 2))).shape, (0, 7))
+
     def test_cell_splits_match_single_triangle_splits(self):
         # The center cell meets every combination of marked sides and starts.
         cells = np.asarray([(0, 1, 2), (1, 0, 3), (2, 1, 4), (0, 2, 5)])

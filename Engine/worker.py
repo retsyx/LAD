@@ -17,6 +17,7 @@ import hashlib
 from itertools import accumulate, chain, filterfalse, repeat
 import json
 import math
+from operator import length_hint
 import os
 from pathlib import Path
 import re
@@ -4757,13 +4758,53 @@ def _preview_shading_select(keys, codes, adjacent, eligible, near, dots, squared
     return selected, owners, projected_parameters
 
 
+@cache
+def _preview_sample_slots():
+    """Scratch native points and vectors that `_preview_surface_samples`
+    evaluates blocks of samples into."""
+    from OCP.gp import gp_Pnt, gp_Vec
+    return [gp_Pnt() for _ in range(1024)], [gp_Vec() for _ in range(1024)]
+
+
+def _preview_surface_samples(sample, parameters):
+    """sample(u, v, point, vector) at each row of UV parameters in order, as
+    rows of the point, the vector and its magnitude; NaN where it raises.
+
+    Samples are evaluated a block at a time into distinct scratch points and
+    vectors, which are read back together; evaluation resumes after a sample
+    that raises.
+    """
+    import numpy as np
+    from OCP.gp import gp_Pnt, gp_Vec
+    points, vectors = _preview_sample_slots()
+    values = np.full((len(parameters), 7), math.nan)
+    us, vs = parameters[:, 0].tolist(), parameters[:, 1].tolist()
+    start = 0
+    while start < len(values):
+        stop = min(len(values), start + len(points))
+        remaining = iter(us[start:stop])
+        try:
+            for _ in map(sample, remaining, vs[start:stop], points, vectors):
+                pass
+            done = stop - start
+        except Exception:
+            done = stop - start - length_hint(remaining) - 1
+            stop = start + done + 1
+        values[start:start + done, :3] = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, points[:done])),
+                                                     dtype=float, count=3 * done).reshape(-1, 3)
+        values[start:start + done, 3:6] = np.fromiter(chain.from_iterable(map(gp_Vec.Coord, vectors[:done])),
+                                                      dtype=float, count=3 * done).reshape(-1, 3)
+        values[start:start + done, 6] = np.fromiter(map(gp_Vec.Magnitude, vectors[:done]), dtype=float, count=done)
+        start = stop
+    return values
+
+
 def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, projections_left):
     """Improve an accepted face's display mesh without touching its native polygon."""
     import numpy as np
     from OCP.BRep import BRep_Tool
     from OCP.BRepGProp import BRepGProp_Face
     from OCP.TopAbs import TopAbs_Orientation
-    from OCP.gp import gp_Pnt, gp_Vec
 
     face, edges, poly, location = chunk.face, chunk.edges, chunk.poly, chunk.location
     xyz, exact, cells = chunk.points, chunk.normals, chunk.triangles
@@ -4772,7 +4813,6 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
     # nodes_left nodes, and every cell's code lies above every pair's.
     base = len(xyz) + nodes_left
     uv = surface = boundary = exact_surface = None
-    point, normal = gp_Pnt(), gp_Vec()
     sample_codes, sample_values = np.empty(0, dtype=np.int64), np.empty((0, 6))
     projections = {}
     candidate_limit = samples_left // 4
@@ -4782,17 +4822,8 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         nonlocal surface
         if surface is None:
             surface = BRepGProp_Face(face)
-        values = []
-        sample, append = surface.Normal, values.append
-        position, direction, magnitude = point.Coord, normal.Coord, normal.Magnitude
-        for u, v in parameters.tolist():
-            try:
-                sample(u, v, point, normal)
-            except Exception:
-                append((math.nan,) * 7)  # A singular or unavailable sample cannot justify a split.
-                continue
-            append((*position(), *direction(), magnitude()))
-        values = np.fromiter(chain.from_iterable(values), dtype=float, count=7 * len(values)).reshape(-1, 7)
+        # A singular or unavailable sample cannot justify a split.
+        values = _preview_surface_samples(surface.Normal, parameters)
         length = values[:, 6:]
         defined = ((length > 1e-12) & np.isfinite(length))[:, 0]
         if defined.all():
