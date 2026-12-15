@@ -3248,6 +3248,69 @@ def _preview_solid_groups(solids):
     return list(groups.values())
 
 
+class _PreviewPatches:
+    """A solid group's native faces and the edges they share, so that a
+    failed face can be remeshed with only the faces around it.
+
+    Located instances of a face share its triangulation, so faces are
+    numbered once per native face, as are edges. `native` maps each
+    (solid, local) key to its face's number, `keys` lists each face's keys,
+    `faces` holds its first located instance and `edges` that instance's
+    edges by number; `owners` lists each edge's faces.
+    """
+
+    def __init__(self, solid_indices, faces):
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopTools import TopTools_IndexedMapOfShape
+        identity = TopLoc_Location()
+        natives, edge_map = TopTools_IndexedMapOfShape(), TopTools_IndexedMapOfShape()
+        self.native, self.keys, self.faces, self.edges, self.owners = {}, [], [], [], []
+        for solid_index in solid_indices:
+            for local_index, (face, edges) in enumerate(faces[solid_index]):
+                index = natives.Add(face.Located(identity)) - 1
+                self.native[solid_index, local_index] = index
+                if index < len(self.faces):
+                    self.keys[index].append((solid_index, local_index))
+                    continue
+                self.keys.append([(solid_index, local_index)])
+                self.faces.append(face)
+                numbered = {}
+                for edge in edges:
+                    number = edge_map.Add(edge.Located(identity)) - 1
+                    if number == len(self.owners):
+                        self.owners.append([])
+                    self.owners[number].append(index)
+                    numbered[number] = edge
+                self.edges.append(numbered)
+
+    def around(self, indices):
+        """The faces `indices` with every face sharing an edge with one of them."""
+        return set(indices).union(*(self.owners[number] for index in indices for number in self.edges[index]))
+
+    def matched(self, patch):
+        """Whether each edge between a face of `patch` and another face has
+        one discretization on every face's current triangulation."""
+        from OCP.BRep import BRep_Tool
+        from OCP.TopLoc import TopLoc_Location
+        for number in {number for index in patch for number in self.edges[index]}:
+            owners, first = self.owners[number], None
+            if all(index in patch for index in owners):
+                continue
+            for index in owners:
+                location = TopLoc_Location()
+                poly = BRep_Tool.Triangulation_s(self.faces[index], location)
+                polygon = (None if poly is None else
+                           BRep_Tool.PolygonOnTriangulation_s(self.edges[index][number], poly, location))
+                if polygon is None or not polygon.HasParameters():
+                    return False
+                parameters = list(map(polygon.Parameter, range(1, polygon.NbNodes() + 1)))
+                if first is None:
+                    first = parameters
+                elif parameters != first:
+                    return False
+        return True
+
+
 def _preview_watson_slow(faces, deflection):
     """Indices of the faces of a meshing model that Watson would take long on.
 
@@ -3368,8 +3431,9 @@ class _PreviewNativeMesh:
 
 def _preview_mesh(shape, solids, tolerance):
     from OCP.BRep import BRep_Builder, BRep_Tool
-    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh, BRepMesh_ShapeTool
     from OCP.BRepTools import BRepTools
+    from OCP.IMeshData import IMeshData_Reused
     from OCP.IMeshTools import IMeshTools_Parameters, IMeshTools_MeshAlgoType
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS_Compound
@@ -3377,14 +3441,15 @@ def _preview_mesh(shape, solids, tolerance):
     delabella = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
     mixed = "Watson, Delabella where Watson is slow"  # See _PreviewNativeMesh.
     faces = [_preview_solid_faces(solid) for solid in solids]
-    # Retain healthy native meshes; retry only the solids whose display
-    # candidate failed, never the whole assembly. Watson can report success
-    # with folded facets and large missing areas on trimmed analytic spheres,
-    # so try the independent native triangulator at the same angle before a
-    # finer one: small connector blends can need finer boundary angles even
-    # when the assembly-wide linear deflection is already adequate, but a finer
-    # angle multiplies the triangles of threads and other long curved trims.
-    # Watson alone follows for solids whose first mesh used Delabella.
+    # Retain healthy native meshes; retry a face whose display candidate
+    # failed with the faces sharing its edges (_PreviewPatches), never the
+    # whole assembly. Watson can report success with folded facets and large
+    # missing areas on trimmed analytic spheres, so try the independent
+    # native triangulator at the same angle before a finer one: small
+    # connector blends can need finer boundary angles even when the
+    # assembly-wide linear deflection is already adequate, but a finer angle
+    # multiplies the triangles of threads and other long curved trims.
+    # Watson alone follows for faces whose first mesh used Delabella.
     attempts = [(mixed, 0.15, tolerance, False), (delabella, 0.16, tolerance, False),
                 (watson, 0.15, tolerance, False), (watson, 0.07, tolerance, False)] + [
         (delabella, angle, tolerance, False) for angle in (0.14, 0.18, 0.20)]
@@ -3406,33 +3471,50 @@ def _preview_mesh(shape, solids, tolerance):
         parameters.MeshAlgo = algorithm
         return BRepMesh_IncrementalMesh(target, parameters)
 
-    def candidate(group, mesher, prefetched=None):
+    def compound(shapes):
+        target, builder = TopoDS_Compound(), BRep_Builder()
+        builder.MakeCompound(target)
+        for item in shapes:
+            builder.Add(target, item)
+        return target
+
+    def candidate(group, mesher, patched=False, probe=False, prefetched=None):
         """Try the group's next attempt on its current native meshes.
 
-        `prefetched` holds faces an acceptance pass over the mesher's
-        meshes already read.
+        Faces in `group["kept"]` passed an earlier candidate and keep that
+        mesh; every other face is read and audited again. A probe audits
+        only the face that failed last and, if it passes, keeps the attempt
+        for the whole group. `prefetched` holds faces an acceptance pass over
+        the mesher's meshes already read.
         """
         attempt = group["attempts"].pop(0)
         algorithm, angle, linear_deflection, refine_surface = attempt
-        group.update(attempt=attempt, status=mesher.GetStatusFlags(), feature=None)
+        status = mesher.GetStatusFlags()
+        if patched:
+            status &= ~int(IMeshData_Reused)  # The faces around a patch keep their meshes on purpose.
+        group.update(attempt=attempt, status=status, feature=None)
         if not mesher.IsDone():
             group["failure"] = "OpenCascade did not complete triangulation"
             return False
         total_nodes, total_triangles = accepted
+        kept, passed = group["kept"], []
         entries = [((solid_index, local_index), face, edges) for solid_index in group["solids"]
                    for local_index, (face, edges) in enumerate(faces[solid_index])]
+        fresh = [entry for entry in entries if entry[0] not in kept]
         meshes = {solid_index: [] for solid_index in group["solids"]}
-        read, instances, ahead, batch = {}, {}, 0, 16
+        read, instances, position, ahead, batch = {}, {}, 0, 0, 16
         if prefetched:
             read = prefetched
-            ahead = next((position for position, (key, _, _) in enumerate(entries) if key not in read), len(entries))
+            ahead = next((index for index, (key, _, _) in enumerate(fresh) if key not in read), len(fresh))
         try:
             # A face that failed an earlier attempt usually fails again, and its
             # audit alone proves the group fails. Check it before reading the
             # whole group, whose audit then reuses the result; refinement
             # rewrites meshes, so it takes the full audit.
             checked = {}
-            for solid_index, local_index in [] if refine_surface else group["failed"]:
+            for solid_index, local_index in [] if refine_surface else [group["last"]] if probe else group["failed"]:
+                if (solid_index, local_index) in kept:
+                    continue
                 face, edges = faces[solid_index][local_index]
                 location = TopLoc_Location()
                 poly = BRep_Tool.Triangulation_s(face, location)
@@ -3442,15 +3524,21 @@ def _preview_mesh(shape, solids, tolerance):
                 normals = _preview_face_normals(face, poly, location)
                 checked[solid_index, local_index] = _PreviewFace(face, edges, poly, location, *_preview_face_triangles(
                     face, poly, location, points, normals, edges, linear_deflection))
-            for position, ((solid_index, local_index), face, edges) in enumerate(entries):
-                if position == ahead and not refine_surface:
-                    # Accept healthy faces in array passes; the loop keeps each
-                    # face's order, size limits and errors. Batches grow, since
-                    # a failing face, usually early, ends the whole attempt.
-                    read = _preview_accept_faces(entries[ahead:ahead + batch], [total_nodes, total_triangles],
-                                                 instances)
-                    ahead, batch = ahead + batch, batch * 4
-                known = checked.get((solid_index, local_index)) or read.get((solid_index, local_index))
+            if probe:
+                group["attempts"].insert(0, attempt)
+                return True
+            for (solid_index, local_index), face, edges in entries:
+                known = kept.get((solid_index, local_index))
+                if known is None:
+                    if position == ahead and not refine_surface:
+                        # Accept healthy faces in array passes; the loop keeps each
+                        # face's order, size limits and errors. Batches grow, since
+                        # a failing face, usually early, ends the whole attempt.
+                        read = _preview_accept_faces(fresh[ahead:ahead + batch], [total_nodes, total_triangles],
+                                                     instances)
+                        ahead, batch = ahead + batch, batch * 4
+                    position += 1
+                    known = checked.get((solid_index, local_index)) or read.get((solid_index, local_index))
                 if known is None:
                     location = TopLoc_Location()
                     poly = BRep_Tool.Triangulation_s(face, location)
@@ -3473,10 +3561,18 @@ def _preview_mesh(shape, solids, tolerance):
                 if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
                     raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
                 meshes[solid_index].append(known)
+                passed.append(((solid_index, local_index), known))
         except _PreviewMeshError as error:
+            key = solid_index, local_index
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)
-            group["failed"][solid_index, local_index] = None
+            group["failed"][key], group["last"] = None, key
+            # Accepted faces keep their meshes unless a later remesh replaces them.
+            kept.update(passed)
+            # A prefetched first-pass read also holds other groups' faces.
+            members = set(group["solids"])
+            kept.update((other, face) for other, face in read.items()
+                        if face.triangles is not None and other != key and other[0] in members)
             if error.refine_surface and not group["refinement_queued"]:
                 # A highly sheared chart can make native surface refinement
                 # manufacture hundreds of thousands of folded cells. Try one
@@ -3484,6 +3580,9 @@ def _preview_mesh(shape, solids, tolerance):
                 # surface refinement and complete trim audit on every face.
                 group["attempts"].insert(0, (algorithm, angle, linear_deflection, True))
                 group["refinement_queued"] = True
+            elif group["tried"].get(key, group["base"]) != attempt:
+                # The face kept a mesh from an earlier attempt; give it this one.
+                group["attempts"].insert(0, attempt)
             return False
         for solid_index, chunks in meshes.items():
             result[solid_index] = chunks
@@ -3503,7 +3602,12 @@ def _preview_mesh(shape, solids, tolerance):
         return ModelError(f"OpenCascade could not produce a complete design preview ({group['failure']}).",
                           diagnostic=diagnostic)
 
-    groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False}
+    # A group's faces were meshed by its `base` attempt, except those that
+    # `tried` maps to the attempt of a later patch. `last` is the face that
+    # failed last, `kept` holds faces that passed with their current meshes
+    # and `patches` the group's faces by native face once one fails.
+    groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False,
+               "last": None, "kept": {}, "base": attempts[0], "tried": {}, "patches": None}
               for solids_in_group in _preview_solid_groups(solids)]
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.
@@ -3511,10 +3615,10 @@ def _preview_mesh(shape, solids, tolerance):
     prefetched = _preview_accept_faces([((solid_index, local_index), face, edges) for group in groups
                                         for solid_index in group["solids"]
                                         for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])
-    pending = [group for group in groups if not candidate(group, mesher, prefetched)]
+    pending = [group for group in groups if not candidate(group, mesher, prefetched=prefetched)]
     for group in pending:
-        if not any(face.IsPartner(other) for other in mesher.delabella
-                   for solid_index in group["solids"] for face, _ in faces[solid_index]):
+        if not any(faces[solid_index][local_index][0].IsPartner(other) for other in mesher.delabella
+                   for solid_index, local_index in group["failed"]):
             group["attempts"].remove((watson, 0.15, tolerance, False))  # It would repeat the first mesh.
     while pending:
         for group in pending:
@@ -3526,14 +3630,82 @@ def _preview_mesh(shape, solids, tolerance):
             batches.setdefault(group["attempts"][0], []).append(group)
         pending = []
         for attempt, members in batches.items():
-            compound, builder = TopoDS_Compound(), BRep_Builder()
-            builder.MakeCompound(compound)
+            algorithm, angle, linear_deflection, refine_surface = attempt
+            meshers, whole, patched, probed, failing = {}, [], [], [], []
             for group in members:
-                for solid_index in group["solids"]:
-                    builder.Add(compound, solids[solid_index].wrapped)
-            BRepTools.Clean_s(compound)
-            mesher = mesh(compound, attempt)
-            pending += [group for group in members if not candidate(group, mesher)]
+                # Surface refinement and a finer deflection reach every face.
+                base = group["base"]
+                if refine_surface or base[3] or linear_deflection != base[2] or group["last"] is None:
+                    whole.append(group)
+                    continue
+                if group["patches"] is None:
+                    group["patches"] = _PreviewPatches(group["solids"], faces)
+                patches = group["patches"]
+                patch = patches.around([patches.native[group["last"]]])
+                if len(patch) == len(patches.faces):
+                    whole.append(group)
+                elif angle < base[1]:
+                    probed.append((group, patch))
+                else:
+                    patched.append((group, sorted(patch), sorted(patches.around(patch) - patch)))
+            if probed:
+                # No face of a group may stay coarser than the attempt that
+                # passes, so a finer angle remeshes the whole group. It usually
+                # fails again on the face that failed, though: first mesh only
+                # that face, with the edges its patch would give it. Its
+                # neighbours keep their meshes without their polygons of the
+                # face's edges, which BRepMesh therefore rediscretizes.
+                for group, patch in probed:
+                    patches, index = group["patches"], group["patches"].native[group["last"]]
+                    BRepTools.Clean_s(patches.faces[index])
+                    for other in patch - {index}:
+                        location = TopLoc_Location()
+                        poly = BRep_Tool.Triangulation_s(patches.faces[other], location)
+                        for number, edge in patches.edges[other].items():
+                            if poly is not None and index in patches.owners[number]:
+                                BRepMesh_ShapeTool.NullifyEdge_s(edge, poly, location)
+                    for key in (key for other in patch for key in patches.keys[other]):
+                        group["kept"].pop(key, None)
+                    for key in patches.keys[index]:
+                        group["tried"][key] = attempt
+                mesher = mesh(compound(group["patches"].faces[index] for group, patch in probed for index in patch),
+                              attempt)
+                for group, _ in probed:
+                    (whole if candidate(group, mesher, True, probe=True) else failing).append(group)
+            if patched:
+                # Remesh a failed face with the faces sharing its edges, so that
+                # the attempt rediscretizes every edge of the face. Each face
+                # around that patch keeps its mesh, from which BRepMesh reads
+                # the discretization of the edges it shares with the patch.
+                BRepTools.Clean_s(compound(group["patches"].faces[index] for group, patch, _ in patched
+                                           for index in patch))
+                lent = [[BRep_Tool.Triangulation_s(group["patches"].faces[index], TopLoc_Location()) for index in ring]
+                        for group, _, ring in patched]
+                mesher = mesh(compound(group["patches"].faces[index] for group, patch, ring in patched
+                                       for index in patch + ring), attempt)
+                for (group, patch, ring), polys in zip(patched, lent):
+                    patches = group["patches"]
+                    # Healing can amplify a lent edge; then the patch would
+                    # leave a crack beside the face that lent it.
+                    if (any(BRep_Tool.Triangulation_s(patches.faces[index], TopLoc_Location()) is not poly
+                            for index, poly in zip(ring, polys)) or not patches.matched(patch)):
+                        whole.append(group)
+                        continue
+                    for key in (key for index in patch for key in patches.keys[index]):
+                        group["kept"].pop(key, None)
+                        group["tried"][key] = attempt
+                    meshers[id(group)] = mesher, True
+            if whole:
+                target = compound(solids[solid_index].wrapped for group in whole for solid_index in group["solids"])
+                BRepTools.Clean_s(target)
+                mesher = mesh(target, attempt)
+                for group in whole:
+                    group["kept"].clear()
+                    group["tried"].clear()
+                    group["base"] = attempt
+                    meshers[id(group)] = mesher, False
+            pending += failing + [group for group in members if id(group) in meshers
+                                  and not candidate(group, *meshers[id(group)])]
         pending.sort(key=lambda group: group["solids"][0])
     return result
 

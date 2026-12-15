@@ -1,5 +1,6 @@
 """The first native mesh uses Watson except on faces it would take long on, and a failed display
-candidate remeshes only the solids that share its native meshes."""
+candidate remeshes the failed face with the faces sharing its edges, or the solids that share its
+native meshes."""
 from collections import Counter
 import math
 from pathlib import Path
@@ -38,10 +39,30 @@ def trimmed_sphere(radius=5):
         cq.Solid.makeBox(4 * radius, 4 * radius, 4 * radius, cq.Vector(-2 * radius, -2 * radius, 0.4 * radius)))
 
 
+def bossed_bar():
+    """A bar with two cylindrical bosses, whose top faces come last in face order."""
+    return cq.Solid.makeBox(30, 10, 4).fuse(cq.Solid.makeCylinder(2, 3, cq.Vector(5, 5, 4))).fuse(
+        cq.Solid.makeCylinder(2, 3, cq.Vector(25, 5, 4))).clean()
+
+
+def boss_top(x):
+    return lambda face: face.geomType() == "PLANE" and abs(face.Center().z - 7) < 1e-6 and abs(face.Center().x - x) < 1
+
+
+def triangulations(shape):
+    return [BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location()) for face in worker._shape_entities(shape, "Face")]
+
+
 class PreviewMeshRetryTests(unittest.TestCase):
     def preview_failing_once(self, shape, fails, passes=1):
         """Turn the first `passes` native meshes of faces selected by `fails` inward;
         record meshing and each face's candidate reads (one per meshing pass)."""
+        return self.preview_failing(shape, lambda face, number: number <= passes and fails(face))
+
+    def preview_failing(self, shape, fails):
+        """Turn native meshes inward where `fails(face, number)` holds for the
+        face's `number`th meshing pass (from 1); record meshing as (solids,
+        faces, algorithm, angle, deflection) and each face's candidate reads."""
         read = worker._preview_face_normals
         audited, meshed = Counter(), []
 
@@ -52,17 +73,17 @@ class PreviewMeshRetryTests(unittest.TestCase):
         def capture(mesher, algorithm=None):
             def mesh(native, parameters):
                 meshed.append((len(worker._shape_entities(cq.Shape.cast(native), "Solid")),
-                               algorithm or parameters.MeshAlgo, parameters.Angle, parameters.Deflection))
+                               algorithm or parameters.MeshAlgo, parameters.Angle, parameters.Deflection,
+                               len(worker._shape_entities(cq.Shape.cast(native), "Face"))))
                 result = mesher(native, parameters)
-                if len(meshed) <= passes:
-                    # Reversed winding faces the exact surface normals: a genuinely
-                    # inward candidate for both batch acceptance and per-face audit.
-                    for face in worker._shape_entities(cq.Shape.cast(native), "Face"):
-                        if fails(face):
-                            poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
-                            for index in range(1, poly.NbTriangles() + 1):
-                                a, b, c = poly.Triangle(index).Get()
-                                poly.SetTriangle(index, Poly_Triangle(a, c, b))
+                # Reversed winding faces the exact surface normals: a genuinely
+                # inward candidate for both batch acceptance and per-face audit.
+                for face in worker._shape_entities(cq.Shape.cast(native), "Face"):
+                    if fails(face, len(meshed)):
+                        poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+                        for index in range(1, poly.NbTriangles() + 1):
+                            a, b, c = poly.Triangle(index).Get()
+                            poly.SetTriangle(index, Poly_Triangle(a, c, b))
                 return result
             return mesh
 
@@ -78,9 +99,9 @@ class PreviewMeshRetryTests(unittest.TestCase):
                                           cq.Solid.makeCylinder(2, 5, cq.Vector(10, 0, 0))])
         preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x > 5)
         self.assertEqual(len(meshed), 2)
-        (first_solids, first_algorithm, first_angle, deflection), retry = meshed
+        (first_solids, first_algorithm, first_angle, deflection, _), retry = meshed
         self.assertEqual((first_solids, first_algorithm, first_angle), (2, FIRST, 0.15))
-        self.assertEqual(retry, (1, DELABELLA, 0.16, deflection),
+        self.assertEqual(retry[:4], (1, DELABELLA, 0.16, deflection),
                          "Only the failed solid is remeshed, first at the same angle and deflection.")
         box = [key for key in audited if key[0] < 5]
         self.assertEqual(len(box), 6)
@@ -105,6 +126,92 @@ class PreviewMeshRetryTests(unittest.TestCase):
             preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x < 5, passes=2)
         self.assertEqual([attempt[:3] for attempt in meshed], [(2, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.15)])
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
+
+    def assert_one_discretization_per_edge(self, shape):
+        """Each edge has the same polygon parameters on its faces' triangulations: no cracks."""
+        numbers, owners = TopTools_IndexedMapOfShape(), {}
+        for face in worker._shape_entities(shape, "Face"):
+            location = TopLoc_Location()
+            poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+            edges = TopTools_IndexedMapOfShape()
+            TopExp.MapShapes_s(face.wrapped, TopAbs_EDGE, edges)
+            for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1))):
+                if BRep_Tool.Degenerated_s(edge):
+                    continue
+                polygon = BRep_Tool.PolygonOnTriangulation_s(edge, poly, location)
+                self.assertIsNotNone(polygon)
+                seam = BRep_Tool.IsClosed_s(edge, face.wrapped)
+                owners.setdefault(numbers.Add(edge.Located(TopLoc_Location())), []).append(
+                    (seam, [polygon.Parameter(node) for node in range(1, polygon.NbNodes() + 1)]))
+        for polygons in owners.values():
+            self.assertEqual(len(polygons), 1 if polygons[0][0] else 2)
+            self.assertTrue(all(parameters == polygons[0][1] for _, parameters in polygons))
+
+    def test_a_failed_face_is_remeshed_with_only_the_faces_sharing_its_edges(self):
+        shape = bossed_bar()
+        first = []
+
+        def remember(mesher):
+            def mesh(native, parameters):
+                result = mesher(native, parameters)
+                first[:] = triangulations(shape)
+                return result
+            return mesh
+
+        with mock.patch.object(worker, "_PreviewNativeMesh", side_effect=remember(worker._PreviewNativeMesh)):
+            preview, audited, meshed = self.preview_failing_once(shape, boss_top(5))
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3)],
+                         "The boss top and side are remeshed beside the bar top, which lends its trim.")
+        patch = [index for index, face in enumerate(worker._shape_entities(shape, "Face"))
+                 if abs(face.Center().x - 5) < 1e-6 and face.Center().z > 4]
+        self.assertEqual((len(patch), len(first)), (2, 10))
+        for index, (before, after) in enumerate(zip(first, triangulations(shape))):
+            self.assertEqual(before is after, index not in patch, "Only the patch has new meshes.")
+        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 3],
+                         "Faces outside the patch are read once; the failed face is checked first, then read again.")
+        self.assert_one_discretization_per_edge(shape)
+        self.assertEqual(len(preview["topology"]["faces"]), 10)
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
+    def test_a_face_that_fails_later_takes_the_attempt_that_passed_before_it(self):
+        shape = bossed_bar()
+        left, right = boss_top(5), boss_top(25)
+        preview, audited, meshed = self.preview_failing_once(shape, lambda face: left(face) or right(face))
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
+                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, DELABELLA, 0.16, 3)],
+                         "The right boss kept its first mesh until the left passed; it then takes Delabella too.")
+        self.assert_one_discretization_per_edge(shape)
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
+    def test_a_finer_angle_remeshes_the_whole_solid_once_the_failed_face_passes_it(self):
+        shape = bossed_bar()
+        preview, audited, meshed = self.preview_failing_once(shape, boss_top(5), passes=2)
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
+                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (1, WATSON, 0.07, 10)],
+                         "The boss top passes Watson at 0.07 beside its side; then no face may stay coarser.")
+        self.assert_one_discretization_per_edge(shape)
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
+    def test_a_finer_angle_that_fails_again_leaves_the_solid_to_the_next_patch(self):
+        shape = bossed_bar()
+        preview, audited, meshed = self.preview_failing_once(shape, boss_top(5), passes=4)
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
+                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (0, DELABELLA, 0.14, 2),
+                          (0, DELABELLA, 0.18, 3)])
+        self.assert_one_discretization_per_edge(shape)
+        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 6],
+                         "The boss top is checked by every attempt; its side is read again only after its patch.")
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
+    def test_a_patch_whose_shared_trims_disagree_remeshes_the_whole_solid(self):
+        shape = bossed_bar()
+        with mock.patch.object(worker._PreviewPatches, "matched", return_value=False):
+            preview, audited, meshed = self.preview_failing_once(shape, boss_top(5))
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
+                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (1, DELABELLA, 0.16, 10)])
+        self.assertEqual(sorted(audited.values()), [2] * 9 + [3], "The whole solid is read again.")
+        self.assert_one_discretization_per_edge(shape)
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
     def test_only_large_densely_trimmed_surfaces_of_revolution_count_as_slow_for_watson(self):
         def holed(solid, holes, radius, direction):
@@ -207,13 +314,25 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertEqual(worker._preview_solid_groups(pieces), [[0, 1]], "Split solids share their cut face.")
 
     def test_located_instances_of_a_failed_solid_retry_together(self):
+        cylinder = cq.Solid.makeCylinder(1, 2)
+        shape = cq.Compound.makeCompound([cylinder, cylinder.moved(cq.Location((5, 0, 0))),
+                                          cq.Solid.makeBox(1, 1, 1, cq.Vector(10, 0, 0))])
+        preview, audited, meshed = self.preview_failing_once(
+            shape, lambda face: face.geomType() == "CYLINDER" and face.Center().x > 2)
+        self.assertEqual([solids for solids, *_ in meshed], [3, 2],
+                         "Both instances share one triangulation, and the side shares edges with both caps.")
+        self.assertTrue(all(count == 1 for key, count in audited.items() if key[0] > 8))
+        self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1, 2])
+
+    def test_a_patch_remeshes_a_face_shared_by_located_instances_once(self):
         box = cq.Solid.makeBox(1, 1, 1)
         shape = cq.Compound.makeCompound([box, box.moved(cq.Location((3, 0, 0))),
                                           cq.Solid.makeCylinder(1, 2, cq.Vector(10, 0, 0))])
-        preview, audited, meshed = self.preview_failing_once(shape, lambda face: 2 < face.Center().x < 5)
-        self.assertEqual([solids for solids, *_ in meshed], [3, 2],
-                         "Both instances share one triangulation, so both are remeshed.")
+        preview, audited, meshed = self.preview_failing_once(shape, lambda face: abs(face.Center().x - 4) < 1e-6)
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(3, FIRST, 0.15, 15), (0, DELABELLA, 0.16, 6)],
+                         "The failed face and the four sharing its edges, beside the opposite face.")
         self.assertTrue(all(count == 1 for key, count in audited.items() if key[0] > 5))
+        self.assert_one_discretization_per_edge(cq.Compound.makeCompound([box]))
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1, 2])
 
 
