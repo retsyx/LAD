@@ -71,6 +71,24 @@ class PreviewValidatedStatsTests(unittest.TestCase):
         self.assertNotEqual(preview["area"], sum(part["area"] for part in preview["topology"]["parts"]),
                             "Unique selectable part totals cannot replace native whole-shape measures.")
 
+    def test_each_face_is_integrated_once_with_native_results(self):
+        rotated = cq.Workplane("XY").rect(5, 3).circle(.8).extrude(2).val()
+        for shape in (self.fresh_shape(), rotated,
+                      cq.Compound.makeCompound([rotated, rotated.located(cq.Location((9, 1, 2), (1, 1, 0), 63))])):
+            stats = {}
+            worker.validate_shape(shape, preview_stats=stats)
+            self.assertEqual(stats["area"], shape.Area())
+            for solid, part, faces in zip(stats["solids"], stats["solidProperties"], stats["faceSurfaces"]):
+                self.assertEqual(part["area"], solid.Area())
+                self.assertEqual(faces, [worker._shape_measurements(face) for face in worker._shape_entities(solid, "Face")])
+            measured = [list(face) for faces in stats["faceSurfaces"] for face in faces]
+            from OCP.BRepGProp import BRepGProp
+            original = BRepGProp.SurfaceProperties_s
+            with patch.object(BRepGProp, "SurfaceProperties_s", side_effect=original) as integrated:
+                preview = worker.make_preview(shape, preview_stats=stats)
+            integrated.assert_not_called()
+            self.assertEqual([[face["area"], face["center"]] for face in preview["topology"]["faces"]], measured)
+
     def test_exact_bounds_are_computed_once_per_part_across_validation_and_display(self):
         shape = self.fresh_shape()
         stats = {}

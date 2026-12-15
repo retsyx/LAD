@@ -457,13 +457,15 @@ def validate_shape(shape, preview_stats=None, exact=True):
             if check.Closed() != BRepCheck_NoError or check.Orientation() != BRepCheck_NoError:
                 raise ModelError("Design contains an open or inconsistently oriented solid shell.")
     solid_bounds, coordinates = _preview_bounds(solids)
-    properties = [part_metadata(solid, index, bounds=solid_bounds[index]) for index, solid in enumerate(solids)]
+    surfaces = [_solid_surfaces(solid) for solid in solids]
+    properties = [part_metadata(solid, index, bounds=solid_bounds[index], area=surfaces[index][0])
+                  for index, solid in enumerate(solids)]
     if any(not math.isfinite(part["volume"]) or part["volume"] <= 1e-10 for part in properties):
         raise ModelError("Every design part must have a positive finite volume.")
     volume = shape.Volume()
     if not math.isfinite(volume) or volume <= 1e-10:
         raise ModelError("operation produced no solid; check dimensions and overlapping inputs")
-    area = shape.Area()
+    area = _shape_area(shape, surfaces)
     if not math.isfinite(area) or area <= 0:
         raise ModelError("operation produced an invalid surface area")
     if any(not math.isfinite(v) or abs(v) > LIMIT * 10 for v in coordinates):
@@ -474,7 +476,8 @@ def validate_shape(shape, preview_stats=None, exact=True):
         # geometry in place, invalidating any automatically retained statistics.
         preview_stats.update(shape=shape, solids=solids, solidBounds=solid_bounds,
                              solidProperties=properties, bounds=coordinates,
-                             volume=volume, area=area, faces=face_count)
+                             volume=volume, area=area, faces=face_count,
+                             faceSurfaces=[faces for _, faces, _ in surfaces])
     return shape
 
 
@@ -1136,18 +1139,21 @@ def _topology_describers():
             curve = BRepAdaptor_CompCurve(wire)
         return GCPnts_AbscissaPoint.Length_s(curve)
 
-    def describe_face(face, solid_index, local_index):
+    def describe_face(face, solid_index, local_index, measured=None):
         """Describe a native face with the values of CadQuery's Face methods.
 
-        Area and center are `_shape_measurements`'s single native integral.
+        Area and center are `_shape_measurements`'s single native integral,
+        or `measured`, the (area, center) validation already integrated.
         Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
         it from the face's untransformed surface; an unrestricted adaptor skips
         measuring the face's UV bounds. Its analytic surfaces do not depend on
         them either. Wires are measured in `_shape_entities` order: the
         perimeter's float sum depends on it.
         """
-        properties = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(face, properties)
+        if measured is None:
+            properties = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, properties)
+            measured = properties.Mass(), list(properties.CentreOfMass().Coord())
         surface = BRepAdaptor_Surface(face, False)
         kind = surface.GetType().value
         if kind == other_surface:
@@ -1157,7 +1163,7 @@ def _topology_describers():
         wires = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
         item = {"id": feature_id("face", solid_index, local_index), "type": face_types[kind],
-                "area": properties.Mass(), "center": list(properties.CentreOfMass().Coord()),
+                "area": measured[0], "center": list(measured[1]),
                 "perimeter": sum(wire_length(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1))}
         if item["type"] == "PLANE":
             # Face.normalAt() evaluates the exact normal at the middle of the UV
@@ -1211,10 +1217,63 @@ def _shape_measurements(shape, volume=False):
     return properties.Mass(), list(properties.CentreOfMass().Coord())
 
 
-def part_metadata(solid, solid_index, bounds=None):
+def part_metadata(solid, solid_index, bounds=None, area=None):
     volume, centroid = _shape_measurements(solid, volume=True)
-    return {"solidIndex": solid_index, "area": solid.Area(), "volume": volume,
+    return {"solidIndex": solid_index, "area": solid.Area() if area is None else area, "volume": volume,
             "bounds": exact_bounds(solid) if bounds is None else bounds, "centroid": centroid}
+
+
+def _solid_surfaces(solid):
+    """A solid's area, from one exact surface integral per face.
+
+    BRepGProp measures a shape's area face by face in explorer order, and a
+    face's area does not depend on the origin of its integrals, so the running
+    sum of each face's own measurement is Shape.Area() bit for bit. Returns
+    the area, each face's (area, centroid) in `_shape_entities` order, as
+    measured at its first occurrence, which a preview describes its faces
+    with instead of integrating them again, and every occurrence's area.
+    """
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    listed, faces, areas, area = TopTools_IndexedMapOfShape(), [], [], 0.0
+    explorer = TopExp_Explorer(solid.wrapped, TopAbs_FACE)
+    while explorer.More():
+        face = explorer.Current()
+        properties = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, properties)
+        mass = properties.Mass()
+        area += mass
+        areas.append(mass)
+        # TopExp.MapShapes lists faces as this map does.
+        if listed.Add(face) > len(faces):
+            faces.append((mass, list(properties.CentreOfMass().Coord())))
+        explorer.Next()
+    return area, faces, areas
+
+
+def _shape_area(shape, surfaces):
+    """Shape.Area() from its solids' `_solid_surfaces`.
+
+    A shape whose face occurrences are exactly its solids' in turn, as for a
+    solid or a compound of distinct solids, sums the same areas in the same
+    order. Any other shape is integrated again.
+    """
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    explorer, occurrences = TopExp_Explorer(shape.wrapped, TopAbs_FACE), 0
+    while explorer.More():
+        occurrences += 1
+        explorer.Next()
+    if occurrences != sum(len(areas) for _, _, areas in surfaces):
+        return shape.Area()
+    area = 0.0
+    for _, _, areas in surfaces:
+        for face_area in areas:
+            area += face_area
+    return area
 
 
 def _wire_length(wire):
@@ -3674,9 +3733,14 @@ def make_preview(shape, preview_stats=None):
     # first node where a closed edge's polygon is open, the first point of
     # their face in the combined vertices, and whether their edge is closed.
     polygon_nodes, polygon_offsets, polygon_closed = [], [], []
+    # Validation already integrated every face of the solids it handed over.
+    measured_faces = prepared.get("faceSurfaces") if prepared is not None else None
     for solid_index, solid in enumerate(solids):
         topology["parts"].append(prepared["solidProperties"][solid_index] if prepared is not None
                                  else part_metadata(solid, solid_index, bounds=solid_bounds[solid_index]))
+        measured = measured_faces[solid_index] if measured_faces is not None else None
+        if measured is not None and len(measured) != len(mesh[solid_index]):
+            measured = None
         # Native maps give `_shape_entities` order without CadQuery wrappers.
         vertex_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertex_map)
@@ -3698,7 +3762,8 @@ def make_preview(shape, preview_stats=None):
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, chunk in enumerate(mesh[solid_index]):
             face, face_nodes = chunk.face, chunk.points
-            topology["faces"].append(describe_face(face, solid_index, local_index))
+            topology["faces"].append(describe_face(face, solid_index, local_index,
+                                                   None if measured is None else measured[local_index]))
             node_count, triangle_count = len(face_nodes), len(chunk.triangles)
             if node_total + node_count > MAX_VERTICES or triangle_total + triangle_count > MAX_TRIANGLES:
                 raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
