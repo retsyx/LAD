@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import cadquery as cq
+import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp
@@ -16,6 +17,11 @@ import worker
 
 METHODS = {"Vertex": "Vertices", "Edge": "Edges", "Wire": "Wires", "Face": "Faces",
            "Shell": "Shells", "Solid": "Solids", "CompSolid": "CompSolids", "Compound": "Compounds"}
+
+
+def plain(preview):
+    """A preview with its display arrays as lists, for comparison."""
+    return {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in preview.items()}
 
 
 class PreviewNativeTraversalTests(unittest.TestCase):
@@ -66,7 +72,7 @@ class PreviewNativeTraversalTests(unittest.TestCase):
             installed = worker.make_preview(fresh_shape())
         shape = fresh_shape()
         optimized = worker.make_preview(shape)
-        self.assertEqual(optimized, installed,
+        self.assertEqual(plain(optimized), plain(installed),
                          "The extraction optimization must preserve complete mesh, normals, topology, metrics and display mappings.")
         for kind, key in [("Vertex", "vertices"), ("Edge", "edges"), ("Face", "faces")]:
             expected_ids = [worker.feature_id(kind.lower(), owner, index)
@@ -80,7 +86,8 @@ class PreviewNativeTraversalTests(unittest.TestCase):
                 self.assertEqual(points[0], points[-1])
             displayed.extend((start + end, edge["id"]["solidIndex"], index)
                              for start, end in zip(points, points[1:]))
-        self.assertEqual(list(zip(optimized["edges"], optimized["edgeSolids"], optimized["edgeFeatures"])), displayed)
+        self.assertEqual(list(zip(optimized["edges"].tolist(), optimized["edgeSolids"].tolist(),
+                                  optimized["edgeFeatures"].tolist())), displayed)
 
 
 if __name__ == "__main__":

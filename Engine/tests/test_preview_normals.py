@@ -92,7 +92,7 @@ class PreviewNormalTests(unittest.TestCase):
                 BRepGProp_Face(face.wrapped).Normal(uv.X(), uv.Y(), point, vector)
                 self.assert_direction(preview["normals"][offset + index], self.unit(vector.Coord()))
             opposite = cq.Face(face.wrapped.Reversed())
-            reversed_normals = _preview_face_normals(opposite, poly, location)
+            reversed_normals = _preview_face_normals(opposite.wrapped, poly, location)
             for index, normal in enumerate(reversed_normals):
                 self.assert_direction(normal, [-value for value in preview["normals"][offset + index]])
         self.assertTrue(saw_reversed, "The solid's bottom cap must exercise a naturally reversed face.")
@@ -107,7 +107,7 @@ class PreviewNormalTests(unittest.TestCase):
         poly.AddNormals()
         for index in range(1, poly.NbNodes() + 1):
             poly.SetNormal(index, gp_Dir(0, 0, 1))
-        normals = _preview_face_normals(side, poly, location)
+        normals = _preview_face_normals(side.wrapped, poly, location)
         self.assertEqual(self.poly_geometry(poly), before)
         for index, normal in enumerate(normals):
             point = poly.Node(index + 1).Coord()
@@ -119,10 +119,10 @@ class PreviewNormalTests(unittest.TestCase):
         side = next(face for face in shape.Faces() if face.geomType() == "CYLINDER")
         location = TopLoc_Location()
         poly = BRep_Tool.Triangulation_s(side.wrapped, location)
-        exact = _preview_face_normals(side, poly, location)
+        exact = _preview_face_normals(side.wrapped, poly, location)
         before = self.poly_geometry(poly)
         poly.RemoveUVNodes()
-        recovered = _preview_face_normals(side, poly, location)
+        recovered = _preview_face_normals(side.wrapped, poly, location)
         self.assertEqual(self.poly_geometry(poly), before)
         for actual, expected in zip(recovered, exact):
             self.assert_direction(actual, expected)

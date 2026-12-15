@@ -44,7 +44,7 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
             poly.SetTriangle(index, Poly_Triangle(*(node + 1 for node in triangle)))
         points = [list(poly.Node(index).Transformed(location.Transformation()).Coord())
                   for index in range(1, 5)]
-        normals = worker._preview_face_normals(face, poly, location)
+        normals = worker._preview_face_normals(face.wrapped, poly, location).tolist()
         boundary = {(0, 1), (1, 2), (2, 3), (0, 3)}
         return face, poly, location, points, normals, triangles, boundary
 
@@ -59,7 +59,7 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
         before = self.snapshot(poly, points, normals)
         with mock.patch.object(worker, 'MAX_PREVIEW_REFINEMENT_NODES', 0):
             with self.assertRaises(worker._PreviewMeshError):
-                worker._preview_refine_face(face, poly, location, points, normals,
+                worker._preview_refine_face(face.wrapped, poly, location, points, normals,
                                             triangles, boundary, .01)
         self.assertEqual(self.snapshot(poly, points, normals), before)
 
@@ -67,7 +67,7 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
         face, poly, location, points, normals, triangles, boundary = self.bump()
         before = self.snapshot(poly, points, normals)
         with self.assertRaises(worker._PreviewMeshError):
-            worker._preview_refine_face(face, poly, location, points, normals,
+            worker._preview_refine_face(face.wrapped, poly, location, points, normals,
                                         [triangle[::-1] for triangle in triangles], boundary, .01)
         self.assertEqual(self.snapshot(poly, points, normals), before)
 
@@ -78,7 +78,7 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
             poly.SetNode(index + 1, gp_Pnt(0, 0, 0))
         before = self.snapshot(poly, points, normals)
         with self.assertRaises(worker._PreviewMeshError):
-            worker._preview_refine_face(face, poly, location, points, normals,
+            worker._preview_refine_face(face.wrapped, poly, location, points, normals,
                                         triangles, boundary, .01)
         self.assertEqual(self.snapshot(poly, points, normals), before)
 
@@ -89,7 +89,7 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
                 original = copy.deepcopy((points, normals))
                 original_uv = [poly.UVNode(index).Coord() for index in range(1, 5)]
                 tolerance = .01
-                result = worker._preview_refine_face(face, poly, location, points, normals,
+                result = worker._preview_refine_face(face.wrapped, poly, location, points, normals,
                                                       triangles, boundary, tolerance)
                 self.assertGreater(len(points), 4, 'Outward facets can still need deflection refinement.')
                 self.assertEqual(points[:4], original[0])

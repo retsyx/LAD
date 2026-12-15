@@ -11,7 +11,7 @@ import argparse
 from contextvars import ContextVar
 from contextlib import contextmanager
 import hashlib
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 import json
 import math
 import os
@@ -1202,34 +1202,9 @@ def face_metadata(face, solid_index, local_index):
     return _topology_describers()[0](face, solid_index, local_index)
 
 
-def _preview_rows(values):
-    """A mesh chunk's points, normals or triangles as nested Python lists."""
-    return values.tolist() if hasattr(values, "tolist") else values
-
-
-def _preview_polygon_points(poly, polygon, transform):
-    """An edge's polygon on a face triangulation, in design coordinates.
-
-    As in `_preview_face_points`, identity and translation placements skip
-    the native transform per node with identical results.
-    """
-    from OCP.gp import gp_TrsfForm
-    nodes = polygon.Nodes()
-    indices = range(nodes.Lower(), nodes.Upper() + 1)
-    form = transform.Form()
-    if form == gp_TrsfForm.gp_Identity:
-        return [list(poly.Node(nodes.Value(index)).Coord()) for index in indices]
-    if form == gp_TrsfForm.gp_Translation:
-        x, y, z = transform.TranslationPart().Coord()
-        return [[a + x, b + y, c + z] for a, b, c in (poly.Node(nodes.Value(index)).Coord() for index in indices)]
-    return [list(poly.Node(nodes.Value(index)).Transformed(transform).Coord()) for index in indices]
-
-
-def _preview_edge_polyline(edge, mesh_polyline, tolerance):
-    """Use the face mesher's boundary, with analytic sampling of the native
-    edge only as fallback."""
-    if mesh_polyline is not None:
-        return mesh_polyline
+def _preview_edge_polyline(edge, tolerance):
+    """Sample a native edge analytically, for an edge without a polygon on
+    its faces' meshes."""
     from cadquery.occ_impl.shapes import Edge
     edge = Edge(edge)
     count = 2 if edge.geomType() == "LINE" else min(256, max(16, math.ceil(edge.Length() / max(tolerance * 8, 0.1))))
@@ -1275,113 +1250,94 @@ def _preview_seam_vertices(solid, vertices, edges, seams):
     return hidden
 
 
-def _preview_native_normals(poly, transform, reverse):
-    """Native lighting normals as `_preview_face_normals` reads them, or None.
-
-    gp_Dir.Transformed leaves directions unchanged for identity and translated
-    placements, so those read every node without it, with the same values:
-    None for a non-finite normal, negated on a reversed face. Other placements
-    transform each node natively, and a node whose stored normal cannot form
-    a direction needs the per-node reading.
-    """
-    from OCP.gp import gp_Dir, gp_TrsfForm
-    if transform.Form() not in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
-        return None
-    try:
-        coordinates = list(map(gp_Dir.Coord, map(poly.Normal, range(1, poly.NbNodes() + 1))))
-    except Exception:
-        return None
-    return _preview_oriented_normals(coordinates, reverse)
-
-
-def _preview_oriented_normals(coordinates, reverse):
-    """Native unit normal coordinates as lighting normals: None where not
-    finite, negated on a reversed face."""
-    if all(map(math.isfinite, chain.from_iterable(coordinates))):
-        return [[-x, -y, -z] for x, y, z in coordinates] if reverse else list(map(list, coordinates))
-    if reverse:
-        return [[-x, -y, -z] if math.isfinite(x) and math.isfinite(y) and math.isfinite(z) else None
-                for x, y, z in coordinates]
-    return [[x, y, z] if math.isfinite(x) and math.isfinite(y) and math.isfinite(z) else None
-            for x, y, z in coordinates]
-
-
-def _preview_read_nodes(nodes, transform, coordinates):
-    """Append a face's triangulation `nodes` (gp_Pnt) to the flat list
-    `coordinates`.
+def _preview_face_points(poly, location):
+    """A face's triangulation nodes in design coordinates.
 
     gp_Pnt.Transformed leaves coordinates unchanged for an identity placement
     and adds the offset for a translation, so those skip a native call per
-    node: the caller adds the returned translation, or None, with identical
-    results. Other placements transform each node natively.
+    node with identical results. Other placements transform each node
+    natively.
     """
+    import numpy as np
     from OCP.gp import gp_Pnt, gp_TrsfForm
+    transform = location.Transformation()
     form = transform.Form()
+    nodes = map(poly.Node, range(1, poly.NbNodes() + 1))
     if form not in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
         nodes = map(gp_Pnt.Transformed, nodes, repeat(transform))
-    coordinates.extend(chain.from_iterable(map(gp_Pnt.Coord, nodes)))
-    return transform.TranslationPart().Coord() if form == gp_TrsfForm.gp_Translation else None
+    xyz = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, nodes)), dtype=float,
+                      count=3 * poly.NbNodes()).reshape(-1, 3)
+    if form == gp_TrsfForm.gp_Translation:
+        xyz += transform.TranslationPart().Coord()
+    return xyz
 
 
-def _preview_face_points(poly, location):
-    """A face's triangulation nodes in design coordinates."""
-    import numpy as np
-    coordinates = []
-    translation = _preview_read_nodes(map(poly.Node, range(1, poly.NbNodes() + 1)),
-                                      location.Transformation(), coordinates)
-    xyz = np.asarray(coordinates, dtype=float).reshape(-1, 3)
-    if translation is not None:
-        xyz += translation
-    return xyz.tolist()
-
-
-def _preview_face_normals(face, poly, location):
+def _preview_face_normals(face, poly, location, triangulation=None):
     """Return outward lighting normals from the exact face, not mesh facets.
 
     OpenCascade computes these in C++ from the triangulation's UV nodes and
     underlying surface, including limiting normals at surface singularities.
     Its result is unoriented and local to the triangulation. Keep the native
     face boundaries so a sharp edge never averages its two surface normals.
+    A `_PreviewTriangulation` holding the normals computed for this native
+    face or a located instance of it spares computing them again.
     """
+    import numpy as np
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.gp import gp_Dir, gp_TrsfForm
     transform = location.Transformation()
-    reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+    reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+    # gp_Dir.Transformed leaves directions unchanged for these placements.
+    plain = transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
+    if triangulation is not None and triangulation.normals is not None:
+        normals = None
+        if plain:
+            normals = triangulation.normals
+        elif triangulation.directions is not None:
+            try:
+                directions = map(gp_Dir.Transformed, triangulation.directions, repeat(transform))
+                normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
+                                      count=triangulation.normals.size).reshape(-1, 3)
+            except Exception:
+                pass
+            if normals is not None and not np.isfinite(normals).all():
+                normals = None
+        if normals is not None:
+            return -normals if reverse else normals
     # Imported/caller-supplied triangulations can already contain averaged
     # normals. ComputeNormals otherwise retains them without consulting UVs.
     poly.RemoveNormals()
     if poly.HasUVNodes():
         try:
-            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face.wrapped, poly)
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
         except Exception:
             # Recover only affected nodes below; do not replace an entire
             # curved face with polygon-derived normals after one failure.
             pass
-    normals = [None] * poly.NbNodes()
+    count = poly.NbNodes()
+    normals = np.full((count, 3), math.nan)
     if poly.HasNormals():
-        if transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
-            read = _preview_native_normals(poly, transform, reverse)
-        else:
-            directions = map(gp_Dir.Transformed, map(poly.Normal, range(1, poly.NbNodes() + 1)), repeat(transform))
-            try:
-                read = _preview_oriented_normals(list(map(gp_Dir.Coord, directions)), reverse)
-            except Exception:
-                read = None
-        if read is not None:
-            normals = read
-        else:
-            for index in range(1, poly.NbNodes() + 1):
+        directions = map(poly.Normal, range(1, count + 1))
+        if not plain:
+            directions = map(gp_Dir.Transformed, directions, repeat(transform))
+        try:
+            normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
+                                  count=3 * count).reshape(-1, 3)
+        except Exception:
+            # A node whose stored normal cannot form a direction fails alone.
+            for index in range(count):
                 try:
-                    normal = poly.Normal(index).Transformed(transform)
-                    coordinates = list(normal.Coord())
-                    if all(math.isfinite(value) for value in coordinates):
-                        normals[index - 1] = [-value for value in coordinates] if reverse else coordinates
+                    normals[index] = poly.Normal(index + 1).Transformed(transform).Coord()
                 except Exception:
                     pass
-    if None not in normals:
+        if reverse:
+            normals = -normals
+        # A node is missing a normal unless all its coordinates are finite.
+        normals[~np.isfinite(normals).all(axis=1)] = math.nan
+    missing = np.flatnonzero(np.isnan(normals[:, 0])).tolist()
+    if not missing:
         return normals
-    missing = [index for index, normal in enumerate(normals) if normal is None]
 
     # A valid imported triangulation can lack UV nodes. Project its nodes to
     # the exact surface rather than smoothing the whole curved face. This is
@@ -1390,9 +1346,9 @@ def _preview_face_normals(face, poly, location):
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepLProp import BRepLProp_SLProps
     from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
-    adaptor = BRepAdaptor_Surface(face.wrapped)
+    adaptor = BRepAdaptor_Surface(face)
     properties = BRepLProp_SLProps(adaptor, 1, 1e-12)
-    surface = BRep_Tool.Surface_s(face.wrapped) if not poly.HasUVNodes() else None
+    surface = BRep_Tool.Surface_s(face) if not poly.HasUVNodes() else None
     for index in missing:
         try:
             if poly.HasUVNodes():
@@ -1412,7 +1368,7 @@ def _preview_face_normals(face, poly, location):
                     normals[index] = [-value for value in coordinates] if reverse else coordinates
         except Exception:
             pass
-    missing = [index for index, normal in enumerate(normals) if normal is None]
+    missing = [index for index in missing if math.isnan(normals[index, 0])]
     if not missing:
         return normals
 
@@ -1433,14 +1389,14 @@ def _preview_face_normals(face, poly, location):
         if math.isfinite(length) and length > 1e-24:
             normals[index] = [value / length for value in sums[index]]
     for index in missing:
-        if normals[index] is None:
+        if math.isnan(normals[index, 0]):
             # An unused degenerate mesh node has no incident facets. Reuse
             # the closest defined normal on this face instead of a fixed axis.
-            defined = [other for other, normal in enumerate(normals) if normal is not None]
+            defined = np.flatnonzero(~np.isnan(normals[:, 0])).tolist()
             if not defined:
                 raise ModelError("OpenCascade could not compute surface normals for the design preview.")
             nearest = min(defined, key=lambda other: math.dist(points[index], points[other]))
-            normals[index] = normals[nearest].copy()
+            normals[index] = normals[nearest]
     return normals
 
 
@@ -1536,7 +1492,7 @@ class _SurfaceProjector:
 
     def __init__(self, face):
         from OCP.BRep import BRep_Tool
-        self.surface, self._projector = BRep_Tool.Surface_s(face.wrapped), None
+        self.surface, self._projector = BRep_Tool.Surface_s(face), None
 
     def lower_distance(self, point):
         """The global minimum distance to the surface, or None without a projection."""
@@ -1704,11 +1660,13 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     shortens the physical diagonal, and improves the worst surface orientation.
     """
     import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_SurfaceType
     from OCP.TopAbs import TopAbs_Orientation
     xyz, exact = np.asarray(points), np.asarray(normals)
     indices = np.array(triangles, dtype=np.int64, copy=True)
     threshold = -1e-8 / 3
-    sign = -1 if face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
+    sign = -1 if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
     uv = None if uv_nodes is None else np.asarray(uv_nodes)
     if uv is not None and (uv.shape != (len(points), 2) or not np.all(np.isfinite(uv))):
         raise _PreviewMeshError("surface orientation requires finite native UV coordinates")
@@ -1732,7 +1690,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
             if uv is None:
                 uv = np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
             if surface is None:
-                surface, projector = BRepGProp_Face(face.wrapped), _SurfaceProjector(face)
+                surface, projector = BRepGProp_Face(face), _SurfaceProjector(face)
             # Per-cell arithmetic for every suspect at once; the native
             # surface queries below keep their order.
             suspect_cells = cells[suspects]
@@ -1797,7 +1755,8 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
         precise_dots, precise_lengths = audit(indices)
         if not np.any((precise_lengths > 1e-12) & (precise_dots < threshold)):
             return triangles
-    if face.geomType() not in {"BSPLINE", "BEZIER"}:
+    if BRepAdaptor_Surface(face, False).GetType() not in (GeomAbs_SurfaceType.GeomAbs_BSplineSurface,
+                                                          GeomAbs_SurfaceType.GeomAbs_BezierSurface):
         raise _PreviewMeshError("the triangulation contains inward surface triangles")
     if not poly.HasUVNodes() and uv is None:
         raise _PreviewMeshError("inward surface triangles have no native UV coordinates")
@@ -1844,7 +1803,7 @@ def _preview_boundary_edges(edges, poly, location):
     from OCP.TopoDS import TopoDS
     result = set()
     for edge in edges:
-        for wrapped in (edge.wrapped, TopoDS.Edge(edge.wrapped.Reversed())):
+        for wrapped in (edge, TopoDS.Edge(edge.Reversed())):
             polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
             if polygon is not None:
                 nodes = polygon.Nodes()
@@ -1864,7 +1823,9 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepGProp import BRepGProp_Face
+    from OCP.GeomAbs import GeomAbs_SurfaceType
     from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
     from OCP.Poly import Poly_Triangle
     from OCP.TopAbs import TopAbs_Orientation
@@ -1891,11 +1852,11 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     native_boundary = {tuple(sorted((int(a), int(b)))) for a, b in boundary}
     if any(a < 0 or b >= original_count for a, b in native_boundary):
         raise _PreviewMeshError("surface refinement received invalid native boundary indices")
-    reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+    reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
     sign = -1 if reverse else 1
     threshold = -1e-8 / 3
-    surface = BRep_Tool.Surface_s(face.wrapped)
-    oriented_surface = BRepGProp_Face(face.wrapped)
+    surface = BRep_Tool.Surface_s(face)
+    oriented_surface = BRepGProp_Face(face)
     surface_bounds = surface.Bounds()
     quality_cache = {}
     projection_count = 0
@@ -1904,7 +1865,7 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     fidelity_limit = tolerance * 0.9
     weights = np.asarray([[first / 4, second / 4, (4 - first - second) / 4]
                           for first in range(5) for second in range(5 - first)])
-    if face.geomType() == "PLANE":
+    if BRepAdaptor_Surface(face, False).GetType() == GeomAbs_SurfaceType.GeomAbs_Plane:
         # Both the plane and its UV map are affine. The corner error bounds
         # every barycentric point without repeating identical native queries.
         weights = np.eye(3)
@@ -2136,84 +2097,99 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
 
 
 def _preview_face_triangles(face, poly, location, points, normals, edges, tolerance, refine_surface=False):
-    """Audit native coverage and complete small gaps at curved trim corners."""
+    """Audit native coverage and complete small gaps at curved trim corners.
+
+    Returns the face's points, normals and triangles as arrays; surface
+    refinement can add nodes.
+    """
     import numpy as np
     from OCP.Poly import Poly_Triangle
     from OCP.TopAbs import TopAbs_Orientation
     count = poly.NbTriangles()
     native = np.fromiter(chain.from_iterable(map(Poly_Triangle.Get, map(poly.Triangle, range(1, count + 1)))),
                          dtype=np.int64, count=3 * count).reshape(-1, 3) - 1
-    if face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+    if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
         native = native[:, [0, 2, 1]]
     triangles = listed = native.tolist()
     # Boundary edges are immutable; only interior diagonals may change. Build
     # their constraints lazily so healthy faceted imports retain the fast path.
     def boundary():
         return _preview_boundary_edges(edges, poly, location)
+    xyz, exact = np.asarray(points, dtype=float), np.asarray(normals, dtype=float)
     if refine_surface:
+        # Refinement extends node lists in place once it succeeds.
+        points, normals = xyz.tolist(), exact.tolist()
         triangles = _preview_refine_face(face, poly, location, points, normals, triangles, boundary(), tolerance)
-        xyz = np.asarray(points)
+        xyz, exact = np.asarray(points), np.asarray(normals)
     else:
-        # Retriangulation adds no nodes, so it and the coverage audit share
-        # one array conversion of the face's nodes.
-        xyz = np.asarray(points)
-        triangles = _preview_retriangulate_face(face, poly, xyz, np.asarray(normals), triangles, boundary, tolerance)
-    if len(points) == 3 and len(triangles) == 1:
-        return triangles  # Common faceted imports need no boundary graph.
+        triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance)
+    cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if len(xyz) == 3 and len(cells) == 1:
+        return xyz, exact, cells  # Common faceted imports need no boundary graph.
     trims = _PreviewTrims()
     trims.read(edges, poly, location)
     native_pairs, seam_pairs = trims.pairs(np.zeros(1, dtype=np.int64))
-    cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
-    if not _preview_coverage_defects(points, xyz, cells, np.array([0, len(points)]), native_pairs, seam_pairs)[0]:
-        return triangles
-    return _preview_repair_coverage(face, poly, location, points, normals, triangles, edges, tolerance)
+    if not _preview_coverage_defects(xyz, cells, np.array([0, len(xyz)]), native_pairs, seam_pairs)[0]:
+        return xyz, exact, cells
+    triangles = _preview_repair_coverage(face, poly, location, xyz.tolist(), exact.tolist(), triangles, edges,
+                                         tolerance)
+    return xyz, exact, np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
 
 
 class _PreviewTrims:
     """Native trim polygons of faces' triangulations, read into flat lists.
 
     BRep_Tool returns a seam's second polygon for its reversed edge. Any other
-    edge has one polygon for both orientations, so it is read once.
+    edge has one polygon for both orientations, so it is read once. `edges`
+    numbers each edge's polygon for its own orientation, or holds -1 without
+    one.
     """
-    __slots__ = ("nodes", "lengths", "seams", "faces")
+    __slots__ = ("nodes", "lengths", "seams", "faces", "edges")
 
     def __init__(self):
-        self.nodes, self.lengths, self.seams, self.faces = [], [], [], []
+        self.nodes, self.lengths, self.seams, self.faces, self.edges = [], [], [], [], []
 
     def read(self, edges, poly, location, face=0):
         """Append one face's polygons, recording `face` as their owner."""
         from OCP.BRep import BRep_Tool
         from OCP.TopoDS import TopoDS
         for edge in edges:
-            native = edge.wrapped
-            seam = BRep_Tool.IsClosed_s(native, poly, location)
-            for wrapped in (native, TopoDS.Edge(native.Reversed())) if seam else (native,):
+            seam = BRep_Tool.IsClosed_s(edge, poly, location)
+            own = -1
+            for side, wrapped in enumerate((edge, TopoDS.Edge(edge.Reversed())) if seam else (edge,)):
                 polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
                 if polygon is None:
                     continue
+                if not side:
+                    own = len(self.lengths)
                 nodes = polygon.Nodes()
                 lower, upper = nodes.Lower(), nodes.Upper()
                 self.nodes.extend(map(nodes.Value, range(lower, upper + 1)))
                 self.lengths.append(upper - lower + 1)
                 self.seams.append(seam)
                 self.faces.append(face)
+            self.edges.append(own)
 
     def mark(self):
-        return len(self.nodes), len(self.lengths)
+        return len(self.nodes), len(self.lengths), len(self.edges)
 
     def truncate(self, mark):
         """Discard polygons appended after `mark`."""
-        nodes, polygons = mark
+        nodes, polygons, edges = mark
         del self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:], self.faces[polygons:]
+        del self.edges[edges:]
 
     def since(self, mark):
         """The polygons appended after `mark`, for `add`."""
-        nodes, polygons = mark
-        return self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:]
+        nodes, polygons, edges = mark
+        return (self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:],
+                [own - polygons if own >= 0 else -1 for own in self.edges[edges:]])
 
     def add(self, polygons, face):
         """Append polygons from `since` again, for `face`."""
-        nodes, lengths, seams = polygons
+        nodes, lengths, seams, edges = polygons
+        base = len(self.lengths)
+        self.edges.extend([own + base if own >= 0 else -1 for own in edges])
         self.nodes.extend(nodes)
         self.lengths.extend(lengths)
         self.seams.extend(seams)
@@ -2232,6 +2208,145 @@ class _PreviewTrims:
         return pairs, pairs[np.asarray(self.seams, dtype=bool)[polygons[:-1][joined]]]
 
 
+class _PreviewFace:
+    """A face's display mesh: points, unit normals and 0-based triangles as
+    arrays in design coordinates, with its native face, edges, triangulation
+    and placement.
+
+    `triangles` is None while the face awaits `_preview_face_triangles`.
+    Where acceptance read them, `uv` holds the triangulation's UV nodes and
+    `polygons` each edge's own polygon on it, as node indices or None.
+    """
+    __slots__ = ("face", "edges", "poly", "location", "points", "normals", "triangles", "uv", "polygons")
+
+    def __init__(self, face, edges, poly, location, points, normals, triangles, uv=None, polygons=None):
+        self.face, self.edges, self.poly, self.location = face, edges, poly, location
+        self.points, self.normals, self.triangles, self.uv, self.polygons = points, normals, triangles, uv, polygons
+
+    def polygon(self, position):
+        """Node indices of the polygon edge `position` has on the triangulation, or None."""
+        if self.polygons is not None:
+            return self.polygons[position]
+        import numpy as np
+        from OCP.BRep import BRep_Tool
+        polygon = BRep_Tool.PolygonOnTriangulation_s(self.edges[position], self.poly, self.location)
+        if polygon is None:
+            return None
+        nodes = polygon.Nodes()
+        return np.fromiter(map(nodes.Value, range(nodes.Lower(), nodes.Upper() + 1)), dtype=np.int64,
+                           count=polygon.NbNodes()) - 1
+
+
+def _preview_read_triangulations(triangulations):
+    """The nodes, UV nodes, triangles and stored normals of triangulations, as arrays.
+
+    Reading them through Python costs native calls per node and triangle.
+    OpenCascade's binary shape format writes them all in one native pass:
+    nodes and UV nodes as their doubles, triangles as their 1-based node
+    numbers and normals as their stored single-precision vectors. A face made
+    of only a triangulation carries no other geometry. Returns (nodes, uv,
+    triangles, normals) per triangulation, with None for absent UV nodes or
+    normals; raises ValueError if the layout is not the expected one.
+    """
+    import io
+    import struct
+    import numpy as np
+    from OCP.BinTools import BinTools_FormatVersion_VERSION_4, BinTools_ShapeSet
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Face
+    shapes, builder = BinTools_ShapeSet(), BRep_Builder()
+    # The first format version with normals.
+    shapes.SetFormatNb(BinTools_FormatVersion_VERSION_4)
+    shapes.SetWithTriangles(True)
+    shapes.SetWithNormals(True)
+    for poly in triangulations:
+        face = TopoDS_Face()
+        builder.MakeFace(face, poly)
+        shapes.Add(face)
+    stream = io.BytesIO()
+    shapes.WriteTriangulation(stream)
+    data = stream.getvalue()
+    header = f"Triangulations {len(triangulations)}\n".encode()
+    if not data.startswith(header):
+        raise ValueError("unexpected triangulation header")
+    position, result = len(header), []
+    for poly in triangulations:
+        # Node and triangle counts, whether UV nodes and normals follow, and
+        # the deflection, little-endian.
+        node_count, cell_count, has_uv, has_normals = struct.unpack_from("<iiBB", data, position)
+        if (node_count, cell_count, has_uv) != (poly.NbNodes(), poly.NbTriangles(), poly.HasUVNodes()):
+            raise ValueError("unexpected triangulation record")
+        position += 18
+        nodes = np.frombuffer(data, "<f8", 3 * node_count, position).reshape(-1, 3)
+        position += 24 * node_count
+        uv = None
+        if has_uv:
+            uv = np.frombuffer(data, "<f8", 2 * node_count, position).reshape(-1, 2)
+            position += 16 * node_count
+        cells = np.frombuffer(data, "<i4", 3 * cell_count, position).reshape(-1, 3)
+        position += 12 * cell_count
+        normals = None
+        if has_normals:
+            normals = np.frombuffer(data, "<f4", 3 * node_count, position).reshape(-1, 3)
+            position += 12 * node_count
+        result.append((nodes, uv, cells, normals))
+    if position != len(data):
+        raise ValueError("unexpected triangulation data")
+    return result
+
+
+def _preview_unit_normals(stored):
+    """gp_Dir values of a triangulation's stored single-precision normals.
+
+    Poly_Triangulation.Normal builds each gp_Dir from its stored floats. Their
+    squares are exact doubles, so the norm sums and rounds as gp_Dir's
+    constructor does, contracted or not, and each division is correctly
+    rounded. A zero vector has no direction and gives NaN.
+    """
+    import numpy as np
+    x, y, z = stored.astype(float).T
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.stack((x, y, z), axis=1) / np.sqrt(x * x + y * y + z * z)[:, None]
+
+
+class _PreviewTriangulation:
+    """A triangulation's arrays, read once for the located instances of `face`.
+
+    `cells` holds its 0-based triangles by whether the face is reversed.
+    `normals` holds its finite unit normals as computed for `face`, if
+    computed, and `directions` their native gp_Dir, if read for a placement
+    that transforms them. Instances share these arrays, so none is writable.
+    """
+    __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "native_nodes", "polygons")
+
+    def __init__(self, face):
+        self.face, self.nodes, self.uv, self.cells = face, None, None, {}
+        self.normals, self.directions, self.native_nodes, self.polygons = None, None, None, {}
+
+    def points(self, poly, transform):
+        """Nodes in design coordinates. As in `_preview_face_points`, identity
+        and translated placements skip the native transform per node."""
+        import numpy as np
+        from OCP.gp import gp_Pnt, gp_TrsfForm
+        form = transform.Form()
+        if form == gp_TrsfForm.gp_Identity:
+            return self.nodes
+        if form == gp_TrsfForm.gp_Translation:
+            return self.nodes + transform.TranslationPart().Coord()
+        if self.native_nodes is None:
+            self.native_nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
+        transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(transform))
+        return np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)), dtype=float,
+                           count=self.nodes.size).reshape(-1, 3)
+
+    def triangles(self, reverse):
+        """0-based triangles, outward on a reversed face."""
+        if reverse not in self.cells:
+            self.cells[reverse] = self.cells[False][:, [0, 2, 1]]
+            self.cells[reverse].flags.writeable = False
+        return self.cells[reverse]
+
+
 def _preview_sorted_isin(values, keys):
     """np.isin(values, keys) for sorted `keys`, by binary search rather than
     sorting both arrays again."""
@@ -2241,13 +2356,13 @@ def _preview_sorted_isin(values, keys):
     return keys[np.minimum(np.searchsorted(keys, values), len(keys) - 1)] == values
 
 
-def _preview_coverage_defects(points, xyz, cells, offsets, native_pairs, seam_pairs):
+def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs):
     """For each face, whether `_preview_repair_coverage` would change or reject it.
 
     The same audit in array operations over faces whose nodes occupy
-    consecutive `offsets` ranges of `points`/`xyz`. `cells` and the native
-    trim segments `native_pairs`, and those on seams, index those combined
-    nodes. Zero-length edges collapse their endpoints, and every native trim
+    consecutive `offsets` ranges of `xyz`. `cells` and the native trim
+    segments `native_pairs`, and those on seams, index those combined nodes.
+    Zero-length edges collapse their endpoints, and every native trim
     segment must bound exactly one oriented facet (two for seams) with no
     other open or overlapping edge. Only collapse classes matter, not their
     representatives.
@@ -2271,7 +2386,7 @@ def _preview_coverage_defects(points, xyz, cells, offsets, native_pairs, seam_pa
                 index = parents[index]
             return index
         for a, b in cell_edges[near_cells].tolist() + native_pairs[near_native].tolist():
-            if math.dist(points[a], points[b]) <= 1e-12:
+            if math.dist(xyz[a], xyz[b]) <= 1e-12:
                 parents[root(b)] = root(a)
         for index in list(parents):
             keys[index] = root(index)
@@ -2312,97 +2427,122 @@ def _preview_coverage_defects(points, xyz, cells, offsets, native_pairs, seam_pa
 def _preview_accept_faces(entries, accepted, instances=None):
     """Read faces' native meshes in order and accept the healthy ones together.
 
-    Returns {key: (poly, location, points, normals, triangles)} for a prefix of
-    `entries` (key, face, edges). `triangles` is the native list when
-    `_preview_face_triangles` would return it unchanged: no inward cell for
-    retriangulation and no coverage defect. Otherwise it is None, and that face
-    takes the per-face audit. Reading stops at a face without triangles,
-    where native sizes alone exceed the preview limits, or whose reading
-    fails; the caller reads that face again in order and reports its error
-    there. Valid only when no face is being refined, since refinement
+    Returns {key: _PreviewFace} for a prefix of `entries` (key, face, edges).
+    A face's `triangles` are None where `_preview_face_triangles` would change
+    or reject them: an inward cell for retriangulation or a coverage defect.
+    That face takes the per-face audit. Reading stops at a face without
+    triangles, where native sizes alone exceed the preview limits, or whose
+    reading fails; the caller reads that face again in order and reports its
+    error there. Valid only when no face is being refined, since refinement
     rewrites triangulations that located instances share. Calls reading one
     set of unchanged triangulations can share `instances`.
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
-    from OCP.Poly import Poly_Triangle
+    from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.TopLoc import TopLoc_Location
+    from OCP.gp import gp_TrsfForm
     node_total, cell_total = accepted
-    # Every face's nodes, triangle corners and trim polygons are read into
-    # flat lists and converted once, rather than as per-node Python lists.
-    read, coordinates, normals, corners, trims = [], [], [], [], _PreviewTrims()
-    # Located instances of a face share its triangulation, so their native
-    # nodes, triangles and trim polygons are read once. Its edges' polygons
-    # are found relative to the face's own location.
+    plain = (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
+    # Located instances of a face share its triangulation, so its arrays and
+    # trim polygons are read once. Its edges' polygons are found relative to
+    # the face's own location.
     instances = {} if instances is None else instances
+    read, fresh, computed, trims = [], {}, set(), _PreviewTrims()
     for key, face, edges in entries:
         location = TopLoc_Location()
-        poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+        poly = BRep_Tool.Triangulation_s(face, location)
         if poly is None or not poly.NbTriangles():
             break
-        node_count, cell_count = poly.NbNodes(), poly.NbTriangles()
-        node_total, cell_total = node_total + node_count, cell_total + cell_count
+        node_total, cell_total = node_total + poly.NbNodes(), cell_total + poly.NbTriangles()
         if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
-        sizes = len(coordinates), len(corners), trims.mark()
-        reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-        shared = instances.get(poly)
-        if shared is not None and not shared[0].IsPartner(face.wrapped):
-            shared = None
+        transform = location.Transformation()
+        shared = fresh[poly] if poly in fresh else instances.get(poly)
+        if shared is None or not shared.face.IsPartner(face):
+            if poly in fresh:
+                break  # Another face's triangulation; this face's normals would replace its.
+            shared = fresh[poly] = _PreviewTriangulation(face)
+            # Compute the normals as `_preview_face_normals` does, once for
+            # every instance. They are written with the triangulation; other
+            # placements transform each native direction, read before any
+            # other face's normals can replace them.
+            poly.RemoveNormals()
+            if poly.HasUVNodes():
+                try:
+                    BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
+                    computed.add(poly)
+                    if transform.Form() not in plain:
+                        shared.directions = list(map(poly.Normal, range(1, poly.NbNodes() + 1)))
+                except Exception:
+                    pass  # The per-face reading recovers affected nodes.
+        reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+        mark = trims.mark()
         try:
-            nodes = list(map(poly.Node, range(1, node_count + 1))) if shared is None else shared[1]
-            translation = _preview_read_nodes(nodes, location.Transformation(), coordinates)
-            face_normals = _preview_face_normals(face, poly, location)
-            face_corners = shared[2] if shared is not None else list(chain.from_iterable(
-                map(Poly_Triangle.Get, map(poly.Triangle, range(1, cell_count + 1)))))
-            corners.extend(face_corners)
             # The face's orientation also orients its edges' seam polygons.
-            polygons = {} if shared is None else shared[3]
-            if reverse in polygons:
-                trims.add(polygons[reverse], len(read))
+            if reverse in shared.polygons:
+                trims.add(shared.polygons[reverse], len(read))
             else:
                 trims.read(edges, poly, location, len(read))
+                shared.polygons[reverse] = trims.since(mark)
         except Exception:
-            del coordinates[sizes[0]:], corners[sizes[1]:]
-            trims.truncate(sizes[2])
+            trims.truncate(mark)
             break
-        if shared is None:
-            instances[poly] = (face.wrapped, nodes, face_corners, polygons)
-        if reverse not in polygons:
-            polygons[reverse] = trims.since(sizes[2])
-        normals.extend(face_normals)
-        read.append((key, poly, location, face_normals, node_count, cell_count, translation, reverse))
+        read.append((key, face, edges, poly, location, transform, reverse, shared, mark))
     if not read:
         return {}
-    sizes = np.asarray([item[4] for item in read], dtype=np.int64)
-    cell_counts = np.asarray([item[5] for item in read], dtype=np.int64)
-    offsets = np.concatenate(([0], np.cumsum(sizes))).astype(np.int64)
-    cell_offsets = np.concatenate(([0], np.cumsum(cell_counts))).tolist()
-    xyz = np.asarray(coordinates, dtype=float).reshape(-1, 3)
-    for item, start, end in zip(read, offsets.tolist(), offsets[1:].tolist()):
-        if item[6] is not None:
-            xyz[start:end] += item[6]
-    exact = np.fromiter(chain.from_iterable(normals), dtype=float, count=3 * len(normals)).reshape(-1, 3)
-    local = np.asarray(corners, dtype=np.int64).reshape(-1, 3) - 1
-    # Keep each facet outward on a reversed face.
-    flipped = np.repeat(np.asarray([item[7] for item in read]), cell_counts)
-    local[flipped] = local[flipped][:, [0, 2, 1]]
-    cells = local + np.repeat(offsets[:-1], cell_counts)[:, None]
+    try:
+        arrays = _preview_read_triangulations(list(fresh))
+    except Exception:
+        return {}
+    for (poly, shared), (nodes, uv, cells, stored) in zip(fresh.items(), arrays):
+        shared.nodes, shared.uv, shared.cells[False] = nodes, uv, cells.astype(np.int64) - 1
+        shared.cells[False].flags.writeable = False
+        if poly in computed and stored is not None:
+            unit = _preview_unit_normals(stored)
+            if np.isfinite(unit).all():
+                unit.flags.writeable = False
+                shared.normals = unit
+    instances.update(fresh)
+    points, normals = [], []
+    for position, (key, face, edges, poly, location, transform, reverse, shared, mark) in enumerate(read):
+        try:
+            face_points = shared.points(poly, transform)
+            face_normals = _preview_face_normals(face, poly, location, shared)
+        except Exception:
+            del read[position:]
+            trims.truncate(mark)
+            break
+        points.append(face_points)
+        normals.append(face_normals)
+    if not read:
+        return {}
+    triangles = [shared.triangles(reverse) for *_, reverse, shared, _ in read]
+    sizes = np.fromiter(map(len, points), dtype=np.int64, count=len(points))
+    cell_counts = np.fromiter(map(len, triangles), dtype=np.int64, count=len(triangles))
+    offsets = np.concatenate(([0], np.cumsum(sizes)))
+    xyz, exact = np.concatenate(points), np.concatenate(normals)
+    cells = np.concatenate(triangles) + np.repeat(offsets[:-1], cell_counts)[:, None]
     # Retriangulation leaves a face unchanged without inward cells.
     dots, lengths = _preview_cell_orientation(xyz, exact, cells)
     inward = np.zeros(len(read), dtype=bool)
     inward[np.repeat(np.arange(len(read)), cell_counts)[(lengths > 1e-12) & (dots < -1e-8 / 3)]] = True
     # A single native triangle needs no boundary graph.
     trivial = (sizes == 3) & (cell_counts == 1)
-    points = xyz.tolist()
-    defective = _preview_coverage_defects(points, xyz, cells, offsets, *trims.pairs(offsets))
+    defective = _preview_coverage_defects(xyz, cells, offsets, *trims.pairs(offsets))
     healthy = (~inward & (trivial | ~defective)).tolist()
-    triangles = local.tolist()
-    offsets = offsets.tolist()
-    return {item[0]: (item[1], item[2], points[offsets[index]:offsets[index + 1]], item[3],
-                      triangles[cell_offsets[index]:cell_offsets[index + 1]] if healthy[index] else None)
-            for index, item in enumerate(read)}
+    # Each edge's own polygon, as node indices of its face.
+    trim_nodes = np.asarray(trims.nodes, dtype=np.int64) - 1
+    starts = [0, *accumulate(trims.lengths)]
+    polygons = [None if own < 0 else trim_nodes[starts[own]:starts[own + 1]] for own in trims.edges]
+    result, first = {}, 0
+    for index, (key, face, edges, poly, location, transform, reverse, shared, mark) in enumerate(read):
+        result[key] = _PreviewFace(face, edges, poly, location, points[index], normals[index],
+                                   triangles[index] if healthy[index] else None, shared.uv,
+                                   polygons[first:first + len(edges)])
+        first += len(edges)
+    return result
 
 
 def _preview_repair_coverage(face, poly, location, points, normals, triangles, edges, tolerance):
@@ -2426,8 +2566,8 @@ def _preview_repair_coverage(face, poly, location, points, normals, triangles, e
             join_if_collapsed(a, b)
     boundary_pairs, seam_pairs = [], []
     for edge in edges:
-        seam = BRep_Tool.IsClosed_s(edge.wrapped, poly, location)
-        for wrapped in (edge.wrapped, TopoDS.Edge(edge.wrapped.Reversed())):
+        seam = BRep_Tool.IsClosed_s(edge, poly, location)
+        for wrapped in (edge, TopoDS.Edge(edge.Reversed())):
             polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
             if polygon is None:
                 continue
@@ -2517,20 +2657,20 @@ def _preview_repair_coverage(face, poly, location, points, normals, triangles, e
 
 
 def _preview_solid_faces(solid):
-    """A solid's faces with their edges, as `_shape_entities` lists them, in
-    one traversal rather than a call with its own imports for every face."""
-    from cadquery.occ_impl.shapes import Edge, Face
+    """A solid's native faces with their edges, as `_shape_entities` lists
+    them, in one traversal without CadQuery's wrappers."""
     from OCP.BRep import BRep_Tool
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
     faces, result = TopTools_IndexedMapOfShape(), []
     TopExp.MapShapes_s(solid.wrapped, TopAbs_FACE, faces)
     for index in range(1, faces.Extent() + 1):
-        face, edges = Face(faces.FindKey(index)), TopTools_IndexedMapOfShape()
-        TopExp.MapShapes_s(face.wrapped, TopAbs_EDGE, edges)
-        result.append((face, [edge for edge in map(Edge, map(edges.FindKey, range(1, edges.Extent() + 1)))
-                              if not BRep_Tool.Degenerated_s(edge.wrapped)]))
+        face, edges = TopoDS.Face_s(faces.FindKey(index)), TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(face, TopAbs_EDGE, edges)
+        result.append((face, [edge for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))
+                              if not BRep_Tool.Degenerated_s(edge)]))
     return result
 
 
@@ -2630,12 +2770,12 @@ def _preview_mesh(shape, solids, tolerance):
             for solid_index, local_index in [] if refine_surface else group["failed"]:
                 face, edges = faces[solid_index][local_index]
                 location = TopLoc_Location()
-                poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                poly = BRep_Tool.Triangulation_s(face, location)
                 if poly is None or not poly.NbTriangles():
                     raise _PreviewMeshError("OpenCascade returned no surface triangles")
                 points = _preview_face_points(poly, location)
                 normals = _preview_face_normals(face, poly, location)
-                checked[solid_index, local_index] = (poly, location, points, normals, _preview_face_triangles(
+                checked[solid_index, local_index] = _PreviewFace(face, edges, poly, location, *_preview_face_triangles(
                     face, poly, location, points, normals, edges, linear_deflection))
             for position, ((solid_index, local_index), face, edges) in enumerate(entries):
                 if position == ahead and not refine_surface:
@@ -2648,24 +2788,26 @@ def _preview_mesh(shape, solids, tolerance):
                 known = checked.get((solid_index, local_index)) or read.get((solid_index, local_index))
                 if known is None:
                     location = TopLoc_Location()
-                    poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                    poly = BRep_Tool.Triangulation_s(face, location)
                 else:
-                    poly, location, points, normals, triangles = known
+                    poly = known.poly
                 if poly is None or not poly.NbTriangles():
                     raise _PreviewMeshError("OpenCascade returned no surface triangles")
                 if total_nodes + poly.NbNodes() > MAX_VERTICES or total_triangles + poly.NbTriangles() > MAX_TRIANGLES:
                     raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
                 if known is None:
                     points = _preview_face_points(poly, location)
-                    normals = _preview_face_normals(face, poly, location)
-                if known is None or triangles is None:
-                    triangles = _preview_face_triangles(face, poly, location, points, normals, edges,
-                                                        linear_deflection, refine_surface)
-                total_nodes += len(points)
-                total_triangles += len(triangles)
+                    known = _PreviewFace(face, edges, poly, location, points,
+                                         _preview_face_normals(face, poly, location), None)
+                if known.triangles is None:
+                    known.points, known.normals, known.triangles = _preview_face_triangles(
+                        face, poly, known.location, known.points, known.normals, edges, linear_deflection,
+                        refine_surface)
+                total_nodes += len(known.points)
+                total_triangles += len(known.triangles)
                 if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
                     raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
-                meshes[solid_index].append((face, edges, poly, location, points, normals, triangles))
+                meshes[solid_index].append(known)
         except _PreviewMeshError as error:
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)
@@ -2851,12 +2993,12 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.gp import gp_Pnt, gp_Vec
 
-    face, edges, poly, location, points, normals, triangles = chunk
-    xyz, exact, cells = np.asarray(points), np.asarray(normals), np.asarray(triangles, dtype=np.int64)
-    sign = -1 if face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
+    face, edges, poly, location = chunk.face, chunk.edges, chunk.poly, chunk.location
+    xyz, exact, cells = chunk.points, chunk.normals, chunk.triangles
+    sign = -1 if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
     # Node pairs and cells are coded as integers. Refinement adds at most
     # nodes_left nodes, and every cell's code lies above every pair's.
-    base = len(points) + nodes_left
+    base = len(xyz) + nodes_left
     uv = surface = boundary = exact_surface = None
     point, normal = gp_Pnt(), gp_Vec()
     sample_codes, sample_values = np.empty(0, dtype=np.int64), np.empty((0, 6))
@@ -2867,7 +3009,7 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         """Exact positions and unit normals at UV parameters, NaN where undefined."""
         nonlocal surface
         if surface is None:
-            surface = BRepGProp_Face(face.wrapped)
+            surface = BRepGProp_Face(face)
         values = []
         for u, v in parameters.tolist():
             try:
@@ -2912,7 +3054,7 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         nonlocal exact_surface
         if key not in projections and len(projections) < projections_left:
             if exact_surface is None:
-                exact_surface = BRep_Tool.Surface_s(face.wrapped)
+                exact_surface = BRep_Tool.Surface_s(face)
             parameters = uv[cells[adjacent]].reshape(-1, 2)
             start, end = key
             chord = xyz[end] - xyz[start]
@@ -2943,7 +3085,8 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         if uv is None:
             if not suitable.any():
                 break  # Without a cell to sample, the parameters are not needed.
-            uv = np.asarray([poly.UVNode(i).Coord() for i in range(1, len(points) + 1)])
+            uv = chunk.uv if chunk.uv is not None else np.asarray(
+                [poly.UVNode(i).Coord() for i in range(1, len(xyz) + 1)])
         parameters = uv[cells]
         first, second = parameters[:, 1] - parameters[:, 0], parameters[:, 2] - parameters[:, 0]
         suitable &= sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
@@ -3049,8 +3192,8 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         xyz = new_xyz
         if not nodes_left or len(sample_codes) == samples_left:
             break
-    if len(xyz) != len(points):
-        chunk = face, edges, poly, location, xyz.tolist(), exact.tolist(), cells.tolist()
+    if len(xyz) != len(chunk.points):
+        chunk = _PreviewFace(face, edges, poly, location, xyz, exact, cells, uv, chunk.polygons)
     return chunk, len(sample_codes), len(projections)
 
 
@@ -3061,8 +3204,8 @@ def _refine_preview_shading(mesh, tolerance):
     samples_left = MAX_PREVIEW_SHADING_SAMPLES
     projections_left = MAX_PREVIEW_SHADING_PROJECTIONS
     nodes_left = min(MAX_PREVIEW_SHADING_NODES,
-                     MAX_VERTICES - sum(len(chunk[4]) for solid in mesh for chunk in solid),
-                     (MAX_TRIANGLES - sum(len(chunk[6]) for solid in mesh for chunk in solid)) // 2)
+                     MAX_VERTICES - sum(len(chunk.points) for solid in mesh for chunk in solid),
+                     (MAX_TRIANGLES - sum(len(chunk.triangles) for solid in mesh for chunk in solid)) // 2)
     if samples_left < 4 or nodes_left <= 0:
         return
     # Start with the most heavily tessellated spline faces so small blends
@@ -3071,15 +3214,15 @@ def _refine_preview_shading(mesh, tolerance):
     # bounding the face's parameters.
     splines = (GeomAbs_SurfaceType.GeomAbs_BSplineSurface, GeomAbs_SurfaceType.GeomAbs_BezierSurface)
     spline_faces = [(solid, index) for solid in mesh for index, chunk in enumerate(solid)
-                    if chunk[2].HasUVNodes() and chunk[2].NbNodes() == len(chunk[4])
-                    and BRepAdaptor_Surface(chunk[0].wrapped, False).GetType() in splines]
-    for solid, index in sorted(spline_faces, key=lambda item: -len(item[0][item[1]][6])):
+                    if chunk.poly.HasUVNodes() and chunk.poly.NbNodes() == len(chunk.points)
+                    and BRepAdaptor_Surface(chunk.face, False).GetType() in splines]
+    for solid, index in sorted(spline_faces, key=lambda item: -len(item[0][item[1]].triangles)):
         chunk = solid[index]
         refined, sampled, projected = _refine_preview_shading_face(
             chunk, tolerance, samples_left, nodes_left, projections_left)
         solid[index] = refined
         projections_left -= projected
-        nodes_left -= len(refined[4]) - len(chunk[4])
+        nodes_left -= len(refined.points) - len(chunk.points)
         samples_left -= sampled
         if samples_left < 4 or not nodes_left:
             break
@@ -3105,6 +3248,12 @@ def _gc_paused():
 
 @_gc_paused()
 def make_preview(shape, preview_stats=None):
+    """The design's display mesh, its topology and measurements.
+
+    Display arrays are NumPy arrays: vertices, normals, triangles and edge
+    segments as rows, and each triangle's and segment's solid and feature.
+    """
+    import numpy as np
     from OCP.BRep import BRep_Tool
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
     from OCP.TopExp import TopExp
@@ -3134,7 +3283,8 @@ def make_preview(shape, preview_stats=None):
     # fused body is one selectable solid; a disconnected union/pattern has
     # multiple selectable solids. Tessellating each solid retains CadQuery's
     # per-face vertex boundaries and correct face orientation.
-    vertices, normals, triangles, triangle_solids, triangle_faces = [], [], [], [], []
+    face_points, face_normals, face_triangles, face_solids = [], [], [], []
+    node_total = triangle_total = 0
     topology = {"vertices": [], "edges": [], "faces": [], "parts": []}
     solid_edges = []
     mesh_edge_segments = 0
@@ -3149,7 +3299,8 @@ def make_preview(shape, preview_stats=None):
                           for index in range(1, vertex_map.Extent() + 1)]
         topology["vertices"].extend(solid_vertices)
         # Per map index of the solid's edges: whether it is a seam (None
-        # until a face lists it) and the polyline its first meshed face gave.
+        # until a face lists it) and the polyline its first meshed face gave,
+        # as a list and as an array.
         edge_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
         seams, polylines = [None] * (edge_map.Extent() + 1), [None] * (edge_map.Extent() + 1)
@@ -3157,19 +3308,18 @@ def make_preview(shape, preview_stats=None):
         seam_candidates = []
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
-        for local_index, (face, face_edges, poly, location, points, face_normals, face_triangles) in enumerate(mesh[solid_index]):
-            face_index = len(topology["faces"])
-            topology["faces"].append(describe_face(face.wrapped, solid_index, local_index))
-            offset = len(vertices)
-            node_count, triangle_count = len(points), len(face_triangles)
-            if offset + node_count > MAX_VERTICES or len(triangles) + triangle_count > MAX_TRIANGLES:
+        for local_index, chunk in enumerate(mesh[solid_index]):
+            face = chunk.face
+            topology["faces"].append(describe_face(face, solid_index, local_index))
+            node_count, triangle_count = len(chunk.points), len(chunk.triangles)
+            if node_total + node_count > MAX_VERTICES or triangle_total + triangle_count > MAX_TRIANGLES:
                 raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
-            transform = location.Transformation()
-            vertices.extend(_preview_rows(points))
-            normals.extend(_preview_rows(face_normals))
-            triangles.extend([a + offset, b + offset, c + offset] for a, b, c in _preview_rows(face_triangles))
-            triangle_solids.extend([solid_index] * triangle_count)
-            triangle_faces.extend([face_index] * triangle_count)
+            node_total += node_count
+            triangle_total += triangle_count
+            face_points.append(chunk.points)
+            face_normals.append(chunk.normals)
+            face_triangles.append(chunk.triangles)
+            face_solids.append(solid_index)
             # Independent curve sampling can place a coarse chord inside its
             # own finer curved face, making depth-tested rims appear dashed.
             # Reuse the exact edge polygon from this face's triangulation so
@@ -3178,12 +3328,11 @@ def make_preview(shape, preview_stats=None):
             # face, such as a sphere's meridian. It bounds no other face and
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
-            for edge in face_edges:
-                native = edge.wrapped
-                index = edge_map.FindIndex(native)
+            for position, edge in enumerate(chunk.edges):
+                index = edge_map.FindIndex(edge)
                 seam = seams[index]
                 if seam is None:
-                    seam = seams[index] = BRep_Tool.IsClosed_s(native, face.wrapped)
+                    seam = seams[index] = BRep_Tool.IsClosed_s(edge, face)
                     if seam:
                         seam_candidates.append(index)
                 elif seam:
@@ -3191,23 +3340,26 @@ def make_preview(shape, preview_stats=None):
                     seam = seams[index] = False
                 if seam or polylines[index] is not None:
                     continue
-                polygon = BRep_Tool.PolygonOnTriangulation_s(native, poly, location)
-                if polygon is None or polygon.NbNodes() < 2:
+                nodes = chunk.polygon(position)
+                if nodes is None or len(nodes) < 2:
                     continue
-                if polygon.NbNodes() > MAX_EDGE_SEGMENTS + 1:
+                if len(nodes) > MAX_EDGE_SEGMENTS + 1:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
-                points = _preview_polygon_points(poly, polygon, transform)
-                if BRep_Tool.IsClosed_s(native) and points[-1] != points[0]:
+                # The polygon's nodes are the face's own points.
+                line = chunk.points[nodes]
+                points = line.tolist()
+                if BRep_Tool.IsClosed_s(edge) and points[-1] != points[0]:
                     points.append(points[0].copy())
+                    line = np.concatenate((line, line[:1]))
                 mesh_edge_segments += len(points) - 1
                 if mesh_edge_segments > MAX_EDGE_SEGMENTS:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
-                polylines[index] = points
+                polylines[index] = points, line
         seam_edges = {index for index in seam_candidates if seams[index]}
         if seam_edges:
             for local_index in _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges):
                 solid_vertices[local_index]["seam"] = True
-    segments, edge_solids, edge_features = [], [], []
+    lines, line_solids, line_features, segment_total = [], [], [], 0
     for solid_index, (edge_map, seams, polylines) in enumerate(solid_edges):
         local_index = 0
         for index in range(1, edge_map.Extent() + 1):
@@ -3219,32 +3371,47 @@ def make_preview(shape, preview_stats=None):
             # Keep shared edges per owner so hiding a part removes all its
             # boundaries without also hiding a visible neighboring body.
             # Seams keep their topology identity with no display polyline.
-            points = [] if seam else _preview_edge_polyline(edge, polylines[index], tolerance)
+            if seam:
+                points = []
+            elif polylines[index] is not None:
+                points, line = polylines[index]
+            else:
+                points = _preview_edge_polyline(edge, tolerance)
+                line = np.asarray(points, dtype=float).reshape(-1, 3)
             edge_index = len(topology["edges"])
             item = describe_edge(edge, solid_index, local_index, points)
             local_index += 1
             if seam:
                 item["seam"] = True
             topology["edges"].append(item)
-            pairs = [start + end for start, end in zip(points, points[1:])]
-            segments.extend(pairs)
-            edge_solids.extend([solid_index] * len(pairs))
-            edge_features.extend([edge_index] * len(pairs))
-            if len(segments) > MAX_EDGE_SEGMENTS:
+            if len(points) > 1:
+                lines.append(line)
+                line_solids.append(solid_index)
+                line_features.append(edge_index)
+                segment_total += len(points) - 1
+            if segment_total > MAX_EDGE_SEGMENTS:
                 raise ModelError("Preview exceeds the edge size limit; simplify the design.")
+    node_counts = np.fromiter(map(len, face_points), dtype=np.int64, count=len(face_points))
+    triangle_counts = np.fromiter(map(len, face_triangles), dtype=np.int64, count=len(face_triangles))
+    node_offsets = np.concatenate(([0], np.cumsum(node_counts)[:-1]))
+    # Each polyline's consecutive points make its segments.
+    line_lengths = np.fromiter(map(len, lines), dtype=np.int64, count=len(lines))
+    line_points = np.concatenate(lines) if lines else np.empty((0, 3))
+    within = np.ones(max(len(line_points) - 1, 0), dtype=bool)
+    within[np.cumsum(line_lengths)[:-1] - 1] = False
     parts = getattr(shape, "_lad_parts", None)
     if parts is None:
         parts = [{"id": f"solid/{index}", "name": f"Part {index + 1}",
                   "solidIndices": [index], "children": None} for index in range(len(solids))]
     preview = {
-        "vertices": vertices,
-        "normals": normals,
-        "triangles": triangles,
-        "triangleSolids": triangle_solids,
-        "triangleFaces": triangle_faces,
-        "edges": segments,
-        "edgeSolids": edge_solids,
-        "edgeFeatures": edge_features,
+        "vertices": np.concatenate(face_points),
+        "normals": np.concatenate(face_normals),
+        "triangles": np.concatenate(face_triangles) + np.repeat(node_offsets, triangle_counts)[:, None],
+        "triangleSolids": np.repeat(face_solids, triangle_counts),
+        "triangleFaces": np.repeat(np.arange(len(face_triangles)), triangle_counts),
+        "edges": np.concatenate((line_points[:-1], line_points[1:]), axis=1)[within],
+        "edgeSolids": np.repeat(line_solids, line_lengths - 1),
+        "edgeFeatures": np.repeat(line_features, line_lengths - 1),
         "topology": topology,
         "parts": parts,
         "bounds": bounds,
@@ -3275,7 +3442,11 @@ PREVIEW_SECTIONS = (
 
 
 def write_preview_result(preview, output):
-    """Publish result.json, moving any display arrays into mesh.bin first."""
+    """Publish result.json, moving any display arrays into mesh.bin first.
+
+    Arrays are lists of rows (or values) or NumPy arrays. NumPy casts float64
+    to float32 with the same rounding as the array module.
+    """
     from array import array
     from itertools import chain
     result = dict(preview)
@@ -3288,14 +3459,20 @@ def write_preview_result(preview, output):
                 values = result.pop(key, None)
                 if values is None:
                     continue
-                packed = array(code, chain.from_iterable(values) if width > 1 else values)
-                if len(packed) != len(values) * width or packed.itemsize != 4:
-                    raise ModelError(f"The preview {key} data is malformed.")
-                if sys.byteorder != "little":
-                    packed.byteswap()
-                packed.tofile(stream)
-                sections[name] = {"offset": offset, "count": len(packed)}
-                offset += len(packed) * 4
+                if hasattr(values, "dtype"):
+                    if values.shape != ((len(values), width) if width > 1 else (len(values),)):
+                        raise ModelError(f"The preview {key} data is malformed.")
+                    data = values.astype({"f": "<f4", "I": "<u4", "i": "<i4"}[code]).tobytes()
+                else:
+                    packed = array(code, chain.from_iterable(values) if width > 1 else values)
+                    if len(packed) != len(values) * width or packed.itemsize != 4:
+                        raise ModelError(f"The preview {key} data is malformed.")
+                    if sys.byteorder != "little":
+                        packed.byteswap()
+                    data = packed.tobytes()
+                stream.write(data)
+                sections[name] = {"offset": offset, "count": len(data) // 4}
+                offset += len(data)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

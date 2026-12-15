@@ -5,9 +5,15 @@ import unittest
 from unittest.mock import patch
 
 import cadquery as cq
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
+
+
+def plain(preview):
+    """A preview with its display arrays as lists, for comparison."""
+    return {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in preview.items()}
 
 
 class PreviewValidatedStatsTests(unittest.TestCase):
@@ -25,7 +31,7 @@ class PreviewValidatedStatsTests(unittest.TestCase):
         stats = {}
         self.assertIs(worker.validate_shape(shape, preview_stats=stats), shape)
         actual = worker.make_preview(shape, preview_stats=stats)
-        self.assertEqual(actual, expected,
+        self.assertEqual(plain(actual), plain(expected),
                          "Sharing validated measurements must preserve the complete preview and exact feature metadata.")
         self.assertEqual(stats, {}, "A handoff must be consumed rather than becoming reusable geometry state.")
 

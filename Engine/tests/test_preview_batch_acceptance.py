@@ -9,10 +9,11 @@ from unittest import mock
 import cadquery as cq
 import numpy as np
 from OCP.BRep import BRep_Tool
+from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.Poly import Poly_Triangle, Poly_Triangulation
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopAbs import TopAbs_Orientation
-from OCP.gp import gp_TrsfForm
+from OCP.gp import gp_Dir, gp_Pnt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
@@ -45,6 +46,11 @@ def located_curved_parts():
     return cq.Compound.makeCompound([cylinder, cylinder.moved(turned), flipped])
 
 
+def plain(preview):
+    """A preview with its display arrays as lists, for comparison."""
+    return {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in preview.items()}
+
+
 class PreviewBatchAcceptanceTests(unittest.TestCase):
     def setUp(self):
         worker.configure_threads(2)
@@ -59,7 +65,7 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                 self.assertLess(audited.call_count, faces, "Healthy faces are accepted without the per-face audit.")
                 with mock.patch.object(worker, "_preview_accept_faces", return_value={}):
                     per_face = worker.make_preview(build())
-                self.assertEqual(batched, per_face)
+                self.assertEqual(plain(batched), plain(per_face))
 
     def test_located_instances_share_native_reads(self):
         audit = worker._preview_face_triangles
@@ -68,31 +74,88 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
         self.assertEqual(audited.call_count, 0, "Every instance's faces pass batch acceptance.")
 
     def test_node_and_normal_reads_match_per_node_transforms(self):
-        shape = located_parts()
+        for build in (located_parts, located_curved_parts):
+            with self.subTest(build.__name__):
+                shape = build()
+                BRepMesh_IncrementalMesh(shape.wrapped, 0.05, False, 0.3, True)
+                forms, entries = Counter(), []
+                for key, face in enumerate(worker._shape_entities(shape, "Face")):
+                    location = TopLoc_Location()
+                    poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                    transform = location.Transformation()
+                    forms[transform.Form()] += 1
+                    nodes = range(1, poly.NbNodes() + 1)
+                    self.assertEqual(worker._preview_face_points(poly, location).tolist(),
+                                     [list(poly.Node(index).Transformed(transform).Coord()) for index in nodes])
+                    entries.append((key, face.wrapped, [edge.wrapped for edge in worker._shape_entities(face, "Edge")]))
+                self.assertGreater(len(forms), 1 if build is located_curved_parts else 2,
+                                   "Identity, translated and rotated placements are all covered.")
+                # Instances share one reading of their triangulation, its
+                # normals and trim polygons; each matches its own native
+                # per-face reading, including each edge's own polygon.
+                accepted = worker._preview_accept_faces(entries, [0, 0])
+                self.assertEqual(len(accepted), len(entries))
+                for key, face, edges in entries:
+                    read = accepted[key]
+                    self.assertEqual(read.points.tobytes(),
+                                     worker._preview_face_points(read.poly, read.location).tobytes())
+                    self.assertEqual(read.normals.tobytes(),
+                                     worker._preview_face_normals(face, read.poly, read.location).tobytes())
+                    for position, edge in enumerate(edges):
+                        polygon = BRep_Tool.PolygonOnTriangulation_s(edge, read.poly, read.location)
+                        nodes = None if polygon is None else polygon.Nodes()
+                        expected = None if nodes is None else [nodes.Value(index) - 1
+                                                               for index in range(nodes.Lower(), nodes.Upper() + 1)]
+                        actual = read.polygon(position)
+                        self.assertEqual(None if actual is None else actual.tolist(), expected)
+
+    def test_bulk_triangulation_reads_match_native_reads(self):
+        shape = curved_parts()
         BRepMesh_IncrementalMesh(shape.wrapped, 0.05, False, 0.3, True)
-        forms = Counter()
+        polys = []
         for face in worker._shape_entities(shape, "Face"):
-            location = TopLoc_Location()
-            poly = BRep_Tool.Triangulation_s(face.wrapped, location)
-            transform = location.Transformation()
-            form = transform.Form()
-            forms[form] += 1
-            nodes = range(1, poly.NbNodes() + 1)
-            self.assertEqual(worker._preview_face_points(poly, location),
-                             [list(poly.Node(index).Transformed(transform).Coord()) for index in nodes])
-            worker._preview_face_normals(face, poly, location)
-            reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-            fast = worker._preview_native_normals(poly, transform, reverse)
-            if form not in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
-                self.assertIsNone(fast, "Other placements transform each normal natively.")
+            poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face.wrapped, poly)
+            polys.append(poly)
+        # Without UV nodes, with one zero normal that forms no direction.
+        bare = Poly_Triangulation(4, 2, False)
+        for index, point in enumerate([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, .5)], 1):
+            bare.SetNode(index, gp_Pnt(*point))
+        bare.SetTriangle(1, Poly_Triangle(1, 2, 3))
+        bare.SetTriangle(2, Poly_Triangle(2, 4, 3))
+        bare.AddNormals()
+        for index in (1, 2, 4):
+            bare.SetNormal(index, gp_Dir(.3, -.4, .5 + index))
+        unread = Poly_Triangulation(3, 1, False)
+        for index, point in enumerate([(0, 0, 0), (2, 0, 0), (0, 2, 0)], 1):
+            unread.SetNode(index, gp_Pnt(*point))
+        unread.SetTriangle(1, Poly_Triangle(1, 3, 2))
+        polys += [bare, unread]
+
+        def exact(values):
+            return np.asarray(values, dtype=float).tobytes()
+        directionless = 0
+        for poly, (nodes, uv, cells, stored) in zip(polys, worker._preview_read_triangulations(polys), strict=True):
+            count = range(1, poly.NbNodes() + 1)
+            self.assertEqual(nodes.tobytes(), exact([poly.Node(index).Coord() for index in count]))
+            self.assertEqual(cells.tolist(), [list(poly.Triangle(index).Get()) for index in range(1, poly.NbTriangles() + 1)])
+            if poly.HasUVNodes():
+                self.assertEqual(uv.tobytes(), exact([poly.UVNode(index).Coord() for index in count]))
+            else:
+                self.assertIsNone(uv)
+            if not poly.HasNormals():
+                self.assertIsNone(stored)
                 continue
-            expected = []
-            for index in nodes:
-                coordinates = list(poly.Normal(index).Transformed(transform).Coord())
-                expected.append(([-value for value in coordinates] if reverse else coordinates)
-                                if all(math.isfinite(value) for value in coordinates) else None)
-            self.assertEqual(fast, expected)
-        self.assertEqual(len(forms), 3, "Identity, translated and rotated placements are all covered.")
+            unit = worker._preview_unit_normals(stored)
+            for index in count:
+                try:
+                    expected = poly.Normal(index).Coord()
+                except Exception:
+                    self.assertTrue(np.isnan(unit[index - 1]).all(), "A zero normal has no direction.")
+                    directionless += 1
+                    continue
+                self.assertEqual(unit[index - 1].tobytes(), exact(expected))
+        self.assertEqual(directionless, 1)
 
     def test_batched_uv_midpoints_match_numpy_mean(self):
         uv = np.random.default_rng(7).normal(scale=1e3, size=(64, 2))

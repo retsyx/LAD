@@ -284,9 +284,9 @@ result.add(cq.Solid.makeCylinder(2,3), name='Post', loc=cq.Location((20,5,2)), m
             vertices.extend(list(value.toTuple()) for value in values)
             triangles.extend([i+offset for i in triangle] for triangle in indices)
             owners.extend([owner]*len(indices))
-        self.assertEqual(preview['vertices'], vertices)
-        self.assertEqual(preview['triangles'], triangles)
-        self.assertEqual(preview['triangleSolids'], owners)
+        self.assertEqual(preview['vertices'].tolist(), vertices)
+        self.assertEqual(preview['triangles'].tolist(), triangles)
+        self.assertEqual(preview['triangleSolids'].tolist(), owners)
 
     def test_export_rejects_unrelated_or_nonregular_native_assets(self):
         from worker import write_brep
@@ -827,7 +827,7 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(preview['edgeFeatures']), len(preview['edges']))
         for owner, face_index in zip(preview['triangleSolids'], preview['triangleFaces']):
             self.assertEqual(topology['faces'][face_index]['id']['solidIndex'], owner)
-        for segment, owner, edge_index in zip(preview['edges'], preview['edgeSolids'], preview['edgeFeatures']):
+        for segment, owner, edge_index in zip(preview['edges'].tolist(), preview['edgeSolids'], preview['edgeFeatures']):
             edge = topology['edges'][edge_index]
             self.assertEqual(edge['id']['solidIndex'], owner)
             self.assertTrue(any(segment == a + b for a, b in zip(edge['polyline'], edge['polyline'][1:])))

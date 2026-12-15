@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from worker import ModelError, write_preview_result
 
@@ -42,6 +44,27 @@ class PreviewResultTests(unittest.TestCase):
             self.assertEqual(section("edgeFeatures", "i"), [0])
             self.assertFalse((folder / "mesh.bin.tmp").exists())
             self.assertIn("vertices", preview, "The caller's preview is not modified.")
+
+    def test_numpy_arrays_pack_to_the_same_bytes_as_lists(self):
+        rng = np.random.default_rng(5)
+        rows = {"vertices": rng.normal(scale=1e3, size=(5, 3)), "normals": rng.normal(size=(5, 3)),
+                "triangles": np.asarray([[0, 1, 2], [2, 3, 4]]), "edges": rng.normal(scale=1e-3, size=(2, 6)),
+                "triangleSolids": np.asarray([0, 1]), "triangleFaces": np.asarray([3, 4]),
+                "edgeSolids": np.asarray([0, 0]), "edgeFeatures": np.asarray([1, 2])}
+        published = []
+        for preview in ({**rows, "solids": 2}, {**{key: value.tolist() for key, value in rows.items()}, "solids": 2}):
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                write_preview_result(preview, folder)
+                published.append(((folder / "result.json").read_bytes(), (folder / "mesh.bin").read_bytes()))
+        self.assertEqual(published[0], published[1], "float64 rounds to float32 alike in NumPy and array.")
+
+    def test_rejects_array_rows_with_the_wrong_width(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            with self.assertRaises(ModelError):
+                write_preview_result({"vertices": np.zeros((2, 2))}, folder)
+            self.assertEqual(list(folder.iterdir()), [], "A malformed preview publishes nothing.")
 
     def test_results_without_display_arrays_write_only_json(self):
         with tempfile.TemporaryDirectory() as directory:

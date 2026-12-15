@@ -35,9 +35,9 @@ class PreviewMeshSafetyTests(unittest.TestCase):
     def audit_face(self, face, poly, location, normals=None):
         points = [list(poly.Node(index).Transformed(location.Transformation()).Coord())
                   for index in range(1, poly.NbNodes() + 1)]
-        normals = normals or worker._preview_face_normals(face, poly, location)
-        return worker._preview_face_triangles(face, poly, location, points, normals,
-                                              worker._shape_entities(face, 'Edge'), .01)
+        normals = normals or worker._preview_face_normals(face.wrapped, poly, location).tolist()
+        return worker._preview_face_triangles(face.wrapped, poly, location, points, normals,
+                                              [edge.wrapped for edge in worker._shape_entities(face, 'Edge')], .01)
 
     def test_duplicate_outward_triangles_are_rejected(self):
         face, poly, location = self.native_triangle()
@@ -83,7 +83,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
             poly.SetUVNode(index, gp_Pnt2d(u, v))
         poly.SetTriangle(1, Poly_Triangle(1, 2, 3))
         points = [list(poly.Node(index).Coord()) for index in range(1, 4)]
-        normals = worker._preview_face_normals(face, poly, TopLoc_Location())
+        normals = worker._preview_face_normals(face.wrapped, poly, TopLoc_Location()).tolist()
         return face, poly, points, normals
 
     def triangle_plane(self, points):
@@ -94,7 +94,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
                 ab[0] * ac[1] - ab[1] * ac[0]]
 
     def audit_curved_triangle(self, face, poly, points, normals):
-        return worker._preview_retriangulate_face(face, poly, points, normals, [[0, 1, 2]],
+        return worker._preview_retriangulate_face(face.wrapped, poly, points, normals, [[0, 1, 2]],
                                                   lambda: {(0, 1), (0, 2), (1, 2)}, .01)
 
     def triangle_state(self, poly, points, normals):
@@ -136,7 +136,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         face, _, _, _ = self.curved_triangle(.4, centroid_inward=True)
         located = face.moved(cq.Location((7, -3, 2), (1, 2, 3), 29))
         for candidate in (face, located):
-            projector = worker._SurfaceProjector(candidate)
+            projector = worker._SurfaceProjector(candidate.wrapped)
             surface = BRep_Tool.Surface_s(candidate.wrapped)
             for point in ([.2, .1, .3], [.9, .35, -.4], [.5, .2, 2.], [-1., .1, .05], [.3, .38, .1]):
                 fresh = GeomAPI_ProjectPointOnSurf(gp_Pnt(*point), surface)
@@ -191,7 +191,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
             poly.SetUVNode(index, gp_Pnt2d(point[0], point[1]))
         normals = [list(face.normalAt().toTuple()) for _ in points]
         with self.assertRaises(worker._PreviewMeshError):
-            worker._preview_retriangulate_face(face, poly, points, normals, [[0, 2, 1]], lambda: set(), .01)
+            worker._preview_retriangulate_face(face.wrapped, poly, points, normals, [[0, 2, 1]], lambda: set(), .01)
 
     def test_narrow_chord_displaced_from_exact_surface_is_rejected(self):
         face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True)
@@ -220,7 +220,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         # another mesher must not first project every cell onto the surface.
         with mock.patch('OCP.BRepGProp.BRepGProp_Face') as native_surface:
             with self.assertRaisesRegex(worker._PreviewMeshError, 'bounded.*budget'):
-                worker._preview_retriangulate_face(face, poly, points * count, normals * count,
+                worker._preview_retriangulate_face(face.wrapped, poly, points * count, normals * count,
                                                    triangles, lambda: set(), .01)
             native_surface.assert_not_called()
 
@@ -243,13 +243,13 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         centroid = [sum(point[axis] for point in points) / 3 for axis in range(3)]
         self.assertGreater(1000 - math.hypot(*centroid), 4)
         with self.assertRaisesRegex(worker._PreviewMeshError, 'deflection'):
-            worker._preview_patch_triangles([0, 1, 2], points, normals, face, .25)
+            worker._preview_patch_triangles([0, 1, 2], points, normals, face.wrapped, .25)
         self.assertEqual((points, normals), before)
 
     def test_small_located_patch_retains_existing_node_positions_and_indices(self):
         face, points, normals = self.sphere_patch(5, cq.Location((12, -7, 3), (1, 2, 0), 37))
         before = copy.deepcopy((points, normals))
-        triangles = worker._preview_patch_triangles([0, 1, 2], points, normals, face, .25)
+        triangles = worker._preview_patch_triangles([0, 1, 2], points, normals, face.wrapped, .25)
         self.assertEqual(len(triangles), 1)
         self.assertEqual(set(triangles[0]), {0, 1, 2})
         self.assertEqual((points, normals), before)
@@ -259,7 +259,7 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         points = [[0., 0., 0.], [3., 0., 0.], [0., 2., 0.], [3., 2., 0.], [1., 3., 0.]]
         normals = [[0., 0., 1.] for _ in points]
         with self.assertRaisesRegex(worker._PreviewMeshError, 'crossing'):
-            worker._preview_patch_triangles(list(range(5)), points, normals, face, .01)
+            worker._preview_patch_triangles(list(range(5)), points, normals, face.wrapped, .01)
 
 
 if __name__ == '__main__':

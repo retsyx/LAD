@@ -443,11 +443,15 @@ native jobs through the GIL. Very small parts may not benefit from extra threads
 A program's Python statements execute in order; an individual native kernel
 job may use the configured CPU cores.
 
-After the parallel mesher runs, extraction reads indexed native triangles
-directly with `Poly_Triangulation.Triangle(i).Get()`. It avoids the slow Python
-sequence iterator over `Poly_Array1OfTriangle` and CadQuery Vector wrappers,
-while preserving the same vertices, face-local boundaries, oriented winding,
-quality tolerances, and per-solid ownership.
+After the parallel mesher runs, extraction reads each distinct native
+triangulation in one pass through OpenCascade's binary shape writer, which
+emits its nodes, UV nodes, triangles and normals exactly as stored; located
+instances share that reading. The arrays stay NumPy arrays through to
+`mesh.bin`. The per-face audit reads indexed native triangles with
+`Poly_Triangulation.Triangle(i).Get()`, avoiding the slow Python sequence
+iterator over `Poly_Array1OfTriangle`. Both preserve the same vertices,
+face-local boundaries, oriented winding, quality tolerances, and per-solid
+ownership.
 
 A solid whose native mesh fails the display audit is cleaned and meshed again
 with the next setting, together with any solids sharing its native faces or edges

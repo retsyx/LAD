@@ -81,9 +81,10 @@ class PreviewShadingTests(unittest.TestCase):
         with mock.patch.object(worker, '_refine_preview_shading', lambda mesh, tolerance: None):
             baseline = worker.make_preview(self.assembly())
         refined = worker.make_preview(self.assembly())
-        for key in ('bounds', 'volume', 'area', 'solids', 'faces', 'topology',
-                    'edges', 'edgeSolids', 'edgeFeatures'):
+        for key in ('bounds', 'volume', 'area', 'solids', 'faces', 'topology'):
             self.assertEqual(refined[key], baseline[key], key)
+        for key in ('edges', 'edgeSolids', 'edgeFeatures'):
+            self.assertEqual(refined[key].tolist(), baseline[key].tolist(), key)
 
         faces = baseline['topology']['faces']
         bend = max(range(len(faces)), key=lambda index: faces[index]['center'][2])
@@ -110,7 +111,12 @@ class PreviewShadingTests(unittest.TestCase):
             baseline = worker.make_preview(self.assembly())
         with mock.patch.object(worker, 'MAX_PREVIEW_SHADING_SAMPLES', 0):
             exhausted = worker.make_preview(self.assembly())
-        self.assertEqual(exhausted, baseline)
+        self.assertEqual(exhausted.keys(), baseline.keys())
+        for key, value in baseline.items():
+            if isinstance(value, np.ndarray):
+                self.assertEqual(exhausted[key].tolist(), value.tolist(), key)
+            else:
+                self.assertEqual(exhausted[key], value, key)
 
     def test_cell_splits_match_single_triangle_splits(self):
         # The center cell meets every combination of marked sides and starts.
@@ -190,8 +196,8 @@ class PreviewShadingTests(unittest.TestCase):
         for index, cell in enumerate(cells, 1):
             poly.SetTriangle(index, Poly_Triangle(*(node + 1 for node in cell)))
         positions = [list(poly.Node(index).Coord()) for index in range(1, 5)]
-        normals = worker._preview_face_normals(face, poly, location)
-        chunk = face, [], poly, location, positions, normals, cells
+        normals = worker._preview_face_normals(face.wrapped, poly, location)
+        chunk = worker._PreviewFace(face.wrapped, [], poly, location, np.asarray(positions), normals, np.asarray(cells))
         midpoint = np.mean(positions[:2], axis=0)
         tolerance = .1
         self.assertGreater(surface.Value(.5, .5).Z(), tolerance)
@@ -200,10 +206,10 @@ class PreviewShadingTests(unittest.TestCase):
             unrefined = worker._refine_preview_shading_face(chunk, tolerance, 64, 8, 0)[0]
             refined = worker._refine_preview_shading_face(chunk, tolerance, 64, 8, 8)[0]
         self.assertIs(unrefined, chunk)
-        self.assertEqual(len(refined[4]), 5)
-        self.assertEqual(refined[4][:4], positions)
-        self.assertEqual(refined[5][:4], normals)
-        position = np.asarray(refined[4][-1])
+        self.assertEqual(len(refined.points), 5)
+        self.assertEqual(refined.points[:4].tolist(), positions)
+        self.assertEqual(refined.normals[:4].tolist(), normals.tolist())
+        position = refined.points[-1]
         self.assertLess(np.linalg.norm(position - midpoint), tolerance)
 
         u, v = worker._preview_shading_project_midpoint(surface, parameters[cells].reshape(-1, 2),
@@ -213,9 +219,9 @@ class PreviewShadingTests(unittest.TestCase):
         np.testing.assert_allclose(position, surface.Value(u, v).Coord(), rtol=0, atol=1e-9)
         exact_direction = np.asarray((-.56 * (1 - 2 * u), 0, .2 + 11.4 * u ** 2))
         exact_direction /= np.linalg.norm(exact_direction)
-        np.testing.assert_allclose(refined[5][-1], exact_direction, rtol=0, atol=1e-9)
-        self.assertEqual(len(refined[6]), 4)
-        self.assertEqual(self.boundary_segments({'vertices': refined[4]}, refined[6]),
+        np.testing.assert_allclose(refined.normals[-1], exact_direction, rtol=0, atol=1e-9)
+        self.assertEqual(len(refined.triangles), 4)
+        self.assertEqual(self.boundary_segments({'vertices': refined.points}, refined.triangles),
                          self.boundary_segments({'vertices': positions}, cells))
 
 

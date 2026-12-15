@@ -26,9 +26,9 @@ class PreviewMeshRetryTests(unittest.TestCase):
         read, mesher = worker._preview_face_normals, BRepMesh.BRepMesh_IncrementalMesh
         audited, meshed = Counter(), []
 
-        def candidate(face, poly, location):
-            audited[tuple(round(value, 6) for value in face.Center().toTuple())] += 1
-            return read(face, poly, location)
+        def candidate(face, poly, location, *triangulation):
+            audited[tuple(round(value, 6) for value in cq.Face(face).Center().toTuple())] += 1
+            return read(face, poly, location, *triangulation)
 
         def capture(native, parameters):
             meshed.append((len(worker._shape_entities(cq.Shape.cast(native), "Solid")),

@@ -74,8 +74,8 @@ class PreviewEdgeTests(unittest.TestCase):
     def test_missing_polygon_fallback_closes_only_native_closed_curves(self):
         closed = cq.Edge.makeCircle(2.2)
         opened = cq.Edge.makeCircle(2.2, angle1=15, angle2=135)
-        closed_points = _preview_edge_polyline(closed.wrapped, None, 0.075)
-        open_points = _preview_edge_polyline(opened.wrapped, None, 0.075)
+        closed_points = _preview_edge_polyline(closed.wrapped, 0.075)
+        open_points = _preview_edge_polyline(opened.wrapped, 0.075)
         self.assertEqual(closed_points[0], closed_points[-1])
         self.assertNotEqual(open_points[0], open_points[-1])
         self.assertAlmostEqual(math.dist(open_points[0], opened.startPoint().toTuple()), 0, places=9)
@@ -141,7 +141,8 @@ class PreviewEdgeTests(unittest.TestCase):
         for index, edge in enumerate(preview["topology"]["edges"]):
             pairs = list(zip(edge["polyline"], edge["polyline"][1:]))
             expected.extend((start + end, edge["id"]["solidIndex"], index) for start, end in pairs)
-        self.assertEqual(list(zip(preview["edges"], preview["edgeSolids"], preview["edgeFeatures"])), expected)
+        self.assertEqual(list(zip(preview["edges"].tolist(), preview["edgeSolids"].tolist(),
+                                  preview["edgeFeatures"].tolist())), expected)
 
     @staticmethod
     def key(point):
