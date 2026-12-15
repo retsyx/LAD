@@ -193,10 +193,14 @@ class PreviewShadingTests(unittest.TestCase):
         # Both midpoint projections are near their chords. Only the first
         # crosses the opposite vertex of its narrow upper triangle in XYZ.
         proposed = {(0, 1): (1, 0.02, 0, 0, 0, 1), (4, 5): (6, 0, 0, 0, 0, 1)}
-        result = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, sign=1)
+        result, unchanged = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, np.ones(4),
+                                                          np.zeros(4, dtype=np.int64))
         self.assertIsNotNone(result)
-        positions, directions, parameters, triangles, kept = result
+        self.assertEqual(unchanged, set())
+        positions, directions, parameters, triangles, kept, parents, faces = result
         self.assertEqual(kept.tolist(), [True, True, False, False])
+        self.assertEqual(parents.tolist(), [2, 2, 3, 3])
+        self.assertEqual(faces.tolist(), [0])
         np.testing.assert_array_equal(triangles[:2], cells[kept])
         np.testing.assert_array_equal(positions, np.vstack((xyz, (6, 0, 0))))
         np.testing.assert_array_equal(directions, np.vstack((normals, (0, 0, 1))))
@@ -214,14 +218,18 @@ class PreviewShadingTests(unittest.TestCase):
         owners = {(0, 1): [0, 1]}
         # A small displacement from the chord can fold the narrow child.
         proposed = {(0, 1): (1, .02, 0, 0, 0, 1)}
-        self.assertIsNone(worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, sign=1))
+        signs, faces = np.ones(2), np.zeros(2, dtype=np.int64)
+        self.assertEqual(worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, signs, faces),
+                         (None, {0}))
 
         projected_xyz, projected_uv = (1, 0, 0), (.9, .001)
         project = mock.Mock(return_value=((*projected_xyz, 0, 0, 1), .99, projected_uv))
-        result = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, sign=1, project=project)
+        result, unchanged = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, signs, faces,
+                                                          project=project)
         project.assert_called_once_with((0, 1), [0, 1])
         self.assertIsNotNone(result)
-        positions, directions, parameters, triangles, kept = result
+        self.assertEqual(unchanged, set())
+        positions, directions, parameters, triangles, kept, _, _ = result
         self.assertEqual(kept.tolist(), [False, False])
         np.testing.assert_array_equal(positions, np.vstack((xyz, projected_xyz)))
         np.testing.assert_array_equal(directions, np.vstack((normals, (0, 0, 1))))
@@ -259,8 +267,8 @@ class PreviewShadingTests(unittest.TestCase):
         self.assertGreater(surface.Value(.5, .5).Z(), tolerance)
 
         with mock.patch.object(worker, 'MAX_PREVIEW_SHADING_PASSES', 1):
-            unrefined = worker._refine_preview_shading_face(chunk, tolerance, 64, 8, 0)[0]
-            refined = worker._refine_preview_shading_face(chunk, tolerance, 64, 8, 8)[0]
+            unrefined = worker._refine_preview_shading_faces([chunk], tolerance, 64, 8, 0)[0][0]
+            refined = worker._refine_preview_shading_faces([chunk], tolerance, 64, 8, 8)[0][0]
         self.assertIs(unrefined, chunk)
         self.assertEqual(len(refined.points), 5)
         self.assertEqual(refined.points[:4].tolist(), positions)
@@ -279,6 +287,41 @@ class PreviewShadingTests(unittest.TestCase):
         self.assertEqual(len(refined.triangles), 4)
         self.assertEqual(self.boundary_segments({'vertices': refined.points}, refined.triangles),
                          self.boundary_segments({'vertices': positions}, cells))
+
+    def test_faces_refined_together_match_faces_refined_alone(self):
+        parts = [self.assembly().translate((0, 40 * index, 0)) for index in range(3)]
+        shape = cq.Compound.makeCompound(parts)
+        solids = worker._shape_entities(shape, 'Solid')
+        tolerance = 0.12
+        mesh = worker._preview_mesh(shape, solids, tolerance)
+        chunks = [chunk for solid in mesh for chunk in solid if len(chunk.triangles) > 8]
+        self.assertGreater(len(chunks), 6)
+        alone = [worker._refine_preview_shading_faces([chunk], tolerance, 64_000, 8_192, 512)[0][0]
+                 for chunk in chunks]
+        together = worker._refine_preview_shading_faces(chunks, tolerance, 64_000, 8_192, 512)[0]
+        self.assertGreater(sum(refined is not chunk for refined, chunk in zip(alone, chunks)), 2)
+        for chunk, single, joint in zip(chunks, alone, together):
+            if single is chunk:
+                self.assertIs(joint, chunk)
+                continue
+            for key in ('points', 'normals', 'triangles', 'uv'):
+                np.testing.assert_array_equal(getattr(joint, key), getattr(single, key), key)
+
+    def test_a_folding_face_keeps_its_cells_while_another_splits(self):
+        uv = np.asarray([(0, 0), (2, 0), (1, .01), (1, -.01), (5, 0), (7, 0), (6, .01), (6, -.01)])
+        xyz = np.column_stack((uv, np.zeros(len(uv))))
+        normals = np.tile((0, 0, 1), (len(uv), 1))
+        cells = np.asarray([(0, 1, 2), (1, 0, 3), (4, 5, 6), (5, 4, 7)])
+        owners = {(0, 1): [0, 1], (4, 5): [2, 3]}
+        proposed = {(0, 1): (1, .02, 0, 0, 0, 1), (4, 5): (6, 0, 0, 0, 0, 1)}
+        result, unchanged = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, np.ones(4),
+                                                          np.asarray([0, 0, 1, 1]))
+        self.assertEqual(unchanged, {0})
+        positions, _, _, triangles, kept, parents, faces = result
+        self.assertEqual(kept.tolist(), [True, True, False, False])
+        self.assertEqual(faces.tolist(), [1])
+        np.testing.assert_array_equal(positions, np.vstack((xyz, (6, 0, 0))))
+        np.testing.assert_array_equal(triangles[:2], cells[:2])
 
 
 if __name__ == '__main__':

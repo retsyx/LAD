@@ -55,6 +55,8 @@ PREVIEW_GRID_SHADING = math.radians(1.0)
 PREVIEW_GRID_MIN_BOUNDARY_NODES = 60
 PREVIEW_GRID_MIN_NODES = 1_000
 PREVIEW_SHADING_NORMAL_DOT = math.cos(math.radians(1.0))
+# Shading refines faces with more cells one at a time, and the rest together.
+PREVIEW_SHADING_BATCH_CELLS = 2_048
 GEOMETRY_TOLERANCE_MM = 1e-4
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
@@ -5209,17 +5211,23 @@ def _preview_split_cells(cells, pairs, first):
     return children, count + 1
 
 
-def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, projected_parameters=None, project=None):
+def _preview_shading_split(xyz, normals, uv, cells, selected, owners, signs, faces, projected_parameters=None,
+                           project=None):
     """Retry folded children at physical midpoints and keep independent splits.
 
-    Returns the nodes, normals and UVs with the splits' new nodes appended,
-    the unsplit cells followed by the children, and which cells were kept.
+    `signs` and `faces` hold each cell's face orientation and face number.
+    Faces split independently: a face whose children still fold after the
+    retries, or that loses every edge it selected, keeps its cells. Returns
+    the nodes, normals and UVs with the kept splits' new nodes appended, the
+    unsplit cells followed by the children, which cells were kept, each
+    child's parent cell and each new node's face, or None if no split is
+    kept; and the faces that kept their cells.
     """
     import numpy as np
     projected_parameters = dict(projected_parameters or {})
-    for attempt in range(3):
-        if not selected:
-            break
+    splitting = {int(faces[owners[key][0]]) for key in selected}
+
+    def split(selected):
         additions = np.asarray(list(selected.values()))
         candidate_xyz = np.concatenate((xyz, additions[:, :3]))
         candidate_normals = np.concatenate((normals, additions[:, 3:]))
@@ -5231,20 +5239,26 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
         candidate_uv = np.concatenate((uv, split_uv))
         affected = sorted({cell for key in selected for cell in owners[key]})
         children, sizes = _preview_split_cells(cells[affected], keys, len(xyz))
+        return candidate_xyz, candidate_normals, candidate_uv, affected, children, np.repeat(affected, sizes)
+
+    for attempt in range(3):
+        if not selected:
+            break
+        candidate_xyz, candidate_normals, candidate_uv, affected, children, parents = split(selected)
         new_corners, new_uv = candidate_xyz[children], candidate_uv[children]
         first, second = new_uv[:, 1] - new_uv[:, 0], new_uv[:, 2] - new_uv[:, 0]
-        cross_uv = sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
+        cross_uv = signs[parents] * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
         plane = _preview_cross(new_corners[:, 1] - new_corners[:, 0], new_corners[:, 2] - new_corners[:, 0])
         outward = np.einsum("ni,ni->n", plane, candidate_normals[children].mean(axis=1))
         invalid = ~((cross_uv > 1e-16) & (outward > 1e-12))
         if not np.any(invalid):
-            keep = np.ones(len(cells), dtype=bool)
-            keep[affected] = False
-            return candidate_xyz, candidate_normals, candidate_uv, np.concatenate((cells[keep], children)), keep
-
-        if attempt == 2:
             break
-        parents = np.repeat(affected, sizes)
+        if attempt == 2:
+            folding = set(faces[parents[invalid]].tolist())
+            selected = {key: sample for key, sample in selected.items() if faces[owners[key][0]] not in folding}
+            if selected:
+                candidate_xyz, candidate_normals, candidate_uv, affected, children, parents = split(selected)
+            break
         rejected = set(parents[invalid])
         retry = {}
         for edge, sample in selected.items():
@@ -5257,7 +5271,14 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
                 if projected is not None:
                     retry[edge], _, projected_parameters[edge] = projected
         selected = retry
-    return None
+    added_faces = faces[[owners[key][0] for key in selected]] if selected else None
+    unchanged = splitting - set(np.unique(added_faces).tolist() if selected else ())
+    if not selected:
+        return None, unchanged
+    keep = np.ones(len(cells), dtype=bool)
+    keep[affected] = False
+    return (candidate_xyz, candidate_normals, candidate_uv, np.concatenate((cells[keep], children)), keep, parents,
+            added_faces), unchanged
 
 
 def _preview_shading_select(keys, codes, adjacent, eligible, near, dots, squared, samples, nodes_left, project,
@@ -5385,31 +5406,47 @@ def _preview_surface_samples(sample, parameters):
     return values
 
 
-def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, projections_left):
-    """Improve an accepted face's display mesh without touching its native polygon."""
+def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, projections_left):
+    """Improve accepted faces' display meshes without touching their native polygons.
+
+    The faces' nodes and cells are numbered together, faces in the order
+    given, so that each pass measures, samples, scores and splits the cells
+    of every face at once; only exact evaluation, projection and trim
+    polygons are per face. Earlier faces take the budgets first: each pass
+    evaluates new samples and selects edges in face order. A face stops
+    refining once a pass finds nothing to improve or its splits fold, and
+    all stop once a budget is spent. Returns the faces, refined or as
+    given, and the samples and projections used.
+    """
     import numpy as np
     from OCP.BRep import BRep_Tool
     from OCP.BRepGProp import BRepGProp_Face
     from OCP.TopAbs import TopAbs_Orientation
 
-    face, edges, poly, location = chunk.face, chunk.edges, chunk.poly, chunk.location
-    xyz, exact, cells = chunk.points, chunk.normals, chunk.triangles
-    sign = -1 if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
+    count = len(chunks)
+    reversed_face = TopAbs_Orientation.TopAbs_REVERSED
+    signs = np.array([-1 if chunk.face.Orientation() == reversed_face else 1 for chunk in chunks])
+    sizes = np.fromiter((len(chunk.points) for chunk in chunks), dtype=np.int64, count=count)
+    cell_counts = np.fromiter((len(chunk.triangles) for chunk in chunks), dtype=np.int64, count=count)
+    offsets = np.concatenate(([0], np.cumsum(sizes)))
+    xyz = np.concatenate([chunk.points for chunk in chunks])
+    exact = np.concatenate([chunk.normals for chunk in chunks])
+    cells = np.concatenate([chunk.triangles for chunk in chunks]) + np.repeat(offsets[:-1], cell_counts)[:, None]
+    node_faces = np.repeat(np.arange(count), sizes)
+    cell_faces = np.repeat(np.arange(count), cell_counts)
     # Node pairs and cells are coded as integers. Refinement adds at most
     # nodes_left nodes, and every cell's code lies above every pair's.
     base = len(xyz) + nodes_left
-    uv = surface = boundary = exact_surface = None
+    uv = None
     sample_codes, sample_values = np.empty(0, dtype=np.int64), np.empty((0, 6))
-    projections = {}
+    boundary_codes, boundaries = np.empty(0, dtype=np.int64), set()
+    projections, surfaces, exact_surfaces = {}, {}, {}
     candidate_limit = samples_left // 4
 
-    def evaluate(parameters):
-        """Exact positions and unit normals at UV parameters, NaN where undefined."""
-        nonlocal surface
-        if surface is None:
-            surface = BRepGProp_Face(face)
+    def unit(values):
+        """Rows of positions and unit normals from rows of positions, normal
+        vectors and their lengths; NaN where a normal is undefined."""
         # A singular or unavailable sample cannot justify a split.
-        values = _preview_surface_samples(surface.Normal, parameters)
         length = values[:, 6:]
         defined = ((length > 1e-12) & np.isfinite(length))[:, 0]
         if defined.all():
@@ -5422,13 +5459,28 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         result[defined, 3:] = values[defined, 3:6] / length[defined]
         return result
 
-    def probe(codes, midpoints):
-        """Exact samples at coded node tuples' UV midpoints, in request order.
+    def native(index, parameters):
+        """BRepGProp_Face's positions and normal vectors on face `index`."""
+        if index not in surfaces:
+            surfaces[index] = BRepGProp_Face(chunks[index].face)
+        return _preview_surface_samples(surfaces[index].Normal, parameters)
+
+    def evaluate(indices, parameters):
+        """Exact positions and unit normals on faces `indices` at rows of UV
+        parameters, each face's rows together, NaN where undefined."""
+        values = np.empty((len(parameters), 7))
+        bounds = [0, *(np.flatnonzero(indices[1:] != indices[:-1]) + 1).tolist(), len(indices)]
+        for start, end in zip(bounds, bounds[1:]):
+            values[start:end] = native(int(indices[start]), parameters[start:end])
+        return unit(values)
+
+    def probe(codes, midpoints, faces):
+        """Exact samples at coded node tuples' UV midpoints on their `faces`,
+        in request order.
 
         New tuples are evaluated in order of first request until the sample
-        budget is spent; later new ones are unavailable (NaN). Evaluation keeps
-        request order: a surface adaptor's span cache can round a sample on a
-        span boundary differently after another span.
+        budget is spent; later new ones are unavailable (NaN). Requests come
+        in face order, so each face's new tuples are evaluated together.
         """
         nonlocal sample_codes, sample_values
         keys, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
@@ -5439,7 +5491,8 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         values[known] = sample_values[found[known]]
         new = np.flatnonzero(~known)
         new = new[np.argsort(first[new])][:max(0, samples_left - len(sample_codes))]
-        values[new] = evaluate(midpoints[first[new]])
+        if len(new):
+            values[new] = evaluate(faces[first[new]], midpoints[first[new]])
         # Merge the new tuples, in key order, into the sorted samples.
         new.sort()
         at = np.searchsorted(sample_codes, keys[new])
@@ -5448,18 +5501,18 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         return values[inverse]
 
     def project(key, adjacent):
-        nonlocal exact_surface
         if key not in projections and len(projections) < projections_left:
-            if exact_surface is None:
-                exact_surface = BRep_Tool.Surface_s(face)
+            index = int(node_faces[key[0]])
+            if index not in exact_surfaces:
+                exact_surfaces[index] = BRep_Tool.Surface_s(chunks[index].face)
             parameters = uv[cells[adjacent]].reshape(-1, 2)
             start, end = key
             chord = xyz[end] - xyz[start]
             midpoint = (xyz[start] + xyz[end]) / 2
-            result = _preview_shading_project_midpoint(exact_surface, parameters, midpoint, tolerance)
+            result = _preview_shading_project_midpoint(exact_surfaces[index], parameters, midpoint, tolerance)
             projections[key] = None
             if result is not None:
-                sample = evaluate(np.asarray([result]))[0]
+                sample = unit(native(index, np.asarray([result])))[0]
                 fraction = np.dot(sample[:3] - xyz[start], chord) / np.dot(chord, chord)
                 if np.all(np.isfinite(sample)) and 0.1 <= fraction <= 0.9:
                     blend = (1 - fraction) * exact[start] + fraction * exact[end]
@@ -5485,11 +5538,11 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         edge_keys = np.stack((np.minimum(cells, following), np.maximum(cells, following)), axis=-1)
         return [side_squared, longest, suitable, edge_keys, edge_keys[..., 0] * base + edge_keys[..., 1]]
 
-    def wound(cells):
-        """Whether each cell winds with the face in parameter space."""
+    def wound(cells, faces):
+        """Whether each cell winds with its face in parameter space."""
         parameters = uv[cells]
         first, second = parameters[:, 1] - parameters[:, 0], parameters[:, 2] - parameters[:, 0]
-        return sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
+        return signs[faces] * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
 
     # Per-cell values, which depend only on each cell's own nodes. A pass
     # keeps every cell it does not split, so later passes measure only the
@@ -5498,32 +5551,53 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
     # budget ran out, which ends refinement. Each cell's values are computed
     # alone, so they do not depend on the other cells measured with it.
     measured = measure(cells)
-    if not measured[2].any():
-        return chunk, 0, 0  # Without a cell to sample, the parameters are not needed.
-    uv = chunk.uv if chunk.uv is not None else np.asarray([poly.UVNode(i).Coord() for i in range(1, len(xyz) + 1)])
-    measured[2] &= wound(cells)
+    active = np.zeros(count, dtype=bool)  # Faces still refining.
+    active[cell_faces[measured[2]]] = True
+    if not active.any():
+        return chunks, 0, 0
+    # Only faces with a cell to sample need their parameters.
+    uv = np.concatenate([
+        np.full((len(chunk.points), 2), math.nan) if not refining
+        else chunk.uv if chunk.uv is not None
+        else np.asarray([chunk.poly.UVNode(i).Coord() for i in range(1, len(chunk.points) + 1)])
+        for chunk, refining in zip(chunks, active.tolist())])
+    measured[2] &= wound(cells, cell_faces)
     samples, scores, scored = np.empty((len(cells), 4, 6)), np.empty((len(cells), 4)), np.zeros(len(cells), dtype=bool)
     for _ in range(MAX_PREVIEW_SHADING_PASSES):
         if len(measured[0]) < len(cells):
             # Measure the children the last pass appended.
             added = measure(cells[len(measured[0]):])
-            added[2] &= wound(cells[len(measured[0]):])
+            added[2] &= wound(cells[len(measured[0]):], cell_faces[len(measured[0]):])
             measured = [np.concatenate((kept, new)) for kept, new in zip(measured, added)]
             samples = np.concatenate((samples, np.empty((len(added[0]), 4, 6))))
             scores = np.concatenate((scores, np.empty((len(added[0]), 4))))
             scored = np.concatenate((scored, np.zeros(len(added[0]), dtype=bool)))
         side_squared, longest, suitable, edge_keys, edge_codes = measured
-        candidates = np.flatnonzero(suitable)
+        candidates = np.flatnonzero(suitable & active[cell_faces])
         if not len(candidates):
             break
-        if len(candidates) > candidate_limit:
-            # The first candidate_limit of a stable sort by descending length:
-            # every cell longer than the last one kept, then its earliest ties.
-            lengths = -longest[candidates]
-            last = np.partition(lengths, candidate_limit - 1)[candidate_limit - 1]
-            priority = np.concatenate((np.flatnonzero(lengths < last), np.flatnonzero(lengths == last)))
-            priority = priority[:candidate_limit]
-            candidates = candidates[priority[np.argsort(lengths[priority], kind="stable")]]
+        # Each face's candidates in cell order, faces in order.
+        candidate_faces = cell_faces[candidates]
+        if (candidate_faces[1:] < candidate_faces[:-1]).any():
+            order = np.argsort(candidate_faces, kind="stable")
+            candidates, candidate_faces = candidates[order], candidate_faces[order]
+        per_face = np.bincount(candidate_faces, minlength=count)
+        if per_face.max() > candidate_limit:
+            # A face's first candidate_limit candidates of a stable sort by
+            # descending length: every cell longer than the last one kept,
+            # then its earliest ties.
+            pieces, ends = [], np.cumsum(per_face).tolist()
+            for start, end in zip([0, *ends], ends):
+                piece = candidates[start:end]
+                if len(piece) > candidate_limit:
+                    lengths = -longest[piece]
+                    last = np.partition(lengths, candidate_limit - 1)[candidate_limit - 1]
+                    priority = np.concatenate((np.flatnonzero(lengths < last), np.flatnonzero(lengths == last)))
+                    priority = priority[:candidate_limit]
+                    piece = piece[priority[np.argsort(lengths[priority], kind="stable")]]
+                pieces.append(piece)
+            candidates = np.concatenate(pieces)
+            candidate_faces = cell_faces[candidates]
         fresh = candidates[~scored[candidates]]
         if len(fresh):
             # Request each candidate's sorted cell, then its three edges.
@@ -5536,20 +5610,31 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
             midpoints = np.concatenate(
                 (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
                  (uv[pairs[..., 0]] + uv[pairs[..., 1]]) / 2), axis=1)
-            samples[fresh] = probe(codes.ravel(), midpoints.reshape(-1, 2)).reshape(len(fresh), 4, 6)
+            samples[fresh] = probe(codes.ravel(), midpoints.reshape(-1, 2),
+                                   np.repeat(cell_faces[fresh], 4)).reshape(len(fresh), 4, 6)
             scores[fresh] = _preview_shading_dots(xyz[cells[fresh]], exact[cells[fresh]], samples[fresh])
             scored[fresh] = True
-        sampled, dots = samples[candidates], scores[candidates]
+        dots = scores[candidates]
         worst = dots.min(axis=1)
         failing = np.flatnonzero(worst < PREVIEW_SHADING_NORMAL_DOT)
+        # A face without failing candidates is done.
+        active[:] = False
+        active[candidate_faces[failing]] = True
         if not len(failing):
             break
-        if boundary is None:
-            boundary = _preview_boundary_edges(edges, poly, location)
-            boundary_codes = np.sort(np.fromiter((first * base + second for first, second in boundary),
-                                                 dtype=np.int64, count=len(boundary)))
-        failing = failing[np.argsort(worst[failing], kind="stable")]
+        for index in np.flatnonzero(active).tolist():
+            if index not in boundaries:
+                boundaries.add(index)
+                chunk, offset = chunks[index], offsets[index]
+                trims = _preview_boundary_edges(chunk.edges, chunk.poly, chunk.location)
+                boundary_codes = np.concatenate((boundary_codes, np.fromiter(
+                    ((first + offset) * base + second + offset for first, second in trims),
+                    dtype=np.int64, count=len(trims))))
+        boundary_codes.sort()
+        # Each face's failing cells by their worst score, faces in order.
+        failing = failing[np.lexsort((worst[failing], candidate_faces[failing]))]
         failing_cells = candidates[failing]
+        sampled = samples[failing_cells]
         # An edge must be shared by two cells with sound UV winding. A native
         # trim, a seam or an edge bordering a collapsed cell retains its chord.
         # Every cell sharing a failing cell's edge also shares its nodes; list
@@ -5563,46 +5648,71 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         start = np.searchsorted(owner_codes, failing_codes)
         shared = np.searchsorted(owner_codes, failing_codes, side="right") - start == 2
         adjacent = owner_cells[np.stack((start, np.where(shared, start + 1, start)), axis=-1)]
-        usable = shared & suitable[adjacent].all(axis=-1) & np.isfinite(sampled[failing, 1:]).all(axis=-1)
+        usable = shared & suitable[adjacent].all(axis=-1) & np.isfinite(sampled[:, 1:]).all(axis=-1)
         # Bound the change in positions and keep the new vertex away from
         # either endpoint even when the UV parameter is stretched. Stacked
         # matmul takes np.dot's BLAS dot product per edge; einsum may round
         # differently.
-        rows, offsets = np.nonzero(usable)
-        ends = edge_keys[failing_cells[rows], offsets]
+        rows, offsets_in_cell = np.nonzero(usable)
+        ends = edge_keys[failing_cells[rows], offsets_in_cell]
         chord = xyz[ends[:, 1]] - xyz[ends[:, 0]]
-        delta = sampled[failing[rows], offsets + 1, :3] - xyz[ends[:, 0]]
-        fraction = (delta[:, None] @ chord[..., None])[:, 0, 0] / side_squared[failing_cells[rows], offsets]
+        delta = sampled[rows, offsets_in_cell + 1, :3] - xyz[ends[:, 0]]
+        fraction = (delta[:, None] @ chord[..., None])[:, 0, 0] / side_squared[failing_cells[rows], offsets_in_cell]
         deviation = delta - fraction[:, None] * chord
         near = np.zeros_like(usable)
-        near[rows, offsets] = ((0.1 <= fraction) & (fraction <= 0.9)
-                               & (np.sqrt((deviation[:, None] @ deviation[..., None])[:, 0, 0]) <= tolerance))
+        near[rows, offsets_in_cell] = ((0.1 <= fraction) & (fraction <= 0.9)
+                                       & (np.sqrt((deviation[:, None] @ deviation[..., None])[:, 0, 0]) <= tolerance))
         eligible = usable & ~_preview_sorted_isin(failing_codes.ravel(), boundary_codes).reshape(usable.shape)
         selected, owners, projected_parameters = _preview_shading_select(
             edge_keys[failing_cells], failing_codes, adjacent, eligible, near, dots[failing],
-            side_squared[failing_cells], sampled[failing], nodes_left, project)
+            side_squared[failing_cells], sampled, nodes_left, project)
+        # A face that selects no edge is done.
+        active[:] = False
         if not selected:
             break
-
-        refined = _preview_shading_split(xyz, exact, uv, cells, selected, owners, sign, projected_parameters, project)
+        active[cell_faces[[owners[key][0] for key in selected]]] = True
+        refined, unchanged = _preview_shading_split(xyz, exact, uv, cells, selected, owners, signs[cell_faces],
+                                                    cell_faces, projected_parameters, project)
+        active[list(unchanged)] = False
         if refined is None:
             break
-        new_xyz, exact, uv, cells, kept = refined
+        new_xyz, exact, uv, cells, kept, parents, added_faces = refined
         nodes_left -= len(new_xyz) - len(xyz)
         xyz = new_xyz
+        node_faces = np.concatenate((node_faces, added_faces))
+        cell_faces = np.concatenate((cell_faces[kept], cell_faces[parents]))
         if not nodes_left or len(sample_codes) == samples_left:
             break
         measured = [values[kept] for values in measured]
         samples, scores, scored = samples[kept], scores[kept], scored[kept]
-    if len(xyz) != len(chunk.points):
-        chunk = _PreviewFace(face, edges, poly, location, xyz, exact, cells, uv, chunk.polygons)
-    return chunk, len(sample_codes), len(projections)
+    if len(xyz) == offsets[-1]:
+        return chunks, len(sample_codes), len(projections)
+    if count == 1:
+        chunk = chunks[0]
+        return ([_PreviewFace(chunk.face, chunk.edges, chunk.poly, chunk.location, xyz, exact, cells, uv,
+                              chunk.polygons)], len(sample_codes), len(projections))
+    # Each face's nodes, its own followed by those it gained, and cells, in
+    # order, numbered within the face.
+    node_order, cell_order = np.argsort(node_faces, kind="stable"), np.argsort(cell_faces, kind="stable")
+    node_bounds = np.searchsorted(node_faces[node_order], np.arange(count + 1)).tolist()
+    cell_bounds = np.searchsorted(cell_faces[cell_order], np.arange(count + 1)).tolist()
+    local = np.empty(len(xyz), dtype=np.int64)
+    local[node_order] = np.arange(len(xyz)) - np.repeat(node_bounds[:-1], np.diff(node_bounds))
+    result = list(chunks)
+    for index in np.flatnonzero(np.diff(node_bounds) > sizes).tolist():
+        chunk = chunks[index]
+        nodes = node_order[node_bounds[index]:node_bounds[index + 1]]
+        result[index] = _PreviewFace(chunk.face, chunk.edges, chunk.poly, chunk.location, xyz[nodes], exact[nodes],
+                                     local[cells[cell_order[cell_bounds[index]:cell_bounds[index + 1]]]], uv[nodes],
+                                     chunk.polygons)
+    return result, len(sample_codes), len(projections)
 
 
 def _refine_preview_shading(mesh, tolerance):
     """Spend a bounded assembly-wide budget on lighting after mesh acceptance."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.BRep import BRep_Tool
+    from OCP.Geom import Geom_BezierSurface, Geom_BSplineSurface, Geom_RectangularTrimmedSurface
+    from OCP.TopLoc import TopLoc_Location
     samples_left = MAX_PREVIEW_SHADING_SAMPLES
     projections_left = MAX_PREVIEW_SHADING_PROJECTIONS
     nodes_left = min(MAX_PREVIEW_SHADING_NODES,
@@ -5612,19 +5722,33 @@ def _refine_preview_shading(mesh, tolerance):
         return
     # Start with the most heavily tessellated spline faces so small blends
     # cannot consume the entire budget before the main surfaces are sampled.
-    # An unrestricted adaptor reports geomType()'s surface type without
-    # bounding the face's parameters.
-    splines = {GeomAbs_SurfaceType.GeomAbs_BSplineSurface.value, GeomAbs_SurfaceType.GeomAbs_BezierSurface.value}
-    spline_faces = [(solid, index) for solid in mesh for index, chunk in enumerate(solid)
-                    if chunk.poly.HasUVNodes() and chunk.poly.NbNodes() == len(chunk.points)
-                    and BRepAdaptor_Surface(chunk.face, False).GetType().value in splines]
-    for solid, index in sorted(spline_faces, key=lambda item: -len(item[0][item[1]].triangles)):
-        chunk = solid[index]
-        refined, sampled, projected = _refine_preview_shading_face(
-            chunk, tolerance, samples_left, nodes_left, projections_left)
-        solid[index] = refined
+    location, kinds = TopLoc_Location(), (Geom_BSplineSurface, Geom_BezierSurface)
+
+    def spline(face):
+        """Whether a face's surface is a B-spline or Bezier surface, as
+        geomType() reports it, without a native adaptor."""
+        surface = BRep_Tool.Surface_s(face, location)
+        while isinstance(surface, Geom_RectangularTrimmedSurface):
+            surface = surface.BasisSurface()
+        return isinstance(surface, kinds)
+    spline_faces = sorted(((solid, index) for solid in mesh for index, chunk in enumerate(solid)
+                           if spline(chunk.face) and chunk.poly.HasUVNodes()
+                           and chunk.poly.NbNodes() == len(chunk.points)),
+                          key=lambda item: -len(item[0][item[1]].triangles))
+    # Faces with more than PREVIEW_SHADING_BATCH_CELLS cells refine one at a
+    # time, each spending the budgets before the next; the smaller rest
+    # refine together.
+    large = next((position for position, (solid, index) in enumerate(spline_faces)
+                  if len(solid[index].triangles) <= PREVIEW_SHADING_BATCH_CELLS), len(spline_faces))
+    groups = [[item] for item in spline_faces[:large]] + ([spline_faces[large:]] if large < len(spline_faces) else [])
+    for group in groups:
+        chunks = [solid[index] for solid, index in group]
+        refined, sampled, projected = _refine_preview_shading_faces(
+            chunks, tolerance, samples_left, nodes_left, projections_left)
+        for (solid, index), chunk, new in zip(group, chunks, refined):
+            solid[index] = new
+            nodes_left -= len(new.points) - len(chunk.points)
         projections_left -= projected
-        nodes_left -= len(refined.points) - len(chunk.points)
         samples_left -= sampled
         if samples_left < 4 or not nodes_left:
             break
