@@ -2943,31 +2943,50 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edg
         corner_keys = corner_keys[(corner_keys[:, 0] != corner_keys[:, 1]) & (corner_keys[:, 1] != corner_keys[:, 2])
                                   & (corner_keys[:, 0] != corner_keys[:, 2])]
 
-    def edge_keys(left, right):
-        return np.minimum(left, right) * total + np.maximum(left, right)
-    # One sort of every facet edge's key, tagged 0 or 1 by its direction,
-    # and every native segment's, tagged 2 or, on a seam, 3, yields each
-    # distinct edge's facet count and direction balance and whether native
-    # segments and seams lie on it, its tags ascending.
-    left, right = corner_keys.reshape(-1), corner_keys[:, [1, 2, 0]].reshape(-1)
     natives, seams = natives[natives[:, 0] != natives[:, 1]], seams[seams[:, 0] != seams[:, 1]]
-    codes = np.sort(np.concatenate((edge_keys(left, right) * 4 + (left < right),
-                                    edge_keys(natives[:, 0], natives[:, 1]) * 4 + 2,
-                                    edge_keys(seams[:, 0], seams[:, 1]) * 4 + 3)))
-    keys, tags = codes >> 2, codes & 3
-    starts = np.flatnonzero(np.diff(keys, prepend=-1))
-    ends = np.append(starts[1:], len(codes))
-    facet_edges = np.concatenate(([0], np.cumsum(tags < 2)))
-    forward = np.concatenate(([0], np.cumsum(tags == 1)))
-    counts = facet_edges[ends] - facet_edges[starts]
-    balance = 2 * (forward[ends] - forward[starts]) - counts
-    last = tags[ends - 1]
-    in_native, in_seams = last >= 2, last == 3
-    # A native segment no facet edge matches has no facets.
-    wrong = ((counts > 2) | ((counts == 2) & (balance != 0)) | (in_native & (counts != 1) & ~in_seams)
-             | ((counts == 1) & ~in_native) | (counts == 0))
+    # Each face's cells and segments index only its own nodes, in face
+    # order. Runs of faces with at most 2**15 nodes between them, or a single
+    # larger face, code their edges in 32 bits, which sort faster.
+    limit, bounds = 1 << 15, [0]
+    while bounds[-1] < total:
+        face = int(np.searchsorted(offsets, bounds[-1] + limit, side="right")) - 1
+        bounds.append(int(offsets[face]) if offsets[face] > bounds[-1] else int(offsets[face + 1]))
+    # Each run's first row of cells, native segments and seam segments.
+    rows = [np.searchsorted(np.searchsorted(bounds, part[:, 0], side="right") - 1, np.arange(len(bounds))).tolist()
+            for part in (corner_keys, natives, seams)]
+    flagged = []
+    for run, (base, end) in enumerate(zip(bounds, bounds[1:])):
+        size = end - base
+        dtype = np.uint32 if size <= limit else np.int64
+        corners, run_natives, run_seams = ((part[firsts[run]:firsts[run + 1]] - base).astype(dtype)
+                                           for part, firsts in zip((corner_keys, natives, seams), rows))
+
+        def codes(left, right, tag):
+            return (np.minimum(left, right) * size + np.maximum(left, right)) * 4 + tag
+        # One sort of every facet edge's code, tagged 0 or 1 by its
+        # direction, and every native segment's, tagged 2 or, on a seam, 3,
+        # groups each distinct edge's tags in ascending order.
+        left, right = corners.reshape(-1), corners[:, [1, 2, 0]].reshape(-1)
+        coded = np.sort(np.concatenate((codes(left, right, (left < right).astype(dtype)),
+                                        codes(run_natives[:, 0], run_natives[:, 1], 2),
+                                        codes(run_seams[:, 0], run_seams[:, 1], 3))))
+        if not len(coded):
+            continue
+        keys, tags = coded >> 2, coded & 3
+        starts = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))
+        lasts = np.append(starts[1:], len(coded)) - 1
+        first, last = tags[starts], tags[lasts]
+        second = np.where(lasts > starts, tags[np.minimum(starts + 1, len(coded) - 1)], 4)
+        # An edge is wrong with two facets in one direction, which covers
+        # more than two facets and two unbalanced ones; without facets, as
+        # a native segment no facet matches; with one facet and no native
+        # segment; or with two or more facets on a native segment off seams.
+        wrong = (first >= 2) | ((lasts == starts) & (first < 2)) | ((second < 2) & (last == 2))
+        doubled = (coded[1:] == coded[:-1]) & (tags[1:] < 2)
+        flagged.append(np.concatenate((keys[starts[wrong]], keys[1:][doubled])).astype(np.int64) // size + base)
     defective = np.zeros(faces, dtype=bool)
-    defective[np.searchsorted(offsets, keys[starts[wrong]] // total, side="right") - 1] = True
+    if flagged:
+        defective[np.searchsorted(offsets, np.concatenate(flagged), side="right") - 1] = True
     return defective
 
 

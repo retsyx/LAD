@@ -302,6 +302,35 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                                                      np.concatenate(native), np.concatenate(seams))
         self.assertEqual(defective.tolist(), [expected for _, expected in cases.values()])
 
+    def test_coverage_audit_of_many_faces_matches_each_face_alone(self):
+        def grid(size, origin):
+            """A planar grid of size x size squares with its boundary trim segments."""
+            line = np.arange(size + 1)
+            u, v = np.meshgrid(line, line, indexing="ij")
+            xyz = np.stack((u.ravel() + origin, v.ravel(), np.zeros(u.size)), axis=1).astype(float)
+            corner = (u[:-1, :-1] * (size + 1) + v[:-1, :-1]).ravel()
+            cells = np.concatenate((np.stack((corner, corner + size + 1, corner + size + 2), axis=1),
+                                    np.stack((corner, corner + size + 2, corner + 1), axis=1)))
+            loop = np.concatenate((line * (size + 1), size * (size + 1) + line[1:],
+                                   (size + 1) ** 2 - 1 - line[1:] * (size + 1), size - line[1:-1]))
+            return xyz, cells, np.stack((loop, np.roll(loop, -1)), axis=1)
+        # Faces spanning several runs of 2**15 nodes, one larger than a run.
+        faces = [grid(size, 1000 * index) for index, size in enumerate([20, 190, 3] + [40] * 30)]
+        for index in (1, 5, 20, 32):
+            xyz, cells, native = faces[index]
+            faces[index] = (xyz, np.delete(cells, index % len(cells), axis=0), native)
+        offsets = np.cumsum([0] + [len(xyz) for xyz, _, _ in faces])
+        self.assertGreater(len(faces[1][0]), 2 ** 15)
+        empty = np.empty((0, 2), dtype=np.int64)
+        alone = [worker._preview_coverage_defects(xyz, cells, np.array([0, len(xyz)]), native, empty)[0]
+                 for xyz, cells, native in faces]
+        self.assertEqual(alone, [index in (1, 5, 20, 32) for index in range(len(faces))])
+        together = worker._preview_coverage_defects(
+            np.concatenate([xyz for xyz, _, _ in faces]),
+            np.concatenate([cells + offset for (_, cells, _), offset in zip(faces, offsets)]), offsets,
+            np.concatenate([native + offset for (_, _, native), offset in zip(faces, offsets)]), empty)
+        self.assertEqual(together.tolist(), alone)
+
     def test_batched_uv_midpoints_match_numpy_mean(self):
         uv = np.random.default_rng(7).normal(scale=1e3, size=(64, 2))
         for nodes in ((3, 17), (2, 40, 63), (0, 1), (5, 6, 7)):
