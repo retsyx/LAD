@@ -3644,6 +3644,26 @@ def _preview_spline_basis(knots, degree, parameters, order, compact=False):
     x = np.asarray(parameters, dtype=float)
     span = np.clip(np.searchsorted(knots, x, side="right") - 1, degree, count - 1)
     size = len(x)
+    if not order:
+        # BasisFuns: the same recurrence for the values alone, without the
+        # table of knot differences that derivatives need.
+        values = np.zeros((degree + 1, size))
+        values[0] = 1.0
+        left, right = np.zeros((degree + 1, size)), np.zeros((degree + 1, size))
+        for j in range(1, degree + 1):
+            left[j] = x - knots[span + 1 - j]
+            right[j] = knots[span + j] - x
+            saved = np.zeros(size)
+            for r in range(j):
+                temp = values[r] / (right[r + 1] + left[j - r])
+                values[r] = saved + right[r + 1] * temp
+                saved = left[j - r] * temp
+            values[j] = saved
+        if compact:
+            return span - degree, values[None]
+        dense = np.zeros((1, size, count))
+        dense[0][np.arange(size)[:, None], span[:, None] - degree + np.arange(degree + 1)] = values.T
+        return dense
     ndu = np.zeros((degree + 1, degree + 1, size))
     ndu[0, 0] = 1.0
     left, right = np.zeros((degree + 1, size)), np.zeros((degree + 1, size))
@@ -3809,12 +3829,18 @@ class _PreviewSpline:
         vbasis = self.vbasis(levels, order)
         poles = self.poles.reshape(-1, columns, 4)
         first, ubasis = _preview_spline_basis(self.uknots, self.udegree, u, order, compact=True)
-        rows = first[:, None] + np.arange(self.udegree + 1)
+        rows = len(self.uknots) - self.udegree - 1
+        flat = inverse * rows + first
         homogeneous = {}
         for l in range(order + 1):
-            curves = np.einsum("lb,abc->lac", vbasis[l], poles)[inverse[:, None], rows]
+            curves = np.einsum("lb,abc->lac", vbasis[l], poles).reshape(-1, 4)
+            # Sum each point's span in order, one pole at a time.
+            terms = [curves.take(flat + a, axis=0) for a in range(self.udegree + 1)]
             for k in range(order + 1 - l):
-                homogeneous[k, l] = (ubasis[k].T[:, :, None] * curves).sum(axis=1)
+                total = ubasis[k][0][:, None] * terms[0]
+                for a in range(1, self.udegree + 1):
+                    total = total + ubasis[k][a][:, None] * terms[a]
+                homogeneous[k, l] = total
         result = self._rational(homogeneous)
         return result[0, 0] if order == 0 else result
 
@@ -4100,6 +4126,88 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
     return None
 
 
+def _preview_grid_strip_triangles(cycle, key, sizes):
+    """`_preview_grid_zipper`'s triangles, with `lead`, of every strip at once.
+
+    Each strip is a convex polygon of `sizes` consecutive nodes of `cycle`,
+    counterclockwise, with `key` a parameter linear over it. Its two chains
+    run counterclockwise and clockwise from its lowest key to its highest,
+    the first occurrence of each; with only one side between them it is a
+    fan. Returns triangles in strip order and each triangle's strip.
+    """
+    import numpy as np
+    count = len(sizes)
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    strip = np.repeat(np.arange(count), sizes)
+    place = np.arange(len(cycle)) - starts[strip]
+    lowest, highest = np.minimum.reduceat(key, starts), np.maximum.reduceat(key, starts)
+    # The first node of each strip at its lowest and its highest key.
+    first, last = (place[hits[np.unique(strip[hits], return_index=True)[1]]]
+                   for hits in (np.flatnonzero(key == extreme[strip]) for extreme in (lowest, highest)))
+    split = (last - first) % sizes
+    # Counterclockwise from the lowest key, as the strip's rolled cycle.
+    rolled = (place - first[strip]) % sizes[strip]
+    order = np.argsort(strip * sizes.max() + rolled, kind="stable")
+    forward, forward_key, forward_place = cycle[order], key[order], rolled[order]
+    on_outer = forward_place <= split[strip]
+    outer_sizes, inner_sizes = split + 1, sizes - split - 1
+    # Outer chains: forward[0..split]; inner: forward[n - 1] down to forward[split + 1].
+    outer = forward[on_outer]
+    outer_key = forward_key[on_outer]
+    inner_order = np.argsort(strip[~on_outer] * sizes.max() - forward_place[~on_outer], kind="stable")
+    inner = forward[~on_outer][inner_order]
+    inner_key = forward_key[~on_outer][inner_order]
+    outer_starts = np.concatenate(([0], np.cumsum(outer_sizes)[:-1]))
+    inner_starts = np.concatenate(([0], np.cumsum(inner_sizes)[:-1]))
+    pieces, owners = [], []
+    fans = inner_sizes == 0
+    for position in np.flatnonzero(fans).tolist():
+        chain = outer[outer_starts[position]:outer_starts[position] + outer_sizes[position]]
+        pieces.append(np.stack((np.full(len(chain) - 2, chain[0]), chain[1:-1], chain[2:]), axis=1))
+        owners.append(np.full(len(chain) - 2, position))
+    zipped = np.flatnonzero(~fans)
+    if len(zipped):
+        # Each strip's moves: the outer chain's nodes after its first, then
+        # the inner's, merged stably by key.
+        outer_moves, inner_moves = outer_sizes[zipped] - 1, inner_sizes[zipped] - 1
+        picks = []
+        for chain_starts, chain_sizes in ((outer_starts, outer_sizes), (inner_starts, inner_sizes)):
+            # Every node of a zipped strip's chain after its first.
+            keep = ~fans[np.repeat(np.arange(count), chain_sizes)]
+            keep[chain_starts[chain_sizes > 0]] = False
+            picks.append(np.flatnonzero(keep))
+        outer_pick, inner_pick = picks
+        move_strip = np.concatenate((np.repeat(zipped, outer_moves), np.repeat(zipped, inner_moves)))
+        move_key = np.concatenate((outer_key[outer_pick], inner_key[inner_pick]))
+        move_outer = np.concatenate((np.ones(len(outer_pick), dtype=bool), np.zeros(len(inner_pick), dtype=bool)))
+        rank = np.concatenate((np.arange(len(outer_pick)) - np.repeat(np.cumsum(outer_moves) - outer_moves, outer_moves),
+                               np.arange(len(inner_pick)) - np.repeat(np.cumsum(inner_moves) - inner_moves, inner_moves)
+                               + np.repeat(outer_moves, inner_moves)))
+        sequence = np.lexsort((rank, move_key, move_strip))
+        moves, move_strip = move_outer[sequence], move_strip[sequence]
+        totals = outer_moves + inner_moves
+        move_starts = np.concatenate(([0], np.cumsum(totals)[:-1]))
+        for begin in move_starts[~moves[move_starts]].tolist():
+            # The outer chain leads: its first move goes first.
+            lead = begin + int(np.argmax(moves[begin:]))
+            moves[begin], moves[begin + 1:lead + 1] = True, False
+        within = np.repeat(move_starts, totals)
+        advanced = np.cumsum(moves) - moves
+        i = advanced - advanced[within]
+        j = (np.arange(len(moves)) - within) - i
+        outer_base = np.repeat(outer_starts[zipped], totals)
+        inner_base = np.repeat(inner_starts[zipped], totals)
+        outer_last = np.repeat(outer_starts[zipped] + outer_sizes[zipped] - 1, totals)
+        inner_last = np.repeat(inner_starts[zipped] + inner_sizes[zipped] - 1, totals)
+        following = np.where(moves, outer[np.minimum(outer_base + i + 1, outer_last)],
+                             inner[np.minimum(inner_base + j + 1, inner_last)])
+        pieces.append(np.stack((outer[outer_base + i], following, inner[inner_base + j]), axis=1))
+        owners.append(move_strip)
+    triangles, owner = np.concatenate(pieces), np.concatenate(owners)
+    order = np.argsort(owner, kind="stable")
+    return triangles[order], owner[order]
+
+
 def _preview_grid_strips(spline, boundary, samples, deflection, angle, least=0):
     """A triangulation of a face trimmed by its parameter rectangle whose
     chart is sheared and whose u sides are the two sides of one seam, or None.
@@ -4193,27 +4301,17 @@ def _preview_grid_strips(spline, boundary, samples, deflection, angle, least=0):
             members.append(np.concatenate(([left[row]], last + np.arange(len(offset)), [right[row]])))
             last += len(offset)
         uv = np.concatenate(uv)
-        triangles, strip_of = [], []
-        for position in range(len(rows) - 1):
-            low, high = rows[position], rows[position + 1]
-            low_v, high_v = levels[low], levels[high]
-            slope = (np.interp(high_v, vs, phase) - np.interp(low_v, vs, phase)) / (high_v - low_v)
-            cycle = np.concatenate((members[position], right[low + 1:high], members[position + 1][::-1],
-                                    left[high - 1:low:-1]))
-            key = uv[cycle, 0] + slope * (uv[cycle, 1] - low_v)
-            first, last_key = int(np.argmin(key)), int(np.argmax(key))
-            forward = np.roll(cycle, -first)
-            split = (last_key - first) % len(cycle)
-            outer, inner = forward[:split + 1], np.concatenate((forward[:1], forward[split:][::-1]))[1:-1]
-            if not len(inner):
-                fan = np.stack((np.full(len(outer) - 2, outer[0]), outer[1:-1], outer[2:]), axis=1)
-                triangles.append(fan)
-            else:
-                outer_keys = uv[outer, 0] + slope * (uv[outer, 1] - low_v)
-                inner_keys = uv[inner, 0] + slope * (uv[inner, 1] - low_v)
-                triangles.append(_preview_grid_zipper(outer, inner, outer_keys, inner_keys, lead=True)[0])
-            strip_of.append(np.full(len(triangles[-1]), position))
-        triangles, strip_of = np.concatenate(triangles), np.concatenate(strip_of)
+        heights = levels[rows]
+        shifts = np.interp(heights, vs, phase)
+        slopes = (shifts[1:] - shifts[:-1]) / (heights[1:] - heights[:-1])
+        cycles = [np.concatenate((members[position], right[low + 1:high], members[position + 1][::-1],
+                                  left[high - 1:low:-1]))
+                  for position, (low, high) in enumerate(zip(rows[:-1].tolist(), rows[1:].tolist()))]
+        sizes = np.fromiter(map(len, cycles), dtype=np.int64, count=len(cycles))
+        strip = np.repeat(np.arange(len(cycles)), sizes)
+        cycle = np.concatenate(cycles)
+        key = uv[cycle, 0] + slopes[strip] * (uv[cycle, 1] - heights[:-1][strip])
+        triangles, strip_of = _preview_grid_strip_triangles(cycle, key, sizes)
         corners_uv = uv[triangles]
         first, second = corners_uv[:, 1] - corners_uv[:, 0], corners_uv[:, 2] - corners_uv[:, 0]
         if not (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0] > 0).all():
@@ -4226,9 +4324,14 @@ def _preview_grid_strips(spline, boundary, samples, deflection, angle, least=0):
         corners, corner_normals = xyz[triangles], normals[triangles]
         directions = _preview_unit(np.concatenate((corner_normals.sum(axis=1)[:, None],
                                                    corner_normals + corner_normals[:, [1, 2, 0]]), axis=1))
-        points = np.concatenate((corners_uv.mean(axis=1)[:, None], (corners_uv + corners_uv[:, [1, 2, 0]]) / 2),
-                                axis=1).reshape(-1, 2)
-        exact = spline.rows(points[:, 0], points[:, 1]).reshape(-1, 4, 3)
+        # Each edge's midpoint is evaluated once, for both its triangles.
+        ends = np.sort(np.stack((triangles, triangles[:, [1, 2, 0]]), axis=-1), axis=-1)
+        _, once, shared = np.unique((ends[..., 0] * len(uv) + ends[..., 1]).ravel(), return_index=True,
+                                    return_inverse=True)
+        points = np.concatenate((corners_uv.mean(axis=1), ((corners_uv + corners_uv[:, [1, 2, 0]]) / 2)
+                                 .reshape(-1, 2)[once]))
+        exact = spline.rows(points[:, 0], points[:, 1])
+        exact = np.concatenate((exact[:len(triangles), None], exact[len(triangles):][shared].reshape(-1, 3, 3)), axis=1)
         linear = np.concatenate((corners.mean(axis=1)[:, None], (corners + corners[:, [1, 2, 0]]) / 2), axis=1)
         error = np.abs(np.einsum("pki,pki->pk", exact - linear, directions))
         # As in the grid's ring, a triangle at a boundary node may deviate as
@@ -4426,7 +4529,7 @@ def _preview_grid_meshes(faces, angle):
         if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_BSplineSurface:
             splines.append((index, natives.Add(face.GetFace().Located(identity))))
     shared = Counter(key for _, key in splines)
-    meshes = {}
+    candidates = []
     for index, key in splines:
         face = faces[index]
         if (shared[key] > 1 or face.IsSet(IMeshData_Failure) or face.IsSet(IMeshData_Reused)
@@ -4434,31 +4537,61 @@ def _preview_grid_meshes(faces, angle):
             continue
         wire = face.GetWire(0)
         if (sum(wire.GetEdge(position).GetCurve().ParametersNb() for position in range(wire.EdgesNb()))
-                < PREVIEW_GRID_MIN_BOUNDARY_NODES):
-            continue
-        deflection = PREVIEW_GRID_DEFLECTION * face.GetDeflection()
+                >= PREVIEW_GRID_MIN_BOUNDARY_NODES):
+            candidates.append(index)
+
+    def plan(index):
+        """How to mesh the face at `index`: its spline, its parameter samples
+        and, for a grid, its planned lines; None to leave it to Watson."""
+        face = faces[index]
+        bounds = _preview_grid_bounds(face)
+        if bounds is None:
+            return None
+        # Plan before reading every boundary node: most faces are declined.
+        spline = _PreviewSpline(face.GetSurface().BSpline())
+        samples = _preview_grid_samples(spline, bounds)
+        if _preview_grid_sheared(samples):
+            return spline, samples, None
+        lines = _preview_grid_plan(samples, 0.9 * PREVIEW_GRID_DEFLECTION * face.GetDeflection(),
+                                   PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_SHADING)
+        if (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
+            return None
+        return spline, samples, lines
+
+    def mesh(index, spline, samples, lines):
+        """The boundary and mesh of the face at `index`, or None."""
+        face = faces[index]
+        boundary = _preview_grid_boundary(face)
+        if lines is None:
+            result = boundary and _preview_grid_strips(
+                spline, boundary, samples, PREVIEW_GRID_STRIP_DEFLECTION * face.GetDeflection(),
+                PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_MIN_NODES)
+        else:
+            result = boundary and _preview_grid_face(spline, boundary, PREVIEW_GRID_DEFLECTION * face.GetDeflection(),
+                                                     PREVIEW_GRID_ANGLE * angle, lines)
+        return (boundary, result) if result else None
+
+    def attempt(function, *arguments):
         try:
-            bounds = _preview_grid_bounds(face)
-            if bounds is None:
-                continue
-            # Plan before reading every boundary node: most faces are declined.
-            spline = _PreviewSpline(face.GetSurface().BSpline())
-            samples = _preview_grid_samples(spline, bounds)
-            if _preview_grid_sheared(samples):
-                boundary = _preview_grid_boundary(face)
-                mesh = boundary and _preview_grid_strips(
-                    spline, boundary, samples, PREVIEW_GRID_STRIP_DEFLECTION * face.GetDeflection(),
-                    PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_MIN_NODES)
-            else:
-                lines = _preview_grid_plan(samples, 0.9 * deflection, PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_SHADING)
-                if (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
-                    continue
-                boundary = _preview_grid_boundary(face)
-                mesh = boundary and _preview_grid_face(spline, boundary, deflection, PREVIEW_GRID_ANGLE * angle, lines)
+            return function(*arguments)
         except Exception:
-            continue  # Watson meshes what the grid cannot.
-        if mesh:
-            meshes[index] = boundary, mesh
+            return None  # Watson meshes what the grids cannot.
+    planned = [(index, plans) for index, plans in zip(candidates, (attempt(plan, index) for index in candidates))
+               if plans is not None]
+    # Faces mesh independently, each the same on any thread. NumPy releases
+    # the GIL in the strips' large array passes, so they mesh in parallel;
+    # grids, mostly small array passes and BLAS, run faster in turn.
+    strips = [item for item in planned if item[1][2] is None]
+    results = {}
+    if len(strips) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(min(len(strips), 8)) as pool:
+            results.update(zip((index for index, _ in strips),
+                               pool.map(lambda item: attempt(mesh, item[0], *item[1]), strips)))
+    for index, plans in planned:
+        if index not in results:
+            results[index] = attempt(mesh, index, *plans)
+    meshes = {index: results[index] for index, _ in planned if results[index]}
     if not meshes:
         return []
     try:
