@@ -3676,6 +3676,7 @@ def make_preview(shape, preview_stats=None):
             # face, such as a sphere's meridian. It bounds no other face and
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
+            polygons = chunk.polygons
             for position, edge in enumerate(chunk.edges):
                 index = find_index(edge)
                 seam = seams[index]
@@ -3689,17 +3690,21 @@ def make_preview(shape, preview_stats=None):
                     seam = seams[index] = False
                 if seam or polylines[index] is not None:
                     continue
-                nodes = chunk.polygon(position)
-                if nodes is None or len(nodes) < 2:
+                nodes = polygons[position] if polygons is not None else chunk.polygon(position)
+                if nodes is None:
                     continue
-                if len(nodes) > MAX_EDGE_SEGMENTS + 1:
+                count = len(nodes)
+                if count < 2:
+                    continue
+                if count > MAX_EDGE_SEGMENTS + 1:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
                 # The polygon's nodes are the face's own points, read for all
                 # polylines at once below.
                 ends = closed(edge)
                 if ends and face_nodes[nodes[-1]].tolist() != face_nodes[nodes[0]].tolist():
                     nodes = np.append(nodes, nodes[0])
-                mesh_edge_segments += len(nodes) - 1
+                    count += 1
+                mesh_edge_segments += count - 1
                 if mesh_edge_segments > MAX_EDGE_SEGMENTS:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
                 polylines[index] = len(polygon_nodes)

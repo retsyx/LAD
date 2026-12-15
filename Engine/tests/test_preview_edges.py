@@ -89,13 +89,21 @@ class PreviewEdgeTests(unittest.TestCase):
         shape = cq.Compound.makeCompound([self.cylinder_with_distant_part(), cq.Solid.makeSphere(2).translate((0, 20, 0))])
         native = [solid.Edges() for solid in shape.Solids()]
         dropped = [edge.wrapped for edges in native for edge in edges[1::2]]
-        polygon = worker._PreviewFace.polygon
+        polygon, accept = worker._PreviewFace.polygon, worker._preview_accept_faces
+
+        def missing(edge):
+            return any(edge.IsSame(other) for other in dropped)
 
         def sparse(chunk, position):
-            if any(chunk.edges[position].IsSame(edge) for edge in dropped):
-                return None
-            return polygon(chunk, position)
-        with mock.patch.object(worker._PreviewFace, "polygon", sparse):
+            return None if missing(chunk.edges[position]) else polygon(chunk, position)
+
+        def sparse_reads(*args):
+            read = accept(*args)
+            for chunk in read.values():
+                chunk.polygons = [None if missing(edge) else nodes for edge, nodes in zip(chunk.edges, chunk.polygons)]
+            return read
+        with (mock.patch.object(worker._PreviewFace, "polygon", sparse),
+              mock.patch.object(worker, "_preview_accept_faces", sparse_reads)):
             preview = make_preview(shape)
         bounds = preview["bounds"]
         tolerance = max(0.005, min(0.25, math.sqrt(sum((bounds[axis + 3] - bounds[axis]) ** 2 for axis in range(3))) / 1000))
