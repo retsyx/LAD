@@ -7,8 +7,10 @@ from unittest.mock import patch
 import cadquery as cq
 import numpy as np
 from OCP.BRep import BRep_Tool
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp
+from OCP.TopoDS import TopoDS
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -88,6 +90,58 @@ class PreviewNativeTraversalTests(unittest.TestCase):
                              for start, end in zip(points, points[1:]))
         self.assertEqual(list(zip(optimized["edges"].tolist(), optimized["edgeSolids"].tolist(),
                                   optimized["edgeFeatures"].tolist())), displayed)
+
+    def test_located_instances_describe_their_topology_as_each_solid_alone(self):
+        # Two-pole splines take their length from the placed curve, a closed
+        # spline is a face's only wire, and the cylinder adds circles, seams
+        # and analytic faces. Offsets with long binary fractions round the
+        # placed spline lengths differently.
+        corners = [cq.Vector(0.1, 0.2, 0), cq.Vector(3.31, 0.37, 0), cq.Vector(2.9, 2.5, 0)]
+        outline = cq.Wire.assembleEdges([cq.Edge.makeBezier(corners[:2]), cq.Edge.makeBezier(corners[1:]),
+                                         cq.Edge.makeLine(corners[2], corners[0])])
+        prism = cq.Solid.extrudeLinear(cq.Face.makeFromWires(outline), cq.Vector(0, 0, 1.3))
+        loop = cq.Wire.assembleEdges([cq.Edge.makeSpline(
+            [cq.Vector(0, 0, 0), cq.Vector(1.7, 0.3, 0), cq.Vector(1.1, 1.9, 0), cq.Vector(-0.4, 1.2, 0)], periodic=True)])
+        blob = cq.Solid.extrudeLinear(cq.Face.makeFromWires(loop), cq.Vector(0, 0, 0.7)).translate((6, 0, 0))
+        native = cq.Compound.makeCompound([prism, blob, cq.Solid.makeCylinder(0.8, 1.1).translate((0, 5, 0))])
+        offsets = [(1.7, 2.9, 0.3), (-31.37, 12.1, 0.85), (150.3375, -36.4, 1.17)]
+
+        def fresh_shape():
+            instances = [native.located(cq.Location(offset)) for offset in offsets]
+            instances.append(native.located(cq.Location((7.3, 1.1, 0.2), (0, 0, 1), 90)))
+            return cq.Compound.makeCompound(instances)
+
+        shape = fresh_shape()
+        solids = worker._shape_entities(shape, "Solid")
+        classes = worker._preview_instance_classes(solids)
+        self.assertNotIn(None, classes[:9])
+        self.assertEqual(classes[:6], classes[3:9], "Translated instances must share their classes.")
+        self.assertEqual(classes[9:], [None] * 3, "A lone rotated instance has no class.")
+        lengths = {worker.edge_metadata(edge.wrapped, 0, 0, [])["length"]
+                   for solid in solids[:9:3] for edge in solid.Edges() if edge.geomType() == "BEZIER"}
+        self.assertGreater(len(lengths), 2, "The fixture must round placed spline lengths differently.")
+        stats = {}
+        worker.validate_shape(shape, preview_stats=stats, exact=False)
+        shared = worker.make_preview(shape, preview_stats=stats)
+        shape = fresh_shape()
+        stats = {}
+        worker.validate_shape(shape, preview_stats=stats, exact=False)
+        with patch.object(worker, "_preview_instance_classes", side_effect=lambda solids: [None] * len(solids)):
+            alone = worker.make_preview(shape, preview_stats=stats)
+        self.assertEqual(plain(shared), plain(alone),
+                         "Instances must describe every face, edge and vertex as the solid alone would.")
+
+    def test_instances_with_located_subshapes_describe_themselves(self):
+        box = cq.Solid.makeBox(1, 2, 3)
+        shell = box.Shells()[0].wrapped.Moved(cq.Location((0, 0, 4)).wrapped)
+        solid = cq.Solid(BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shell)).Solid())
+        instances = [solid.located(cq.Location((offset, 0, 0))) for offset in (1.0, 5.0)]
+        self.assertEqual(worker._preview_instance_classes(instances), [None, None],
+                         "Subshapes placed within their solid must not share descriptions.")
+        boxes = [box.located(cq.Location((offset, 0, 0))) for offset in (1.0, 5.0)]
+        classes = worker._preview_instance_classes(boxes)
+        self.assertIsNotNone(classes[0])
+        self.assertEqual(classes[0], classes[1])
 
 
 if __name__ == "__main__":

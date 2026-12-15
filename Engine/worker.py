@@ -1208,7 +1208,7 @@ def _topology_describers():
     from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepGProp import BRepGProp, BRepGProp_Face
     from OCP.GCPnts import GCPnts_AbscissaPoint
-    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.GeomAbs import GeomAbs_CurveType, GeomAbs_SurfaceType
     from OCP.GeomAdaptor import GeomAdaptor_Surface
     from OCP.GProp import GProp_GProps
     from OCP.ShapeAnalysis import ShapeAnalysis, ShapeAnalysis_Wire
@@ -1225,6 +1225,12 @@ def _topology_describers():
     face_types = {kind.value: name for kind, name in geom_LUT_FACE.items()}
     other_surface = GeomAbs_SurfaceType.GeomAbs_OtherSurface.value
     builder = BRep_Builder()
+    # FindBounds nullifies its vertices before assigning them.
+    start, end = TopoDS_Vertex(), TopoDS_Vertex()
+    # The integrator measures a curve of these types, but no other, on the
+    # placed curve, so its length depends on the placement's translation.
+    placed_curves = {kind.value for kind in (GeomAbs_CurveType.GeomAbs_BezierCurve, GeomAbs_CurveType.GeomAbs_BSplineCurve)}
+    placed_lengths = {edge_types[kind] for kind in placed_curves}
 
     def describe_edge(edge, solid_index, local_index, polyline, closed=None):
         """Describe a native edge with the values of CadQuery's Edge methods.
@@ -1235,7 +1241,6 @@ def _topology_describers():
         edge's vertices, whatever the edge's orientation.
         """
         curve = BRepAdaptor_Curve(edge)
-        start, end = TopoDS_Vertex(), TopoDS_Vertex()
         ShapeAnalysis.FindBounds_s(edge, start, end)
         item = {"id": feature_id("edge", solid_index, local_index),
                 "type": edge_types[curve.GetType().value], "length": GCPnts_AbscissaPoint.Length_s(curve),
@@ -1255,6 +1260,30 @@ def _topology_describers():
                         center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
         return item
 
+    def describe_instance_edge(described, edge, solid_index, local_index, polyline):
+        """describe_edge's item for `edge`, given an edge of another solid of
+        its `_preview_instance_classes` class at the same map index described
+        as `described`.
+
+        Positions are read again, and so is the length of a spline: the
+        integrator scales the parameter range of a two-pole spline by its
+        derivative on the placed curve. Every other value depends only on the
+        native edge and the linear part of its placement.
+        """
+        item = dict(described)
+        ShapeAnalysis.FindBounds_s(edge, start, end)
+        item.update(id=feature_id("edge", solid_index, local_index), polyline=polyline,
+                    startPoint=list(BRep_Tool.Pnt_s(start).Coord()), endPoint=list(BRep_Tool.Pnt_s(end).Coord()))
+        if item["type"] in placed_lengths:
+            item["length"] = GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(edge))
+        elif item["type"] == "LINE":
+            item["direction"] = list(item["direction"])
+        elif item["type"] == "CIRCLE":
+            item.update(center=list(BRepAdaptor_Curve(edge).Circle().Location().Coord()), axis=list(item["axis"]))
+        elif item["type"] == "ELLIPSE":
+            item.update(center=list(BRepAdaptor_Curve(edge).Ellipse().Location().Coord()), axis=list(item["axis"]))
+        return item
+
     def wire_length(wire):
         """Keep CadQuery's curve integration of a native wire without its one-edge map iterator.
 
@@ -1263,6 +1292,10 @@ def _topology_describers():
         native integrator as Wire.Length, retaining its boundary semantics: a
         single curve adapts the wire's last non-degenerate edge.
         """
+        return GCPnts_AbscissaPoint.Length_s(wire_curve(wire))
+
+    def wire_curve(wire):
+        """The fresh adaptor whose length is wire_length's."""
         analysis = ShapeAnalysis_Wire()
         analysis.Load(wire)
         if analysis.NbEdges() == 1:
@@ -1272,9 +1305,9 @@ def _topology_describers():
                                        if not BRep_Tool.Degenerated_s(edge)][-1])
         else:
             curve = BRepAdaptor_CompCurve(wire)
-        return GCPnts_AbscissaPoint.Length_s(curve)
+        return curve
 
-    def describe_face(face, solid_index, local_index, measured=None):
+    def describe_face(face, solid_index, local_index, measured=None, wire_types=None):
         """Describe a native face with the values of CadQuery's Face methods.
 
         Area and center are `_shape_measurements`'s single native integral,
@@ -1283,7 +1316,8 @@ def _topology_describers():
         it from the face's untransformed surface; an unrestricted adaptor skips
         measuring the face's UV bounds. Its analytic surfaces do not depend on
         them either. Wires are measured in `_shape_entities` order: the
-        perimeter's float sum depends on it.
+        perimeter's float sum depends on it. Where `wire_types` is a list, the
+        curve type value of each wire's length adaptor is appended to it.
         """
         if measured is None:
             properties = GProp_GProps()
@@ -1297,9 +1331,12 @@ def _topology_describers():
             kind = GeomAdaptor_Surface(BRep_Tool.Surface_s(face, TopLoc_Location())).GetType().value
         wires = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
+        curves = [wire_curve(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1)]
         item = {"id": feature_id("face", solid_index, local_index), "type": face_types[kind],
                 "area": measured[0], "center": list(measured[1]),
-                "perimeter": sum(wire_length(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1))}
+                "perimeter": sum(map(GCPnts_AbscissaPoint.Length_s, curves))}
+        if wire_types is not None:
+            wire_types += (curve.GetType().value for curve in curves)
         if item["type"] == "PLANE":
             # Face.normalAt() evaluates the exact normal at the middle of the UV
             # bounds. A plane's parametric derivatives are its constant axes, so
@@ -1328,7 +1365,22 @@ def _topology_describers():
             item.update(axis=list(cone.Axis().Direction().Coord()), semiAngleDegrees=abs(cone.SemiAngle()) * 180 / math.pi)
         return item
 
-    return describe_face, describe_edge, wire_length
+    def describe_instance_face(described, solid_index, local_index, measured):
+        """describe_face's item for a face that validation measured as
+        `measured`, given the face of another solid of its
+        `_preview_instance_classes` class at the same index described as
+        `described`. Its type, perimeter and analytic values depend only on
+        the native face, its orientation and the linear part of its placement.
+        """
+        item = dict(described)
+        item.update(id=feature_id("face", solid_index, local_index), area=measured[0], center=list(measured[1]))
+        if item["type"] == "PLANE":
+            item["normal"] = list(item["normal"])
+        elif "axis" in item:
+            item["axis"] = list(item["axis"])
+        return item
+
+    return describe_face, describe_edge, wire_length, describe_instance_face, describe_instance_edge, placed_curves
 
 
 def edge_metadata(edge, solid_index, local_index, polyline):
@@ -4868,6 +4920,65 @@ def _refine_preview_shading(mesh, tolerance):
             break
 
 
+def _preview_instance_classes(solids):
+    """Per solid, the key of the located instances it describes alike, or None.
+
+    Located instances of one native solid share its subshapes. Where no
+    subshape is located relative to the native solid, each subshape of an
+    instance carries exactly the instance's location. Native adaptors move
+    derivatives, directions and radii by the linear part of that placement
+    alone, so instances with equal orientation, placement form, scale factor
+    and matrix have equal types, lengths, perimeters and analytic directions
+    and radii; only their positions differ. Solids without another instance
+    of their class get None.
+    """
+    from collections import Counter
+    from OCP.TopExp import TopExp
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    natives, identity, keys = TopTools_IndexedMapOfShape(), TopLoc_Location(), []
+    for solid in solids:
+        shape = solid.wrapped
+        transform = shape.Location().Transformation()
+        matrix = transform.HVectorialPart()
+        values = map(matrix.Value, (1, 1, 1, 2, 2, 2, 3, 3, 3), (1, 2, 3, 1, 2, 3, 1, 2, 3))
+        keys.append((natives.Add(shape.Located(identity)), shape.Orientation().value, transform.Form().value,
+                     struct.pack("<10d", *values, transform.ScaleFactor())))
+    counts, unlocated = Counter(keys), {}
+    for index, key in enumerate(keys):
+        if counts[key] < 2:
+            keys[index] = None
+            continue
+        native = key[0]
+        if native not in unlocated:
+            # A first located subshape on any path makes its own location,
+            # composed from the unlocated native solid, non-identity.
+            subshapes = TopTools_IndexedMapOfShape()
+            TopExp.MapShapes_s(natives.FindKey(native), subshapes)
+            unlocated[native] = all(subshapes.FindKey(position).Location().IsIdentity()
+                                    for position in range(1, subshapes.Extent() + 1))
+        if not unlocated[native]:
+            keys[index] = None
+    return keys
+
+
+class _PreviewInstance:
+    """What describing a solid's topology reads that the other solids of its
+    `_preview_instance_classes` class share, filled by the first one.
+
+    Per face in mesh order, its description and the map indices of its
+    edges; per edge map index, whether it is closed on the face first listing
+    it, whether it is closed, whether it is degenerate and its description;
+    and the hidden seam vertices. None where not read.
+    """
+    __slots__ = ("faces", "face_edges", "seams", "closed", "degenerated", "edges", "hidden")
+
+    def __init__(self, faces, edges):
+        self.faces, self.face_edges = [None] * faces, [None] * faces
+        self.seams, self.closed, self.degenerated, self.edges = ([None] * (edges + 1) for _ in range(4))
+        self.hidden = None
+
+
 @contextmanager
 def _gc_paused():
     """Defer cyclic garbage collection while building large acyclic results.
@@ -4919,7 +5030,7 @@ def make_preview(shape, preview_stats=None):
     tolerance = max(0.005, min(0.25, diagonal / 1000))
     mesh = _preview_mesh(shape, solids, tolerance)
     _refine_preview_shading(mesh, tolerance)
-    describe_face, describe_edge, _ = _topology_describers()
+    describe_face, describe_edge, _, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
     closed = BRep_Tool.IsClosed_s
     # Keep an explicit triangle-to-solid mapping for native part picking. A
     # fused body is one selectable solid; a disconnected union/pattern has
@@ -4936,6 +5047,9 @@ def make_preview(shape, preview_stats=None):
     polygon_nodes, polygon_offsets, polygon_closed = [], [], []
     # Validation already integrated every face of the solids it handed over.
     measured_faces = prepared.get("faceSurfaces") if prepared is not None else None
+    # Solids of one instance class share what the first one's description
+    # read; every other solid reads its own.
+    classes, instances = _preview_instance_classes(solids), {}
     for solid_index, solid in enumerate(solids):
         topology["parts"].append(prepared["solidProperties"][solid_index] if prepared is not None
                                  else part_metadata(solid, solid_index, bounds=solid_bounds[solid_index]))
@@ -4957,14 +5071,30 @@ def make_preview(shape, preview_stats=None):
         edge_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
         seams, polylines, listed = ([None] * (edge_map.Extent() + 1) for _ in range(3))
-        solid_edges.append((edge_map, seams, polylines, listed))
+        key = classes[solid_index]
+        instance = instances.get(key) if key is not None else None
+        if instance is None:
+            instance = _PreviewInstance(len(mesh[solid_index]), edge_map.Extent())
+            if key is not None:
+                instances[key] = instance
+        solid_edges.append((edge_map, seams, polylines, listed, instance))
         seam_candidates, find_index = [], edge_map.FindIndex
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, chunk in enumerate(mesh[solid_index]):
             face, face_nodes = chunk.face, chunk.points
-            topology["faces"].append(describe_face(face, solid_index, local_index,
-                                                   None if measured is None else measured[local_index]))
+            described = instance.faces[local_index]
+            if described and measured is not None:
+                item = describe_instance_face(described, solid_index, local_index, measured[local_index])
+            elif described is None and key is not None:
+                # The integrator measures spline wires on the placed curve.
+                wire_types = []
+                item = describe_face(face, solid_index, local_index,
+                                     None if measured is None else measured[local_index], wire_types)
+                instance.faces[local_index] = placed_curves.isdisjoint(wire_types) and item
+            else:
+                item = describe_face(face, solid_index, local_index, None if measured is None else measured[local_index])
+            topology["faces"].append(item)
             node_count, triangle_count = len(face_nodes), len(chunk.triangles)
             if node_total + node_count > MAX_VERTICES or triangle_total + triangle_count > MAX_TRIANGLES:
                 raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
@@ -4984,11 +5114,17 @@ def make_preview(shape, preview_stats=None):
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
             polygons = chunk.polygons
+            indices = instance.face_edges[local_index]
+            if indices is None:
+                indices = instance.face_edges[local_index] = list(map(find_index, chunk.edges))
             for position, edge in enumerate(chunk.edges):
-                index = find_index(edge)
+                index = indices[position]
                 seam = seams[index]
                 if seam is None:
-                    seam = seams[index] = closed(edge, face)
+                    seam = instance.seams[index]
+                    if seam is None:
+                        seam = instance.seams[index] = closed(edge, face)
+                    seams[index] = seam
                     listed[index] = edge
                     if seam:
                         seam_candidates.append(index)
@@ -5007,7 +5143,9 @@ def make_preview(shape, preview_stats=None):
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
                 # The polygon's nodes are the face's own points, read for all
                 # polylines at once below.
-                ends = closed(edge)
+                ends = instance.closed[index]
+                if ends is None:
+                    ends = instance.closed[index] = closed(edge)
                 if ends and face_nodes[nodes[-1]].tolist() != face_nodes[nodes[0]].tolist():
                     nodes = np.append(nodes, nodes[0])
                     count += 1
@@ -5020,12 +5158,14 @@ def make_preview(shape, preview_stats=None):
                 polygon_closed.append(ends)
         seam_edges = {index for index in seam_candidates if seams[index]}
         if seam_edges:
-            for local_index in _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges):
+            if instance.hidden is None:
+                instance.hidden = _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges)
+            for local_index in instance.hidden:
                 solid_vertices[local_index]["seam"] = True
     # Read every mesh polyline's points in one pass, in the order the edges
     # below list them: as rows for the topology and as display segments.
     vertices = np.concatenate(face_points)
-    numbers = [number for _, _, polylines, _ in solid_edges for number in polylines if number is not None]
+    numbers = [number for _, _, polylines, _, _ in solid_edges for number in polylines if number is not None]
     sizes = np.fromiter(map(len, polygon_nodes), dtype=np.int64, count=len(polygon_nodes))
     meshed = np.empty((0, 3))
     if numbers:
@@ -5035,15 +5175,19 @@ def make_preview(shape, preview_stats=None):
     # Display polylines are runs of mesh rows between sampled ones.
     lines, line_lengths, line_solids, line_features, segment_total = [], [], [], [], 0
     run = cursor = 0
-    for solid_index, (edge_map, seams, polylines, listed) in enumerate(solid_edges):
+    for solid_index, (edge_map, seams, polylines, listed, instance) in enumerate(solid_edges):
         local_index = 0
         for index in range(1, edge_map.Extent() + 1):
             seam, edge = seams[index], listed[index]
             if edge is None:
                 # Faces list no degenerate edges; skip those `_shape_entities` skips.
-                edge = TopoDS.Edge_s(edge_map.FindKey(index))
-                if BRep_Tool.Degenerated_s(edge):
+                if instance.degenerated[index]:
                     continue
+                edge = TopoDS.Edge_s(edge_map.FindKey(index))
+                if instance.degenerated[index] is None:
+                    instance.degenerated[index] = BRep_Tool.Degenerated_s(edge)
+                    if instance.degenerated[index]:
+                        continue
             # Keep shared edges per owner so hiding a part removes all its
             # boundaries without also hiding a visible neighboring body.
             # Seams keep their topology identity with no display polyline.
@@ -5060,7 +5204,11 @@ def make_preview(shape, preview_stats=None):
                     lines += [meshed[run:cursor], np.asarray(points, dtype=float).reshape(-1, 3)]
                     run = cursor
             edge_index = len(topology["edges"])
-            item = describe_edge(edge, solid_index, local_index, points, ends)
+            described = instance.edges[index]
+            if described is not None:
+                item = describe_instance_edge(described, edge, solid_index, local_index, points)
+            else:
+                item = instance.edges[index] = describe_edge(edge, solid_index, local_index, points, ends)
             local_index += 1
             if seam:
                 item["seam"] = True
