@@ -2164,27 +2164,34 @@ class _PreviewTrims:
         self.nodes, self.lengths, self.seams, self.faces, self.edges = [], [], [], [], []
 
     def read(self, edges, poly, location, face=0):
-        """Append one face's polygons, recording `face` as their owner."""
+        """Append one face's polygons, recording `face` as their owner.
+
+        A polygon's nodes are numbered from 1 to its NbNodes.
+        """
         from OCP.BRep import BRep_Tool
         from OCP.TopoDS import TopoDS
         closed, polygon_on = BRep_Tool.IsClosed_s, BRep_Tool.PolygonOnTriangulation_s
-        nodes, lengths, seams, faces = self.nodes, self.lengths, self.seams, self.faces
+        nodes, lengths, seams, owned = self.nodes, self.lengths, self.seams, self.edges
+        first = len(lengths)
         for edge in edges:
             seam = closed(edge, poly, location)
-            own = -1
-            for side, wrapped in enumerate((edge, TopoDS.Edge(edge.Reversed())) if seam else (edge,)):
-                polygon = polygon_on(wrapped, poly, location)
-                if polygon is None:
-                    continue
-                if not side:
-                    own = len(lengths)
-                numbers = polygon.Nodes()
-                lower, upper = numbers.Lower(), numbers.Upper()
-                nodes.extend(map(numbers.Value, range(lower, upper + 1)))
-                lengths.append(upper - lower + 1)
+            polygon = polygon_on(edge, poly, location)
+            if polygon is None:
+                owned.append(-1)
+            else:
+                owned.append(len(lengths))
+                count = polygon.NbNodes()
+                nodes.extend(map(polygon.Node, range(1, count + 1)))
+                lengths.append(count)
                 seams.append(seam)
-                faces.append(face)
-            self.edges.append(own)
+            if seam:
+                polygon = polygon_on(TopoDS.Edge(edge.Reversed()), poly, location)
+                if polygon is not None:
+                    count = polygon.NbNodes()
+                    nodes.extend(map(polygon.Node, range(1, count + 1)))
+                    lengths.append(count)
+                    seams.append(seam)
+        self.faces.extend(repeat(face, len(lengths) - first))
 
     def mark(self):
         return len(self.nodes), len(self.lengths), len(self.edges)
@@ -3295,10 +3302,11 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         new = np.flatnonzero(~known)
         new = new[np.argsort(first[new])][:max(0, samples_left - len(sample_codes))]
         values[new] = evaluate(midpoints[first[new]])
-        sample_codes = np.concatenate((sample_codes, keys[new]))
-        sample_values = np.concatenate((sample_values, values[new]))
-        order = np.argsort(sample_codes)
-        sample_codes, sample_values = sample_codes[order], sample_values[order]
+        # Merge the new tuples, in key order, into the sorted samples.
+        new.sort()
+        at = np.searchsorted(sample_codes, keys[new])
+        sample_codes = np.insert(sample_codes, at, keys[new])
+        sample_values = np.insert(sample_values, at, values[new], axis=0)
         return values[inverse]
 
     def project(key, adjacent):
