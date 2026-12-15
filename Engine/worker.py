@@ -1305,11 +1305,11 @@ def _preview_face_normals(face, poly, location, triangulation=None, placement=No
     face boundaries so a sharp edge never averages its two surface normals.
     A `_PreviewTriangulation` holding the normals computed for this native
     face or a located instance of it spares computing them again; `placement`
-    is the location's `_preview_placement` and `reverse` whether the face is
+    is the location's `_PreviewPlacement` and `reverse` whether the face is
     reversed.
     """
     if triangulation is not None:
-        normals = triangulation.unit_normals(*placement, reverse)
+        normals = triangulation.unit_normals(placement, reverse)
         if normals is not None:
             return normals
     import numpy as np
@@ -2405,20 +2405,25 @@ def _preview_form_kinds():
     return kinds
 
 
-def _preview_placement(location):
-    """A face location's transformation, its `_preview_form_kinds` kind and,
-    for a linear placement, its matrix and scale factor as bytes, else None.
+class _PreviewPlacement:
+    """A face location's transformation, its `_preview_form_kinds` kind, its
+    offset as an array and, for a linear placement, its matrix and scale
+    factor as bytes, else None.
 
     Linear placements of one triangulation with equal keys transform its
     nodes and normals alike, apart from the offset.
     """
-    transform = location.Transformation()
-    kind = _preview_form_kinds()[transform.Form().value]
-    if kind != "linear":
-        return transform, kind, None
-    matrix = transform.HVectorialPart()
-    values = map(matrix.Value, (1, 1, 1, 2, 2, 2, 3, 3, 3), (1, 2, 3, 1, 2, 3, 1, 2, 3))
-    return transform, kind, struct.pack("<10d", *values, transform.ScaleFactor())
+    __slots__ = ("transform", "kind", "key", "offset")
+
+    def __init__(self, location):
+        import numpy as np
+        self.transform = transform = location.Transformation()
+        self.kind = _preview_form_kinds()[transform.Form().value]
+        self.offset, self.key = np.array(transform.TranslationPart().Coord()), None
+        if self.kind == "linear":
+            matrix = transform.HVectorialPart()
+            values = map(matrix.Value, (1, 1, 1, 2, 2, 2, 3, 3, 3), (1, 2, 3, 1, 2, 3, 1, 2, 3))
+            self.key = struct.pack("<10d", *values, transform.ScaleFactor())
 
 
 class _PreviewTriangulation:
@@ -2440,8 +2445,8 @@ class _PreviewTriangulation:
         self.normals, self.directions, self.native_nodes, self.polygons = None, None, None, {}
         self.products, self.turned = {}, {}
 
-    def points(self, poly, transform, kind, key):
-        """Nodes in design coordinates for a `_preview_placement`.
+    def points(self, poly, placement):
+        """Nodes in design coordinates for a `_PreviewPlacement`.
 
         As in `_preview_face_points`, identity and translated placements skip
         the native transform per node. A linear placement's product of matrix,
@@ -2449,33 +2454,34 @@ class _PreviewTriangulation:
         offset of negative zeros, which leaves every sum exact; adding each
         placement's offset in NumPy then rounds as the native addition does.
         """
+        kind, key = placement.kind, placement.key
         if kind == "identity":
             return self.nodes
         if kind == "translation":
-            return self.nodes + transform.TranslationPart().Coord()
+            return self.nodes + placement.offset
         if key in self.products:
-            return self.products[key] + transform.TranslationPart().Coord()
+            return self.products[key] + placement.offset
         import numpy as np
         from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
         if self.native_nodes is None:
             self.native_nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
         if key is None:
-            transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(transform))
+            transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(placement.transform))
             return np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)), dtype=float,
                                count=self.nodes.size).reshape(-1, 3)
         # Multiplying by the identity copies a transformation exactly, and a
         # null offset keeps its form.
-        product = transform.Multiplied(gp_Trsf())
+        product = placement.transform.Multiplied(gp_Trsf())
         product.SetTranslationPart(gp_Vec(-0.0, -0.0, -0.0))
         transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(product))
         product = self.products[key] = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)),
                                                    dtype=float, count=self.nodes.size).reshape(-1, 3)
         product.flags.writeable = False
-        return product + transform.TranslationPart().Coord()
+        return product + placement.offset
 
-    def unit_normals(self, transform, kind, key, reverse):
-        """Unit normals for a `_preview_placement`, outward on a reversed
-        face, or None where `_preview_face_normals` computes them for the face.
+    def unit_normals(self, placement, reverse):
+        """Unit normals for a `_PreviewPlacement`, outward on a reversed face,
+        or None where `_preview_face_normals` computes them for the face.
 
         gp_Dir.Transformed leaves directions unchanged for identity and
         translated placements and transforms them by a linear placement's
@@ -2484,6 +2490,7 @@ class _PreviewTriangulation:
         """
         if self.normals is None:
             return None
+        kind, key = placement.kind, placement.key
         plain = kind in ("identity", "translation")
         if not plain and (key is None or self.directions is None):
             return None
@@ -2491,7 +2498,7 @@ class _PreviewTriangulation:
         if oriented in self.turned:
             return self.turned[oriented]
         if reverse:
-            normals = self.unit_normals(transform, kind, key, False)
+            normals = self.unit_normals(placement, False)
             if normals is not None:
                 normals = -normals
                 normals.flags.writeable = False
@@ -2502,7 +2509,7 @@ class _PreviewTriangulation:
             from OCP.gp import gp_Dir
             normals = None
             try:
-                directions = map(gp_Dir.Transformed, self.directions, repeat(transform))
+                directions = map(gp_Dir.Transformed, self.directions, repeat(placement.transform))
                 normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
                                       count=self.normals.size).reshape(-1, 3)
             except Exception:
@@ -2639,7 +2646,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
         if code in placements and placements[code][0].IsEqual(location):
             placement = placements[code][1]
         else:
-            placement = _preview_placement(location)
+            placement = _PreviewPlacement(location)
             placements[code] = location, placement
         shared = fresh[poly] if poly in fresh else instances.get(poly)
         if shared is None or not shared.face.IsPartner(face):
@@ -2655,7 +2662,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
                 try:
                     BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
                     computed.add(poly)
-                    if placement[1] not in ("identity", "translation"):
+                    if placement.kind not in ("identity", "translation"):
                         shared.directions = list(map(poly.Normal, range(1, poly.NbNodes() + 1)))
                 except Exception:
                     pass  # The per-face reading recovers affected nodes.
@@ -2701,7 +2708,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
     points, normals = [], []
     for position, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
         try:
-            face_points = shared.points(poly, *placement)
+            face_points = shared.points(poly, placement)
             face_normals = _preview_face_normals(face, poly, location, shared, placement, reverse)
         except Exception:
             del read[position:]

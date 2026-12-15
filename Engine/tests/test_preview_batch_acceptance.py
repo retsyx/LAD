@@ -171,10 +171,10 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
             for offset in ((-0.0, -0.0, -0.0), (0.0, 7.5, -0.0), (-1e-300, 0.0, 3e15)):
                 trsf.SetTranslationPart(gp_Vec(*offset))
                 location = TopLoc_Location(trsf)
-                placement = worker._preview_placement(location)
-                kinds[placement[1]] += 1
+                placement = worker._PreviewPlacement(location)
+                kinds[placement.kind] += 1
                 expected = [list(poly.Node(index).Transformed(trsf).Coord()) for index in range(1, len(nodes) + 1)]
-                self.assertEqual(shared.points(poly, *placement).tobytes(), np.asarray(expected).tobytes())
+                self.assertEqual(shared.points(poly, placement).tobytes(), np.asarray(expected).tobytes())
             self.assertLessEqual(len(shared.products), 1)
         self.assertEqual(kinds["linear"], 3 * len(transforms))
 
