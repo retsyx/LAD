@@ -3257,8 +3257,12 @@ def _preview_mesh(shape, solids, tolerance):
         parameters.MeshAlgo = algorithm
         return BRepMesh_IncrementalMesh(target, parameters)
 
-    def candidate(group, mesher):
-        """Try the group's next attempt on its current native meshes."""
+    def candidate(group, mesher, prefetched=None):
+        """Try the group's next attempt on its current native meshes.
+
+        `prefetched` holds faces an acceptance pass over the mesher's
+        meshes already read.
+        """
         attempt = group["attempts"].pop(0)
         algorithm, angle, linear_deflection, refine_surface = attempt
         group.update(attempt=attempt, status=mesher.GetStatusFlags(), feature=None)
@@ -3270,6 +3274,9 @@ def _preview_mesh(shape, solids, tolerance):
                    for local_index, (face, edges) in enumerate(faces[solid_index])]
         meshes = {solid_index: [] for solid_index in group["solids"]}
         read, instances, ahead, batch = {}, {}, 0, 16
+        if prefetched:
+            read = prefetched
+            ahead = next((position for position, (key, _, _) in enumerate(entries) if key not in read), len(entries))
         try:
             # A face that failed an earlier attempt usually fails again, and its
             # audit alone proves the group fails. Check it before reading the
@@ -3349,9 +3356,13 @@ def _preview_mesh(shape, solids, tolerance):
 
     groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False}
               for solids_in_group in _preview_solid_groups(solids)]
-    # One assembly-wide pass gives the native mesher every face at once.
+    # One assembly-wide pass gives the native mesher every face at once, and
+    # one acceptance pass reads all their meshes: no face has failed yet.
     mesher = mesh(shape.wrapped, attempts[0])
-    pending = [group for group in groups if not candidate(group, mesher)]
+    prefetched = _preview_accept_faces([((solid_index, local_index), face, edges) for group in groups
+                                        for solid_index in group["solids"]
+                                        for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])
+    pending = [group for group in groups if not candidate(group, mesher, prefetched)]
     for group in pending:
         if not any(face.IsPartner(other) for other in mesher.delabella
                    for solid_index in group["solids"] for face, _ in faces[solid_index]):

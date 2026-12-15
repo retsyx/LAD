@@ -74,6 +74,18 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
             worker.make_preview(located_curved_parts())
         self.assertEqual(audited.call_count, 0, "Every instance's faces pass batch acceptance.")
 
+    def test_first_pass_accepts_every_group_in_one_pass(self):
+        shape = cq.Compound.makeCompound([cq.Solid.makeBox(2, 3, 4), cq.Solid.makeCylinder(2, 5, cq.Vector(9, 0, 0)),
+                                          cq.Solid.makeCone(3, 1, 4, cq.Vector(20, 0, 0))])
+        self.assertEqual(len(worker._preview_solid_groups(worker._shape_entities(shape, "Solid"))), 3)
+        accept = worker._preview_accept_faces
+        with mock.patch.object(worker, "_preview_accept_faces", side_effect=accept) as accepted:
+            batched = worker.make_preview(shape)
+        self.assertEqual(accepted.call_count, 1)
+        with mock.patch.object(worker, "_preview_accept_faces", return_value={}):
+            per_face = worker.make_preview(shape)
+        self.assertEqual(plain(batched), plain(per_face))
+
     def test_node_and_normal_reads_match_per_node_transforms(self):
         for build in (located_parts, located_curved_parts):
             with self.subTest(build.__name__):
