@@ -161,6 +161,28 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         self.assertGreater(projected.call_count, 1)
         self.assertEqual(constructed.call_count, 1)
 
+    def test_a_face_audited_again_reuses_its_projector_and_projections(self):
+        import OCP.GeomAPI
+        face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True, stretch=.004)
+        expected = self.audit_curved_triangle(face, poly, points, normals)
+        projector = worker._SurfaceProjector(face.wrapped)
+        real = OCP.GeomAPI.GeomAPI_ProjectPointOnSurf
+        with mock.patch('OCP.GeomAPI.GeomAPI_ProjectPointOnSurf', side_effect=real) as constructed, \
+                mock.patch.object(worker._SurfaceProjector, 'near_distance', return_value=math.inf):
+            first = worker._preview_retriangulate_face(face.wrapped, poly, points, normals, [[0, 1, 2]],
+                                                       lambda: {(0, 1), (0, 2), (1, 2)}, .01, projector=projector)
+            projected = dict(projector._projected)
+            self.assertTrue(projected)
+            # Any further projection would fail the audit's surface check.
+            projector._projector = mock.Mock(**{'Perform.side_effect': AssertionError('projected again')})
+            again = worker._preview_retriangulate_face(face.wrapped, poly, points, normals, [[0, 1, 2]],
+                                                       lambda: {(0, 1), (0, 2), (1, 2)}, .01, projector=projector)
+        self.assertEqual(first, expected)
+        self.assertEqual(again, expected)
+        self.assertEqual(constructed.call_count, 1)
+        self.assertEqual(projector._projected, projected)
+        projector._projector.Perform.assert_not_called()
+
     def test_wrinkle_within_precision_of_its_surface_points_needs_no_projection(self):
         for stretch in (0, .004):
             face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True, stretch=stretch)

@@ -1776,24 +1776,31 @@ class _SurfaceProjector:
     extrema sampling of the whole surface, which costs tens of milliseconds
     per point on a large B-spline. Init with the surface's natural bounds and
     default tolerance is the constructor's own configuration, so each
-    projection finds the same global minimum, up to rounding.
+    projection finds the same global minimum, up to rounding. A point is
+    projected once: a face audited again after a remesh often samples the
+    same point beside an unchanged trim.
     """
-    __slots__ = ("surface", "_projector")
+    __slots__ = ("surface", "_projector", "_projected")
 
     def __init__(self, face):
         from OCP.BRep import BRep_Tool
-        self.surface, self._projector = BRep_Tool.Surface_s(face), None
+        self.surface, self._projector, self._projected = BRep_Tool.Surface_s(face), None, {}
 
     def lower_distance(self, point):
         """The global minimum distance to the surface, or None without a projection."""
         from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
         from OCP.gp import gp_Pnt
+        coordinates = tuple(float(value) for value in point)
+        if coordinates in self._projected:
+            return self._projected[coordinates]
         if self._projector is None:
             projector = GeomAPI_ProjectPointOnSurf()
             projector.Init(self.surface, *self.surface.Bounds())
             self._projector = projector
-        self._projector.Perform(gp_Pnt(*(float(value) for value in point)))
-        return self._projector.LowerDistance() if self._projector.NbPoints() else None
+        self._projector.Perform(gp_Pnt(*coordinates))
+        distance = self._projector.LowerDistance() if self._projector.NbPoints() else None
+        self._projected[coordinates] = distance
+        return distance
 
     def near_distance(self, point, parameters, steps=4, limit=None):
         """The distance to the nearest surface point that a few Gauss-Newton
@@ -2095,14 +2102,15 @@ def _preview_cell_orientation(xyz, exact, cells, edges=None):
 
 
 def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary, tolerance, uv_nodes=None,
-                                native_uv=None):
+                                native_uv=None, projector=None):
     """Improve folded native cells without moving or adding mesh nodes.
 
     A sheared surface chart can give Delaunay-in-UV a physically long diagonal.
     Re-triangulate only convex UV quads across shared interior edges. Every
     change preserves their oriented UV coverage and native trim polygons,
     shortens the physical diagonal, and improves the worst surface orientation.
-    `native_uv` holds the triangulation's own UV nodes where already read.
+    `native_uv` holds the triangulation's own UV nodes where already read;
+    `projector` may be the face's `_SurfaceProjector` from earlier audits.
     """
     import numpy as np
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -2121,7 +2129,6 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
             return native_uv
         return np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
     surface = None
-    projector = None
     orientation_cache = {}
 
     def raw_audit(cells):
@@ -2140,7 +2147,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
             if uv is None:
                 uv = read_uv()
             if surface is None:
-                surface, projector = BRepGProp_Face(face), _SurfaceProjector(face)
+                surface, projector = BRepGProp_Face(face), projector or _SurfaceProjector(face)
             # Per-cell arithmetic for every suspect at once; the native
             # surface queries below keep their order.
             suspect_cells = cells[suspects]
@@ -2547,12 +2554,13 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
 
 
 def _preview_face_triangles(face, poly, location, points, normals, edges, tolerance, refine_surface=False,
-                            native=None, uv=None):
+                            native=None, uv=None, projector=None):
     """Audit native coverage and complete small gaps at curved trim corners.
 
     Returns the face's points, normals and triangles as arrays; surface
     refinement can add nodes. `native` and `uv` hold the triangulation's
-    own 0-based outward triangles and UV nodes where already read.
+    own 0-based outward triangles and UV nodes where already read, and
+    `projector` the face's `_SurfaceProjector` from earlier audits.
     """
     import numpy as np
     from OCP.Poly import Poly_Triangle
@@ -2576,7 +2584,7 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
         xyz, exact = np.asarray(points), np.asarray(normals)
     else:
         triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance,
-                                                native_uv=uv)
+                                                native_uv=uv, projector=projector)
     cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     if len(xyz) == 3 and len(cells) == 1:
         return xyz, exact, cells  # Common faceted imports need no boundary graph.
@@ -4648,6 +4656,14 @@ def _preview_mesh(shape, solids, tolerance):
     attempts += [(delabella, 0.20, tolerance * factor, False) for factor in (0.25, 0.125)]
     result = [None] * len(solids)
     accepted = [0, 0]  # Nodes and triangles of solids whose meshes passed.
+    # A face's surface projector, shared by its audits across attempts.
+    projectors = {}
+
+    def projector(key):
+        if key not in projectors:
+            solid_index, local_index = key
+            projectors[key] = _SurfaceProjector(faces[solid_index][local_index][0])
+        return projectors[key]
 
     def mesh(target, attempt):
         algorithm, angle, linear_deflection, refine_surface = attempt
@@ -4708,7 +4724,8 @@ def _preview_mesh(shape, solids, tolerance):
                 points = _preview_face_points(poly, location)
                 normals = _preview_face_normals(face, poly, location)
                 checked[solid_index, local_index] = _PreviewFace(face, edges, poly, location, *_preview_face_triangles(
-                    face, poly, location, points, normals, edges, linear_deflection))
+                    face, poly, location, points, normals, edges, linear_deflection,
+                    projector=projector((solid_index, local_index))))
             if probe:
                 group["attempts"].insert(0, attempt)
                 return True
@@ -4746,7 +4763,7 @@ def _preview_mesh(shape, solids, tolerance):
                 if known.triangles is None:
                     known.points, known.normals, known.triangles = _preview_face_triangles(
                         face, poly, known.location, known.points, known.normals, edges, linear_deflection,
-                        refine_surface, known.native, known.uv)
+                        refine_surface, known.native, known.uv, projector((solid_index, local_index)))
                 total_nodes += len(known.points)
                 total_triangles += len(known.triangles)
                 if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
