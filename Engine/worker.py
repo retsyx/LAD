@@ -2461,7 +2461,7 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
     if len(xyz) == 3 and len(cells) == 1:
         return xyz, exact, cells  # Common faceted imports need no boundary graph.
     trims = _PreviewTrims()
-    trims.read(edges, poly, location)
+    trims.read(face, edges, poly, location)
     native_pairs, seam_pairs = trims.pairs(np.zeros(1, dtype=np.int64))
     if not _preview_coverage_defects(xyz, cells, np.array([0, len(xyz)]), native_pairs, seam_pairs)[0]:
         return xyz, exact, cells
@@ -2491,16 +2491,20 @@ class _PreviewTrims:
     def __init__(self):
         self.nodes, self.lengths, self.seams, self.faces, self.edges = [], [], [], [], []
 
-    def read(self, edges, poly, location, face=0):
-        """Append one face's polygons, recording `face` as their owner.
+    def read(self, face, edges, poly, location, owner=0):
+        """Append the polygons of `face`'s `edges` on its triangulation `poly`
+        at `location`, recording `owner` as their face.
 
-        A polygon's nodes are numbered from 1 to its NbNodes.
+        A polygon's nodes are numbered from 1 to its NbNodes. BRep_Tool finds
+        an edge closed on a face where it is closed on the face's surface or
+        on the face's own triangulation, so that cheaper test spares most
+        edges the triangulation's.
         """
         closed, polygon_on, cast = _preview_trim_natives()
         nodes, lengths, seams, owned = self.nodes, self.lengths, self.seams, self.edges
         first = len(lengths)
         for edge in edges:
-            seam = closed(edge, poly, location)
+            seam = closed(edge, face) and closed(edge, poly, location)
             polygon = polygon_on(edge, poly, location)
             if polygon is None:
                 owned.append(-1)
@@ -2517,7 +2521,7 @@ class _PreviewTrims:
                     nodes.extend(map(polygon.Node, range(1, count + 1)))
                     lengths.append(count)
                     seams.append(seam)
-        self.faces.extend(repeat(face, len(lengths) - first))
+        self.faces.extend(repeat(owner, len(lengths) - first))
 
     def mark(self):
         return len(self.nodes), len(self.lengths), len(self.edges)
@@ -2534,15 +2538,15 @@ class _PreviewTrims:
         return (self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:],
                 [own - polygons if own >= 0 else -1 for own in self.edges[edges:]])
 
-    def add(self, polygons, face):
-        """Append polygons from `since` again, for `face`."""
+    def add(self, polygons, owner):
+        """Append polygons from `since` again, for face `owner`."""
         nodes, lengths, seams, edges = polygons
         base = len(self.lengths)
         self.edges.extend([own + base if own >= 0 else -1 for own in edges])
         self.nodes.extend(nodes)
         self.lengths.extend(lengths)
         self.seams.extend(seams)
-        self.faces.extend([face] * len(lengths))
+        self.faces.extend([owner] * len(lengths))
 
     def pairs(self, offsets):
         """Consecutive polygon nodes in combined node numbers, where each
@@ -3032,7 +3036,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
             if reverse in shared.polygons:
                 trims.add(shared.polygons[reverse], len(read))
             else:
-                trims.read(edges, poly, location, len(read))
+                trims.read(face, edges, poly, location, len(read))
                 shared.polygons[reverse] = trims.since(mark)
         except Exception:
             trims.truncate(mark)
