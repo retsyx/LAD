@@ -1620,10 +1620,10 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
         eligible = eligible[np.argsort(-old_squared[eligible], kind="stable")]
         # Match the sequential pass's non-overlapping owners, and prohibit two
         # independent flips from introducing the same new diagonal together.
-        touched = np.zeros(len(indices), dtype=bool)
+        touched = bytearray(len(indices))
         diagonals, chosen = set(), []
-        for index in eligible:
-            left, right, diagonal = int(first[index]), int(second[index]), int(proposed_keys[index])
+        for index, left, right, diagonal in zip(eligible.tolist(), first[eligible].tolist(),
+                                                second[eligible].tolist(), proposed_keys[eligible].tolist()):
             if touched[left] or touched[right] or diagonal in diagonals:
                 continue
             touched[left] = touched[right] = True
@@ -2153,21 +2153,23 @@ class _PreviewTrims:
         """Append one face's polygons, recording `face` as their owner."""
         from OCP.BRep import BRep_Tool
         from OCP.TopoDS import TopoDS
+        closed, polygon_on = BRep_Tool.IsClosed_s, BRep_Tool.PolygonOnTriangulation_s
+        nodes, lengths, seams, faces = self.nodes, self.lengths, self.seams, self.faces
         for edge in edges:
-            seam = BRep_Tool.IsClosed_s(edge, poly, location)
+            seam = closed(edge, poly, location)
             own = -1
             for side, wrapped in enumerate((edge, TopoDS.Edge(edge.Reversed())) if seam else (edge,)):
-                polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
+                polygon = polygon_on(wrapped, poly, location)
                 if polygon is None:
                     continue
                 if not side:
-                    own = len(self.lengths)
-                nodes = polygon.Nodes()
-                lower, upper = nodes.Lower(), nodes.Upper()
-                self.nodes.extend(map(nodes.Value, range(lower, upper + 1)))
-                self.lengths.append(upper - lower + 1)
-                self.seams.append(seam)
-                self.faces.append(face)
+                    own = len(lengths)
+                numbers = polygon.Nodes()
+                lower, upper = numbers.Lower(), numbers.Upper()
+                nodes.extend(map(numbers.Value, range(lower, upper + 1)))
+                lengths.append(upper - lower + 1)
+                seams.append(seam)
+                faces.append(face)
             self.edges.append(own)
 
     def mark(self):
@@ -2493,17 +2495,28 @@ def _preview_accept_faces(entries, accepted, instances=None):
     if not read:
         return {}
     try:
-        arrays = _preview_read_triangulations(list(fresh))
+        arrays = _preview_read_triangulations(list(fresh)) if fresh else []
     except Exception:
         return {}
-    for (poly, shared), (nodes, uv, cells, stored) in zip(fresh.items(), arrays):
-        shared.nodes, shared.uv, shared.cells[False] = nodes, uv, cells.astype(np.int64) - 1
-        shared.cells[False].flags.writeable = False
-        if poly in computed and stored is not None:
-            unit = _preview_unit_normals(stored)
-            if np.isfinite(unit).all():
-                unit.flags.writeable = False
-                shared.normals = unit
+    # Convert every new triangulation's triangles and normals at once.
+    if arrays:
+        native = np.concatenate([item[2] for item in arrays]).astype(np.int64) - 1
+        native.flags.writeable = False
+        first = 0
+        for shared, (nodes, uv, triangles, _) in zip(fresh.values(), arrays):
+            shared.nodes, shared.uv, shared.cells[False] = nodes, uv, native[first:first + len(triangles)]
+            first += len(triangles)
+    normalised = [(shared, stored) for (poly, shared), (*_, stored) in zip(fresh.items(), arrays)
+                  if poly in computed and stored is not None]
+    if normalised:
+        unit = _preview_unit_normals(np.concatenate([stored for _, stored in normalised]))
+        unit.flags.writeable = False
+        ends = np.cumsum([len(stored) for _, stored in normalised])
+        starts = np.concatenate(([0], ends[:-1]))
+        finite = np.logical_and.reduceat(np.isfinite(unit).all(axis=1), starts)
+        for (shared, _), start, end, whole in zip(normalised, starts.tolist(), ends.tolist(), finite.tolist()):
+            if whole:
+                shared.normals = unit[start:end]
     instances.update(fresh)
     points, normals = [], []
     for position, (key, face, edges, poly, location, transform, reverse, shared, mark) in enumerate(read):
@@ -3019,14 +3032,16 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         if surface is None:
             surface = BRepGProp_Face(face)
         values = []
+        sample, append = surface.Normal, values.append
+        position, direction, magnitude = point.Coord, normal.Coord, normal.Magnitude
         for u, v in parameters.tolist():
             try:
-                surface.Normal(u, v, point, normal)
+                sample(u, v, point, normal)
             except Exception:
-                values.append((math.nan,) * 7)  # A singular or unavailable sample cannot justify a split.
+                append((math.nan,) * 7)  # A singular or unavailable sample cannot justify a split.
                 continue
-            values.append((*point.Coord(), *normal.Coord(), normal.Magnitude()))
-        values = np.asarray(values).reshape(-1, 7)
+            append((*position(), *direction(), magnitude()))
+        values = np.fromiter(chain.from_iterable(values), dtype=float, count=7 * len(values)).reshape(-1, 7)
         length = values[:, 6:]
         defined = ((length > 1e-12) & np.isfinite(length))[:, 0]
         result = np.full((len(values), 6), math.nan)
@@ -3287,6 +3302,7 @@ def make_preview(shape, preview_stats=None):
     mesh = _preview_mesh(shape, solids, tolerance)
     _refine_preview_shading(mesh, tolerance)
     describe_face, describe_edge, _ = _topology_describers()
+    closed = BRep_Tool.IsClosed_s
     # Keep an explicit triangle-to-solid mapping for native part picking. A
     # fused body is one selectable solid; a disconnected union/pattern has
     # multiple selectable solids. Tessellating each solid retains CadQuery's
@@ -3313,7 +3329,7 @@ def make_preview(shape, preview_stats=None):
         TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
         seams, polylines = [None] * (edge_map.Extent() + 1), [None] * (edge_map.Extent() + 1)
         solid_edges.append((edge_map, seams, polylines))
-        seam_candidates = []
+        seam_candidates, find_index = [], edge_map.FindIndex
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, chunk in enumerate(mesh[solid_index]):
@@ -3337,10 +3353,10 @@ def make_preview(shape, preview_stats=None):
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
             for position, edge in enumerate(chunk.edges):
-                index = edge_map.FindIndex(edge)
+                index = find_index(edge)
                 seam = seams[index]
                 if seam is None:
-                    seam = seams[index] = BRep_Tool.IsClosed_s(edge, face)
+                    seam = seams[index] = closed(edge, face)
                     if seam:
                         seam_candidates.append(index)
                 elif seam:
@@ -3356,7 +3372,7 @@ def make_preview(shape, preview_stats=None):
                 # The polygon's nodes are the face's own points.
                 line = chunk.points[nodes]
                 points = line.tolist()
-                if BRep_Tool.IsClosed_s(edge) and points[-1] != points[0]:
+                if closed(edge) and points[-1] != points[0]:
                     points.append(points[0].copy())
                     line = np.concatenate((line, line[:1]))
                 mesh_edge_segments += len(points) - 1
