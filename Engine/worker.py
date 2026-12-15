@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from contextvars import ContextVar
 from contextlib import contextmanager
+from functools import cache
 import hashlib
 from itertools import accumulate, chain, repeat
 import json
@@ -17,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import time
 
@@ -1272,7 +1274,7 @@ def _preview_face_points(poly, location):
     return xyz
 
 
-def _preview_face_normals(face, poly, location, triangulation=None):
+def _preview_face_normals(face, poly, location, triangulation=None, placement=None):
     """Return outward lighting normals from the exact face, not mesh facets.
 
     OpenCascade computes these in C++ from the triangulation's UV nodes and
@@ -1280,31 +1282,21 @@ def _preview_face_normals(face, poly, location, triangulation=None):
     Its result is unoriented and local to the triangulation. Keep the native
     face boundaries so a sharp edge never averages its two surface normals.
     A `_PreviewTriangulation` holding the normals computed for this native
-    face or a located instance of it spares computing them again.
+    face or a located instance of it spares computing them again; `placement`
+    is the location's `_preview_placement`.
     """
     import numpy as np
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.gp import gp_Dir, gp_TrsfForm
-    transform = location.Transformation()
     reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-    # gp_Dir.Transformed leaves directions unchanged for these placements.
-    plain = transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
-    if triangulation is not None and triangulation.normals is not None:
-        normals = None
-        if plain:
-            normals = triangulation.normals
-        elif triangulation.directions is not None:
-            try:
-                directions = map(gp_Dir.Transformed, triangulation.directions, repeat(transform))
-                normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
-                                      count=triangulation.normals.size).reshape(-1, 3)
-            except Exception:
-                pass
-            if normals is not None and not np.isfinite(normals).all():
-                normals = None
+    if triangulation is not None:
+        normals = triangulation.unit_normals(*placement)
         if normals is not None:
             return -normals if reverse else normals
+    transform = location.Transformation()
+    # gp_Dir.Transformed leaves directions unchanged for these placements.
+    plain = transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
     # Imported/caller-supplied triangulations can already contain averaged
     # normals. ComputeNormals otherwise retains them without consulting UVs.
     poly.RemoveNormals()
@@ -2311,35 +2303,124 @@ def _preview_unit_normals(stored):
         return np.stack((x, y, z), axis=1) / np.sqrt(x * x + y * y + z * z)[:, None]
 
 
+@cache
+def _preview_form_kinds():
+    """How gp_Pnt and gp_Dir transform under each gp_TrsfForm value.
+
+    Identity placements change nothing, and translations only move points.
+    Rotations, mirrors in an axis or plane and their compounds multiply by
+    the matrix and scale factor, then add the offset to points. Scaling and
+    point mirrors take other native paths.
+    """
+    from OCP.gp import gp_TrsfForm
+    kinds = {form.value: "native" for form in gp_TrsfForm.__members__.values()}
+    kinds[gp_TrsfForm.gp_Identity.value], kinds[gp_TrsfForm.gp_Translation.value] = "identity", "translation"
+    for form in (gp_TrsfForm.gp_Rotation, gp_TrsfForm.gp_Ax1Mirror, gp_TrsfForm.gp_Ax2Mirror,
+                 gp_TrsfForm.gp_CompoundTrsf, gp_TrsfForm.gp_Other):
+        kinds[form.value] = "linear"
+    return kinds
+
+
+def _preview_placement(location):
+    """A face location's transformation, its `_preview_form_kinds` kind and,
+    for a linear placement, its matrix and scale factor as bytes, else None.
+
+    Linear placements of one triangulation with equal keys transform its
+    nodes and normals alike, apart from the offset.
+    """
+    transform = location.Transformation()
+    kind = _preview_form_kinds()[transform.Form().value]
+    if kind != "linear":
+        return transform, kind, None
+    matrix = transform.HVectorialPart()
+    values = map(matrix.Value, (1, 1, 1, 2, 2, 2, 3, 3, 3), (1, 2, 3, 1, 2, 3, 1, 2, 3))
+    return transform, kind, struct.pack("<10d", *values, transform.ScaleFactor())
+
+
 class _PreviewTriangulation:
     """A triangulation's arrays, read once for the located instances of `face`.
 
     `cells` holds its 0-based triangles by whether the face is reversed.
     `normals` holds its finite unit normals as computed for `face`, if
     computed, and `directions` their native gp_Dir, if read for a placement
-    that transforms them. Instances share these arrays, so none is writable.
+    that transforms them. `products` and `turned` hold, by linear placement
+    key, the nodes without offset and the normals such placements give.
+    Instances share these arrays, so none is writable.
     """
-    __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "native_nodes", "polygons")
+    __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "native_nodes", "polygons",
+                 "products", "turned")
 
     def __init__(self, face):
         self.face, self.nodes, self.uv, self.cells = face, None, None, {}
         self.normals, self.directions, self.native_nodes, self.polygons = None, None, None, {}
+        self.products, self.turned = {}, {}
 
-    def points(self, poly, transform):
-        """Nodes in design coordinates. As in `_preview_face_points`, identity
-        and translated placements skip the native transform per node."""
+    def points(self, poly, transform, kind, key):
+        """Nodes in design coordinates for a `_preview_placement`.
+
+        As in `_preview_face_points`, identity and translated placements skip
+        the native transform per node. A linear placement's product of matrix,
+        scale factor and node is computed natively once per key, with an
+        offset of negative zeros, which leaves every sum exact; adding each
+        placement's offset in NumPy then rounds as the native addition does.
+        """
         import numpy as np
-        from OCP.gp import gp_Pnt, gp_TrsfForm
-        form = transform.Form()
-        if form == gp_TrsfForm.gp_Identity:
+        from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
+        if kind == "identity":
             return self.nodes
-        if form == gp_TrsfForm.gp_Translation:
+        if kind == "translation":
             return self.nodes + transform.TranslationPart().Coord()
+        if key in self.products:
+            return self.products[key] + transform.TranslationPart().Coord()
         if self.native_nodes is None:
             self.native_nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
-        transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(transform))
-        return np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)), dtype=float,
-                           count=self.nodes.size).reshape(-1, 3)
+        if key is None:
+            transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(transform))
+            return np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)), dtype=float,
+                               count=self.nodes.size).reshape(-1, 3)
+        # Multiplying by the identity copies a transformation exactly, and a
+        # null offset keeps its form.
+        product = transform.Multiplied(gp_Trsf())
+        product.SetTranslationPart(gp_Vec(-0.0, -0.0, -0.0))
+        transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(product))
+        product = self.products[key] = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)),
+                                                   dtype=float, count=self.nodes.size).reshape(-1, 3)
+        product.flags.writeable = False
+        return product + transform.TranslationPart().Coord()
+
+    def unit_normals(self, transform, kind, key):
+        """Unit normals for a `_preview_placement`, unoriented, or None where
+        `_preview_face_normals` computes them for the face itself.
+
+        gp_Dir.Transformed leaves directions unchanged for identity and
+        translated placements and transforms them by a linear placement's
+        matrix and scale factor alone, so each key's are transformed once.
+        """
+        import numpy as np
+        from OCP.gp import gp_Dir
+        if self.normals is None:
+            return None
+        if kind in ("identity", "translation"):
+            return self.normals
+        if self.directions is None:
+            return None
+        if key in self.turned:
+            return self.turned[key]
+        normals = None
+        try:
+            directions = map(gp_Dir.Transformed, self.directions, repeat(transform))
+            normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
+                                  count=self.normals.size).reshape(-1, 3)
+        except Exception:
+            pass
+        if normals is not None:
+            if np.isfinite(normals).all():
+                normals.flags.writeable = False
+            else:
+                normals = None
+        if key is not None:
+            self.turned[key] = normals
+        return normals
 
     def triangles(self, reverse):
         """0-based triangles, outward on a reversed face."""
@@ -2444,9 +2525,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.TopLoc import TopLoc_Location
-    from OCP.gp import gp_TrsfForm
     node_total, cell_total = accepted
-    plain = (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
     # Located instances of a face share its triangulation, so its arrays and
     # trim polygons are read once. Its edges' polygons are found relative to
     # the face's own location.
@@ -2460,7 +2539,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
         node_total, cell_total = node_total + poly.NbNodes(), cell_total + poly.NbTriangles()
         if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
-        transform = location.Transformation()
+        placement = _preview_placement(location)
         shared = fresh[poly] if poly in fresh else instances.get(poly)
         if shared is None or not shared.face.IsPartner(face):
             if poly in fresh:
@@ -2475,7 +2554,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
                 try:
                     BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
                     computed.add(poly)
-                    if transform.Form() not in plain:
+                    if placement[1] not in ("identity", "translation"):
                         shared.directions = list(map(poly.Normal, range(1, poly.NbNodes() + 1)))
                 except Exception:
                     pass  # The per-face reading recovers affected nodes.
@@ -2491,7 +2570,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
         except Exception:
             trims.truncate(mark)
             break
-        read.append((key, face, edges, poly, location, transform, reverse, shared, mark))
+        read.append((key, face, edges, poly, location, placement, reverse, shared, mark))
     if not read:
         return {}
     try:
@@ -2519,10 +2598,10 @@ def _preview_accept_faces(entries, accepted, instances=None):
                 shared.normals = unit[start:end]
     instances.update(fresh)
     points, normals = [], []
-    for position, (key, face, edges, poly, location, transform, reverse, shared, mark) in enumerate(read):
+    for position, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
         try:
-            face_points = shared.points(poly, transform)
-            face_normals = _preview_face_normals(face, poly, location, shared)
+            face_points = shared.points(poly, *placement)
+            face_normals = _preview_face_normals(face, poly, location, shared, placement)
         except Exception:
             del read[position:]
             trims.truncate(mark)
@@ -2550,7 +2629,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
     starts = [0, *accumulate(trims.lengths)]
     polygons = [None if own < 0 else trim_nodes[starts[own]:starts[own + 1]] for own in trims.edges]
     result, first = {}, 0
-    for index, (key, face, edges, poly, location, transform, reverse, shared, mark) in enumerate(read):
+    for index, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
         result[key] = _PreviewFace(face, edges, poly, location, points[index], normals[index],
                                    triangles[index] if healthy[index] else None, shared.uv,
                                    polygons[first:first + len(edges)])

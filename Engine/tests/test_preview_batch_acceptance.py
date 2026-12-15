@@ -13,7 +13,7 @@ from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.Poly import Poly_Triangle, Poly_Triangulation
 from OCP.TopLoc import TopLoc_Location
-from OCP.gp import gp_Dir, gp_Pnt
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
@@ -108,6 +108,66 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                                                                for index in range(nodes.Lower(), nodes.Upper() + 1)]
                         actual = read.polygon(position)
                         self.assertEqual(None if actual is None else actual.tolist(), expected)
+
+    def test_linear_placements_share_products_bit_for_bit(self):
+        # Rotations that differ only by offset, including negative zero
+        # offsets, share one native product of matrix and node.
+        cylinder = cq.Solid.makeCylinder(2, 5).wrapped
+        placements = []
+        for angle in (35, 120):
+            for offset in ((9, 0, 0), (-0.0, 4, -0.0), (0.0, -0.0, 0.0), (-3e-9, 1e12, -0.0)):
+                trsf = gp_Trsf()
+                trsf.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(1, 1, 0)), math.radians(angle))
+                trsf.SetTranslationPart(gp_Vec(*offset))
+                placements.append(trsf)
+        shape = cq.Compound.makeCompound([cq.Shape.cast(cylinder.Moved(TopLoc_Location(trsf)))
+                                          for trsf in placements])
+        BRepMesh_IncrementalMesh(shape.wrapped, 0.05, False, 0.3, True)
+        entries = [(key, face.wrapped, [edge.wrapped for edge in worker._shape_entities(face, "Edge")])
+                   for key, face in enumerate(worker._shape_entities(shape, "Face"))]
+        instances = {}
+        accepted = worker._preview_accept_faces(entries, [0, 0], instances)
+        self.assertEqual(len(accepted), len(entries))
+        for key, face, edges in entries:
+            read = accepted[key]
+            self.assertEqual(read.points.tobytes(), worker._preview_face_points(read.poly, read.location).tobytes())
+            self.assertEqual(read.normals.tobytes(),
+                             worker._preview_face_normals(face, read.poly, read.location).tobytes())
+        for shared in instances.values():
+            self.assertEqual(len(shared.products), 2, "Each rotation's product is computed once.")
+            self.assertEqual(len(shared.turned), 2)
+
+    def test_linear_products_match_per_node_transforms_for_every_linear_form(self):
+        rng = np.random.default_rng(11)
+        nodes = rng.normal(scale=40, size=(200, 3))
+        nodes[:20], nodes[20:40] = 0.0, -0.0
+        nodes.flags.writeable = False
+        poly = Poly_Triangulation(len(nodes), 0, False)
+        for index, point in enumerate(nodes.tolist(), 1):
+            poly.SetNode(index, gp_Pnt(*point))
+        axis = gp_Ax1(gp_Pnt(1, -2, 3), gp_Dir(0.3, -0.5, 0.8))
+        scale = gp_Trsf()
+        scale.SetScale(gp_Pnt(2, 0, 1), -1.5)
+        transforms = []
+        for build in (lambda trsf: trsf.SetRotation(axis, 0.7), lambda trsf: trsf.SetMirror(axis),
+                      lambda trsf: trsf.SetMirror(gp_Ax2(gp_Pnt(1, 1, 1), gp_Dir(1, 2, 3))),
+                      lambda trsf: trsf.SetTransformation(gp_Ax3(gp_Pnt(4, 5, 6), gp_Dir(0, 1, 1)))):
+            trsf = gp_Trsf()
+            build(trsf)
+            transforms += [trsf, scale.Multiplied(trsf)]
+        kinds = Counter()
+        for trsf in transforms:
+            shared = worker._PreviewTriangulation(None)
+            shared.nodes = nodes
+            for offset in ((-0.0, -0.0, -0.0), (0.0, 7.5, -0.0), (-1e-300, 0.0, 3e15)):
+                trsf.SetTranslationPart(gp_Vec(*offset))
+                location = TopLoc_Location(trsf)
+                placement = worker._preview_placement(location)
+                kinds[placement[1]] += 1
+                expected = [list(poly.Node(index).Transformed(trsf).Coord()) for index in range(1, len(nodes) + 1)]
+                self.assertEqual(shared.points(poly, *placement).tobytes(), np.asarray(expected).tobytes())
+            self.assertLessEqual(len(shared.products), 1)
+        self.assertEqual(kinds["linear"], 3 * len(transforms))
 
     def test_bulk_triangulation_reads_match_native_reads(self):
         shape = curved_parts()
