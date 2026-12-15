@@ -214,7 +214,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
-    def test_only_large_densely_trimmed_surfaces_of_revolution_count_as_slow_for_watson(self):
+    def test_only_large_densely_trimmed_surfaces_of_revolution_and_holed_planes_count_as_slow_for_watson(self):
         def holed(solid, holes, radius, direction):
             for index in range(holes):
                 angle = 2 * math.pi * index / holes
@@ -236,8 +236,16 @@ class PreviewMeshRetryTests(unittest.TestCase):
         wave = cq.Edge.makeSpline([cq.Vector(x, 20 * math.sin(x / 8), 0) for x in range(0, 161, 4)])
         prism = cq.Solid.extrudeLinear(cq.Wire.assembleEdges([wave, cq.Edge.makeLine(wave.endPoint(), wave.startPoint())]),
                                        [], cq.Vector(0, 0, 60))
+        panel = cq.Face.makeFromWires(
+            cq.Wire.makePolygon([(-120, -120, 0), (120, -120, 0), (120, 120, 0), (-120, 120, 0)], close=True),
+            [cq.Wire.makeCircle(4, cq.Vector(x, y, 0), cq.Vector(0, 0, 1))
+             for x in range(-100, 101, 20) for y in range(-100, 101, 20)])
+        outline = cq.Face.makeFromWires(cq.Wire.makePolygon(
+            [(200 * math.cos(step * math.pi / 2000), 200 * math.sin(step * math.pi / 2000), 0) for step in range(4000)],
+            close=True))
         shape = cq.Compound.makeCompound([band, trimmed_sphere().translate((150, 0, 0)), tube, plate,
-                                          spline.translate((-300, 0, 0)), prism.translate((-300, 200, 0))])
+                                          spline.translate((-300, 0, 0)), prism.translate((-300, 200, 0)),
+                                          panel.translate((0, 0, 500)), outline.translate((0, 0, 1000))])
         deflection = 0.05
         context = IMeshTools_Context()
         context.SetModelBuilder(BRepMesh.BRepMesh_ModelBuilder())
@@ -258,8 +266,14 @@ class PreviewMeshRetryTests(unittest.TestCase):
                                  GeomAbs_SurfaceType.GeomAbs_SurfaceOfExtrusion},
                          "Every excluded kind of face must be large and densely trimmed.")
         slow = worker._preview_watson_slow(faces, deflection)
-        self.assertEqual(len(slow), 1)
-        self.assertEqual(kinds[slow[0]], GeomAbs_SurfaceType.GeomAbs_Sphere)
+        planes = [index for index, (kind, count) in enumerate(zip(kinds, nodes))
+                  if kind == GeomAbs_SurfaceType.GeomAbs_Plane and count >= 400]
+        holed = [index for index in planes if faces[index].WiresNb() > 1]
+        self.assertEqual((len(planes), len(holed), [index for index in planes if nodes[index] >= 4000 and index in holed]),
+                         (4, 3, [slow[1]]), "The plate's dense faces have a few holes, the panel's many, the outline's none.")
+        self.assertEqual([kinds[index] for index in slow],
+                         [GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Plane])
+        self.assertEqual(sum(nodes[index] >= 4000 for index in planes), 2)
         self.assertGreaterEqual(nodes[slow[0]], 400)
         self.assertEqual(sum(kind == GeomAbs_SurfaceType.GeomAbs_Sphere for kind in kinds), 2,
                          "The small trimmed sphere is not Watson-slow.")

@@ -3509,13 +3509,23 @@ def _preview_watson_slow(faces, deflection):
     Watson triangulates a face's trim nodes alone and then inserts its
     interior nodes one at a time, recovering the trims as it goes. On a large
     sphere zone with dense trims that took 1.5 s, where Delabella, which
-    triangulates all of a face's nodes at once, took 5 ms. Only spheres, tori
-    and other surfaces of revolution qualify: their grid cells are symmetric,
-    so Delabella's choices among tied diagonals shade like Watson's. On a
-    twisted spline those choices steer surface refinement to other cells and
-    left some visibly worse. Small trimmed spheres and tori fold more often
-    under Delabella, so a face must span 600 tolerances in both chart
-    directions within at least 400 trim nodes.
+    triangulates all of a face's nodes at once, took 5 ms. Of curved faces,
+    only spheres, tori and other surfaces of revolution qualify: their grid
+    cells are symmetric, so Delabella's choices among tied diagonals shade
+    like Watson's. On a twisted spline those choices steer surface
+    refinement to other cells and left some visibly worse. Small trimmed
+    spheres and tori fold more often under Delabella, so a face must span
+    600 tolerances in both chart directions within at least 400 trim nodes.
+
+    Planes take no interior nodes and are flat, so any triangulation of
+    their trims shades alike. Watson's time on them grows faster than their
+    trim nodes: about 10 ms for 1000 nodes, 28 ms for 2200 and 270 ms for
+    each of a couch's two panels of 8544 nodes around 101 holes, which
+    Delabella meshed in 20 ms. Delabella's pass follows Watson's, though, and
+    a small annulus took it 13 ms against Watson's 2, so only planes of at
+    least 4000 trim nodes qualify. Only planes with holes are counted: every
+    dense plane of 24 user designs has holes, and counting the trim nodes of
+    every plane cost more than it saved.
     """
     from OCP.BRepTools import BRepTools
     from OCP.GeomAbs import GeomAbs_SurfaceType
@@ -3531,13 +3541,21 @@ def _preview_watson_slow(faces, deflection):
                    for points in ([surface.Value(u, v) for u, v in line] for line in lines)) / len(lines)
 
     slow = []
+    plane = GeomAbs_SurfaceType.GeomAbs_Plane
     for index, face in enumerate(faces):
         surface = face.GetSurface()
-        if surface.GetType() not in kinds or face.IsSet(IMeshData_Reused) or face.IsSet(IMeshData_Failure):
+        kind = surface.GetType()
+        if ((kind not in kinds and (kind != plane or face.WiresNb() < 2))
+                or face.IsSet(IMeshData_Reused) or face.IsSet(IMeshData_Failure)):
             continue
         wires = list(map(face.GetWire, range(face.WiresNb())))
-        if sum(wire.GetEdge(edge).GetCurve().ParametersNb() - 1
-               for wire in wires for edge in range(wire.EdgesNb())) < 400:
+        nodes = sum(wire.GetEdge(edge).GetCurve().ParametersNb() - 1
+                    for wire in wires for edge in range(wire.EdgesNb()))
+        if kind == plane:
+            if nodes >= 4000:
+                slow.append(index)
+            continue
+        if nodes < 400:
             continue
         u0, u1, v0, v1 = BRepTools.UVBounds_s(face.GetFace())
         if min(extent(surface, [[(u0 + (u1 - u0) * step, v) for step in steps] for v in (v0, (v0 + v1) / 2, v1)]),
