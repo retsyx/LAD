@@ -164,10 +164,14 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
             trsf = gp_Trsf()
             build(trsf)
             transforms += [trsf, scale.Multiplied(trsf)]
+        # Unit normals as gp_Dir builds them from stored single-precision vectors.
+        stored = rng.normal(size=(200, 3)).astype(np.float32)
+        directions = worker._preview_unit_normals(stored)
+        directions.flags.writeable = False
         kinds = Counter()
         for trsf in transforms:
             shared = worker._PreviewTriangulation(None)
-            shared.nodes = nodes
+            shared.nodes, shared.normals = nodes, directions
             for offset in ((-0.0, -0.0, -0.0), (0.0, 7.5, -0.0), (-1e-300, 0.0, 3e15)):
                 trsf.SetTranslationPart(gp_Vec(*offset))
                 location = TopLoc_Location(trsf)
@@ -175,8 +179,32 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                 kinds[placement.kind] += 1
                 expected = [list(poly.Node(index).Transformed(trsf).Coord()) for index in range(1, len(nodes) + 1)]
                 self.assertEqual(shared.points(poly, placement).tobytes(), np.asarray(expected).tobytes())
+                turned = [list(gp_Dir(*vector).Transformed(trsf).Coord()) for vector in stored.astype(float).tolist()]
+                self.assertEqual(shared.unit_normals(placement, False).tobytes(), np.asarray(turned).tobytes())
+                self.assertEqual(shared.unit_normals(placement, True).tobytes(), (-np.asarray(turned)).tobytes())
             self.assertLessEqual(len(shared.products), 1)
         self.assertEqual(kinds["linear"], 3 * len(transforms))
+
+    def test_fused_multiply_add_rounds_once(self):
+        rng = np.random.default_rng(3)
+        count = 200_000
+        signed_zeros = np.array([0.0, -0.0, 1.0, -1.0, 6.123233995736766e-17])
+        cases = [
+            (rng.uniform(-1, 1, count), rng.uniform(-500, 500, count), rng.uniform(-500, 500, count)),
+            (rng.uniform(-1, 1, count) * 2.0 ** rng.integers(-60, 10, count),
+             rng.uniform(-1, 1, count) * 2.0 ** rng.integers(-30, 20, count),
+             rng.uniform(-1, 1, count) * 2.0 ** rng.integers(-80, 20, count)),
+            (rng.choice(signed_zeros, count), rng.choice(signed_zeros, count), rng.choice(signed_zeros, count)),
+            # Integer products whose sums tie halfway between doubles.
+            (rng.integers(1, 2 ** 26, count).astype(float), rng.integers(1, 2 ** 27, count).astype(float),
+             rng.integers(-2 ** 52, 2 ** 52, count) * 2.0 ** rng.integers(0, 3, count)),
+        ]
+        a, b = cases[0][:2]
+        cases.append((a, b, -(a * b)))  # Exact cancellation.
+        cases.append((a, b, -(a * b) * (1 + rng.integers(-3, 4, count) * 2.0 ** -52)))
+        for a, b, c in cases:
+            expected = np.array(list(map(math.fma, a.tolist(), b.tolist(), c.tolist())))
+            self.assertEqual(worker._preview_fma(a, b, c).tobytes(), expected.tobytes())
 
     def test_bulk_triangulation_reads_match_native_reads(self):
         shape = curved_parts()
