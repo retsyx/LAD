@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from functools import cache
 import hashlib
-from itertools import accumulate, chain, repeat
+from itertools import accumulate, chain, filterfalse, repeat
 import json
 import math
 import os
@@ -2859,11 +2859,11 @@ def _preview_solid_faces(solid):
     from OCP.TopTools import TopTools_IndexedMapOfShape
     faces, result = TopTools_IndexedMapOfShape(), []
     TopExp.MapShapes_s(solid.wrapped, TopAbs_FACE, faces)
-    for index in range(1, faces.Extent() + 1):
-        face, edges = TopoDS.Face_s(faces.FindKey(index)), TopTools_IndexedMapOfShape()
+    for face in map(TopoDS.Face_s, map(faces.FindKey, range(1, faces.Extent() + 1))):
+        edges = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(face, TopAbs_EDGE, edges)
-        result.append((face, [edge for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))
-                              if not BRep_Tool.Degenerated_s(edge)]))
+        result.append((face, list(filterfalse(BRep_Tool.Degenerated_s,
+                                              map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))))))
     return result
 
 
@@ -2878,6 +2878,7 @@ def _preview_solid_groups(solids):
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp
     from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS_Shape
     from OCP.TopTools import TopTools_IndexedMapOfShape
     parents = list(range(len(solids)))
 
@@ -2901,8 +2902,8 @@ def _preview_solid_groups(solids):
         for kind in (TopAbs_FACE, TopAbs_EDGE):
             local = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(solid.wrapped, kind, local)
-            for position in range(1, local.Extent() + 1):
-                key = shared.Add(local.FindKey(position).Located(identity))
+            subshapes = map(local.FindKey, range(1, local.Extent() + 1))
+            for key in map(shared.Add, map(TopoDS_Shape.Located, subshapes, repeat(identity))):
                 if key > len(owners):
                     owners.append(index)
                 elif root(owners[key - 1]) != root(index):
@@ -3543,10 +3544,10 @@ def _refine_preview_shading(mesh, tolerance):
     # cannot consume the entire budget before the main surfaces are sampled.
     # An unrestricted adaptor reports geomType()'s surface type without
     # bounding the face's parameters.
-    splines = (GeomAbs_SurfaceType.GeomAbs_BSplineSurface, GeomAbs_SurfaceType.GeomAbs_BezierSurface)
+    splines = {GeomAbs_SurfaceType.GeomAbs_BSplineSurface.value, GeomAbs_SurfaceType.GeomAbs_BezierSurface.value}
     spline_faces = [(solid, index) for solid in mesh for index, chunk in enumerate(solid)
                     if chunk.poly.HasUVNodes() and chunk.poly.NbNodes() == len(chunk.points)
-                    and BRepAdaptor_Surface(chunk.face, False).GetType() in splines]
+                    and BRepAdaptor_Surface(chunk.face, False).GetType().value in splines]
     for solid, index in sorted(spline_faces, key=lambda item: -len(item[0][item[1]].triangles)):
         chunk = solid[index]
         refined, sampled, projected = _refine_preview_shading_face(
