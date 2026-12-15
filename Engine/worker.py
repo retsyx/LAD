@@ -3500,12 +3500,8 @@ def _preview_mesh(shape, solids, tolerance):
         kept, passed = group["kept"], []
         entries = [((solid_index, local_index), face, edges) for solid_index in group["solids"]
                    for local_index, (face, edges) in enumerate(faces[solid_index])]
-        fresh = [entry for entry in entries if entry[0] not in kept]
         meshes = {solid_index: [] for solid_index in group["solids"]}
         read, instances, position, ahead, batch = {}, {}, 0, 0, 16
-        if prefetched:
-            read = prefetched
-            ahead = next((index for index, (key, _, _) in enumerate(fresh) if key not in read), len(fresh))
         try:
             # A face that failed an earlier attempt usually fails again, and its
             # audit alone proves the group fails. Check it before reading the
@@ -3527,8 +3523,14 @@ def _preview_mesh(shape, solids, tolerance):
             if probe:
                 group["attempts"].insert(0, attempt)
                 return True
+            # Array passes read only the faces neither kept nor checked.
+            fresh = [entry for entry in entries if entry[0] not in kept and entry[0] not in checked]
+            if prefetched:
+                read = prefetched
+                ahead = next((index for index, (key, _, _) in enumerate(fresh) if key not in read),
+                             len(fresh))
             for (solid_index, local_index), face, edges in entries:
-                known = kept.get((solid_index, local_index))
+                known = kept.get((solid_index, local_index)) or checked.get((solid_index, local_index))
                 if known is None:
                     if position == ahead and not refine_surface:
                         # Accept healthy faces in array passes; the loop keeps each
@@ -3538,7 +3540,7 @@ def _preview_mesh(shape, solids, tolerance):
                                                      instances)
                         ahead, batch = ahead + batch, batch * 4
                     position += 1
-                    known = checked.get((solid_index, local_index)) or read.get((solid_index, local_index))
+                    known = read.get((solid_index, local_index))
                 if known is None:
                     location = TopLoc_Location()
                     poly = BRep_Tool.Triangulation_s(face, location)

@@ -117,7 +117,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
                          "Watson at the first angle would mesh the cylinder exactly as it failed.")
         reads = {key[2]: count for key, count in audited.items() if key[0] > 5}
         self.assertEqual((reads[0], reads[5]), (2, 2), "The second candidate fails on the side before the caps are read.")
-        self.assertEqual(reads[2.5], 4, "Each retry checks the side first; the passing audit reuses that check.")
+        self.assertEqual(reads[2.5], 3, "Each retry checks the side first; the passing audit reuses that check.")
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
 
     def test_a_solid_first_meshed_with_delabella_retries_watson_at_the_first_angle(self):
@@ -167,8 +167,8 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertEqual((len(patch), len(first)), (2, 10))
         for index, (before, after) in enumerate(zip(first, triangulations(shape))):
             self.assertEqual(before is after, index not in patch, "Only the patch has new meshes.")
-        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 3],
-                         "Faces outside the patch are read once; the failed face is checked first, then read again.")
+        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 2],
+                         "Faces outside the patch are read once; the retry reads the failed face once, first.")
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(len(preview["topology"]["faces"]), 10)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
@@ -199,7 +199,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
                          [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (0, DELABELLA, 0.14, 2),
                           (0, DELABELLA, 0.18, 3)])
         self.assert_one_discretization_per_edge(shape)
-        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 6],
+        self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 5],
                          "The boss top is checked by every attempt; its side is read again only after its patch.")
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
@@ -209,7 +209,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
             preview, audited, meshed = self.preview_failing_once(shape, boss_top(5))
         self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
                          [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (1, DELABELLA, 0.16, 10)])
-        self.assertEqual(sorted(audited.values()), [2] * 9 + [3], "The whole solid is read again.")
+        self.assertEqual(sorted(audited.values()), [2] * 10, "The whole solid is read again.")
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
