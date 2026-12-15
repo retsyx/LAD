@@ -118,6 +118,38 @@ class PreviewShadingTests(unittest.TestCase):
             else:
                 self.assertEqual(exhausted[key], value, key)
 
+    def test_cells_selecting_at_once_choose_the_edges_selecting_one_by_one_would(self):
+        rng = np.random.default_rng(7)
+        for trial in range(200):
+            count = int(rng.integers(1, 40))
+            keys = np.sort(rng.integers(0, 12, size=(count, 3, 2)), axis=-1)
+            codes = keys[..., 0] * 100 + keys[..., 1]
+            # Every cell sees an edge's cells, sample, score and length alike.
+            adjacent = rng.integers(0, 50, size=(1200, 2))[codes]
+            eligible, near = (rng.random(1200) < 0.7)[codes], (rng.random(1200) < 0.6)[codes]
+            # Coarse values tie scores and lengths.
+            dots = np.concatenate((np.round(rng.uniform(0.98, 1.0, size=(count, 1)), 3),
+                                   np.round(rng.uniform(0.98, 1.0, size=1200), 3)[codes]), axis=1)
+            squared = rng.integers(1, 4, size=1200).astype(float)[codes]
+            samples = np.concatenate((rng.random((count, 1, 6)), rng.random((1200, 6))[codes]), axis=1)
+            projected = {key: None if rng.random() < 0.3 else (rng.random(6), float(rng.uniform(0.98, 1.0)),
+                                                                 rng.random(2))
+                         for key in map(tuple, keys.reshape(-1, 2).tolist())}
+            for nodes_left in (1, 2, 3, 5, 8, 1000):
+                results = []
+                for at_once in (None, 0):
+                    calls = []
+
+                    def project(key, cells):
+                        calls.append((key, cells))
+                        return projected[key]
+                    selected, owners, parameters = worker._preview_shading_select(
+                        keys, codes, adjacent, eligible, near, dots, squared, samples, nodes_left, project, at_once)
+                    results.append(([(key, value.tolist()) for key, value in selected.items()],
+                                     {key: owners[key] for key in selected},
+                                     {key: value.tolist() for key, value in parameters.items()}, calls))
+                self.assertEqual(results[0], results[1], (trial, nodes_left))
+
     def test_cell_splits_match_single_triangle_splits(self):
         # The center cell meets every combination of marked sides and starts.
         cells = np.asarray([(0, 1, 2), (1, 0, 3), (2, 1, 4), (0, 2, 5)])

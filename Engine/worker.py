@@ -4673,6 +4673,90 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
     return None
 
 
+def _preview_shading_select(keys, codes, adjacent, eligible, near, dots, squared, samples, nodes_left, project,
+                            at_once=None):
+    """Choose the edges failing shading cells split, in order of their worst score.
+
+    Per failing cell and side: its sorted node pair, code and two cells,
+    whether it is a usable edge off the native boundary, whether its sample
+    is near its chord, and its squared length; per cell, its scores and
+    samples at its center and sides. A cell's options are its eligible
+    sides, at their sample if near the chord, else at their projection; it
+    picks the first least by score, then by descending squared length, if
+    that or its center scores below the threshold. Selection stops once
+    nodes_left edges are selected.
+
+    Before the cell listing the nodes_left-th distinct eligible edge, no
+    cell can stop the selection, so the first `at_once` cells, by default
+    all of those, select at once, running their projections in the same
+    order; the rest select one by one. Returns the selected edges' samples,
+    their two cells and their projected UV parameters, by node pair.
+    """
+    import numpy as np
+    owners, selected, projected_parameters = {}, {}, {}
+    if at_once is None:
+        listed = np.flatnonzero(eligible)
+        _, firsts = np.unique(codes.ravel()[listed], return_index=True)
+        at_once = len(keys) if len(firsts) < nodes_left else listed[np.sort(firsts)[nodes_left - 1]] // 3
+    options, option_dots = eligible[:at_once] & near[:at_once], dots[:at_once, 1:].copy()
+    found = {}
+    for row, offset in zip(*np.nonzero(eligible[:at_once] & ~near[:at_once])):
+        # A UV midpoint can be displaced along the surface even when the
+        # physical midpoint can move onto it within tolerance. Only search
+        # the two incident cells' UV patch.
+        projected = project(tuple(keys[row, offset].tolist()), adjacent[row, offset].tolist())
+        if projected is not None:
+            found[row, offset] = projected
+            options[row, offset], option_dots[row, offset] = True, projected[1]
+    lengths = -squared[:at_once]
+    best, best_dots, best_lengths = np.zeros(at_once, dtype=np.int64), option_dots[:, 0], lengths[:, 0]
+    for offset in (1, 2):
+        better = options[:, offset] & (~options[:, :offset].any(axis=1) | (option_dots[:, offset] < best_dots) | (
+            (option_dots[:, offset] == best_dots) & (lengths[:, offset] < best_lengths)))
+        best = np.where(better, offset, best)
+        best_dots = np.where(better, option_dots[:, offset], best_dots)
+        best_lengths = np.where(better, lengths[:, offset], best_lengths)
+    # A bad sample on a locked edge is not fixable by splitting the interior
+    # unless there is also error at the center or a usable edge.
+    chosen = np.flatnonzero(options.any(axis=1) & ((dots[:at_once, 0] < PREVIEW_SHADING_NORMAL_DOT)
+                                                   | (best_dots < PREVIEW_SHADING_NORMAL_DOT)))
+    offsets = best[chosen]
+    for row, offset, key, pair in zip(chosen.tolist(), offsets.tolist(), map(tuple, keys[chosen, offsets].tolist()),
+                                      adjacent[chosen, offsets].tolist()):
+        owners[key] = pair
+        if (row, offset) in found:
+            selected[key], _, projected_parameters[key] = found[row, offset]
+        else:
+            selected[key] = samples[row, offset + 1]
+    for cell_keys, neighbors, edge_eligible, edge_near, edge_dots, edge_squared, edge_samples in zip(
+            keys[at_once:].tolist(), adjacent[at_once:].tolist(), eligible[at_once:].tolist(),
+            near[at_once:].tolist(), dots[at_once:].tolist(), squared[at_once:].tolist(), samples[at_once:]):
+        if len(selected) == nodes_left:
+            break
+        choices = []
+        for offset in range(3):
+            if not edge_eligible[offset]:
+                continue
+            key = tuple(cell_keys[offset])
+            owners[key] = neighbors[offset]
+            sample, dot, midpoint_uv = edge_samples[offset + 1], edge_dots[offset + 1], None
+            if not edge_near[offset]:
+                projected = project(key, owners[key])
+                if projected is None:
+                    continue
+                sample, dot, midpoint_uv = projected
+            choices.append((dot, -edge_squared[offset], key, sample, midpoint_uv))
+        if not choices:
+            continue
+        dot, _, key, sample, midpoint_uv = min(choices, key=lambda choice: choice[:2])
+        if min(edge_dots[0], dot) >= PREVIEW_SHADING_NORMAL_DOT:
+            continue
+        selected[key] = sample
+        if midpoint_uv is not None:
+            projected_parameters[key] = midpoint_uv
+    return selected, owners, projected_parameters
+
+
 def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, projections_left):
     """Improve an accepted face's display mesh without touching its native polygon."""
     import numpy as np
@@ -4845,6 +4929,8 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
             break
         if boundary is None:
             boundary = _preview_boundary_edges(edges, poly, location)
+            boundary_codes = np.sort(np.fromiter((first * base + second for first, second in boundary),
+                                                 dtype=np.int64, count=len(boundary)))
         failing = failing[np.argsort(worst[failing], kind="stable")]
         failing_cells = candidates[failing]
         # An edge must be shared by two cells with sound UV winding. A native
@@ -4874,38 +4960,10 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         near = np.zeros_like(usable)
         near[rows, offsets] = ((0.1 <= fraction) & (fraction <= 0.9)
                                & (np.sqrt((deviation[:, None] @ deviation[..., None])[:, 0, 0]) <= tolerance))
-        owners, selected, projected_parameters = {}, {}, {}
-        for index, keys, neighbors, edge_usable, edge_near, edge_dots, edge_squared in zip(
-                failing.tolist(), edge_keys[failing_cells].tolist(), adjacent.tolist(), usable.tolist(),
-                near.tolist(), dots[failing].tolist(), side_squared[failing_cells].tolist()):
-            options = []
-            for offset in range(3):
-                key = tuple(keys[offset])
-                if not edge_usable[offset] or key in boundary:
-                    continue
-                owners[key] = neighbors[offset]
-                sample, dot, midpoint_uv = sampled[index, offset + 1], edge_dots[offset + 1], None
-                if not edge_near[offset]:
-                    # A UV midpoint can be displaced along the surface even
-                    # when the physical midpoint can move onto it within
-                    # tolerance. Only search the two incident cells' UV patch.
-                    projected = project(key, owners[key])
-                    if projected is None:
-                        continue
-                    sample, dot, midpoint_uv = projected
-                options.append((dot, -edge_squared[offset], key, sample, midpoint_uv))
-            # A bad sample on a locked edge is not fixable by splitting the
-            # interior unless there is also error at the center or a usable edge.
-            if not options:
-                continue
-            dot, _, key, sample, midpoint_uv = min(options, key=lambda option: option[:2])
-            if min(edge_dots[0], dot) >= PREVIEW_SHADING_NORMAL_DOT:
-                continue
-            selected[key] = sample
-            if midpoint_uv is not None:
-                projected_parameters[key] = midpoint_uv
-            if len(selected) == nodes_left:
-                break
+        eligible = usable & ~_preview_sorted_isin(failing_codes.ravel(), boundary_codes).reshape(usable.shape)
+        selected, owners, projected_parameters = _preview_shading_select(
+            edge_keys[failing_cells], failing_codes, adjacent, eligible, near, dots[failing],
+            side_squared[failing_cells], sampled[failing], nodes_left, project)
         if not selected:
             break
 
