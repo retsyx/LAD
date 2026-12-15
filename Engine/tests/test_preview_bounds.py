@@ -27,14 +27,17 @@ class PreviewBoundsTests(unittest.TestCase):
         return [box.xmin, box.ymin, box.zmin, box.xmax, box.ymax, box.zmax]
 
     def preview_with_deflection(self, shape):
-        original = BRepMesh.BRepMesh_IncrementalMesh
         calls = []
 
-        def capture(native, parameters):
-            calls.append((parameters.Deflection, parameters.Relative, parameters.Angle, parameters.InParallel))
-            return original(native, parameters)
+        def capture(original):
+            def mesh(native, parameters):
+                calls.append((parameters.Deflection, parameters.Relative, parameters.Angle, parameters.InParallel))
+                return original(native, parameters)
+            return mesh
 
-        with patch.object(BRepMesh, "BRepMesh_IncrementalMesh", side_effect=capture):
+        # The first native mesh is _PreviewNativeMesh's; retries are BRepMesh_IncrementalMesh's.
+        with (patch.object(BRepMesh, "BRepMesh_IncrementalMesh", side_effect=capture(BRepMesh.BRepMesh_IncrementalMesh)),
+              patch.object(worker, "_PreviewNativeMesh", side_effect=capture(worker._PreviewNativeMesh))):
             preview = worker.make_preview(shape)
         self.assertEqual(len(calls), 1)
         return preview, calls[0]

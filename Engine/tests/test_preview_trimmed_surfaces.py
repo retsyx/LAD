@@ -230,19 +230,22 @@ class PreviewTrimmedSurfaceTests(unittest.TestCase):
 
     def test_inward_native_candidates_fail_with_a_scoped_face_diagnostic(self):
         shape = cq.Solid.makeBox(2, 3, 4)
-        mesher = worker_mesh.BRepMesh_IncrementalMesh
 
-        def poisoned(native, parameters):
-            # Every native candidate is wound against its exact surface normals.
-            result = mesher(native, parameters)
-            for face in worker._shape_entities(cq.Shape.cast(native), 'Face'):
-                poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
-                for index in range(1, poly.NbTriangles() + 1):
-                    a, b, c = poly.Triangle(index).Get()
-                    poly.SetTriangle(index, Poly_Triangle(a, c, b))
-            return result
+        def poisoned(mesher):
+            def mesh(native, parameters):
+                # Every native candidate is wound against its exact surface normals.
+                result = mesher(native, parameters)
+                for face in worker._shape_entities(cq.Shape.cast(native), 'Face'):
+                    poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+                    for index in range(1, poly.NbTriangles() + 1):
+                        a, b, c = poly.Triangle(index).Get()
+                        poly.SetTriangle(index, Poly_Triangle(a, c, b))
+                return result
+            return mesh
 
-        with mock.patch.object(worker_mesh, 'BRepMesh_IncrementalMesh', side_effect=poisoned) as candidates:
+        with (mock.patch.object(worker_mesh, 'BRepMesh_IncrementalMesh',
+                                side_effect=poisoned(worker_mesh.BRepMesh_IncrementalMesh)) as candidates,
+              mock.patch.object(worker, '_PreviewNativeMesh', side_effect=poisoned(worker._PreviewNativeMesh))):
             with self.assertRaises(worker.ModelError) as caught:
                 worker.make_preview(shape)
         self.assertGreater(candidates.call_count, 1, 'A failed display candidate must permit a bounded native retry.')

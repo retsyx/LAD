@@ -2733,6 +2733,124 @@ def _preview_solid_groups(solids):
     return list(groups.values())
 
 
+def _preview_watson_slow(faces, deflection):
+    """Indices of the faces of a meshing model that Watson would take long on.
+
+    Watson triangulates a face's trim nodes alone and then inserts its
+    interior nodes one at a time, recovering the trims as it goes. On a large
+    sphere zone with dense trims that took 1.5 s, where Delabella, which
+    triangulates all of a face's nodes at once, took 5 ms. Only spheres, tori
+    and other surfaces of revolution qualify: their grid cells are symmetric,
+    so Delabella's choices among tied diagonals shade like Watson's. On a
+    twisted spline those choices steer surface refinement to other cells and
+    left some visibly worse. Small trimmed spheres and tori fold more often
+    under Delabella, so a face must span 600 tolerances in both chart
+    directions within at least 400 trim nodes.
+    """
+    from OCP.BRepTools import BRepTools
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.IMeshData import IMeshData_Failure, IMeshData_Reused
+    from OCP.gp import gp_Pnt
+    kinds = (GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Torus,
+             GeomAbs_SurfaceType.GeomAbs_SurfaceOfRevolution)
+    steps = [step / 20 for step in range(21)]
+
+    def extent(surface, lines):
+        """The mean length of parameter lines, as BRepMesh measures a chart to scale it."""
+        return sum(sum(map(gp_Pnt.Distance, points, points[1:]))
+                   for points in ([surface.Value(u, v) for u, v in line] for line in lines)) / len(lines)
+
+    slow = []
+    for index, face in enumerate(faces):
+        surface = face.GetSurface()
+        if surface.GetType() not in kinds or face.IsSet(IMeshData_Reused) or face.IsSet(IMeshData_Failure):
+            continue
+        wires = list(map(face.GetWire, range(face.WiresNb())))
+        if sum(wire.GetEdge(edge).GetCurve().ParametersNb() - 1
+               for wire in wires for edge in range(wire.EdgesNb())) < 400:
+            continue
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(face.GetFace())
+        if min(extent(surface, [[(u0 + (u1 - u0) * step, v) for step in steps] for v in (v0, (v0 + v1) / 2, v1)]),
+               extent(surface, [[(u, v0 + (v1 - v0) * step) for step in steps] for u in (u0, (u0 + u1) / 2, u1)])
+               ) >= 600 * deflection:
+            slow.append(index)
+    return slow
+
+
+class _PreviewNativeMesh:
+    """BRepMesh_IncrementalMesh with Watson, except that Delabella meshes the
+    faces Watson would take long on (_preview_watson_slow).
+
+    One native model serves both triangulators, so every edge keeps one
+    discretization and every other face its Watson mesh. `delabella` lists
+    the faces Delabella meshed.
+    """
+
+    def __init__(self, target, parameters):
+        from OCP.BRepMesh import (BRepMesh_DelabellaMeshAlgoFactory, BRepMesh_EdgeDiscret, BRepMesh_FaceDiscret,
+                                  BRepMesh_MeshAlgoFactory, BRepMesh_ModelBuilder, BRepMesh_ModelHealer,
+                                  BRepMesh_ModelPostProcessor, BRepMesh_ModelPreProcessor)
+        from OCP.IMeshData import IMeshData_Reused
+        from OCP.IMeshTools import IMeshTools_Context, IMeshTools_Parameters
+        from OCP.Message import Message_ProgressRange
+        from OCP.Precision import Precision
+        context = IMeshTools_Context()
+        context.SetModelBuilder(BRepMesh_ModelBuilder())
+        context.SetEdgeDiscret(BRepMesh_EdgeDiscret())
+        context.SetModelHealer(BRepMesh_ModelHealer())
+        context.SetPreProcessor(BRepMesh_ModelPreProcessor())
+        context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_MeshAlgoFactory()))
+        context.SetPostProcessor(BRepMesh_ModelPostProcessor())
+        context.SetShape(target)
+        # BRepMesh_IncrementalMesh's derived defaults for these parameters.
+        settings = context.ChangeParameters()
+        settings.Deflection = settings.DeflectionInterior = parameters.Deflection
+        settings.Angle, settings.AngleInterior = parameters.Angle, 2 * parameters.Angle
+        settings.MinSize = max(IMeshTools_Parameters.RelMinSize_s() * parameters.Deflection, Precision.Confusion_s())
+        settings.Relative, settings.InParallel = parameters.Relative, parameters.InParallel
+        settings.ControlSurfaceDeflection = parameters.ControlSurfaceDeflection
+        settings.CleanModel = False
+        self._context, self._faces, self._status, self.delabella = context, [], None, []
+        if not (context.BuildModel() and context.DiscretizeEdges() and context.HealModel()
+                and context.PreProcessModel()):
+            return
+        model = context.GetModel()
+        self._faces = faces = list(map(model.GetFace, range(model.FacesNb())))
+        slow = _preview_watson_slow(faces, parameters.Deflection)
+        # Each pass skips the other's faces as if their meshes were reused.
+        for index in slow:
+            faces[index].SetStatus(IMeshData_Reused)
+        done = context.DiscretizeFaces(Message_ProgressRange())
+        if slow:
+            for index in slow:
+                faces[index].UnsetStatus(IMeshData_Reused)
+            chosen = set(slow)
+            others = [face for index, face in enumerate(faces) if index not in chosen and not face.IsSet(IMeshData_Reused)]
+            for face in others:
+                face.SetStatus(IMeshData_Reused)
+            context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_DelabellaMeshAlgoFactory()))
+            done = context.DiscretizeFaces(Message_ProgressRange()) and done
+            for face in others:
+                face.UnsetStatus(IMeshData_Reused)
+        if done and context.PostProcessModel():
+            self.delabella = [faces[index].GetFace() for index in slow]
+
+    def IsDone(self):
+        return True  # As BRepMesh_IncrementalMesh, which reports failures per face.
+
+    def GetStatusFlags(self):
+        if self._status is None:
+            from OCP.IMeshData import IMeshData_Face
+            status = 0
+            for face, mask in zip(self._faces, map(IMeshData_Face.GetStatusMask, self._faces)):
+                status |= mask
+                if mask:  # BRepMesh marks a wire open only with its face outdated.
+                    for index in range(face.WiresNb()):
+                        status |= face.GetWire(index).GetStatusMask()
+            self._status = status
+        return self._status
+
+
 def _preview_mesh(shape, solids, tolerance):
     from OCP.BRep import BRep_Builder, BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -2742,6 +2860,7 @@ def _preview_mesh(shape, solids, tolerance):
     from OCP.TopoDS import TopoDS_Compound
     watson = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Watson
     delabella = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
+    mixed = "Watson, Delabella where Watson is slow"  # See _PreviewNativeMesh.
     faces = [_preview_solid_faces(solid) for solid in solids]
     # Retain healthy native meshes; retry only the solids whose display
     # candidate failed, never the whole assembly. Watson can report success
@@ -2750,8 +2869,9 @@ def _preview_mesh(shape, solids, tolerance):
     # finer one: small connector blends can need finer boundary angles even
     # when the assembly-wide linear deflection is already adequate, but a finer
     # angle multiplies the triangles of threads and other long curved trims.
-    attempts = [(watson, 0.15, tolerance, False), (delabella, 0.16, tolerance, False),
-                (watson, 0.07, tolerance, False)] + [
+    # Watson alone follows for solids whose first mesh used Delabella.
+    attempts = [(mixed, 0.15, tolerance, False), (delabella, 0.16, tolerance, False),
+                (watson, 0.15, tolerance, False), (watson, 0.07, tolerance, False)] + [
         (delabella, angle, tolerance, False) for angle in (0.14, 0.18, 0.20)]
     # Pole-adjacent trims can still fold an analytic sphere's native mesh at
     # every ordinary angle. Refine its boundary and surface sampling together
@@ -2766,6 +2886,8 @@ def _preview_mesh(shape, solids, tolerance):
         parameters.Deflection, parameters.Angle = linear_deflection, angle
         parameters.Relative, parameters.InParallel = False, True
         parameters.ControlSurfaceDeflection = not refine_surface
+        if algorithm == mixed:
+            return _PreviewNativeMesh(target, parameters)
         parameters.MeshAlgo = algorithm
         return BRepMesh_IncrementalMesh(target, parameters)
 
@@ -2852,7 +2974,8 @@ def _preview_mesh(shape, solids, tolerance):
                       "openCascadeMeshingStatus": group["status"],
                       "linearDeflectionMM": linear_deflection, "angularDeflectionRadians": angle,
                       "independentSurfaceRefinement": refine_surface,
-                      "meshingAlgorithm": "Watson" if algorithm == watson else "Delabella"}
+                      "meshingAlgorithm": "Watson" if algorithm == watson else
+                      "Delabella" if algorithm == delabella else algorithm}
         if group["feature"] is not None:
             diagnostic["feature"] = group["feature"]
         return ModelError(f"OpenCascade could not produce a complete design preview ({group['failure']}).",
@@ -2863,6 +2986,10 @@ def _preview_mesh(shape, solids, tolerance):
     # One assembly-wide pass gives the native mesher every face at once.
     mesher = mesh(shape.wrapped, attempts[0])
     pending = [group for group in groups if not candidate(group, mesher)]
+    for group in pending:
+        if not any(face.IsPartner(other) for other in mesher.delabella
+                   for solid_index in group["solids"] for face, _ in faces[solid_index]):
+            group["attempts"].remove((watson, 0.15, tolerance, False))  # It would repeat the first mesh.
     while pending:
         for group in pending:
             if not group["attempts"]:

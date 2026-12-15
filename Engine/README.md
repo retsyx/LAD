@@ -453,11 +453,22 @@ iterator over `Poly_Array1OfTriangle`. Both preserve the same vertices,
 face-local boundaries, oriented winding, quality tolerances, and per-solid
 ownership.
 
+The first mesh triangulates every face with Watson except large, densely trimmed
+spheres, tori and other surfaces of revolution, which Delabella meshes in the same
+native model, so edges keep one discretization. Watson triangulates a face's trim
+nodes before inserting its interior nodes, and took 1.5 s on one such sphere zone
+where Delabella took milliseconds. The symmetric grid cells of these surfaces shade
+alike under either triangulator. On twisted splines Delabella's different diagonals
+steer surface refinement elsewhere and left some cells visibly worse, so splines
+stay with Watson. Delabella never meshes planes, where it crashed, or extrusions,
+which it leaves without triangles.
+
 A solid whose native mesh fails the display audit is cleaned and meshed again
 with the next setting, together with any solids sharing its native faces or edges
 (located instances and split solids); every other solid keeps its first mesh. The
 independent Delabella triangulator is tried at the original angle before a finer
-boundary angle, which multiplies the triangles of long curved trims.
+boundary angle, which multiplies the triangles of long curved trims. A solid whose
+first mesh used Delabella then tries Watson alone at the original angle.
 
 ## CAD programs
 
