@@ -1795,13 +1795,14 @@ class _SurfaceProjector:
         self._projector.Perform(gp_Pnt(*(float(value) for value in point)))
         return self._projector.LowerDistance() if self._projector.NbPoints() else None
 
-    def near_distance(self, point, parameters, steps=4):
+    def near_distance(self, point, parameters, steps=4, limit=None):
         """The distance to the nearest surface point that a few Gauss-Newton
         steps from `parameters` reach, within the surface's natural bounds.
 
         Every step evaluates a point on the surface, so the result bounds the
         global minimum distance from above, in microseconds rather than the
-        milliseconds of a global projection on a large B-spline.
+        milliseconds of a global projection on a large B-spline. Where those
+        steps stay farther than `limit`, damped steps try to reach it.
         """
         from OCP.gp import gp_Pnt, gp_Vec
         u_min, u_max, v_min, v_max = self.surface.Bounds()
@@ -1824,6 +1825,58 @@ class _SurfaceProjector:
                 break
             u = min(max(u + (uv * gv - vv * gu) / determinant, u_min), u_max)
             v = min(max(v + (uv * gu - uu * gv) / determinant, v_min), v_max)
+        if limit is not None and nearest > limit:
+            nearest = min(nearest, self.damped_distance(point, parameters, limit))
+        return nearest
+
+    def damped_distance(self, point, parameters, limit, evaluations=24):
+        """The distance to the nearest surface point that damped
+        (Levenberg-Marquardt) steps from `parameters` reach, within the
+        surface's natural bounds, stopping once within `limit`.
+
+        Near a collapsed chart boundary, such as a spline's pole, one
+        parameter barely moves the surface point, and undamped steps stall
+        or leave the surface's neighbourhood. Damping blends each step
+        towards steepest descent and is relaxed after every step that comes
+        nearer, so the steps still reach a foot point the sample's own
+        parameters miss. Each evaluation is a point on the surface, which
+        bounds the global minimum distance from above as before. A step that
+        would leave the natural bounds counts as failed and is shortened, so
+        the steps stay where the global projection seeks extrema too.
+        """
+        from OCP.gp import gp_Pnt, gp_Vec
+        u_min, u_max, v_min, v_max = self.surface.Bounds()
+        u, v = parameters
+        position, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        self.surface.D1(u, v, position, along_u, along_v)
+        nearest, damping = math.dist(point, position.Coord()), 1e-3
+        for _ in range(evaluations):
+            if not nearest > limit:
+                break
+            residual = [a - b for a, b in zip(position.Coord(), point)]
+            su, sv = along_u.Coord(), along_v.Coord()
+            uu, uv, vv = (sum(a * b for a, b in zip(su, su)), sum(a * b for a, b in zip(su, sv)),
+                          sum(a * b for a, b in zip(sv, sv)))
+            gu, gv = sum(a * b for a, b in zip(su, residual)), sum(a * b for a, b in zip(sv, residual))
+            shift = damping * max(uu, vv)
+            determinant = (uu + shift) * (vv + shift) - uv * uv
+            if not (math.isfinite(determinant) and determinant > 0):
+                break
+            trial_u = u + (uv * gv - (vv + shift) * gu) / determinant
+            trial_v = v + (uv * gu - (uu + shift) * gv) / determinant
+            distance = math.inf
+            if u_min <= trial_u <= u_max and v_min <= trial_v <= v_max:
+                trial, trial_along_u, trial_along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+                self.surface.D1(trial_u, trial_v, trial, trial_along_u, trial_along_v)
+                distance = math.dist(point, trial.Coord())
+            if distance < nearest:
+                nearest, u, v = distance, trial_u, trial_v
+                position, along_u, along_v = trial, trial_along_u, trial_along_v
+                damping = max(damping / 10, 1e-12)
+            else:
+                damping *= 10
+                if damping > 1e12:
+                    break
         return nearest
 
 
@@ -1848,7 +1901,8 @@ def _preview_triangle_matches_surface(face, corners, uv, tolerance, distance_lim
                 distance = math.dist(point, expected)
                 if distance > tolerance:
                     return False
-                if distance <= distance_limit or projector.near_distance(point, (u, v)) <= distance_limit:
+                if (distance <= distance_limit
+                        or projector.near_distance(point, (u, v), limit=distance_limit) <= distance_limit):
                     # A surface point at or near the sample's own parameters
                     # already proves this bound, sparing a global projection
                     # of milliseconds.

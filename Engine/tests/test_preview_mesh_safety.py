@@ -189,6 +189,35 @@ class PreviewMeshSafetyTests(unittest.TestCase):
                 angle = math.atan2(point[1], point[0]) % (2 * math.pi)
                 self.assertAlmostEqual(projector.near_distance(point, (angle + .1, point[2] - .1)), exact, delta=1e-9)
 
+    def test_damped_steps_settle_samples_beside_a_spline_pole(self):
+        from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
+        from OCP.GeomLProp import GeomLProp_SLProps
+        # A quarter dome whose v = 1 row of points collapses to its apex.
+        rows = TColgp_Array2OfPnt(1, 7, 1, 7)
+        for i in range(7):
+            for j in range(7):
+                angle, radius = math.pi / 12 * i, 10 * (1 - j / 6)
+                rows.SetValue(i + 1, j + 1, gp_Pnt(radius * math.cos(angle), radius * math.sin(angle),
+                                                   math.sqrt(max(0., 100 - radius ** 2))))
+        surface = GeomAPI_PointsToBSplineSurface(rows, 3, 3).Surface()
+        projector = worker._SurfaceProjector(BRepBuilderAPI_MakeFace(surface, 1e-6).Face())
+        limit, stalled = worker.GEOMETRY_TOLERANCE_MM, 0
+        for foot in ((.1, .9), (.5, .95), (.9, .98)):
+            point = list(surface.Value(*foot).Coord())
+            normal = GeomLProp_SLProps(surface, *foot, 1, 1e-9).Normal().Coord()
+            for start in ((0., .99), (.5, .995), (1., .999)):
+                # Beside the apex one parameter barely moves the surface point,
+                # and undamped steps from there stall.
+                if projector.near_distance(point, start) > limit:
+                    stalled += 1
+                    self.assertLessEqual(projector.near_distance(point, start, limit=limit), limit)
+                self.assertLessEqual(projector.lower_distance(point), limit)
+                # Off the surface, damped steps still bound the global minimum from above.
+                away = [a + 3 * limit * b for a, b in zip(point, normal)]
+                self.assertGreaterEqual(projector.near_distance(away, start, limit=limit),
+                                        projector.lower_distance(away) - 1e-12)
+        self.assertGreater(stalled, 0, 'The fixture must stall undamped steps.')
+
     def test_above_tolerance_curved_fold_remains_rejected(self):
         face, poly, points, normals = self.curved_triangle(1e-3, centroid_inward=True)
         plane = self.triangle_plane(points)
