@@ -8,6 +8,7 @@ The macOS app additionally sandboxes CAD programs before launch.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import deque
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -2734,11 +2735,13 @@ def _preview_fma(a, b, c, a_parts=None, b_parts=None):
     errors = low + product_error
     shift = errors - low
     residue = (low - (errors - shift)) + (product_error - shift)
-    # Rounding to odd moves an inexact sum with an even last bit one step
-    # toward the exact sum; a nonzero residue leaves a nonzero sum.
-    bits = errors.view(np.int64)
-    bits = bits + ((residue != 0) & ((bits & 1) == 0)) * np.where((residue > 0) == (errors > 0), 1, -1)
-    result = high + bits.view(np.float64)
+    # Rounding to odd truncates an inexact sum and sets its last bit. The
+    # sum rounded to nearest truncates to itself, or, where the residue
+    # points toward zero, to its neighbor there; a nonzero residue leaves a
+    # nonzero sum. Integer views order doubles of either sign by magnitude.
+    inexact = residue != 0
+    bits = errors.view(np.int64) - (inexact & ((residue > 0) != (errors > 0)))
+    result = high + (bits | inexact).view(np.float64)
     return np.where(result == 0, high, result)
 
 
@@ -2918,13 +2921,13 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edg
     import numpy as np
     total, faces = int(offsets[-1]), len(offsets) - 1
     # A superset of math.dist <= 1e-12; the exact test decides each candidate.
-    near_cells = np.stack([np.einsum("ij,ij->i", edge, edge) for edge in
-                           (_preview_cell_edges(xyz, cells) if edges is None else edges)], axis=1).reshape(-1) <= 4e-24
+    squared = [np.einsum("ij,ij->i", edge, edge) for edge in (_preview_cell_edges(xyz, cells) if edges is None else edges)]
     native_deltas = xyz.take(native_pairs[:, 0], axis=0) - xyz.take(native_pairs[:, 1], axis=0)
     near_native = np.einsum("ij,ij->i", native_deltas, native_deltas) <= 4e-24
     # Without collapses each node is its own key and every cell a facet.
     corner_keys, natives, seams = cells, native_pairs, seam_pairs
-    if near_cells.any() or near_native.any():
+    if (np.minimum(np.minimum(*squared[:2]), squared[2]) <= 4e-24).any() or near_native.any():
+        near_cells = np.stack(squared, axis=1).reshape(-1) <= 4e-24
         keys = np.arange(total, dtype=np.int64)
         cell_edges = np.stack((cells[:, [0, 1, 0]], cells[:, [1, 2, 2]]), axis=-1).reshape(-1, 2)
         parents = {}
@@ -2943,7 +2946,8 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edg
         corner_keys = corner_keys[(corner_keys[:, 0] != corner_keys[:, 1]) & (corner_keys[:, 1] != corner_keys[:, 2])
                                   & (corner_keys[:, 0] != corner_keys[:, 2])]
 
-    natives, seams = natives[natives[:, 0] != natives[:, 1]], seams[seams[:, 0] != seams[:, 1]]
+    natives, seams = (part if distinct.all() else part[distinct]
+                      for part, distinct in ((part, part[:, 0] != part[:, 1]) for part in (natives, seams)))
     # Each face's cells and segments index only its own nodes, in face
     # order. Runs of faces with at most 2**15 nodes between them, or a single
     # larger face, code their edges in 32 bits, which sort faster.
@@ -2951,9 +2955,10 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edg
     while bounds[-1] < total:
         face = int(np.searchsorted(offsets, bounds[-1] + limit, side="right")) - 1
         bounds.append(int(offsets[face]) if offsets[face] > bounds[-1] else int(offsets[face + 1]))
-    # Each run's first row of cells, native segments and seam segments.
-    rows = [np.searchsorted(np.searchsorted(bounds, part[:, 0], side="right") - 1, np.arange(len(bounds))).tolist()
-            for part in (corner_keys, natives, seams)]
+    # Each run's first row of cells, native segments and seam segments: rows
+    # of earlier faces index nodes below the run's first.
+    rows = [[0, *(bisect_left(range(len(part)), True, key=lambda row: part[row, 0] >= bound) for bound in bounds[1:-1]),
+             len(part)] for part in (corner_keys, natives, seams)]
     flagged = []
     for run, (base, end) in enumerate(zip(bounds, bounds[1:])):
         size = end - base
