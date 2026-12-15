@@ -8,6 +8,7 @@ The macOS app additionally sandboxes CAD programs before launch.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextvars import ContextVar
 from contextlib import contextmanager
 from functools import cache
@@ -2438,12 +2439,11 @@ class _PreviewTriangulation:
     for identity and translated placements, and orientation. Instances share
     these arrays, so none is writable.
     """
-    __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "native_nodes", "polygons",
-                 "products", "turned")
+    __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "polygons", "products", "turned")
 
     def __init__(self, face):
         self.face, self.nodes, self.uv, self.cells = face, None, None, {}
-        self.normals, self.directions, self.native_nodes, self.polygons = None, None, None, {}
+        self.normals, self.directions, self.polygons = None, None, {}
         self.products, self.turned = {}, {}
 
     def points(self, poly, placement):
@@ -2464,21 +2464,23 @@ class _PreviewTriangulation:
             return self.products[key] + placement.offset
         import numpy as np
         from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
-        if self.native_nodes is None:
-            self.native_nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
+        transform = placement.transform
+        if key is not None:
+            # Multiplying by the identity copies a transformation exactly, and
+            # a null offset keeps its form.
+            transform = transform.Multiplied(gp_Trsf())
+            transform.SetTranslationPart(gp_Vec(-0.0, -0.0, -0.0))
+        # Each native node is a copy, transformed in place as gp_Pnt.Transformed
+        # transforms its own copy.
+        nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
+        deque(map(gp_Pnt.Transform, nodes, repeat(transform)), maxlen=0)
+        transformed = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, nodes)), dtype=float,
+                                  count=self.nodes.size).reshape(-1, 3)
         if key is None:
-            transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(placement.transform))
-            return np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)), dtype=float,
-                               count=self.nodes.size).reshape(-1, 3)
-        # Multiplying by the identity copies a transformation exactly, and a
-        # null offset keeps its form.
-        product = placement.transform.Multiplied(gp_Trsf())
-        product.SetTranslationPart(gp_Vec(-0.0, -0.0, -0.0))
-        transformed = map(gp_Pnt.Transformed, self.native_nodes, repeat(product))
-        product = self.products[key] = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, transformed)),
-                                                   dtype=float, count=self.nodes.size).reshape(-1, 3)
-        product.flags.writeable = False
-        return product + placement.offset
+            return transformed
+        transformed.flags.writeable = False
+        self.products[key] = transformed
+        return transformed + placement.offset
 
     def unit_normals(self, placement, reverse):
         """Unit normals for a `_PreviewPlacement`, outward on a reversed face,
