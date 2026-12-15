@@ -20,9 +20,9 @@ DELABELLA = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
 
 
 class PreviewMeshRetryTests(unittest.TestCase):
-    def preview_failing_once(self, shape, fails):
-        """Turn the first native mesh of faces selected by `fails` inward; record
-        meshing and each face's candidate reads (one per meshing pass)."""
+    def preview_failing_once(self, shape, fails, passes=1):
+        """Turn the first `passes` native meshes of faces selected by `fails` inward;
+        record meshing and each face's candidate reads (one per meshing pass)."""
         read, mesher = worker._preview_face_normals, BRepMesh.BRepMesh_IncrementalMesh
         audited, meshed = Counter(), []
 
@@ -34,7 +34,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
             meshed.append((len(worker._shape_entities(cq.Shape.cast(native), "Solid")),
                            parameters.MeshAlgo, parameters.Angle, parameters.Deflection))
             result = mesher(native, parameters)
-            if len(meshed) == 1:
+            if len(meshed) <= passes:
                 # Reversed winding faces the exact surface normals: a genuinely
                 # inward candidate for both batch acceptance and per-face audit.
                 for face in worker._shape_entities(cq.Shape.cast(native), "Face"):
@@ -63,6 +63,16 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertEqual(len(box), 6)
         self.assertTrue(all(audited[key] == 1 for key in box), "A healthy solid keeps its first native mesh.")
         self.assertEqual(preview["solids"], 2)
+        self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
+
+    def test_a_retry_audits_the_face_that_failed_before_the_rest(self):
+        shape = cq.Compound.makeCompound([cq.Solid.makeBox(2, 3, 4),
+                                          cq.Solid.makeCylinder(2, 5, cq.Vector(10, 0, 0))])
+        preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x > 5, passes=2)
+        self.assertEqual([attempt[:3] for attempt in meshed], [(2, WATSON, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.07)])
+        reads = {key[2]: count for key, count in audited.items() if key[0] > 5}
+        self.assertEqual((reads[0], reads[5]), (2, 2), "The second candidate fails on the side before the caps are read.")
+        self.assertEqual(reads[2.5], 4, "Each retry checks the side first; the passing audit reuses that check.")
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
 
     def test_solids_sharing_native_subshapes_are_grouped(self):

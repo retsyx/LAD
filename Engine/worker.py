@@ -2601,6 +2601,21 @@ def _preview_mesh(shape, solids, tolerance):
         meshes = {solid_index: [] for solid_index in group["solids"]}
         read, instances, ahead, batch = {}, {}, 0, 16
         try:
+            # A face that failed an earlier attempt usually fails again, and its
+            # audit alone proves the group fails. Check it before reading the
+            # whole group, whose audit then reuses the result; refinement
+            # rewrites meshes, so it takes the full audit.
+            checked = {}
+            for solid_index, local_index in [] if refine_surface else group["failed"]:
+                face, edges = faces[solid_index][local_index]
+                location = TopLoc_Location()
+                poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                if poly is None or not poly.NbTriangles():
+                    raise _PreviewMeshError("OpenCascade returned no surface triangles")
+                points = _preview_face_points(poly, location)
+                normals = _preview_face_normals(face, poly, location)
+                checked[solid_index, local_index] = (poly, location, points, normals, _preview_face_triangles(
+                    face, poly, location, points, normals, edges, linear_deflection))
             for position, ((solid_index, local_index), face, edges) in enumerate(entries):
                 if position == ahead and not refine_surface:
                     # Accept healthy faces in array passes; the loop keeps each
@@ -2609,7 +2624,7 @@ def _preview_mesh(shape, solids, tolerance):
                     read = _preview_accept_faces(entries[ahead:ahead + batch], [total_nodes, total_triangles],
                                                  instances)
                     ahead, batch = ahead + batch, batch * 4
-                known = read.get((solid_index, local_index))
+                known = checked.get((solid_index, local_index)) or read.get((solid_index, local_index))
                 if known is None:
                     location = TopLoc_Location()
                     poly = BRep_Tool.Triangulation_s(face.wrapped, location)
@@ -2633,6 +2648,7 @@ def _preview_mesh(shape, solids, tolerance):
         except _PreviewMeshError as error:
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)
+            group["failed"][solid_index, local_index] = None
             if error.refine_surface and not group["refinement_queued"]:
                 # A highly sheared chart can make native surface refinement
                 # manufacture hundreds of thousands of folded cells. Try one
@@ -2658,7 +2674,7 @@ def _preview_mesh(shape, solids, tolerance):
         return ModelError(f"OpenCascade could not produce a complete design preview ({group['failure']}).",
                           diagnostic=diagnostic)
 
-    groups = [{"solids": solids_in_group, "attempts": list(attempts), "refinement_queued": False}
+    groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False}
               for solids_in_group in _preview_solid_groups(solids)]
     # One assembly-wide pass gives the native mesher every face at once.
     mesher = mesh(shape.wrapped, attempts[0])
