@@ -47,6 +47,8 @@ MAX_PREVIEW_GRID_NODES = 200_000
 # native deflection and interior angle, and keep interpolated normals within
 # this angle of the surface's.
 PREVIEW_GRID_DEFLECTION = 0.2
+# BRepMesh's grids on helically sheared charts are denser still.
+PREVIEW_GRID_STRIP_DEFLECTION = 0.12
 PREVIEW_GRID_ANGLE = 2 / 3
 PREVIEW_GRID_SHADING = math.radians(1.0)
 # Smaller faces mesh as fast with Watson, in parallel.
@@ -3565,9 +3567,11 @@ def _preview_watson_slow(faces, deflection):
     return slow
 
 
-def _preview_spline_basis(knots, degree, parameters, order):
+def _preview_spline_basis(knots, degree, parameters, order, compact=False):
     """B-spline basis functions and their derivatives up to `order` at
-    `parameters`, as dense (order + 1, parameters, poles) arrays.
+    `parameters`, as dense (order + 1, parameters, poles) arrays, or with
+    `compact` as each parameter's first pole and its degree + 1 nonzero
+    values, (order + 1, degree + 1, parameters).
 
     The Cox-de Boor recurrences of Piegl and Tiller's DersBasisFuns, computed
     for all parameters at once. A parameter at or beyond the last knot uses
@@ -3617,6 +3621,8 @@ def _preview_spline_basis(knots, degree, parameters, order):
         for k in range(1, order + 1):
             derivatives[k] *= factor
             factor *= degree - k
+    if compact:
+        return span - degree, derivatives
     dense = np.zeros((order + 1, size, count))
     rows, columns = np.arange(size)[:, None], span[:, None] - degree + np.arange(degree + 1)
     for k in range(order + 1):
@@ -3708,6 +3714,48 @@ class _PreviewSpline:
         result = self._rational(homogeneous)
         return result[0, 0] if order == 0 else result
 
+    def scattered(self, u, v, order=0):
+        """`points`, from each parameter pair's own poles alone on a spline
+        with many more poles, in chunks."""
+        import numpy as np
+        columns = len(self.vknots) - self.vdegree - 1
+        poles = self.poles.reshape(-1, columns, 4)
+        if poles.shape[0] * columns <= 8 * (self.udegree + 1) * (self.vdegree + 1):
+            return self.points(u, v, order)
+        ufirst, ubasis = _preview_spline_basis(self.uknots, self.udegree, u, order, compact=True)
+        vfirst, vbasis = _preview_spline_basis(self.vknots, self.vdegree, v, order, compact=True)
+        rows = ufirst[:, None, None] + np.arange(self.udegree + 1)[None, :, None]
+        homogeneous = {}
+        step = max(1, 2_000_000 // ((self.udegree + 1) * (self.vdegree + 1) * 4))
+        for start in range(0, len(u), step):
+            part = slice(start, start + step)
+            local = poles[rows[part], vfirst[part, None, None] + np.arange(self.vdegree + 1)[None, None, :]]
+            for k in range(order + 1):
+                along = (ubasis[k][:, part].T[:, :, None, None] * local).sum(axis=1)
+                for l in range(order + 1 - k):
+                    homogeneous.setdefault((k, l), []).append((vbasis[l][:, part].T[:, :, None] * along).sum(axis=1))
+        result = self._rational({key: np.concatenate(values) for key, values in homogeneous.items()})
+        return result[0, 0] if order == 0 else result
+
+    def rows(self, u, v, order=0):
+        """`points` for parameters that share few distinct v values, as a
+        mesh's rows do: the surface is reduced to each v value's curve of
+        homogeneous poles once, and each point takes only its own u span's."""
+        import numpy as np
+        columns = len(self.vknots) - self.vdegree - 1
+        levels, inverse = np.unique(v, return_inverse=True)
+        vbasis = self.vbasis(levels, order)
+        poles = self.poles.reshape(-1, columns, 4)
+        first, ubasis = _preview_spline_basis(self.uknots, self.udegree, u, order, compact=True)
+        rows = first[:, None] + np.arange(self.udegree + 1)
+        homogeneous = {}
+        for l in range(order + 1):
+            curves = np.einsum("lb,abc->lac", vbasis[l], poles)[inverse[:, None], rows]
+            for k in range(order + 1 - l):
+                homogeneous[k, l] = (ubasis[k].T[:, :, None] * curves).sum(axis=1)
+        result = self._rational(homogeneous)
+        return result[0, 0] if order == 0 else result
+
     def tangents(self, u, v):
         """The cross products of the u and v derivatives at scattered parameters,
         normal to the surface in its natural orientation."""
@@ -3752,22 +3800,9 @@ def _preview_grid_refine(lines, factors, reach=2):
     return np.concatenate(pieces + [lines[kept:]])
 
 
-def _preview_grid_plan(spline, bounds, deflection, angle, shading):
-    """Initial u and v grid lines over a face's parameter rectangle, or None
-    for a sheared chart.
-
-    Samples the surface's second-order derivatives on a tensor grid, a few
-    per knot span. Over each sample interval, a parameter step along u and
-    along v is bounded by its chordal deviation, normal curvature over eight
-    times the step's square, by its normal turn, and by the error of
-    interpolated normals, the normal's second derivative in arc length
-    without its normal part, times the square of the step over eight,
-    against `shading`. Their inverses, the densities, are maximized across
-    the other direction, since every grid line crosses the whole face, and
-    integrated into line positions. Where a tenth of the samples' u and v
-    derivatives are within 15 degrees of parallel, grid cells would be long
-    slivers, and the chart is left to Watson.
-    """
+def _preview_grid_samples(spline, bounds):
+    """Parameters sampling a face's parameter rectangle, a few per knot span,
+    and the surface's derivatives up to second order on their tensor grid."""
     import numpy as np
     u0, u1, v0, v1 = bounds
     parameters = []
@@ -3777,12 +3812,36 @@ def _preview_grid_plan(spline, bounds, deflection, angle, shading):
         steps = np.linspace(0.0, 1.0, max(4, degree + 1) + 1)[:-1]
         parameters.append(np.append((breaks[:-1, None] + np.diff(breaks)[:, None] * steps).ravel(), high))
     us, vs = parameters
-    s = spline.grid(spline.ubasis(us, 2), spline.vbasis(vs, 2))
-    cross = np.cross(s[1, 0], s[0, 1])
+    return us, vs, spline.grid(spline.ubasis(us, 2), spline.vbasis(vs, 2))
+
+
+def _preview_grid_sheared(samples):
+    """Whether a tenth of the samples' u and v derivatives are within 15
+    degrees of parallel, where grid cells would be long slivers."""
+    import numpy as np
+    _, _, s = samples
     with np.errstate(invalid="ignore", divide="ignore"):
-        sine = np.linalg.norm(cross, axis=-1) / (np.linalg.norm(s[1, 0], axis=-1) * np.linalg.norm(s[0, 1], axis=-1))
-    if not np.isfinite(sine).all() or np.percentile(sine, 10) < math.sin(math.radians(15)):
-        return None
+        sine = (np.linalg.norm(np.cross(s[1, 0], s[0, 1]), axis=-1)
+                / (np.linalg.norm(s[1, 0], axis=-1) * np.linalg.norm(s[0, 1], axis=-1)))
+    return not np.isfinite(sine).all() or np.percentile(sine, 10) < math.sin(math.radians(15))
+
+
+def _preview_grid_plan(samples, deflection, angle, shading):
+    """Initial u and v grid lines over a face's parameter rectangle from its
+    `_preview_grid_samples`.
+
+    Over each sample interval, a parameter step along u and along v is
+    bounded by its chordal deviation, normal curvature over eight times the
+    step's square, by its normal turn, and by the error of interpolated
+    normals, the normal's second derivative in arc length without its
+    normal part, times the square of the step over eight, against
+    `shading`. Their inverses, the densities, are maximized across the other
+    direction, since every grid line crosses the whole face, and integrated
+    into line positions.
+    """
+    import numpy as np
+    us, vs, s = samples
+    cross = np.cross(s[1, 0], s[0, 1])
     normal = _preview_unit(cross)
     lines = []
     for axis, first, second, values in ((0, s[1, 0], s[2, 0], us), (1, s[0, 1], s[0, 2], vs)):
@@ -3813,7 +3872,7 @@ def _preview_grid_plan(spline, bounds, deflection, angle, shading):
     return lines
 
 
-def _preview_grid_zipper(outer, inner, outer_keys, inner_keys):
+def _preview_grid_zipper(outer, inner, outer_keys, inner_keys, lead=False):
     """Triangles between two node chains on parallel parameter lines that run
     the same way, counterclockwise in UV when `outer` lies to the right.
 
@@ -3823,10 +3882,15 @@ def _preview_grid_zipper(outer, inner, outer_keys, inner_keys):
     The quadrilateral of both chains is convex, so every such triangle has
     positive UV area. Also returns each triangle's first outer node's
     position on its chain and whether the triangle advances the outer chain.
+    With `lead`, the outer chain advances first, as where the inner chain's
+    first nodes lie on a line through the outer chain's first.
     """
     import numpy as np
     advance = np.concatenate((np.ones(len(outer) - 1, dtype=bool), np.zeros(len(inner) - 1, dtype=bool)))
     moves = advance[np.argsort(np.concatenate((outer_keys[1:], inner_keys[1:])), kind="stable")]
+    if lead and len(outer) > 1 and not moves[0]:
+        first = int(np.argmax(moves))
+        moves[1:first + 1], moves[0] = False, True
     i = np.concatenate(([0], np.cumsum(moves)[:-1]))
     j = np.concatenate(([0], np.cumsum(~moves)[:-1]))
     following = np.where(moves, outer[np.minimum(i + 1, len(outer) - 1)], inner[np.minimum(j + 1, len(inner) - 1)])
@@ -3974,6 +4038,168 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
     return None
 
 
+def _preview_grid_strips(spline, boundary, samples, deflection, angle, least=0):
+    """A triangulation of a face trimmed by its parameter rectangle whose
+    chart is sheared and whose u sides are the two sides of one seam, or None.
+
+    On a helically swept surface the v derivative runs nearly along the u
+    derivative, so a grid aligned with u and v would be long slivers. The
+    face is cut instead into strips between rows of constant v, each row
+    placed at one of the seam's own nodes so that its ends are boundary
+    nodes. Every row holds nodes spaced by the u density
+    `_preview_grid_plan` gives, shifted along the shear (the mean of F/E
+    over u, integrated over v), so that consecutive rows' nodes run
+    orthogonally to the rows on the surface; row spacing bounds the chordal
+    deviation and normal turn along that orthogonal direction. Each strip is
+    a convex rectangle in UV, zipped (`_preview_grid_zipper`) between its two
+    chains of increasing sheared parameter. Verification samples every
+    triangle as the grid's ring does. Returns UV nodes, nodes and 0-based
+    triangles, counterclockwise in UV, with the boundary nodes first; None
+    also where the planned rows hold fewer than `least` nodes.
+    """
+    import numpy as np
+    u0, u1, v0, v1 = boundary.bounds
+    chains, boundary_uv = boundary.chains, boundary.uv
+    left, right = chains[3][::-1], chains[1]  # Both by increasing v.
+    levels = boundary_uv[right, 1]
+    if len(left) != len(right) or np.abs(boundary_uv[left, 1] - levels).max() > 1e-9 * (v1 - v0):
+        return None  # Not one seam.
+    us, vs, s = samples
+    su, sv = s[1, 0], s[0, 1]
+    e, f, g = (np.einsum("abi,abi->ab", first, second) for first, second in ((su, su), (su, sv), (sv, sv)))
+    normal = _preview_unit(np.cross(su, sv))
+    if not np.isfinite(normal).all():
+        return None
+    shear = f / e
+    mean = shear.mean(axis=0)
+    if np.abs(shear - mean).max() > 0.25 * np.abs(mean).max():
+        return None  # Not a uniform shear along u.
+    # Integrated shear: a node at (u, v) lies on the column u + phase(v).
+    phase = np.concatenate(([0.0], np.cumsum(np.diff(vs) * (mean[:-1] + mean[1:]) / 2)))
+    # Along the orthogonal direction Sv - shear Su, per unit v: the second
+    # derivative's normal part bounds the chord, Weingarten's equations the
+    # normal turn.
+    second = s[0, 2] - 2 * shear[..., None] * s[1, 1] + shear[..., None] ** 2 * s[2, 0]
+    big_l, big_m, big_n = (np.einsum("abi,abi->ab", normal, s[key]) for key in ((2, 0), (1, 1), (0, 2)))
+    determinant = e * g - f * f
+    w00, w01 = (g * big_l - f * big_m) / determinant, (g * big_m - f * big_n) / determinant
+    w10, w11 = (e * big_m - f * big_l) / determinant, (e * big_n - f * big_m) / determinant
+    turn = (w01 - shear * w00)[..., None] * su + (w11 - shear * w10)[..., None] * sv
+    # Zipped edges between rows also cross up to half a column step, and
+    # centroids add both: rows aim at 0.6 of the deflection.
+    density = np.fmax(np.sqrt(np.abs(np.einsum("abi,abi->ab", normal, second)) / (8 * 0.6 * deflection)),
+                      np.linalg.norm(turn, axis=-1) / angle).max(axis=0)
+    density = np.fmax(density[:-1], density[1:])
+    wanted = _preview_grid_lines(vs, (density + 1e-9 / (v1 - v0)) * np.diff(vs), 1)[1:-1]
+    # Rows at the seam nodes nearest the wanted levels.
+    rows = np.unique(np.clip(np.searchsorted(levels, wanted), 1, len(levels) - 2)) if len(levels) > 2 else []
+    rows = np.concatenate(([0], np.asarray(rows, dtype=np.int64), [len(levels) - 1]))
+    # Shifted columns cannot follow a varying density: every row takes the
+    # densest the plan asks for. A row's gap to its seam nodes reaches 1.3
+    # steps, where nodes nearer than 0.3 steps are dropped.
+    columns = math.ceil(1.3 * (u1 - u0) / np.diff(_preview_grid_plan(samples, 0.9 * deflection, angle,
+                                                                      PREVIEW_GRID_SHADING)[0]).min() - 1e-9)
+    if (len(rows) - 2) * columns < least:
+        return None
+    period, target = u1 - u0, 0.8 * deflection
+    boundary_normals = _preview_unit(spline.tangents(boundary_uv[:, 0], boundary_uv[:, 1]))
+    pairs = np.concatenate([np.stack((chain[:-1], chain[1:]), axis=1) for chain in chains])
+    sags = np.abs(np.einsum("pi,pi->p", _preview_unit(boundary_normals[pairs].sum(axis=1)),
+                            spline.points(*boundary_uv[pairs].mean(axis=1).T) - boundary.xyz[pairs].mean(axis=1)))
+    if not (np.isfinite(sags).all() and np.isfinite(boundary_normals).all()):
+        return None
+    count = len(boundary_uv)
+    node_sags = np.zeros(count)
+    np.maximum.at(node_sags, pairs.ravel(), np.repeat(sags, 2))
+    for attempt in range(6):
+        if len(rows) * columns > MAX_PREVIEW_GRID_NODES:
+            return None
+        # Each interior row: its seam nodes and the shifted columns between.
+        step = period / columns
+        uv, members, last = [boundary_uv], [], count
+        for position, row in enumerate(rows):
+            if position == 0:
+                members.append(chains[0])
+                continue
+            if position == len(rows) - 1:
+                members.append(chains[2][::-1])
+                continue
+            level = levels[row]
+            offset = (np.arange(columns) * step - np.interp(level, vs, phase)) % period
+            offset = np.sort(offset[(offset > 0.3 * step) & (offset < period - 0.3 * step)])
+            uv.append(np.stack((u0 + offset, np.full(len(offset), level)), axis=1))
+            members.append(np.concatenate(([left[row]], last + np.arange(len(offset)), [right[row]])))
+            last += len(offset)
+        uv = np.concatenate(uv)
+        triangles, strip_of = [], []
+        for position in range(len(rows) - 1):
+            low, high = rows[position], rows[position + 1]
+            low_v, high_v = levels[low], levels[high]
+            slope = (np.interp(high_v, vs, phase) - np.interp(low_v, vs, phase)) / (high_v - low_v)
+            cycle = np.concatenate((members[position], right[low + 1:high], members[position + 1][::-1],
+                                    left[high - 1:low:-1]))
+            key = uv[cycle, 0] + slope * (uv[cycle, 1] - low_v)
+            first, last_key = int(np.argmin(key)), int(np.argmax(key))
+            forward = np.roll(cycle, -first)
+            split = (last_key - first) % len(cycle)
+            outer, inner = forward[:split + 1], np.concatenate((forward[:1], forward[split:][::-1]))[1:-1]
+            if not len(inner):
+                fan = np.stack((np.full(len(outer) - 2, outer[0]), outer[1:-1], outer[2:]), axis=1)
+                triangles.append(fan)
+            else:
+                outer_keys = uv[outer, 0] + slope * (uv[outer, 1] - low_v)
+                inner_keys = uv[inner, 0] + slope * (uv[inner, 1] - low_v)
+                triangles.append(_preview_grid_zipper(outer, inner, outer_keys, inner_keys, lead=True)[0])
+            strip_of.append(np.full(len(triangles[-1]), position))
+        triangles, strip_of = np.concatenate(triangles), np.concatenate(strip_of)
+        corners_uv = uv[triangles]
+        first, second = corners_uv[:, 1] - corners_uv[:, 0], corners_uv[:, 2] - corners_uv[:, 0]
+        if not (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0] > 0).all():
+            return None
+        nodes = spline.rows(uv[count:, 0], uv[count:, 1], 1)
+        xyz = np.concatenate((boundary.xyz, nodes[0, 0]))
+        normals = np.concatenate((boundary_normals, _preview_unit(np.cross(nodes[1, 0], nodes[0, 1]))))
+        if not np.isfinite(normals).all():
+            return None
+        corners, corner_normals = xyz[triangles], normals[triangles]
+        directions = _preview_unit(np.concatenate((corner_normals.sum(axis=1)[:, None],
+                                                   corner_normals + corner_normals[:, [1, 2, 0]]), axis=1))
+        points = np.concatenate((corners_uv.mean(axis=1)[:, None], (corners_uv + corners_uv[:, [1, 2, 0]]) / 2),
+                                axis=1).reshape(-1, 2)
+        exact = spline.rows(points[:, 0], points[:, 1]).reshape(-1, 4, 3)
+        linear = np.concatenate((corners.mean(axis=1)[:, None], (corners + corners[:, [1, 2, 0]]) / 2), axis=1)
+        error = np.abs(np.einsum("pki,pki->pk", exact - linear, directions))
+        # As in the grid's ring, a triangle at a boundary node may deviate as
+        # much as the boundary segments there, which no interior node can
+        # straighten.
+        error -= np.where(triangles < count, node_sags[np.minimum(triangles, count - 1)], 0.0).max(axis=1)[:, None]
+        if not np.isfinite(error).all():
+            return None
+        if not error.max() > deflection:
+            return uv, xyz, triangles
+        # A row edge, joining two nodes of one row, deviates with the
+        # columns' spacing: refine the columns for it. Split each strip
+        # failing elsewhere at seam nodes between its rows, or, between
+        # adjacent seam nodes, refine the columns too.
+        along = ((np.abs(corners_uv[:, :, 1] - corners_uv[:, [1, 2, 0], 1]) <= 1e-12 * (v1 - v0))
+                 & (np.fmax(triangles, triangles[:, [1, 2, 0]]) >= count))
+        row_error = np.where(along, error[:, 1:], 0.0).max()
+        worst = np.zeros(len(rows) - 1)
+        np.maximum.at(worst, strip_of, np.fmax(np.where(along, 0.0, error[:, 1:]).max(axis=1), error[:, 0]))
+        added, crowded = [], 0.0
+        for position in np.flatnonzero(worst > deflection).tolist():
+            low, high = rows[position], rows[position + 1]
+            parts = min(high - low, max(2, math.ceil(math.sqrt(worst[position] / target))))
+            if parts > 1:
+                added += [low + (high - low) * part // parts for part in range(1, parts)]
+            else:
+                crowded = max(crowded, worst[position])
+        if max(row_error, crowded) > deflection:
+            columns = math.ceil(columns * math.sqrt(max(row_error, crowded) / target))
+        rows = np.unique(np.concatenate((rows, np.asarray(added, dtype=np.int64))))
+    return None
+
+
 class _PreviewGridBoundary:
     """A model face's boundary nodes along its parameter rectangle.
 
@@ -4116,15 +4342,17 @@ def _preview_grid_meshes(faces, angle):
     spline faces. B-spline faces trimmed by exactly their parameter
     rectangle qualify, at the identity location, whose native face no other
     model face shares: a located instance would need its own edge polygons.
-    A face with fewer boundary or planned grid nodes than
-    PREVIEW_GRID_MIN_BOUNDARY_NODES or PREVIEW_GRID_MIN_NODES meshes as fast
-    with Watson in parallel. BRepMesh bisects its spline grids' parameter
-    steps until every iso-line meets its limits and then adds nodes wherever
-    a triangle still deviates, so its meshes lie well inside its deflection
-    and interior angle; the grid aims at fractions of both
-    (PREVIEW_GRID_DEFLECTION, PREVIEW_GRID_ANGLE) so that its mean deviation,
-    silhouettes and shading are no worse. A face the grid cannot mesh, or
-    whose mesh cannot be stored, is left to Watson.
+    A sheared chart with a seam on both u sides is meshed in strips
+    (`_preview_grid_strips`) instead of a grid. A face with fewer boundary
+    or mesh nodes than PREVIEW_GRID_MIN_BOUNDARY_NODES or
+    PREVIEW_GRID_MIN_NODES meshes as fast with Watson in parallel. BRepMesh
+    bisects its spline grids' parameter steps until every iso-line meets its
+    limits and then adds nodes wherever a triangle still deviates, so its
+    meshes lie well inside its deflection and interior angle; grids and
+    strips aim at fractions of both (PREVIEW_GRID_DEFLECTION,
+    PREVIEW_GRID_STRIP_DEFLECTION, PREVIEW_GRID_ANGLE) so that their mean
+    deviation, silhouettes and shading are no worse. A face neither can
+    mesh, or whose mesh cannot be stored, is left to Watson.
     """
     from collections import Counter
     from OCP.GeomAbs import GeomAbs_SurfaceType
@@ -4153,13 +4381,18 @@ def _preview_grid_meshes(faces, angle):
                 continue
             # Plan before reading every boundary node: most faces are declined.
             spline = _PreviewSpline(face.GetSurface().BSpline())
-            lines = _preview_grid_plan(spline, bounds, 0.9 * deflection, PREVIEW_GRID_ANGLE * angle,
-                                       PREVIEW_GRID_SHADING)
-            if lines is None or (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
-                continue
-            boundary = _preview_grid_boundary(face)
-            mesh = boundary and _preview_grid_face(
-                spline, boundary, deflection, PREVIEW_GRID_ANGLE * angle, lines)
+            samples = _preview_grid_samples(spline, bounds)
+            if _preview_grid_sheared(samples):
+                boundary = _preview_grid_boundary(face)
+                mesh = boundary and _preview_grid_strips(
+                    spline, boundary, samples, PREVIEW_GRID_STRIP_DEFLECTION * face.GetDeflection(),
+                    PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_MIN_NODES)
+            else:
+                lines = _preview_grid_plan(samples, 0.9 * deflection, PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_SHADING)
+                if (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
+                    continue
+                boundary = _preview_grid_boundary(face)
+                mesh = boundary and _preview_grid_face(spline, boundary, deflection, PREVIEW_GRID_ANGLE * angle, lines)
         except Exception:
             continue  # Watson meshes what the grid cannot.
         if mesh:

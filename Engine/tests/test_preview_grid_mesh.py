@@ -10,9 +10,9 @@ import numpy as np
 import OCP.BRepMesh as BRepMesh
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
-from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_NurbsConvert
 from OCP.Geom import Geom_BSplineSurface
-from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_ProjectPointOnSurf
 from OCP.GeomAbs import GeomAbs_SurfaceType
 from OCP.IMeshTools import IMeshTools_Context, IMeshTools_MeshAlgoType, IMeshTools_Parameters
 from OCP.Poly import Poly_Triangle
@@ -23,7 +23,8 @@ from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.TopoDS import TopoDS
-from OCP.gp import gp_Pnt, gp_Vec
+from OCP.ShapeAnalysis import ShapeAnalysis_Surface
+from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
@@ -38,6 +39,19 @@ def vase():
                                     cq.Vector(math.cos(math.radians(twist)), math.sin(math.radians(twist)), 0))
                 for z, a, b, twist in ((0, 20, 12, 0), (15, 14, 22, 30), (30, 24, 10, 60), (45, 12, 16, 90))]
     return cq.Solid.makeLoft(sections, ruled=False)
+
+
+def helical_band():
+    """A band 24 mm tall around a circle of 30 mm radius, whose v lines are helices turning about four
+    times: its u and v derivatives are a few degrees apart, and its seam bounds both u sides."""
+    points = TColgp_Array2OfPnt(1, 24, 1, 65)
+    for row in range(24):
+        for column in range(65):
+            u, v = 2 * math.pi * row / 24, 16 * column / 64
+            points.SetValue(row + 1, column + 1, gp_Pnt(30 * math.cos(u + 1.6 * v), 30 * math.sin(u + 1.6 * v), 1.5 * v))
+    interpolation = GeomAPI_PointsToBSplineSurface()
+    interpolation.Interpolate(points, True)
+    return cq.Face(BRepBuilderAPI_MakeFace(interpolation.Surface(), 1e-6).Face())
 
 
 def surface(poles):
@@ -200,16 +214,41 @@ class PreviewGridMeshTests(unittest.TestCase):
         with mock.patch.object(worker, "PREVIEW_GRID_MIN_NODES", 0):
             self.assertEqual(worker._preview_grid_meshes(faces, 0.3), [])
 
-    def test_sheared_charts_are_left_to_watson(self):
-        def wavy(row, column, shear):
-            return 10 * row + shear * column, 10 * column, 3 * math.sin(row) * math.cos(column)
-        bounds, deflection = (0.0, 1.0, 0.0, 1.0), 0.01
-        upright = worker._PreviewSpline(surface(lambda row, column: wavy(row, column, 0)))
-        self.assertIsNotNone(worker._preview_grid_plan(upright, bounds, deflection, 0.2, math.radians(1)))
+    def test_sheared_charts_are_told_apart(self):
+        bounds = (0.0, 1.0, 0.0, 1.0)
+        upright = worker._PreviewSpline(surface(lambda row, column: (10 * row, 10 * column,
+                                                                     3 * math.sin(row) * math.cos(column))))
+        self.assertFalse(worker._preview_grid_sheared(worker._preview_grid_samples(upright, bounds)))
         # Derivatives about six degrees apart everywhere.
         sheared = worker._PreviewSpline(surface(lambda row, column: (10 * row + 9.9 * column, 1.0 * column,
                                                                      3 * math.sin(row) * math.cos(column))))
-        self.assertIsNone(worker._preview_grid_plan(sheared, bounds, deflection, 0.2, math.radians(1)))
+        self.assertTrue(worker._preview_grid_sheared(worker._preview_grid_samples(sheared, bounds)))
+
+    def test_a_sheared_seamed_face_is_meshed_in_strips_along_its_rows(self):
+        band, deflection = helical_band(), 0.1
+        self.assertAlmostEqual(band.Area(), 2 * math.pi * 30 * 24, delta=5)
+        native = native_mesh(band, deflection)
+        self.assertEqual(len(native.structured), 1)
+        location = TopLoc_Location()
+        poly = BRep_Tool.Triangulation_s(band.wrapped, location)
+        uv = np.array([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+        xyz = np.array([poly.Node(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+        cells = np.array([poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1)]) - 1
+        first, second = uv[cells[:, 1]] - uv[cells[:, 0]], uv[cells[:, 2]] - uv[cells[:, 0]]
+        self.assertTrue((first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0] > 0).all())
+        # The seam's two polygons, at both u sides, share its discretization node for node.
+        polygons = edge_polygons(band)
+        seams = [nodes for edge, nodes in polygons if BRep_Tool.IsClosed_s(edge, band.wrapped)]
+        self.assertEqual(len(seams), 2)
+        self.assertEqual(seams[0], seams[1])
+        # Triangles are not slivers along the sheared chart: none is far longer than the strip rows allow.
+        lengths = np.linalg.norm(xyz[cells] - xyz[cells[:, [1, 2, 0]]], axis=-1)
+        self.assertLess(np.percentile(lengths.max(axis=1), 99), 10)
+        # Projections start from the triangles' UV centroids.
+        analysis = ShapeAnalysis_Surface(BRep_Tool.Surface_s(band.wrapped))
+        for centroid, start in zip(xyz[cells[::11]].mean(axis=1), uv[cells[::11]].mean(axis=1)):
+            analysis.NextValueOfUV(gp_Pnt2d(*start), gp_Pnt(*centroid), 1e-9, -1)
+            self.assertLessEqual(analysis.Gap(), deflection)
 
 
 if __name__ == "__main__":
