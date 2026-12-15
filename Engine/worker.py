@@ -3286,13 +3286,17 @@ def _preview_solid_faces(solid):
     return result
 
 
-def _preview_solid_groups(solids):
+def _preview_solid_groups(solids, faces=None):
     """Partition solids that share native faces or edges, in solid order.
 
     A face's triangulation and its edges' boundary polygons live on the shared
     native subshapes, including every located instance of one solid. Cleaning
     and remeshing one solid would discard the display data of each solid it
     shares with, so those solids are meshed and retried together.
+
+    A shared face shares its edges, so where `faces` lists every face of a
+    solid with an edge, as `_preview_solid_faces` does, its edges alone find
+    what it shares.
     """
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp
@@ -3318,15 +3322,18 @@ def _preview_solid_groups(solids):
             parents[root(index)] = root(firsts[native - 1])
             continue
         firsts.append(index)
-        for kind in (TopAbs_FACE, TopAbs_EDGE):
+        edged = faces is not None and all(edges for _, edges in faces[index])
+        for kind in (TopAbs_EDGE,) if edged else (TopAbs_FACE, TopAbs_EDGE):
             local = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(solid.wrapped, kind, local)
             subshapes = map(local.FindKey, range(1, local.Extent() + 1))
-            for key in map(shared.Add, map(TopoDS_Shape.Located, subshapes, repeat(identity))):
-                if key > len(owners):
-                    owners.append(index)
-                elif root(owners[key - 1]) != root(index):
-                    parents[root(index)] = root(owners[key - 1])
+            known = len(owners)
+            keys = list(map(shared.Add, map(TopoDS_Shape.Located, subshapes, repeat(identity))))
+            # Keys past those known before are this solid's own.
+            owners.extend(repeat(index, shared.Extent() - known))
+            for owner in {owners[key - 1] for key in keys if key <= known}:
+                if root(owner) != root(index):
+                    parents[root(index)] = root(owner)
     groups = {}
     for index in range(len(solids)):
         groups.setdefault(root(index), []).append(index)
@@ -3695,7 +3702,7 @@ def _preview_mesh(shape, solids, tolerance):
     # and `patches` the group's faces by native face once one fails.
     groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False,
                "last": None, "kept": {}, "base": attempts[0], "tried": {}, "patches": None}
-              for solids_in_group in _preview_solid_groups(solids)]
+              for solids_in_group in _preview_solid_groups(solids, faces)]
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.
     mesher = mesh(shape.wrapped, attempts[0])

@@ -86,6 +86,16 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
             per_face = worker.make_preview(shape)
         self.assertEqual(plain(batched), plain(per_face))
 
+    def test_solid_groups_from_edges_match_groups_from_faces_and_edges(self):
+        box = cq.Solid.makeBox(1, 1, 1)
+        split = cq.Solid.makeBox(2, 1, 1).split(cq.Face.makePlane(4, 4, basePnt=(1, .5, .5), dir=(1, 0, 0)))
+        solids = worker._shape_entities(cq.Compound.makeCompound(
+            [box, box.moved(cq.Location((3, 0, 0))), cq.Solid.makeSphere(1).translate((8, 0, 0)),
+             *worker._shape_entities(split, "Solid")]), "Solid")
+        faces = [worker._preview_solid_faces(solid) for solid in solids]
+        self.assertEqual(worker._preview_solid_groups(solids, faces), [[0, 1], [2], [3, 4]])
+        self.assertEqual(worker._preview_solid_groups(solids), [[0, 1], [2], [3, 4]])
+
     def test_node_and_normal_reads_match_per_node_transforms(self):
         for build in (located_parts, located_curved_parts):
             with self.subTest(build.__name__):
