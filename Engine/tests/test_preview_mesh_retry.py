@@ -303,6 +303,53 @@ class PreviewMeshRetryTests(unittest.TestCase):
             self.assertEqual(actual[:3], tuple(delabella[:3]) if actual[0] == "SPHERE" else tuple(watson[:3]))
             self.assertEqual(actual[3], watson[3], "Every edge keeps one discretization.")
 
+    def test_thousands_of_edges_are_discretized_on_one_thread_into_the_same_meshes(self):
+        def fixture(boxes):
+            return cq.Compound.makeCompound([cq.Solid.makeBox(1, 1, 1, cq.Vector(2 * index, 0, 0))
+                                             for index in range(boxes)] + [cq.Solid.makeCylinder(1, 2, cq.Vector(0, 5, 0))])
+
+        def meshes(shape):
+            """Each face's nodes and triangles, and each of its edges' polygon nodes and parameters."""
+            result = []
+            for face in worker._shape_entities(shape, "Face"):
+                location = TopLoc_Location()
+                poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                result.append(([poly.Node(index).Coord() for index in range(1, poly.NbNodes() + 1)],
+                               [poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1)]))
+                for edge in worker._shape_entities(face, "Edge"):
+                    polygon = BRep_Tool.PolygonOnTriangulation_s(edge.wrapped, poly, location)
+                    result.append([(polygon.Node(index), polygon.Parameter(index))
+                                   for index in range(1, polygon.NbNodes() + 1)])
+            return result
+
+        phases = []
+
+        class Recording(IMeshTools_Context):
+            def DiscretizeEdges(self):
+                phases.append(("edges", self.GetParameters().InParallel))
+                return super().DiscretizeEdges()
+
+            def HealModel(self):
+                phases.append(("heal", self.GetParameters().InParallel))
+                return super().HealModel()
+
+            def DiscretizeFaces(self, progress):
+                phases.append(("faces", self.GetParameters().InParallel))
+                return super().DiscretizeFaces(progress)
+
+        parameters = IMeshTools_Parameters()
+        parameters.Deflection, parameters.Angle, parameters.InParallel = 0.02, 0.15, True
+        for boxes, edges_in_parallel in ((3, True), (170, False)):
+            with self.subTest(edges=12 * boxes + 3):
+                phases.clear()
+                expected, shape = fixture(boxes), fixture(boxes)
+                BRepMesh.BRepMesh_IncrementalMesh(expected.wrapped, parameters)
+                with mock.patch("OCP.IMeshTools.IMeshTools_Context", Recording):
+                    worker._PreviewNativeMesh(shape.wrapped, parameters)
+                self.assertEqual(phases, [("edges", edges_in_parallel), ("heal", True), ("faces", True)])
+                self.assertEqual(meshes(shape), meshes(expected),
+                                 "An edge's discretization does not depend on the threads computing it.")
+
     def test_solids_sharing_native_subshapes_are_grouped(self):
         box = cq.Solid.makeBox(1, 1, 1)
         instances = cq.Compound.makeCompound([box, box.moved(cq.Location((3, 0, 0))),

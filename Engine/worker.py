@@ -4218,8 +4218,18 @@ class _PreviewNativeMesh:
         settings.ControlSurfaceDeflection = parameters.ControlSurfaceDeflection
         settings.CleanModel = False
         self._context, self._faces, self._status, self.delabella, self.structured = context, [], None, [], []
-        if not (context.BuildModel() and context.DiscretizeEdges() and context.HealModel()
-                and context.PreProcessModel()):
+        if not context.BuildModel():
+            return
+        # Each edge's discretization allocates its points from the model's one
+        # locked allocator, so on thousands of edges the pool's threads mostly
+        # wait for each other: one thread discretized the PCB enclosures' edges
+        # in half the time. Fewer edges, such as long spline trims, cost more
+        # each and keep the pool. The discretization of an edge does not
+        # depend on the thread that computes it.
+        settings.InParallel = parameters.InParallel and context.GetModel().EdgesNb() < 2000
+        edges = context.DiscretizeEdges()
+        settings.InParallel = parameters.InParallel
+        if not (edges and context.HealModel() and context.PreProcessModel()):
             return
         model = context.GetModel()
         self._faces = faces = list(map(model.GetFace, range(model.FacesNb())))
