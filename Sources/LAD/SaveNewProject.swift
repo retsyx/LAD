@@ -2,6 +2,7 @@ import Foundation
 
 /// A separate design starts from one validated revision with a clean conversation.
 enum SaveNewProject {
+    /// The new design, with a new design's library.
     static func snapshot(from original: LADProject, revisionID: UUID? = nil) throws -> LADProject {
         var revision: ProjectRevision
         if let revisionID {
@@ -34,8 +35,13 @@ enum SaveNewProject {
                           printVersionView: original.printVersionView, printLayoutView: original.printLayoutView,
                           projectionMode: original.projectionMode, displayMode: original.displayMode,
                           recentPartColors: original.recentPartColors, projectMaterials: original.projectMaterials,
-                          library: original.library, libraryExpandedFolderIDs: original.libraryExpandedFolderIDs,
-                          partsPaneFraction: original.partsPaneFraction,
+                          library: ProjectLibrary.initial().items, partsPaneFraction: original.partsPaneFraction,
                           thumbnailData: revision.id == original.selectedRevisionID ? original.thumbnailData : nil)
+    }
+
+    /// Gives the new design the original's library, as Save New does when asked.
+    static func copyLibrary(from original: LADProject, to copy: inout LADProject) {
+        copy.library = original.library
+        copy.libraryExpandedFolderIDs = original.libraryExpandedFolderIDs
     }
 }

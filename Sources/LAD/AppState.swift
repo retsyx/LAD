@@ -107,6 +107,13 @@ final class AppState {
     /// The library folders left open in the library pane. A folder inside a
     /// closed folder stays open for when that folder opens again.
     private(set) var libraryExpandedFolderIDs = Set<UUID>()
+    /// Whether Save New copies the library to the new design.
+    private(set) var saveNewCopiesLibrary = false
+    /// Runs Save New's dialog and returns where to save, or nil when cancelled.
+    /// Tests answer it instead.
+    @ObservationIgnored var runSaveNewPanel: @MainActor (NSSavePanel) -> URL? = {
+        SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
+    }
     /// Opens a library document's staged copy with the app LAD checked. Tests
     /// observe it instead.
     @ObservationIgnored var openLibraryFile: @MainActor (_ file: URL, _ application: URL) async throws -> Void = { file, application in
@@ -907,6 +914,7 @@ final class AppState {
         // The default folders alone don't start saving a new design.
         library = ProjectLibrary.initial()
         libraryExpandedFolderIDs = []
+        saveNewCopiesLibrary = false
         partsPaneFraction = 0.75
         showGrid = true
         printVersionView = false
@@ -3584,8 +3592,9 @@ final class AppState {
 
     func saveNewProject(revisionID: UUID? = nil) {
         guard canSaveNew else { return }
+        let original = projectSnapshot()
         let snapshot: LADProject
-        do { snapshot = try SaveNewProject.snapshot(from: projectSnapshot(), revisionID: revisionID) }
+        do { snapshot = try SaveNewProject.snapshot(from: original, revisionID: revisionID) }
         catch { self.error = error.localizedDescription; return }
         let sessionID = projectSessionID, sourceID = projectID, sourceURL = projectURL
         let panel = NSSavePanel()
@@ -3595,9 +3604,15 @@ final class AppState {
         panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.directoryURL = projectURL?.deletingLastPathComponent() ?? ProjectAutosaveStore.defaultDirectory
         panel.nameFieldStringValue = "\(safeName(title)) copy.lad"
-        guard SavePanelPresentation.runModal(panel) == .OK, let target = panel.url,
-              projectSessionID == sessionID else { return }
+        let options = SaveNewOptionsView(copiesLibrary: saveNewCopiesLibrary)
+        panel.accessoryView = options
+        let chosen = runSaveNewPanel(panel)
+        guard projectSessionID == sessionID else { return }
+        // The design keeps the choice, whether or not it saves the new one.
+        setSaveNewCopiesLibrary(options.copiesLibrary)
+        guard let target = chosen else { return }
         var newProject = snapshot
+        if options.copiesLibrary { SaveNewProject.copyLibrary(from: original, to: &newProject) }
         newProject.projectName = target.deletingPathExtension().lastPathComponent
         Task {
             do {
@@ -3609,6 +3624,12 @@ final class AppState {
                 self.error = "Could not save the new design. \(error.localizedDescription)"
             }
         }
+    }
+
+    private func setSaveNewCopiesLibrary(_ copies: Bool) {
+        guard copies != saveNewCopiesLibrary else { return }
+        saveNewCopiesLibrary = copies
+        autosave()
     }
 
     func saveProject(as newLocation: Bool = false) {
@@ -3948,6 +3969,7 @@ final class AppState {
         // Reading the design validated its library.
         library = ProjectLibrary(validated: project.library ?? [])
         libraryExpandedFolderIDs = Set(project.libraryExpandedFolderIDs ?? [])
+        saveNewCopiesLibrary = project.saveNewCopiesLibrary ?? false
         partsPaneFraction = project.partsPaneFraction
         projectActivity.restore(project.taskAudits ?? [])
         showGrid = project.showGrid ?? true
@@ -4291,6 +4313,7 @@ final class AppState {
                    library: library.isEmpty ? nil : library.items,
                    libraryExpandedFolderIDs: libraryExpandedFolderIDs.isEmpty ? nil
                        : library.items.compactMap { libraryExpandedFolderIDs.contains($0.id) ? $0.id : nil },
+                   saveNewCopiesLibrary: saveNewCopiesLibrary ? true : nil,
                    taskAudits: taskAudits.isEmpty ? nil : taskAudits,
                    queuedRequests: queuedRequests.isEmpty ? nil : queuedRequests,
                    draftPrompt: draftPrompt.isEmpty ? nil : draftPrompt,

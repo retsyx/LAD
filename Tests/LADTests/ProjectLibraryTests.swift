@@ -443,7 +443,7 @@ final class ProjectLibraryTests: XCTestCase {
                           selectedRevisionID: revision.id, projectID: UUID(), library: library.items)
     }
 
-    func testTheLibrarySavesWithTheProjectAndStaysWithSaveNew() throws {
+    func testTheLibrarySavesWithTheProjectAndGoesWithSaveNewWhenAsked() throws {
         let url = try temporaryDirectory().appendingPathComponent("Design.lad", isDirectory: true)
         let library = try library()
         var design = project(library)
@@ -471,8 +471,11 @@ final class ProjectLibraryTests: XCTestCase {
         let asset = url.appendingPathComponent("assets/sha256/\(SHA256.hexDigest(Self.pdf).prefix(2))/\(SHA256.hexDigest(Self.pdf))")
         XCTAssertFalse(FileManager.default.fileExists(atPath: asset.path))
 
-        XCTAssertEqual(try SaveNewProject.snapshot(from: design).library, edited.items,
-                       "The library belongs to the design, so a new design from it keeps it.")
+        var copy = try SaveNewProject.snapshot(from: design)
+        XCTAssertEqual(copy.library?.map(\.name), ProjectLibrary.initial().items.map(\.name),
+                       "A new design starts with a new design's library.")
+        SaveNewProject.copyLibrary(from: design, to: &copy)
+        XCTAssertEqual(copy.library, edited.items)
     }
 
     func testOpenFoldersSaveWithTheDesign() throws {
@@ -484,7 +487,10 @@ final class ProjectLibraryTests: XCTestCase {
         try ProjectStore.write(design, to: url)
         ProjectPackage.clearSessionCache()
         XCTAssertEqual(try ProjectStore.read(from: url).libraryExpandedFolderIDs, [datasheets])
-        XCTAssertEqual(try SaveNewProject.snapshot(from: design).libraryExpandedFolderIDs, [datasheets])
+        var copy = try SaveNewProject.snapshot(from: design)
+        XCTAssertNil(copy.libraryExpandedFolderIDs)
+        SaveNewProject.copyLibrary(from: design, to: &copy)
+        XCTAssertEqual(copy.libraryExpandedFolderIDs, [datasheets])
 
         let motor = try XCTUnwrap(try library.item(atPath: "Datasheets/Motor.pdf")?.id)
         for invalid in [[motor], [UUID()], [datasheets, datasheets]] {

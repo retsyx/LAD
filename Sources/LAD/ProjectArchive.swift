@@ -53,7 +53,7 @@ enum ProjectArchive {
                                partsPaneFraction: project.partsPaneFraction,
                                recentPartColors: project.recentPartColors, projectMaterials: project.projectMaterials,
                                library: library, libraryExpandedFolderIDs: project.libraryExpandedFolderIDs,
-                               taskAudits: taskAudits,
+                               saveNewCopiesLibrary: project.saveNewCopiesLibrary, taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
                                draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: writer.assets)
         return archive
@@ -109,7 +109,8 @@ enum ProjectArchive {
                           projectionMode: archive.projectionMode,
                           displayMode: archive.displayMode, recentPartColors: archive.recentPartColors,
                           projectMaterials: archive.projectMaterials, library: library,
-                          libraryExpandedFolderIDs: archive.libraryExpandedFolderIDs, taskAudits: taskAudits, queuedRequests: queuedRequests,
+                          libraryExpandedFolderIDs: archive.libraryExpandedFolderIDs, saveNewCopiesLibrary: archive.saveNewCopiesLibrary,
+                          taskAudits: taskAudits, queuedRequests: queuedRequests,
                           draftPrompt: archive.draftPrompt, draftAttachments: draftAttachments,
                           queuePaused: archive.queuePaused, partsPaneFraction: archive.partsPaneFraction ?? 0.75)
     }
@@ -132,6 +133,7 @@ enum ProjectArchive {
         var projectMaterials: [PartMaterial]?
         var library: [ArchivedLibraryItem]?
         var libraryExpandedFolderIDs: [UUID]?
+        var saveNewCopiesLibrary: Bool?
         var taskAudits: [ArchivedTaskAudit]?
         var queuedRequests: [ArchivedQueuedRequest]?
         var draftPrompt: String?
