@@ -1056,38 +1056,118 @@ def _preview_bounds(solids):
     return solid_bounds, bounds
 
 
-def edge_metadata(edge, solid_index, local_index, polyline):
-    """Describe a native edge with the values of CadQuery's Edge methods.
+def _topology_describers():
+    """The functions behind face_metadata, edge_metadata and _wire_length.
 
-    One adaptor serves geomType, Length and the analytic fields. Length is
-    still its first evaluation, as on CadQuery's fresh adaptor.
+    A preview describes every face and edge of a design. Binding their native
+    names once per traversal spares an import of each name on every call.
     """
-    from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE
+    from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE, geom_LUT_FACE
     from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp, BRepGProp_Face
     from OCP.GCPnts import GCPnts_AbscissaPoint
-    from OCP.ShapeAnalysis import ShapeAnalysis
-    from OCP.TopoDS import TopoDS_Vertex
-    curve = BRepAdaptor_Curve(edge)
-    start, end = TopoDS_Vertex(), TopoDS_Vertex()
-    ShapeAnalysis.FindBounds_s(edge, start, end)
-    item = {"id": feature_id("edge", solid_index, local_index),
-            "type": geom_LUT_EDGE[curve.GetType()], "length": GCPnts_AbscissaPoint.Length_s(curve),
-            "polyline": polyline,
-            "startPoint": list(BRep_Tool.Pnt_s(start).Coord()), "endPoint": list(BRep_Tool.Pnt_s(end).Coord()),
-            "closed": BRep_Tool.IsClosed_s(edge)}
-    if item["type"] == "LINE":
-        item["direction"] = list(curve.Line().Direction().Coord())
-    elif item["type"] == "CIRCLE":
-        circle = curve.Circle()
-        item.update(radius=circle.Radius(), diameter=2 * circle.Radius(),
-                    center=list(circle.Location().Coord()), axis=list(circle.Axis().Direction().Coord()),
-                    sweepDegrees=abs(curve.LastParameter() - curve.FirstParameter()) * 180 / math.pi)
-    elif item["type"] == "ELLIPSE":
-        ellipse = curve.Ellipse()
-        item.update(majorRadius=ellipse.MajorRadius(), minorRadius=ellipse.MinorRadius(),
-                    center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
-    return item
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    from OCP.GProp import GProp_GProps
+    from OCP.ShapeAnalysis import ShapeAnalysis, ShapeAnalysis_Wire
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_WIRE
+    from OCP.TopExp import TopExp
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS, TopoDS_Vertex
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    def describe_edge(edge, solid_index, local_index, polyline):
+        """Describe a native edge with the values of CadQuery's Edge methods.
+
+        One adaptor serves geomType, Length and the analytic fields. Length is
+        still its first evaluation, as on CadQuery's fresh adaptor.
+        """
+        curve = BRepAdaptor_Curve(edge)
+        start, end = TopoDS_Vertex(), TopoDS_Vertex()
+        ShapeAnalysis.FindBounds_s(edge, start, end)
+        item = {"id": feature_id("edge", solid_index, local_index),
+                "type": geom_LUT_EDGE[curve.GetType()], "length": GCPnts_AbscissaPoint.Length_s(curve),
+                "polyline": polyline,
+                "startPoint": list(BRep_Tool.Pnt_s(start).Coord()), "endPoint": list(BRep_Tool.Pnt_s(end).Coord()),
+                "closed": BRep_Tool.IsClosed_s(edge)}
+        if item["type"] == "LINE":
+            item["direction"] = list(curve.Line().Direction().Coord())
+        elif item["type"] == "CIRCLE":
+            circle = curve.Circle()
+            item.update(radius=circle.Radius(), diameter=2 * circle.Radius(),
+                        center=list(circle.Location().Coord()), axis=list(circle.Axis().Direction().Coord()),
+                        sweepDegrees=abs(curve.LastParameter() - curve.FirstParameter()) * 180 / math.pi)
+        elif item["type"] == "ELLIPSE":
+            ellipse = curve.Ellipse()
+            item.update(majorRadius=ellipse.MajorRadius(), minorRadius=ellipse.MinorRadius(),
+                        center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
+        return item
+
+    def wire_length(wire):
+        """Keep CadQuery's curve integration of a native wire without its one-edge map iterator.
+
+        Summing individual edge lengths is not equivalent for all trimmed or
+        singular wires. Use the identical single-curve/composite-curve choice and
+        native integrator as Wire.Length, retaining its boundary semantics: a
+        single curve adapts the wire's last non-degenerate edge.
+        """
+        analysis = ShapeAnalysis_Wire()
+        analysis.Load(wire)
+        if analysis.NbEdges() == 1:
+            edges = TopTools_IndexedMapOfShape()
+            TopExp.MapShapes_s(wire, TopAbs_EDGE, edges)
+            curve = BRepAdaptor_Curve([edge for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))
+                                       if not BRep_Tool.Degenerated_s(edge)][-1])
+        else:
+            curve = BRepAdaptor_CompCurve(wire)
+        return GCPnts_AbscissaPoint.Length_s(curve)
+
+    def describe_face(face, solid_index, local_index):
+        """Describe a native face with the values of CadQuery's Face methods.
+
+        Area and center are `_shape_measurements`'s single native integral.
+        Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
+        it from the face's untransformed surface; adapting that surface directly
+        skips measuring the face's UV bounds. Wires are measured in
+        `_shape_entities` order: the perimeter's float sum depends on it.
+        """
+        properties = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, properties)
+        surface = GeomAdaptor_Surface(BRep_Tool.Surface_s(face, TopLoc_Location()))
+        wires = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
+        item = {"id": feature_id("face", solid_index, local_index), "type": geom_LUT_FACE[surface.GetType()],
+                "area": properties.Mass(), "center": list(properties.CentreOfMass().Coord()),
+                "perimeter": sum(wire_length(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1))}
+        if item["type"] == "PLANE":
+            # Face.normalAt() evaluates the exact normal at the middle of the UV
+            # bounds. A plane's parametric derivatives are its constant axes, so
+            # the parameter origin gives the identical cross product unmeasured.
+            point, normal = gp_Pnt(), gp_Vec()
+            BRepGProp_Face(face).Normal(0.0, 0.0, point, normal)
+            item["normal"] = list(normal.Normalized().Coord())
+        elif item["type"] == "CYLINDER":
+            cylinder = BRepAdaptor_Surface(face).Cylinder()
+            item.update(radius=cylinder.Radius(), diameter=2 * cylinder.Radius(), axis=list(cylinder.Axis().Direction().Coord()))
+        elif item["type"] == "SPHERE":
+            sphere = BRepAdaptor_Surface(face).Sphere()
+            item.update(radius=sphere.Radius(), diameter=2 * sphere.Radius())
+        elif item["type"] == "TORUS":
+            torus = BRepAdaptor_Surface(face).Torus()
+            item.update(majorRadius=torus.MajorRadius(), minorRadius=torus.MinorRadius(),
+                        axis=list(torus.Axis().Direction().Coord()))
+        elif item["type"] == "CONE":
+            cone = BRepAdaptor_Surface(face).Cone()
+            item.update(axis=list(cone.Axis().Direction().Coord()), semiAngleDegrees=abs(cone.SemiAngle()) * 180 / math.pi)
+        return item
+
+    return describe_face, describe_edge, wire_length
+
+
+def edge_metadata(edge, solid_index, local_index, polyline):
+    """Describe one native edge; see `_topology_describers`."""
+    return _topology_describers()[1](edge, solid_index, local_index, polyline)
 
 
 def _shape_measurements(shape, volume=False):
@@ -1113,72 +1193,13 @@ def part_metadata(solid, solid_index, bounds=None):
 
 
 def _wire_length(wire):
-    """Keep CadQuery's curve integration of a native wire without its one-edge map iterator.
-
-    Summing individual edge lengths is not equivalent for all trimmed or
-    singular wires. Use the identical single-curve/composite-curve choice and
-    native integrator as Wire.Length, retaining its boundary semantics.
-    """
-    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_CompCurve
-    from OCP.GCPnts import GCPnts_AbscissaPoint
-    from OCP.ShapeAnalysis import ShapeAnalysis_Wire
-    analysis = ShapeAnalysis_Wire()
-    analysis.Load(wire)
-    if analysis.NbEdges() == 1:
-        from cadquery.occ_impl.shapes import Wire
-        curve = BRepAdaptor_Curve(_shape_entities(Wire(wire), "Edge")[-1].wrapped)
-    else:
-        curve = BRepAdaptor_CompCurve(wire)
-    return GCPnts_AbscissaPoint.Length_s(curve)
+    """Integrate one native wire's length; see `_topology_describers`."""
+    return _topology_describers()[2](wire)
 
 
 def face_metadata(face, solid_index, local_index):
-    """Describe a face with the values of CadQuery's Face methods.
-
-    Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
-    it from the face's untransformed surface; adapting that surface directly
-    skips measuring the face's UV bounds. Wires are measured in
-    `_shape_entities` order: the perimeter's float sum depends on it.
-    """
-    from cadquery.occ_impl.shape_protocols import geom_LUT_FACE
-    from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.BRepGProp import BRepGProp_Face
-    from OCP.GeomAdaptor import GeomAdaptor_Surface
-    from OCP.gp import gp_Pnt, gp_Vec
-    from OCP.TopAbs import TopAbs_WIRE
-    from OCP.TopExp import TopExp
-    from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS
-    from OCP.TopTools import TopTools_IndexedMapOfShape
-    area, center = _shape_measurements(face)
-    surface = GeomAdaptor_Surface(BRep_Tool.Surface_s(face.wrapped, TopLoc_Location()))
-    wires = TopTools_IndexedMapOfShape()
-    TopExp.MapShapes_s(face.wrapped, TopAbs_WIRE, wires)
-    item = {"id": feature_id("face", solid_index, local_index), "type": geom_LUT_FACE[surface.GetType()],
-            "area": area, "center": center,
-            "perimeter": sum(_wire_length(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1))}
-    if item["type"] == "PLANE":
-        # Face.normalAt() evaluates the exact normal at the middle of the UV
-        # bounds. A plane's parametric derivatives are its constant axes, so
-        # the parameter origin gives the identical cross product unmeasured.
-        point, normal = gp_Pnt(), gp_Vec()
-        BRepGProp_Face(face.wrapped).Normal(0.0, 0.0, point, normal)
-        item["normal"] = list(normal.Normalized().Coord())
-    elif item["type"] == "CYLINDER":
-        cylinder = BRepAdaptor_Surface(face.wrapped).Cylinder()
-        item.update(radius=cylinder.Radius(), diameter=2 * cylinder.Radius(), axis=list(cylinder.Axis().Direction().Coord()))
-    elif item["type"] == "SPHERE":
-        sphere = BRepAdaptor_Surface(face.wrapped).Sphere()
-        item.update(radius=sphere.Radius(), diameter=2 * sphere.Radius())
-    elif item["type"] == "TORUS":
-        torus = BRepAdaptor_Surface(face.wrapped).Torus()
-        item.update(majorRadius=torus.MajorRadius(), minorRadius=torus.MinorRadius(),
-                    axis=list(torus.Axis().Direction().Coord()))
-    elif item["type"] == "CONE":
-        cone = BRepAdaptor_Surface(face.wrapped).Cone()
-        item.update(axis=list(cone.Axis().Direction().Coord()), semiAngleDegrees=abs(cone.SemiAngle()) * 180 / math.pi)
-    return item
+    """Describe one native face; see `_topology_describers`."""
+    return _topology_describers()[0](face, solid_index, local_index)
 
 
 def _preview_rows(values):
@@ -3108,6 +3129,7 @@ def make_preview(shape, preview_stats=None):
     tolerance = max(0.005, min(0.25, diagonal / 1000))
     mesh = _preview_mesh(shape, solids, tolerance)
     _refine_preview_shading(mesh, tolerance)
+    describe_face, describe_edge, _ = _topology_describers()
     # Keep an explicit triangle-to-solid mapping for native part picking. A
     # fused body is one selectable solid; a disconnected union/pattern has
     # multiple selectable solids. Tessellating each solid retains CadQuery's
@@ -3137,7 +3159,7 @@ def make_preview(shape, preview_stats=None):
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, (face, face_edges, poly, location, points, face_normals, face_triangles) in enumerate(mesh[solid_index]):
             face_index = len(topology["faces"])
-            topology["faces"].append(face_metadata(face, solid_index, local_index))
+            topology["faces"].append(describe_face(face.wrapped, solid_index, local_index))
             offset = len(vertices)
             node_count, triangle_count = len(points), len(face_triangles)
             if offset + node_count > MAX_VERTICES or len(triangles) + triangle_count > MAX_TRIANGLES:
@@ -3199,7 +3221,7 @@ def make_preview(shape, preview_stats=None):
             # Seams keep their topology identity with no display polyline.
             points = [] if seam else _preview_edge_polyline(edge, polylines[index], tolerance)
             edge_index = len(topology["edges"])
-            item = edge_metadata(edge, solid_index, local_index, points)
+            item = describe_edge(edge, solid_index, local_index, points)
             local_index += 1
             if seam:
                 item["seam"] = True
@@ -4166,7 +4188,7 @@ def measure_brep(spec, asset_directory, cq, threads):
             elif kind == "edge":
                 topology["edges"].append(edge_metadata(entity.wrapped, owner, local, []))
             else:
-                topology["faces"].append(face_metadata(entity, owner, local))
+                topology["faces"].append(face_metadata(entity.wrapped, owner, local))
         report["topology"] = topology
     if len(entities) != 2:
         if posed:

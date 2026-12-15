@@ -35,7 +35,7 @@ class PreviewPropertyTests(unittest.TestCase):
                 types.add(face.geomType())
                 for candidate in [face, cq.Face(face.wrapped.Reversed())]:
                     with self.subTest(owner=owner, face=local, type=candidate.geomType()):
-                        metadata = face_metadata(candidate, owner, local)
+                        metadata = face_metadata(candidate.wrapped, owner, local)
                         self.assertEqual(metadata["area"], candidate.Area())
                         self.assert_point_equal(metadata["center"], candidate.Center().toTuple())
                         self.assertEqual(metadata["perimeter"], sum(wire.Length() for wire in candidate.Wires()))
@@ -106,7 +106,7 @@ class PreviewPropertyTests(unittest.TestCase):
                             for second in occurrences[index + 1:]),
                         "The cylindrical face fixture must retain both occurrences of its seam.")
         annular_face = next(face for face in annulus.Faces() if len(face.Wires()) == 2)
-        self.assertEqual(face_metadata(annular_face, 0, 0)["perimeter"],
+        self.assertEqual(face_metadata(annular_face.wrapped, 0, 0)["perimeter"],
                          sum(wire.Length() for wire in annular_face.Wires()))
         wires = [cq.Wire.assembleEdges([cq.Edge.makeCircle(3)]),
                  cq.Wire.assembleEdges([cq.Edge.makeCircle(3, angle1=20, angle2=160)]), seam_wire]
