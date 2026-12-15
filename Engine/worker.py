@@ -57,6 +57,9 @@ PREVIEW_GRID_MIN_NODES = 1_000
 PREVIEW_SHADING_NORMAL_DOT = math.cos(math.radians(1.0))
 # Shading refines faces with more cells one at a time, and the rest together.
 PREVIEW_SHADING_BATCH_CELLS = 2_048
+# Dense basis rows (_PreviewSplineSampler.dense_samples) span at most this
+# many poles.
+PREVIEW_SPLINE_DENSE_POLES = 100
 GEOMETRY_TOLERANCE_MM = 1e-4
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
@@ -5365,6 +5368,300 @@ def _preview_shading_select(keys, codes, adjacent, eligible, near, dots, squared
     return selected, owners, projected_parameters
 
 
+def _preview_spline_arrays(surfaces):
+    """Geom_BSplineSurfaces' non-periodic forms as arrays: for each, its
+    homogeneous poles (u rows, v columns, x w, y w, z w, w), flat u and v
+    knot sequences, and u and v degrees.
+
+    Reading poles through Python costs native calls per pole. OpenCascade's
+    binary geometry format writes all surfaces' in one native pass: a count
+    line, then for each a type byte, rational and periodic flags, degrees as
+    16-bit and counts as 32-bit integers, each pole's coordinates and, for
+    rational surfaces, weight as doubles, then each knot and its
+    multiplicity, little-endian. Raises ValueError if the layout is not the
+    expected one.
+    """
+    import io
+    import numpy as np
+    from OCP.BinTools import BinTools_SurfaceSet
+    written = BinTools_SurfaceSet()
+    for surface in surfaces:
+        if surface.IsUPeriodic() or surface.IsVPeriodic():
+            surface = surface.Copy()
+            if surface.IsUPeriodic():
+                surface.SetUNotPeriodic()
+            if surface.IsVPeriodic():
+                surface.SetVNotPeriodic()
+        written.Add(surface)
+    stream = io.BytesIO()
+    written.Write(stream)
+    data = stream.getvalue()
+    header = f"Surfaces {len(surfaces)}\n".encode()
+    if not data.startswith(header):
+        raise ValueError("unexpected surface header")
+    position, result = len(header), []
+    knot_records = np.dtype([("knot", "<f8"), ("multiplicity", "<i4")])
+    for _ in surfaces:
+        if data[position] != 9:  # The B-spline surface type.
+            raise ValueError("unexpected surface record")
+        rational = any(data[position + 1:position + 3])
+        udegree, vdegree, rows, columns, ucount, vcount = struct.unpack_from("<HHiiii", data, position + 5)
+        position += 25
+        width = 4 if rational else 3
+        values = np.frombuffer(data, "<f8", rows * columns * width, position).reshape(rows, columns, width)
+        position += 8 * values.size
+        knots = []
+        for count in (ucount, vcount):
+            records = np.frombuffer(data, knot_records, count, position)
+            position += 12 * count
+            knots.append(np.repeat(records["knot"], records["multiplicity"]))
+        if (len(knots[0]) != rows + udegree + 1 or len(knots[1]) != columns + vdegree + 1
+                or not udegree or not vdegree):
+            raise ValueError("unexpected surface data")
+        poles = np.empty((rows, columns, 4))
+        poles[..., 3] = values[..., 3] if rational else 1.0
+        poles[..., :3] = values[..., :3] * poles[..., 3:] if rational else values
+        result.append((poles, knots[0], knots[1], udegree, vdegree))
+    if position != len(data):
+        raise ValueError("unexpected surface data")
+    return result
+
+
+def _preview_spline_local_basis(knots, degree, parameters, span=None):
+    """The B-spline basis functions of `degree` nonzero at `parameters`, and
+    their first derivatives.
+
+    Returns each parameter's knot span, whose functions span - degree to
+    span are nonzero there, and their values and derivatives as
+    (degree + 1, parameters) arrays: the triangle of Piegl and Tiller's
+    BasisFuns, one degree at a time for all parameters, and its last row of
+    quotients for the derivatives. Spans are chosen as
+    `_preview_spline_basis` chooses them, unless given as indices into
+    `knots`.
+    """
+    import numpy as np
+    x = np.asarray(parameters, dtype=float)
+    if span is None:
+        span = np.clip(np.searchsorted(knots, x, side="right") - 1, degree, len(knots) - degree - 2)
+    steps = np.arange(1, degree + 1)[:, None]
+    # left[j - 1] and right[j - 1] are x's distances from knots span + 1 - j and span + j.
+    left, right = x - knots[span + 1 - steps], knots[span + steps] - x
+    values = np.ones((1, len(x)))
+    for j in range(1, degree + 1):
+        reach = left[j - 1::-1]
+        quotients = values / (right[:j] + reach)
+        values = np.zeros((j + 1, len(x)))
+        values[:j] = right[:j] * quotients
+        values[1:] += reach * quotients
+    derivatives = np.zeros_like(values)
+    derivatives[:-1] -= degree * quotients
+    derivatives[1:] += degree * quotients
+    return span, values, derivatives
+
+
+def _preview_spline_normals(point, along_u, along_v, rational):
+    """Positions and natural normals, the cross products of the u and v
+    derivatives, from homogeneous positions and derivatives."""
+    import numpy as np
+    if not rational:
+        return point[:, :3], _preview_cross(along_u[:, :3], along_v[:, :3])
+    weight = point[:, 3:]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        position = point[:, :3] / weight
+        along_u = (along_u[:, :3] - along_u[:, 3:] * position) / weight
+        along_v = (along_v[:, :3] - along_v[:, 3:] * position) / weight
+    return position, _preview_cross(along_u, along_v)
+
+
+class _PreviewSplineSampler:
+    """A B-spline surface's arrays for evaluating its positions and normals
+    at scattered parameters in NumPy (`_preview_spline_samples`).
+
+    OpenCascade evaluates one parameter pair per native call. A periodic
+    surface's parameters wrap into the period its non-periodic form spans,
+    as OpenCascade normalizes them. Values agree with OpenCascade's to
+    rounding.
+    """
+    __slots__ = ("poles", "rows", "columns", "uknots", "vknots", "udegree", "vdegree", "periods", "rational",
+                 "terms", "dense", "matrix")
+
+    def __init__(self, surface, arrays):
+        poles, self.uknots, self.vknots, self.udegree, self.vdegree = arrays
+        self.rows, self.columns = poles.shape[:2]
+        self.poles = poles.reshape(-1, 4)
+        self.rational = surface.IsURational() or surface.IsVRational()
+        self.periods = tuple((knots[degree], knots[-degree - 1]) if periodic else None
+                             for knots, degree, periodic in ((self.uknots, self.udegree, surface.IsUPeriodic()),
+                                                             (self.vknots, self.vdegree, surface.IsVPeriodic())))
+        # Products of dense basis rows with every pole take fewer operations
+        # per parameter than sums over each parameter's patch of poles,
+        # unless the surface has many poles for its degrees or the rows
+        # many columns.
+        self.terms = (self.udegree + 1) * (self.vdegree + 1)
+        self.dense = (self.rows * self.columns < 25 * self.terms - 200
+                      and max(self.rows, self.columns) <= PREVIEW_SPLINE_DENSE_POLES)
+        self.matrix = None
+
+    def __call__(self, parameters):
+        import numpy as np
+        return _preview_spline_samples([self], np.zeros(len(parameters), dtype=np.int64), parameters)
+
+    def wrapped(self, parameters):
+        """u and v parameters, a periodic direction's wrapped into its period."""
+        import numpy as np
+        result = []
+        for values, period in zip(parameters.T, self.periods):
+            if period is not None:
+                low, high = period
+                outside = (values < low) | (values > high)
+                if outside.any():
+                    values = np.where(outside, low + np.mod(values - low, high - low), values)
+            result.append(values)
+        return result
+
+    def dense_samples(self, parameters):
+        """`_preview_spline_samples` for this surface: dense basis rows along
+        the direction with more poles times every pole, then each
+        parameter's few columns along the other, in blocks of parameters."""
+        import numpy as np
+        u, v = self.wrapped(parameters)
+        bases = (_preview_spline_local_basis(self.uknots, self.udegree, u),
+                 _preview_spline_local_basis(self.vknots, self.vdegree, v))
+        along = 0 if self.rows >= self.columns else 1  # The dense direction.
+        degrees, counts = (self.udegree, self.vdegree), (self.rows, self.columns)
+        if self.matrix is None:
+            poles = self.poles.reshape(self.rows, self.columns, 4)
+            self.matrix = (poles if along == 0 else poles.transpose(1, 0, 2)).reshape(counts[along], -1).copy()
+        (span, values, derivatives), (other_span, other_values, other_derivatives) = bases[along], bases[1 - along]
+        degree, other_degree, other_count = degrees[along], degrees[1 - along], counts[1 - along]
+        point, along_dense, along_other = (np.empty((len(u), 4)) for _ in range(3))
+        block = max(64, (1 << 20) // (counts[along] + 4 * other_count))
+        for start in range(0, len(u), block):
+            stop = min(len(u), start + block)
+            rows = np.arange(stop - start)[:, None]
+            dense = np.zeros((2 * (stop - start), counts[along]))
+            columns = span[start:stop, None] - degree + np.arange(degree + 1)
+            dense[rows, columns] = values[:, start:stop].T
+            dense[stop - start + rows, columns] = derivatives[:, start:stop].T
+            product = (dense @ self.matrix).reshape(2, stop - start, other_count, 4)
+            patch = product[:, rows, other_span[start:stop, None] - other_degree + np.arange(other_degree + 1)]
+            point[start:stop] = np.einsum("jn,njc->nc", other_values[:, start:stop], patch[0])
+            along_other[start:stop] = np.einsum("jn,njc->nc", other_derivatives[:, start:stop], patch[0])
+            along_dense[start:stop] = np.einsum("jn,njc->nc", other_values[:, start:stop], patch[1])
+        along_u, along_v = (along_dense, along_other) if along == 0 else (along_other, along_dense)
+        return _preview_spline_normals(point, along_u, along_v, self.rational)
+
+
+def _preview_spline_patch_samples(group, parameters):
+    """`_preview_spline_samples` for samplers of one degree pair: each
+    parameter's nonzero basis functions and derivatives
+    (`_preview_spline_local_basis`) weight its patch of homogeneous poles,
+    one pole offset at a time for every parameter of every surface.
+    `group` lists (sampler, number of parameters), in the order of
+    `parameters`."""
+    import numpy as np
+    p, q = group[0][0].udegree, group[0][0].vdegree
+    count = len(parameters)
+    if len(group) == 1:
+        sampler = group[0][0]
+        u, v = sampler.wrapped(parameters)
+        poles, uknots, vknots, columns = sampler.poles, sampler.uknots, sampler.vknots, sampler.columns
+        uspan, ubasis, uderivatives = _preview_spline_local_basis(uknots, p, u)
+        vspan, vbasis, vderivatives = _preview_spline_local_basis(vknots, q, v)
+        first = (uspan - p) * columns + (vspan - q)
+        rational = sampler.rational
+    else:
+        # Every surface's knots and poles in one array each; spans index them.
+        u, v, uspan, vspan, offsets = (np.empty(count), np.empty(count), np.empty(count, dtype=np.int64),
+                                       np.empty(count, dtype=np.int64), [0, 0, 0])
+        first, columns, start = np.empty(count, dtype=np.int64), np.empty(count, dtype=np.int64), 0
+        for sampler, size in group:
+            stop = start + size
+            u[start:stop], v[start:stop] = sampler.wrapped(parameters[start:stop])
+            for target, values, knots, degree, offset in ((uspan, u, sampler.uknots, p, offsets[0]),
+                                                          (vspan, v, sampler.vknots, q, offsets[1])):
+                target[start:stop] = offset + np.clip(np.searchsorted(knots, values[start:stop], side="right") - 1,
+                                                      degree, len(knots) - degree - 2)
+            first[start:stop] = (offsets[2] + (uspan[start:stop] - offsets[0] - p) * sampler.columns
+                                 + (vspan[start:stop] - offsets[1] - q))
+            columns[start:stop] = sampler.columns
+            offsets = [offsets[0] + len(sampler.uknots), offsets[1] + len(sampler.vknots),
+                       offsets[2] + len(sampler.poles)]
+            start = stop
+        uknots = np.concatenate([sampler.uknots for sampler, _ in group])
+        vknots = np.concatenate([sampler.vknots for sampler, _ in group])
+        poles = np.concatenate([sampler.poles for sampler, _ in group])
+        _, ubasis, uderivatives = _preview_spline_local_basis(uknots, p, u, uspan)
+        _, vbasis, vderivatives = _preview_spline_local_basis(vknots, q, v, vspan)
+        rational = any(sampler.rational for sampler, _ in group)
+    point, along_u, along_v = np.zeros((count, 4)), np.zeros((count, 4)), np.zeros((count, 4))
+    for i in range(p + 1):
+        row, row_v = np.zeros((count, 4)), np.zeros((count, 4))
+        for j in range(q + 1):
+            patch = poles.take(first + (i * columns + j), axis=0)
+            row += vbasis[j, :, None] * patch
+            row_v += vderivatives[j, :, None] * patch
+        point += ubasis[i, :, None] * row
+        along_u += uderivatives[i, :, None] * row
+        along_v += ubasis[i, :, None] * row_v
+    return _preview_spline_normals(point, along_u, along_v, rational)
+
+
+def _preview_spline_samples(samplers, which, parameters):
+    """Positions and natural normals, the cross products of the u and v
+    derivatives, at rows of UV parameters, row r on samplers[which[r]].
+
+    A surface whose sampler prefers dense products takes `dense_samples`
+    where its rows' patch sums would cost more than a dense call's fixed
+    cost: over 10,000 rows times its patch's terms beyond 20. The other
+    rows take `_preview_spline_patch_samples` together, by degrees. Each
+    row's values depend on its surface, parameters and row count alone.
+    """
+    import numpy as np
+    if len(samplers) == 1:
+        sampler = samplers[0]
+        if sampler.dense and len(parameters) * (sampler.terms - 20) > 10_000:
+            return sampler.dense_samples(parameters)
+        return _preview_spline_patch_samples([(sampler, len(parameters))], parameters)
+    positions, normals = np.empty((len(parameters), 3)), np.empty((len(parameters), 3))
+    order = np.argsort(which, kind="stable")
+    ends = np.flatnonzero(np.diff(which[order])).tolist()
+    patches = {}
+    for start, stop in zip([0, *(end + 1 for end in ends)], [*(end + 1 for end in ends), len(order)]):
+        sampler, rows = samplers[which[order[start]]], order[start:stop]
+        if sampler.dense and len(rows) * (sampler.terms - 20) > 10_000:
+            positions[rows], normals[rows] = sampler.dense_samples(parameters[rows])
+        else:
+            patches.setdefault((sampler.udegree, sampler.vdegree), []).append((sampler, rows))
+    for group in patches.values():
+        rows = np.concatenate([rows for _, rows in group])
+        positions[rows], normals[rows] = _preview_spline_patch_samples(
+            [(sampler, len(rows)) for sampler, rows in group], parameters[rows])
+    return positions, normals
+
+
+def _preview_spline_samplers(adaptors):
+    """A `_PreviewSplineSampler` for each adaptor's B-spline or Bezier
+    surface, in the adaptor's coordinates, or None for another type."""
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.GeomConvert import GeomConvert
+    surfaces = []
+    for adaptor in adaptors:
+        kind = adaptor.GetType()
+        if kind == GeomAbs_SurfaceType.GeomAbs_BSplineSurface:
+            surfaces.append(adaptor.BSpline())
+        elif kind == GeomAbs_SurfaceType.GeomAbs_BezierSurface:
+            surfaces.append(GeomConvert.SurfaceToBSplineSurface_s(adaptor.Bezier()))
+        else:
+            surfaces.append(None)
+    present = [surface for surface in surfaces if surface is not None]
+    try:
+        arrays = iter(_preview_spline_arrays(present) if present else ())
+    except ValueError:
+        return [None] * len(surfaces)  # OpenCascade evaluates them instead.
+    return [None if surface is None else _PreviewSplineSampler(surface, next(arrays)) for surface in surfaces]
+
+
 @cache
 def _preview_sample_slots():
     """Scratch native points and vectors that `_preview_surface_samples`
@@ -5420,6 +5717,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepGProp import BRepGProp_Face
     from OCP.TopAbs import TopAbs_Orientation
 
@@ -5440,7 +5738,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
     uv = None
     sample_codes, sample_values = np.empty(0, dtype=np.int64), np.empty((0, 6))
     boundary_codes, boundaries = np.empty(0, dtype=np.int64), set()
-    projections, surfaces, exact_surfaces = {}, {}, {}
+    projections, surfaces, samplers, exact_surfaces = {}, {}, {}, {}
     candidate_limit = samples_left // 4
 
     def unit(values):
@@ -5467,11 +5765,29 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
 
     def evaluate(indices, parameters):
         """Exact positions and unit normals on faces `indices` at rows of UV
-        parameters, each face's rows together, NaN where undefined."""
+        parameters, NaN where undefined.
+
+        NumPy evaluates B-spline and Bezier faces' parameters together
+        (`_preview_spline_samples`), with BRepGProp_Face's normal: the
+        derivatives' cross product, located and reversed with the face.
+        """
         values = np.empty((len(parameters), 7))
-        bounds = [0, *(np.flatnonzero(indices[1:] != indices[:-1]) + 1).tolist(), len(indices)]
-        for start, end in zip(bounds, bounds[1:]):
-            values[start:end] = native(int(indices[start]), parameters[start:end])
+        faces = [int(indices[0])] if count == 1 else np.unique(indices).tolist()
+        missing = [index for index in faces if index not in samplers]
+        if missing:
+            samplers.update(zip(missing, _preview_spline_samplers(
+                [BRepAdaptor_Surface(chunks[index].face, False) for index in missing])))
+        spline = np.fromiter((samplers[index] is not None for index in faces), dtype=bool, count=len(faces))
+        numbered = np.zeros(len(indices), dtype=np.int64) if count == 1 else np.searchsorted(faces, indices)
+        rows = np.flatnonzero(spline[numbered])
+        if len(rows):
+            listed = [samplers[index] for index in faces]
+            values[rows, :3], values[rows, 3:6] = _preview_spline_samples(listed, numbered[rows], parameters[rows])
+            values[rows, 3:6] *= signs[indices[rows], None]
+            values[rows, 6] = np.sqrt(np.einsum("ni,ni->n", values[rows, 3:6], values[rows, 3:6]))
+        for index in np.asarray(faces)[~spline].tolist():
+            rows = np.flatnonzero(indices == index)
+            values[rows] = native(index, parameters[rows])
         return unit(values)
 
     def probe(codes, midpoints, faces):
@@ -5479,8 +5795,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         in request order.
 
         New tuples are evaluated in order of first request until the sample
-        budget is spent; later new ones are unavailable (NaN). Requests come
-        in face order, so each face's new tuples are evaluated together.
+        budget is spent; later new ones are unavailable (NaN).
         """
         nonlocal sample_codes, sample_values
         keys, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
@@ -5512,6 +5827,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
             result = _preview_shading_project_midpoint(exact_surfaces[index], parameters, midpoint, tolerance)
             projections[key] = None
             if result is not None:
+                # A single sample evaluates faster natively.
                 sample = unit(native(index, np.asarray([result])))[0]
                 fraction = np.dot(sample[:3] - xyz[start], chord) / np.dot(chord, chord)
                 if np.all(np.isfinite(sample)) and 0.1 <= fraction <= 0.9:

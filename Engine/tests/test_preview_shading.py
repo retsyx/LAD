@@ -323,6 +323,62 @@ class PreviewShadingTests(unittest.TestCase):
         np.testing.assert_array_equal(positions, np.vstack((xyz, (6, 0, 0))))
         np.testing.assert_array_equal(triangles[:2], cells[:2])
 
+    def test_spline_samples_match_native_evaluation(self):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepGProp import BRepGProp_Face
+        from OCP.BRepTools import BRepTools
+        from OCP.TopAbs import TopAbs_Orientation
+        from OCP.TopoDS import TopoDS
+        from OCP.gp import gp_Vec
+        rng = np.random.default_rng(3)
+        # Rational and periodic surfaces, a degree 14 bend, located and
+        # reversed faces.
+        shape = cq.Solid.makeTorus(5, 2).fuse(cq.Solid.makeSphere(3).translate((0, 0, 4))).toNURBS()
+        shape = cq.Compound.makeCompound([shape, self.assembly().translate((0, 0, -20))])
+        shape = shape.rotate((0, 0, 0), (1, 1, 0), 30).translate((2, -1, 3))
+        faces = [face.wrapped for face in shape.Faces()]
+        faces += [TopoDS.Face_s(face.Reversed()) for face in faces]
+        samplers = worker._preview_spline_samplers([BRepAdaptor_Surface(face, False) for face in faces])
+        checked, dense, rows = 0, 0, []
+        for face, sampler in zip(faces, samplers):
+            if sampler is None:
+                continue
+            checked += 1
+            dense += sampler.dense
+            u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+            parameters = np.column_stack((rng.uniform(u0, u1, 100), rng.uniform(v0, v1, 100)))
+            surface = BRepAdaptor_Surface(face, False).BSpline()
+            for axis, periodic, period in ((0, surface.IsUPeriodic(), surface.UPeriod),
+                                           (1, surface.IsVPeriodic(), surface.VPeriod)):
+                if periodic:
+                    parameters[:30, axis] += period() * rng.integers(-2, 3, 30)
+            rows.append(parameters)
+            native = BRepGProp_Face(face)
+            sign = -1 if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
+            expected = []
+            for u, v in parameters:
+                point, vector = gp_Pnt(), gp_Vec()
+                native.Normal(u, v, point, vector)
+                expected.append((*point.Coord(), *(sign * value for value in vector.Coord())))
+            expected = np.asarray(expected)
+            for positions, normals in (sampler.dense_samples(parameters),
+                                       worker._preview_spline_patch_samples([(sampler, 100)], parameters)):
+                np.testing.assert_allclose(positions, expected[:, :3], rtol=0, atol=1e-9)
+                np.testing.assert_allclose(normals, expected[:, 3:], rtol=1e-9, atol=1e-9)
+        self.assertGreater(checked, 6)
+        self.assertTrue(0 < dense < checked)
+        # Each row's values depend on its surface and parameters alone, also
+        # among other surfaces' rows.
+        present = [sampler for sampler in samplers if sampler is not None]
+        which = rng.permutation(np.repeat(np.arange(len(present)), 100))
+        parameters = np.empty((len(which), 2))
+        for index in range(len(present)):
+            parameters[which == index] = rows[index]
+        together = worker._preview_spline_samples(present, which, parameters)
+        for index, sampler in enumerate(present):
+            alone = worker._preview_spline_samples([sampler], np.zeros(100, dtype=np.int64), rows[index])
+            for joint, single in zip(together, alone):
+                np.testing.assert_array_equal(joint[which == index], single)
 
 if __name__ == '__main__':
     unittest.main()
