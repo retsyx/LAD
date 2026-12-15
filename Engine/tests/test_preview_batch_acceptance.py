@@ -266,6 +266,42 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                 self.assertEqual(unit[index - 1].tobytes(), exact(expected))
         self.assertEqual(directionless, 1)
 
+    def test_coverage_audit_flags_exactly_the_defective_faces(self):
+        # A unit square of two facets with its four native trim segments, a
+        # strip closed by a seam whose two polygons share their nodes, and
+        # the same square with a zero-length boundary edge collapsing a node.
+        square = (np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=float),
+                  np.array([[0, 1, 2], [0, 2, 3]]), np.array([[0, 1], [1, 2], [2, 3], [3, 0]]), np.empty((0, 2), int))
+        strip = (np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1], [1, 0, 1]], dtype=float),
+                 np.array([[0, 1, 3], [0, 3, 2], [1, 0, 2], [1, 2, 3]]),
+                 np.array([[0, 2], [1, 3], [2, 0], [3, 1]]), np.array([[0, 2], [1, 3], [2, 0], [3, 1]]))
+        pole = (np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 1, 0]], dtype=float),
+                np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4]]), np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]]),
+                np.empty((0, 2), int))
+        flipped = (square[0], np.array([[0, 1, 2], [0, 3, 2]]), *square[2:])
+        cases = {"healthy": (square, False), "seam": (strip, False), "collapsed": (pole, False),
+                 "missing facet": ((square[0], square[1][:1], *square[2:]), True),
+                 "doubled facet": ((square[0], square[1][[0, 1, 1]], *square[2:]), True),
+                 "flipped facet": (flipped, True),
+                 "open seam": ((*strip[:3], np.empty((0, 2), int)), True),
+                 "unmatched segment": ((*square[:2], np.array([[0, 1], [1, 2], [2, 3], [3, 0], [1, 3]]),
+                                        square[3]), True)}
+        for name, ((xyz, cells, native, seams), expected) in cases.items():
+            with self.subTest(name):
+                defective = worker._preview_coverage_defects(xyz, cells, np.array([0, len(xyz)]), native, seams)
+                self.assertEqual(defective.tolist(), [expected])
+        # Faces audited together are flagged as each alone.
+        xyz, cells, native, seams, offsets = [], [], [], [], [0]
+        for (points, triangles, segments, seam_segments), _ in cases.values():
+            xyz.append(points)
+            cells.append(triangles + offsets[-1])
+            native.append(segments + offsets[-1])
+            seams.append(seam_segments + offsets[-1])
+            offsets.append(offsets[-1] + len(points))
+        defective = worker._preview_coverage_defects(np.concatenate(xyz), np.concatenate(cells), np.array(offsets),
+                                                     np.concatenate(native), np.concatenate(seams))
+        self.assertEqual(defective.tolist(), [expected for _, expected in cases.values()])
+
     def test_batched_uv_midpoints_match_numpy_mean(self):
         uv = np.random.default_rng(7).normal(scale=1e3, size=(64, 2))
         for nodes in ((3, 17), (2, 40, 63), (0, 1), (5, 6, 7)):

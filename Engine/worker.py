@@ -1937,14 +1937,40 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign, re
     return indices
 
 
-def _preview_cell_orientation(xyz, exact, cells):
-    """Each cell's facet normal against its mean exact normal, and its doubled area."""
+def _preview_cell_corners(values, cells):
+    """Each cell's first, second and third corner's rows of `values`.
+
+    np.take gathers whole rows faster than fancy indexing, more so by
+    contiguous index columns.
+    """
     import numpy as np
-    corners = xyz[cells]
-    planes = _preview_cross(corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :])
+    return [values.take(column, axis=0) for column in np.ascontiguousarray(np.asarray(cells).T)]
+
+
+def _preview_cell_edges(xyz, cells):
+    """Each cell's edge vectors from its first corner to its second, from its
+    second to its third and from its first to its third."""
+    first, second, third = _preview_cell_corners(xyz, cells)
+    return second - first, third - second, third - first
+
+
+def _preview_cell_orientation(xyz, exact, cells, edges=None):
+    """Each cell's facet normal against its mean exact normal, and its doubled area.
+
+    `edges` holds the cells' `_preview_cell_edges` where already computed.
+    """
+    import numpy as np
+    first, _, third = _preview_cell_edges(xyz, cells) if edges is None else edges
+    planes = _preview_cross(first, third)
     lengths = np.linalg.norm(planes, axis=-1)
-    dots = np.divide((planes * exact[cells].mean(axis=-2)).sum(axis=-1), lengths,
-                     out=np.zeros_like(lengths), where=lengths > 1e-20)
+    # The corners' mean as np.mean computes it: summed from zero, which
+    # leaves no negative zero, and divided by their count.
+    mean, second, third = _preview_cell_corners(exact, cells)
+    mean += 0.0
+    mean += second
+    mean += third
+    mean /= 3
+    dots = np.divide((planes * mean).sum(axis=-1), lengths, out=np.zeros_like(lengths), where=lengths > 1e-20)
     return dots, lengths
 
 
@@ -2444,6 +2470,14 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
     return xyz, exact, np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
 
 
+@cache
+def _preview_trim_natives():
+    """BRep_Tool.IsClosed_s, BRep_Tool.PolygonOnTriangulation_s and TopoDS.Edge."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopoDS import TopoDS
+    return BRep_Tool.IsClosed_s, BRep_Tool.PolygonOnTriangulation_s, TopoDS.Edge
+
+
 class _PreviewTrims:
     """Native trim polygons of faces' triangulations, read into flat lists.
 
@@ -2462,9 +2496,7 @@ class _PreviewTrims:
 
         A polygon's nodes are numbered from 1 to its NbNodes.
         """
-        from OCP.BRep import BRep_Tool
-        from OCP.TopoDS import TopoDS
-        closed, polygon_on = BRep_Tool.IsClosed_s, BRep_Tool.PolygonOnTriangulation_s
+        closed, polygon_on, cast = _preview_trim_natives()
         nodes, lengths, seams, owned = self.nodes, self.lengths, self.seams, self.edges
         first = len(lengths)
         for edge in edges:
@@ -2479,7 +2511,7 @@ class _PreviewTrims:
                 lengths.append(count)
                 seams.append(seam)
             if seam:
-                polygon = polygon_on(TopoDS.Edge(edge.Reversed()), poly, location)
+                polygon = polygon_on(cast(edge.Reversed()), poly, location)
                 if polygon is not None:
                     count = polygon.NbNodes()
                     nodes.extend(map(polygon.Node, range(1, count + 1)))
@@ -2867,7 +2899,7 @@ def _preview_sorted_isin(values, keys):
     return keys[np.minimum(np.searchsorted(keys, values), len(keys) - 1)] == values
 
 
-def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs):
+def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edges=None):
     """For each face, whether `_preview_repair_coverage` would change or reject it.
 
     The same audit in array operations over faces whose nodes occupy
@@ -2876,19 +2908,21 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs):
     Zero-length edges collapse their endpoints, and every native trim
     segment must bound exactly one oriented facet (two for seams) with no
     other open or overlapping edge. Only collapse classes matter, not their
-    representatives.
+    representatives. `edges` holds the cells' `_preview_cell_edges` where
+    already computed.
     """
     import numpy as np
     total, faces = int(offsets[-1]), len(offsets) - 1
-    keys = np.arange(total, dtype=np.int64)
     # A superset of math.dist <= 1e-12; the exact test decides each candidate.
-    corners = xyz[cells]
-    cell_deltas = corners - corners[:, [1, 2, 0]]
-    native_deltas = xyz[native_pairs[:, 0]] - xyz[native_pairs[:, 1]]
-    near_cells = (np.einsum("ijk,ijk->ij", cell_deltas, cell_deltas) <= 4e-24).reshape(-1)
+    near_cells = np.stack([np.einsum("ij,ij->i", edge, edge) for edge in
+                           (_preview_cell_edges(xyz, cells) if edges is None else edges)], axis=1).reshape(-1) <= 4e-24
+    native_deltas = xyz.take(native_pairs[:, 0], axis=0) - xyz.take(native_pairs[:, 1], axis=0)
     near_native = np.einsum("ij,ij->i", native_deltas, native_deltas) <= 4e-24
+    # Without collapses each node is its own key and every cell a facet.
+    corner_keys, natives, seams = cells, native_pairs, seam_pairs
     if near_cells.any() or near_native.any():
-        cell_edges = np.stack((cells, cells[:, [1, 2, 0]]), axis=-1).reshape(-1, 2)
+        keys = np.arange(total, dtype=np.int64)
+        cell_edges = np.stack((cells[:, [0, 1, 0]], cells[:, [1, 2, 2]]), axis=-1).reshape(-1, 2)
         parents = {}
 
         def root(index):
@@ -2901,38 +2935,35 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs):
                 parents[root(b)] = root(a)
         for index in list(parents):
             keys[index] = root(index)
+        corner_keys, natives, seams = keys[cells], keys[native_pairs], keys[seam_pairs]
+        corner_keys = corner_keys[(corner_keys[:, 0] != corner_keys[:, 1]) & (corner_keys[:, 1] != corner_keys[:, 2])
+                                  & (corner_keys[:, 0] != corner_keys[:, 2])]
 
-    corner_keys = keys[cells]
-    facets = ((corner_keys[:, 0] != corner_keys[:, 1]) & (corner_keys[:, 1] != corner_keys[:, 2])
-              & (corner_keys[:, 0] != corner_keys[:, 2]))
-    left, right = corner_keys[facets].reshape(-1), corner_keys[facets][:, [1, 2, 0]].reshape(-1)
-    # Sorting each facet edge's key with its direction in the low bit
-    # yields every distinct edge's facet count and direction balance.
-    coded = np.sort((np.minimum(left, right) * total + np.maximum(left, right)) * 2 + (left < right))
-    edge_keys = coded >> 1
-    starts = np.flatnonzero(np.diff(edge_keys, prepend=-1))
-    unique, counts = edge_keys[starts], np.diff(starts, append=len(coded))
-    balance = 2 * np.add.reduceat(coded & 1, starts) - counts
-
-    def present(pairs):
-        """Which distinct facet edges the native segments `pairs` match, and
-        the keys of segments that match none."""
-        left, right = keys[pairs[:, 0]], keys[pairs[:, 1]]
-        # Sorted keys search faster, and only which keys match matters.
-        pair_keys = np.sort((np.minimum(left, right) * total + np.maximum(left, right))[left != right])
-        positions = np.searchsorted(unique, pair_keys)
-        found = positions < len(unique)
-        found[found] = unique[positions[found]] == pair_keys[found]
-        matched = np.zeros(len(unique), dtype=bool)
-        matched[positions[found]] = True
-        return matched, pair_keys[~found]
-    in_native, missing = present(native_pairs)
-    in_seams, _ = present(seam_pairs)
+    def edge_keys(left, right):
+        return np.minimum(left, right) * total + np.maximum(left, right)
+    # One sort of every facet edge's key, tagged 0 or 1 by its direction,
+    # and every native segment's, tagged 2 or, on a seam, 3, yields each
+    # distinct edge's facet count and direction balance and whether native
+    # segments and seams lie on it, its tags ascending.
+    left, right = corner_keys.reshape(-1), corner_keys[:, [1, 2, 0]].reshape(-1)
+    natives, seams = natives[natives[:, 0] != natives[:, 1]], seams[seams[:, 0] != seams[:, 1]]
+    codes = np.sort(np.concatenate((edge_keys(left, right) * 4 + (left < right),
+                                    edge_keys(natives[:, 0], natives[:, 1]) * 4 + 2,
+                                    edge_keys(seams[:, 0], seams[:, 1]) * 4 + 3)))
+    keys, tags = codes >> 2, codes & 3
+    starts = np.flatnonzero(np.diff(keys, prepend=-1))
+    ends = np.append(starts[1:], len(codes))
+    facet_edges = np.concatenate(([0], np.cumsum(tags < 2)))
+    forward = np.concatenate(([0], np.cumsum(tags == 1)))
+    counts = facet_edges[ends] - facet_edges[starts]
+    balance = 2 * (forward[ends] - forward[starts]) - counts
+    last = tags[ends - 1]
+    in_native, in_seams = last >= 2, last == 3
+    # A native segment no facet edge matches has no facets.
     wrong = ((counts > 2) | ((counts == 2) & (balance != 0)) | (in_native & (counts != 1) & ~in_seams)
-             | ((counts == 1) & ~in_native))
+             | ((counts == 1) & ~in_native) | (counts == 0))
     defective = np.zeros(faces, dtype=bool)
-    for flagged in (unique[wrong], missing):
-        defective[np.searchsorted(offsets, flagged // total, side="right") - 1] = True
+    defective[np.searchsorted(offsets, keys[starts[wrong]] // total, side="right") - 1] = True
     return defective
 
 
@@ -2963,12 +2994,14 @@ def _preview_accept_faces(entries, accepted, instances=None):
     # Faces of one solid share its location; equal locations have equal
     # transformations.
     placements = {}
+    triangulation, reversed_face = BRep_Tool.Triangulation_s, TopAbs_Orientation.TopAbs_REVERSED
     for key, face, edges in entries:
         location = TopLoc_Location()
-        poly = BRep_Tool.Triangulation_s(face, location)
-        if poly is None or not poly.NbTriangles():
+        poly = triangulation(face, location)
+        count = 0 if poly is None else poly.NbTriangles()
+        if not count:
             break
-        node_total, cell_total = node_total + poly.NbNodes(), cell_total + poly.NbTriangles()
+        node_total, cell_total = node_total + poly.NbNodes(), cell_total + count
         if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
         code = location.HashCode()
@@ -2992,7 +3025,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
                     computed.add(poly)
                 except Exception:
                     pass  # The per-face reading recovers affected nodes.
-        reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+        reverse = face.Orientation() == reversed_face
         mark = trims.mark()
         try:
             # The face's orientation also orients its edges' seam polygons.
@@ -3052,12 +3085,13 @@ def _preview_accept_faces(entries, accepted, instances=None):
     xyz, exact = np.concatenate(points), np.concatenate(normals)
     cells = np.concatenate(triangles) + np.repeat(offsets[:-1], cell_counts)[:, None]
     # Retriangulation leaves a face unchanged without inward cells.
-    dots, lengths = _preview_cell_orientation(xyz, exact, cells)
+    edges = _preview_cell_edges(xyz, cells)
+    dots, lengths = _preview_cell_orientation(xyz, exact, cells, edges)
     inward = np.zeros(len(read), dtype=bool)
     inward[np.repeat(np.arange(len(read)), cell_counts)[(lengths > 1e-12) & (dots < -1e-8 / 3)]] = True
     # A single native triangle needs no boundary graph.
     trivial = (sizes == 3) & (cell_counts == 1)
-    defective = _preview_coverage_defects(xyz, cells, offsets, *trims.pairs(offsets))
+    defective = _preview_coverage_defects(xyz, cells, offsets, *trims.pairs(offsets), edges)
     healthy = (~inward & (trivial | ~defective)).tolist()
     # Each edge's own polygon, as node indices of its face.
     trim_nodes = np.asarray(trims.nodes, dtype=np.int64) - 1
