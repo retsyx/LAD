@@ -62,15 +62,18 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         with self.assertRaises(worker._PreviewMeshError):
             self.audit_face(face, poly, location, [normal[:] for _ in range(6)])
 
-    def curved_triangle(self, amplitude, centroid_inward=False):
+    def curved_triangle(self, amplitude, centroid_inward=False, stretch=0):
         # An extruded Bezier graph has no inverted UV mapping, even when its
         # small waves reverse the corner normals relative to a display chord.
         # The cubic's centroid faces the chord; the quartic's faces away.
+        # A `stretch` reparameterizes the extrusion unevenly along the same
+        # sheet, moving interior UV samples away from the chord's points.
         heights = [0, -2.5, -97 / 6, 3.5, 1] if centroid_inward else [0, -10 / 3, 13 / 3, 1]
-        poles = TColgp_Array2OfPnt(1, 2, 1, len(heights))
-        for u in range(1, 3):
+        columns = [0, .5 + stretch, 1] if stretch else [0, 1]
+        poles = TColgp_Array2OfPnt(1, len(columns), 1, len(heights))
+        for u, x in enumerate(columns, 1):
             for v, height in enumerate(heights, 1):
-                poles.SetValue(u, v, gp_Pnt(u - 1, amplitude * (v - 1) / (len(heights) - 1),
+                poles.SetValue(u, v, gp_Pnt(x, amplitude * (v - 1) / (len(heights) - 1),
                                           amplitude * height))
         surface = Geom_BezierSurface(poles)
         face = cq.Face(BRepBuilderAPI_MakeFace(surface, 1e-9).Face())
@@ -143,7 +146,9 @@ class PreviewMeshSafetyTests(unittest.TestCase):
 
     def test_suspect_cells_of_one_face_share_one_projector(self):
         import OCP.GeomAPI
-        face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True)
+        # Samples whose own surface points lie beyond the kernel's precision
+        # need global projections to excuse the wrinkle.
+        face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True, stretch=.004)
         real = OCP.GeomAPI.GeomAPI_ProjectPointOnSurf
         distance = worker._SurfaceProjector.lower_distance
         with mock.patch('OCP.GeomAPI.GeomAPI_ProjectPointOnSurf', side_effect=real) as constructed, \
@@ -152,6 +157,12 @@ class PreviewMeshSafetyTests(unittest.TestCase):
             self.assertEqual(self.audit_curved_triangle(face, poly, points, normals), [[0, 1, 2]])
         self.assertGreater(projected.call_count, 1)
         self.assertEqual(constructed.call_count, 1)
+
+    def test_wrinkle_within_precision_of_its_surface_points_needs_no_projection(self):
+        face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True)
+        with mock.patch.object(worker._SurfaceProjector, 'lower_distance', autospec=True) as projected:
+            self.assertEqual(self.audit_curved_triangle(face, poly, points, normals), [[0, 1, 2]])
+        projected.assert_not_called()
 
     def test_above_tolerance_curved_fold_remains_rejected(self):
         face, poly, points, normals = self.curved_triangle(1e-3, centroid_inward=True)

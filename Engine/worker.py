@@ -1545,11 +1545,15 @@ def _preview_triangle_matches_surface(face, corners, uv, tolerance, distance_lim
                 point = [sum(weights[index] * corners[index][axis] for index in range(3)) for axis in range(3)]
                 u, v = [sum(weights[index] * uv[index][axis] for index in range(3)) for axis in range(2)]
                 expected = surface.Value(u, v).Coord()
-                if (not all(math.isfinite(value) for value in [*point, *expected])
-                        or math.dist(point, expected) > tolerance):
+                if not all(math.isfinite(value) for value in [*point, *expected]):
                     return False
-                if distance_limit >= tolerance:
-                    continue  # The corresponding surface point already proves this bound.
+                distance = math.dist(point, expected)
+                if distance > tolerance:
+                    return False
+                if distance <= distance_limit:
+                    # The corresponding surface point already proves this
+                    # bound, sparing a global projection of milliseconds.
+                    continue
                 distance = projector.lower_distance(point)
                 if distance is None or not distance <= distance_limit:
                     return False
