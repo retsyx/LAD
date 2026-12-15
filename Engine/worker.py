@@ -11,6 +11,7 @@ import argparse
 from contextvars import ContextVar
 from contextlib import contextmanager
 import hashlib
+from itertools import chain, repeat
 import json
 import math
 import os
@@ -1257,18 +1258,26 @@ def _preview_native_normals(poly, transform, reverse):
     """Native lighting normals as `_preview_face_normals` reads them, or None.
 
     gp_Dir.Transformed leaves directions unchanged for identity and translated
-    placements, so those read every node in one pass with the same values:
-    None for a non-finite normal, negated on a reversed face. Other placements,
-    and a node whose stored normal cannot form a direction, use the per-node
-    reading instead.
+    placements, so those read every node without it, with the same values:
+    None for a non-finite normal, negated on a reversed face. Other placements
+    transform each node natively, and a node whose stored normal cannot form
+    a direction needs the per-node reading.
     """
-    from OCP.gp import gp_TrsfForm
+    from OCP.gp import gp_Dir, gp_TrsfForm
     if transform.Form() not in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
         return None
     try:
-        coordinates = [poly.Normal(index).Coord() for index in range(1, poly.NbNodes() + 1)]
+        coordinates = list(map(gp_Dir.Coord, map(poly.Normal, range(1, poly.NbNodes() + 1))))
     except Exception:
         return None
+    return _preview_oriented_normals(coordinates, reverse)
+
+
+def _preview_oriented_normals(coordinates, reverse):
+    """Native unit normal coordinates as lighting normals: None where not
+    finite, negated on a reversed face."""
+    if all(map(math.isfinite, chain.from_iterable(coordinates))):
+        return [[-x, -y, -z] for x, y, z in coordinates] if reverse else list(map(list, coordinates))
     if reverse:
         return [[-x, -y, -z] if math.isfinite(x) and math.isfinite(y) and math.isfinite(z) else None
                 for x, y, z in coordinates]
@@ -1276,23 +1285,33 @@ def _preview_native_normals(poly, transform, reverse):
             for x, y, z in coordinates]
 
 
-def _preview_face_points(poly, location):
-    """A face's triangulation nodes in design coordinates.
+def _preview_read_nodes(nodes, transform, coordinates):
+    """Append a face's triangulation `nodes` (gp_Pnt) to the flat list
+    `coordinates`.
 
     gp_Pnt.Transformed leaves coordinates unchanged for an identity placement
     and adds the offset for a translation, so those skip a native call per
-    node with identical results. Other placements transform each node natively.
+    node: the caller adds the returned translation, or None, with identical
+    results. Other placements transform each node natively.
     """
-    from OCP.gp import gp_TrsfForm
-    transform = location.Transformation()
+    from OCP.gp import gp_Pnt, gp_TrsfForm
     form = transform.Form()
-    nodes = range(1, poly.NbNodes() + 1)
-    if form == gp_TrsfForm.gp_Identity:
-        return [list(poly.Node(index).Coord()) for index in nodes]
-    if form == gp_TrsfForm.gp_Translation:
-        x, y, z = transform.TranslationPart().Coord()
-        return [[a + x, b + y, c + z] for a, b, c in (poly.Node(index).Coord() for index in nodes)]
-    return [list(poly.Node(index).Transformed(transform).Coord()) for index in nodes]
+    if form not in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
+        nodes = map(gp_Pnt.Transformed, nodes, repeat(transform))
+    coordinates.extend(chain.from_iterable(map(gp_Pnt.Coord, nodes)))
+    return transform.TranslationPart().Coord() if form == gp_TrsfForm.gp_Translation else None
+
+
+def _preview_face_points(poly, location):
+    """A face's triangulation nodes in design coordinates."""
+    import numpy as np
+    coordinates = []
+    translation = _preview_read_nodes(map(poly.Node, range(1, poly.NbNodes() + 1)),
+                                      location.Transformation(), coordinates)
+    xyz = np.asarray(coordinates, dtype=float).reshape(-1, 3)
+    if translation is not None:
+        xyz += translation
+    return xyz.tolist()
 
 
 def _preview_face_normals(face, poly, location):
@@ -1305,6 +1324,7 @@ def _preview_face_normals(face, poly, location):
     """
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
+    from OCP.gp import gp_Dir, gp_TrsfForm
     transform = location.Transformation()
     reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
     # Imported/caller-supplied triangulations can already contain averaged
@@ -1319,7 +1339,14 @@ def _preview_face_normals(face, poly, location):
             pass
     normals = [None] * poly.NbNodes()
     if poly.HasNormals():
-        read = _preview_native_normals(poly, transform, reverse)
+        if transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation):
+            read = _preview_native_normals(poly, transform, reverse)
+        else:
+            directions = map(gp_Dir.Transformed, map(poly.Normal, range(1, poly.NbNodes() + 1)), repeat(transform))
+            try:
+                read = _preview_oriented_normals(list(map(gp_Dir.Coord, directions)), reverse)
+            except Exception:
+                read = None
         if read is not None:
             normals = read
         else:
@@ -1331,9 +1358,9 @@ def _preview_face_normals(face, poly, location):
                         normals[index - 1] = [-value for value in coordinates] if reverse else coordinates
                 except Exception:
                     pass
-    missing = [index for index, normal in enumerate(normals) if normal is None]
-    if not missing:
+    if None not in normals:
         return normals
+    missing = [index for index, normal in enumerate(normals) if normal is None]
 
     # A valid imported triangulation can lack UV nodes. Project its nodes to
     # the exact surface rather than smoothing the whole curved face. This is
@@ -1551,25 +1578,31 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
         ab, ac = corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :]
         return sign * (ab[..., 0] * ac[..., 1] - ab[..., 1] * ac[..., 0])
 
-    _, lengths = raw_audit(indices)
+    dots, lengths = raw_audit(indices)
     if np.any((lengths > 1e-12) & (signed(indices) <= 0)):
         raise _PreviewMeshError("the triangulation contains inward surface triangles with reversed UV winding")
     # An encoded pair is exact for native node IDs; no coincident seam/pole
     # positions are merged. The preview node limit keeps these within int64.
     base = len(xyz)
     native_boundary = np.asarray(list(boundary), dtype=np.int64).reshape(-1, 2)
-    boundary_keys = native_boundary.min(axis=1) * base + native_boundary.max(axis=1)
+    boundary_keys = np.sort(native_boundary.min(axis=1) * base + native_boundary.max(axis=1))
+    edge_count = 3 * len(indices)
+    positions, order = np.arange(edge_count), np.arange(edge_count)
     for iteration in range(20):
-        dots, lengths = raw_audit(indices)
         if not np.any((lengths > 1e-12) & (dots < threshold)):
             break
         # Build all ownership and proposal data in native array operations.
         # Calling a two-cell NumPy/native audit for every edge made large
         # sheared surfaces spend minutes in otherwise bounded repair passes.
-        edges = np.stack((indices, np.roll(indices, -1, axis=1)), axis=-1).reshape(-1, 2)
-        opposite = np.roll(indices, 1, axis=1).reshape(-1)
-        keys = edges.min(axis=1) * base + edges.max(axis=1)
-        order = np.argsort(keys, kind="stable")
+        # Each cell corner starts the edge to the next corner.
+        tails, heads = indices.reshape(-1), indices[:, [1, 2, 0]].reshape(-1)
+        opposite = indices[:, [2, 0, 1]].reshape(-1)
+        keys = np.minimum(tails, heads) * base + np.maximum(tails, heads)
+        # Keys made unique by edge position sort into the stable order of
+        # `keys`. The previous pass's order leaves them nearly sorted, which
+        # the stable sort exploits; the limits keep these within int64.
+        unique_keys = keys * edge_count + positions
+        order = order[np.argsort(unique_keys[order], kind="stable")]
         ordered = keys[order]
         starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
         counts = np.diff(np.r_[starts, len(ordered)])
@@ -1578,18 +1611,18 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
         paired = starts[counts == 2]
         first_edge, second_edge = order[paired], order[paired + 1]
         keep = ((first_edge // 3 != second_edge // 3)
-                & ~np.isin(keys[first_edge], boundary_keys))
+                & ~_preview_sorted_isin(keys[first_edge], boundary_keys))
         first_edge, second_edge = first_edge[keep], second_edge[keep]
         first, second = first_edge // 3, second_edge // 3
-        a, b = edges[first_edge].T
-        if np.any(a != edges[second_edge, 1]) or np.any(b != edges[second_edge, 0]):
+        a, b = tails[first_edge], heads[first_edge]
+        if np.any(a != heads[second_edge]) or np.any(b != tails[second_edge]):
             raise _PreviewMeshError("the triangulation has inconsistent shared-edge directions")
         c, d = opposite[first_edge], opposite[second_edge]
         proposed_keys = np.minimum(c, d) * base + np.maximum(c, d)
         old_squared = ((xyz[a] - xyz[b]) ** 2).sum(axis=1)
         new_squared = ((xyz[c] - xyz[d]) ** 2).sum(axis=1)
-        keep = ((c != d) & ~np.isin(proposed_keys, ordered[starts])
-                & (np.sqrt(new_squared) < np.sqrt(old_squared) - 1e-10))
+        keep = (c != d) & (np.sqrt(new_squared) < np.sqrt(old_squared) - 1e-10)
+        keep[keep] = ~_preview_sorted_isin(proposed_keys[keep], ordered[starts])
         a, b, c, d = a[keep], b[keep], c[keep], d[keep]
         first, second = first[keep], second[keep]
         proposed_keys, old_squared = proposed_keys[keep], old_squared[keep]
@@ -1619,6 +1652,10 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
             break
         chosen = np.asarray(chosen, dtype=np.int64)
         indices[first[chosen]], indices[second[chosen]] = proposed[chosen, 0], proposed[chosen, 1]
+        # Each cell's audit is its own row arithmetic, so only flipped
+        # cells need it again.
+        changed = np.concatenate((first[chosen], second[chosen]))
+        dots[changed], lengths[changed] = raw_audit(indices[changed])
     return indices
 
 
@@ -1660,9 +1697,6 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     def audit(cells):
         nonlocal uv, surface, projector
         dots, lengths = raw_audit(cells)
-        corners = xyz[cells]
-        planes = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-        unit = np.divide(planes, lengths[:, None], out=np.zeros_like(planes), where=lengths[:, None] > 1e-20)
         suspects = np.flatnonzero((lengths > 1e-12) & (dots < threshold))
         if len(suspects) > MAX_PREVIEW_EXACT_ORIENTATION_CELLS:
             raise _PreviewMeshError("inward surface triangles exceed the bounded orientation repair budget",
@@ -1674,43 +1708,53 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
                 uv = np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
             if surface is None:
                 surface, projector = BRepGProp_Face(face.wrapped), _SurfaceProjector(face)
-            for index in suspects:
-                cell_uv = uv[cells[index]]
-                ab, ac = cell_uv[1] - cell_uv[0], cell_uv[2] - cell_uv[0]
-                if sign * (ab[0] * ac[1] - ab[1] * ac[0]) <= 0:
+            # Per-cell arithmetic for every suspect at once; the native
+            # surface queries below keep their order.
+            suspect_cells = cells[suspects]
+            corners, cell_uvs = xyz[suspect_cells], uv[suspect_cells]
+            planes = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+            suspect_lengths = lengths[suspects][:, None]
+            unit = np.divide(planes, suspect_lengths, out=np.zeros_like(planes), where=suspect_lengths > 1e-20)
+            ab, ac = cell_uvs[:, 1] - cell_uvs[:, 0], cell_uvs[:, 2] - cell_uvs[:, 0]
+            windings = (sign * (ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0])).tolist()
+            # Summed in corner order, as each cell's own UV mean.
+            centers = ((cell_uvs[:, 0] + cell_uvs[:, 1] + cell_uvs[:, 2]) / 3).tolist()
+            cache_keys = np.sort(suspect_cells, axis=1).tolist()
+            for position, index in enumerate(suspects.tolist()):
+                if windings[position] <= 0:
                     continue  # Never excuse reversed native parameter winding.
-                cache_key = tuple(sorted(int(node) for node in cells[index]))
+                cache_key = tuple(cache_keys[position])
                 if cache_key in orientation_cache:
                     dots[index] = orientation_cache[cache_key]
                     continue
                 # Corner normals can cancel or reverse around a surface cusp.
                 # Judge the facet against the exact normal inside its UV cell;
                 # keep the original exact lighting normals at every vertex.
-                u, v = cell_uv.mean(axis=0)
+                u, v = centers[position]
                 point, normal = gp_Pnt(), gp_Vec()
                 try:
-                    surface.Normal(float(u), float(v), point, normal)
+                    surface.Normal(u, v, point, normal)
                 except Exception:
                     continue
                 if normal.SquareMagnitude() > 1e-24:
-                    center_dot = float(np.dot(unit[index], normal.Normalized().Coord()))
+                    center_dot = float(np.dot(unit[position], normal.Normalized().Coord()))
                     if math.isfinite(center_dot):
                         if (center_dot < threshold
-                                or _preview_triangle_matches_surface(face, corners[index], cell_uv, tolerance, tolerance,
-                                                                     projector)):
+                                or _preview_triangle_matches_surface(face, corners[position], cell_uvs[position],
+                                                                     tolerance, tolerance, projector)):
                             dots[index] = center_dot
                 if dots[index] >= threshold:
                     if len(orientation_cache) < len(triangles) * 4:
                         orientation_cache[cache_key] = dots[index]
                     continue
-                longest = max(np.linalg.norm(corners[index][right] - corners[index][left])
+                longest = max(np.linalg.norm(corners[position][right] - corners[position][left])
                               for left, right in ((0, 1), (1, 2), (2, 0)))
                 # Native trims can contain wrinkles below the kernel's own
                 # positional precision. Retain their coverage and node identity
                 # only when the physical width and surface error are both
                 # unresolved at that precision. Meaningful folds still fail.
                 if (lengths[index] / longest <= GEOMETRY_TOLERANCE_MM
-                        and _preview_triangle_matches_surface(face, corners[index], cell_uv, tolerance,
+                        and _preview_triangle_matches_surface(face, corners[position], cell_uvs[position], tolerance,
                                                               GEOMETRY_TOLERANCE_MM, projector)):
                     dots[index] = 0
                 if len(orientation_cache) < len(triangles) * 4:
@@ -2069,10 +2113,14 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
 def _preview_face_triangles(face, poly, location, points, normals, edges, tolerance, refine_surface=False):
     """Audit native coverage and complete small gaps at curved trim corners."""
     import numpy as np
+    from OCP.Poly import Poly_Triangle
     from OCP.TopAbs import TopAbs_Orientation
-    reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-    triangles = [[a - 1, (c if reverse else b) - 1, (b if reverse else c) - 1]
-                 for a, b, c in (poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1))]
+    count = poly.NbTriangles()
+    native = np.fromiter(chain.from_iterable(map(Poly_Triangle.Get, map(poly.Triangle, range(1, count + 1)))),
+                         dtype=np.int64, count=3 * count).reshape(-1, 3) - 1
+    if face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+        native = native[:, [0, 2, 1]]
+    triangles = listed = native.tolist()
     # Boundary edges are immutable; only interior diagonals may change. Build
     # their constraints lazily so healthy faceted imports retain the fast path.
     def boundary():
@@ -2087,60 +2135,109 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
         triangles = _preview_retriangulate_face(face, poly, xyz, np.asarray(normals), triangles, boundary, tolerance)
     if len(points) == 3 and len(triangles) == 1:
         return triangles  # Common faceted imports need no boundary graph.
-    boundary_pairs, seam_pairs = _preview_trim_pairs(edges, poly, location)
-    if not _preview_coverage_defects(points, xyz, np.asarray(triangles, dtype=np.int64).reshape(-1, 3),
-                                     np.array([0, len(points)]), [boundary_pairs], [seam_pairs])[0]:
+    trims = _PreviewTrims()
+    trims.read(edges, poly, location)
+    native_pairs, seam_pairs = trims.pairs(np.zeros(1, dtype=np.int64))
+    cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if not _preview_coverage_defects(points, xyz, cells, np.array([0, len(points)]), native_pairs, seam_pairs)[0]:
         return triangles
     return _preview_repair_coverage(face, poly, location, points, normals, triangles, edges, tolerance)
 
 
-def _preview_trim_pairs(edges, poly, location):
-    """Native trim polygon segments on a face's triangulation, and those on seams."""
-    from OCP.BRep import BRep_Tool
-    from OCP.TopoDS import TopoDS
-    boundary_pairs, seam_pairs = [], []
-    for edge in edges:
-        seam = BRep_Tool.IsClosed_s(edge.wrapped, poly, location)
-        for wrapped in (edge.wrapped, TopoDS.Edge(edge.wrapped.Reversed())):
-            polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
-            if polygon is None:
-                continue
-            nodes = polygon.Nodes()
-            indices = [nodes.Value(index) - 1 for index in range(nodes.Lower(), nodes.Upper() + 1)]
-            pairs = list(zip(indices, indices[1:]))
-            boundary_pairs += pairs
-            if seam:
-                seam_pairs += pairs
-    return boundary_pairs, seam_pairs
+class _PreviewTrims:
+    """Native trim polygons of faces' triangulations, read into flat lists.
+
+    BRep_Tool returns a seam's second polygon for its reversed edge. Any other
+    edge has one polygon for both orientations, so it is read once.
+    """
+    __slots__ = ("nodes", "lengths", "seams", "faces")
+
+    def __init__(self):
+        self.nodes, self.lengths, self.seams, self.faces = [], [], [], []
+
+    def read(self, edges, poly, location, face=0):
+        """Append one face's polygons, recording `face` as their owner."""
+        from OCP.BRep import BRep_Tool
+        from OCP.TopoDS import TopoDS
+        for edge in edges:
+            native = edge.wrapped
+            seam = BRep_Tool.IsClosed_s(native, poly, location)
+            for wrapped in (native, TopoDS.Edge(native.Reversed())) if seam else (native,):
+                polygon = BRep_Tool.PolygonOnTriangulation_s(wrapped, poly, location)
+                if polygon is None:
+                    continue
+                nodes = polygon.Nodes()
+                lower, upper = nodes.Lower(), nodes.Upper()
+                self.nodes.extend(map(nodes.Value, range(lower, upper + 1)))
+                self.lengths.append(upper - lower + 1)
+                self.seams.append(seam)
+                self.faces.append(face)
+
+    def mark(self):
+        return len(self.nodes), len(self.lengths)
+
+    def truncate(self, mark):
+        """Discard polygons appended after `mark`."""
+        nodes, polygons = mark
+        del self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:], self.faces[polygons:]
+
+    def since(self, mark):
+        """The polygons appended after `mark`, for `add`."""
+        nodes, polygons = mark
+        return self.nodes[nodes:], self.lengths[polygons:], self.seams[polygons:]
+
+    def add(self, polygons, face):
+        """Append polygons from `since` again, for `face`."""
+        nodes, lengths, seams = polygons
+        self.nodes.extend(nodes)
+        self.lengths.extend(lengths)
+        self.seams.extend(seams)
+        self.faces.extend([face] * len(lengths))
+
+    def pairs(self, offsets):
+        """Consecutive polygon nodes in combined node numbers, where each
+        face's nodes start at `offsets[face]`, and those on seams."""
+        import numpy as np
+        lengths = np.asarray(self.lengths, dtype=np.int64)
+        polygons = np.repeat(np.arange(len(lengths)), lengths)
+        nodes = (np.asarray(self.nodes, dtype=np.int64) - 1
+                 + np.repeat(np.asarray(offsets, dtype=np.int64)[np.asarray(self.faces, dtype=np.int64)], lengths))
+        joined = polygons[:-1] == polygons[1:]
+        pairs = np.stack((nodes[:-1], nodes[1:]), axis=1)[joined]
+        return pairs, pairs[np.asarray(self.seams, dtype=bool)[polygons[:-1][joined]]]
 
 
-def _preview_coverage_defects(points, xyz, cells, offsets, boundary_pairs, seam_pairs):
+def _preview_sorted_isin(values, keys):
+    """np.isin(values, keys) for sorted `keys`, by binary search rather than
+    sorting both arrays again."""
+    import numpy as np
+    if not len(keys):
+        return np.zeros(len(values), dtype=bool)
+    return keys[np.minimum(np.searchsorted(keys, values), len(keys) - 1)] == values
+
+
+def _preview_coverage_defects(points, xyz, cells, offsets, native_pairs, seam_pairs):
     """For each face, whether `_preview_repair_coverage` would change or reject it.
 
     The same audit in array operations over faces whose nodes occupy
-    consecutive `offsets` ranges of `points`/`xyz`. `cells` index those
-    combined nodes; each face's trim pairs use its own node numbers.
-    Zero-length edges collapse their endpoints, and every native trim segment
-    must bound exactly one oriented facet (two for seams) with no other open
-    or overlapping edge. Only collapse classes matter, not their
+    consecutive `offsets` ranges of `points`/`xyz`. `cells` and the native
+    trim segments `native_pairs`, and those on seams, index those combined
+    nodes. Zero-length edges collapse their endpoints, and every native trim
+    segment must bound exactly one oriented facet (two for seams) with no
+    other open or overlapping edge. Only collapse classes matter, not their
     representatives.
     """
     import numpy as np
     total, faces = int(offsets[-1]), len(offsets) - 1
-    starts = offsets[:-1]
-
-    def global_pairs(per_face):
-        lengths = [len(pairs) for pairs in per_face]
-        pairs = np.asarray([pair for face in per_face for pair in face], dtype=np.int64).reshape(-1, 2)
-        return pairs + np.repeat(starts, lengths)[:, None]
-    native_pairs, seam_pairs = global_pairs(boundary_pairs), global_pairs(seam_pairs)
-    cell_edges = np.stack((cells, np.roll(cells, -1, axis=1)), axis=-1).reshape(-1, 2)
     keys = np.arange(total, dtype=np.int64)
-    candidates = np.concatenate((cell_edges, native_pairs))
-    delta = xyz[candidates[:, 0]] - xyz[candidates[:, 1]]
     # A superset of math.dist <= 1e-12; the exact test decides each candidate.
-    near = candidates[np.einsum("ij,ij->i", delta, delta) <= 4e-24].tolist()
-    if near:
+    corners = xyz[cells]
+    cell_deltas = corners - corners[:, [1, 2, 0]]
+    native_deltas = xyz[native_pairs[:, 0]] - xyz[native_pairs[:, 1]]
+    near_cells = (np.einsum("ijk,ijk->ij", cell_deltas, cell_deltas) <= 4e-24).reshape(-1)
+    near_native = np.einsum("ij,ij->i", native_deltas, native_deltas) <= 4e-24
+    if near_cells.any() or near_native.any():
+        cell_edges = np.stack((cells, cells[:, [1, 2, 0]]), axis=-1).reshape(-1, 2)
         parents = {}
 
         def root(index):
@@ -2148,38 +2245,46 @@ def _preview_coverage_defects(points, xyz, cells, offsets, boundary_pairs, seam_
                 parents[index] = parents.get(parents[index], parents[index])
                 index = parents[index]
             return index
-        for a, b in near:
+        for a, b in cell_edges[near_cells].tolist() + native_pairs[near_native].tolist():
             if math.dist(points[a], points[b]) <= 1e-12:
                 parents[root(b)] = root(a)
         for index in list(parents):
             keys[index] = root(index)
 
-    def pair_keys(pairs):
-        left, right = keys[pairs[:, 0]], keys[pairs[:, 1]]
-        distinct = left != right
-        return (np.minimum(left, right) * total + np.maximum(left, right))[distinct], left, right, distinct
-
     corner_keys = keys[cells]
     facets = ((corner_keys[:, 0] != corner_keys[:, 1]) & (corner_keys[:, 1] != corner_keys[:, 2])
               & (corner_keys[:, 0] != corner_keys[:, 2]))
-    edge_keys, left, right, distinct = pair_keys(cell_edges)
-    used = np.repeat(facets, 3)[distinct]
-    edge_keys, signs = edge_keys[used], np.where(left < right, 1, -1)[distinct][used]
-    unique, inverse, counts = np.unique(edge_keys, return_inverse=True, return_counts=True)
-    balance = np.bincount(inverse, weights=signs, minlength=len(unique))
-    native = np.unique(pair_keys(native_pairs)[0])
-    seams = np.unique(pair_keys(seam_pairs)[0])
-    in_native, in_seams = np.isin(unique, native), np.isin(unique, seams)
+    left, right = corner_keys[facets].reshape(-1), corner_keys[facets][:, [1, 2, 0]].reshape(-1)
+    # Sorting each facet edge's key with its direction in the low bit
+    # yields every distinct edge's facet count and direction balance.
+    coded = np.sort((np.minimum(left, right) * total + np.maximum(left, right)) * 2 + (left < right))
+    edge_keys = coded >> 1
+    starts = np.flatnonzero(np.diff(edge_keys, prepend=-1))
+    unique, counts = edge_keys[starts], np.diff(starts, append=len(coded))
+    balance = 2 * np.add.reduceat(coded & 1, starts) - counts
+
+    def present(pairs):
+        """Which distinct facet edges the native segments `pairs` match, and
+        the keys of segments that match none."""
+        left, right = keys[pairs[:, 0]], keys[pairs[:, 1]]
+        pair_keys = (np.minimum(left, right) * total + np.maximum(left, right))[left != right]
+        positions = np.searchsorted(unique, pair_keys)
+        found = positions < len(unique)
+        found[found] = unique[positions[found]] == pair_keys[found]
+        matched = np.zeros(len(unique), dtype=bool)
+        matched[positions[found]] = True
+        return matched, pair_keys[~found]
+    in_native, missing = present(native_pairs)
+    in_seams, _ = present(seam_pairs)
     wrong = ((counts > 2) | ((counts == 2) & (balance != 0)) | (in_native & (counts != 1) & ~in_seams)
              | ((counts == 1) & ~in_native))
-    missing = native[~np.isin(native, unique)]
     defective = np.zeros(faces, dtype=bool)
     for flagged in (unique[wrong], missing):
         defective[np.searchsorted(offsets, flagged // total, side="right") - 1] = True
     return defective
 
 
-def _preview_accept_faces(entries, accepted):
+def _preview_accept_faces(entries, accepted, instances=None):
     """Read faces' native meshes in order and accept the healthy ones together.
 
     Returns {key: (poly, location, points, normals, triangles)} for a prefix of
@@ -2190,51 +2295,89 @@ def _preview_accept_faces(entries, accepted):
     where native sizes alone exceed the preview limits, or whose reading
     fails; the caller reads that face again in order and reports its error
     there. Valid only when no face is being refined, since refinement
-    rewrites triangulations that located instances share.
+    rewrites triangulations that located instances share. Calls reading one
+    set of unchanged triangulations can share `instances`.
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
+    from OCP.Poly import Poly_Triangle
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.TopLoc import TopLoc_Location
-    nodes, cells = accepted
-    read = []
+    node_total, cell_total = accepted
+    # Every face's nodes, triangle corners and trim polygons are read into
+    # flat lists and converted once, rather than as per-node Python lists.
+    read, coordinates, normals, corners, trims = [], [], [], [], _PreviewTrims()
+    # Located instances of a face share its triangulation, so their native
+    # nodes, triangles and trim polygons are read once. Its edges' polygons
+    # are found relative to the face's own location.
+    instances = {} if instances is None else instances
     for key, face, edges in entries:
         location = TopLoc_Location()
         poly = BRep_Tool.Triangulation_s(face.wrapped, location)
         if poly is None or not poly.NbTriangles():
             break
-        nodes, cells = nodes + poly.NbNodes(), cells + poly.NbTriangles()
-        if nodes > MAX_VERTICES or cells > MAX_TRIANGLES:
+        node_count, cell_count = poly.NbNodes(), poly.NbTriangles()
+        node_total, cell_total = node_total + node_count, cell_total + cell_count
+        if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
+        sizes = len(coordinates), len(corners), trims.mark()
+        reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+        shared = instances.get(poly)
+        if shared is not None and not shared[0].IsPartner(face.wrapped):
+            shared = None
         try:
-            points = _preview_face_points(poly, location)
-            normals = _preview_face_normals(face, poly, location)
-            reverse = face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-            triangles = [[a - 1, (c if reverse else b) - 1, (b if reverse else c) - 1]
-                         for a, b, c in (poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1))]
-            trims = _preview_trim_pairs(edges, poly, location)
+            nodes = list(map(poly.Node, range(1, node_count + 1))) if shared is None else shared[1]
+            translation = _preview_read_nodes(nodes, location.Transformation(), coordinates)
+            face_normals = _preview_face_normals(face, poly, location)
+            face_corners = shared[2] if shared is not None else list(chain.from_iterable(
+                map(Poly_Triangle.Get, map(poly.Triangle, range(1, cell_count + 1)))))
+            corners.extend(face_corners)
+            # The face's orientation also orients its edges' seam polygons.
+            polygons = {} if shared is None else shared[3]
+            if reverse in polygons:
+                trims.add(polygons[reverse], len(read))
+            else:
+                trims.read(edges, poly, location, len(read))
         except Exception:
+            del coordinates[sizes[0]:], corners[sizes[1]:]
+            trims.truncate(sizes[2])
             break
-        read.append((key, poly, location, points, normals, triangles, *trims))
+        if shared is None:
+            instances[poly] = (face.wrapped, nodes, face_corners, polygons)
+        if reverse not in polygons:
+            polygons[reverse] = trims.since(sizes[2])
+        normals.extend(face_normals)
+        read.append((key, poly, location, face_normals, node_count, cell_count, translation, reverse))
     if not read:
         return {}
-    sizes = [len(item[3]) for item in read]
+    sizes = np.asarray([item[4] for item in read], dtype=np.int64)
+    cell_counts = np.asarray([item[5] for item in read], dtype=np.int64)
     offsets = np.concatenate(([0], np.cumsum(sizes))).astype(np.int64)
-    points = [point for item in read for point in item[3]]
-    xyz, exact = np.asarray(points), np.asarray([normal for item in read for normal in item[4]])
-    cell_counts = [len(item[5]) for item in read]
-    cells = (np.asarray([cell for item in read for cell in item[5]], dtype=np.int64).reshape(-1, 3)
-             + np.repeat(offsets[:-1], cell_counts)[:, None])
+    cell_offsets = np.concatenate(([0], np.cumsum(cell_counts))).tolist()
+    xyz = np.asarray(coordinates, dtype=float).reshape(-1, 3)
+    for item, start, end in zip(read, offsets.tolist(), offsets[1:].tolist()):
+        if item[6] is not None:
+            xyz[start:end] += item[6]
+    exact = np.fromiter(chain.from_iterable(normals), dtype=float, count=3 * len(normals)).reshape(-1, 3)
+    local = np.asarray(corners, dtype=np.int64).reshape(-1, 3) - 1
+    # Keep each facet outward on a reversed face.
+    flipped = np.repeat(np.asarray([item[7] for item in read]), cell_counts)
+    local[flipped] = local[flipped][:, [0, 2, 1]]
+    cells = local + np.repeat(offsets[:-1], cell_counts)[:, None]
     # Retriangulation leaves a face unchanged without inward cells.
     dots, lengths = _preview_cell_orientation(xyz, exact, cells)
     inward = np.zeros(len(read), dtype=bool)
     inward[np.repeat(np.arange(len(read)), cell_counts)[(lengths > 1e-12) & (dots < -1e-8 / 3)]] = True
     # A single native triangle needs no boundary graph.
-    trivial = (np.asarray(sizes) == 3) & (np.asarray(cell_counts) == 1)
-    defective = _preview_coverage_defects(points, xyz, cells, offsets, [item[6] for item in read],
-                                          [item[7] for item in read])
-    healthy = ~inward & (trivial | ~defective)
-    return {item[0]: (item[1], item[2], item[3], item[4], item[5] if ok else None) for item, ok in zip(read, healthy)}
+    trivial = (sizes == 3) & (cell_counts == 1)
+    points = xyz.tolist()
+    defective = _preview_coverage_defects(points, xyz, cells, offsets, *trims.pairs(offsets))
+    healthy = (~inward & (trivial | ~defective)).tolist()
+    triangles = local.tolist()
+    offsets = offsets.tolist()
+    return {item[0]: (item[1], item[2], points[offsets[index]:offsets[index + 1]], item[3],
+                      triangles[cell_offsets[index]:cell_offsets[index + 1]] if healthy[index] else None)
+            for index, item in enumerate(read)}
 
 
 def _preview_repair_coverage(face, poly, location, points, normals, triangles, edges, tolerance):
@@ -2348,6 +2491,24 @@ def _preview_repair_coverage(face, poly, location, points, normals, triangles, e
     return triangles
 
 
+def _preview_solid_faces(solid):
+    """A solid's faces with their edges, as `_shape_entities` lists them, in
+    one traversal rather than a call with its own imports for every face."""
+    from cadquery.occ_impl.shapes import Edge, Face
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    faces, result = TopTools_IndexedMapOfShape(), []
+    TopExp.MapShapes_s(solid.wrapped, TopAbs_FACE, faces)
+    for index in range(1, faces.Extent() + 1):
+        face, edges = Face(faces.FindKey(index)), TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(face.wrapped, TopAbs_EDGE, edges)
+        result.append((face, [edge for edge in map(Edge, map(edges.FindKey, range(1, edges.Extent() + 1)))
+                              if not BRep_Tool.Degenerated_s(edge.wrapped)]))
+    return result
+
+
 def _preview_solid_groups(solids):
     """Partition solids that share native faces or edges, in solid order.
 
@@ -2368,15 +2529,18 @@ def _preview_solid_groups(solids):
             index = parents[index]
         return index
 
-    shared, owners, identity = TopTools_IndexedMapOfShape(), {}, TopLoc_Location()
+    # owners[i] is the first solid holding the shared map's subshape i + 1.
+    shared, owners, identity = TopTools_IndexedMapOfShape(), [], TopLoc_Location()
     for index, solid in enumerate(solids):
         for kind in (TopAbs_FACE, TopAbs_EDGE):
             local = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(solid.wrapped, kind, local)
             for position in range(1, local.Extent() + 1):
-                owner = owners.setdefault(shared.Add(local.FindKey(position).Located(identity)), index)
-                if root(owner) != root(index):
-                    parents[root(index)] = root(owner)
+                key = shared.Add(local.FindKey(position).Located(identity))
+                if key > len(owners):
+                    owners.append(index)
+                elif root(owners[key - 1]) != root(index):
+                    parents[root(index)] = root(owners[key - 1])
     groups = {}
     for index in range(len(solids)):
         groups.setdefault(root(index), []).append(index)
@@ -2392,7 +2556,7 @@ def _preview_mesh(shape, solids, tolerance):
     from OCP.TopoDS import TopoDS_Compound
     watson = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Watson
     delabella = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
-    faces = [[(face, _shape_entities(face, "Edge")) for face in _shape_entities(solid, "Face")] for solid in solids]
+    faces = [_preview_solid_faces(solid) for solid in solids]
     # Retain healthy native meshes; retry only the solids whose display
     # candidate failed, never the whole assembly. Watson can report success
     # with folded facets and large missing areas on trimmed analytic spheres,
@@ -2428,38 +2592,40 @@ def _preview_mesh(shape, solids, tolerance):
             group["failure"] = "OpenCascade did not complete triangulation"
             return False
         total_nodes, total_triangles = accepted
-        # Accept the group's healthy faces in one array pass; the loop keeps
-        # each face's order, size limits and errors.
-        read = {} if refine_surface else _preview_accept_faces(
-            [((solid_index, local_index), face, edges) for solid_index in group["solids"]
-             for local_index, (face, edges) in enumerate(faces[solid_index])], accepted)
-        meshes = {}
+        entries = [((solid_index, local_index), face, edges) for solid_index in group["solids"]
+                   for local_index, (face, edges) in enumerate(faces[solid_index])]
+        meshes = {solid_index: [] for solid_index in group["solids"]}
+        read, instances, ahead, batch = {}, {}, 0, 16
         try:
-            for solid_index in group["solids"]:
-                chunks = []
-                for local_index, (face, edges) in enumerate(faces[solid_index]):
-                    known = read.get((solid_index, local_index))
-                    if known is None:
-                        location = TopLoc_Location()
-                        poly = BRep_Tool.Triangulation_s(face.wrapped, location)
-                    else:
-                        poly, location, points, normals, triangles = known
-                    if poly is None or not poly.NbTriangles():
-                        raise _PreviewMeshError("OpenCascade returned no surface triangles")
-                    if total_nodes + poly.NbNodes() > MAX_VERTICES or total_triangles + poly.NbTriangles() > MAX_TRIANGLES:
-                        raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
-                    if known is None:
-                        points = _preview_face_points(poly, location)
-                        normals = _preview_face_normals(face, poly, location)
-                    if known is None or triangles is None:
-                        triangles = _preview_face_triangles(face, poly, location, points, normals, edges,
-                                                            linear_deflection, refine_surface)
-                    total_nodes += len(points)
-                    total_triangles += len(triangles)
-                    if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
-                        raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
-                    chunks.append((face, edges, poly, location, points, normals, triangles))
-                meshes[solid_index] = chunks
+            for position, ((solid_index, local_index), face, edges) in enumerate(entries):
+                if position == ahead and not refine_surface:
+                    # Accept healthy faces in array passes; the loop keeps each
+                    # face's order, size limits and errors. Batches grow, since
+                    # a failing face, usually early, ends the whole attempt.
+                    read = _preview_accept_faces(entries[ahead:ahead + batch], [total_nodes, total_triangles],
+                                                 instances)
+                    ahead, batch = ahead + batch, batch * 4
+                known = read.get((solid_index, local_index))
+                if known is None:
+                    location = TopLoc_Location()
+                    poly = BRep_Tool.Triangulation_s(face.wrapped, location)
+                else:
+                    poly, location, points, normals, triangles = known
+                if poly is None or not poly.NbTriangles():
+                    raise _PreviewMeshError("OpenCascade returned no surface triangles")
+                if total_nodes + poly.NbNodes() > MAX_VERTICES or total_triangles + poly.NbTriangles() > MAX_TRIANGLES:
+                    raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+                if known is None:
+                    points = _preview_face_points(poly, location)
+                    normals = _preview_face_normals(face, poly, location)
+                if known is None or triangles is None:
+                    triangles = _preview_face_triangles(face, poly, location, points, normals, edges,
+                                                        linear_deflection, refine_surface)
+                total_nodes += len(points)
+                total_triangles += len(triangles)
+                if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
+                    raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+                meshes[solid_index].append((face, edges, poly, location, points, normals, triangles))
         except _PreviewMeshError as error:
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)

@@ -37,12 +37,20 @@ def curved_parts():
     ])
 
 
+def located_curved_parts():
+    """Seamed faces of rotated and reversed instances share one triangulation."""
+    cylinder = cq.Solid.makeCylinder(2, 5)
+    turned = cq.Location(cq.Vector(9, 0, 0), cq.Vector(1, 1, 0), 35)
+    flipped = cq.Shape.cast(cylinder.moved(cq.Location((0, 0, 9))).wrapped.Reversed())
+    return cq.Compound.makeCompound([cylinder, cylinder.moved(turned), flipped])
+
+
 class PreviewBatchAcceptanceTests(unittest.TestCase):
     def setUp(self):
         worker.configure_threads(2)
 
     def test_batch_acceptance_matches_the_per_face_audit(self):
-        for build in (located_parts, curved_parts):
+        for build in (located_parts, curved_parts, located_curved_parts):
             with self.subTest(build.__name__):
                 audit = worker._preview_face_triangles
                 with mock.patch.object(worker, "_preview_face_triangles", side_effect=audit) as audited:
@@ -52,6 +60,12 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                 with mock.patch.object(worker, "_preview_accept_faces", return_value={}):
                     per_face = worker.make_preview(build())
                 self.assertEqual(batched, per_face)
+
+    def test_located_instances_share_native_reads(self):
+        audit = worker._preview_face_triangles
+        with mock.patch.object(worker, "_preview_face_triangles", side_effect=audit) as audited:
+            worker.make_preview(located_curved_parts())
+        self.assertEqual(audited.call_count, 0, "Every instance's faces pass batch acceptance.")
 
     def test_node_and_normal_reads_match_per_node_transforms(self):
         shape = located_parts()
