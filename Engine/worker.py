@@ -1056,12 +1056,25 @@ def _preview_bounds(solids):
 
 
 def edge_metadata(edge, solid_index, local_index, polyline):
+    """Describe a native edge with the values of CadQuery's Edge methods.
+
+    One adaptor serves geomType, Length and the analytic fields. Length is
+    still its first evaluation, as on CadQuery's fresh adaptor.
+    """
+    from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE
+    from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GCPnts import GCPnts_AbscissaPoint
+    from OCP.ShapeAnalysis import ShapeAnalysis
+    from OCP.TopoDS import TopoDS_Vertex
+    curve = BRepAdaptor_Curve(edge)
+    start, end = TopoDS_Vertex(), TopoDS_Vertex()
+    ShapeAnalysis.FindBounds_s(edge, start, end)
     item = {"id": feature_id("edge", solid_index, local_index),
-            "type": edge.geomType(), "length": edge.Length(), "polyline": polyline,
-            "startPoint": list(edge.startPoint().toTuple()), "endPoint": list(edge.endPoint().toTuple()),
-            "closed": edge.IsClosed()}
-    curve = BRepAdaptor_Curve(edge.wrapped)
+            "type": geom_LUT_EDGE[curve.GetType()], "length": GCPnts_AbscissaPoint.Length_s(curve),
+            "polyline": polyline,
+            "startPoint": list(BRep_Tool.Pnt_s(start).Coord()), "endPoint": list(BRep_Tool.Pnt_s(end).Coord()),
+            "closed": BRep_Tool.IsClosed_s(edge)}
     if item["type"] == "LINE":
         item["direction"] = list(curve.Line().Direction().Coord())
     elif item["type"] == "CIRCLE":
@@ -1099,7 +1112,7 @@ def part_metadata(solid, solid_index, bounds=None):
 
 
 def _wire_length(wire):
-    """Keep CadQuery's curve integration without its one-edge map iterator.
+    """Keep CadQuery's curve integration of a native wire without its one-edge map iterator.
 
     Summing individual edge lengths is not equivalent for all trimmed or
     singular wires. Use the identical single-curve/composite-curve choice and
@@ -1109,59 +1122,94 @@ def _wire_length(wire):
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.ShapeAnalysis import ShapeAnalysis_Wire
     analysis = ShapeAnalysis_Wire()
-    analysis.Load(wire.wrapped)
+    analysis.Load(wire)
     if analysis.NbEdges() == 1:
-        curve = BRepAdaptor_Curve(_shape_entities(wire, "Edge")[-1].wrapped)
+        from cadquery.occ_impl.shapes import Wire
+        curve = BRepAdaptor_Curve(_shape_entities(Wire(wire), "Edge")[-1].wrapped)
     else:
-        curve = BRepAdaptor_CompCurve(wire.wrapped)
+        curve = BRepAdaptor_CompCurve(wire)
     return GCPnts_AbscissaPoint.Length_s(curve)
 
 
 def face_metadata(face, solid_index, local_index):
+    """Describe a face with the values of CadQuery's Face methods.
+
+    Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
+    it from the face's untransformed surface; adapting that surface directly
+    skips measuring the face's UV bounds. Wires are measured in
+    `_shape_entities` order: the perimeter's float sum depends on it.
+    """
+    from cadquery.occ_impl.shape_protocols import geom_LUT_FACE
+    from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    from OCP.gp import gp_Pnt, gp_Vec
+    from OCP.TopAbs import TopAbs_WIRE
+    from OCP.TopExp import TopExp
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
     area, center = _shape_measurements(face)
-    item = {"id": feature_id("face", solid_index, local_index), "type": face.geomType(),
+    surface = GeomAdaptor_Surface(BRep_Tool.Surface_s(face.wrapped, TopLoc_Location()))
+    wires = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(face.wrapped, TopAbs_WIRE, wires)
+    item = {"id": feature_id("face", solid_index, local_index), "type": geom_LUT_FACE[surface.GetType()],
             "area": area, "center": center,
-            "perimeter": sum(_wire_length(wire) for wire in _shape_entities(face, "Wire"))}
-    surface = BRepAdaptor_Surface(face.wrapped)
+            "perimeter": sum(_wire_length(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1))}
     if item["type"] == "PLANE":
-        item["normal"] = list(face.normalAt().toTuple())
+        # Face.normalAt() evaluates the exact normal at the middle of the UV
+        # bounds. A plane's parametric derivatives are its constant axes, so
+        # the parameter origin gives the identical cross product unmeasured.
+        point, normal = gp_Pnt(), gp_Vec()
+        BRepGProp_Face(face.wrapped).Normal(0.0, 0.0, point, normal)
+        item["normal"] = list(normal.Normalized().Coord())
     elif item["type"] == "CYLINDER":
-        cylinder = surface.Cylinder()
+        cylinder = BRepAdaptor_Surface(face.wrapped).Cylinder()
         item.update(radius=cylinder.Radius(), diameter=2 * cylinder.Radius(), axis=list(cylinder.Axis().Direction().Coord()))
     elif item["type"] == "SPHERE":
-        item.update(radius=surface.Sphere().Radius(), diameter=2 * surface.Sphere().Radius())
+        sphere = BRepAdaptor_Surface(face.wrapped).Sphere()
+        item.update(radius=sphere.Radius(), diameter=2 * sphere.Radius())
     elif item["type"] == "TORUS":
-        torus = surface.Torus()
+        torus = BRepAdaptor_Surface(face.wrapped).Torus()
         item.update(majorRadius=torus.MajorRadius(), minorRadius=torus.MinorRadius(),
                     axis=list(torus.Axis().Direction().Coord()))
     elif item["type"] == "CONE":
-        cone = surface.Cone()
+        cone = BRepAdaptor_Surface(face.wrapped).Cone()
         item.update(axis=list(cone.Axis().Direction().Coord()), semiAngleDegrees=abs(cone.SemiAngle()) * 180 / math.pi)
     return item
 
 
-class _PreviewMeshEdge:
-    """A solid's edge as its adjacent face meshes found it."""
-    __slots__ = ("native", "polyline", "seam")
-
-    def __init__(self, native, seam):
-        self.native, self.polyline, self.seam = native, None, seam
+def _preview_rows(values):
+    """A mesh chunk's points, normals or triangles as nested Python lists."""
+    return values.tolist() if hasattr(values, "tolist") else values
 
 
-def _preview_mesh_edge(edge, mesh_edges):
-    """Find an edge's face-mesh record. Native hashes ignore orientation and
-    can collide; IsSame resolves collisions and keeps located instances apart."""
-    for record in mesh_edges.get(hash(edge.wrapped), ()):
-        if record.native.IsSame(edge.wrapped):
-            return record
-    return None
+def _preview_polygon_points(poly, polygon, transform):
+    """An edge's polygon on a face triangulation, in design coordinates.
+
+    As in `_preview_face_points`, identity and translation placements skip
+    the native transform per node with identical results.
+    """
+    from OCP.gp import gp_TrsfForm
+    nodes = polygon.Nodes()
+    indices = range(nodes.Lower(), nodes.Upper() + 1)
+    form = transform.Form()
+    if form == gp_TrsfForm.gp_Identity:
+        return [list(poly.Node(nodes.Value(index)).Coord()) for index in indices]
+    if form == gp_TrsfForm.gp_Translation:
+        x, y, z = transform.TranslationPart().Coord()
+        return [[a + x, b + y, c + z] for a, b, c in (poly.Node(nodes.Value(index)).Coord() for index in indices)]
+    return [list(poly.Node(nodes.Value(index)).Transformed(transform).Coord()) for index in indices]
 
 
 def _preview_edge_polyline(edge, mesh_polyline, tolerance):
-    """Use the face mesher's boundary, with analytic sampling only as fallback."""
+    """Use the face mesher's boundary, with analytic sampling of the native
+    edge only as fallback."""
     if mesh_polyline is not None:
         return mesh_polyline
+    from cadquery.occ_impl.shapes import Edge
+    edge = Edge(edge)
     count = 2 if edge.geomType() == "LINE" else min(256, max(16, math.ceil(edge.Length() / max(tolerance * 8, 0.1))))
     sampled, _ = edge.sample(count)
     polyline = [list(point.toTuple()) for point in sampled]
@@ -1172,32 +1220,35 @@ def _preview_edge_polyline(edge, mesh_polyline, tolerance):
     return polyline
 
 
-def _preview_seam_vertices(solid, seams):
+def _preview_seam_vertices(solid, vertices, edges, seams):
     """Return local indices of a solid's vertices that bound only its seams.
 
     A sphere's poles or a cone's apex mark nothing visible once their seams
     are hidden. Degenerate pole edges do not count; any other edge keeps its
-    endpoints selectable. Look up only the seams' endpoints in native maps.
+    endpoints selectable. `vertices` and `edges` are the solid's native maps
+    and `seams` the edge map indices of its hidden seams. Look up only the
+    seams' endpoints in native maps.
     """
     from OCP.BRep import BRep_Tool
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
     from OCP.TopExp import TopExp
     from OCP.TopoDS import TopoDS
-    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
-    vertices = TopTools_IndexedMapOfShape()
-    TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertices)
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
     ancestors = TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_VERTEX, TopAbs_EDGE, ancestors)
     hidden, checked = set(), set()
-    for seam in seams:
+    for seam_index in seams:
+        seam = TopoDS.Edge_s(edges.FindKey(seam_index))
         for vertex in (TopExp.FirstVertex_s(seam), TopExp.LastVertex_s(seam)):
             index = vertices.FindIndex(vertex)
             if not index or index in checked or not ancestors.Contains(vertex):
                 continue
             checked.add(index)
-            # The native list iterates begin-to-end without an exception.
-            if not any(not BRep_Tool.Degenerated_s(TopoDS.Edge_s(edge)) and not any(edge.IsSame(other) for other in seams)
-                       for edge in ancestors.FindFromKey(vertex)):
+            # The native list's iterator ends by raising a costly native
+            # exception; stop at its size instead.
+            incident = ancestors.FindFromKey(vertex)
+            if not any(edges.FindIndex(edge) not in seams and not BRep_Tool.Degenerated_s(TopoDS.Edge_s(edge))
+                       for _, edge in zip(range(incident.Extent()), incident)):
                 hidden.add(index - 1)
     return hidden
 
@@ -2827,8 +2878,31 @@ def _refine_preview_shading(mesh, tolerance):
             break
 
 
+@contextmanager
+def _gc_paused():
+    """Defer cyclic garbage collection while building large acyclic results.
+
+    Each collection of the oldest generation rescans every live list and
+    dict, and a large preview allocates millions; reference counting still
+    frees everything outside a cycle. The previous state is restored after.
+    """
+    import gc
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@_gc_paused()
 def make_preview(shape, preview_stats=None):
     from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
     prepared = None
     if preview_stats is not None:
         prepared = dict(preview_stats)
@@ -2854,14 +2928,24 @@ def make_preview(shape, preview_stats=None):
     # per-face vertex boundaries and correct face orientation.
     vertices, normals, triangles, triangle_solids, triangle_faces = [], [], [], [], []
     topology = {"vertices": [], "edges": [], "faces": [], "parts": []}
-    mesh_edges = [{} for _ in solids]
+    solid_edges = []
     mesh_edge_segments = 0
     for solid_index, solid in enumerate(solids):
         topology["parts"].append(prepared["solidProperties"][solid_index] if prepared is not None
                                  else part_metadata(solid, solid_index, bounds=solid_bounds[solid_index]))
-        solid_vertices = [{"id": feature_id("vertex", solid_index, local_index), "position": list(vertex.toTuple())}
-                          for local_index, vertex in enumerate(_shape_entities(solid, "Vertex"))]
+        # Native maps give `_shape_entities` order without CadQuery wrappers.
+        vertex_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertex_map)
+        solid_vertices = [{"id": feature_id("vertex", solid_index, index - 1),
+                           "position": list(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertex_map.FindKey(index))).Coord())}
+                          for index in range(1, vertex_map.Extent() + 1)]
         topology["vertices"].extend(solid_vertices)
+        # Per map index of the solid's edges: whether it is a seam (None
+        # until a face lists it) and the polyline its first meshed face gave.
+        edge_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
+        seams, polylines = [None] * (edge_map.Extent() + 1), [None] * (edge_map.Extent() + 1)
+        solid_edges.append((edge_map, seams, polylines))
         seam_candidates = []
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
@@ -2873,9 +2957,9 @@ def make_preview(shape, preview_stats=None):
             if offset + node_count > MAX_VERTICES or len(triangles) + triangle_count > MAX_TRIANGLES:
                 raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
             transform = location.Transformation()
-            vertices.extend(points)
-            normals.extend(face_normals)
-            triangles.extend([index + offset for index in triangle] for triangle in face_triangles)
+            vertices.extend(_preview_rows(points))
+            normals.extend(_preview_rows(face_normals))
+            triangles.extend([a + offset, b + offset, c + offset] for a, b, c in _preview_rows(face_triangles))
             triangle_solids.extend([solid_index] * triangle_count)
             triangle_faces.extend([face_index] * triangle_count)
             # Independent curve sampling can place a coarse chord inside its
@@ -2886,56 +2970,58 @@ def make_preview(shape, preview_stats=None):
             # face, such as a sphere's meridian. It bounds no other face and
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
-            edges = mesh_edges[solid_index]
             for edge in face_edges:
-                bucket = edges.setdefault(hash(edge.wrapped), [])
-                record = next((known for known in bucket if known.native.IsSame(edge.wrapped)), None)
-                if record is None:
-                    record = _PreviewMeshEdge(edge.wrapped, BRep_Tool.IsClosed_s(edge.wrapped, face.wrapped))
-                    bucket.append(record)
-                    if record.seam:
-                        seam_candidates.append(record)
-                else:
+                native = edge.wrapped
+                index = edge_map.FindIndex(native)
+                seam = seams[index]
+                if seam is None:
+                    seam = seams[index] = BRep_Tool.IsClosed_s(native, face.wrapped)
+                    if seam:
+                        seam_candidates.append(index)
+                elif seam:
                     # A face lists each edge once, so this is a second face.
-                    record.seam = False
-                if record.polyline is not None or record.seam:
+                    seam = seams[index] = False
+                if seam or polylines[index] is not None:
                     continue
-                polygon = BRep_Tool.PolygonOnTriangulation_s(edge.wrapped, poly, location)
+                polygon = BRep_Tool.PolygonOnTriangulation_s(native, poly, location)
                 if polygon is None or polygon.NbNodes() < 2:
                     continue
                 if polygon.NbNodes() > MAX_EDGE_SEGMENTS + 1:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
-                nodes = polygon.Nodes()
-                points = [list(poly.Node(nodes.Value(index)).Transformed(transform).Coord())
-                          for index in range(nodes.Lower(), nodes.Upper() + 1)]
-                if edge.IsClosed() and points[-1] != points[0]:
+                points = _preview_polygon_points(poly, polygon, transform)
+                if BRep_Tool.IsClosed_s(native) and points[-1] != points[0]:
                     points.append(points[0].copy())
                 mesh_edge_segments += len(points) - 1
                 if mesh_edge_segments > MAX_EDGE_SEGMENTS:
                     raise ModelError("Preview exceeds the edge size limit; simplify the design.")
-                record.polyline = points
-        seams = [record.native for record in seam_candidates if record.seam]
-        if seams:
-            for local_index in _preview_seam_vertices(solid, seams):
+                polylines[index] = points
+        seam_edges = {index for index in seam_candidates if seams[index]}
+        if seam_edges:
+            for local_index in _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges):
                 solid_vertices[local_index]["seam"] = True
     segments, edge_solids, edge_features = [], [], []
-    for solid_index, solid in enumerate(solids):
-        for local_index, edge in enumerate(_shape_entities(solid, "Edge")):
+    for solid_index, (edge_map, seams, polylines) in enumerate(solid_edges):
+        local_index = 0
+        for index in range(1, edge_map.Extent() + 1):
+            # Faces list no degenerate edges; skip those `_shape_entities` skips.
+            edge = TopoDS.Edge_s(edge_map.FindKey(index))
+            seam = seams[index]
+            if seam is None and BRep_Tool.Degenerated_s(edge):
+                continue
             # Keep shared edges per owner so hiding a part removes all its
             # boundaries without also hiding a visible neighboring body.
             # Seams keep their topology identity with no display polyline.
-            record = _preview_mesh_edge(edge, mesh_edges[solid_index])
-            seam = record is not None and record.seam
-            points = [] if seam else _preview_edge_polyline(edge, None if record is None else record.polyline, tolerance)
+            points = [] if seam else _preview_edge_polyline(edge, polylines[index], tolerance)
             edge_index = len(topology["edges"])
             item = edge_metadata(edge, solid_index, local_index, points)
+            local_index += 1
             if seam:
                 item["seam"] = True
             topology["edges"].append(item)
-            for start, end in zip(points, points[1:]):
-                segments.append(start + end)
-                edge_solids.append(solid_index)
-                edge_features.append(edge_index)
+            pairs = [start + end for start, end in zip(points, points[1:])]
+            segments.extend(pairs)
+            edge_solids.extend([solid_index] * len(pairs))
+            edge_features.extend([edge_index] * len(pairs))
             if len(segments) > MAX_EDGE_SEGMENTS:
                 raise ModelError("Preview exceeds the edge size limit; simplify the design.")
     parts = getattr(shape, "_lad_parts", None)
@@ -3011,7 +3097,8 @@ def write_preview_result(preview, output):
     else:
         temporary.unlink()
     staged = output / "result.json.tmp"
-    staged.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False))
+    # The result has no reference cycles; skip the encoder's cycle tracking.
+    staged.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False, check_circular=False))
     staged.replace(output / "result.json")
 
 
@@ -3891,7 +3978,7 @@ def measure_brep(spec, asset_directory, cq, threads):
             if kind == "vertex":
                 topology["vertices"].append({"id": feature_id(kind, owner, local), "position": list(entity.toTuple())})
             elif kind == "edge":
-                topology["edges"].append(edge_metadata(entity, owner, local, []))
+                topology["edges"].append(edge_metadata(entity.wrapped, owner, local, []))
             else:
                 topology["faces"].append(face_metadata(entity, owner, local))
         report["topology"] = topology

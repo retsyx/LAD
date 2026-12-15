@@ -7,7 +7,7 @@ import unittest
 import cadquery as cq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import _PreviewMeshEdge, _preview_edge_polyline, _preview_mesh_edge, make_preview
+from worker import _preview_edge_polyline, make_preview
 
 
 class PreviewEdgeTests(unittest.TestCase):
@@ -74,22 +74,29 @@ class PreviewEdgeTests(unittest.TestCase):
     def test_missing_polygon_fallback_closes_only_native_closed_curves(self):
         closed = cq.Edge.makeCircle(2.2)
         opened = cq.Edge.makeCircle(2.2, angle1=15, angle2=135)
-        closed_points = _preview_edge_polyline(closed, None, 0.075)
-        open_points = _preview_edge_polyline(opened, None, 0.075)
+        closed_points = _preview_edge_polyline(closed.wrapped, None, 0.075)
+        open_points = _preview_edge_polyline(opened.wrapped, None, 0.075)
         self.assertEqual(closed_points[0], closed_points[-1])
         self.assertNotEqual(open_points[0], open_points[-1])
         self.assertAlmostEqual(math.dist(open_points[0], opened.startPoint().toTuple()), 0, places=9)
         self.assertAlmostEqual(math.dist(open_points[-1], opened.endPoint().toTuple()), 0, places=9)
 
-    def test_native_hash_collision_does_not_reuse_a_different_edges_polygon(self):
-        wanted = cq.Edge.makeLine((0, 0, 0), (1, 0, 0))
-        other = cq.Edge.makeLine((0, 1, 0), (1, 1, 0))
-        exact = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
-        colliding, record = _PreviewMeshEdge(other.wrapped, False), _PreviewMeshEdge(wanted.wrapped, False)
-        colliding.polyline, record.polyline = [[99, 99, 99], [100, 100, 100]], exact
-        found = _preview_mesh_edge(wanted, {hash(wanted.wrapped): [colliding, record]})
-        self.assertIs(found, record)
-        self.assertIs(_preview_edge_polyline(wanted, found.polyline, 0.075), exact)
+    def test_shared_and_instanced_edges_each_draw_their_own_polygon(self):
+        # Every edge bounds two faces, and the instance repeats each native
+        # edge at another placement; neither may borrow another's polygon.
+        body = cq.Workplane("XY").box(4, 3, 2).edges("|Z").fillet(0.5).val()
+        shape = cq.Compound.makeCompound([body, body.located(cq.Location((10, 0, 0), (0, 0, 1), 30))])
+        preview = make_preview(shape)
+        native = [solid.Edges() for solid in shape.Solids()]
+        self.assertEqual(len(preview["topology"]["edges"]), sum(map(len, native)))
+        for edge in preview["topology"]["edges"]:
+            with self.subTest(edge=edge["id"]):
+                source = native[edge["id"]["solidIndex"]][edge["id"]["localIndex"]]
+                points = edge["polyline"]
+                self.assertEqual({self.key(points[0]), self.key(points[-1])},
+                                 {self.key(source.startPoint().toTuple()), self.key(source.endPoint().toTuple())})
+                self.assertTrue(all(source.distance(cq.Vertex.makeVertex(*point)) < 1e-6 for point in points))
+        self.assert_display_mapping(preview)
 
     def test_seams_and_seam_only_vertices_keep_identity_but_are_not_drawn_or_picked(self):
         sphere = cq.Solid.makeSphere(3, angleDegrees1=-90, angleDegrees2=90)

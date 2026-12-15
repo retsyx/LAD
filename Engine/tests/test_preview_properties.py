@@ -10,7 +10,7 @@ from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp_Explorer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import _shape_measurements, _wire_length, face_metadata, part_metadata
+from worker import _shape_measurements, _wire_length, edge_metadata, face_metadata, part_metadata
 
 
 class PreviewPropertyTests(unittest.TestCase):
@@ -40,7 +40,28 @@ class PreviewPropertyTests(unittest.TestCase):
                         self.assert_point_equal(metadata["center"], candidate.Center().toTuple())
                         self.assertEqual(metadata["perimeter"], sum(wire.Length() for wire in candidate.Wires()))
                         self.assertEqual(metadata["id"], {"kind": "face", "solidIndex": owner, "localIndex": local})
+                        self.assertEqual(metadata["type"], candidate.geomType())
+                        if metadata["type"] == "PLANE":
+                            self.assertEqual(metadata["normal"], list(candidate.normalAt().toTuple()))
         self.assertTrue({"PLANE", "CYLINDER", "BSPLINE", "TORUS", "SPHERE"} <= types)
+
+    def test_edge_measurements_match_cadquery_for_curves_orientations_and_locations(self):
+        types = set()
+        edges = [cq.Edge.makeEllipse(4, 2), cq.Edge.makeEllipse(4, 2, angle1=30, angle2=200)]
+        for solid in self.solids():
+            edges.extend(solid.Edges())
+        for index, edge in enumerate(edges):
+            for candidate in [edge, cq.Edge(edge.wrapped.Reversed())]:
+                with self.subTest(edge=index, type=candidate.geomType()):
+                    types.add(candidate.geomType())
+                    metadata = edge_metadata(candidate.wrapped, 1, index, [])
+                    self.assertEqual(metadata["id"], {"kind": "edge", "solidIndex": 1, "localIndex": index})
+                    self.assertEqual(metadata["type"], candidate.geomType())
+                    self.assertEqual(metadata["length"], candidate.Length())
+                    self.assertEqual(metadata["startPoint"], list(candidate.startPoint().toTuple()))
+                    self.assertEqual(metadata["endPoint"], list(candidate.endPoint().toTuple()))
+                    self.assertEqual(metadata["closed"], candidate.IsClosed())
+        self.assertTrue({"LINE", "CIRCLE", "ELLIPSE", "BSPLINE"} <= types)
 
     def test_part_volume_and_centroid_match_cadquery_with_cavities_and_located_solids(self):
         for index, solid in enumerate(self.solids()):
@@ -93,7 +114,7 @@ class PreviewPropertyTests(unittest.TestCase):
             wires.extend(wire for face in solid.Faces() for wire in face.Wires())
         for index, wire in enumerate(wires):
             with self.subTest(wire=index):
-                self.assertEqual(_wire_length(wire), wire.Length(),
+                self.assertEqual(_wire_length(wire.wrapped), wire.Length(),
                                  "Use the same native integration path, not a sum of separately integrated edges.")
 
 
