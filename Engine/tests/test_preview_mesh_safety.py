@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import cadquery as cq
+import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
 from OCP.BRepGProp import BRepGProp_Face
@@ -203,6 +204,33 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         self.assertLess(math.hypot(*plane) / longest, worker.GEOMETRY_TOLERANCE_MM)
         with self.assertRaises(worker._PreviewMeshError):
             self.audit_curved_triangle(face, poly, points, normals)
+
+    def test_metric_passes_proposing_only_across_flipped_cells_match_full_passes(self):
+        # A wavy sheet over a sheared grid with random diagonals, whose
+        # inward cells come from vertex normals facing away, repaired over
+        # many passes. Passes after the first propose flips across every
+        # edge again or only across edges the last flips touched.
+        for seed in range(3):
+            rng = np.random.default_rng(seed)
+            size = 60
+            u, v = (grid.ravel() for grid in np.meshgrid(np.arange(size, dtype=float), np.arange(size, dtype=float),
+                                                         indexing="ij"))
+            uv = np.stack((u, v), axis=1)
+            xyz = np.stack((u + 7 * v, v, .3 * np.sin(.7 * u) * np.cos(.5 * v)), axis=1)
+            normals = np.tile([0.0, 0.0, 1.0], (len(u), 1))
+            normals[rng.random(len(u)) < .3] = [.6, .2, -.3]
+            cells, boundary = [], set()
+            for i in range(size - 1):
+                for j in range(size - 1):
+                    a, b, c, d = i * size + j, (i + 1) * size + j, (i + 1) * size + j + 1, i * size + j + 1
+                    cells += [[a, b, c], [a, c, d]] if rng.random() < .5 else [[a, b, d], [b, c, d]]
+                boundary |= {(i, i + 1), ((size - 1) * size + i, (size - 1) * size + i + 1),
+                             (i * size, (i + 1) * size), (i * size + size - 1, (i + 1) * size + size - 1)}
+            full = worker._preview_metric_triangles(xyz, normals, uv, cells, boundary, 1, rebuild=10 ** 9)
+            self.assertGreater(np.count_nonzero(np.any(full != np.asarray(cells), axis=1)), 1000)
+            for rebuild in (0, 8):
+                np.testing.assert_array_equal(
+                    worker._preview_metric_triangles(xyz, normals, uv, cells, boundary, 1, rebuild=rebuild), full)
 
     def test_grossly_folded_candidate_bounds_native_orientation_work(self):
         face, seed, points, normals = self.curved_triangle(1e-3, centroid_inward=True)

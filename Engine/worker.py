@@ -1553,8 +1553,13 @@ def _preview_triangle_matches_surface(face, corners, uv, tolerance, distance_lim
     return True
 
 
-def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
-    """Repair interior diagonals in batches without changing any node."""
+def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign, rebuild=8):
+    """Repair interior diagonals in batches without changing any node.
+
+    A pass that flips more than one cell in `rebuild` is followed by a pass
+    that proposes flips across every edge again; any other updates only the
+    proposals its flips touched, with the same result.
+    """
     import numpy as np
     xyz, exact, uv = np.asarray(points), np.asarray(normals), np.asarray(uv)
     indices = np.array(triangles, dtype=np.int64, copy=True)
@@ -1562,7 +1567,7 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
 
     def raw_audit(cells):
         corners = xyz[cells]
-        planes = np.cross(corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :])
+        planes = _preview_cross(corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :])
         lengths = np.linalg.norm(planes, axis=-1)
         dots = np.divide((planes * exact[cells].mean(axis=-2)).sum(axis=-1), lengths,
                          out=np.zeros_like(lengths), where=lengths > 1e-20)
@@ -1582,56 +1587,91 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
     native_boundary = np.asarray(list(boundary), dtype=np.int64).reshape(-1, 2)
     boundary_keys = np.sort(native_boundary.min(axis=1) * base + native_boundary.max(axis=1))
     edge_count = 3 * len(indices)
-    positions, order = np.arange(edge_count), np.arange(edge_count)
+    # Cell side `slot` (3 * cell + corner) runs from its corner to the next.
+    sides = indices.reshape(-1)
+
+    def corner(slots, step):
+        """The node `step` corners on from each slot's own, in its cell."""
+        return sides[slots - slots % 3 + (slots + step) % 3]
+
+    def side_keys(slots):
+        tails, heads = sides[slots], corner(slots, 1)
+        return np.minimum(tails, heads) * base + np.maximum(tails, heads)
+
+    def proposals(first_edge, second_edge):
+        """The flips of the interior edges between slot pairs that every test
+        but the new diagonal's absence admits: each edge's key, its cells,
+        their replacements and the new diagonal's key, with the edge's
+        squared length. A pair's tests read only its own two cells.
+        """
+        keep = ((first_edge // 3 != second_edge // 3)
+                & ~_preview_sorted_isin(side_keys(first_edge), boundary_keys))
+        first_edge, second_edge = first_edge[keep], second_edge[keep]
+        first, second = first_edge // 3, second_edge // 3
+        a, b = sides[first_edge], corner(first_edge, 1)
+        if np.any(a != corner(second_edge, 1)) or np.any(b != sides[second_edge]):
+            raise _PreviewMeshError("the triangulation has inconsistent shared-edge directions")
+        c, d = corner(first_edge, 2), corner(second_edge, 2)
+        old_squared = ((xyz[a] - xyz[b]) ** 2).sum(axis=1)
+        new_squared = ((xyz[c] - xyz[d]) ** 2).sum(axis=1)
+        keep = (c != d) & (np.sqrt(new_squared) < np.sqrt(old_squared) - 1e-10)
+        a, b, c, d = a[keep], b[keep], c[keep], d[keep]
+        first, second, old_squared = first[keep], second[keep], old_squared[keep]
+        proposed = np.stack((np.stack((c, a, d), axis=1), np.stack((c, d, b), axis=1)), axis=1)
+        keep = np.all(signed(proposed) > 1e-16, axis=1)
+        a, b, c, d, first, second = a[keep], b[keep], c[keep], d[keep], first[keep], second[keep]
+        proposed, old_squared = proposed[keep], old_squared[keep]
+        new_dots, new_lengths = raw_audit(proposed)
+        old_bad = (dots[first] < threshold).astype(np.int8) + (dots[second] < threshold)
+        keep = (np.all(new_lengths > 1e-12, axis=1)
+                & (np.count_nonzero(new_dots < threshold, axis=1) <= old_bad)
+                & (new_dots.min(axis=1) > np.minimum(dots[first], dots[second]) + 1e-6))
+        return [(np.minimum(a, b) * base + np.maximum(a, b))[keep], first[keep], second[keep], proposed[keep],
+                (np.minimum(c, d) * base + np.maximum(c, d))[keep], old_squared[keep]]
+
+    codes = None
     for iteration in range(20):
         if not np.any((lengths > 1e-12) & (dots < threshold)):
             break
         # Build all ownership and proposal data in native array operations.
         # Calling a two-cell NumPy/native audit for every edge made large
         # sheared surfaces spend minutes in otherwise bounded repair passes.
-        # Each cell corner starts the edge to the next corner.
-        tails, heads = indices.reshape(-1), indices[:, [1, 2, 0]].reshape(-1)
-        opposite = indices[:, [2, 0, 1]].reshape(-1)
-        keys = np.minimum(tails, heads) * base + np.maximum(tails, heads)
-        # Keys made unique by edge position sort into the stable order of
-        # `keys`. The previous pass's order leaves them nearly sorted, which
-        # the stable sort exploits; the limits keep these within int64.
-        unique_keys = keys * edge_count + positions
-        order = order[np.argsort(unique_keys[order], kind="stable")]
-        ordered = keys[order]
-        starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
-        counts = np.diff(np.r_[starts, len(ordered)])
-        if np.any(counts > 2):
-            raise _PreviewMeshError("the triangulation contains nonmanifold surface edges")
-        paired = starts[counts == 2]
-        first_edge, second_edge = order[paired], order[paired + 1]
-        keep = ((first_edge // 3 != second_edge // 3)
-                & ~_preview_sorted_isin(keys[first_edge], boundary_keys))
-        first_edge, second_edge = first_edge[keep], second_edge[keep]
-        first, second = first_edge // 3, second_edge // 3
-        a, b = tails[first_edge], heads[first_edge]
-        if np.any(a != heads[second_edge]) or np.any(b != tails[second_edge]):
-            raise _PreviewMeshError("the triangulation has inconsistent shared-edge directions")
-        c, d = opposite[first_edge], opposite[second_edge]
-        proposed_keys = np.minimum(c, d) * base + np.maximum(c, d)
-        old_squared = ((xyz[a] - xyz[b]) ** 2).sum(axis=1)
-        new_squared = ((xyz[c] - xyz[d]) ** 2).sum(axis=1)
-        keep = (c != d) & (np.sqrt(new_squared) < np.sqrt(old_squared) - 1e-10)
-        keep[keep] = ~_preview_sorted_isin(proposed_keys[keep], ordered[starts])
-        a, b, c, d = a[keep], b[keep], c[keep], d[keep]
-        first, second = first[keep], second[keep]
-        proposed_keys, old_squared = proposed_keys[keep], old_squared[keep]
-        proposed = np.stack((np.stack((c, a, d), axis=1), np.stack((c, d, b), axis=1)), axis=1)
-        keep = np.all(signed(proposed) > 1e-16, axis=1)
-        proposed, first, second = proposed[keep], first[keep], second[keep]
-        proposed_keys, old_squared = proposed_keys[keep], old_squared[keep]
-        new_dots, new_lengths = raw_audit(proposed)
-        old_bad = (dots[first] < threshold).astype(np.int8) + (dots[second] < threshold)
-        keep = (np.all(new_lengths > 1e-12, axis=1)
-                & (np.count_nonzero(new_dots < threshold, axis=1) <= old_bad)
-                & (new_dots.min(axis=1) > np.minimum(dots[first], dots[second]) + 1e-6))
-        eligible = np.flatnonzero(keep)
-        eligible = eligible[np.argsort(-old_squared[eligible], kind="stable")]
+        # Side keys made unique by slot sort, as values, into the stable
+        # order of keys; the limits keep these within int64.
+        if codes is None or rebuild * len(changed) > len(indices):
+            slots = np.arange(edge_count)
+            codes = np.sort(side_keys(slots) * edge_count + slots)
+            ordered, order = np.divmod(codes, edge_count)
+            starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
+            counts = np.diff(np.r_[starts, len(ordered)])
+            if np.any(counts > 2):
+                raise _PreviewMeshError("the triangulation contains nonmanifold surface edges")
+            paired = starts[counts == 2]
+            flips = proposals(order[paired], order[paired + 1])
+        else:
+            # After few flips, merge the flipped cells' side codes and propose
+            # again only across edges they bounded or bound: every other edge
+            # keeps its two cells and so its tests.
+            slots = (3 * changed[:, None] + np.arange(3)).reshape(-1)
+            new_keys = side_keys(slots)
+            codes = np.delete(codes, np.searchsorted(codes, np.sort(old_keys * edge_count + slots)))
+            added = np.sort(new_keys * edge_count + slots)
+            codes = np.insert(codes, np.searchsorted(codes, added), added)
+            affected = np.unique(np.concatenate((old_keys, new_keys)))
+            low = np.searchsorted(codes, affected * edge_count)
+            counts = np.searchsorted(codes, (affected + 1) * edge_count) - low
+            if np.any(counts > 2):
+                raise _PreviewMeshError("the triangulation contains nonmanifold surface edges")
+            low = low[counts == 2]
+            kept = ~_preview_sorted_isin(flips[0], affected)
+            flips = [np.concatenate((part[kept], new)) for part, new in
+                     zip(flips, proposals(codes[low] % edge_count, codes[low + 1] % edge_count))]
+        keys, first, second, proposed, proposed_keys, old_squared = flips
+        # A new diagonal must not join nodes a side already joins.
+        found = np.minimum(np.searchsorted(codes, proposed_keys * edge_count), len(codes) - 1)
+        eligible = np.flatnonzero(codes[found] // edge_count != proposed_keys)
+        # Longest edges first, equal lengths in key order.
+        eligible = eligible[np.lexsort((keys[eligible], -old_squared[eligible]))]
         # Match the sequential pass's non-overlapping owners, and prohibit two
         # independent flips from introducing the same new diagonal together.
         touched = bytearray(len(indices))
@@ -1646,10 +1686,11 @@ def _preview_metric_triangles(points, normals, uv, triangles, boundary, sign):
         if not chosen:
             break
         chosen = np.asarray(chosen, dtype=np.int64)
+        changed = np.concatenate((first[chosen], second[chosen]))
+        old_keys = side_keys((3 * changed[:, None] + np.arange(3)).reshape(-1))
         indices[first[chosen]], indices[second[chosen]] = proposed[chosen, 0], proposed[chosen, 1]
         # Each cell's audit is its own row arithmetic, so only flipped
         # cells need it again.
-        changed = np.concatenate((first[chosen], second[chosen]))
         dots[changed], lengths[changed] = raw_audit(indices[changed])
     return indices
 
@@ -1658,7 +1699,7 @@ def _preview_cell_orientation(xyz, exact, cells):
     """Each cell's facet normal against its mean exact normal, and its doubled area."""
     import numpy as np
     corners = xyz[cells]
-    planes = np.cross(corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :])
+    planes = _preview_cross(corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :])
     lengths = np.linalg.norm(planes, axis=-1)
     dots = np.divide((planes * exact[cells].mean(axis=-2)).sum(axis=-1), lengths,
                      out=np.zeros_like(lengths), where=lengths > 1e-20)
