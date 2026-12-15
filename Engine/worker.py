@@ -41,6 +41,16 @@ MAX_PREVIEW_SHADING_SAMPLES = 64_000
 MAX_PREVIEW_SHADING_PROJECTIONS = 512
 MAX_PREVIEW_SHADING_NODES = 8_192
 MAX_PREVIEW_SHADING_PASSES = 4
+MAX_PREVIEW_GRID_NODES = 200_000
+# Structured meshes (_preview_grid_meshes) aim at these fractions of the
+# native deflection and interior angle, and keep interpolated normals within
+# this angle of the surface's.
+PREVIEW_GRID_DEFLECTION = 0.2
+PREVIEW_GRID_ANGLE = 2 / 3
+PREVIEW_GRID_SHADING = math.radians(1.0)
+# Smaller faces mesh as fast with Watson, in parallel.
+PREVIEW_GRID_MIN_BOUNDARY_NODES = 60
+PREVIEW_GRID_MIN_NODES = 1_000
 PREVIEW_SHADING_NORMAL_DOT = math.cos(math.radians(1.0))
 GEOMETRY_TOLERANCE_MM = 1e-4
 LIMIT = 100_000.0
@@ -3447,13 +3457,687 @@ def _preview_watson_slow(faces, deflection):
     return slow
 
 
+def _preview_spline_basis(knots, degree, parameters, order):
+    """B-spline basis functions and their derivatives up to `order` at
+    `parameters`, as dense (order + 1, parameters, poles) arrays.
+
+    The Cox-de Boor recurrences of Piegl and Tiller's DersBasisFuns, computed
+    for all parameters at once. A parameter at or beyond the last knot uses
+    the last nonempty span, as OpenCascade evaluates the end of a range.
+    """
+    import numpy as np
+    count = len(knots) - degree - 1
+    x = np.asarray(parameters, dtype=float)
+    span = np.clip(np.searchsorted(knots, x, side="right") - 1, degree, count - 1)
+    size = len(x)
+    ndu = np.zeros((degree + 1, degree + 1, size))
+    ndu[0, 0] = 1.0
+    left, right = np.zeros((degree + 1, size)), np.zeros((degree + 1, size))
+    for j in range(1, degree + 1):
+        left[j] = x - knots[span + 1 - j]
+        right[j] = knots[span + j] - x
+        saved = np.zeros(size)
+        for r in range(j):
+            ndu[j, r] = right[r + 1] + left[j - r]
+            temp = ndu[r, j - 1] / ndu[j, r]
+            ndu[r, j] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        ndu[j, j] = saved
+    derivatives = np.zeros((order + 1, degree + 1, size))
+    derivatives[0] = ndu[:, degree]
+    if order:
+        a = np.zeros((2, degree + 1, size))
+        for r in range(degree + 1):
+            s1, s2 = 0, 1
+            a[:] = 0.0
+            a[0, 0] = 1.0
+            for k in range(1, order + 1):
+                d = np.zeros(size)
+                rk, pk = r - k, degree - k
+                if r >= k:
+                    a[s2, 0] = a[s1, 0] / ndu[pk + 1, rk]
+                    d = a[s2, 0] * ndu[rk, pk]
+                for j in range(1 if rk >= -1 else -rk, (k - 1 if r - 1 <= pk else degree - r) + 1):
+                    a[s2, j] = (a[s1, j] - a[s1, j - 1]) / ndu[pk + 1, rk + j]
+                    d = d + a[s2, j] * ndu[rk + j, pk]
+                if r <= pk:
+                    a[s2, k] = -a[s1, k - 1] / ndu[pk + 1, r]
+                    d = d + a[s2, k] * ndu[r, pk]
+                derivatives[k, r] = d
+                s1, s2 = s2, s1
+        factor = float(degree)
+        for k in range(1, order + 1):
+            derivatives[k] *= factor
+            factor *= degree - k
+    dense = np.zeros((order + 1, size, count))
+    rows, columns = np.arange(size)[:, None], span[:, None] - degree + np.arange(degree + 1)
+    for k in range(order + 1):
+        dense[k][rows, columns] = derivatives[k].T
+    return dense
+
+
+class _PreviewSpline:
+    """A B-spline surface evaluated with NumPy on parameter grids and at
+    scattered parameters.
+
+    OpenCascade evaluates one parameter pair per native call, while the
+    structured preview mesher (`_preview_grid_face`) evaluates whole grids.
+    The surface's non-periodic form is read once: homogeneous poles as rows
+    of u, flat knot sequences and degrees. Values agree with the native
+    surface's to rounding; the mesh's boundary nodes are the native edge
+    discretization's own, so no shared node depends on this rounding.
+    """
+    __slots__ = ("poles", "uknots", "vknots", "udegree", "vdegree")
+
+    def __init__(self, surface):
+        import numpy as np
+        from OCP.gp import gp_Pnt
+        copy = surface.Copy()
+        if copy.IsUPeriodic():
+            copy.SetUNotPeriodic()
+        if copy.IsVPeriodic():
+            copy.SetVNotPeriodic()
+        rows, columns = copy.NbUPoles(), copy.NbVPoles()
+        us = [row for row in range(1, rows + 1) for _ in range(columns)]
+        vs = list(range(1, columns + 1)) * rows
+        poles = copy.Poles()
+        xyz = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, map(poles.Value, us, vs))), dtype=float,
+                          count=3 * rows * columns).reshape(-1, 3)
+        weights = (np.fromiter(map(copy.Weight, us, vs), dtype=float, count=rows * columns)
+                   if copy.IsURational() or copy.IsVRational() else np.ones(rows * columns))
+        self.poles = np.concatenate((xyz * weights[:, None], weights[:, None]), axis=1).reshape(rows, columns * 4)
+        self.uknots, self.vknots = (np.fromiter(map(sequence.Value, range(sequence.Lower(), sequence.Upper() + 1)),
+                                                dtype=float, count=sequence.Length())
+                                    for sequence in (copy.UKnotSequence(), copy.VKnotSequence()))
+        self.udegree, self.vdegree = copy.UDegree(), copy.VDegree()
+
+    def ubasis(self, parameters, order=0):
+        return _preview_spline_basis(self.uknots, self.udegree, parameters, order)
+
+    def vbasis(self, parameters, order=0):
+        return _preview_spline_basis(self.vknots, self.vdegree, parameters, order)
+
+    @staticmethod
+    def _rational(homogeneous):
+        """Positions and derivatives, keyed by (u order, v order), from homogeneous ones."""
+        w = {key: value[..., 3:] for key, value in homogeneous.items()}
+        a = {key: value[..., :3] for key, value in homogeneous.items()}
+        result = {(0, 0): a[0, 0] / w[0, 0]}
+        s = result[0, 0]
+        if (1, 0) in homogeneous:
+            result[1, 0] = su = (a[1, 0] - w[1, 0] * s) / w[0, 0]
+            result[0, 1] = sv = (a[0, 1] - w[0, 1] * s) / w[0, 0]
+        if (2, 0) in homogeneous:
+            result[2, 0] = (a[2, 0] - 2 * w[1, 0] * su - w[2, 0] * s) / w[0, 0]
+            result[1, 1] = (a[1, 1] - w[1, 0] * sv - w[0, 1] * su - w[1, 1] * s) / w[0, 0]
+            result[0, 2] = (a[0, 2] - 2 * w[0, 1] * sv - w[0, 2] * s) / w[0, 0]
+        return result
+
+    def grid(self, ubasis, vbasis):
+        """Positions and derivatives on the tensor grid of two bases, as
+        (u, v, 3) arrays keyed by (u order, v order), up to the bases' order."""
+        order = min(len(ubasis), len(vbasis)) - 1
+        columns = len(self.vknots) - self.vdegree - 1
+        us, vs = ubasis.shape[1], vbasis.shape[1]
+        homogeneous = {}
+        for k in range(order + 1):
+            along = (ubasis[k] @ self.poles).reshape(us, columns, 4).transpose(0, 2, 1).reshape(us * 4, columns)
+            for l in range(order + 1 - k):
+                homogeneous[k, l] = (along @ vbasis[l].T).reshape(us, 4, vs).transpose(0, 2, 1)
+        return self._rational(homogeneous)
+
+    def points(self, u, v, order=0):
+        """Positions at scattered parameters (u[i], v[i]), or with `order`
+        1 positions and derivatives keyed as `grid`'s."""
+        import numpy as np
+        columns = len(self.vknots) - self.vdegree - 1
+        ubasis, vbasis = self.ubasis(u, order), self.vbasis(v, order)
+        homogeneous = {}
+        for k in range(order + 1):
+            along = (ubasis[k] @ self.poles).reshape(len(u), columns, 4)
+            for l in range(order + 1 - k):
+                homogeneous[k, l] = np.einsum("pjc,pj->pc", along, vbasis[l])
+        result = self._rational(homogeneous)
+        return result[0, 0] if order == 0 else result
+
+    def tangents(self, u, v):
+        """The cross products of the u and v derivatives at scattered parameters,
+        normal to the surface in its natural orientation."""
+        import numpy as np
+        derivatives = self.points(u, v, 1)
+        return np.cross(derivatives[1, 0], derivatives[0, 1])
+
+
+def _preview_unit(vectors):
+    """Vectors scaled to unit length along the last axis; NaN where zero."""
+    import numpy as np
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return vectors / np.linalg.norm(vectors, axis=-1, keepdims=True)
+
+
+def _preview_grid_lines(lines, counts, least=1):
+    """Lines from the first to the last of `lines` spaced so that each
+    interval covers one unit of `counts`, the fractional numbers of
+    intervals wanted between consecutive `lines`; at least `least`."""
+    import numpy as np
+    cumulative = np.concatenate(([0.0], np.cumsum(counts)))
+    total = max(least, math.ceil(cumulative[-1] - 1e-9))
+    inner = np.interp(np.linspace(0.0, cumulative[-1], total + 1)[1:-1], cumulative, lines)
+    return np.concatenate((lines[:1], inner, lines[-1:]))
+
+
+def _preview_grid_refine(lines, factors, reach=2):
+    """Lines with the intervals near each whose factor exceeds 1 respread to
+    that many times as many intervals.
+
+    Only runs of intervals within `reach` of one to refine move, so lines
+    elsewhere, already verified, stay. A run shares the fractional
+    intervals it gains instead of splitting each refined interval in two.
+    """
+    import numpy as np
+    near = np.convolve(factors > 1.0, np.ones(2 * reach + 1))[reach:reach + len(factors)] > 0
+    bounds = np.flatnonzero(np.diff(np.concatenate(([0], near.astype(np.int8), [0]))))
+    pieces, kept = [], 0
+    for start, end in zip(bounds[::2].tolist(), bounds[1::2].tolist()):
+        pieces += [lines[kept:start], _preview_grid_lines(lines[start:end + 1], factors[start:end])[:-1]]
+        kept = end
+    return np.concatenate(pieces + [lines[kept:]])
+
+
+def _preview_grid_plan(spline, bounds, deflection, angle, shading):
+    """Initial u and v grid lines over a face's parameter rectangle, or None
+    for a sheared chart.
+
+    Samples the surface's second-order derivatives on a tensor grid, a few
+    per knot span. Over each sample interval, a parameter step along u and
+    along v is bounded by its chordal deviation, normal curvature over eight
+    times the step's square, by its normal turn, and by the error of
+    interpolated normals, the normal's second derivative in arc length
+    without its normal part, times the square of the step over eight,
+    against `shading`. Their inverses, the densities, are maximized across
+    the other direction, since every grid line crosses the whole face, and
+    integrated into line positions. Where a tenth of the samples' u and v
+    derivatives are within 15 degrees of parallel, grid cells would be long
+    slivers, and the chart is left to Watson.
+    """
+    import numpy as np
+    u0, u1, v0, v1 = bounds
+    parameters = []
+    for knots, degree, low, high in ((spline.uknots, spline.udegree, u0, u1), (spline.vknots, spline.vdegree, v0, v1)):
+        margin = 1e-9 * (high - low)  # Knots closer to an end add only a sliver.
+        breaks = np.concatenate(([low], np.unique(knots[(knots > low + margin) & (knots < high - margin)]), [high]))
+        steps = np.linspace(0.0, 1.0, max(4, degree + 1) + 1)[:-1]
+        parameters.append(np.append((breaks[:-1, None] + np.diff(breaks)[:, None] * steps).ravel(), high))
+    us, vs = parameters
+    s = spline.grid(spline.ubasis(us, 2), spline.vbasis(vs, 2))
+    cross = np.cross(s[1, 0], s[0, 1])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sine = np.linalg.norm(cross, axis=-1) / (np.linalg.norm(s[1, 0], axis=-1) * np.linalg.norm(s[0, 1], axis=-1))
+    if not np.isfinite(sine).all() or np.percentile(sine, 10) < math.sin(math.radians(15)):
+        return None
+    normal = _preview_unit(cross)
+    lines = []
+    for axis, first, second, values in ((0, s[1, 0], s[2, 0], us), (1, s[0, 1], s[0, 2], vs)):
+        def ends(array):
+            """The larger of each pair of neighbours along this direction."""
+            return np.fmax(array.take(range(array.shape[axis] - 1), axis=axis),
+                           array.take(range(1, array.shape[axis]), axis=axis))
+        steps = np.diff(values).reshape((-1, 1) if axis == 0 else (1, -1))
+        change = np.diff(normal, axis=axis)
+        arc = np.linalg.norm(np.diff(s[0, 0], axis=axis), axis=-1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            density = np.fmax(ends(np.sqrt(np.abs(np.einsum("abi,abi->ab", normal, second)) / (8 * deflection))),
+                              np.linalg.norm(change, axis=-1) / steps / angle)
+            # The normal's derivative in arc length over each interval, and
+            # its second derivative at interior samples.
+            slope = change / arc[..., None]
+            middle = arc.take(range(arc.shape[axis] - 1), axis=axis) + arc.take(range(1, arc.shape[axis]), axis=axis)
+            curl = np.diff(slope, axis=axis) / (middle / 2)[..., None]
+            inner = normal.take(range(1, normal.shape[axis] - 1), axis=axis)
+            curl -= np.einsum("abi,abi->ab", curl, inner)[..., None] * inner
+            speed = np.linalg.norm(first, axis=-1).take(range(1, normal.shape[axis] - 1), axis=axis)
+            shade = speed * np.sqrt(np.linalg.norm(curl, axis=-1) / (8 * shading))
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (1, 1)
+        density = np.fmax(density, ends(np.pad(shade, pad, mode="edge")))
+        density = np.where(np.isfinite(density), density, 0.0).max(axis=1 - axis)
+        lines.append(_preview_grid_lines(values, (density + 1e-9 / (values[-1] - values[0])) * np.diff(values), 2))
+    return lines
+
+
+def _preview_grid_zipper(outer, inner, outer_keys, inner_keys):
+    """Triangles between two node chains on parallel parameter lines that run
+    the same way, counterclockwise in UV when `outer` lies to the right.
+
+    Every triangle joins consecutive nodes of one chain to a node of the
+    other. Merging both chains by their running parameter advances the one
+    whose next node comes first, so each triangle spans the shorter step.
+    The quadrilateral of both chains is convex, so every such triangle has
+    positive UV area. Also returns each triangle's first outer node's
+    position on its chain and whether the triangle advances the outer chain.
+    """
+    import numpy as np
+    advance = np.concatenate((np.ones(len(outer) - 1, dtype=bool), np.zeros(len(inner) - 1, dtype=bool)))
+    moves = advance[np.argsort(np.concatenate((outer_keys[1:], inner_keys[1:])), kind="stable")]
+    i = np.concatenate(([0], np.cumsum(moves)[:-1]))
+    j = np.concatenate(([0], np.cumsum(~moves)[:-1]))
+    following = np.where(moves, outer[np.minimum(i + 1, len(outer) - 1)], inner[np.minimum(j + 1, len(inner) - 1)])
+    return np.stack((outer[i], following, inner[j]), axis=1), i, moves
+
+
+def _preview_grid_face(spline, boundary, deflection, angle, lines):
+    """A structured triangulation of a face whose trims are its parameter
+    rectangle's sides, or None.
+
+    Interior nodes lie on a tensor grid of u and v lines strictly inside the
+    rectangle; `lines` holds `_preview_grid_plan`'s, and verification moves
+    them. Each grid cell takes the diagonal nearer the
+    surface. A ring of zipper triangles (`_preview_grid_zipper`) joins each
+    side's boundary nodes, exactly the native edge discretization, to the
+    nearest grid row or column. Verification evaluates the exact surface at
+    every inner edge midpoint, cell centre and triangle centroid, and at
+    every ring triangle's centroid and edge midpoints: their distances from
+    the mesh along its normals must stay within `deflection`, beyond the sag
+    of a ring triangle's own boundary segments, and the normal must turn by
+    at most `angle` along each inner edge. Lines in failing intervals are
+    respread more densely, and a failing ring halves the interval next to
+    its side. Returns UV nodes, nodes and 0-based triangles, counterclockwise
+    in UV, with the boundary nodes first, or None if the grid does not
+    verify.
+    """
+    import numpy as np
+    chains, boundary_uv = boundary.chains, boundary.uv
+    target = 0.8 * deflection  # Refined intervals aim below the limit.
+    # Normals at the boundary nodes, and the sag of each side's boundary
+    # segments: the surface at their parameter midpoints from their chords,
+    # along the mean of their ends' normals.
+    segments = np.concatenate([np.stack((chain[:-1], chain[1:]), axis=1) for chain in chains])
+    boundary_normals = _preview_unit(spline.tangents(boundary_uv[:, 0], boundary_uv[:, 1]))
+    sags = np.abs(np.einsum("pi,pi->p", _preview_unit(boundary_normals[segments].sum(axis=1)),
+                            spline.points(*boundary_uv[segments].mean(axis=1).T) - boundary.xyz[segments].mean(axis=1)))
+    if not (np.isfinite(sags).all() and np.isfinite(boundary_normals).all()):
+        return None
+    boundary_sags = np.split(sags, np.cumsum([len(chain) - 1 for chain in chains])[:-1])
+    for attempt in range(6):
+        U, V = lines
+        m, n = len(U) - 1, len(V) - 1
+        if (m - 1) * (n - 1) > MAX_PREVIEW_GRID_NODES:
+            return None
+        ui, vi = U[1:-1], V[1:-1]
+        # Interior lines, then their midpoints and thirds, share one basis evaluation.
+        parts = []
+        for inner in (ui, vi):
+            starts, widths = inner[:-1], np.diff(inner)
+            parts.append((inner, starts + widths / 2, starts + widths / 3, starts + 2 * widths / 3))
+        ub = np.split(spline.ubasis(np.concatenate(parts[0]), 1), np.cumsum(list(map(len, parts[0])))[:-1], axis=1)
+        vb = np.split(spline.vbasis(np.concatenate(parts[1]), 1), np.cumsum(list(map(len, parts[1])))[:-1], axis=1)
+
+        def at(i, j):
+            return spline.grid(ub[i][:1], vb[j][:1])[0, 0]
+        nodes = spline.grid(ub[0], vb[0])
+        points = nodes[0, 0]
+        normals = _preview_unit(np.cross(nodes[1, 0], nodes[0, 1]))
+        if not np.isfinite(normals).all():
+            return None  # A singular interior point.
+        factors = [np.ones(m), np.ones(n)]  # Wanted refinement per interval of U and of V.
+        worst = 0.0
+        edge_errors = []
+        for axis in (0, 1):
+            if (m, n)[axis] <= 2:
+                edge_errors.append(None)
+                continue
+            middle = at(1, 0) if axis == 0 else at(0, 1)
+            ends = (points[:-1], points[1:]) if axis == 0 else (points[:, :-1], points[:, 1:])
+            ends_normals = (normals[:-1], normals[1:]) if axis == 0 else (normals[:, :-1], normals[:, 1:])
+            error = np.abs(np.einsum("abi,abi->ab", _preview_unit(ends_normals[0] + ends_normals[1]),
+                                     middle - (ends[0] + ends[1]) / 2))
+            turn = np.arccos(np.clip(np.einsum("abi,abi->ab", *ends_normals), -1.0, 1.0))
+            edge_errors.append(error)
+            worst = max(worst, error.max() / deflection, turn.max() / angle)
+            largest, steepest = error.max(axis=1 - axis), turn.max(axis=1 - axis)
+            factor = np.where(largest > deflection, np.sqrt(largest / target), 1.0)
+            factors[axis][1:-1] = np.fmax(factor, np.where(steepest > angle, steepest / (0.8 * angle), 1.0))
+        diagonal = np.ones((max(m - 2, 0), max(n - 2, 0)), dtype=bool)  # Each cell's a-c diagonal.
+        if m > 2 and n > 2:
+            a, b, c, d = points[:-1, :-1], points[1:, :-1], points[1:, 1:], points[:-1, 1:]
+            centre = at(1, 1)
+            normal = _preview_unit(normals[:-1, :-1] + normals[1:, :-1] + normals[1:, 1:] + normals[:-1, 1:])
+            across = np.abs(np.einsum("abi,abi->ab", normal, centre - (a + c) / 2))
+            other = np.abs(np.einsum("abi,abi->ab", normal, centre - (b + d) / 2))
+            diagonal = across <= other
+
+            def plane(sample, first, second, third):
+                facet = _preview_unit(np.cross(second - first, third - first))
+                return np.abs(np.einsum("abi,abi->ab", facet, sample - first))
+            # Centroids sit at thirds of their cells.
+            error = np.where(diagonal, np.fmax(across, np.fmax(plane(at(3, 2), a, b, c), plane(at(2, 3), a, c, d))),
+                             np.fmax(other, np.fmax(plane(at(2, 2), a, b, d), plane(at(3, 3), b, c, d))))
+            worst = max(worst, error.max() / deflection)
+            failing = error > deflection
+            if failing.any():
+                # Refine the direction whose edges deviate more, or both
+                # where neither dominates, as across a twist.
+                along_u = np.fmax(edge_errors[0][:, :-1], edge_errors[0][:, 1:])
+                along_v = np.fmax(edge_errors[1][:-1], edge_errors[1][1:])
+                factor = np.where(failing, np.sqrt(error / target), 1.0)
+                factors[0][1:-1] = np.fmax(factors[0][1:-1], np.where(along_u < along_v / 2, 1.0, factor).max(axis=1))
+                factors[1][1:-1] = np.fmax(factors[1][1:-1], np.where(along_v < along_u / 2, 1.0, factor).max(axis=0))
+        ids = len(boundary_uv) + np.arange((m - 1) * (n - 1)).reshape(m - 1, n - 1)
+        a, b, c, d = ids[:-1, :-1], ids[1:, :-1], ids[1:, 1:], ids[:-1, 1:]
+        cells = np.concatenate((np.where(diagonal[..., None], np.stack((a, b, c), -1), np.stack((a, b, d), -1)),
+                                np.where(diagonal[..., None], np.stack((a, c, d), -1), np.stack((b, c, d), -1))))
+        # Sides counterclockwise: bottom, right, top and left.
+        zippers = [_preview_grid_zipper(chains[0], ids[:, 0], boundary_uv[chains[0], 0], ui),
+                   _preview_grid_zipper(chains[1], ids[-1], boundary_uv[chains[1], 1], vi),
+                   _preview_grid_zipper(chains[2], ids[::-1, -1], -boundary_uv[chains[2], 0], -ui[::-1]),
+                   _preview_grid_zipper(chains[3], ids[0, ::-1], -boundary_uv[chains[3], 1], -vi[::-1])]
+        rings = [triangles for triangles, _, _ in zippers]
+        ring = np.concatenate(rings)
+        # Each ring triangle may deviate as much as the boundary segments at
+        # its outer node, which no interior node can straighten.
+        excused = np.concatenate([np.where(moves, sags[i], np.fmax(sags[np.maximum(i - 1, 0)], sags[i]))
+                                  for (_, i, moves), sags in zip(zippers, boundary_sags)])
+        grid_u, grid_v = np.meshgrid(ui, vi, indexing="ij")
+        uv = np.concatenate((boundary_uv, np.stack((grid_u.ravel(), grid_v.ravel()), axis=1)))
+        xyz = np.concatenate((boundary.xyz, points.reshape(-1, 3)))
+        # Ring triangles' centroids and edge midpoints.
+        corners, corner_uv = xyz[ring], uv[ring]
+        corner_normals = np.concatenate((boundary_normals, normals.reshape(-1, 3)))[ring]
+        directions = _preview_unit(np.concatenate((corner_normals.sum(axis=1)[:, None],
+                                                   corner_normals + corner_normals[:, [1, 2, 0]]), axis=1))
+        samples = np.concatenate((corner_uv.mean(axis=1)[:, None], (corner_uv + corner_uv[:, [1, 2, 0]]) / 2),
+                                 axis=1).reshape(-1, 2)
+        exact = spline.points(samples[:, 0], samples[:, 1]).reshape(-1, 4, 3)
+        linear = np.concatenate((corners.mean(axis=1)[:, None], (corners + corners[:, [1, 2, 0]]) / 2), axis=1)
+        error = np.abs(np.einsum("pki,pki->pk", exact - linear, directions)).max(axis=1) - excused
+        if not np.isfinite(error).all():
+            return None
+        worst = max(worst, error.max() / deflection)
+        for side, ring_error in enumerate(np.split(error, np.cumsum(list(map(len, rings)))[:-1])):
+            if len(ring_error) and ring_error.max() > deflection:
+                # A thinner ring follows the side's own discretization.
+                axis, position = ((1, 0), (0, -1), (1, -1), (0, 0))[side]
+                factors[axis][position] = max(factors[axis][position], 2.0, math.sqrt(ring_error.max() / target))
+        if not worst > 1.0 and all((factor <= 1.0).all() for factor in factors):
+            if not np.isfinite(xyz).all():
+                return None
+            return uv, xyz, np.concatenate((cells.reshape(-1, 3), ring))
+        lines = [_preview_grid_refine(line, factor) for line, factor in zip(lines, factors)]
+    return None
+
+
+class _PreviewGridBoundary:
+    """A model face's boundary nodes along its parameter rectangle.
+
+    `uv` and `xyz` hold the nodes, those shared by consecutive edges once;
+    `chains` lists each side's node indices counterclockwise from its first
+    corner: bottom, right, top and left; `polygons` lists each wire edge's
+    (model edge, index of its pcurve on the edge, node indices, pcurve
+    parameters).
+    """
+    __slots__ = ("bounds", "uv", "xyz", "chains", "polygons")
+
+
+def _preview_grid_bounds(face):
+    """The parameter rectangle of a model face with one wire whose every
+    edge's pcurve starts and ends on one side of it, from the pcurves' end
+    nodes alone, or None.
+
+    A necessary condition for `_preview_grid_boundary`, checked before its
+    native call per node: most faces fail it.
+    """
+    import numpy as np
+    if face.WiresNb() != 1:
+        return None
+    wire, native, ends = face.GetWire(0), face.GetFace(), []
+    for position in range(wire.EdgesNb()):
+        edge, orientation = wire.GetEdge(position), wire.GetEdgeOrientation(position)
+        if edge.GetDegenerated():
+            return None
+        for index in range(edge.PCurvesNb()):
+            pcurve = edge.GetPCurve(index)
+            if pcurve.GetOrientation() == orientation and pcurve.GetFace().GetFace().IsSame(native):
+                break
+        else:
+            return None
+        if pcurve.ParametersNb() < 2:
+            return None
+        ends.append((pcurve.GetPoint(0).Coord(), pcurve.GetPoint(pcurve.ParametersNb() - 1).Coord()))
+    ends = np.array(ends)
+    (u0, v0), (u1, v1) = ends.reshape(-1, 2).min(axis=0), ends.reshape(-1, 2).max(axis=0)
+    tolerance = 1e-9 * max(u1 - u0, v1 - v0)
+    if not (u1 - u0 > tolerance and v1 - v0 > tolerance):
+        return None
+    on = [np.abs(ends[..., axis] - value).max(axis=1) <= tolerance for axis, value in ((1, v0), (0, u1), (1, v1), (0, u0))]
+    if not np.logical_or.reduce(on).all():
+        return None
+    return u0, u1, v0, v1
+
+
+def _preview_grid_boundary(face):
+    """The `_PreviewGridBoundary` of a model face with one wire whose every
+    edge's pcurve runs along one side of the face's parameter rectangle, or
+    None.
+
+    The edges' discretizations are read from the meshing model: each pcurve
+    holds a UV node for each of its edge curve's nodes. Every node of the
+    sides' chains must belong to exactly one consecutive pair of one edge.
+    """
+    import numpy as np
+    from OCP.gp import gp_Pnt, gp_Pnt2d
+    if face.WiresNb() != 1:
+        return None
+    wire, native = face.GetWire(0), face.GetFace()
+    curves = []
+    for position in range(wire.EdgesNb()):
+        edge, orientation = wire.GetEdge(position), wire.GetEdgeOrientation(position)
+        if edge.GetDegenerated():
+            return None
+        for index in range(edge.PCurvesNb()):
+            pcurve = edge.GetPCurve(index)
+            if pcurve.GetOrientation() == orientation and pcurve.GetFace().GetFace().IsSame(native):
+                break
+        else:
+            return None
+        curve = edge.GetCurve()
+        count = curve.ParametersNb()
+        if count < 2 or pcurve.ParametersNb() != count:
+            return None
+        xyz = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, map(curve.GetPoint, range(count)))), dtype=float,
+                          count=3 * count).reshape(-1, 3)
+        uv = np.fromiter(chain.from_iterable(map(gp_Pnt2d.Coord, map(pcurve.GetPoint, range(count)))), dtype=float,
+                         count=2 * count).reshape(-1, 2)
+        parameters = np.fromiter(map(pcurve.GetParameter, range(count)), dtype=float, count=count)
+        curves.append((edge, index, xyz, uv, parameters))
+    every = np.concatenate([uv for _, _, _, uv, _ in curves])
+    (u0, v0), (u1, v1) = every.min(axis=0), every.max(axis=0)
+    tolerance = 1e-9 * max(u1 - u0, v1 - v0)
+    if not (u1 - u0 > tolerance and v1 - v0 > tolerance):
+        return None
+    # Each edge's interior nodes are its own; its end nodes, numbered after
+    # all of those, may be shared with the next edge.
+    interior_uv, interior_xyz, ends, sides, polygons, count = [], [], [], ([], [], [], []), [], 0
+    for edge, pcurve, xyz, uv, parameters in curves:
+        for side, (axis, value) in enumerate(((1, v0), (0, u1), (1, v1), (0, u0))):
+            if (np.abs(uv[:, axis] - value) <= tolerance).all():
+                break
+        else:
+            return None
+        running = np.diff(uv[:, 1 - axis])
+        if not ((running > tolerance).all() or (running < -tolerance).all()):
+            return None
+        indices = np.empty(len(uv), dtype=np.int64)
+        indices[1:-1] = count + np.arange(len(uv) - 2)
+        count += len(uv) - 2
+        interior_uv.append(uv[1:-1])
+        interior_xyz.append(xyz[1:-1])
+        for end in (0, -1):
+            known = [index for index, (other, _) in enumerate(ends) if np.abs(other - uv[end]).max() <= tolerance]
+            if not known:
+                known = [len(ends)]
+                ends.append((uv[end], xyz[end]))
+            indices[end] = -1 - known[0]
+        sides[side].append(indices)
+        polygons.append((edge, pcurve, indices, parameters))
+    for _, _, indices, _ in polygons:
+        indices[[0, -1]] = count - 1 - indices[[0, -1]]
+    result = _PreviewGridBoundary()
+    result.bounds, result.polygons = (u0, u1, v0, v1), polygons
+    result.uv = np.concatenate(interior_uv + [np.array([uv for uv, _ in ends])])
+    result.xyz = np.concatenate(interior_xyz + [np.array([xyz for _, xyz in ends])])
+    chains = []
+    for side, members in enumerate(sides):
+        if not members:
+            return None
+        indices = np.unique(np.concatenate(members))
+        order = np.argsort(result.uv[indices, side % 2])
+        chains.append(indices[order if side < 2 else order[::-1]])
+    segments = sum(len(indices) - 1 for _, _, indices, _ in polygons)
+    if (len(result.uv) != segments or sum(map(len, chains)) - 4 != segments
+            or any(chains[side][-1] != chains[(side + 1) % 4][0] for side in range(4))):
+        return None
+    result.chains = chains
+    return result
+
+
+def _preview_grid_meshes(faces, angle):
+    """Store structured meshes (`_preview_grid_face`) on the faces of a
+    meshing model that suit them, and return those faces' indices.
+
+    Watson spends most of a preview's native meshing time on a few large
+    spline faces. B-spline faces trimmed by exactly their parameter
+    rectangle qualify, at the identity location, whose native face no other
+    model face shares: a located instance would need its own edge polygons.
+    A face with fewer boundary or planned grid nodes than
+    PREVIEW_GRID_MIN_BOUNDARY_NODES or PREVIEW_GRID_MIN_NODES meshes as fast
+    with Watson in parallel. BRepMesh bisects its spline grids' parameter
+    steps until every iso-line meets its limits and then adds nodes wherever
+    a triangle still deviates, so its meshes lie well inside its deflection
+    and interior angle; the grid aims at fractions of both
+    (PREVIEW_GRID_DEFLECTION, PREVIEW_GRID_ANGLE) so that its mean deviation,
+    silhouettes and shading are no worse. A face the grid cannot mesh, or
+    whose mesh cannot be stored, is left to Watson.
+    """
+    from collections import Counter
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.IMeshData import IMeshData_Failure, IMeshData_Reused
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    splines, natives, identity = [], TopTools_IndexedMapOfShape(), TopLoc_Location()
+    for index, face in enumerate(faces):
+        if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_BSplineSurface:
+            splines.append((index, natives.Add(face.GetFace().Located(identity))))
+    shared = Counter(key for _, key in splines)
+    meshes = {}
+    for index, key in splines:
+        face = faces[index]
+        if (shared[key] > 1 or face.IsSet(IMeshData_Failure) or face.IsSet(IMeshData_Reused)
+                or not face.GetFace().Location().IsIdentity() or face.WiresNb() != 1):
+            continue
+        wire = face.GetWire(0)
+        if (sum(wire.GetEdge(position).GetCurve().ParametersNb() for position in range(wire.EdgesNb()))
+                < PREVIEW_GRID_MIN_BOUNDARY_NODES):
+            continue
+        deflection = PREVIEW_GRID_DEFLECTION * face.GetDeflection()
+        try:
+            bounds = _preview_grid_bounds(face)
+            if bounds is None:
+                continue
+            # Plan before reading every boundary node: most faces are declined.
+            spline = _PreviewSpline(face.GetSurface().BSpline())
+            lines = _preview_grid_plan(spline, bounds, 0.9 * deflection, PREVIEW_GRID_ANGLE * angle,
+                                       PREVIEW_GRID_SHADING)
+            if lines is None or (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
+                continue
+            boundary = _preview_grid_boundary(face)
+            mesh = boundary and _preview_grid_face(
+                spline, boundary, deflection, PREVIEW_GRID_ANGLE * angle, lines)
+        except Exception:
+            continue  # Watson meshes what the grid cannot.
+        if mesh:
+            meshes[index] = boundary, mesh
+    if not meshes:
+        return []
+    try:
+        _preview_grid_attach(faces, meshes)
+    except Exception:
+        return []  # Watson remeshes every face, replacing any mesh stored.
+    return list(meshes)
+
+
+def _preview_grid_attach(faces, meshes):
+    """Store structured meshes on their native faces, with each edge's
+    polygon on them, as BRepMesh's post-processing stores the meshes it made.
+
+    Building a triangulation natively costs a call per node and triangle,
+    so all are read at once from OpenCascade's binary shape format (see
+    `_preview_read_triangulations`): written for faces holding empty
+    triangulations, then given each mesh's records. A seam's two polygons
+    are stored in the order of their pcurves on its model edge, as BRepMesh
+    does.
+    """
+    import io
+    from OCP.BinTools import BinTools
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.Poly import Poly_PolygonOnTriangulation, Poly_Triangulation
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Iterator, TopoDS_Shape
+    builder, compound = BRep_Builder(), TopoDS_Compound()
+    builder.MakeCompound(compound)
+    for _ in meshes:
+        holder = TopoDS_Face()
+        builder.MakeFace(holder, Poly_Triangulation())
+        builder.Add(compound, holder)
+    stream = io.BytesIO()
+    BinTools.Write_s(compound, stream)
+    template = stream.getvalue()
+    header = f"\nTriangulations {len(meshes)}\n".encode()
+    start = template.index(header) + len(header)
+    # An empty triangulation's record: no nodes, triangles, UV nodes or
+    # normals, and zero deflection.
+    if template[start:start + 18 * len(meshes)] != bytes(18 * len(meshes)):
+        raise ValueError("unexpected triangulation record")
+    records = [template[:start]]
+    for index, (_, (uv, xyz, triangles)) in meshes.items():
+        records += [struct.pack("<iiBBd", len(xyz), len(triangles), 1, 0, faces[index].GetDeflection()),
+                    xyz.astype("<f8").tobytes(), uv.astype("<f8").tobytes(), (triangles + 1).astype("<i4").tobytes()]
+    records.append(template[start + 18 * len(meshes):])
+    shape = TopoDS_Shape()
+    BinTools.Read_s(shape, io.BytesIO(b"".join(records)))
+    holders = TopoDS_Iterator(shape)
+    for index, (boundary, (_, xyz, triangles)) in meshes.items():
+        poly = BRep_Tool.Triangulation_s(TopoDS.Face_s(holders.Value()), TopLoc_Location())
+        holders.Next()
+        if (poly.NbNodes(), poly.NbTriangles()) != (len(xyz), len(triangles)):
+            raise ValueError("unexpected triangulation order")
+        face = faces[index].GetFace()
+        builder.UpdateFace(face, poly)
+        location, deflection, polygons = face.Location(), poly.Deflection(), []
+        for edge, pcurve, indices, parameters in boundary.polygons:
+            polygon = Poly_PolygonOnTriangulation(len(indices), True)
+            deque(map(polygon.SetNode, range(1, len(indices) + 1), (indices + 1).tolist()), maxlen=0)
+            deque(map(polygon.SetParameter, range(1, len(indices) + 1), parameters.tolist()), maxlen=0)
+            polygon.Deflection(deflection)
+            native = edge.GetEdge()
+            for known, items in polygons:
+                if known.IsSame(native):
+                    items.append((pcurve, polygon))
+                    break
+            else:
+                polygons.append((native, [(pcurve, polygon)]))
+        for native, items in polygons:
+            items.sort(key=lambda item: item[0])
+            builder.UpdateEdge(native, *[polygon for _, polygon in items], poly, location)
+
+
 class _PreviewNativeMesh:
     """BRepMesh_IncrementalMesh with Watson, except that Delabella meshes the
-    faces Watson would take long on (_preview_watson_slow).
+    faces Watson would take long on (_preview_watson_slow), and structured
+    grids the spline faces they suit (_preview_grid_meshes).
 
-    One native model serves both triangulators, so every edge keeps one
-    discretization and every other face its Watson mesh. `delabella` lists
-    the faces Delabella meshed.
+    One native model serves all three, so every edge keeps one
+    discretization and every other face its Watson mesh. `delabella` and
+    `structured` list the faces Delabella and the grids meshed.
     """
 
     def __init__(self, target, parameters):
@@ -3480,12 +4164,17 @@ class _PreviewNativeMesh:
         settings.Relative, settings.InParallel = parameters.Relative, parameters.InParallel
         settings.ControlSurfaceDeflection = parameters.ControlSurfaceDeflection
         settings.CleanModel = False
-        self._context, self._faces, self._status, self.delabella = context, [], None, []
+        self._context, self._faces, self._status, self.delabella, self.structured = context, [], None, [], []
         if not (context.BuildModel() and context.DiscretizeEdges() and context.HealModel()
                 and context.PreProcessModel()):
             return
         model = context.GetModel()
         self._faces = faces = list(map(model.GetFace, range(model.FacesNb())))
+        # Structured meshes replace Watson's on the faces they suit; both
+        # passes skip those faces as if their meshes were reused.
+        structured = _preview_grid_meshes(faces, settings.AngleInterior)
+        for index in structured:
+            faces[index].SetStatus(IMeshData_Reused)
         slow = _preview_watson_slow(faces, parameters.Deflection)
         # Each pass skips the other's faces as if their meshes were reused.
         for index in slow:
@@ -3504,6 +4193,9 @@ class _PreviewNativeMesh:
                 face.UnsetStatus(IMeshData_Reused)
         if done and context.PostProcessModel():
             self.delabella = [faces[index].GetFace() for index in slow]
+        for index in structured:
+            faces[index].UnsetStatus(IMeshData_Reused)
+        self.structured = [faces[index].GetFace() for index in structured]
 
     def IsDone(self):
         return True  # As BRepMesh_IncrementalMesh, which reports failures per face.
@@ -3711,8 +4403,8 @@ def _preview_mesh(shape, solids, tolerance):
                                         for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])
     pending = [group for group in groups if not candidate(group, mesher, prefetched=prefetched)]
     for group in pending:
-        if not any(faces[solid_index][local_index][0].IsPartner(other) for other in mesher.delabella
-                   for solid_index, local_index in group["failed"]):
+        if not any(faces[solid_index][local_index][0].IsPartner(other)
+                   for other in mesher.delabella + mesher.structured for solid_index, local_index in group["failed"]):
             group["attempts"].remove((watson, 0.15, tolerance, False))  # It would repeat the first mesh.
     while pending:
         for group in pending:
