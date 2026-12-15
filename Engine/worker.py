@@ -1207,18 +1207,19 @@ def _topology_describers():
     names once per traversal spares an import of each name on every call.
     """
     from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE, geom_LUT_FACE
-    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
-    from OCP.BRepGProp import BRepGProp, BRepGProp_Face
+    from OCP.BRepGProp import BRepGProp
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.GeomAbs import GeomAbs_CurveType, GeomAbs_SurfaceType
     from OCP.GeomAdaptor import GeomAdaptor_Surface
     from OCP.GProp import GProp_GProps
-    from OCP.ShapeAnalysis import ShapeAnalysis, ShapeAnalysis_Wire
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_WIRE
+    from OCP.ShapeAnalysis import ShapeAnalysis
+    from OCP.ShapeExtend import ShapeExtend_WireData
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_Orientation, TopAbs_WIRE
     from OCP.TopExp import TopExp
     from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Vertex
+    from OCP.TopoDS import TopoDS, TopoDS_Vertex
     from OCP.TopTools import TopTools_IndexedMapOfShape
     from OCP.gp import gp_Pnt, gp_Vec
 
@@ -1227,43 +1228,65 @@ def _topology_describers():
     edge_types = {kind.value: name for kind, name in geom_LUT_EDGE.items()}
     face_types = {kind.value: name for kind, name in geom_LUT_FACE.items()}
     other_surface = GeomAbs_SurfaceType.GeomAbs_OtherSurface.value
-    builder = BRep_Builder()
-    # FindBounds nullifies its vertices before assigning them.
+    reversed_face = TopAbs_Orientation.TopAbs_REVERSED
+    # FindBounds nullifies its vertices before assigning them, and D1 assigns
+    # its point and derivatives.
     start, end = TopoDS_Vertex(), TopoDS_Vertex()
+    point, d1u, d1v = gp_Pnt(), gp_Vec(), gp_Vec()
     # The integrator measures a curve of these types, but no other, on the
     # placed curve, so its length depends on the placement's translation.
     placed_curves = {kind.value for kind in (GeomAbs_CurveType.GeomAbs_BezierCurve, GeomAbs_CurveType.GeomAbs_BSplineCurve)}
     placed_lengths = {edge_types[kind] for kind in placed_curves}
 
-    def describe_edge(edge, solid_index, local_index, polyline, closed=None):
+    def endpoint(vertex, vertices):
+        """A new list of the position of `vertex`, an edge's bound.
+
+        `vertices` is None or a solid's vertex map's FindIndex with a list of
+        positions by map index, read where None. Equal map keys have equal
+        native vertices and locations, so equal positions.
+        """
+        if vertices is None:
+            return list(BRep_Tool.Pnt_s(vertex).Coord())
+        find, positions = vertices
+        index = find(vertex)
+        position = positions[index] if index else None
+        if position is None:
+            position = list(BRep_Tool.Pnt_s(vertex).Coord())
+            if index:
+                positions[index] = position
+        return list(position)
+
+    def describe_edge(edge, solid_index, local_index, polyline, closed=None, vertices=None):
         """Describe a native edge with the values of CadQuery's Edge methods.
 
         One adaptor serves geomType, Length and the analytic fields. Length is
         still its first evaluation, as on CadQuery's fresh adaptor. `closed`
         is the edge's BRep_Tool.IsClosed where already known; it compares the
-        edge's vertices, whatever the edge's orientation.
+        edge's vertices, whatever the edge's orientation. Bounds are read as
+        `endpoint` reads them with `vertices`.
         """
         curve = BRepAdaptor_Curve(edge)
         ShapeAnalysis.FindBounds_s(edge, start, end)
-        item = {"id": feature_id("edge", solid_index, local_index),
+        item = {"id": {"kind": "edge", "solidIndex": solid_index, "localIndex": local_index},
                 "type": edge_types[curve.GetType().value], "length": GCPnts_AbscissaPoint.Length_s(curve),
-                "polyline": polyline,
-                "startPoint": list(BRep_Tool.Pnt_s(start).Coord()), "endPoint": list(BRep_Tool.Pnt_s(end).Coord()),
+                "polyline": polyline, "startPoint": endpoint(start, vertices), "endPoint": endpoint(end, vertices),
                 "closed": BRep_Tool.IsClosed_s(edge) if closed is None else closed}
-        if item["type"] == "LINE":
+        kind = item["type"]
+        if kind == "LINE":
             item["direction"] = list(curve.Line().Direction().Coord())
-        elif item["type"] == "CIRCLE":
+        elif kind == "CIRCLE":
             circle = curve.Circle()
-            item.update(radius=circle.Radius(), diameter=2 * circle.Radius(),
+            radius = circle.Radius()
+            item.update(radius=radius, diameter=2 * radius,
                         center=list(circle.Location().Coord()), axis=list(circle.Axis().Direction().Coord()),
                         sweepDegrees=abs(curve.LastParameter() - curve.FirstParameter()) * 180 / math.pi)
-        elif item["type"] == "ELLIPSE":
+        elif kind == "ELLIPSE":
             ellipse = curve.Ellipse()
             item.update(majorRadius=ellipse.MajorRadius(), minorRadius=ellipse.MinorRadius(),
                         center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
         return item
 
-    def describe_instance_edge(described, edge, solid_index, local_index, polyline):
+    def describe_instance_edge(described, edge, solid_index, local_index, polyline, vertices=None):
         """describe_edge's item for `edge`, given an edge of another solid of
         its `_preview_instance_classes` class at the same map index described
         as `described`.
@@ -1275,15 +1298,16 @@ def _topology_describers():
         """
         item = dict(described)
         ShapeAnalysis.FindBounds_s(edge, start, end)
-        item.update(id=feature_id("edge", solid_index, local_index), polyline=polyline,
-                    startPoint=list(BRep_Tool.Pnt_s(start).Coord()), endPoint=list(BRep_Tool.Pnt_s(end).Coord()))
-        if item["type"] in placed_lengths:
+        item.update(id={"kind": "edge", "solidIndex": solid_index, "localIndex": local_index}, polyline=polyline,
+                    startPoint=endpoint(start, vertices), endPoint=endpoint(end, vertices))
+        kind = item["type"]
+        if kind in placed_lengths:
             item["length"] = GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(edge))
-        elif item["type"] == "LINE":
+        elif kind == "LINE":
             item["direction"] = list(item["direction"])
-        elif item["type"] == "CIRCLE":
+        elif kind == "CIRCLE":
             item.update(center=list(BRepAdaptor_Curve(edge).Circle().Location().Coord()), axis=list(item["axis"]))
-        elif item["type"] == "ELLIPSE":
+        elif kind == "ELLIPSE":
             item.update(center=list(BRepAdaptor_Curve(edge).Ellipse().Location().Coord()), axis=list(item["axis"]))
         return item
 
@@ -1299,9 +1323,8 @@ def _topology_describers():
 
     def wire_curve(wire):
         """The fresh adaptor whose length is wire_length's."""
-        analysis = ShapeAnalysis_Wire()
-        analysis.Load(wire)
-        if analysis.NbEdges() == 1:
+        # ShapeAnalysis_Wire.Load reads the wire into this sequence.
+        if ShapeExtend_WireData(wire).NbEdges() == 1:
             edges = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(wire, TopAbs_EDGE, edges)
             curve = BRepAdaptor_Curve([edge for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))
@@ -1343,15 +1366,14 @@ def _topology_describers():
         if item["type"] == "PLANE":
             # Face.normalAt() evaluates the exact normal at the middle of the UV
             # bounds. A plane's parametric derivatives are its constant axes, so
-            # the parameter origin gives the identical cross product. As
-            # BRepGProp_Face bounds its face's parameters, it evaluates a face
-            # of the same plane, placement and orientation without boundaries,
-            # bounded by the plane itself.
-            location, bare = TopLoc_Location(), TopoDS_Face()
-            builder.MakeFace(bare, BRep_Tool.Surface_s(face, location), location, 0.0)
-            bare.Orientation(face.Orientation())
-            point, normal = gp_Pnt(), gp_Vec()
-            BRepGProp_Face(bare).Normal(0.0, 0.0, point, normal)
+            # the parameter origin gives the identical cross product.
+            # BRepGProp_Face::Normal crosses the placed derivatives of the
+            # face's surface, which bounds do not change, and reverses the
+            # product for a reversed face.
+            surface.D1(0.0, 0.0, point, d1u, d1v)
+            normal = d1u.Crossed(d1v)
+            if face.Orientation() == reversed_face:
+                normal.Reverse()
             item["normal"] = list(normal.Normalized().Coord())
         elif item["type"] == "CYLINDER":
             cylinder = surface.Cylinder()
@@ -5698,7 +5720,6 @@ def make_preview(shape, preview_stats=None):
     from OCP.TopExp import TopExp
     from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
-    from OCP.gp import gp_Pnt
     prepared = None
     if preview_stats is not None:
         prepared = dict(preview_stats)
@@ -5747,12 +5768,10 @@ def make_preview(shape, preview_stats=None):
         if measured is not None and len(measured) != len(mesh[solid_index]):
             measured = None
         # Native maps give `_shape_entities` order without CadQuery wrappers.
+        # The solid's vertices are listed with its edges, which read most of
+        # their positions.
         vertex_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertex_map)
-        points = map(BRep_Tool.Pnt_s, map(TopoDS.Vertex_s, map(vertex_map.FindKey, range(1, vertex_map.Extent() + 1))))
-        solid_vertices = [{"id": feature_id("vertex", solid_index, index), "position": list(position)}
-                          for index, position in enumerate(map(gp_Pnt.Coord, points))]
-        topology["vertices"].extend(solid_vertices)
         # Per map index of the solid's edges: whether it is a seam (None
         # until a face lists it), the number of the mesh polyline its first
         # meshed face gave and the edge as the first face lists it. Faces
@@ -5767,7 +5786,6 @@ def make_preview(shape, preview_stats=None):
             instance = _PreviewInstance(len(mesh[solid_index]), edge_map.Extent())
             if key is not None:
                 instances[key] = instance
-        solid_edges.append((edge_map, seams, polylines, listed, instance))
         seam_candidates, find_index = [], edge_map.FindIndex
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
@@ -5846,16 +5864,16 @@ def make_preview(shape, preview_stats=None):
                 polygon_nodes.append(nodes)
                 polygon_offsets.append(offset)
                 polygon_closed.append(ends)
-        seam_edges = {index for index in seam_candidates if seams[index]}
+        seam_edges, hidden = {index for index in seam_candidates if seams[index]}, ()
         if seam_edges:
             if instance.hidden is None:
                 instance.hidden = _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges)
-            for local_index in instance.hidden:
-                solid_vertices[local_index]["seam"] = True
+            hidden = instance.hidden
+        solid_edges.append((edge_map, seams, polylines, listed, instance, vertex_map, hidden))
     # Read every mesh polyline's points in one pass, in the order the edges
     # below list them: as rows for the topology and as display segments.
     vertices = np.concatenate(face_points)
-    numbers = [number for _, _, polylines, _, _ in solid_edges for number in polylines if number is not None]
+    numbers = [number for _, _, polylines, *_ in solid_edges for number in polylines if number is not None]
     sizes = np.fromiter(map(len, polygon_nodes), dtype=np.int64, count=len(polygon_nodes))
     meshed = np.empty((0, 3))
     if numbers:
@@ -5865,7 +5883,10 @@ def make_preview(shape, preview_stats=None):
     # Display polylines are runs of mesh rows between sampled ones.
     lines, line_lengths, line_solids, line_features, segment_total = [], [], [], [], 0
     run = cursor = 0
-    for solid_index, (edge_map, seams, polylines, listed, instance) in enumerate(solid_edges):
+    for solid_index, (edge_map, seams, polylines, listed, instance, vertex_map, hidden) in enumerate(solid_edges):
+        # Vertex positions by map index, as the edges' bounds read them.
+        positions = [None] * (vertex_map.Extent() + 1)
+        vertex_positions = vertex_map.FindIndex, positions
         local_index = 0
         for index in range(1, edge_map.Extent() + 1):
             seam, edge = seams[index], listed[index]
@@ -5896,9 +5917,10 @@ def make_preview(shape, preview_stats=None):
             edge_index = len(topology["edges"])
             described = instance.edges[index]
             if described is not None:
-                item = describe_instance_edge(described, edge, solid_index, local_index, points)
+                item = describe_instance_edge(described, edge, solid_index, local_index, points, vertex_positions)
             else:
-                item = instance.edges[index] = describe_edge(edge, solid_index, local_index, points, ends)
+                item = instance.edges[index] = describe_edge(edge, solid_index, local_index, points, ends,
+                                                             vertex_positions)
             local_index += 1
             if seam:
                 item["seam"] = True
@@ -5910,6 +5932,14 @@ def make_preview(shape, preview_stats=None):
                 segment_total += len(points) - 1
             if segment_total > MAX_EDGE_SEGMENTS:
                 raise ModelError("Preview exceeds the edge size limit; simplify the design.")
+        for index in range(1, len(positions)):
+            if positions[index] is None:
+                positions[index] = list(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertex_map.FindKey(index))).Coord())
+        solid_vertices = [{"id": {"kind": "vertex", "solidIndex": solid_index, "localIndex": index}, "position": position}
+                          for index, position in enumerate(positions[1:])]
+        for index in hidden:
+            solid_vertices[index]["seam"] = True
+        topology["vertices"] += solid_vertices
     lines.append(meshed[run:])
     node_counts = np.fromiter(map(len, face_points), dtype=np.int64, count=len(face_points))
     triangle_counts = np.fromiter(map(len, face_triangles), dtype=np.int64, count=len(face_triangles))

@@ -8,9 +8,10 @@ import cadquery as cq
 import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+from OCP.ShapeAnalysis import ShapeAnalysis
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Vertex
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -142,6 +143,32 @@ class PreviewNativeTraversalTests(unittest.TestCase):
         classes = worker._preview_instance_classes(boxes)
         self.assertIsNotNone(classes[0])
         self.assertEqual(classes[0], classes[1])
+
+    def test_positions_and_plane_normals_match_installed_cadquery(self):
+        # Rotated placements move every position and derivative; the cone's
+        # apex and the sphere's poles bound only seams and degenerate edges;
+        # box faces have both orientations.
+        placements = [cq.Location((3.7, -1.3, 0.9), (0.3, -0.8, 0.52), 41.7),
+                      cq.Location((-6.1, 2.25, 1.5), (1, 1, 0), 113)]
+        prism = cq.Workplane("XY").polygon(5, 4.3).extrude(1.7).val()
+        parts = [cq.Solid.makeBox(2, 3, 4), prism, cq.Solid.makeCone(2, 0, 3),
+                 cq.Solid.makeSphere(2, angleDegrees1=-90, angleDegrees2=90)]
+        shape = cq.Compound.makeCompound([part.located(placement) for part in parts for placement in placements])
+        preview = worker.make_preview(shape)
+        topology, solids = preview["topology"], shape.Solids()
+        self.assertEqual([vertex["position"] for vertex in topology["vertices"]],
+                         [list(vertex.toTuple()) for solid in solids for vertex in solid.Vertices()])
+        start, end = TopoDS_Vertex(), TopoDS_Vertex()
+        bounds = []
+        for edge in (edge for solid in solids for edge in solid.Edges()):
+            ShapeAnalysis.FindBounds_s(edge.wrapped, start, end)
+            bounds.append([list(BRep_Tool.Pnt_s(start).Coord()), list(BRep_Tool.Pnt_s(end).Coord())])
+        self.assertEqual([[edge["startPoint"], edge["endPoint"]] for edge in topology["edges"]], bounds)
+        faces = [face for solid in solids for face in solid.Faces()]
+        planes = [(item["normal"], list(face.normalAt().toTuple()))
+                  for item, face in zip(topology["faces"], faces) if item["type"] == "PLANE"]
+        self.assertGreater(len(planes), 20)
+        self.assertEqual([normal for normal, _ in planes], [expected for _, expected in planes])
 
 
 if __name__ == "__main__":
