@@ -174,6 +174,13 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertEqual(len(preview["topology"]["faces"]), 10)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
+    def test_a_retry_reads_the_failed_face_as_the_array_passes_do(self):
+        shape = bossed_bar()
+        with mock.patch.object(worker, "_preview_face_points", side_effect=AssertionError("read node by node")):
+            preview, audited, meshed = self.preview_failing_once(shape, boss_top(5), passes=2)
+        self.assertEqual(len(meshed), 4)
+        self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
     def test_a_face_that_fails_later_takes_the_attempt_that_passed_before_it(self):
         shape = bossed_bar()
         left, right = boss_top(5), boss_top(25)

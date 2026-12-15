@@ -4713,10 +4713,22 @@ def _preview_mesh(shape, solids, tolerance):
             # whole group, whose audit then reuses the result; refinement
             # rewrites meshes, so it takes the full audit.
             checked = {}
-            for solid_index, local_index in [] if refine_surface else [group["last"]] if probe else group["failed"]:
-                if (solid_index, local_index) in kept:
-                    continue
+            checking = [key for key in ([] if refine_surface else [group["last"]] if probe else group["failed"])
+                        if key not in kept]
+            # Read them as the array passes read faces, or face by face where
+            # those stop.
+            prepared = _preview_accept_faces([(key, *faces[key[0]][key[1]]) for key in checking],
+                                             [total_nodes, total_triangles], instances) if checking else {}
+            for solid_index, local_index in checking:
                 face, edges = faces[solid_index][local_index]
+                known = prepared.get((solid_index, local_index))
+                if known is not None:
+                    if known.triangles is None:
+                        known.points, known.normals, known.triangles = _preview_face_triangles(
+                            face, known.poly, known.location, known.points, known.normals, edges, linear_deflection,
+                            False, known.native, known.uv, projector((solid_index, local_index)))
+                    checked[solid_index, local_index] = known
+                    continue
                 location = TopLoc_Location()
                 poly = BRep_Tool.Triangulation_s(face, location)
                 if poly is None or not poly.NbTriangles():
