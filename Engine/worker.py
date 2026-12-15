@@ -3644,21 +3644,21 @@ def _preview_spline_basis(knots, degree, parameters, order, compact=False):
     x = np.asarray(parameters, dtype=float)
     span = np.clip(np.searchsorted(knots, x, side="right") - 1, degree, count - 1)
     size = len(x)
+    # left[j - 1] and right[j - 1] are DersBasisFuns' left[j] and right[j].
+    steps = np.arange(1, degree + 1)[:, None]
+    left, right = x - knots[span + 1 - steps], knots[span + steps] - x
     if not order:
         # BasisFuns: the same recurrence for the values alone, without the
-        # table of knot differences that derivatives need.
+        # table of knot differences that derivatives need, and as below for
+        # all r < j at once.
         values = np.zeros((degree + 1, size))
         values[0] = 1.0
-        left, right = np.zeros((degree + 1, size)), np.zeros((degree + 1, size))
         for j in range(1, degree + 1):
-            left[j] = x - knots[span + 1 - j]
-            right[j] = knots[span + j] - x
-            saved = np.zeros(size)
-            for r in range(j):
-                temp = values[r] / (right[r + 1] + left[j - r])
-                values[r] = saved + right[r + 1] * temp
-                saved = left[j - r] * temp
-            values[j] = saved
+            temp = values[:j] / (right[:j] + left[j - 1::-1])
+            carried = left[j - 1::-1] * temp
+            values[0] = 0.0 + right[0] * temp[0]
+            values[1:j] = carried[:j - 1] + right[1:j] * temp[1:]
+            values[j] = carried[j - 1]
         if compact:
             return span - degree, values[None]
         dense = np.zeros((1, size, count))
@@ -3666,20 +3666,19 @@ def _preview_spline_basis(knots, degree, parameters, order, compact=False):
         return dense
     ndu = np.zeros((degree + 1, degree + 1, size))
     ndu[0, 0] = 1.0
-    left, right = np.zeros((degree + 1, size)), np.zeros((degree + 1, size))
     for j in range(1, degree + 1):
-        left[j] = x - knots[span + 1 - j]
-        right[j] = knots[span + j] - x
-        saved = np.zeros(size)
-        for r in range(j):
-            ndu[j, r] = right[r + 1] + left[j - r]
-            temp = ndu[r, j - 1] / ndu[j, r]
-            ndu[r, j] = saved + right[r + 1] * temp
-            saved = left[j - r] * temp
-        ndu[j, j] = saved
+        # DersBasisFuns' inner loop for all r < j at once: each quotient
+        # depends only on the previous column, and each value adds the
+        # product carried from r - 1, zero for r = 0, to its own.
+        ndu[j, :j] = right[:j] + left[j - 1::-1]
+        temp = ndu[:j, j - 1] / ndu[j, :j]
+        carried = left[j - 1::-1] * temp
+        ndu[0, j] = 0.0 + right[0] * temp[0]
+        ndu[1:j, j] = carried[:j - 1] + right[1:j] * temp[1:]
+        ndu[j, j] = carried[j - 1]
     derivatives = np.zeros((order + 1, degree + 1, size))
     derivatives[0] = ndu[:, degree]
-    if order:
+    if order > 2:
         a = np.zeros((2, degree + 1, size))
         for r in range(degree + 1):
             s1, s2 = 0, 1
@@ -3699,6 +3698,31 @@ def _preview_spline_basis(knots, degree, parameters, order, compact=False):
                     d = d + a[s2, k] * ndu[r, pk]
                 derivatives[k, r] = d
                 s1, s2 = s2, s1
+    elif order:
+        # The same recurrences for the first two orders, for every r at once:
+        # where a term is absent its operands are ignored, and a sum begun
+        # without its first term begins from zero, as DersBasisFuns' does.
+        r = np.arange(degree + 1)
+
+        def at(rows, columns, valid):
+            return ndu[np.where(valid, rows, 0), np.where(valid, columns, 0)]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ones = np.ones((degree + 1, size))
+            first = (r >= 1)[:, None]
+            last = (r <= degree - 1)[:, None]
+            a0 = np.where(first, ones / at(degree, r - 1, r >= 1), 0.0)
+            a1 = np.where(last, -ones / at(degree, r, r <= degree - 1), 0.0)
+            d = np.where(first, a0 * at(r - 1, degree - 1, r >= 1), 0.0)
+            derivatives[1] = np.where(last, d + a1 * at(r, degree - 1, r <= degree - 1), d)
+            if order == 2:
+                has = [(r >= 2)[:, None], ((r >= 1) & (r <= degree - 1))[:, None], (r <= degree - 2)[:, None]]
+                b0 = a0 / at(degree - 1, r - 2, r >= 2)
+                b1 = (a1 - a0) / at(degree - 1, r - 1, (r >= 1) & (r <= degree - 1))
+                b2 = -a1 / at(degree - 1, r, r <= degree - 2)
+                d = np.where(has[0], b0 * at(r - 2, degree - 2, r >= 2), 0.0)
+                d = np.where(has[1], d + b1 * at(r - 1, degree - 2, (r >= 1) & (r <= degree - 1)), d)
+                derivatives[2] = np.where(has[2], d + b2 * at(r, degree - 2, r <= degree - 2), d)
+    if order:
         factor = float(degree)
         for k in range(1, order + 1):
             derivatives[k] *= factor
@@ -3840,6 +3864,29 @@ class _PreviewSpline:
                 total = ubasis[k][0][:, None] * terms[0]
                 for a in range(1, self.udegree + 1):
                     total = total + ubasis[k][a][:, None] * terms[a]
+                homogeneous[k, l] = total
+        result = self._rational(homogeneous)
+        return result[0, 0] if order == 0 else result
+
+    def checked(self, u, v, order=0):
+        """`points` for samples that only decide, not place, mesh nodes: where
+        v has many more poles than a span holds, each point's curve of
+        poles along u is contracted with its own v span alone."""
+        import numpy as np
+        columns = len(self.vknots) - self.vdegree - 1
+        if columns <= 4 * (self.vdegree + 1):
+            return self.points(u, v, order)
+        ubasis = self.ubasis(u, order)
+        first, vbasis = _preview_spline_basis(self.vknots, self.vdegree, v, order, compact=True)
+        flat = np.arange(len(u)) * columns + first
+        homogeneous = {}
+        for k in range(order + 1):
+            along = (ubasis[k] @ self.poles).reshape(-1, 4)
+            terms = [along.take(flat + b, axis=0) for b in range(self.vdegree + 1)]
+            for l in range(order + 1 - k):
+                total = vbasis[l][0][:, None] * terms[0]
+                for b in range(1, self.vdegree + 1):
+                    total = total + vbasis[l][b][:, None] * terms[b]
                 homogeneous[k, l] = total
         result = self._rational(homogeneous)
         return result[0, 0] if order == 0 else result
@@ -4012,9 +4059,10 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
     # segments: the surface at their parameter midpoints from their chords,
     # along the mean of their ends' normals.
     segments = np.concatenate([np.stack((chain[:-1], chain[1:]), axis=1) for chain in chains])
-    boundary_normals = _preview_unit(spline.tangents(boundary_uv[:, 0], boundary_uv[:, 1]))
+    derivatives = spline.checked(boundary_uv[:, 0], boundary_uv[:, 1], 1)
+    boundary_normals = _preview_unit(np.cross(derivatives[1, 0], derivatives[0, 1]))
     sags = np.abs(np.einsum("pi,pi->p", _preview_unit(boundary_normals[segments].sum(axis=1)),
-                            spline.points(*boundary_uv[segments].mean(axis=1).T) - boundary.xyz[segments].mean(axis=1)))
+                            spline.checked(*boundary_uv[segments].mean(axis=1).T) - boundary.xyz[segments].mean(axis=1)))
     if not (np.isfinite(sags).all() and np.isfinite(boundary_normals).all()):
         return None
     boundary_sags = np.split(sags, np.cumsum([len(chain) - 1 for chain in chains])[:-1])
@@ -4107,7 +4155,7 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
                                                    corner_normals + corner_normals[:, [1, 2, 0]]), axis=1))
         samples = np.concatenate((corner_uv.mean(axis=1)[:, None], (corner_uv + corner_uv[:, [1, 2, 0]]) / 2),
                                  axis=1).reshape(-1, 2)
-        exact = spline.points(samples[:, 0], samples[:, 1]).reshape(-1, 4, 3)
+        exact = spline.checked(samples[:, 0], samples[:, 1]).reshape(-1, 4, 3)
         linear = np.concatenate((corners.mean(axis=1)[:, None], (corners + corners[:, [1, 2, 0]]) / 2), axis=1)
         error = np.abs(np.einsum("pki,pki->pk", exact - linear, directions)).max(axis=1) - excused
         if not np.isfinite(error).all():
@@ -4272,10 +4320,11 @@ def _preview_grid_strips(spline, boundary, samples, deflection, angle, least=0):
     if (len(rows) - 2) * columns < least:
         return None
     period, target = u1 - u0, 0.8 * deflection
-    boundary_normals = _preview_unit(spline.tangents(boundary_uv[:, 0], boundary_uv[:, 1]))
+    derivatives = spline.checked(boundary_uv[:, 0], boundary_uv[:, 1], 1)
+    boundary_normals = _preview_unit(np.cross(derivatives[1, 0], derivatives[0, 1]))
     pairs = np.concatenate([np.stack((chain[:-1], chain[1:]), axis=1) for chain in chains])
     sags = np.abs(np.einsum("pi,pi->p", _preview_unit(boundary_normals[pairs].sum(axis=1)),
-                            spline.points(*boundary_uv[pairs].mean(axis=1).T) - boundary.xyz[pairs].mean(axis=1)))
+                            spline.checked(*boundary_uv[pairs].mean(axis=1).T) - boundary.xyz[pairs].mean(axis=1)))
     if not (np.isfinite(sags).all() and np.isfinite(boundary_normals).all()):
         return None
     count = len(boundary_uv)
@@ -4579,15 +4628,16 @@ def _preview_grid_meshes(faces, angle):
     planned = [(index, plans) for index, plans in zip(candidates, (attempt(plan, index) for index in candidates))
                if plans is not None]
     # Faces mesh independently, each the same on any thread. NumPy releases
-    # the GIL in the strips' large array passes, so they mesh in parallel;
-    # grids, mostly small array passes and BLAS, run faster in turn.
-    strips = [item for item in planned if item[1][2] is None]
+    # the GIL in large array passes, so strips and large grids mesh in
+    # parallel; smaller grids, mostly small array passes, run faster in turn.
+    parallel = [item for item in planned
+                if item[1][2] is None or (len(item[1][2][0]) - 2) * (len(item[1][2][1]) - 2) >= 8 * PREVIEW_GRID_MIN_NODES]
     results = {}
-    if len(strips) > 1:
+    if len(parallel) > 1:
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(min(len(strips), 8)) as pool:
-            results.update(zip((index for index, _ in strips),
-                               pool.map(lambda item: attempt(mesh, item[0], *item[1]), strips)))
+        with ThreadPoolExecutor(min(len(parallel), 8)) as pool:
+            results.update(zip((index for index, _ in parallel),
+                               pool.map(lambda item: attempt(mesh, item[0], *item[1]), parallel)))
     for index, plans in planned:
         if index not in results:
             results[index] = attempt(mesh, index, *plans)
