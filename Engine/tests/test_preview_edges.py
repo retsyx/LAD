@@ -3,10 +3,12 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import cadquery as cq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import worker
 from worker import _preview_edge_polyline, make_preview
 
 
@@ -80,6 +82,31 @@ class PreviewEdgeTests(unittest.TestCase):
         self.assertNotEqual(open_points[0], open_points[-1])
         self.assertAlmostEqual(math.dist(open_points[0], opened.startPoint().toTuple()), 0, places=9)
         self.assertAlmostEqual(math.dist(open_points[-1], opened.endPoint().toTuple()), 0, places=9)
+
+    def test_sampled_polylines_interleave_with_mesh_polylines_in_edge_order(self):
+        # Edges without a polygon on their faces' meshes are sampled; display
+        # segments follow topology order across mesh and sampled polylines.
+        shape = cq.Compound.makeCompound([self.cylinder_with_distant_part(), cq.Solid.makeSphere(2).translate((0, 20, 0))])
+        native = [solid.Edges() for solid in shape.Solids()]
+        dropped = [edge.wrapped for edges in native for edge in edges[1::2]]
+        polygon = worker._PreviewFace.polygon
+
+        def sparse(chunk, position):
+            if any(chunk.edges[position].IsSame(edge) for edge in dropped):
+                return None
+            return polygon(chunk, position)
+        with mock.patch.object(worker._PreviewFace, "polygon", sparse):
+            preview = make_preview(shape)
+        bounds = preview["bounds"]
+        tolerance = max(0.005, min(0.25, math.sqrt(sum((bounds[axis + 3] - bounds[axis]) ** 2 for axis in range(3))) / 1000))
+        sampled = 0
+        for edge in preview["topology"]["edges"]:
+            source = native[edge["id"]["solidIndex"]][edge["id"]["localIndex"]]
+            if edge["id"]["localIndex"] % 2 and not edge.get("seam"):
+                sampled += 1
+                self.assertEqual(edge["polyline"], _preview_edge_polyline(source.wrapped, tolerance))
+        self.assertGreater(sampled, 2)
+        self.assert_display_mapping(preview)
 
     def test_shared_and_instanced_edges_each_draw_their_own_polygon(self):
         # Every edge bounds two faces, and the instance repeats each native

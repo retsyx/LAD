@@ -5,9 +5,13 @@ import sys
 import unittest
 
 import cadquery as cq
+from OCP.BRep import BRep_Builder
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.Poly import Poly_Triangle, Poly_Triangulation
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS_Face
+from OCP.gp import gp_Pnt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from worker import _shape_measurements, _wire_length, edge_metadata, face_metadata, part_metadata
@@ -44,6 +48,16 @@ class PreviewPropertyTests(unittest.TestCase):
                         if metadata["type"] == "PLANE":
                             self.assertEqual(metadata["normal"], list(candidate.normalAt().toTuple()))
         self.assertTrue({"PLANE", "CYLINDER", "BSPLINE", "TORUS", "SPHERE"} <= types)
+
+    def test_a_face_without_a_surface_is_not_described(self):
+        poly = Poly_Triangulation(3, 1, False)
+        for index, point in enumerate([(0, 0, 0), (1, 0, 0), (0, 1, 0)], 1):
+            poly.SetNode(index, gp_Pnt(*point))
+        poly.SetTriangle(1, Poly_Triangle(1, 2, 3))
+        face = TopoDS_Face()
+        BRep_Builder().MakeFace(face, poly)
+        with self.assertRaisesRegex(Exception, "GeomAdaptor_Surface"):
+            face_metadata(face, 0, 0)
 
     def test_edge_measurements_match_cadquery_for_curves_orientations_and_locations(self):
         types = set()
