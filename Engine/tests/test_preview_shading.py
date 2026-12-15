@@ -1,5 +1,6 @@
 """Check preview shading against an exact surface at rasterized positions."""
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 import sys
 import unittest
@@ -110,6 +111,18 @@ class PreviewShadingTests(unittest.TestCase):
         with mock.patch.object(worker, 'MAX_PREVIEW_SHADING_SAMPLES', 0):
             exhausted = worker.make_preview(self.assembly())
         self.assertEqual(exhausted, baseline)
+
+    def test_cell_splits_match_single_triangle_splits(self):
+        # The center cell meets every combination of marked sides and starts.
+        cells = np.asarray([(0, 1, 2), (1, 0, 3), (2, 1, 4), (0, 2, 5)])
+        edges = sorted({tuple(sorted(pair)) for cell in cells.tolist() for pair in zip(cell, cell[1:] + cell[:1])})
+        for count in range(1, len(edges) + 1):
+            for marked in combinations(edges, count):
+                midpoints = {key: 6 + offset for offset, key in enumerate(marked)}
+                expected = [worker._preview_split_triangle(cell, midpoints) for cell in cells.tolist()]
+                children, sizes = worker._preview_split_cells(cells, np.asarray(marked), 6)
+                self.assertEqual(children.tolist(), [list(child) for group in expected for child in group])
+                self.assertEqual(sizes.tolist(), [len(group) for group in expected])
 
     def test_folded_child_does_not_discard_an_independent_safe_split(self):
         uv = np.asarray([(0, 0), (2, 0), (1, 0.01), (1, -0.01),

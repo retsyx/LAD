@@ -2464,15 +2464,23 @@ def _preview_mesh(shape, solids, tolerance):
     return result
 
 
+def _preview_cross(a, b):
+    """np.cross of broadcast 3-vectors with its products and differences, without its axis handling."""
+    import numpy as np
+    return np.stack((a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1],
+                     a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2],
+                     a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]), axis=-1)
+
+
 def _preview_shading_dots(corners, normals, samples):
     """Compare at projected XYZ positions, accounting for nonuniform UV spacing."""
     import numpy as np
     first, second = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
-    plane = np.cross(first, second)
+    plane = _preview_cross(first, second)
     area_squared = np.einsum("ni,ni->n", plane, plane)
     offset = samples[..., :3] - corners[:, None, 0]
-    w1 = np.einsum("nsi,ni->ns", np.cross(offset, second[:, None]), plane) / area_squared[:, None]
-    w2 = np.einsum("nsi,ni->ns", np.cross(first[:, None], offset), plane) / area_squared[:, None]
+    w1 = np.einsum("nsi,ni->ns", _preview_cross(offset, second[:, None]), plane) / area_squared[:, None]
+    w2 = np.einsum("nsi,ni->ns", _preview_cross(first[:, None], offset), plane) / area_squared[:, None]
     weights = np.stack((1 - w1 - w2, w1, w2), axis=-1)
     # A curved edge may project just outside the flat cell. Ignore samples
     # that leave it substantially, especially on sheared or singular charts.
@@ -2503,6 +2511,33 @@ def _preview_shading_project_midpoint(surface, parameters, position, tolerance):
     return None
 
 
+def _preview_split_cells(cells, pairs, first):
+    """_preview_split_triangle for many cells, numbering sorted pairs' midpoints from first.
+
+    Returns the children of all cells in order and each cell's child count.
+    """
+    import numpy as np
+    codes = pairs[:, 0] * first + pairs[:, 1]
+    order = np.argsort(codes)
+    following = cells[:, [1, 2, 0]]
+    sides = np.minimum(cells, following) * first + np.maximum(cells, following)
+    found = order[np.minimum(np.searchsorted(codes, sides, sorter=order), len(order) - 1)]
+    marked = codes[found] == sides
+    count = marked.sum(axis=1)
+    # Rotate each cell to start where _preview_split_triangle does, then take
+    # its children from the rotated corners and their sides' midpoints.
+    start = np.where(count == 1, marked.argmax(axis=1), np.where(count == 2, marked.argmin(axis=1) + 1, 0))
+    rows = np.arange(len(cells))[:, None]
+    rotation = (start[:, None] + np.arange(3)) % 3
+    nodes = np.concatenate((cells[rows, rotation], (first + found)[rows, rotation]), axis=1)
+    patterns = np.asarray((((0, 1, 2),) * 4,
+                           ((0, 3, 2), (3, 1, 2)) + ((0, 1, 2),) * 2,
+                           ((1, 4, 3), (0, 3, 2), (3, 4, 2), (0, 1, 2)),
+                           ((0, 3, 5), (3, 1, 4), (5, 4, 2), (3, 4, 5))))
+    children = nodes[rows[..., None], patterns[count]][np.arange(4) < count[:, None] + 1]
+    return children, count + 1
+
+
 def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, projected_parameters=None, project=None):
     """Retry folded children at physical midpoints and keep independent splits."""
     import numpy as np
@@ -2513,19 +2548,18 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
         additions = np.asarray(list(selected.values()))
         candidate_xyz = np.concatenate((xyz, additions[:, :3]))
         candidate_normals = np.concatenate((normals, additions[:, 3:]))
-        split_uv = uv[np.asarray(list(selected))].mean(axis=1)
+        keys = np.asarray(list(selected))
+        split_uv = uv[keys].mean(axis=1)
         for index, key in enumerate(selected):
             if key in projected_parameters:
                 split_uv[index] = projected_parameters[key]
         candidate_uv = np.concatenate((uv, split_uv))
-        midpoints = {key: len(xyz) + offset for offset, key in enumerate(selected)}
         affected = sorted({cell for key in selected for cell in owners[key]})
-        subdivisions = [_preview_split_triangle(cells[cell].tolist(), midpoints) for cell in affected]
-        children = np.asarray([child for group in subdivisions for child in group])
+        children, sizes = _preview_split_cells(cells[affected], keys, len(xyz))
         new_corners, new_uv = candidate_xyz[children], candidate_uv[children]
         first, second = new_uv[:, 1] - new_uv[:, 0], new_uv[:, 2] - new_uv[:, 0]
         cross_uv = sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
-        plane = np.cross(new_corners[:, 1] - new_corners[:, 0], new_corners[:, 2] - new_corners[:, 0])
+        plane = _preview_cross(new_corners[:, 1] - new_corners[:, 0], new_corners[:, 2] - new_corners[:, 0])
         outward = np.einsum("ni,ni->n", plane, candidate_normals[children].mean(axis=1))
         invalid = ~((cross_uv > 1e-16) & (outward > 1e-12))
         if not np.any(invalid):
@@ -2535,7 +2569,7 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
 
         if attempt == 2:
             break
-        parents = np.repeat(affected, [len(group) for group in subdivisions])
+        parents = np.repeat(affected, sizes)
         rejected = set(parents[invalid])
         retry = {}
         for edge, sample in selected.items():
@@ -2560,50 +2594,61 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
     from OCP.gp import gp_Pnt, gp_Vec
 
     face, edges, poly, location, points, normals, triangles = chunk
-    xyz, exact, cells = np.asarray(points), np.asarray(normals), np.asarray(triangles)
+    xyz, exact, cells = np.asarray(points), np.asarray(normals), np.asarray(triangles, dtype=np.int64)
     sign = -1 if face.wrapped.Orientation() == TopAbs_Orientation.TopAbs_REVERSED else 1
-    uv = np.asarray([poly.UVNode(i).Coord() for i in range(1, len(points) + 1)])
-    surface = BRepGProp_Face(face.wrapped)
+    # Node pairs and cells are coded as integers. Refinement adds at most
+    # nodes_left nodes, and every cell's code lies above every pair's.
+    base = len(points) + nodes_left
+    uv = surface = boundary = exact_surface = None
     point, normal = gp_Pnt(), gp_Vec()
-    boundary = None
-    samples = {}
+    sample_codes, sample_values = np.empty(0, dtype=np.int64), np.empty((0, 6))
     projections = {}
-    exact_surface = None
     candidate_limit = samples_left // 4
 
     def evaluate(parameters):
-        try:
-            surface.Normal(float(parameters[0]), float(parameters[1]), point, normal)
-            length = normal.Magnitude()
-            if length > 1e-12 and math.isfinite(length):
-                return (*point.Coord(), *(value / length for value in normal.Coord()))
-        except Exception:
-            pass  # A singular or unavailable sample cannot justify a split.
-        return (math.nan,) * 6
+        """Exact positions and unit normals at UV parameters, NaN where undefined."""
+        nonlocal surface
+        if surface is None:
+            surface = BRepGProp_Face(face.wrapped)
+        values = []
+        for u, v in parameters.tolist():
+            try:
+                surface.Normal(u, v, point, normal)
+            except Exception:
+                values.append((math.nan,) * 7)  # A singular or unavailable sample cannot justify a split.
+                continue
+            values.append((*point.Coord(), *normal.Coord(), normal.Magnitude()))
+        values = np.asarray(values).reshape(-1, 7)
+        length = values[:, 6:]
+        defined = ((length > 1e-12) & np.isfinite(length))[:, 0]
+        result = np.full((len(values), 6), math.nan)
+        result[defined, :3] = values[defined, :3]
+        result[defined, 3:] = values[defined, 3:6] / length[defined]
+        return result
 
-    def probe(keys):
-        """Exact samples at the UV midpoints of node tuples, in request order.
+    def probe(codes, midpoints):
+        """Exact samples at coded node tuples' UV midpoints, in request order.
 
         New tuples are evaluated in order of first request until the sample
-        budget is spent; later new ones are unavailable (NaN). Midpoints add
-        the sorted nodes' UVs in order and divide once, as NumPy's mean does.
-        Evaluation keeps request order: a surface adaptor's span cache can
-        round a sample on a span boundary differently after another span.
+        budget is spent; later new ones are unavailable (NaN). Evaluation keeps
+        request order: a surface adaptor's span cache can round a sample on a
+        span boundary differently after another span.
         """
-        unavailable = (math.nan,) * 6
-        new = list(dict.fromkeys(key for key in keys if key not in samples))[:max(0, samples_left - len(samples))]
-        midpoints = {}
-        for size in (2, 3):
-            group = [key for key in new if len(key) == size]
-            if group:
-                nodes = np.asarray(group, dtype=np.int64)
-                total = uv[nodes[:, 0]]
-                for column in range(1, size):
-                    total = total + uv[nodes[:, column]]
-                midpoints.update(zip(group, total / size))
-        for key in new:
-            samples[key] = evaluate(midpoints[key])
-        return [samples.get(key, unavailable) for key in keys]
+        nonlocal sample_codes, sample_values
+        keys, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
+        found = np.searchsorted(sample_codes, keys)
+        known = found < len(sample_codes)
+        known[known] = sample_codes[found[known]] == keys[known]
+        values = np.full((len(keys), 6), math.nan)
+        values[known] = sample_values[found[known]]
+        new = np.flatnonzero(~known)
+        new = new[np.argsort(first[new])][:max(0, samples_left - len(sample_codes))]
+        values[new] = evaluate(midpoints[first[new]])
+        sample_codes = np.concatenate((sample_codes, keys[new]))
+        sample_values = np.concatenate((sample_values, values[new]))
+        order = np.argsort(sample_codes)
+        sample_codes, sample_values = sample_codes[order], sample_values[order]
+        return values[inverse]
 
     def project(key, adjacent):
         nonlocal exact_surface
@@ -2617,7 +2662,7 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
             result = _preview_shading_project_midpoint(exact_surface, parameters, midpoint, tolerance)
             projections[key] = None
             if result is not None:
-                sample = evaluate(result)
+                sample = evaluate(np.asarray([result]))[0]
                 fraction = np.dot(sample[:3] - xyz[start], chord) / np.dot(chord, chord)
                 if np.all(np.isfinite(sample)) and 0.1 <= fraction <= 0.9:
                     blend = (1 - fraction) * exact[start] + fraction * exact[end]
@@ -2628,29 +2673,45 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         return projections.get(key)
 
     for _ in range(MAX_PREVIEW_SHADING_PASSES):
-        corners, parameters = xyz[cells], uv[cells]
-        sides = np.roll(corners, -1, axis=1) - corners
+        corners = xyz[cells]
+        sides = corners[:, [1, 2, 0]] - corners
         side_squared = np.einsum("nsi,nsi->ns", sides, sides)
         longest = side_squared.max(axis=1)
-        plane = np.cross(sides[:, 0], -sides[:, 2])
+        plane = _preview_cross(sides[:, 0], -sides[:, 2])
         area_squared = np.einsum("ni,ni->n", plane, plane)
         # Skip kernel-sized slivers and cells whose chords are already small
         # compared to the preview's positional tolerance.
+        suitable = (longest >= tolerance ** 2) & (area_squared > longest * GEOMETRY_TOLERANCE_MM ** 2)
+        if uv is None:
+            if not suitable.any():
+                break  # Without a cell to sample, the parameters are not needed.
+            uv = np.asarray([poly.UVNode(i).Coord() for i in range(1, len(points) + 1)])
+        parameters = uv[cells]
         first, second = parameters[:, 1] - parameters[:, 0], parameters[:, 2] - parameters[:, 0]
-        winding = sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0])
-        suitable = ((longest >= tolerance ** 2) & (area_squared > longest * GEOMETRY_TOLERANCE_MM ** 2)
-                    & (winding > 1e-16))
+        suitable &= sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
         candidates = np.flatnonzero(suitable)
         if not len(candidates):
             break
         if len(candidates) > candidate_limit:
-            priority = np.argsort(-longest[candidates], kind="stable")[:candidate_limit]
-            candidates = candidates[priority]
-        directed = np.stack((cells, np.roll(cells, -1, axis=1)), axis=-1)
-        edge_keys = np.sort(directed, axis=-1)
-        requests = [key for cell, keys in zip(np.sort(cells[candidates], axis=1).tolist(), edge_keys[candidates].tolist())
-                    for key in (tuple(cell), *(tuple(pair) for pair in keys))]
-        sampled = np.asarray(probe(requests)).reshape(len(candidates), 4, 6)
+            # The first candidate_limit of a stable sort by descending length:
+            # every cell longer than the last one kept, then its earliest ties.
+            lengths = -longest[candidates]
+            last = np.partition(lengths, candidate_limit - 1)[candidate_limit - 1]
+            priority = np.concatenate((np.flatnonzero(lengths < last), np.flatnonzero(lengths == last)))
+            priority = priority[:candidate_limit]
+            candidates = candidates[priority[np.argsort(lengths[priority], kind="stable")]]
+        following = cells[:, [1, 2, 0]]
+        edge_keys = np.stack((np.minimum(cells, following), np.maximum(cells, following)), axis=-1)
+        edge_codes = edge_keys[..., 0] * base + edge_keys[..., 1]
+        # Request each candidate's sorted cell, then its three edges. Midpoints
+        # add the sorted nodes' UVs in order and divide once, as NumPy's mean does.
+        nodes, pairs = np.sort(cells[candidates], axis=1), edge_keys[candidates]
+        codes = np.column_stack((((nodes[:, 0] + 1) * base + nodes[:, 1]) * base + nodes[:, 2],
+                                 edge_codes[candidates]))
+        midpoints = np.concatenate(
+            (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
+             (uv[pairs[..., 0]] + uv[pairs[..., 1]]) / 2), axis=1)
+        sampled = probe(codes.ravel(), midpoints.reshape(-1, 2)).reshape(len(candidates), 4, 6)
         dots = _preview_shading_dots(corners[candidates], exact[cells[candidates]], sampled)
         worst = dots.min(axis=1)
         failing = np.flatnonzero(worst < PREVIEW_SHADING_NORMAL_DOT)
@@ -2658,53 +2719,61 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
             break
         if boundary is None:
             boundary = _preview_boundary_edges(edges, poly, location)
+        failing = failing[np.argsort(worst[failing], kind="stable")]
+        failing_cells = candidates[failing]
         # An edge must be shared by two cells with sound UV winding. A native
         # trim, a seam or an edge bordering a collapsed cell retains its chord.
-        # Search all cells for neighbors, but build Python owner lists only
-        # for edges that could be split on this pass.
-        edge_codes = edge_keys[..., 0] * len(xyz) + edge_keys[..., 1]
-        affected_edges = np.unique(edge_codes[candidates[failing]])
-        owner_slots = np.flatnonzero(np.isin(edge_codes.ravel(), affected_edges))
-        owners = {}
-        for slot in owner_slots:
-            cell, side = divmod(int(slot), 3)
-            owners.setdefault(tuple(edge_keys[cell, side]), []).append(cell)
-        selected, projected_parameters = {}, {}
-        for index in failing[np.argsort(worst[failing], kind="stable")]:
-            cell = candidates[index]
+        # Every cell sharing a failing cell's edge also shares its nodes; list
+        # those cells by edge in ascending order.
+        failing_codes = edge_codes[failing_cells]
+        touched = np.zeros(len(xyz), dtype=bool)
+        touched[cells[failing_cells]] = True
+        nearby = np.flatnonzero(touched[cells].any(axis=1))
+        order = np.argsort(edge_codes[nearby].ravel(), kind="stable")
+        owner_codes, owner_cells = edge_codes[nearby].ravel()[order], nearby[order // 3]
+        start = np.searchsorted(owner_codes, failing_codes)
+        shared = np.searchsorted(owner_codes, failing_codes, side="right") - start == 2
+        adjacent = owner_cells[np.stack((start, np.where(shared, start + 1, start)), axis=-1)]
+        usable = shared & suitable[adjacent].all(axis=-1) & np.isfinite(sampled[failing, 1:]).all(axis=-1)
+        # Bound the change in positions and keep the new vertex away from
+        # either endpoint even when the UV parameter is stretched. Stacked
+        # matmul takes np.dot's BLAS dot product per edge; einsum may round
+        # differently.
+        rows, offsets = np.nonzero(usable)
+        ends = edge_keys[failing_cells[rows], offsets]
+        chord = xyz[ends[:, 1]] - xyz[ends[:, 0]]
+        delta = sampled[failing[rows], offsets + 1, :3] - xyz[ends[:, 0]]
+        fraction = (delta[:, None] @ chord[..., None])[:, 0, 0] / side_squared[failing_cells[rows], offsets]
+        deviation = delta - fraction[:, None] * chord
+        near = np.zeros_like(usable)
+        near[rows, offsets] = ((0.1 <= fraction) & (fraction <= 0.9)
+                               & (np.sqrt((deviation[:, None] @ deviation[..., None])[:, 0, 0]) <= tolerance))
+        owners, selected, projected_parameters = {}, {}, {}
+        for index, keys, neighbors, edge_usable, edge_near, edge_dots, edge_squared in zip(
+                failing.tolist(), edge_keys[failing_cells].tolist(), adjacent.tolist(), usable.tolist(),
+                near.tolist(), dots[failing].tolist(), side_squared[failing_cells].tolist()):
             options = []
-            for offset, key in enumerate(edge_keys[cell].tolist()):
-                key = tuple(key)
-                adjacent = owners[key]
-                if (key in boundary or len(adjacent) != 2
-                        or not all(suitable[owner] for owner in adjacent)
-                        or not np.all(np.isfinite(sampled[index, offset + 1]))):
+            for offset in range(3):
+                key = tuple(keys[offset])
+                if not edge_usable[offset] or key in boundary:
                     continue
-                # Bound the change in positions and keep the new vertex away
-                # from either endpoint even when the UV parameter is stretched.
-                a = xyz[key[0]]
-                chord = xyz[key[1]] - a
-                sample = sampled[index, offset + 1]
-                delta = sample[:3] - a
-                fraction = np.dot(delta, chord) / side_squared[cell, offset]
-                dot = dots[index, offset + 1]
-                midpoint_uv = None
-                if not (0.1 <= fraction <= 0.9
-                        and np.linalg.norm(delta - fraction * chord) <= tolerance):
+                owners[key] = neighbors[offset]
+                sample, dot, midpoint_uv = sampled[index, offset + 1], edge_dots[offset + 1], None
+                if not edge_near[offset]:
                     # A UV midpoint can be displaced along the surface even
                     # when the physical midpoint can move onto it within
                     # tolerance. Only search the two incident cells' UV patch.
-                    projected = project(key, adjacent)
+                    projected = project(key, owners[key])
                     if projected is None:
                         continue
                     sample, dot, midpoint_uv = projected
-                options.append((dot, -side_squared[cell, offset], key, sample, midpoint_uv))
+                options.append((dot, -edge_squared[offset], key, sample, midpoint_uv))
             # A bad sample on a locked edge is not fixable by splitting the
             # interior unless there is also error at the center or a usable edge.
             if not options:
                 continue
             dot, _, key, sample, midpoint_uv = min(options, key=lambda option: option[:2])
-            if min(dots[index, 0], dot) >= PREVIEW_SHADING_NORMAL_DOT:
+            if min(edge_dots[0], dot) >= PREVIEW_SHADING_NORMAL_DOT:
                 continue
             selected[key] = sample
             if midpoint_uv is not None:
@@ -2720,15 +2789,17 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         new_xyz, exact, uv, cells = refined
         nodes_left -= len(new_xyz) - len(xyz)
         xyz = new_xyz
-        if not nodes_left or len(samples) == samples_left:
+        if not nodes_left or len(sample_codes) == samples_left:
             break
     if len(xyz) != len(points):
         chunk = face, edges, poly, location, xyz.tolist(), exact.tolist(), cells.tolist()
-    return chunk, len(samples), len(projections)
+    return chunk, len(sample_codes), len(projections)
 
 
 def _refine_preview_shading(mesh, tolerance):
     """Spend a bounded assembly-wide budget on lighting after mesh acceptance."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_SurfaceType
     samples_left = MAX_PREVIEW_SHADING_SAMPLES
     projections_left = MAX_PREVIEW_SHADING_PROJECTIONS
     nodes_left = min(MAX_PREVIEW_SHADING_NODES,
@@ -2738,9 +2809,12 @@ def _refine_preview_shading(mesh, tolerance):
         return
     # Start with the most heavily tessellated spline faces so small blends
     # cannot consume the entire budget before the main surfaces are sampled.
+    # An unrestricted adaptor reports geomType()'s surface type without
+    # bounding the face's parameters.
+    splines = (GeomAbs_SurfaceType.GeomAbs_BSplineSurface, GeomAbs_SurfaceType.GeomAbs_BezierSurface)
     spline_faces = [(solid, index) for solid in mesh for index, chunk in enumerate(solid)
-                    if chunk[0].geomType() in {"BSPLINE", "BEZIER"} and chunk[2].HasUVNodes()
-                    and chunk[2].NbNodes() == len(chunk[4])]
+                    if chunk[2].HasUVNodes() and chunk[2].NbNodes() == len(chunk[4])
+                    and BRepAdaptor_Surface(chunk[0].wrapped, False).GetType() in splines]
     for solid, index in sorted(spline_faces, key=lambda item: -len(item[0][item[1]][6])):
         chunk = solid[index]
         refined, sampled, projected = _refine_preview_shading_face(
