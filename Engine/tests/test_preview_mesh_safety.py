@@ -148,11 +148,13 @@ class PreviewMeshSafetyTests(unittest.TestCase):
     def test_suspect_cells_of_one_face_share_one_projector(self):
         import OCP.GeomAPI
         # Samples whose own surface points lie beyond the kernel's precision
-        # need global projections to excuse the wrinkle.
+        # need global projections to excuse the wrinkle once local steps
+        # cannot settle them.
         face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True, stretch=.004)
         real = OCP.GeomAPI.GeomAPI_ProjectPointOnSurf
         distance = worker._SurfaceProjector.lower_distance
         with mock.patch('OCP.GeomAPI.GeomAPI_ProjectPointOnSurf', side_effect=real) as constructed, \
+                mock.patch.object(worker._SurfaceProjector, 'near_distance', return_value=math.inf), \
                 mock.patch.object(worker._SurfaceProjector, 'lower_distance', autospec=True,
                                   side_effect=distance) as projected:
             self.assertEqual(self.audit_curved_triangle(face, poly, points, normals), [[0, 1, 2]])
@@ -160,10 +162,32 @@ class PreviewMeshSafetyTests(unittest.TestCase):
         self.assertEqual(constructed.call_count, 1)
 
     def test_wrinkle_within_precision_of_its_surface_points_needs_no_projection(self):
-        face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True)
-        with mock.patch.object(worker._SurfaceProjector, 'lower_distance', autospec=True) as projected:
-            self.assertEqual(self.audit_curved_triangle(face, poly, points, normals), [[0, 1, 2]])
-        projected.assert_not_called()
+        for stretch in (0, .004):
+            face, poly, points, normals = self.curved_triangle(1e-6, centroid_inward=True, stretch=stretch)
+            with mock.patch.object(worker._SurfaceProjector, 'lower_distance', autospec=True) as projected:
+                self.assertEqual(self.audit_curved_triangle(face, poly, points, normals), [[0, 1, 2]])
+            projected.assert_not_called()
+
+    def test_local_surface_distance_bounds_the_global_minimum(self):
+        face, _, _, _ = self.curved_triangle(.4, centroid_inward=True, stretch=.004)
+        projector = worker._SurfaceProjector(face.wrapped)
+        on_surface = list(BRep_Tool.Surface_s(face.wrapped).Value(.3, .6).Coord())
+        # Steps from displaced parameters reach the sheet well within the
+        # precision the audit asks of a sample.
+        self.assertLess(projector.near_distance(on_surface, (.2, .5)), worker.GEOMETRY_TOLERANCE_MM / 100)
+        # On a cylinder of radius 2 the true distance is |distance to axis - 2|,
+        # which a distance to points of the surface can never undercut.
+        cylinder = cq.Solid.makeCylinder(2, 10, cq.Vector(0, 0, -5))
+        side = next(face for face in cylinder.Faces() if face.geomType() == 'CYLINDER')
+        projector = worker._SurfaceProjector(side.wrapped)
+        for point in ([3, 0, 1], [.5, .5, -2], [-1, 2.5, 4], [0, -4, 0], [2, 0, 3], [0, 2.00005, 1], [-1.4142, -1.4142, -3]):
+            exact = abs(math.hypot(point[0], point[1]) - 2)
+            for start in ((0, 0), (1, -3), (3, 2), (5.5, 4.9)):
+                self.assertGreaterEqual(projector.near_distance(point, start), exact - 1e-12)
+            if exact < .01:
+                # Samples near the surface converge from nearby parameters.
+                angle = math.atan2(point[1], point[0]) % (2 * math.pi)
+                self.assertAlmostEqual(projector.near_distance(point, (angle + .1, point[2] - .1)), exact, delta=1e-9)
 
     def test_above_tolerance_curved_fold_remains_rejected(self):
         face, poly, points, normals = self.curved_triangle(1e-3, centroid_inward=True)

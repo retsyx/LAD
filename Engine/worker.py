@@ -1521,6 +1521,37 @@ class _SurfaceProjector:
         self._projector.Perform(gp_Pnt(*(float(value) for value in point)))
         return self._projector.LowerDistance() if self._projector.NbPoints() else None
 
+    def near_distance(self, point, parameters, steps=4):
+        """The distance to the nearest surface point that a few Gauss-Newton
+        steps from `parameters` reach, within the surface's natural bounds.
+
+        Every step evaluates a point on the surface, so the result bounds the
+        global minimum distance from above, in microseconds rather than the
+        milliseconds of a global projection on a large B-spline.
+        """
+        from OCP.gp import gp_Pnt, gp_Vec
+        u_min, u_max, v_min, v_max = self.surface.Bounds()
+        u, v = parameters
+        position, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        nearest = math.inf
+        for step in range(steps + 1):
+            self.surface.D1(u, v, position, along_u, along_v)
+            surface_point = position.Coord()
+            nearest = min(nearest, math.dist(point, surface_point))
+            if step == steps:
+                break
+            residual = [a - b for a, b in zip(surface_point, point)]
+            su, sv = along_u.Coord(), along_v.Coord()
+            uu, uv, vv = (sum(a * b for a, b in zip(su, su)), sum(a * b for a, b in zip(su, sv)),
+                          sum(a * b for a, b in zip(sv, sv)))
+            gu, gv = sum(a * b for a, b in zip(su, residual)), sum(a * b for a, b in zip(sv, residual))
+            determinant = uu * vv - uv * uv
+            if not (math.isfinite(determinant) and determinant > 0):
+                break
+            u = min(max(u + (uv * gv - vv * gu) / determinant, u_min), u_max)
+            v = min(max(v + (uv * gu - uu * gv) / determinant, v_min), v_max)
+        return nearest
+
 
 def _preview_triangle_matches_surface(face, corners, uv, tolerance, distance_limit, projector=None):
     """Check suspect cells against their own surface and parameter chart.
@@ -1543,9 +1574,10 @@ def _preview_triangle_matches_surface(face, corners, uv, tolerance, distance_lim
                 distance = math.dist(point, expected)
                 if distance > tolerance:
                     return False
-                if distance <= distance_limit:
-                    # The corresponding surface point already proves this
-                    # bound, sparing a global projection of milliseconds.
+                if distance <= distance_limit or projector.near_distance(point, (u, v)) <= distance_limit:
+                    # A surface point at or near the sample's own parameters
+                    # already proves this bound, sparing a global projection
+                    # of milliseconds.
                     continue
                 distance = projector.lower_distance(point)
                 if distance is None or not distance <= distance_limit:
