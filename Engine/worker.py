@@ -462,7 +462,7 @@ def validate_shape(shape, preview_stats=None, exact=True):
                   for index, solid in enumerate(solids)]
     if any(not math.isfinite(part["volume"]) or part["volume"] <= 1e-10 for part in properties):
         raise ModelError("Every design part must have a positive finite volume.")
-    volume = shape.Volume()
+    volume = _shape_volume(shape, solids, surfaces, properties)
     if not math.isfinite(volume) or volume <= 1e-10:
         raise ModelError("operation produced no solid; check dimensions and overlapping inputs")
     area = _shape_area(shape, surfaces)
@@ -1254,6 +1254,17 @@ def _solid_surfaces(solid):
     return area, faces, areas
 
 
+def _face_occurrences(shape):
+    """The number of face occurrences BRepGProp integrates for a shape."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    explorer, occurrences = TopExp_Explorer(shape.wrapped, TopAbs_FACE), 0
+    while explorer.More():
+        occurrences += 1
+        explorer.Next()
+    return occurrences
+
+
 def _shape_area(shape, surfaces):
     """Shape.Area() from its solids' `_solid_surfaces`.
 
@@ -1261,19 +1272,33 @@ def _shape_area(shape, surfaces):
     solid or a compound of distinct solids, sums the same areas in the same
     order. Any other shape is integrated again.
     """
-    from OCP.TopAbs import TopAbs_FACE
-    from OCP.TopExp import TopExp_Explorer
-    explorer, occurrences = TopExp_Explorer(shape.wrapped, TopAbs_FACE), 0
-    while explorer.More():
-        occurrences += 1
-        explorer.Next()
-    if occurrences != sum(len(areas) for _, _, areas in surfaces):
+    if _face_occurrences(shape) != sum(len(areas) for _, _, areas in surfaces):
         return shape.Area()
     area = 0.0
     for _, _, areas in surfaces:
         for face_area in areas:
             area += face_area
     return area
+
+
+def _shape_volume(shape, solids, surfaces, properties):
+    """Shape.Volume(), reusing the volume integral of a design's one solid.
+
+    BRepGProp integrates every face occurrence about the mean of the shape's
+    vertex occurrences, and its volume is the running sum of those face
+    integrals, so the design's volume is a part's only when both explore the
+    same occurrences: a solid, or a compound whose only face occurrences are
+    one occurrence of one solid, which its explorer descends into as the
+    solid's own does. Integrals about another mean differ in rounding, so a
+    design of several parts is integrated again. CadQuery measures a
+    compound by its first non-compound leaf, which must be that solid.
+    """
+    if len(solids) != 1 or _face_occurrences(shape) != len(surfaces[0][2]):
+        return shape.Volume()
+    leaf = shape
+    while leaf.ShapeType() == "Compound":
+        leaf = next(iter(leaf))
+    return properties[0]["volume"] if leaf.ShapeType() == "Solid" else shape.Volume()
 
 
 def _wire_length(wire):

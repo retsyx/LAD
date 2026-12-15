@@ -71,6 +71,21 @@ class PreviewValidatedStatsTests(unittest.TestCase):
         self.assertNotEqual(preview["area"], sum(part["area"] for part in preview["topology"]["parts"]),
                             "Unique selectable part totals cannot replace native whole-shape measures.")
 
+    def test_a_single_part_design_reuses_its_part_volume(self):
+        solid = cq.Workplane("XY").box(8, 6, 4).edges().fillet(0.6).val()
+        located = solid.located(cq.Location((3, -2, 5), (1, 1, 0), 29))
+        nested = cq.Compound.makeCompound([
+            cq.Compound.makeCompound([located]).located(cq.Location((-4, 7, 1), (0, 1, 1), 41))])
+        several = cq.Compound.makeCompound([solid, located])
+        for shape, integrals in ((solid, 0), (located, 0), (nested, 0), (several, 1)):
+            expected = shape.Volume()
+            stats = {}
+            with patch.object(cq.Shape, "Volume", autospec=True, side_effect=cq.Shape.Volume) as measured:
+                worker.validate_shape(shape, preview_stats=stats)
+            self.assertEqual(stats["volume"], expected, "The design volume must be the native integral bit for bit.")
+            self.assertEqual(measured.call_count, integrals,
+                             "Only a design of several parts integrates its volume again.")
+
     def test_each_face_is_integrated_once_with_native_results(self):
         rotated = cq.Workplane("XY").rect(5, 3).circle(.8).extrude(2).val()
         for shape in (self.fresh_shape(), rotated,
