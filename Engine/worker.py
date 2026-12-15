@@ -2593,7 +2593,7 @@ class _PreviewFace:
                            count=polygon.NbNodes()) - 1
 
 
-def _preview_read_triangulations(triangulations):
+def _preview_read_triangulations(triangulations, counts=None):
     """The nodes, UV nodes, triangles and stored normals of triangulations, as arrays.
 
     Reading them through Python costs native calls per node and triangle.
@@ -2603,6 +2603,8 @@ def _preview_read_triangulations(triangulations):
     of only a triangulation carries no other geometry. Returns (nodes, uv,
     triangles, normals) per triangulation, with None for absent UV nodes or
     normals; raises ValueError if the layout is not the expected one.
+    `counts` holds each triangulation's node and triangle counts and whether
+    it has UV nodes, where already read.
     """
     import io
     import struct
@@ -2625,12 +2627,14 @@ def _preview_read_triangulations(triangulations):
     header = f"Triangulations {len(triangulations)}\n".encode()
     if not data.startswith(header):
         raise ValueError("unexpected triangulation header")
+    if counts is None:
+        counts = [(poly.NbNodes(), poly.NbTriangles(), poly.HasUVNodes()) for poly in triangulations]
     position, result = len(header), []
-    for poly in triangulations:
+    for expected in counts:
         # Node and triangle counts, whether UV nodes and normals follow, and
         # the deflection, little-endian.
         node_count, cell_count, has_uv, has_normals = struct.unpack_from("<iiBB", data, position)
-        if (node_count, cell_count, has_uv) != (poly.NbNodes(), poly.NbTriangles(), poly.HasUVNodes()):
+        if (node_count, cell_count, has_uv) != expected:
             raise ValueError("unexpected triangulation record")
         position += 18
         nodes = np.frombuffer(data, "<f8", 3 * node_count, position).reshape(-1, 3)
@@ -3020,34 +3024,38 @@ def _preview_accept_faces(entries, accepted, instances=None):
     instances = {} if instances is None else instances
     read, fresh, computed, trims = [], {}, set(), _PreviewTrims()
     # Faces of one solid share its location; equal locations have equal
-    # transformations.
-    placements = {}
+    # transformations; faces at equal locations share one location object.
+    placements, counts = {}, {}
     triangulation, reversed_face = BRep_Tool.Triangulation_s, TopAbs_Orientation.TopAbs_REVERSED
+    location = TopLoc_Location()
     for key, face, edges in entries:
-        location = TopLoc_Location()
         poly = triangulation(face, location)
-        count = 0 if poly is None else poly.NbTriangles()
-        if not count:
+        cell_count = 0 if poly is None else poly.NbTriangles()
+        if not cell_count:
             break
-        node_total, cell_total = node_total + poly.NbNodes(), cell_total + count
+        node_count = poly.NbNodes()
+        node_total, cell_total = node_total + node_count, cell_total + cell_count
         if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
         code = location.HashCode()
         if code in placements and placements[code][0].IsEqual(location):
-            placement = placements[code][1]
+            face_location, placement = placements[code]
         else:
-            placement = _PreviewPlacement(location)
+            face_location, placement = location, _PreviewPlacement(location)
             placements[code] = location, placement
+            location = TopLoc_Location()
         shared = fresh[poly] if poly in fresh else instances.get(poly)
         if shared is None or not shared.face.IsPartner(face):
             if poly in fresh:
                 break  # Another face's triangulation; this face's normals would replace its.
             shared = fresh[poly] = _PreviewTriangulation(face)
+            has_uv = poly.HasUVNodes()
+            counts[poly] = node_count, cell_count, has_uv
             # Compute the normals as `_preview_face_normals` does, once for
             # every instance. They are written with the triangulation, read
             # before any other face's normals can replace them.
             poly.RemoveNormals()
-            if poly.HasUVNodes():
+            if has_uv:
                 try:
                     BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
                     computed.add(poly)
@@ -3060,16 +3068,16 @@ def _preview_accept_faces(entries, accepted, instances=None):
             if reverse in shared.polygons:
                 trims.add(shared.polygons[reverse], len(read))
             else:
-                trims.read(face, edges, poly, location, len(read))
+                trims.read(face, edges, poly, face_location, len(read))
                 shared.polygons[reverse] = trims.since(mark)
         except Exception:
             trims.truncate(mark)
             break
-        read.append((key, face, edges, poly, location, placement, reverse, shared, mark))
+        read.append((key, face, edges, poly, face_location, placement, reverse, shared, mark))
     if not read:
         return {}
     try:
-        arrays = _preview_read_triangulations(list(fresh)) if fresh else []
+        arrays = _preview_read_triangulations(list(fresh), list(map(counts.get, fresh))) if fresh else []
     except Exception:
         return {}
     # Convert every new triangulation's triangles and normals at once.
@@ -3093,33 +3101,48 @@ def _preview_accept_faces(entries, accepted, instances=None):
                 shared.normals = unit[start:end]
     instances.update(fresh)
     _preview_place_linear([(shared, placement) for *_, placement, _, shared, _ in read if placement.kind == "linear"])
-    points, normals = [], []
+    # Every face's points are its triangulation's nodes, or a linear
+    # placement's product, plus its placement's offset, as `points` gives
+    # them, added at once; negative zeros leave unmoved points unchanged.
+    unmoved = np.full(3, -0.0)
+    bases, moves, normals = [], [], []
     for position, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
+        kind = placement.kind
         try:
-            face_points = shared.points(poly, placement)
-            face_normals = _preview_face_normals(face, poly, location, shared, placement, reverse)
+            if kind == "native":
+                base, move = shared.points(poly, placement), unmoved
+            else:
+                base = shared.products[placement.key] if kind == "linear" else shared.nodes
+                move = unmoved if kind == "identity" else placement.offset
+            face_normals = shared.turned.get((placement.key, reverse))
+            if face_normals is None:
+                face_normals = _preview_face_normals(face, poly, location, shared, placement, reverse)
         except Exception:
             del read[position:]
             trims.truncate(mark)
             break
-        points.append(face_points)
+        bases.append(base)
+        moves.append(move)
         normals.append(face_normals)
     if not read:
         return {}
     triangles = [shared.triangles(reverse) for *_, reverse, shared, _ in read]
-    sizes = np.fromiter(map(len, points), dtype=np.int64, count=len(points))
+    sizes = np.fromiter(map(len, bases), dtype=np.int64, count=len(bases))
     cell_counts = np.fromiter(map(len, triangles), dtype=np.int64, count=len(triangles))
     offsets = np.concatenate(([0], np.cumsum(sizes)))
-    xyz, exact = np.concatenate(points), np.concatenate(normals)
+    xyz = np.concatenate(bases) + np.repeat(np.array(moves), sizes, axis=0)
+    exact = np.concatenate(normals)
     cells = np.concatenate(triangles) + np.repeat(offsets[:-1], cell_counts)[:, None]
+    ends = offsets.tolist()
+    points = [xyz[start:end] for start, end in zip(ends, ends[1:])]
     # Retriangulation leaves a face unchanged without inward cells.
-    edges = _preview_cell_edges(xyz, cells)
-    dots, lengths = _preview_cell_orientation(xyz, exact, cells, edges)
+    cell_edges = _preview_cell_edges(xyz, cells)
+    dots, lengths = _preview_cell_orientation(xyz, exact, cells, cell_edges)
     inward = np.zeros(len(read), dtype=bool)
     inward[np.repeat(np.arange(len(read)), cell_counts)[(lengths > 1e-12) & (dots < -1e-8 / 3)]] = True
     # A single native triangle needs no boundary graph.
     trivial = (sizes == 3) & (cell_counts == 1)
-    defective = _preview_coverage_defects(xyz, cells, offsets, *trims.pairs(offsets), edges)
+    defective = _preview_coverage_defects(xyz, cells, offsets, *trims.pairs(offsets), cell_edges)
     healthy = (~inward & (trivial | ~defective)).tolist()
     # Each edge's own polygon, as node indices of its face.
     trim_nodes = np.asarray(trims.nodes, dtype=np.int64) - 1
