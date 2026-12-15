@@ -4623,7 +4623,11 @@ def _preview_split_cells(cells, pairs, first):
 
 
 def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, projected_parameters=None, project=None):
-    """Retry folded children at physical midpoints and keep independent splits."""
+    """Retry folded children at physical midpoints and keep independent splits.
+
+    Returns the nodes, normals and UVs with the splits' new nodes appended,
+    the unsplit cells followed by the children, and which cells were kept.
+    """
     import numpy as np
     projected_parameters = dict(projected_parameters or {})
     for attempt in range(3):
@@ -4649,7 +4653,7 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, sign, proj
         if not np.any(invalid):
             keep = np.ones(len(cells), dtype=bool)
             keep[affected] = False
-            return candidate_xyz, candidate_normals, candidate_uv, np.concatenate((cells[keep], children))
+            return candidate_xyz, candidate_normals, candidate_uv, np.concatenate((cells[keep], children)), keep
 
         if attempt == 2:
             break
@@ -4764,7 +4768,9 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
                         projections[key] = sample, dot, result
         return projections.get(key)
 
-    for _ in range(MAX_PREVIEW_SHADING_PASSES):
+    def measure(cells):
+        """Per cell: squared side lengths, the longest, whether its size and
+        shape merit sampling, and its sides' sorted node pairs and codes."""
         corners = xyz[cells]
         sides = corners[:, [1, 2, 0]] - corners
         side_squared = np.einsum("nsi,nsi->ns", sides, sides)
@@ -4774,14 +4780,38 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         # Skip kernel-sized slivers and cells whose chords are already small
         # compared to the preview's positional tolerance.
         suitable = (longest >= tolerance ** 2) & (area_squared > longest * GEOMETRY_TOLERANCE_MM ** 2)
-        if uv is None:
-            if not suitable.any():
-                break  # Without a cell to sample, the parameters are not needed.
-            uv = chunk.uv if chunk.uv is not None else np.asarray(
-                [poly.UVNode(i).Coord() for i in range(1, len(xyz) + 1)])
+        following = cells[:, [1, 2, 0]]
+        edge_keys = np.stack((np.minimum(cells, following), np.maximum(cells, following)), axis=-1)
+        return [side_squared, longest, suitable, edge_keys, edge_keys[..., 0] * base + edge_keys[..., 1]]
+
+    def wound(cells):
+        """Whether each cell winds with the face in parameter space."""
         parameters = uv[cells]
         first, second = parameters[:, 1] - parameters[:, 0], parameters[:, 2] - parameters[:, 0]
-        suitable &= sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
+        return sign * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
+
+    # Per-cell values, which depend only on each cell's own nodes. A pass
+    # keeps every cell it does not split, so later passes measure only the
+    # children, and sample and score only candidates not scored before: the
+    # samples a cell requests are all known once it is scored, unless the
+    # budget ran out, which ends refinement. Each cell's values are computed
+    # alone, so they do not depend on the other cells measured with it.
+    measured = measure(cells)
+    if not measured[2].any():
+        return chunk, 0, 0  # Without a cell to sample, the parameters are not needed.
+    uv = chunk.uv if chunk.uv is not None else np.asarray([poly.UVNode(i).Coord() for i in range(1, len(xyz) + 1)])
+    measured[2] &= wound(cells)
+    samples, scores, scored = np.empty((len(cells), 4, 6)), np.empty((len(cells), 4)), np.zeros(len(cells), dtype=bool)
+    for _ in range(MAX_PREVIEW_SHADING_PASSES):
+        if len(measured[0]) < len(cells):
+            # Measure the children the last pass appended.
+            added = measure(cells[len(measured[0]):])
+            added[2] &= wound(cells[len(measured[0]):])
+            measured = [np.concatenate((kept, new)) for kept, new in zip(measured, added)]
+            samples = np.concatenate((samples, np.empty((len(added[0]), 4, 6))))
+            scores = np.concatenate((scores, np.empty((len(added[0]), 4))))
+            scored = np.concatenate((scored, np.zeros(len(added[0]), dtype=bool)))
+        side_squared, longest, suitable, edge_keys, edge_codes = measured
         candidates = np.flatnonzero(suitable)
         if not len(candidates):
             break
@@ -4793,19 +4823,22 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
             priority = np.concatenate((np.flatnonzero(lengths < last), np.flatnonzero(lengths == last)))
             priority = priority[:candidate_limit]
             candidates = candidates[priority[np.argsort(lengths[priority], kind="stable")]]
-        following = cells[:, [1, 2, 0]]
-        edge_keys = np.stack((np.minimum(cells, following), np.maximum(cells, following)), axis=-1)
-        edge_codes = edge_keys[..., 0] * base + edge_keys[..., 1]
-        # Request each candidate's sorted cell, then its three edges. Midpoints
-        # add the sorted nodes' UVs in order and divide once, as NumPy's mean does.
-        nodes, pairs = np.sort(cells[candidates], axis=1), edge_keys[candidates]
-        codes = np.column_stack((((nodes[:, 0] + 1) * base + nodes[:, 1]) * base + nodes[:, 2],
-                                 edge_codes[candidates]))
-        midpoints = np.concatenate(
-            (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
-             (uv[pairs[..., 0]] + uv[pairs[..., 1]]) / 2), axis=1)
-        sampled = probe(codes.ravel(), midpoints.reshape(-1, 2)).reshape(len(candidates), 4, 6)
-        dots = _preview_shading_dots(corners[candidates], exact[cells[candidates]], sampled)
+        fresh = candidates[~scored[candidates]]
+        if len(fresh):
+            # Request each candidate's sorted cell, then its three edges.
+            # Midpoints add the sorted nodes' UVs in order and divide once, as
+            # NumPy's mean does. Scored cells request only known samples, so
+            # the unknown ones keep their order of first request.
+            nodes, pairs = np.sort(cells[fresh], axis=1), edge_keys[fresh]
+            codes = np.column_stack((((nodes[:, 0] + 1) * base + nodes[:, 1]) * base + nodes[:, 2],
+                                     edge_codes[fresh]))
+            midpoints = np.concatenate(
+                (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
+                 (uv[pairs[..., 0]] + uv[pairs[..., 1]]) / 2), axis=1)
+            samples[fresh] = probe(codes.ravel(), midpoints.reshape(-1, 2)).reshape(len(fresh), 4, 6)
+            scores[fresh] = _preview_shading_dots(xyz[cells[fresh]], exact[cells[fresh]], samples[fresh])
+            scored[fresh] = True
+        sampled, dots = samples[candidates], scores[candidates]
         worst = dots.min(axis=1)
         failing = np.flatnonzero(worst < PREVIEW_SHADING_NORMAL_DOT)
         if not len(failing):
@@ -4879,11 +4912,13 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         refined = _preview_shading_split(xyz, exact, uv, cells, selected, owners, sign, projected_parameters, project)
         if refined is None:
             break
-        new_xyz, exact, uv, cells = refined
+        new_xyz, exact, uv, cells, kept = refined
         nodes_left -= len(new_xyz) - len(xyz)
         xyz = new_xyz
         if not nodes_left or len(sample_codes) == samples_left:
             break
+        measured = [values[kept] for values in measured]
+        samples, scores, scored = samples[kept], scores[kept], scored[kept]
     if len(xyz) != len(chunk.points):
         chunk = _PreviewFace(face, edges, poly, location, xyz, exact, cells, uv, chunk.polygons)
     return chunk, len(sample_codes), len(projections)

@@ -142,7 +142,9 @@ class PreviewShadingTests(unittest.TestCase):
         proposed = {(0, 1): (1, 0.02, 0, 0, 0, 1), (4, 5): (6, 0, 0, 0, 0, 1)}
         result = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, sign=1)
         self.assertIsNotNone(result)
-        positions, directions, parameters, triangles = result
+        positions, directions, parameters, triangles, kept = result
+        self.assertEqual(kept.tolist(), [True, True, False, False])
+        np.testing.assert_array_equal(triangles[:2], cells[kept])
         np.testing.assert_array_equal(positions, np.vstack((xyz, (6, 0, 0))))
         np.testing.assert_array_equal(directions, np.vstack((normals, (0, 0, 1))))
         np.testing.assert_array_equal(parameters, np.vstack((uv, (6, 0))))
@@ -166,7 +168,8 @@ class PreviewShadingTests(unittest.TestCase):
         result = worker._preview_shading_split(xyz, normals, uv, cells, proposed, owners, sign=1, project=project)
         project.assert_called_once_with((0, 1), [0, 1])
         self.assertIsNotNone(result)
-        positions, directions, parameters, triangles = result
+        positions, directions, parameters, triangles, kept = result
+        self.assertEqual(kept.tolist(), [False, False])
         np.testing.assert_array_equal(positions, np.vstack((xyz, projected_xyz)))
         np.testing.assert_array_equal(directions, np.vstack((normals, (0, 0, 1))))
         np.testing.assert_array_equal(parameters, np.vstack((uv, projected_uv)))
