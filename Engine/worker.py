@@ -1054,9 +1054,133 @@ def exact_bounds(shape):
     return list(box.Get())
 
 
+def _face_reach(surface, location):
+    """A box holding the box BRepBndLib.AddOptimal gives any native face of
+    this surface and location, when the surface alone decides it, or None.
+
+    AddOptimal bounds a face of a torus, a sphere, or a B-spline or Bezier
+    surface without a linear direction from points of its surface within
+    the face's UV bounds: those BndLib_AddSurface.AddGenSurf samples and
+    optimizes, enlarging their box by Precision::Confusion, or a sphere
+    patch's extreme points and boundary arcs. It then only shrinks that box
+    toward the face's edges. Each such point lies in the whole surface's
+    box, or, as a convex combination of a spline's poles, in theirs. The
+    margin exceeds that enlargement and evaluation rounding many times over.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BndLib import BndLib_AddSurface
+    from OCP.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_RectangularTrimmedSurface,
+                          Geom_SphericalSurface, Geom_ToroidalSurface)
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    while isinstance(surface, Geom_RectangularTrimmedSurface):
+        surface = surface.BasisSurface()
+    if isinstance(surface, Geom_ToroidalSurface):
+        torus = surface.Torus().Transformed(location.Transformation())
+        major, minor = abs(torus.MajorRadius()), abs(torus.MinorRadius())
+        center = torus.Location().Coord()
+        # A circle of radius R about a unit axis a reaches R·sqrt(1 - a_k²) along axis k.
+        reach = [major * math.sqrt(max(0.0, 1.0 - axis * axis)) + minor for axis in torus.Axis().Direction().Coord()]
+        values = [c - r for c, r in zip(center, reach)] + [c + r for c, r in zip(center, reach)]
+    elif isinstance(surface, Geom_SphericalSurface):
+        sphere = surface.Sphere().Transformed(location.Transformation())
+        center, radius = sphere.Location().Coord(), abs(sphere.Radius())
+        values = [c - radius for c in center] + [c + radius for c in center]
+    elif isinstance(surface, (Geom_BSplineSurface, Geom_BezierSurface)):
+        # AddOptimal bounds a face of a surface linear in one direction by its edges.
+        if isinstance(surface, Geom_BSplineSurface):
+            linear = ((surface.UDegree() == 1 and surface.NbUKnots() == 2)
+                      or (surface.VDegree() == 1 and surface.NbVKnots() == 2))
+        else:
+            linear = surface.UDegree() == 1 or surface.VDegree() == 1
+        if linear:
+            return None
+        # Over the surface's own bounds, BndLib bounds a spline by all its poles.
+        poles = Bnd_Box()
+        BndLib_AddSurface.Add_s(GeomAdaptor_Surface(surface), 0.0, poles)
+        values = list(poles.Transformed(location.Transformation()).Get())
+    else:
+        return None
+    margin = 1e-6 * (1.0 + max(map(abs, values)))
+    return [value - margin for value in values[:3]] + [value + margin for value in values[3:]]
+
+
+def _solid_bounds(solid):
+    """exact_bounds(solid) bit for bit, without bounding faces that cannot
+    extend it.
+
+    AddOptimal updates a solid's box with each face's own box in explorer
+    order, then with any edges outside faces and vertices outside edges.
+    Each coordinate is the faces' extreme value; an equal value keeps the
+    earlier face's, which matters only for the sign of a zero. Faces without
+    a `_face_reach` are bounded together as one compound in their explorer
+    order. Each other face, those reaching farthest out first, is bounded
+    only if its reach is not strictly inside the box so far: a reach inside
+    holds the face's box, which then cannot extend the solid's. Combining
+    boxes out of explorer order is exact unless zeros of opposite signs tie
+    or a value is not a number; such a solid is bounded whole.
+    """
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_RectangularTrimmedSurface,
+                          Geom_SphericalSurface, Geom_ToroidalSurface)
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS, TopoDS_Compound
+    # The surfaces `_face_reach` may bound, for a cheap test of every face.
+    reachable = (Geom_ToroidalSurface, Geom_SphericalSurface, Geom_BSplineSurface, Geom_BezierSurface,
+                 Geom_RectangularTrimmedSurface)
+    faces = []
+    explorer = TopExp_Explorer(solid.wrapped, TopAbs_FACE)
+    while explorer.More():
+        face = TopoDS.Face_s(explorer.Current())
+        location = TopLoc_Location()
+        surface = BRep_Tool.Surface_s(face, location)
+        faces.append((face, _face_reach(surface, location) if isinstance(surface, reachable) else None))
+        explorer.Next()
+    reached = [(face, reach) for face, reach in faces if reach is not None]
+    if (not reached or TopExp_Explorer(solid.wrapped, TopAbs_EDGE, TopAbs_FACE).More()
+            or TopExp_Explorer(solid.wrapped, TopAbs_VERTEX, TopAbs_EDGE).More()):
+        return exact_bounds(solid)
+    # Adding a face to a compound freezes its shape, as its shell already has.
+    builder, others = BRep_Builder(), TopoDS_Compound()
+    builder.MakeCompound(others)
+    for face, reach in faces:
+        if reach is None:
+            builder.Add(others, face)
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(others, box, False, False)
+    bounds = None if box.IsVoid() else list(box.Get())
+    if bounds is not None:
+        reached.sort(key=lambda item: max(max(bounds[axis] - item[1][axis] for axis in range(3)),
+                                          max(item[1][axis] - bounds[axis] for axis in range(3, 6))), reverse=True)
+    for face, reach in reached:
+        if (bounds is not None and all(reach[axis] > bounds[axis] for axis in range(3))
+                and all(reach[axis] < bounds[axis] for axis in range(3, 6))):
+            continue
+        box = Bnd_Box()
+        BRepBndLib.AddOptimal_s(face, box, False, False)
+        if box.IsVoid():
+            continue
+        values = box.Get()
+        if bounds is None:
+            bounds = list(values)
+            continue
+        for axis, value in enumerate(values):
+            if value != value or (value == bounds[axis] == 0
+                                  and math.copysign(1.0, value) != math.copysign(1.0, bounds[axis])):
+                return exact_bounds(solid)
+            if value < bounds[axis] if axis < 3 else value > bounds[axis]:
+                bounds[axis] = value
+    if bounds is None or any(value != value for value in bounds):
+        return exact_bounds(solid)
+    return bounds
+
+
 def _preview_bounds(solids):
     """Measure each solid once and reuse the union for whole-design bounds."""
-    solid_bounds = [exact_bounds(solid) for solid in solids]
+    solid_bounds = [_solid_bounds(solid) for solid in solids]
     bounds = [min(item[axis] for item in solid_bounds) for axis in range(3)] + [
         max(item[axis] for item in solid_bounds) for axis in range(3, 6)]
     return solid_bounds, bounds

@@ -107,8 +107,8 @@ class PreviewValidatedStatsTests(unittest.TestCase):
     def test_exact_bounds_are_computed_once_per_part_across_validation_and_display(self):
         shape = self.fresh_shape()
         stats = {}
-        original = worker.exact_bounds
-        with patch.object(worker, "exact_bounds", wraps=original) as measured:
+        original = worker._solid_bounds
+        with patch.object(worker, "_solid_bounds", wraps=original) as measured:
             worker.validate_shape(shape, preview_stats=stats)
             preview = worker.make_preview(shape, preview_stats=stats)
         self.assertEqual(measured.call_count, preview["solids"],
