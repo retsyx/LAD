@@ -2382,9 +2382,10 @@ def _preview_unit_normals(stored):
     rounded. A zero vector has no direction and gives NaN.
     """
     import numpy as np
-    x, y, z = stored.astype(float).T
+    vectors = stored.astype(float)
+    x, y, z = vectors.T
     with np.errstate(invalid="ignore", divide="ignore"):
-        return np.stack((x, y, z), axis=1) / np.sqrt(x * x + y * y + z * z)[:, None]
+        return vectors / np.sqrt(x * x + y * y + z * z)[:, None]
 
 
 @cache
@@ -2590,7 +2591,8 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs):
         """Which distinct facet edges the native segments `pairs` match, and
         the keys of segments that match none."""
         left, right = keys[pairs[:, 0]], keys[pairs[:, 1]]
-        pair_keys = (np.minimum(left, right) * total + np.maximum(left, right))[left != right]
+        # Sorted keys search faster, and only which keys match matters.
+        pair_keys = np.sort((np.minimum(left, right) * total + np.maximum(left, right))[left != right])
         positions = np.searchsorted(unique, pair_keys)
         found = positions < len(unique)
         found[found] = unique[positions[found]] == pair_keys[found]
@@ -3359,6 +3361,11 @@ def _refine_preview_shading_face(chunk, tolerance, samples_left, nodes_left, pro
         values = np.fromiter(chain.from_iterable(values), dtype=float, count=7 * len(values)).reshape(-1, 7)
         length = values[:, 6:]
         defined = ((length > 1e-12) & np.isfinite(length))[:, 0]
+        if defined.all():
+            result = np.empty((len(values), 6))
+            result[:, :3] = values[:, :3]
+            result[:, 3:] = values[:, 3:6] / length
+            return result
         result = np.full((len(values), 6), math.nan)
         result[defined, :3] = values[defined, :3]
         result[defined, 3:] = values[defined, 3:6] / length[defined]
