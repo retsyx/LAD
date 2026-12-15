@@ -5121,6 +5121,8 @@ def make_preview(shape, preview_stats=None):
                             else _preview_bounds(solids))
     diagonal = math.sqrt(sum((bounds[axis + 3] - bounds[axis]) ** 2 for axis in range(3)))
     tolerance = max(0.005, min(0.25, diagonal / 1000))
+    if prepared is not None and prepared["faces"] >= PREVIEW_JSON_PARALLEL_FACES:
+        _preview_json_pool()  # Start the interpreters that will encode the topology while meshing.
     mesh = _preview_mesh(shape, solids, tolerance)
     _refine_preview_shading(mesh, tolerance)
     describe_face, describe_edge, _, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
@@ -5364,6 +5366,73 @@ PREVIEW_SECTIONS = (
 )
 
 
+# A topology of at least this many faces is encoded in parallel by
+# `_preview_json_pool`, which make_preview starts for it in advance.
+PREVIEW_JSON_PARALLEL_FACES = 1000
+PREVIEW_JSON_WORKERS = max(1, min(8, os.cpu_count() or 1))
+
+
+def _preview_json_items(blob):
+    """The JSON of a marshalled list's items, as a preview result writes
+    them, without the list's brackets.
+
+    It runs in a `_preview_json_pool` subinterpreter, which recreates the
+    function from its code, so it imports what it uses and reads no globals.
+    """
+    import json
+    import marshal
+    return json.dumps(marshal.loads(blob), separators=(",", ":"), allow_nan=False, check_circular=False)[1:-1]
+
+
+@cache
+def _preview_json_pool():
+    """Subinterpreters, each with its own GIL, that encode a large preview's
+    topology lists in parallel. Every worker starts its interpreter at once,
+    on its own thread, and keeps it for the process."""
+    import marshal
+    from concurrent.futures import InterpreterPoolExecutor
+    pool = InterpreterPoolExecutor(max_workers=PREVIEW_JSON_WORKERS)
+    for _ in range(PREVIEW_JSON_WORKERS):
+        pool.submit(_preview_json_items, marshal.dumps([]))
+    return pool
+
+
+def _preview_json(result):
+    """json.dumps of a preview result, with a large topology's lists encoded
+    in parallel chunks.
+
+    A dict's JSON joins its keys' and values' JSON, and a list's its items',
+    so the text is identical. Marshal keeps every float's bits. A result the
+    chunks cannot carry or encode is encoded whole again, raising as before.
+    """
+    import marshal
+    options = {"separators": (",", ":"), "allow_nan": False, "check_circular": False}
+    topology = result.get("topology")
+    if (not isinstance(topology, dict) or not isinstance(topology.get("faces"), list)
+            or len(topology["faces"]) < PREVIEW_JSON_PARALLEL_FACES
+            or any(type(key) is not str for key in chain(result, topology))):
+        return json.dumps(result, **options)
+    pool, chunks, pending = _preview_json_pool(), 2 * PREVIEW_JSON_WORKERS, {}
+    try:
+        for key, value in topology.items():
+            if type(value) is list and len(value) >= chunks:
+                size = -(-len(value) // chunks)
+                pending[key] = [pool.submit(_preview_json_items, marshal.dumps(value[start:start + size]))
+                                for start in range(0, len(value), size)]
+        # Encode everything else while the chunks are encoded.
+        texts = {key: json.dumps(value, **options) for key, value in result.items() if key != "topology"}
+        inner = {key: json.dumps(value, **options) for key, value in topology.items() if key not in pending}
+        for key, items in pending.items():
+            inner[key] = "[" + ",".join(item.result() for item in items) + "]"
+        texts["topology"] = "{" + ",".join(json.dumps(key) + ":" + inner[key] for key in topology) + "}"
+        return "{" + ",".join(json.dumps(key) + ":" + texts[key] for key in result) + "}"
+    except Exception:
+        for items in pending.values():
+            for item in items:
+                item.cancel()
+        return json.dumps(result, **options)
+
+
 def write_preview_result(preview, output):
     """Publish result.json, moving any display arrays into mesh.bin first.
 
@@ -5406,7 +5475,7 @@ def write_preview_result(preview, output):
         temporary.unlink()
     staged = output / "result.json.tmp"
     # The result has no reference cycles; skip the encoder's cycle tracking.
-    staged.write_text(json.dumps(result, separators=(",", ":"), allow_nan=False, check_circular=False))
+    staged.write_text(_preview_json(result))
     staged.replace(output / "result.json")
 
 
