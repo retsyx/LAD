@@ -1296,7 +1296,7 @@ def _preview_face_points(poly, location):
     return xyz
 
 
-def _preview_face_normals(face, poly, location, triangulation=None, placement=None):
+def _preview_face_normals(face, poly, location, triangulation=None, placement=None, reverse=None):
     """Return outward lighting normals from the exact face, not mesh facets.
 
     OpenCascade computes these in C++ from the triangulation's UV nodes and
@@ -1305,17 +1305,18 @@ def _preview_face_normals(face, poly, location, triangulation=None, placement=No
     face boundaries so a sharp edge never averages its two surface normals.
     A `_PreviewTriangulation` holding the normals computed for this native
     face or a located instance of it spares computing them again; `placement`
-    is the location's `_preview_placement`.
+    is the location's `_preview_placement` and `reverse` whether the face is
+    reversed.
     """
+    if triangulation is not None:
+        normals = triangulation.unit_normals(*placement, reverse)
+        if normals is not None:
+            return normals
     import numpy as np
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.gp import gp_Dir, gp_TrsfForm
     reverse = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-    if triangulation is not None:
-        normals = triangulation.unit_normals(*placement)
-        if normals is not None:
-            return -normals if reverse else normals
     transform = location.Transformation()
     # gp_Dir.Transformed leaves directions unchanged for these placements.
     plain = transform.Form() in (gp_TrsfForm.gp_Identity, gp_TrsfForm.gp_Translation)
@@ -2413,9 +2414,10 @@ class _PreviewTriangulation:
     `cells` holds its 0-based triangles by whether the face is reversed.
     `normals` holds its finite unit normals as computed for `face`, if
     computed, and `directions` their native gp_Dir, if read for a placement
-    that transforms them. `products` and `turned` hold, by linear placement
-    key, the nodes without offset and the normals such placements give.
-    Instances share these arrays, so none is writable.
+    that transforms them. `products` holds the nodes without offset that
+    linear placements give, by key, and `turned` the normals by key, None
+    for identity and translated placements, and orientation. Instances share
+    these arrays, so none is writable.
     """
     __slots__ = ("face", "nodes", "uv", "cells", "normals", "directions", "native_nodes", "polygons",
                  "products", "turned")
@@ -2434,14 +2436,14 @@ class _PreviewTriangulation:
         offset of negative zeros, which leaves every sum exact; adding each
         placement's offset in NumPy then rounds as the native addition does.
         """
-        import numpy as np
-        from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
         if kind == "identity":
             return self.nodes
         if kind == "translation":
             return self.nodes + transform.TranslationPart().Coord()
         if key in self.products:
             return self.products[key] + transform.TranslationPart().Coord()
+        import numpy as np
+        from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
         if self.native_nodes is None:
             self.native_nodes = list(map(poly.Node, range(1, len(self.nodes) + 1)))
         if key is None:
@@ -2458,38 +2460,46 @@ class _PreviewTriangulation:
         product.flags.writeable = False
         return product + transform.TranslationPart().Coord()
 
-    def unit_normals(self, transform, kind, key):
-        """Unit normals for a `_preview_placement`, unoriented, or None where
-        `_preview_face_normals` computes them for the face itself.
+    def unit_normals(self, transform, kind, key, reverse):
+        """Unit normals for a `_preview_placement`, outward on a reversed
+        face, or None where `_preview_face_normals` computes them for the face.
 
         gp_Dir.Transformed leaves directions unchanged for identity and
         translated placements and transforms them by a linear placement's
-        matrix and scale factor alone, so each key's are transformed once.
+        matrix and scale factor alone, so each key's are transformed, and
+        each orientation's negated, once.
         """
-        import numpy as np
-        from OCP.gp import gp_Dir
         if self.normals is None:
             return None
-        if kind in ("identity", "translation"):
-            return self.normals
-        if self.directions is None:
+        plain = kind in ("identity", "translation")
+        if not plain and (key is None or self.directions is None):
             return None
-        if key in self.turned:
-            return self.turned[key]
-        normals = None
-        try:
-            directions = map(gp_Dir.Transformed, self.directions, repeat(transform))
-            normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
-                                  count=self.normals.size).reshape(-1, 3)
-        except Exception:
-            pass
-        if normals is not None:
-            if np.isfinite(normals).all():
+        oriented = (key, reverse)
+        if oriented in self.turned:
+            return self.turned[oriented]
+        if reverse:
+            normals = self.unit_normals(transform, kind, key, False)
+            if normals is not None:
+                normals = -normals
                 normals.flags.writeable = False
-            else:
-                normals = None
-        if key is not None:
-            self.turned[key] = normals
+        elif plain:
+            normals = self.normals
+        else:
+            import numpy as np
+            from OCP.gp import gp_Dir
+            normals = None
+            try:
+                directions = map(gp_Dir.Transformed, self.directions, repeat(transform))
+                normals = np.fromiter(chain.from_iterable(map(gp_Dir.Coord, directions)), dtype=float,
+                                      count=self.normals.size).reshape(-1, 3)
+            except Exception:
+                pass
+            if normals is not None:
+                if np.isfinite(normals).all():
+                    normals.flags.writeable = False
+                else:
+                    normals = None
+        self.turned[oriented] = normals
         return normals
 
     def triangles(self, reverse):
@@ -2601,6 +2611,9 @@ def _preview_accept_faces(entries, accepted, instances=None):
     # the face's own location.
     instances = {} if instances is None else instances
     read, fresh, computed, trims = [], {}, set(), _PreviewTrims()
+    # Faces of one solid share its location; equal locations have equal
+    # transformations.
+    placements = {}
     for key, face, edges in entries:
         location = TopLoc_Location()
         poly = BRep_Tool.Triangulation_s(face, location)
@@ -2609,7 +2622,12 @@ def _preview_accept_faces(entries, accepted, instances=None):
         node_total, cell_total = node_total + poly.NbNodes(), cell_total + poly.NbTriangles()
         if node_total > MAX_VERTICES or cell_total > MAX_TRIANGLES:
             break
-        placement = _preview_placement(location)
+        code = location.HashCode()
+        if code in placements and placements[code][0].IsEqual(location):
+            placement = placements[code][1]
+        else:
+            placement = _preview_placement(location)
+            placements[code] = location, placement
         shared = fresh[poly] if poly in fresh else instances.get(poly)
         if shared is None or not shared.face.IsPartner(face):
             if poly in fresh:
@@ -2671,7 +2689,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
     for position, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
         try:
             face_points = shared.points(poly, *placement)
-            face_normals = _preview_face_normals(face, poly, location, shared, placement)
+            face_normals = _preview_face_normals(face, poly, location, shared, placement, reverse)
         except Exception:
             del read[position:]
             trims.truncate(mark)

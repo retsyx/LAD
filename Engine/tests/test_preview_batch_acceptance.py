@@ -135,7 +135,7 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                              worker._preview_face_normals(face, read.poly, read.location).tobytes())
         for shared in instances.values():
             self.assertEqual(len(shared.products), 2, "Each rotation's product is computed once.")
-            self.assertEqual(len(shared.turned), 2)
+            self.assertEqual(len({key for key, _ in shared.turned}), 2)
 
     def test_linear_products_match_per_node_transforms_for_every_linear_form(self):
         rng = np.random.default_rng(11)
