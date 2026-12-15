@@ -1065,7 +1065,7 @@ def _topology_describers():
     names once per traversal spares an import of each name on every call.
     """
     from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE, geom_LUT_FACE
-    from OCP.BRep import BRep_Tool
+    from OCP.BRep import BRep_Builder, BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepGProp import BRepGProp, BRepGProp_Face
     from OCP.GCPnts import GCPnts_AbscissaPoint
@@ -1076,7 +1076,7 @@ def _topology_describers():
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_WIRE
     from OCP.TopExp import TopExp
     from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS, TopoDS_Vertex
+    from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Vertex
     from OCP.TopTools import TopTools_IndexedMapOfShape
     from OCP.gp import gp_Pnt, gp_Vec
 
@@ -1085,6 +1085,7 @@ def _topology_describers():
     edge_types = {kind.value: name for kind, name in geom_LUT_EDGE.items()}
     face_types = {kind.value: name for kind, name in geom_LUT_FACE.items()}
     other_surface = GeomAbs_SurfaceType.GeomAbs_OtherSurface.value
+    builder = BRep_Builder()
 
     def describe_edge(edge, solid_index, local_index, polyline, closed=None):
         """Describe a native edge with the values of CadQuery's Edge methods.
@@ -1160,9 +1161,15 @@ def _topology_describers():
         if item["type"] == "PLANE":
             # Face.normalAt() evaluates the exact normal at the middle of the UV
             # bounds. A plane's parametric derivatives are its constant axes, so
-            # the parameter origin gives the identical cross product unmeasured.
+            # the parameter origin gives the identical cross product. As
+            # BRepGProp_Face bounds its face's parameters, it evaluates a face
+            # of the same plane, placement and orientation without boundaries,
+            # bounded by the plane itself.
+            location, bare = TopLoc_Location(), TopoDS_Face()
+            builder.MakeFace(bare, BRep_Tool.Surface_s(face, location), location, 0.0)
+            bare.Orientation(face.Orientation())
             point, normal = gp_Pnt(), gp_Vec()
-            BRepGProp_Face(face).Normal(0.0, 0.0, point, normal)
+            BRepGProp_Face(bare).Normal(0.0, 0.0, point, normal)
             item["normal"] = list(normal.Normalized().Coord())
         elif item["type"] == "CYLINDER":
             cylinder = surface.Cylinder()
@@ -3503,6 +3510,7 @@ def make_preview(shape, preview_stats=None):
     from OCP.TopExp import TopExp
     from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
+    from OCP.gp import gp_Pnt
     prepared = None
     if preview_stats is not None:
         prepared = dict(preview_stats)
@@ -3543,17 +3551,19 @@ def make_preview(shape, preview_stats=None):
         # Native maps give `_shape_entities` order without CadQuery wrappers.
         vertex_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertex_map)
-        solid_vertices = [{"id": feature_id("vertex", solid_index, index - 1),
-                           "position": list(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertex_map.FindKey(index))).Coord())}
-                          for index in range(1, vertex_map.Extent() + 1)]
+        points = map(BRep_Tool.Pnt_s, map(TopoDS.Vertex_s, map(vertex_map.FindKey, range(1, vertex_map.Extent() + 1))))
+        solid_vertices = [{"id": feature_id("vertex", solid_index, index), "position": list(position)}
+                          for index, position in enumerate(map(gp_Pnt.Coord, points))]
         topology["vertices"].extend(solid_vertices)
         # Per map index of the solid's edges: whether it is a seam (None
-        # until a face lists it) and the number of the mesh polyline its
-        # first meshed face gave.
+        # until a face lists it), the number of the mesh polyline its first
+        # meshed face gave and the edge as the first face lists it. Faces
+        # list edges as the solid's map keeps them: both explore the solid's
+        # faces in order, composing orientations and locations alike.
         edge_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
-        seams, polylines = [None] * (edge_map.Extent() + 1), [None] * (edge_map.Extent() + 1)
-        solid_edges.append((edge_map, seams, polylines))
+        seams, polylines, listed = ([None] * (edge_map.Extent() + 1) for _ in range(3))
+        solid_edges.append((edge_map, seams, polylines, listed))
         seam_candidates, find_index = [], edge_map.FindIndex
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
@@ -3583,6 +3593,7 @@ def make_preview(shape, preview_stats=None):
                 seam = seams[index]
                 if seam is None:
                     seam = seams[index] = closed(edge, face)
+                    listed[index] = edge
                     if seam:
                         seam_candidates.append(index)
                 elif seam:
@@ -3614,24 +3625,25 @@ def make_preview(shape, preview_stats=None):
     # Read every mesh polyline's points in one pass, in the order the edges
     # below list them: as rows for the topology and as display segments.
     vertices = np.concatenate(face_points)
-    listed = [number for _, _, polylines in solid_edges for number in polylines if number is not None]
+    numbers = [number for _, _, polylines, _ in solid_edges for number in polylines if number is not None]
     sizes = np.fromiter(map(len, polygon_nodes), dtype=np.int64, count=len(polygon_nodes))
     meshed = np.empty((0, 3))
-    if listed:
-        meshed = vertices[np.concatenate([polygon_nodes[number] for number in listed])
-                          + np.repeat(np.asarray(polygon_offsets)[listed], sizes[listed])]
+    if numbers:
+        meshed = vertices[np.concatenate([polygon_nodes[number] for number in numbers])
+                          + np.repeat(np.asarray(polygon_offsets)[numbers], sizes[numbers])]
     rows, sizes = meshed.tolist(), sizes.tolist()
     # Display polylines are runs of mesh rows between sampled ones.
     lines, line_lengths, line_solids, line_features, segment_total = [], [], [], [], 0
     run = cursor = 0
-    for solid_index, (edge_map, seams, polylines) in enumerate(solid_edges):
+    for solid_index, (edge_map, seams, polylines, listed) in enumerate(solid_edges):
         local_index = 0
         for index in range(1, edge_map.Extent() + 1):
-            # Faces list no degenerate edges; skip those `_shape_entities` skips.
-            edge = TopoDS.Edge_s(edge_map.FindKey(index))
-            seam = seams[index]
-            if seam is None and BRep_Tool.Degenerated_s(edge):
-                continue
+            seam, edge = seams[index], listed[index]
+            if edge is None:
+                # Faces list no degenerate edges; skip those `_shape_entities` skips.
+                edge = TopoDS.Edge_s(edge_map.FindKey(index))
+                if BRep_Tool.Degenerated_s(edge):
+                    continue
             # Keep shared edges per owner so hiding a part removes all its
             # boundaries without also hiding a visible neighboring body.
             # Seams keep their topology identity with no display polyline.
