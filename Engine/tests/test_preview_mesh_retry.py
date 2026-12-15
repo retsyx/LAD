@@ -62,7 +62,8 @@ class PreviewMeshRetryTests(unittest.TestCase):
     def preview_failing(self, shape, fails):
         """Turn native meshes inward where `fails(face, number)` holds for the
         face's `number`th meshing pass (from 1); record meshing as (solids,
-        faces, algorithm, angle, deflection) and each face's candidate reads."""
+        faces, algorithm, angle, deflection) and each face's candidate reads.
+        The first pass and patches mesh compounds of faces, without solids."""
         read = worker._preview_face_normals
         audited, meshed = Counter(), []
 
@@ -100,7 +101,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x > 5)
         self.assertEqual(len(meshed), 2)
         (first_solids, first_algorithm, first_angle, deflection, _), retry = meshed
-        self.assertEqual((first_solids, first_algorithm, first_angle), (2, FIRST, 0.15))
+        self.assertEqual((first_solids, first_algorithm, first_angle), (0, FIRST, 0.15))
         self.assertEqual(retry[:4], (1, DELABELLA, 0.16, deflection),
                          "Only the failed solid is remeshed, first at the same angle and deflection.")
         box = [key for key in audited if key[0] < 5]
@@ -113,7 +114,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         shape = cq.Compound.makeCompound([cq.Solid.makeBox(2, 3, 4),
                                           cq.Solid.makeCylinder(2, 5, cq.Vector(10, 0, 0))])
         preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x > 5, passes=2)
-        self.assertEqual([attempt[:3] for attempt in meshed], [(2, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.07)],
+        self.assertEqual([attempt[:3] for attempt in meshed], [(0, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.07)],
                          "Watson at the first angle would mesh the cylinder exactly as it failed.")
         reads = {key[2]: count for key, count in audited.items() if key[0] > 5}
         self.assertEqual((reads[0], reads[5]), (2, 2), "The second candidate fails on the side before the caps are read.")
@@ -124,7 +125,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         shape = cq.Compound.makeCompound([trimmed_sphere(), cq.Solid.makeCylinder(2, 5, cq.Vector(10, 0, 0))])
         with mock.patch.object(worker, "_preview_watson_slow", side_effect=spheres_only):
             preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x < 5, passes=2)
-        self.assertEqual([attempt[:3] for attempt in meshed], [(2, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.15)])
+        self.assertEqual([attempt[:3] for attempt in meshed], [(0, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.15)])
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
 
     def assert_one_discretization_per_edge(self, shape):
@@ -160,7 +161,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
 
         with mock.patch.object(worker, "_PreviewNativeMesh", side_effect=remember(worker._PreviewNativeMesh)):
             preview, audited, meshed = self.preview_failing_once(shape, boss_top(5))
-        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3)],
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(0, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3)],
                          "The boss top and side are remeshed beside the bar top, which lends its trim.")
         patch = [index for index, face in enumerate(worker._shape_entities(shape, "Face"))
                  if abs(face.Center().x - 5) < 1e-6 and face.Center().z > 4]
@@ -178,7 +179,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         left, right = boss_top(5), boss_top(25)
         preview, audited, meshed = self.preview_failing_once(shape, lambda face: left(face) or right(face))
         self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
-                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, DELABELLA, 0.16, 3)],
+                         [(0, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, DELABELLA, 0.16, 3)],
                          "The right boss kept its first mesh until the left passed; it then takes Delabella too.")
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
@@ -187,7 +188,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         shape = bossed_bar()
         preview, audited, meshed = self.preview_failing_once(shape, boss_top(5), passes=2)
         self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
-                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (1, WATSON, 0.07, 10)],
+                         [(0, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (1, WATSON, 0.07, 10)],
                          "The boss top passes Watson at 0.07 beside its side; then no face may stay coarser.")
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
@@ -196,7 +197,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         shape = bossed_bar()
         preview, audited, meshed = self.preview_failing_once(shape, boss_top(5), passes=4)
         self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
-                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (0, DELABELLA, 0.14, 2),
+                         [(0, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (0, WATSON, 0.07, 2), (0, DELABELLA, 0.14, 2),
                           (0, DELABELLA, 0.18, 3)])
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(sorted(audited.values()), [1] * 8 + [2, 5],
@@ -208,7 +209,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         with mock.patch.object(worker._PreviewPatches, "matched", return_value=False):
             preview, audited, meshed = self.preview_failing_once(shape, boss_top(5))
         self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
-                         [(1, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (1, DELABELLA, 0.16, 10)])
+                         [(0, FIRST, 0.15, 10), (0, DELABELLA, 0.16, 3), (1, DELABELLA, 0.16, 10)])
         self.assertEqual(sorted(audited.values()), [2] * 10, "The whole solid is read again.")
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
@@ -360,14 +361,62 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertEqual(len(pieces), 2)
         self.assertEqual(worker._preview_solid_groups(pieces), [[0, 1]], "Split solids share their cut face.")
 
+    def test_the_first_pass_models_each_native_face_once_with_groups_taking_turns(self):
+        def compound(shape):
+            solids = worker._shape_entities(shape, "Solid")
+            groups = worker._preview_solid_groups(solids)
+            faces = [worker._preview_solid_faces(solid) for solid in solids]
+            target = worker._preview_native_faces(solids, faces, groups)
+            listed = worker._shape_entities(cq.Shape.cast(target), "Face")
+            return groups, [next(index for index, group in enumerate(groups) for solid in group
+                                 if any(face.wrapped.IsEqual(native) for native, _ in faces[solid]))
+                            for face in listed], target
+
+        box = cq.Solid.makeBox(1, 1, 1)
+        groups, owners, _ = compound(cq.Compound.makeCompound(
+            [box, box.moved(cq.Location((3, 0, 0), (0, 0, 1), 30)), cq.Solid.makeBox(1, 2, 3, cq.Vector(6, 0, 0)),
+             cq.Solid.makeBox(3, 2, 1, cq.Vector(9, 0, 0))]))
+        self.assertEqual(groups, [[0, 1], [2], [3]])
+        self.assertEqual(owners, [0, 1, 2] * 6, "Groups take turns, and a later instance repeats no face.")
+
+        def model(target):
+            """Each model face, and each model edge with the faces and orientations of its parameter curves in order."""
+            context = IMeshTools_Context()
+            context.SetModelBuilder(BRepMesh.BRepMesh_ModelBuilder())
+            context.SetShape(target)
+            context.ChangeParameters().Deflection = 0.01
+            self.assertTrue(context.BuildModel())
+            native = context.GetModel()
+            edges = {}
+            for edge in map(native.GetEdge, range(native.EdgesNb())):
+                key = (shapes.Add(edge.GetEdge()), edge.GetEdge().Location().HashCode())
+                edges[key] = [(shapes.Add(curve.GetFace().GetFace()), curve.GetOrientation())
+                              for curve in map(edge.GetPCurve, range(edge.PCurvesNb()))]
+            located = [(shapes.Add(face.GetFace()), face.GetFace().Location().HashCode())
+                       for face in map(native.GetFace, range(native.FacesNb()))]
+            return sorted(located), edges
+
+        split = cq.Solid.makeCylinder(1, 2).split(cq.Face.makePlane(4, 4, basePnt=(0, 0, 1), dir=(0, 0, 1)))
+        shape = cq.Compound.makeCompound(
+            [box, box.moved(cq.Location((3, 0, 0), (0, 0, 1), 30)), split.translate((0, 5, 0)),
+             cq.Solid.makeBox(1, 2, 3, cq.Vector(6, 0, 0)), cq.Solid.makeSphere(1).cut(box).translate((9, 0, 0)),
+             cq.Solid.makeTorus(3, 1).translate((0, -9, 0)), cq.Solid.makeCylinder(1, 3, cq.Vector(12, 0, 0))])
+        groups, owners, target = compound(shape)
+        self.assertEqual(groups, [[0, 1], [2, 3], [4], [5], [6], [7]])
+        self.assertNotEqual(owners, sorted(owners))
+        shapes = TopTools_IndexedMapOfShape()
+        self.assertEqual(model(target), model(shape.wrapped),
+                         "Every native face keeps its first instance, and every edge the face that first holds it.")
+
     def test_located_instances_of_a_failed_solid_retry_together(self):
         cylinder = cq.Solid.makeCylinder(1, 2)
         shape = cq.Compound.makeCompound([cylinder, cylinder.moved(cq.Location((5, 0, 0))),
                                           cq.Solid.makeBox(1, 1, 1, cq.Vector(10, 0, 0))])
         preview, audited, meshed = self.preview_failing_once(
-            shape, lambda face: face.geomType() == "CYLINDER" and face.Center().x > 2)
-        self.assertEqual([solids for solids, *_ in meshed], [3, 2],
-                         "Both instances share one triangulation, and the side shares edges with both caps.")
+            shape, lambda face: face.geomType() == "CYLINDER" and face.Center().x < 2)
+        self.assertEqual([solids for solids, *_ in meshed], [0, 2],
+                         "Both instances share the side's one triangulation, meshed at the first instance, and the "
+                         "side shares edges with both caps.")
         self.assertTrue(all(count == 1 for key, count in audited.items() if key[0] > 8))
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1, 2])
 
@@ -375,8 +424,9 @@ class PreviewMeshRetryTests(unittest.TestCase):
         box = cq.Solid.makeBox(1, 1, 1)
         shape = cq.Compound.makeCompound([box, box.moved(cq.Location((3, 0, 0))),
                                           cq.Solid.makeCylinder(1, 2, cq.Vector(10, 0, 0))])
-        preview, audited, meshed = self.preview_failing_once(shape, lambda face: abs(face.Center().x - 4) < 1e-6)
-        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(3, FIRST, 0.15, 15), (0, DELABELLA, 0.16, 6)],
+        # The first pass meshes each native face once, at its first instance.
+        preview, audited, meshed = self.preview_failing_once(shape, lambda face: abs(face.Center().x - 1) < 1e-6)
+        self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed], [(0, FIRST, 0.15, 9), (0, DELABELLA, 0.16, 6)],
                          "The failed face and the four sharing its edges, beside the opposite face.")
         self.assertTrue(all(count == 1 for key, count in audited.items() if key[0] > 5))
         self.assert_one_discretization_per_edge(cq.Compound.makeCompound([box]))

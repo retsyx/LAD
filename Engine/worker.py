@@ -3466,6 +3466,43 @@ class _PreviewPatches:
         return True
 
 
+def _preview_native_faces(solids, faces, groups):
+    """A compound of the solids' native faces that BRepMesh models as it
+    models the solids, in an order its threads mesh faster.
+
+    BRepMesh meshes each native face once, at its first located instance,
+    and its threads take consecutive faces at once. Neighboring faces share
+    edges, vertices and locations, whose reference counts those threads then
+    contend for: healing the PCB enclosures' meshing models took 55 ms, and
+    16 ms with the faces of each group of solids sharing subshapes
+    (_preview_solid_groups) spread evenly over the compound. A group's faces
+    keep their order and no other group holds its edges, so every edge keeps
+    the first face holding it, on which BRepMesh discretizes it, and every
+    face its first instance. Later instances of a solid only repeat faces.
+    `faces` holds each solid's faces as `_preview_solid_faces` lists them.
+    """
+    import numpy as np
+    from OCP.BRep import BRep_Builder
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS_Compound
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    natives, identity, firsts = TopTools_IndexedMapOfShape(), TopLoc_Location(), set()
+    for index, solid in enumerate(solids):
+        if natives.Add(solid.wrapped.Located(identity)) > len(firsts):
+            firsts.add(index)
+    sequences = [[face for index in group if index in firsts for face, _ in faces[index]] for group in groups]
+    sequences = [sequence for sequence in sequences if sequence]
+    # Each group's faces at even fractions of the compound; ties keep group order.
+    order = np.argsort(np.concatenate([(np.arange(len(sequence)) + 0.5) / len(sequence) for sequence in sequences]),
+                       kind="stable") if sequences else []
+    every = [face for sequence in sequences for face in sequence]
+    compound, builder = TopoDS_Compound(), BRep_Builder()
+    builder.MakeCompound(compound)
+    for index in order:
+        builder.Add(compound, every[index])
+    return compound
+
+
 def _preview_watson_slow(faces, deflection):
     """Indices of the faces of a meshing model that Watson would take long on.
 
@@ -4460,7 +4497,7 @@ def _preview_mesh(shape, solids, tolerance):
               for solids_in_group in _preview_solid_groups(solids, faces)]
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.
-    mesher = mesh(shape.wrapped, attempts[0])
+    mesher = mesh(_preview_native_faces(solids, faces, [group["solids"] for group in groups]), attempts[0])
     prefetched = _preview_accept_faces([((solid_index, local_index), face, edges) for group in groups
                                         for solid_index in group["solids"]
                                         for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])
