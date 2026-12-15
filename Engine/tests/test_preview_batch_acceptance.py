@@ -12,6 +12,7 @@ from OCP.BRep import BRep_Tool
 from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.Poly import Poly_Triangle, Poly_Triangulation
+from OCP.TopAbs import TopAbs_Orientation
 from OCP.TopLoc import TopLoc_Location
 from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
@@ -101,6 +102,14 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                                      worker._preview_face_points(read.poly, read.location).tobytes())
                     self.assertEqual(read.normals.tobytes(),
                                      worker._preview_face_normals(face, read.poly, read.location).tobytes())
+                    # The per-face audit reuses the triangles and UV nodes read.
+                    cells = [[node - 1 for node in read.poly.Triangle(index).Get()]
+                             for index in range(1, read.poly.NbTriangles() + 1)]
+                    if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+                        cells = [[a, c, b] for a, b, c in cells]
+                    self.assertEqual(read.native.tolist(), cells)
+                    self.assertEqual(read.uv.tobytes(), np.asarray(
+                        [read.poly.UVNode(index).Coord() for index in range(1, read.poly.NbNodes() + 1)]).tobytes())
                     for position, edge in enumerate(edges):
                         polygon = BRep_Tool.PolygonOnTriangulation_s(edge, read.poly, read.location)
                         nodes = None if polygon is None else polygon.Nodes()

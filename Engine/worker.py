@@ -1707,13 +1707,15 @@ def _preview_cell_orientation(xyz, exact, cells):
     return dots, lengths
 
 
-def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary, tolerance, uv_nodes=None):
+def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary, tolerance, uv_nodes=None,
+                                native_uv=None):
     """Improve folded native cells without moving or adding mesh nodes.
 
     A sheared surface chart can give Delaunay-in-UV a physically long diagonal.
     Re-triangulate only convex UV quads across shared interior edges. Every
     change preserves their oriented UV coverage and native trim polygons,
     shortens the physical diagonal, and improves the worst surface orientation.
+    `native_uv` holds the triangulation's own UV nodes where already read.
     """
     import numpy as np
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -1726,6 +1728,11 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     uv = None if uv_nodes is None else np.asarray(uv_nodes)
     if uv is not None and (uv.shape != (len(points), 2) or not np.all(np.isfinite(uv))):
         raise _PreviewMeshError("surface orientation requires finite native UV coordinates")
+
+    def read_uv():
+        if native_uv is not None:
+            return native_uv
+        return np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
     surface = None
     projector = None
     orientation_cache = {}
@@ -1744,7 +1751,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
             from OCP.BRepGProp import BRepGProp_Face
             from OCP.gp import gp_Pnt, gp_Vec
             if uv is None:
-                uv = np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+                uv = read_uv()
             if surface is None:
                 surface, projector = BRepGProp_Face(face), _SurfaceProjector(face)
             # Per-cell arithmetic for every suspect at once; the native
@@ -1817,7 +1824,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     if not poly.HasUVNodes() and uv is None:
         raise _PreviewMeshError("inward surface triangles have no native UV coordinates")
     if uv is None:
-        uv = np.asarray([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+        uv = read_uv()
 
     def signed(cells):
         corners = uv[cells]
@@ -2152,20 +2159,23 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     return result
 
 
-def _preview_face_triangles(face, poly, location, points, normals, edges, tolerance, refine_surface=False):
+def _preview_face_triangles(face, poly, location, points, normals, edges, tolerance, refine_surface=False,
+                            native=None, uv=None):
     """Audit native coverage and complete small gaps at curved trim corners.
 
     Returns the face's points, normals and triangles as arrays; surface
-    refinement can add nodes.
+    refinement can add nodes. `native` and `uv` hold the triangulation's
+    own 0-based outward triangles and UV nodes where already read.
     """
     import numpy as np
     from OCP.Poly import Poly_Triangle
     from OCP.TopAbs import TopAbs_Orientation
-    count = poly.NbTriangles()
-    native = np.fromiter(chain.from_iterable(map(Poly_Triangle.Get, map(poly.Triangle, range(1, count + 1)))),
-                         dtype=np.int64, count=3 * count).reshape(-1, 3) - 1
-    if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
-        native = native[:, [0, 2, 1]]
+    if native is None:
+        count = poly.NbTriangles()
+        native = np.fromiter(chain.from_iterable(map(Poly_Triangle.Get, map(poly.Triangle, range(1, count + 1)))),
+                             dtype=np.int64, count=3 * count).reshape(-1, 3) - 1
+        if face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED:
+            native = native[:, [0, 2, 1]]
     triangles = listed = native.tolist()
     # Boundary edges are immutable; only interior diagonals may change. Build
     # their constraints lazily so healthy faceted imports retain the fast path.
@@ -2178,7 +2188,8 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
         triangles = _preview_refine_face(face, poly, location, points, normals, triangles, boundary(), tolerance)
         xyz, exact = np.asarray(points), np.asarray(normals)
     else:
-        triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance)
+        triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance,
+                                                native_uv=uv)
     cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     if len(xyz) == 3 and len(cells) == 1:
         return xyz, exact, cells  # Common faceted imports need no boundary graph.
@@ -2279,14 +2290,16 @@ class _PreviewFace:
     and placement.
 
     `triangles` is None while the face awaits `_preview_face_triangles`.
-    Where acceptance read them, `uv` holds the triangulation's UV nodes and
-    `polygons` each edge's own polygon on it, as node indices or None.
+    Where acceptance read them, `uv` holds the triangulation's UV nodes,
+    `polygons` each edge's own polygon on it, as node indices or None, and
+    `native` its own outward triangles.
     """
-    __slots__ = ("face", "edges", "poly", "location", "points", "normals", "triangles", "uv", "polygons")
+    __slots__ = ("face", "edges", "poly", "location", "points", "normals", "triangles", "uv", "polygons", "native")
 
-    def __init__(self, face, edges, poly, location, points, normals, triangles, uv=None, polygons=None):
+    def __init__(self, face, edges, poly, location, points, normals, triangles, uv=None, polygons=None, native=None):
         self.face, self.edges, self.poly, self.location = face, edges, poly, location
         self.points, self.normals, self.triangles, self.uv, self.polygons = points, normals, triangles, uv, polygons
+        self.native = native
 
     def polygon(self, position):
         """Node indices of the polygon edge `position` has on the triangulation, or None."""
@@ -2720,7 +2733,7 @@ def _preview_accept_faces(entries, accepted, instances=None):
     for index, (key, face, edges, poly, location, placement, reverse, shared, mark) in enumerate(read):
         result[key] = _PreviewFace(face, edges, poly, location, points[index], normals[index],
                                    triangles[index] if healthy[index] else None, shared.uv,
-                                   polygons[first:first + len(edges)])
+                                   polygons[first:first + len(edges)], triangles[index])
         first += len(edges)
     return result
 
@@ -3112,7 +3125,7 @@ def _preview_mesh(shape, solids, tolerance):
                 if known.triangles is None:
                     known.points, known.normals, known.triangles = _preview_face_triangles(
                         face, poly, known.location, known.points, known.normals, edges, linear_deflection,
-                        refine_surface)
+                        refine_surface, known.native, known.uv)
                 total_nodes += len(known.points)
                 total_triangles += len(known.triangles)
                 if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
