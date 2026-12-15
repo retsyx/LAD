@@ -2696,7 +2696,15 @@ def _preview_solid_groups(solids):
 
     # owners[i] is the first solid holding the shared map's subshape i + 1.
     shared, owners, identity = TopTools_IndexedMapOfShape(), [], TopLoc_Location()
+    # Located instances of one native solid share all its subshapes; only
+    # the first is traversed.
+    natives, firsts = TopTools_IndexedMapOfShape(), []
     for index, solid in enumerate(solids):
+        native = natives.Add(solid.wrapped.Located(identity))
+        if native <= len(firsts):
+            parents[root(index)] = root(firsts[native - 1])
+            continue
+        firsts.append(index)
         for kind in (TopAbs_FACE, TopAbs_EDGE):
             local = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(solid.wrapped, kind, local)
