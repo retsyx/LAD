@@ -60,6 +60,9 @@ PREVIEW_SHADING_BATCH_CELLS = 2_048
 # Dense basis rows (_PreviewSplineSampler.dense_samples) span at most this
 # many poles.
 PREVIEW_SPLINE_DENSE_POLES = 100
+# Acceptance evaluates the normals of spline faces' triangulations with at
+# least this many nodes in NumPy; ComputeNormals is faster for fewer.
+PREVIEW_SPLINE_NORMAL_NODES = 1_024
 GEOMETRY_TOLERANCE_MM = 1e-4
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
@@ -3153,6 +3156,37 @@ def _preview_coverage_defects(xyz, cells, offsets, native_pairs, seam_pairs, edg
     return defective
 
 
+def _preview_spline_unit_normals(deferred):
+    """Store the unit normals of spline faces' triangulations, evaluated in
+    NumPy at their UV nodes, for each (`_PreviewTriangulation`, adaptor of
+    its face at the identity location) in `deferred`.
+
+    BRepLib_ToolTriangulatedShape.ComputeNormals takes the derivatives'
+    cross product where both derivatives and their product exceed
+    Precision::Confusion and otherwise estimates a limit; a triangulation
+    with any such node keeps no normals, nor do all where the surfaces
+    cannot be read, so that their faces compute them natively.
+    """
+    import numpy as np
+    samplers = _preview_spline_samplers([adaptor for _, adaptor in deferred])
+    if None in samplers:
+        return
+    sizes = np.fromiter((len(shared.uv) for shared, _ in deferred), dtype=np.int64, count=len(deferred))
+    _, vectors = _preview_spline_samples(samplers, np.repeat(np.arange(len(deferred)), sizes),
+                                         np.concatenate([shared.uv for shared, _ in deferred]))
+    lengths = np.sqrt(np.einsum("ni,ni->n", vectors, vectors))
+    with np.errstate(invalid="ignore"):
+        regular = lengths >= 1e-7  # Precision::Confusion, False where not finite.
+    ends = np.cumsum(sizes).tolist()
+    whole = np.logical_and.reduceat(regular & np.isfinite(vectors).all(axis=1), [0, *ends[:-1]]).tolist()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        unit = vectors / lengths[:, None]
+    unit.flags.writeable = False
+    for (shared, _), start, end, complete in zip(deferred, [0, *ends], ends, whole):
+        if complete:
+            shared.normals = unit[start:end]
+
+
 def _preview_accept_faces(entries, accepted, instances=None):
     """Read faces' native meshes in order and accept the healthy ones together.
 
@@ -3168,15 +3202,19 @@ def _preview_accept_faces(entries, accepted, instances=None):
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepLib import BRepLib_ToolTriangulatedShape
+    from OCP.GeomAbs import GeomAbs_SurfaceType
     from OCP.TopAbs import TopAbs_Orientation
     from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    splines = {GeomAbs_SurfaceType.GeomAbs_BSplineSurface, GeomAbs_SurfaceType.GeomAbs_BezierSurface}
     node_total, cell_total = accepted
     # Located instances of a face share its triangulation, so its arrays and
     # trim polygons are read once. Its edges' polygons are found relative to
     # the face's own location.
     instances = {} if instances is None else instances
-    read, fresh, computed, trims = [], {}, set(), _PreviewTrims()
+    read, fresh, computed, trims, deferred = [], {}, set(), _PreviewTrims(), []
     # Faces of one solid share its location; equal locations have equal
     # transformations; faces at equal locations share one location object.
     placements, counts = {}, {}
@@ -3207,8 +3245,16 @@ def _preview_accept_faces(entries, accepted, instances=None):
             counts[poly] = node_count, cell_count, has_uv
             # Compute the normals as `_preview_face_normals` does, once for
             # every instance. They are written with the triangulation, read
-            # before any other face's normals can replace them.
+            # before any other face's normals can replace them. A large
+            # spline face's are evaluated in NumPy once its UV nodes are read.
             poly.RemoveNormals()
+            if has_uv and node_count >= PREVIEW_SPLINE_NORMAL_NODES:
+                # The triangulation's own coordinates are the face's at the
+                # identity location.
+                adaptor = BRepAdaptor_Surface(TopoDS.Face_s(face.Located(TopLoc_Location())), False)
+                if adaptor.GetType() in splines:
+                    deferred.append((shared, adaptor))
+                    has_uv = False
             if has_uv:
                 try:
                     BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, poly)
@@ -3253,6 +3299,8 @@ def _preview_accept_faces(entries, accepted, instances=None):
         for (shared, _), start, end, whole in zip(normalised, starts.tolist(), ends.tolist(), finite.tolist()):
             if whole:
                 shared.normals = unit[start:end]
+    if deferred:
+        _preview_spline_unit_normals(deferred)
     instances.update(fresh)
     _preview_place_linear([(shared, placement) for *_, placement, _, shared, _ in read if placement.kind == "linear"])
     # Every face's points are its triangulation's nodes, or a linear

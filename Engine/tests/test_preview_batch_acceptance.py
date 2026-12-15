@@ -140,6 +140,29 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
                         actual = read.polygon(position)
                         self.assertEqual(None if actual is None else actual.tolist(), expected)
 
+    def test_large_spline_triangulations_take_normals_evaluated_in_numpy(self):
+        # A rational periodic torus, a located instance of it and a sphere
+        # whose poles have only limit normals, which OpenCascade computes.
+        torus = cq.Solid.makeTorus(5, 2).toNURBS()
+        turned = cq.Location(cq.Vector(0, 30, 0), cq.Vector(1, 1, 0), 35)
+        shape = cq.Compound.makeCompound([torus, torus.moved(turned),
+                                          cq.Solid.makeSphere(3).toNURBS().translate((20, 0, 0))])
+        BRepMesh_IncrementalMesh(shape.wrapped, 0.01, False, 0.1, True)
+        entries = [(key, face.wrapped, [edge.wrapped for edge in worker._shape_entities(face, "Edge")])
+                   for key, face in enumerate(worker._shape_entities(shape, "Face"))]
+        with mock.patch.object(worker, "_preview_spline_unit_normals",
+                               wraps=worker._preview_spline_unit_normals) as evaluated:
+            accepted = worker._preview_accept_faces(entries, [0, 0])
+        self.assertEqual(len(accepted), len(entries))
+        deferred = [shared for call in evaluated.call_args_list for shared, _ in call.args[0]]
+        self.assertEqual(len(deferred), 2, "Instances share one evaluation of their triangulation.")
+        self.assertEqual(sorted(shared.normals is None for shared in deferred), [False, True])
+        for key, face, edges in entries:
+            read = accepted[key]
+            # ComputeNormals stores single-precision normals.
+            np.testing.assert_allclose(read.normals, worker._preview_face_normals(face, read.poly, read.location),
+                                       rtol=0, atol=1e-6)
+
     def test_linear_placements_share_products_bit_for_bit(self):
         # Rotations that differ only by offset, including negative zero
         # offsets, share one native product of matrix and node.
