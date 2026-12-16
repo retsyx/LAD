@@ -251,6 +251,19 @@ class PreviewBatchAcceptanceTests(unittest.TestCase):
             expected = np.array(list(map(math.fma, a.tolist(), b.tolist(), c.tolist())))
             self.assertEqual(worker._preview_fma(a, b, c).tobytes(), expected.tobytes())
 
+    def test_batch_arithmetic_rounds_as_this_opencascade_build(self):
+        rng = np.random.default_rng(7)
+        trsf = gp_Trsf()
+        trsf.SetRotation(gp_Ax1(gp_Pnt(1, 2, 3), gp_Dir(-0.2, 0.9, 0.4)), 1.234)
+        rows = [trsf.Value(row, column) for row in (1, 2, 3) for column in (1, 2, 3)]
+        points = rng.uniform(-1000, 1000, (5_000, 3))
+        moved = [gp_Pnt(*point).Transformed(trsf) for point in points.tolist()]
+        native = np.array([(point.X(), point.Y(), point.Z()) for point in moved])
+        rows = np.repeat(np.array(rows)[:, None], len(points), axis=1)
+        batch = worker._preview_matrix_product(points, rows) + np.array(trsf.TranslationPart().Coord())
+        self.assertEqual(batch.tobytes(), native.tobytes(),
+                         "Fused where this build fuses its multiply-adds, plain where it does not.")
+
     def test_bulk_triangulation_reads_match_native_reads(self):
         shape = curved_parts()
         BRepMesh_IncrementalMesh(shape.wrapped, 0.05, False, 0.3, True)

@@ -2906,11 +2906,50 @@ def _preview_fma(a, b, c, a_parts=None, b_parts=None):
     return np.where(result == 0, high, result)
 
 
+@cache
+def _preview_native_fuses():
+    """Whether this OpenCascade build fuses the multiply-adds of its row sums.
+
+    gp_XYZ.Multiply computes each coordinate as r1 * x + r2 * y + r3 * z.
+    The compiler may contract that into fma(r3, z, fma(r1, x, r2 * y)), as
+    the arm64 builds do, or round each product and each sum, as the Windows
+    x64 builds do. Rotated points whose two roundings differ show which; a
+    build that agrees with neither keeps the fused arithmetic.
+    """
+    import random
+    from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
+    trsf = gp_Trsf()
+    trsf.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0.3, -0.7, 0.64)), 0.7310585786300049)
+    rows = [[trsf.Value(row, column) for column in (1, 2, 3)] for row in (1, 2, 3)]
+    rng = random.Random(5)
+    fused = plain = 0
+    for _ in range(64):
+        x, y, z = (rng.uniform(-500, 500) for _ in range(3))
+        moved = gp_Pnt(x, y, z).Transformed(trsf)
+        native = moved.X(), moved.Y(), moved.Z()
+        as_fused = tuple(math.fma(r3, z, math.fma(r1, x, r2 * y)) for r1, r2, r3 in rows)
+        as_plain = tuple(r1 * x + r2 * y + r3 * z for r1, r2, r3 in rows)
+        if as_fused != as_plain:
+            fused += native == as_fused
+            plain += native == as_plain
+    return not (plain and not fused)
+
+
+def _preview_multiply_add(a, b, c, a_parts=None, b_parts=None):
+    """a * b + c of float arrays, rounded as OpenCascade's compiled row sums
+    round it: once, as `_preview_fma`, where the build fuses multiply-adds
+    (`_preview_native_fuses`), or after the product and after the sum."""
+    if _preview_native_fuses():
+        return _preview_fma(a, b, c, a_parts, b_parts)
+    return a * b + c
+
+
 def _preview_matrix_product(vectors, rows):
     """gp_XYZ.Multiply of vectors by 3x3 matrices, rounded as compiled.
 
-    OpenCascade's compiled row sums fuse two multiply-adds: each coordinate
-    is fma(r3, z, fma(r1, x, r2 * y)) for its matrix row (r1, r2, r3).
+    Each coordinate is r3 * z + (r1 * x + r2 * y) for its matrix row
+    (r1, r2, r3), each multiply-add rounded as `_preview_multiply_add`
+    rounds it: fma(r3, z, fma(r1, x, r2 * y)) where the build fuses them.
     `vectors` holds one vector per row and `rows` each vector's matrix
     entries, row-major, as nine contiguous columns.
     """
@@ -2920,7 +2959,8 @@ def _preview_matrix_product(vectors, rows):
     result = np.empty((len(x), 3))
     for row in range(3):
         first, second, third = rows[3 * row:3 * row + 3]
-        result[:, row] = _preview_fma(third, z, _preview_fma(first, x, second * y, b_parts=x_parts), b_parts=z_parts)
+        result[:, row] = _preview_multiply_add(third, z, _preview_multiply_add(first, x, second * y, b_parts=x_parts),
+                                               b_parts=z_parts)
     return result
 
 
@@ -2934,8 +2974,8 @@ def _preview_place_linear(pairs):
     key once. gp_Pnt.Transform multiplies by the matrix as
     `_preview_matrix_product` rounds it and then by the scale factor,
     leaving nodes unchanged where it is 1. gp_Dir.Transform multiplies by
-    the matrix alone, divides by the modulus, whose fused squares round as
-    the matrix rows do, and reverses under a negative scale factor. Normals
+    the matrix alone, divides by the modulus, whose squares round as the
+    matrix rows do, and reverses under a negative scale factor. Normals
     that are not all finite are stored as None, so their faces compute them
     natively.
     """
@@ -2969,7 +3009,7 @@ def _preview_place_linear(pairs):
         x, y, z = product.T
         x_parts = _preview_split(x)
         with np.errstate(invalid="ignore", divide="ignore"):
-            product /= np.sqrt(_preview_fma(z, z, _preview_fma(x, x, y * y, x_parts, x_parts)))[:, None]
+            product /= np.sqrt(_preview_multiply_add(z, z, _preview_multiply_add(x, x, y * y, x_parts, x_parts)))[:, None]
         product *= np.copysign(1.0, scales)[:, None]
         finite = np.logical_and.reduceat(np.isfinite(product).all(axis=1), [0, *ends[:-1]]).tolist()
         for (shared, key), start, end, whole in zip(jobs, [0, *ends], ends, finite):
