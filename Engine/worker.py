@@ -73,7 +73,7 @@ _validation_input = ContextVar("validation_input", default=None)
 _serving = False
 _native_shapes = {}
 NATIVE_CACHE_SIZE = 2
-NATIVE_OPERATIONS = {"runtime", "export", "dxf", "measure", "clearance", "print_orient", "verify"}
+NATIVE_OPERATIONS = {"runtime", "export", "dxf", "measure", "clearance", "print_orient", "verify", "remesh"}
 # Fields every native operation accepts beside its own (see read_brep).
 NATIVE_SOURCE_FIELDS = {"brepAsset", "nativeIdentity", "validatedNative"}
 
@@ -7700,6 +7700,36 @@ def verify_brep(spec, asset_directory, output, cq, threads):
     return {"verified": True}
 
 
+def remesh_brep(spec, asset_directory, output, cq, threads):
+    """Display a cached build's native solid again, without replaying its program.
+
+    The app keeps each validated build's solid in its viewport geometry cache.
+    After the engine changes, the solid is still what its program constructs
+    while the program's validation receipt still matches: the receipt binds
+    the program, its inputs, the runtime versions and VALIDATION_RULES_VERSION,
+    which changes whenever the geometry a program constructs does. `program`
+    is the build request whose staged inputs the receipt is checked against;
+    a receipt that no longer matches is refused, and the app replays the
+    program. Only the display and its measurements are derived again; part
+    structure, motion and printing state belong to the program, and the app
+    keeps those of the cached build.
+    """
+    if set(spec) - {"operation", "brepAsset", "validatedNative", "program", "receipt"} or not isinstance(spec.get("receipt"), str):
+        raise ModelError("Displaying a cached solid requires its program and validation receipt.")
+    program = validate_spec(spec.get("program"))
+    if validation_hash(program, asset_directory, cq) != spec["receipt"]:
+        raise ModelError("The cached solid no longer matches its program's validation receipt.")
+    # The solid passed validation before it was cached.
+    shape = read_brep({"brepAsset": spec.get("brepAsset"), "validatedNative": True}, asset_directory, cq, threads)
+    stats = {}
+    validate_shape(shape, preview_stats=stats, exact=False)
+    preview = make_preview(shape, preview_stats=stats)
+    brep = (output / "model.brep").resolve()
+    os.replace(asset_directory / "source.brep", brep)
+    preview.update(brepPath=str(brep), validatedHash=spec["receipt"])
+    return preview
+
+
 def _expected_parts(records, count):
     """A verification's per-part measurements from its build, one per solid."""
     def numbers(value, length):
@@ -7796,7 +7826,8 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
     is_drawing = isinstance(spec, dict) and spec.get("operation") == "dxf"
     is_measurement = isinstance(spec, dict) and spec.get("operation") in ("measure", "clearance", "print_orient", "verify")
     is_runtime = spec == {"operation": "runtime"}
-    if not is_preview and not is_export and not is_drawing and not is_measurement and not is_runtime:
+    is_remesh = isinstance(spec, dict) and spec.get("operation") == "remesh"
+    if not is_preview and not is_export and not is_drawing and not is_measurement and not is_runtime and not is_remesh:
         if size > 2 * 1024 * 1024:
             raise ModelError("Design specification exceeds the 2 MiB size limit.")
         validate_spec(spec)
@@ -7822,6 +7853,8 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         preview = export_face_dxf(spec, request.parent.resolve(), output, cq, threads)
     elif is_preview:
         preview = preview_step(spec, request.parent.resolve(), output, cq, threads)
+    elif is_remesh:
+        preview = remesh_brep(spec, request.parent.resolve(), output, cq, threads)
     else:
         fingerprint = validation_hash(spec, request.parent.resolve(), cq)
         reuse_validation = validated_hash == fingerprint
@@ -7863,13 +7896,14 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         finally:
             _validated_replay.reset(token)
         preview["pendingValidationHash" if deferred else "validatedHash"] = fingerprint
-    if not is_export and not is_drawing and not is_measurement and not is_preview and not is_runtime:
+    if not is_export and not is_drawing and not is_measurement and not is_preview and not is_runtime and not is_remesh:
         # Both STEP imports and generated previews retain the identical native
         # topology so later measurements cannot be remapped by a STEP roundtrip.
         brep = (output / "model.brep").resolve()
         write_brep(shape, brep)
         preview["brepPath"] = str(brep)
-    if not is_runtime and not is_measurement and not is_drawing and not is_parts_export and (not defer_step or is_preview or is_export) and (not step.is_file() or step.stat().st_size < 100):
+    if (not is_runtime and not is_measurement and not is_drawing and not is_parts_export and not is_remesh
+            and (not defer_step or is_preview or is_export) and (not step.is_file() or step.stat().st_size < 100)):
         raise ModelError("STEP export did not produce a design file.")
     preview.update(buildSeconds=time.perf_counter() - started, threads=threads, runtime=runtime_info(cq))
     if not is_parts_export and not is_drawing:

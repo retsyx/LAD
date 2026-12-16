@@ -2777,7 +2777,8 @@ final class AppState {
         else {
             let engine = printEngine, runtime = python, cores = threads, cache = geometryCache
             task = Task { @MainActor in
-                if let cached = await cache?.preview(for: model, print: true, python: runtime) {
+                if let cached = await Self.cachedGeometry(for: model, print: true, cache: cache, engine: engine,
+                                                          python: runtime, threads: cores) {
                     try PrintLayout.validateParts(of: cached, matching: preview)
                     return cached
                 }
@@ -4148,7 +4149,8 @@ final class AppState {
         isWorking = true; activity = "Preparing preview…"; error = nil
         operation = Task {
             do {
-                let cached = await cache?.preview(for: revision.model, python: runtime)
+                let cached = await Self.cachedGeometry(for: revision.model, cache: cache, engine: engine,
+                                                       python: runtime, threads: cores)
                 try Task.checkCancellation()
                 let preview: PreviewMesh
                 if let cached { preview = cached }
@@ -4175,6 +4177,24 @@ final class AppState {
             }
         }
         return true
+    }
+
+    /// The cached geometry of a build of `model`, displayed again by `engine`
+    /// when another engine displayed it, and then kept. Nil without a cached
+    /// solid this engine can display, when the build is replayed instead.
+    private static func cachedGeometry(for model: ModelSpec, print: Bool = false, cache: CADGeometryCache?,
+                                       engine: EngineService, python: String, threads: Int) async -> PreviewMesh? {
+        switch await cache?.entry(for: model, print: print, python: python) {
+        case let .display(preview):
+            return preview
+        case let .solid(solid):
+            guard let preview = try? await engine.remesh(solid, spec: model, print: print, python: python, threads: threads)
+            else { return nil }
+            cache?.store(preview, for: model, print: print, python: python)
+            return preview
+        case nil:
+            return nil
+        }
     }
 
     /// A displayed replay whose saved receipt no longer matched finishes its

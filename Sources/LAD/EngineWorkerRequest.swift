@@ -54,6 +54,11 @@ enum EngineWorkerRequest: Encodable, Sendable {
     /// The exact checks and STEP verification a preview build deferred,
     /// compared with the build's own part measurements.
     case verify(NativeSource, expectedParts: [ExpectedPart])
+    /// The display of a cached build's validated solid, staged as
+    /// `source.brep`, without replaying `program`, a `build` request whose
+    /// inputs are staged beside it. The worker displays the solid only while
+    /// `program` still earns `receipt`, the cached build's validation receipt.
+    indirect case remesh(program: EngineWorkerRequest, receipt: String)
 
     /// A part as its build measured it, before the solid was written as BREP.
     struct ExpectedPart: Encodable, Sendable {
@@ -67,7 +72,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
         case operation, title, summary, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, brepAsset,
              nativeIdentity, validatedNative,
              solidIndices, solidTransforms, solidColors, individualParts, feature, features, pairs, poses, printDown,
-             expectedParts
+             expectedParts, program, receipt
     }
 
     func encode(to encoder: Encoder) throws {
@@ -117,6 +122,12 @@ enum EngineWorkerRequest: Encodable, Sendable {
         case let .verify(source, expectedParts):
             try encodeSource(source, operation: "verify")
             try values.encode(expectedParts, forKey: .expectedParts)
+        case let .remesh(program, receipt):
+            try values.encode("remesh", forKey: .operation)
+            try values.encode("source.brep", forKey: .brepAsset)
+            try values.encode(true, forKey: .validatedNative)
+            try values.encode(program, forKey: .program)
+            try values.encode(receipt, forKey: .receipt)
         }
     }
 

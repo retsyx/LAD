@@ -297,35 +297,89 @@ final class EngineService {
         let output = try await run(python: python, threads: threads, scriptMode: true, deferSTEP: deferSTEP, validatedHash: validatedHash,
                                    verifyLater: verifyLater, inputCopyBytes: EngineResourceLimits.inputCopyBytes(forInputs: inputs),
                                    afterExit: { copies.keep(from: $0) }) { folder in
-            var sourceAsset: String?, sourceCopy: String?
-            if let source = spec.sourceSTEP {
-                try Self.validateSTEP(source)
-                try source.write(to: folder.appendingPathComponent("source.step"), options: .atomic)
-                sourceAsset = "source.step"
-                sourceCopy = copies.stage(source, format: "step", stem: "source", in: folder)
-            }
-            var staged: [EngineWorkerRequest.InputAsset] = []
-            if let assets = spec.inputAssets, !assets.isEmpty {
-                guard assets.count <= 256, Set(assets.map(\.id)).count == assets.count else {
-                    throw LADError.message("The design contains too many or duplicate imported geometry inputs.")
-                }
-                for (index, asset) in assets.enumerated() {
-                    guard CADInputAsset.supportedFormats.contains(asset.format), !asset.data.isEmpty,
-                          asset.data.count <= ProjectStore.maximumSTEPBytes else {
-                        throw LADError.message("An imported geometry input is invalid or exceeds 512 MB.")
-                    }
-                    let stem = String(format: "input-%03d", index)
-                    let name = "\(stem).\(asset.format)"
-                    try asset.data.write(to: folder.appendingPathComponent(name), options: .atomic)
-                    staged.append(.init(id: asset.id, name: asset.name, format: asset.format, path: name,
-                                        validatedBREP: copies.stage(asset.data, format: asset.format, stem: stem, in: folder)))
-                }
-            }
-            try EngineWorkerRequest.build(title: spec.title, summary: spec.summary, units: spec.units, script: spec.script,
-                                          sourceAsset: sourceAsset, inputAssets: staged, print: print,
-                                          sourceValidatedBREP: sourceCopy, validateInputs: validateInputs).write(to: folder)
+            try Self.stageProgram(spec, print: print, validateInputs: validateInputs, into: folder) { data, format, stem in
+                copies.stage(data, format: format, stem: stem, in: folder)
+            }.write(to: folder)
         }
         return try await readPreview(output, deferSTEP: deferSTEP)
+    }
+
+    /// Stage a program's imported geometry beside a request in `folder` and
+    /// return the request building it. `copy` stages a validated native copy
+    /// of an input, given its bytes, format and file stem, and names it.
+    nonisolated private static func stageProgram(_ spec: ModelSpec, print: Bool, validateInputs: Bool = false, into folder: URL,
+                                                 copy: (Data, String, String) -> String? = { _, _, _ in nil })
+        throws -> EngineWorkerRequest {
+        var sourceAsset: String?, sourceCopy: String?
+        if let source = spec.sourceSTEP {
+            try validateSTEP(source)
+            try source.write(to: folder.appendingPathComponent("source.step"), options: .atomic)
+            sourceAsset = "source.step"
+            sourceCopy = copy(source, "step", "source")
+        }
+        var staged: [EngineWorkerRequest.InputAsset] = []
+        if let assets = spec.inputAssets, !assets.isEmpty {
+            guard assets.count <= 256, Set(assets.map(\.id)).count == assets.count else {
+                throw LADError.message("The design contains too many or duplicate imported geometry inputs.")
+            }
+            for (index, asset) in assets.enumerated() {
+                guard CADInputAsset.supportedFormats.contains(asset.format), !asset.data.isEmpty,
+                      asset.data.count <= ProjectStore.maximumSTEPBytes else {
+                    throw LADError.message("An imported geometry input is invalid or exceeds 512 MB.")
+                }
+                let stem = String(format: "input-%03d", index)
+                let name = "\(stem).\(asset.format)"
+                try asset.data.write(to: folder.appendingPathComponent(name), options: .atomic)
+                staged.append(.init(id: asset.id, name: asset.name, format: asset.format, path: name,
+                                    validatedBREP: copy(asset.data, asset.format, stem)))
+            }
+        }
+        return .build(title: spec.title, summary: spec.summary, units: spec.units, script: spec.script,
+                      sourceAsset: sourceAsset, inputAssets: staged, print: print,
+                      sourceValidatedBREP: sourceCopy, validateInputs: validateInputs)
+    }
+
+    /// The display of a cached build's solid by this engine, without replaying
+    /// its program. The worker refuses the solid unless `spec` still earns the
+    /// cached build's validation receipt; the caller then replays `spec`. Part
+    /// structure, motion and printing state are the program's, so the display
+    /// keeps the cached build's.
+    func remesh(_ cached: CADGeometryCache.CachedSolid, spec: ModelSpec, print: Bool = false, python: String,
+                threads: Int) async throws -> PreviewMesh {
+        let build = cached.build
+        guard let receipt = build.validatedHash, build.pendingValidationHash == nil else {
+            throw LADError.message("The cached design geometry is not validated.")
+        }
+        let source = NativeSource(url: cached.brep, validated: true, artifacts: cached.artifacts)
+        let output = try await runNative(python: python, threads: threads, action: "display this design") { folder in
+            _ = try Self.stageNative(source, into: folder)
+            try EngineWorkerRequest.remesh(program: try Self.stageProgram(spec, print: print, into: folder),
+                                           receipt: receipt).write(to: folder)
+        }
+        let folder = output.folder, artifacts = output.artifacts
+        let decoding = Task.detached(priority: .userInitiated) {
+            var result = try Self.readPreviewFiles(folder.appendingPathComponent("result.json"), in: folder)
+            guard result.brepPath == folder.appendingPathComponent("model.brep").path,
+                  URL(fileURLWithPath: result.stepPath).path == folder.appendingPathComponent("model.step").path,
+                  !FileManager.default.fileExists(atPath: result.stepPath) else {
+                throw LADError.message("CAD engine returned unexpected design files.")
+            }
+            try Self.validateNativeSolid(in: folder)
+            guard result.validatedHash == receipt, result.pendingValidationHash == nil, result.solids == build.solids else {
+                throw LADError.message("CAD engine returned another design's geometry.")
+            }
+            result.parts = build.parts
+            result.assemblyMotion = build.assemblyMotion
+            result.printVersion = build.printVersion
+            result.printDown = build.printDown
+            try Self.checkPreview(&result)
+            artifacts.discardAll(except: ["model.brep"])
+            return result
+        }
+        var preview = try await withTaskCancellationHandler { try await decoding.value } onCancel: { decoding.cancel() }
+        try Task.checkCancellation()
+        preview.buildArtifacts = artifacts
+        return preview
     }
 
     func runtimeInfo(python: String, threads: Int) async throws -> CADRuntime {
@@ -992,6 +1046,13 @@ final class EngineService {
     /// A preview in the worker's format, `result.json` plus its packed buffers
     /// in `folder`, decoded and completely checked.
     nonisolated static func decodePreview(_ resultURL: URL, in folder: URL) throws -> PreviewMesh {
+        var result = try readPreviewFiles(resultURL, in: folder)
+        try checkPreview(&result)
+        return result
+    }
+
+    /// A preview in the worker's format, read but not yet checked.
+    nonisolated private static func readPreviewFiles(_ resultURL: URL, in folder: URL) throws -> PreviewMesh {
         let data = try EngineArtifact.read(resultURL, in: folder, maximumBytes: 256_000_000)
         var result = try JSONDecoder().decode(PreviewMesh.self, from: data)
         guard let buffers = try PreviewMeshBuffers.manifest(in: data) else {
@@ -1001,13 +1062,17 @@ final class EngineService {
         guard result.vertexNormals != nil else {
             throw LADError.message("The CAD engine returned an incomplete design preview.")
         }
+        return result
+    }
+
+    /// Check a read preview completely and solve its assembly pose.
+    nonisolated private static func checkPreview(_ result: inout PreviewMesh) throws {
         try ProjectStore.validatePreview(result)
         try CADMeasurements.validateTopology(result)
         try PrintLayout.validatePins(result)
         if let motion = result.assemblyMotion {
             result.assemblyPose = try motion.solve(parts: result.parts ?? [])
         }
-        return result
     }
 
     /// `folder/model.brep` is a native solid file.

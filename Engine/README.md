@@ -51,8 +51,10 @@ normals; it is temporary worker IPC, never a project asset. Once the app has
 decoded a build, it deletes everything in the scratch folder except `model.brep`
 (and `model.step` when present). It keeps display data in memory for the few most
 recently displayed revisions; older ones load from the app's local viewport
-geometry cache or replay their program when shown again. Cache keys include the
-bundled engine sources, so any worker change leaves earlier entries unused. An export request containing
+geometry cache or replay their program when shown again. Cache keys cover the
+program's replay inputs and the runtime; each entry records the bundled engine
+that displayed it, and another engine's entry is displayed again by a `remesh`
+request (see below) instead of a replay. An export request containing
 `{"operation":"export","brepAsset":"source.brep"}` converts a privately staged
 native solid to STEP without rerunning the model or tessellating it again.
 Repeated app exports reuse the exact STEP bytes in memory.
@@ -259,6 +261,16 @@ saved receipt no longer matches display first, while committing a design,
 `lad_validate` and `lad_commit` wait for verification. A failure is a repairable
 design failure, reported with the agent's next tool result; a replayed design
 stays displayed with the reported error.
+
+A `{"operation":"remesh"}` request displays a cached build's validated
+`source.brep` without replaying its program. It carries the build request as
+`program`, with its imported geometry staged beside it, and the cached build's
+validation `receipt`; the worker refuses the solid unless `program` still earns
+that receipt, which changes with the program, its inputs, the runtime versions
+or `VALIDATION_RULES_VERSION`, and the app then replays the program. The solid
+becomes the display's `model.brep`. Part structure, motion and printing state are
+the program's, so the app keeps the cached build's. A solid read back from BREP
+can mesh and measure differently from the built one in the last bits.
 
 A `clearance` request contains `pairs` (1–8 pairs of two disjoint, nonempty
 solid-index groups) and `poses` (1–361 sparse `solidTransforms` lists). For each
