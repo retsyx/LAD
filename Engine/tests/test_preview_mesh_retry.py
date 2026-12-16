@@ -3,8 +3,11 @@ candidate remeshes the failed face with the faces sharing its edges, or the soli
 native meshes."""
 from collections import Counter
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
+import textwrap
 import unittest
 from unittest import mock
 
@@ -371,6 +374,23 @@ class PreviewMeshRetryTests(unittest.TestCase):
                 self.assertEqual(phases, [("edges", edges_in_parallel), ("heal", True), ("faces", True)])
                 self.assertEqual(meshes(shape), meshes(expected),
                                  "An edge's discretization does not depend on the threads computing it.")
+
+    def test_the_first_native_mesh_releases_its_faces_before_their_model(self):
+        # A model's faces live in its allocator and hold it, so a face released after the model frees
+        # itself while it is destroyed. Freed memory is scribbled in a separate process to make that crash.
+        child = textwrap.dedent("""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            import worker
+            from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+            from OCP.IMeshTools import IMeshTools_Parameters
+            parameters = IMeshTools_Parameters()
+            parameters.Deflection, parameters.Angle = 0.1, 0.15
+            worker._PreviewNativeMesh(BRepPrimAPI_MakeBox(1, 2, 3).Shape(), parameters)
+            """)
+        result = subprocess.run([sys.executable, "-c", child, str(Path(worker.__file__).parent)],
+                                env={**os.environ, "MallocScribble": "1"}, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_solids_sharing_native_subshapes_are_grouped(self):
         box = cq.Solid.makeBox(1, 1, 1)

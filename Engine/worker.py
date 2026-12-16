@@ -4801,6 +4801,12 @@ class _PreviewNativeMesh:
     `structured` list the faces Delabella and the grids meshed.
     """
 
+    def __del__(self):
+        # The model's faces live in the allocator of the model the context
+        # owns. CPython releases attributes in name order, the context first,
+        # so the faces go here, while the model is still alive.
+        self._faces = []
+
     def __init__(self, target, parameters):
         from OCP.BRepMesh import (BRepMesh_DelabellaMeshAlgoFactory, BRepMesh_EdgeDiscret, BRepMesh_FaceDiscret,
                                   BRepMesh_MeshAlgoFactory, BRepMesh_ModelBuilder, BRepMesh_ModelHealer,
