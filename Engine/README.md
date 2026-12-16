@@ -68,6 +68,14 @@ descendants and reported per solid as `printDown`. The app requires a printing
 version to keep the ordinary build's physical parts and solid ownership, and
 validates it before accepting an agent design.
 
+`lad.checking` is true only in builds that check a design while it is made
+(`"checking": true` in the build request): the agent's tool builds and the app's
+validation of the design an agent delivers. It is false when the app displays a
+saved design, so checks of design intent that need Booleans, distance queries or
+volume integrals guard later changes without slowing every display. Such checks
+only raise; geometry never depends on the flag, so it is not part of the
+validation hash.
+
 A `{"operation":"print_orient","brepAsset":"source.brep"}` request orients the
 requested native solids of a printing version, returning for each a rigid
 world-space delta from its built pose and its exact oriented bounds. A pinned

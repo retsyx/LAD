@@ -39,9 +39,11 @@ enum EngineWorkerRequest: Encodable, Sendable {
     /// Replay a CAD program. Imported geometry is staged beside the request.
     /// `print` builds the program's 3D printing version. `validateInputs`
     /// validates the inputs, as only the build importing them into a design
-    /// does; a design's saved inputs are trusted.
+    /// does; a design's saved inputs are trusted. `checking` runs the
+    /// program's design checks (`lad.checking`), as builds checking a design
+    /// while it is made do; displaying a saved design skips them.
     case build(title: String, summary: String, units: String, script: String, sourceAsset: String?, inputAssets: [InputAsset],
-               print: Bool = false, sourceValidatedBREP: String? = nil, validateInputs: Bool = false)
+               print: Bool = false, sourceValidatedBREP: String? = nil, validateInputs: Bool = false, checking: Bool = false)
     case runtime
     case export(NativeSource, Export)
     /// One planar face as a 2D DXF drawing, seen from outside its solid.
@@ -69,7 +71,8 @@ enum EngineWorkerRequest: Encodable, Sendable {
     }
 
     private enum Key: String, CodingKey {
-        case operation, title, summary, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, brepAsset,
+        case operation, title, summary, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, checking,
+             brepAsset,
              nativeIdentity, validatedNative,
              solidIndices, solidTransforms, solidColors, individualParts, feature, features, pairs, poses, printDown,
              expectedParts, program, receipt
@@ -84,7 +87,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
             try values.encode(source.validated, forKey: .validatedNative)
         }
         switch self {
-        case let .build(title, summary, units, script, sourceAsset, inputAssets, print, sourceValidatedBREP, validateInputs):
+        case let .build(title, summary, units, script, sourceAsset, inputAssets, print, sourceValidatedBREP, validateInputs, checking):
             try values.encode(title, forKey: .title)
             try values.encode(summary, forKey: .summary)
             try values.encode(units, forKey: .units)
@@ -94,6 +97,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
             if !inputAssets.isEmpty { try values.encode(inputAssets, forKey: .inputAssets) }
             if print { try values.encode(true, forKey: .print) }
             if validateInputs { try values.encode(true, forKey: .validateInputs) }
+            if checking { try values.encode(true, forKey: .checking) }
         case .runtime:
             try values.encode("runtime", forKey: .operation)
         case let .export(source, export):

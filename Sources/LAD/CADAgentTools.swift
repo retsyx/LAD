@@ -249,7 +249,7 @@ final class CADAgentTools {
         guard design.printVersion == true else { return nil }
         let printing: PreviewMesh
         if let cached = validatedPrintPreview(for: model) { printing = try await engine.verified(cached, python: python, threads: threads) }
-        else { printing = try await engine.buildPreview(model, print: true, python: python, threads: threads) }
+        else { printing = try await engine.buildPreview(model, print: true, python: python, threads: threads, checking: true) }
         try checkCancellation()
         try PrintLayout.validateParts(of: printing, matching: design)
         return printing
@@ -1036,7 +1036,7 @@ final class CADAgentTools {
         if let preparedPreview { preview = preparedPreview }
         else if let cached = validatedPreview(for: model, print: print) { preview = cached }
         else { preview = try await engine.buildPreview(model, print: print, python: python, threads: threads, verifyLater: true,
-                                                       validateInputs: validateInputs) }
+                                                       validateInputs: validateInputs, checking: true) }
         try checkCancellation()
         if print {
             // The printing version must keep the ordinary build's parts.

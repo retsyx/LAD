@@ -224,11 +224,13 @@ final class EngineService {
     /// `verifyLater` returns a displayable preview before its exact checks and
     /// STEP verification; accept it only through `verified`. Inputs are
     /// validated only with `validateInputs`, when importing them into a design.
+    /// `checking` runs the program's design checks, for builds that check a
+    /// design while it is made rather than display a saved one.
     func buildPreview(_ spec: ModelSpec, print: Bool = false, python: String, threads: Int,
                       validatedHash: String? = nil, verifyLater: Bool = false,
-                      validateInputs: Bool = false) async throws -> PreviewMesh {
+                      validateInputs: Bool = false, checking: Bool = false) async throws -> PreviewMesh {
         try await buildModel(spec, print: print, python: python, threads: threads, deferSTEP: true, validatedHash: validatedHash,
-                             verifyLater: verifyLater, validateInputs: validateInputs)
+                             verifyLater: verifyLater, validateInputs: validateInputs, checking: checking)
     }
 
     /// Start the checks a preview deferred, unless they already started.
@@ -291,13 +293,13 @@ final class EngineService {
 
     private func buildModel(_ spec: ModelSpec, print: Bool = false, python: String, threads: Int, deferSTEP: Bool,
                             validatedHash: String? = nil, verifyLater: Bool = false,
-                            validateInputs: Bool = false) async throws -> PreviewMesh {
+                            validateInputs: Bool = false, checking: Bool = false) async throws -> PreviewMesh {
         let copies = ValidatedInputCopies(cache: inputCache, runtime: python)
         let inputs = [spec.sourceSTEP?.count].compactMap { $0 } + (spec.inputAssets ?? []).map(\.data.count)
         let output = try await run(python: python, threads: threads, scriptMode: true, deferSTEP: deferSTEP, validatedHash: validatedHash,
                                    verifyLater: verifyLater, inputCopyBytes: EngineResourceLimits.inputCopyBytes(forInputs: inputs),
                                    afterExit: { copies.keep(from: $0) }) { folder in
-            try Self.stageProgram(spec, print: print, validateInputs: validateInputs, into: folder) { data, format, stem in
+            try Self.stageProgram(spec, print: print, validateInputs: validateInputs, checking: checking, into: folder) { data, format, stem in
                 copies.stage(data, format: format, stem: stem, in: folder)
             }.write(to: folder)
         }
@@ -307,7 +309,8 @@ final class EngineService {
     /// Stage a program's imported geometry beside a request in `folder` and
     /// return the request building it. `copy` stages a validated native copy
     /// of an input, given its bytes, format and file stem, and names it.
-    nonisolated private static func stageProgram(_ spec: ModelSpec, print: Bool, validateInputs: Bool = false, into folder: URL,
+    nonisolated private static func stageProgram(_ spec: ModelSpec, print: Bool, validateInputs: Bool = false,
+                                                 checking: Bool = false, into folder: URL,
                                                  copy: (Data, String, String) -> String? = { _, _, _ in nil })
         throws -> EngineWorkerRequest {
         var sourceAsset: String?, sourceCopy: String?
@@ -336,7 +339,7 @@ final class EngineService {
         }
         return .build(title: spec.title, summary: spec.summary, units: spec.units, script: spec.script,
                       sourceAsset: sourceAsset, inputAssets: staged, print: print,
-                      sourceValidatedBREP: sourceCopy, validateInputs: validateInputs)
+                      sourceValidatedBREP: sourceCopy, validateInputs: validateInputs, checking: checking)
     }
 
     /// The display of a cached build's solid by this engine, without replaying

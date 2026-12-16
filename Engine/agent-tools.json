@@ -109,7 +109,7 @@
   },
   {
     "name": "lad_build",
-    "description": "Build a workspace Python CAD program for review. Returns an artifact ID and exact geometry metadata once closed-solid checks pass; exact native topology validation and temporary STEP roundtrip verification then run in the background, and a later tool result reports a failure. Does not commit the design or retain STEP.",
+    "description": "Build a workspace Python CAD program for review, with lad.checking true. Returns an artifact ID and exact geometry metadata once closed-solid checks pass; exact native topology validation and temporary STEP roundtrip verification then run in the background, and a later tool result reports a failure. Does not commit the design or retain STEP.",
     "inputSchema": {
       "type": "object",
       "properties": {

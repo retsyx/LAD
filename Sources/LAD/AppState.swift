@@ -1471,7 +1471,7 @@ final class AppState {
                     } else {
                         recordTaskEvent(ProjectActivityEvent(id: "final:validation", category: "validation",
                             title: "Validate final CAD program", status: "running"))
-                        preview = try await engine.buildPreview(spec, python: runtime, threads: cores)
+                        preview = try await engine.buildPreview(spec, python: runtime, threads: cores, checking: true)
                         recordTaskEvent(ProjectActivityEvent(id: "final:validation", category: "validation",
                             title: "Validate final CAD program", status: "completed",
                             output: "\(preview.solids) valid solids; \(preview.faces) faces; volume \(preview.volume) mm³."))
@@ -1542,7 +1542,7 @@ final class AppState {
                     }
                     activity = "Validating the repaired geometry…"
                     if let validated = validatedPreview { preview = try await engine.verified(validated, python: runtime, threads: cores) }
-                    else { preview = try await engine.buildPreview(spec, python: runtime, threads: cores) }
+                    else { preview = try await engine.buildPreview(spec, python: runtime, threads: cores, checking: true) }
                     guard operationID == token else { return }
                     try Task.checkCancellation()
                     printPreview = try await validatedPrintVersion(of: spec, design: preview, reusing: validatedPrintPreview,
@@ -2641,7 +2641,7 @@ final class AppState {
                 recordTaskEvent(ProjectActivityEvent(id: event, category: "validation",
                     title: "Validate 3D printing version", status: "running"))
                 if let reused { printing = try await engine.verified(reused, python: python, threads: threads) }
-                else { printing = try await engine.buildPreview(spec, print: true, python: python, threads: threads) }
+                else { printing = try await engine.buildPreview(spec, print: true, python: python, threads: threads, checking: true) }
             }
         } catch let failure as EngineBuildFailure {
             recordTaskEvent(ProjectActivityEvent(id: event, category: "validation",

@@ -38,6 +38,10 @@ final class EngineWorkerRequestTests: XCTestCase {
                                                   sourceAsset: nil, inputAssets: [], validateInputs: true)
         XCTAssertEqual(try object(importing), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n",
                                                "validateInputs": true])
+        let checking = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+                                                 sourceAsset: nil, inputAssets: [], checking: true)
+        XCTAssertEqual(try object(checking), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n",
+                                              "checking": true])
         XCTAssertEqual(try object(.runtime), ["operation": "runtime"])
     }
 

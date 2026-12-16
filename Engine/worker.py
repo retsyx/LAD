@@ -168,12 +168,15 @@ def step_precision(direction):
 def validate_spec(spec):
     """Validate the complete request before importing or calling the CAD kernel."""
     if (not isinstance(spec, dict) or not ROOT_KEYS <= set(spec)
-            or set(spec) - ROOT_KEYS - {"sourceAsset", "sourceValidatedBREP", "inputAssets", "print", "validateInputs"}):
+            or set(spec) - ROOT_KEYS - {"sourceAsset", "sourceValidatedBREP", "inputAssets", "print", "validateInputs",
+                                        "checking"}):
         raise ModelError("Design must contain title, summary, units and a complete Python script.")
     if "print" in spec and spec["print"] is not True:
         raise ModelError("The 3D printing build option must be true when present.")
     if "validateInputs" in spec and spec["validateInputs"] is not True:
         raise ModelError("The input validation build option must be true when present.")
+    if "checking" in spec and spec["checking"] is not True:
+        raise ModelError("The design checking build option must be true when present.")
     for name, maximum in (("title", 160), ("summary", 6000)):
         if not isinstance(spec[name], str) or not 1 <= len(spec[name]) <= maximum:
             raise ModelError(f"{name} must be a nonempty string of at most {maximum} characters.")
@@ -835,12 +838,20 @@ def compound_assembly_from_aliases(shape, namespace, cq):
 class LADBuildMode:
     """The program's `lad` value. `lad.print` is true only while building the
     design's 3D printing version. A program that never reads it has no
-    distinct printing version, so its ordinary geometry serves both."""
-    __slots__ = ("_printing", "printing_read")
+    distinct printing version, so its ordinary geometry serves both.
 
-    def __init__(self, printing):
+    `lad.checking` is true only in builds checking a design while it is made,
+    the agent's builds and the validation of the design it delivers, and
+    false when a saved design is displayed. A program guards its design
+    intent with it, raising when a check fails; its geometry never depends on
+    it, so both builds earn one validation receipt.
+    """
+    __slots__ = ("_printing", "printing_read", "checking")
+
+    def __init__(self, printing, checking=False):
         self._printing = bool(printing)
         self.printing_read = False
+        self.checking = bool(checking)
 
     @property
     def print(self):
@@ -852,7 +863,7 @@ class LADBuildMode:
 
 
 def build_script(script, cq, source_asset=None, input_assets=None, preview_stats=None, printing=False,
-                 validated_inputs=None, exact=True, validate_inputs=False):
+                 validated_inputs=None, exact=True, validate_inputs=False, checking=False):
     """Run ordinary Python with the installed CadQuery/OpenCascade APIs.
 
     This is intentionally not a Python-language security boundary. The native
@@ -862,6 +873,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     `exact` False defers the result's exact checks (see validate_shape).
     `validate_inputs` validates the inputs, as the build importing them into a
     design does; otherwise they are a design's trusted inputs (trusted_input).
+    `checking` sets `lad.checking` (see LADBuildMode).
     """
     import resource
     # Bound individual files (including stderr) before generated Python runs.
@@ -872,7 +884,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
         ceiling = min(ceiling, hard)
     resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling, ceiling))
     import numpy as np
-    build_mode = LADBuildMode(printing)
+    build_mode = LADBuildMode(printing, checking)
     namespace = {"cq": cq, "math": math, "np": np, "lad": build_mode, "__name__": "__lad_model__"}
     namespace["imported_assets"] = {}
     validated_inputs = validated_inputs or ValidatedInputs()
@@ -970,7 +982,7 @@ def build_shape(spec, threads=1, asset_directory=None, preview_stats=None, valid
     return build_script(spec["script"], cq, source_asset, staged, preview_stats=preview_stats,
                         printing=spec.get("print", False),
                         validated_inputs=ValidatedInputs(copies, None if validated_copies is None else Path(validated_copies)),
-                        exact=exact, validate_inputs=validate_inputs)
+                        exact=exact, validate_inputs=validate_inputs, checking=spec.get("checking", False))
 
 
 VALIDATED_COPY_SUFFIX = ".validated.brep"
@@ -7830,6 +7842,7 @@ def validation_hash(spec, directory, cq):
                     "inputAssets": [{"id": asset["id"], "format": asset["format"]}
                                     for asset in spec.get("inputAssets", [])]}
     # The printing version is a different construction of the same program.
+    # `checking` only adds checks that raise, so it constructs the same geometry.
     if spec.get("print"):
         construction["print"] = True
     add(json.dumps(construction, sort_keys=True, separators=(",", ":")).encode())
