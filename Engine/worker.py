@@ -5201,10 +5201,17 @@ def _preview_shading_dots(corners, normals, samples):
     import numpy as np
     first, second = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
     plane = _preview_cross(first, second)
-    area_squared = np.einsum("ni,ni->n", plane, plane)
+    area_squared = np.einsum("ni,ni->n", plane, plane)[:, None]
     offset = samples[..., :3] - corners[:, None, 0]
-    w1 = np.einsum("nsi,ni->ns", _preview_cross(offset, second[:, None]), plane) / area_squared[:, None]
-    w2 = np.einsum("nsi,ni->ns", _preview_cross(first[:, None], offset), plane) / area_squared[:, None]
+    # Barycentric weights of each sample's projection onto its cell's plane,
+    # (offset x second).plane and (first x offset).plane over the plane's
+    # squared area, expanded by the Binet-Cauchy identity into dot products.
+    along_first, along_second = np.einsum("nsi,ni->ns", offset, first), np.einsum("nsi,ni->ns", offset, second)
+    first_first = np.einsum("ni,ni->n", first, first)[:, None]
+    first_second = np.einsum("ni,ni->n", first, second)[:, None]
+    second_second = np.einsum("ni,ni->n", second, second)[:, None]
+    w1 = (along_first * second_second - along_second * first_second) / area_squared
+    w2 = (along_second * first_first - along_first * first_second) / area_squared
     weights = np.stack((1 - w1 - w2, w1, w2), axis=-1)
     # A curved edge may project just outside the flat cell. Ignore samples
     # that leave it substantially, especially on sheared or singular charts.
@@ -5485,10 +5492,13 @@ def _preview_spline_local_basis(knots, degree, parameters, span=None):
     BasisFuns, one degree at a time for all parameters, and its last row of
     quotients for the derivatives. Spans are chosen as
     `_preview_spline_basis` chooses them, unless given as indices into
-    `knots`.
+    `knots`. Knots of a single span give the Bernstein polynomials
+    (`_preview_bernstein_basis`).
     """
     import numpy as np
     x = np.asarray(parameters, dtype=float)
+    if span is None and len(knots) == 2 * degree + 2 and knots[degree + 1] > knots[degree]:
+        return _preview_bernstein_basis(knots[degree], knots[degree + 1], degree, x)
     if span is None:
         span = np.clip(np.searchsorted(knots, x, side="right") - 1, degree, len(knots) - degree - 2)
     steps = np.arange(1, degree + 1)[:, None]
@@ -5505,6 +5515,33 @@ def _preview_spline_local_basis(knots, degree, parameters, span=None):
     derivatives[:-1] -= degree * quotients
     derivatives[1:] += degree * quotients
     return span, values, derivatives
+
+
+def _preview_bernstein_basis(low, high, degree, x):
+    """`_preview_spline_local_basis` for the single span [low, high]: the
+    Bernstein polynomials of `degree` in (x - low) / (high - low) and their
+    derivatives, (degree / width)(B[i - 1] - B[i]) of one degree less.
+
+    Powers and binomial coefficients take a few array operations at any
+    degree, where the recurrence's triangle takes a row per degree.
+    """
+    import numpy as np
+    width = high - low
+    t = (x - low) / width
+    count = len(t)
+    powers, complements = np.ones((degree + 1, count)), np.ones((degree + 1, count))
+    if degree:
+        np.cumprod(np.broadcast_to(t, (degree, count)), axis=0, out=powers[1:])
+        np.cumprod(np.broadcast_to(1 - t, (degree, count)), axis=0, out=complements[1:])
+    binomials = np.asarray([math.comb(degree, i) for i in range(degree + 1)], dtype=float)
+    values = binomials[:, None] * powers * complements[::-1]
+    lower = np.asarray([math.comb(degree - 1, i) for i in range(degree)], dtype=float)[:, None] * (
+        powers[:-1] * complements[-2::-1])
+    derivatives = np.zeros((degree + 1, count))
+    derivatives[1:] += lower
+    derivatives[:-1] -= lower
+    derivatives *= degree / width
+    return np.full(count, degree), values, derivatives
 
 
 def _preview_spline_normals(point, along_u, along_v, rational):
@@ -5623,9 +5660,13 @@ def _preview_spline_patch_samples(group, parameters):
         u, v, uspan, vspan, offsets = (np.empty(count), np.empty(count), np.empty(count, dtype=np.int64),
                                        np.empty(count, dtype=np.int64), [0, 0, 0])
         first, columns, start = np.empty(count, dtype=np.int64), np.empty(count, dtype=np.int64), 0
+        single = ([], [])  # Each direction's rows on a single span, as (start, stop, low, high).
         for sampler, size in group:
             stop = start + size
             u[start:stop], v[start:stop] = sampler.wrapped(parameters[start:stop])
+            for spans, knots, degree in zip(single, (sampler.uknots, sampler.vknots), (p, q)):
+                if len(knots) == 2 * degree + 2 and knots[degree + 1] > knots[degree]:
+                    spans.append((start, stop, knots[degree], knots[degree + 1]))
             for target, values, knots, degree, offset in ((uspan, u, sampler.uknots, p, offsets[0]),
                                                           (vspan, v, sampler.vknots, q, offsets[1])):
                 target[start:stop] = offset + np.clip(np.searchsorted(knots, values[start:stop], side="right") - 1,
@@ -5641,6 +5682,16 @@ def _preview_spline_patch_samples(group, parameters):
         poles = np.concatenate([sampler.poles for sampler, _ in group])
         _, ubasis, uderivatives = _preview_spline_local_basis(uknots, p, u, uspan)
         _, vbasis, vderivatives = _preview_spline_local_basis(vknots, q, v, vspan)
+        # Single spans take the Bernstein polynomials, as a surface evaluated
+        # alone does.
+        for spans, degree, x, values, derivatives in zip(single, (p, q), (u, v), (ubasis, vbasis),
+                                                          (uderivatives, vderivatives)):
+            if spans:
+                sizes = [stop - start for start, stop, _, _ in spans]
+                rows = np.concatenate([np.arange(start, stop) for start, stop, _, _ in spans])
+                _, values[:, rows], derivatives[:, rows] = _preview_bernstein_basis(
+                    np.repeat([low for *_, low, _ in spans], sizes), np.repeat([high for *_, high in spans], sizes),
+                    degree, x[rows])
         rational = any(sampler.rational for sampler, _ in group)
     point, along_u, along_v = np.zeros((count, 4)), np.zeros((count, 4)), np.zeros((count, 4))
     for i in range(p + 1):

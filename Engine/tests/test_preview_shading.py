@@ -323,6 +323,19 @@ class PreviewShadingTests(unittest.TestCase):
         np.testing.assert_array_equal(positions, np.vstack((xyz, (6, 0, 0))))
         np.testing.assert_array_equal(triangles[:2], cells[:2])
 
+    def test_single_span_bases_are_bernstein_polynomials(self):
+        rng = np.random.default_rng(5)
+        for degree in range(1, 15):
+            knots = np.repeat([-1.5, 2.5], degree + 1)
+            # Parameters beyond the span extend its polynomials.
+            parameters = rng.uniform(-2, 3, 200)
+            bernstein = worker._preview_spline_local_basis(knots, degree, parameters)
+            triangle = worker._preview_spline_local_basis(knots, degree, parameters,
+                                                          np.full(len(parameters), degree))
+            np.testing.assert_array_equal(bernstein[0], triangle[0])
+            for computed, expected in zip(bernstein[1:], triangle[1:]):
+                np.testing.assert_allclose(computed, expected, rtol=1e-11, atol=1e-11 * np.abs(expected).max())
+
     def test_spline_samples_match_native_evaluation(self):
         from OCP.BRepAdaptor import BRepAdaptor_Surface
         from OCP.BRepGProp import BRepGProp_Face
