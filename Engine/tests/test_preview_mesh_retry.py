@@ -32,7 +32,12 @@ FIRST = "first native mesh"  # _PreviewNativeMesh: Watson, and Delabella where W
 
 
 def spheres_only(faces, deflection):
-    """A stand-in for _preview_watson_slow that picks every sphere."""
+    """A stand-in for _preview_watson_slow that picks every sphere.
+
+    Patch it in as itself: a mock's call records would keep the faces,
+    which live in their model's allocator, past the model, and release them
+    into freed memory when the garbage collector finds the mock.
+    """
     return [index for index, face in enumerate(faces)
             if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_Sphere]
 
@@ -126,7 +131,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
 
     def test_a_solid_first_meshed_with_delabella_retries_watson_at_the_first_angle(self):
         shape = cq.Compound.makeCompound([trimmed_sphere(), cq.Solid.makeCylinder(2, 5, cq.Vector(10, 0, 0))])
-        with mock.patch.object(worker, "_preview_watson_slow", side_effect=spheres_only):
+        with mock.patch.object(worker, "_preview_watson_slow", spheres_only):
             preview, audited, meshed = self.preview_failing_once(shape, lambda face: face.Center().x < 5, passes=2)
         self.assertEqual([attempt[:3] for attempt in meshed], [(0, FIRST, 0.15), (1, DELABELLA, 0.16), (1, WATSON, 0.15)])
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1])
@@ -317,7 +322,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
             status = BRepMesh.BRepMesh_IncrementalMesh(shape.wrapped, parameters).GetStatusFlags()
             expected[algorithm] = meshes(shape)
         mixed = fixture()
-        with mock.patch.object(worker, "_preview_watson_slow", side_effect=spheres_only):
+        with mock.patch.object(worker, "_preview_watson_slow", spheres_only):
             native = worker._PreviewNativeMesh(mixed.wrapped, parameters)
         self.assertTrue(native.IsDone())
         self.assertEqual(native.GetStatusFlags(), status)
