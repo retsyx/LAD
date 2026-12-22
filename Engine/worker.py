@@ -12,7 +12,7 @@ from bisect import bisect_left
 from collections import deque
 from contextvars import ContextVar
 from contextlib import contextmanager
-from functools import cache
+from functools import cache, cached_property
 import hashlib
 from itertools import accumulate, chain, filterfalse, repeat
 import json
@@ -7605,6 +7605,320 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
     return {"entities": len(document.msp)}
 
 
+def crossed_origin(first, last):
+    """The multiple of 2π inside a parameter range, or None."""
+    from OCP.Precision import Precision
+    tolerance = Precision.PConfusion_s()
+    origin = math.tau * (math.floor((first + tolerance) / math.tau) + 1)
+    return origin if origin < last - tolerance else None
+
+
+def box_gaps(first, second):
+    """Distances between axis-aligned boxes, given as arrays of their lowest
+    and highest corners."""
+    import numpy as np
+    return np.linalg.norm(np.maximum(0.0, np.maximum(first[0] - second[1], second[0] - first[1])), axis=-1)
+
+
+class DistanceShape:
+    """What ClosestPoints needs of a shape, in the coordinates it has without
+    its location, so that every pose of the shape shares it."""
+
+    def __init__(self, shape, cq):
+        from OCP.TopLoc import TopLoc_Location
+        self.cq = cq
+        self.shape = cq.Shape.cast(shape.wrapped.Located(TopLoc_Location()))
+        self.box = self._bounds(self.shape.wrapped)
+
+    @cached_property
+    def projection(self):
+        """An extrema solver for the points projected onto this shape. A
+        solid is its boundary here, so no point is classified against it."""
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+        solver, shape = BRepExtrema_DistShapeShape(), self.shape
+        if shape.ShapeType() == "Solid":
+            shape = self.cq.Compound.makeCompound(_shape_entities(shape, "Shell"))
+        solver.LoadS1(shape.wrapped)
+        return solver
+
+    @cached_property
+    def curves(self):
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        return [BRepAdaptor_Curve(edge.wrapped) for edge in _shape_entities(self.shape, "Edge")]
+
+    @cached_property
+    def pieces(self):
+        """Pieces of the edges: their curves, parameter ranges, whether each
+        is on a line or circle, samples, and boxes around them."""
+        import numpy as np
+        from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_Circle, GeomAbs_Line
+        curves, ranges = [], []
+        for curve in self.curves:
+            count = 1 + curve.NbKnots() // 8 if curve.GetType() == GeomAbs_BSplineCurve else 1
+            bounds = np.linspace(curve.FirstParameter(), curve.LastParameter(), count + 1)
+            curves += [curve] * count
+            ranges += zip(bounds, bounds[1:])
+        ranges = np.array(ranges).reshape(-1, 2)
+        simple = np.array([curve.GetType() in (GeomAbs_Line, GeomAbs_Circle) for curve in curves], bool)
+        points, steps = self.sampled(curves, ranges, 33)
+        return curves, ranges, simple, points, (points.min(axis=1) - steps, points.max(axis=1) + steps)
+
+    @staticmethod
+    def sampled(curves, ranges, count):
+        """Points at even parameters of each curve's range, and the longest
+        distance between two neighbors, as a column."""
+        import numpy as np
+        points = np.array([[curve.Value(value).Coord() for value in values] for curve, values in
+                           zip(curves, np.linspace(*ranges.T, count, axis=1).tolist())]).reshape(-1, count, 3)
+        return points, np.linalg.norm(np.diff(points, axis=1), axis=2).max(axis=1)[:, None]
+
+    @cached_property
+    def surfaces(self):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        return [BRepAdaptor_Surface(face.wrapped) for face in _shape_entities(self.shape, "Face")]
+
+    @cached_property
+    def analytic_gaps(self):
+        """The cylinders, cones, spheres and tori with minima the solver
+        misses, as one array per property, or None. The properties are the
+        lowest and highest corners of their boxes, a point and the direction
+        of their axes, the radius and angle of a straight profile or the
+        center and radius of a round one, whether it is round, whether lines
+        and circles are solved in closed form, and whether minima are only
+        missed for points beyond the apex of a cone."""
+        import numpy as np
+        from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Sphere, GeomAbs_Torus
+        faces = []
+        for surface in self.surfaces:
+            kind = surface.GetType()
+            if kind == GeomAbs_Cylinder:
+                shape = surface.Cylinder()
+                profile = (shape.Radius(), 0.0, False, True)
+            elif kind == GeomAbs_Cone:
+                shape = surface.Cone()
+                profile = (shape.RefRadius(), shape.SemiAngle(), False, False)
+            elif kind == GeomAbs_Sphere:
+                shape = surface.Sphere()
+                profile = (0.0, shape.Radius(), True, True)
+            elif kind == GeomAbs_Torus:
+                shape = surface.Torus()
+                profile = (shape.MajorRadius(), shape.MinorRadius(), True, False)
+            else:
+                continue
+            crossed = crossed_origin(surface.FirstUParameter(), surface.LastUParameter()) is not None or (
+                kind == GeomAbs_Torus and crossed_origin(surface.FirstVParameter(), surface.LastVParameter()) is not None)
+            if crossed or kind == GeomAbs_Cone:
+                axis, box = shape.Position().Axis(), self._bounds(surface.Face())
+                faces.append((box.CornerMin().Coord(), box.CornerMax().Coord(), axis.Location().Coord(),
+                              axis.Direction().Coord(), *profile, not crossed))
+        return [np.array(values) for values in zip(*faces)] or None
+
+    @cached_property
+    def other_surfaces(self):
+        """The surfaces that are neither flat nor analytic, with their faces'
+        bounding boxes."""
+        from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
+        analytic = (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus)
+        return [(surface, self._bounds(surface.Face())) for surface in self.surfaces if surface.GetType() not in analytic]
+
+    @cached_property
+    def arc_gaps(self):
+        """The circular and elliptical edges that cross the origin of their
+        angle: curves, ranges below the origin, and the edges' bounding boxes."""
+        from OCP.BRep import BRep_Tool
+        from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Ellipse
+        arcs = [(curve, crossed_origin(curve.FirstParameter(), curve.LastParameter())) for curve in self.curves
+                if curve.GetType() in (GeomAbs_Circle, GeomAbs_Ellipse)]
+        return [(BRep_Tool.Curve_s(curve.Edge(), 0.0, 0.0), curve.FirstParameter(), origin, self._bounds(curve.Edge()))
+                for curve, origin in arcs if origin is not None]
+
+    @staticmethod
+    def _bounds(shape):
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        box = Bnd_Box()
+        BRepBndLib.Add_s(shape, box)
+        return box
+
+
+class ClosestPoints:
+    """Finds the closest points OpenCascade's extrema solver misses.
+
+    To pair an edge with a cylinder, cone, sphere or torus, the solver maps
+    points of the edge to surface parameters in [0, 2π), and moves them all up
+    a period when the face's range ends beyond 2π. If the range also starts
+    below 2π, as on a rim revolved from one arc, no minimum between its start
+    and 2π is found. Points beyond the apex of a cone, along its axis, are
+    mapped to the wrong side of it. Circular and elliptical edges have the
+    first gap in their own angle when paired with any other curved surface.
+    Points near the minima in these gaps are found here.
+
+    From there, and from the solver's result, which can be off where it
+    samples too coarsely or underestimates a face's bounding box, the closest
+    points move until each is the nearest to the other. The result is always
+    the distance between two points of the shapes, so it can only correct an
+    overstated distance.
+    """
+
+    def __init__(self, cq):
+        self.cq = cq
+        self.shapes = {}
+
+    def nearer(self, first, second, distance, points, owners):
+        """The shorter (distance, points, supporting subshapes, owners), or
+        None if the given distance is the minimum.
+
+        `first` and `second` map stable keys to each side's located shapes.
+        `owners` are the keys of the shapes with the given closest points.
+        """
+        from OCP.Precision import Precision
+        sides = []
+        for group in (first, second):
+            for key, shape in group.items():
+                if key not in self.shapes:
+                    self.shapes[key] = DistanceShape(shape, self.cq)
+            sides.append({key: (self.shapes[key], shape.wrapped.Location()) for key, shape in group.items()})
+        limit, best = distance - Precision.Confusion_s(), None
+        starts = [] if None in owners else [(0.0, points[0], owners, False)]
+        boxes = [{key: shape.box.Transformed(location.Transformation()) for key, (shape, location) in side.items()}
+                 for side in sides]
+        for a, b in ((a, b) for a in first for b in second if boxes[0][a].Distance(boxes[1][b]) < limit):
+            for reverse in (False, True):
+                pair = (sides[0][a], sides[1][b])[::-1 if reverse else 1]
+                starts += [(bound, point, [a, b], reverse) for bound, point in self._missed(*pair, limit)]
+        for bound, point, owners, reverse in sorted(starts, key=lambda start: start[0]):
+            if bound >= limit:
+                break
+            pair = (sides[0][owners[0]], sides[1][owners[1]])[::-1 if reverse else 1]
+            found = self._settled(*pair, point)
+            if found is not None and found[0] < limit:
+                limit = found[0] - Precision.Confusion_s()
+                best = (found[0], *(ends[::-1 if reverse else 1] for ends in found[1:]), owners)
+        return best
+
+    def _missed(self, edged, faced, limit):
+        """Points of the first shape's edges near a minimum the solver misses
+        on the second shape's faces, each with a lower bound of the distance
+        there, if that is below the limit."""
+        from OCP.Extrema import Extrema_ExtCS, Extrema_POnCurv, Extrema_POnSurf
+        from OCP.GeomAdaptor import GeomAdaptor_Curve
+        from OCP.gp import gp_Pnt
+        from OCP.Precision import Precision
+        (edged, edged_location), (faced, faced_location) = edged, faced
+        starts, to_faces = [], faced_location.Inverted().Multiplied(edged_location).Transformation()
+        if edged.curves and faced.analytic_gaps:
+            starts += [(bound, gp_Pnt(*point).Transformed(edged_location.Transformation()))
+                       for bound, point in self._near_analytic(edged.pieces, faced.analytic_gaps, to_faces, limit)]
+        for curve, first, last, box in edged.arc_gaps if faced.other_surfaces else ():
+            arc, box = GeomAdaptor_Curve(curve.Transformed(to_faces), first, last), box.Transformed(to_faces)
+            for surface, face_box in faced.other_surfaces:
+                if box.Distance(face_box) >= limit:
+                    continue
+                extrema = Extrema_ExtCS(arc, surface, Precision.PConfusion_s(), Precision.PConfusion_s())
+                if not extrema.IsDone() or extrema.IsParallel():
+                    continue
+                for index in range(1, extrema.NbExt() + 1):
+                    distance = math.sqrt(extrema.SquareDistance(index))
+                    if distance < limit:
+                        on_edge = Extrema_POnCurv()
+                        extrema.Points(index, on_edge, Extrema_POnSurf())
+                        starts.append((distance, on_edge.Value().Transformed(faced_location.Transformation())))
+        return [(bound, point.Coord()) for bound, point in starts]
+
+    @staticmethod
+    def _near_analytic(pieces, gaps, to_faces, limit):
+        """The part of _missed for analytic faces, in the edges' coordinates.
+
+        The distance to a face is at least that to its whole surface, and
+        that to its box. The least of either along an edge is found among
+        samples, then among finer ones around each low one.
+        """
+        import numpy as np
+        curves, ranges, simple, samples, corners = pieces
+        low, high, origins, axes, sizes, others, rounded, solved, beyond = gaps
+        matrix = np.array([[to_faces.Value(row, column) for column in range(1, 5)] for row in range(1, 4)])
+        turn, shift = matrix[:, :3].T, matrix[:, 3]
+
+        def distances(points, faces):
+            points = points @ turn + shift
+            offsets = points - origins[faces, None]
+            heights = (offsets * axes[faces, None]).sum(axis=2)
+            radii = np.linalg.norm(offsets - heights[..., None] * axes[faces, None], axis=2)
+            size, other = sizes[faces, None], others[faces, None]
+            result = np.abs(np.where(rounded[faces, None], np.hypot(radii - size, heights) - other,
+                                     (radii - size) * np.cos(other) - heights * np.sin(other)))
+            result = np.maximum(result, box_gaps((points, points), (low[faces, None], high[faces, None])))
+            return np.where(beyond[faces, None] & (size + heights * np.tan(other) >= 0.0), np.inf, result)
+
+        center, half = (corners[0] + corners[1]) / 2 @ turn + shift, (corners[1] - corners[0]) / 2 @ np.abs(turn)
+        boxes = center - half, center + half
+        faces = np.flatnonzero((box_gaps((low, high), (boxes[0].min(axis=0), boxes[1].max(axis=0))) < limit)
+                               & ~(solved & simple.all()))
+        if not len(faces):
+            return []
+        near = box_gaps((low[faces, None], high[faces, None]), boxes) < limit
+        rows, edges = np.nonzero(near & ~(solved[faces, None] & simple))
+        faces = faces[rows]
+        result = distances(samples[edges], faces)
+        # Among equal neighbors, as along a coaxial circle, only one is low.
+        sides = np.pad(result, ((0, 0), (1, 1)), constant_values=np.inf)
+        rows, columns = np.nonzero((result < sides[:, :-2] - 1e-9) & (result <= sides[:, 2:] + 1e-9))
+        faces, edges = faces[rows], edges[rows]
+        if not len(faces):
+            return []
+        first, last = ranges[edges].T
+        step = (last - first) / (samples.shape[1] - 1)
+        middle = first + columns * step
+        points, steps = DistanceShape.sampled([curves[edge] for edge in edges], np.stack(
+            [np.maximum(middle - step, first), np.minimum(middle + step, last)], axis=1), 9)
+        result = distances(points, faces)
+        bounds = result.min(axis=1) - steps[:, 0]
+        return [(float(bounds[row]), points[row, result[row].argmin()].tolist()) for row in np.flatnonzero(bounds < limit)]
+
+    def _settled(self, first, second, start):
+        """The (distance, points, supporting subshapes) of points that are
+        each the nearest to the other, from a point near the first shape.
+
+        Projecting from one shape to the other and back converges slowly
+        between nearly parallel boundaries. Anderson acceleration makes up
+        for it; a step that leads away restarts from the best points.
+        """
+        import numpy as np
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+        from OCP.gp import gp_Pnt
+
+        def project(point, side):
+            shape, location = side
+            solver = shape.projection
+            solver.LoadS2(BRepBuilderAPI_MakeVertex(
+                gp_Pnt(*map(float, point)).Transformed(location.Inverted().Transformation())).Vertex())
+            if not solver.Perform() or not solver.NbSolution():
+                return None
+            nearest = solver.PointOnShape1(1).Transformed(location.Transformation()).Coord()
+            return solver.Value(), nearest, solver.SupportOnShape1(1).Moved(location)
+
+        best, start, steps = None, np.array(start), []
+        for _ in range(40):
+            across = project(start, second)
+            back = across and project(across[1], first)
+            if not back:
+                break
+            step = np.array(back[1]) - start
+            if best is None or back[0] < best[0]:
+                best = (back[0], [list(back[1]), list(across[1])], [back[2], across[2]])
+            elif steps:
+                steps, start = [], np.array(best[1][0])
+                continue
+            if best[0] <= CONTACT_DISTANCE or np.linalg.norm(step) <= 1e-5 * best[0]:
+                break
+            steps = (steps + [(step, np.array(back[1]))])[-4:]
+            start = steps[-1][1]
+            if len(steps) > 1:
+                changes = [np.diff(column, axis=0).T for column in map(np.array, zip(*steps))]
+                start = start - changes[1] @ np.linalg.lstsq(changes[0], step, rcond=1e-10)[0]
+        return best
+
+
 def measure_brep(spec, asset_directory, cq, threads):
     """Exact selected properties and separation on native rigidly posed solids.
 
@@ -7667,15 +7981,21 @@ def measure_brep(spec, asset_directory, cq, threads):
     extrema.Perform()
     if not extrema.IsDone() or not extrema.NbSolution():
         raise ModelError("OpenCascade could not determine a minimum distance between these items.")
+    distance = extrema.Value()
     first, second = list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())
-    owners = [feature["solidIndex"] for feature in features] + list(indices)
-    report["closestFeatures"] = closest_features(extrema, FeatureFinder(solids), [owners[0]], [owners[1]])
+    owners, finder = [feature["solidIndex"] for feature in features] + list(indices), FeatureFinder(solids)
+    report["closestFeatures"] = closest_features(extrema, finder, [owners[0]], [owners[1]])
+    if distance > CONTACT_DISTANCE:
+        nearer = ClosestPoints(cq).nearer({0: entities[0]}, {1: entities[1]}, distance, [first, second], [0, 1])
+        if nearer is not None:
+            distance, (first, second), supports, _ = nearer
+            report["closestFeatures"] = [finder.find(support, [owner]) for support, owner in zip(supports, owners)]
     metrics = []
 
     def metric(identity, label, values, unit):
         metrics.append({"id": identity, "label": label, "values": values, "unit": unit})
 
-    metric("pair:distance", "Minimum distance", [extrema.Value()], "mm")
+    metric("pair:distance", "Minimum distance", [distance], "mm")
     metric("pair:delta", "Delta X, Y, Z", [b - a for a, b in zip(first, second)], "mm")
     metric("pair:first", "Closest point 1", first, "mm")
     metric("pair:second", "Closest point 2", second, "mm")
@@ -7755,7 +8075,7 @@ def clearance_brep(spec, asset_directory, cq, threads):
     def combined(posed, indices):
         return posed[indices[0]] if len(indices) == 1 else cq.Compound.makeCompound([posed[index] for index in indices])
 
-    samples = []
+    samples, closest = [], ClosestPoints(cq)
     for records in poses:
         posed = posed_solids(solids, records, cq)
         finder = FeatureFinder(posed)
@@ -7770,9 +8090,15 @@ def clearance_brep(spec, asset_directory, cq, threads):
             if not extrema.IsDone() or not extrema.NbSolution():
                 raise ModelError("OpenCascade could not determine the clearance between these parts.")
             distance = max(0.0, extrema.Value())
-            item = {"distance": distance,
-                    "closestPoints": [list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())],
-                    "closestFeatures": closest_features(extrema, finder, first, second)}
+            points = [list(extrema.PointOnShape1(1).Coord()), list(extrema.PointOnShape2(1).Coord())]
+            features = closest_features(extrema, finder, first, second)
+            if distance > CONTACT_DISTANCE:
+                nearer = closest.nearer({index: posed[index] for index in first}, {index: posed[index] for index in second},
+                                        distance, points, [feature and feature["solidIndex"] for feature in features])
+                if nearer is not None:
+                    distance, points, supports, owners = nearer
+                    features = [finder.find(support, [owner]) for support, owner in zip(supports, owners)]
+            item = {"distance": distance, "closestPoints": points, "closestFeatures": features}
             if distance <= CONTACT_DISTANCE:
                 common = BRepAlgoAPI_Common(a.wrapped, b.wrapped)
                 volume = None

@@ -289,9 +289,12 @@ can mesh and measure differently from the built one in the last bits.
 
 A `clearance` request contains `pairs` (1–8 pairs of two disjoint, nonempty
 solid-index groups) and `poses` (1–361 sparse `solidTransforms` lists). For each
-pose and pair it returns the exact OpenCascade minimum distance and closest
-points; a distance within 1e-6 mm adds the common volume (`overlapVolume`,
-null if the Boolean fails), which separates contact from interference.
+pose and pair it returns the exact minimum distance and closest points; a
+distance within 1e-6 mm adds the common volume (`overlapVolume`, null if the
+Boolean fails), which separates contact from interference. OpenCascade's
+extrema solver misses closest points between an edge and a curved face whose
+angle runs across 0°, or a cone when the edge is beyond its apex, and then
+overstates the distance. `ClosestPoints` finds them, here and for `measure`.
 `closestFeatures` names the vertex, edge or face each closest point lies on
 (null where OpenCascade reports no support), and an interference adds
 `interferenceFeatures`, at most 64 faces per side that the Boolean keeps.
