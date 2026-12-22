@@ -147,10 +147,11 @@ struct CameraRig: Equatable {
     }
 
     /// Snapshot of this pose's projection. Evaluating the trigonometric basis
-    /// once keeps repeated projection of many points cheap.
-    func projection(width: Double, height: Double) -> Projection {
+    /// once keeps repeated projection of many points cheap. A camera that
+    /// magnifies a parallel projection passes its own scale.
+    func projection(width: Double, height: Double, orthographicScale: Double? = nil) -> Projection {
         Projection(position: eye, right: right, up: up, backward: backward, tangent: tangent,
-                   orthographic: usesOrthographicProjection, orthographicScale: orthographicScale,
+                   orthographic: usesOrthographicProjection, orthographicScale: orthographicScale ?? self.orthographicScale,
                    width: width, height: height)
     }
 

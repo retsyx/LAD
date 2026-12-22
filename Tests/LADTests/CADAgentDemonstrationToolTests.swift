@@ -675,6 +675,37 @@ final class CADAgentPickToolTests: XCTestCase {
         }
         XCTAssertNotNil(try AgentToolCatalog.external()["lad_pick"], "External clients can pick too.")
     }
+
+    /// A parallel projection's zoom magnifies the image; vertices and edges
+    /// are picked where the magnified image shows them.
+    @MainActor
+    func testPicksVerticesWhereAZoomedParallelImageShowsThem() async throws {
+        let fixture = try DemonstrationToolFixture(jointed: false)
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let corner = SIMD3(1.0, -2, 1)
+        for projection in ["isometric", "perspective"] {
+            var fitted = try CADAgentCamera().resolved(view: "top", bounds: fixture.preview.bounds, width: 320, height: 256,
+                                                       orthographic: projection == "isometric").rig
+            let distance = fitted.distance
+            func pixel(zoom: Double) -> [Double] {
+                fitted.distance = distance / zoom
+                let projected = fitted.project(corner, width: 320, height: 256)
+                return [projected.x, 256 - projected.y]
+            }
+            for zoom in [0.5, 1, 1.5, 2] where (0..<256).contains(pixel(zoom: zoom)[1]) {
+                // Where this image shows the corner, and where the others do.
+                let others = [0.5, 1, 1.5, 2].filter { $0 != zoom && (0..<256).contains(pixel(zoom: $0)[1]) }
+                let result = try await tools.handle(name: "lad_pick", arguments: [
+                    "view": "top", "projection": projection, "zoom": zoom, "width": 320, "height": 256,
+                    "points": ([zoom] + others).map { pixel(zoom: $0) }])
+                let picks = try XCTUnwrap(result.metadata["picks"] as? [[String: Any]])
+                let features = picks.map { ($0["feature"] as? [String: Any])?["id"] as? String }
+                XCTAssertEqual(features[0], fixture.corners[1].id, "\(projection) at zoom \(zoom)")
+                XCTAssertFalse(features.dropFirst().contains(fixture.corners[1].id), "\(projection) at zoom \(zoom): \(features)")
+            }
+        }
+    }
 }
 
 /// A successful response saves the demonstration staged during its turn,

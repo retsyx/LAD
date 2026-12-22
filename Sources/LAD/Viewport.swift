@@ -2863,10 +2863,14 @@ final class CADSceneView: NSView {
             // its silhouette. Never select topology through another part.
             guard let hit = surfaceHit(at: NSPoint(x: screen.x, y: screen.y)) else { return true }
             let hitWorld = SIMD3(Double(hit.worldCoordinates.x), Double(hit.worldCoordinates.y), Double(hit.worldCoordinates.z))
-            let unitsPerPoint = 2 * rig.orthographicScale / max(bounds.height, 1)
+            let unitsPerPoint = 2 * drawnOrthographicScale / max(bounds.height, 1)
             return simd_dot(hitWorld - world, rig.backward) <= max(rig.radius * 1e-5, unitsPerPoint * 1.5)
         })
     }
+
+    /// The camera's own scale: an agent's parallel projection zooms by it,
+    /// and leaves the rig at the unzoomed distance.
+    private var drawnOrthographicScale: Double { cameraNode.camera?.orthographicScale ?? rig.orthographicScale }
 
     /// What a click at `point` picks: the visible part under it, the native
     /// feature it selects, and where its ray meets the visible surface.
@@ -2896,7 +2900,8 @@ final class CADSceneView: NSView {
     private func projectFeatures(_ topology: CADTopology) -> ProjectedFeatures {
         // Snapshot the camera once. Recomputing its trigonometric basis for
         // every polyline endpoint stalls the first hover after navigation.
-        let projection = rig.projection(width: Double(bounds.width), height: max(Double(bounds.height), 1))
+        let projection = rig.projection(width: Double(bounds.width), height: max(Double(bounds.height), 1),
+                                        orthographicScale: drawnOrthographicScale)
         let plane = presentedSectionPlane
         func worldPoint(_ position: [Double], solid: Int) -> SIMD3<Double>? {
             guard validFeaturePoint(position) else { return nil }
