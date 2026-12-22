@@ -7494,6 +7494,76 @@ def face_drawing_plane(face, cq):
     return cq.Plane(center - normal * (center - point).dot(normal), x_dir, normal)
 
 
+def _dxf_edge(edge, cq):
+    """The edge itself, or a periodic spline's edge on the same curve without
+    its period.
+
+    CadQuery cuts the edge's range out of its curve with OpenCascade's
+    SplitBSplineCurve, which returns a different curve when a periodic
+    spline's range falls short of the full period by less than its tolerance.
+    Reading a closed edge from BREP text leaves it such a range: the end
+    parameter can be one rounding step off.
+    """
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.GeomAbs import GeomAbs_BSplineCurve
+    from OCP.Precision import Precision
+    adaptor = BRepAdaptor_Curve(edge.wrapped)
+    if adaptor.GetType() != GeomAbs_BSplineCurve:
+        return edge
+    curve = adaptor.BSpline()
+    if not curve.IsPeriodic():
+        return edge
+    first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+    curve.SetOrigin(first, Precision.PConfusion_s())
+    curve.SetNotPeriodic()
+    return cq.Edge(BRepBuilderAPI_MakeEdge(
+        curve, max(first, curve.FirstParameter()), min(last, curve.LastParameter())).Edge())
+
+
+def _dxf_deviation(entity, edge, plane):
+    """The largest distance between a DXF entity and the edge it draws, at
+    equal fractions of their parameter ranges.
+
+    An entity's parameter is a linear function of its edge's, in the same or
+    the opposite direction. A full circle records no start.
+    """
+    import numpy as np
+    from ezdxf.math import BSpline, Vec3
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    kind, fractions = entity.dxftype(), np.linspace(0, 1, 17)
+    if kind == "SPLINE":
+        curve = BSpline(entity.control_points, entity.dxf.degree + 1, entity.knots, entity.weights or None)
+        knots = np.unique(curve.knots())
+        # Enough points in every span to tell two polynomials apart.
+        steps = np.arange(curve.order) / curve.order
+        parameters = np.append((knots[:-1, None] + np.diff(knots)[:, None] * steps).ravel(), knots[-1])
+        fractions = (parameters - knots[0]) / (knots[-1] - knots[0])
+        drawn = curve.points(parameters)
+    elif kind == "LINE":
+        drawn = [entity.dxf.start.lerp(entity.dxf.end, fraction) for fraction in fractions]
+    elif kind == "ARC":
+        start, end = entity.dxf.start_angle, entity.dxf.end_angle
+        drawn = entity.vertices(start + (end - start) % 360 * fractions)
+    elif kind == "ELLIPSE":
+        start, end = entity.dxf.start_param, entity.dxf.end_param
+        drawn = entity.vertices(start + (end - start if end > start else end - start + math.tau) * fractions)
+
+    adaptor, to_drawing = BRepAdaptor_Curve(edge.wrapped), plane.fG.wrapped.Trsf()
+    first, last = adaptor.FirstParameter(), adaptor.LastParameter()
+    exact = [Vec3(adaptor.Value(first + (last - first) * fraction).Transformed(to_drawing).Coord())
+             for fraction in fractions]
+    if kind == "CIRCLE":
+        center, radius = entity.dxf.center, entity.dxf.radius
+        drawn = [center + Vec3(point.x - center.x, point.y - center.y).normalize(radius) for point in exact]
+
+    def deviation(points):
+        return max(a.distance(b) for a, b in zip(points, drawn))
+
+    drawn = list(drawn)
+    return min(deviation(exact), deviation(exact[::-1]))
+
+
 def export_face_dxf(spec, asset_directory, output, cq, threads):
     """Draw one planar face as an exact 2D DXF, without replaying or meshing.
 
@@ -7519,10 +7589,14 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
         raise ModelError("Only a flat face can be exported as a DXF drawing.")
     from cadquery.occ_impl.exporters.dxf import DxfDocument
     from ezdxf import zoom
-    document = DxfDocument()
+    document, plane = DxfDocument(), face_drawing_plane(face, cq)
+    edges = [edge for wire in face.Wires() for edge in wire]
     # The exporter moves a workplane's contents from its plane onto the
     # drawing's XY plane. A bare shape would also skip its spline conversion.
-    document.add_shape(cq.Workplane(face_drawing_plane(face, cq)).add(face))
+    document.add_shape(cq.Workplane(plane).add([_dxf_edge(edge, cq) for edge in edges]))
+    if any(not _dxf_deviation(entity, edge, plane) <= GEOMETRY_TOLERANCE_MM
+           for edge, entity in zip(edges, document.msp, strict=True)):
+        raise ModelError("The DXF drawing does not follow the edges of the selected face.")
     zoom.extents(document.msp)
     path = output / "face.dxf"
     document.document.saveas(path)

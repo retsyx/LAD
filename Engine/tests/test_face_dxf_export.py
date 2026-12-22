@@ -1,5 +1,6 @@
 """A selected planar face exports as an exact 2D DXF seen from outside."""
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +27,13 @@ def plate():
             .cut(slot)
             .cut(cq.Solid.makeCylinder(6, 20, cq.Vector(30, 40, -5)))
             .cut(spline))
+
+
+def ring(count, radius, center=(0, 0)):
+    """Uneven points around a center, for a closed periodic spline."""
+    return [(center[0] + radius * (1 + 0.25 * math.sin(5 * index + count)) * math.cos(2 * math.pi * index / count),
+             center[1] + radius * (1 + 0.25 * math.cos(3 * index + count)) * math.sin(2 * math.pi * index / count))
+            for index in range(count)]
 
 
 def face_index(solid, normal):
@@ -145,6 +153,99 @@ class FaceDXFExportTests(unittest.TestCase):
         self.assert_bounds(posed, [cy - 40, -cx], [cy, 60 - cx])
         circle = next(entity for entity in posed if entity.dxftype() == 'CIRCLE')
         self.assertAlmostEqual((circle.dxf.center - (cy - 20, 12 - cx, 0)).magnitude, 0, places=9)
+
+    def assert_follows_face(self, entities, face):
+        """The drawn curves lie on the face's edges and are as long."""
+        import cadquery as cq
+        import numpy as np
+        edges, plane = cq.Compound.makeCompound(face.Edges()), worker.face_drawing_plane(face, cq)
+        length = 0
+        for entity in entities:
+            kind = entity.dxftype()
+            if kind == 'LINE':
+                points = [entity.dxf.start, entity.dxf.end]
+            elif kind == 'SPLINE':
+                points = list(entity.construction_tool().approximate(400))
+            elif kind == 'ELLIPSE':
+                start, end = entity.dxf.start_param, entity.dxf.end_param
+                points = list(entity.vertices(np.linspace(start, end if end > start else end + math.tau, 401)))
+            else:
+                start, end = (0, 360) if kind == 'CIRCLE' else (entity.dxf.start_angle, entity.dxf.end_angle)
+                points = list(entity.vertices(np.linspace(start, end if end > start else end + 360, 401)))
+            length += sum((b - a).magnitude for a, b in zip(points, points[1:]))
+            for point in points[::20]:
+                vertex = cq.Vertex.makeVertex(*plane.toWorldCoords(tuple(point)).toTuple())
+                self.assertLess(vertex.distance(edges), 1e-6, kind)
+        self.assertAlmostEqual(length / sum(edge.Length() for edge in face.Edges()), 1, delta=5e-3)
+
+    def assert_flat_faces_are_followed(self, solid, **fields):
+        import cadquery as cq
+        with tempfile.TemporaryDirectory() as directory:
+            worker.write_brep(cq.Compound.makeCompound([solid]), Path(directory) / 'source.brep')
+            saved = worker.read_brep({'brepAsset': 'source.brep'}, Path(directory), cq, 2)
+        saved = worker.posed_solids(saved.Solids(), fields.get('solidTransforms', []), cq)[0]
+        drawn = []
+        for index, face in enumerate(worker._shape_entities(saved, 'Face')):
+            if face.geomType() == 'PLANE':
+                entities = self.drawing([solid], 0, index, **fields)
+                self.assert_follows_face(entities, face)
+                drawn += [entity.dxftype() for entity in entities]
+        return drawn
+
+    def test_periodic_spline_outlines_follow_the_faces_of_a_saved_solid(self):
+        import cadquery as cq
+        pose = {'solid': 0, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
+        for count in (5, 7, 8, 10):
+            tilted = cq.Workplane(cq.Plane((7, -3, 12), (1, 0.2, 0.4), (count - 7, 2, 3)))
+            blank = tilted.spline(ring(count, 20), periodic=True).close().extrude(5)
+            hole = ring(count + 1, 5, (2, 1))
+            shapes = {
+                'outer': blank,
+                'drawn hole': tilted.rect(60, 50).spline(hole, periodic=True).close().extrude(5),
+                'cut hole': blank.cut(tilted.spline(hole, periodic=True).close().extrude(20, both=True)),
+                'horizontal': cq.Workplane().spline(ring(count, 20), periodic=True).close().extrude(5),
+            }
+            for name, shape in shapes.items():
+                solid = shape.val()
+                located = solid.moved(cq.Location(cq.Vector(30, -8, 4), cq.Vector(1, 2, 3), 25 * count))
+                with self.subTest(name=name, points=count):
+                    self.assertEqual(set(self.assert_flat_faces_are_followed(solid)) - {'LINE'}, {'SPLINE'})
+                    self.assert_flat_faces_are_followed(located, solidTransforms=[pose])
+
+    def test_every_other_outline_passes_the_check_from_both_sides(self):
+        import cadquery as cq
+        tilted = cq.Workplane(cq.Plane((7, -3, 12), (1, 0.2, 0.4), (-1, 2, 3)))
+        shapes = [
+            (tilted.ellipse(20, 9).ellipse(8, 3, rotation_angle=30).extrude(4), {'ELLIPSE'}),
+            (tilted.ellipseArc(20, 12, 20, 250, 15, startAtCurrent=False).close().extrude(4), {'ELLIPSE', 'LINE'}),
+            (tilted.circle(20).slot2D(16, 6, 25).extrude(4), {'CIRCLE', 'ARC', 'LINE'}),
+            (tilted.moveTo(20, 0).radiusArc((-3, 19), 22).close().extrude(4), {'ARC', 'LINE'}),
+            (tilted.moveTo(*ring(6, 20)[0]).spline(ring(6, 20)[1:], includeCurrent=True).close().extrude(4),
+             {'SPLINE', 'LINE'}),
+        ]
+        for shape, kinds in shapes:
+            for solid in (shape.val(), shape.val().mirror('XY')):
+                with self.subTest(kinds=kinds):
+                    self.assertEqual(set(self.assert_flat_faces_are_followed(solid)), kinds)
+
+    def test_a_drawing_that_leaves_the_edges_is_refused(self):
+        from cadquery.occ_impl.exporters.dxf import DxfDocument
+        original = DxfDocument._dxf_spline.__func__
+
+        def moved(cls, edge, plane):
+            kind, attributes = original(cls, edge, plane)
+            x, y, z = attributes['control_points'][1]
+            attributes['control_points'][1] = (x + 0.01, y, z)
+            return kind, attributes
+
+        solid = plate()
+        index = face_index(solid, (0, 0, 1))
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(DxfDocument, '_dxf_spline', classmethod(moved))):
+            folder = Path(directory)
+            with self.assertRaisesRegex(worker.ModelError, 'does not follow the edges'):
+                self.export(folder, [solid], {'kind': 'face', 'solidIndex': 0, 'localIndex': index})
+            self.assertFalse((folder / 'face.dxf').exists())
 
     def test_curved_and_invalid_faces_fail_without_writing_a_drawing(self):
         import cadquery as cq
