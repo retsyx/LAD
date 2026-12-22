@@ -293,6 +293,7 @@ def execute(spec,directory,output,threads=1,*,worker):
         result=envelope(context,{"context":context,"revision":revision})
     else:
         context=attach_reference(read_json(directory,spec["contextAsset"]),directory,spec.get("referenceAsset"))
+        context["measure_shape"]=worker._shape_measurements
         revision=read_json(directory,spec["revisionAsset"]) if spec.get("revisionAsset") else {}
         if revision and (revision.get("context_ref")!=context["id"] or revision.get("source_hash")!=context["source_hash"]):
             raise ValueError("Revision belongs to another reference context")

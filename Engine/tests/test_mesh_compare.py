@@ -9,13 +9,14 @@ import cadquery as cq
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from mesh_compare import compare,check_requirements,audit_body,geometry_digest
 from mesh_bounds import verify
+from worker import _shape_measurements
 
 
 def context_for(shape,delta=.03,explicit=True):
     vertices,triangles=shape.copy(mesh=False).tessellate(.03,.35)
     points=np.asarray([p.toTuple() for p in vertices]);indices=np.asarray(triangles,int)
     digest=hashlib.sha256(points.tobytes()+indices.tobytes()).hexdigest()
-    return {'id':'context-'+digest[:16],'source_hash':digest,'units':'mm','vertices':points.tolist(),'triangles':indices.tolist(),'max_deviation':delta,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}} if explicit else {}}
+    return {'id':'context-'+digest[:16],'source_hash':digest,'units':'mm','vertices':points.tolist(),'triangles':indices.tolist(),'max_deviation':delta,'measure_shape':_shape_measurements,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}} if explicit else {}}
 
 
 def target(shape,context,**values):
@@ -29,7 +30,7 @@ def cylinder_reference(count=24):
         a,b=ring[i],ring[(i+1)%count];c,d=a+[0,0,2],b+[0,0,2]
         faces.extend([[a,b,d],[a,d,c],[[0,0,0],b,a],[[0,0,2],c,d]])
     vertices=np.asarray(faces).reshape(-1,3)
-    return {'id':'coarse-cylinder','source_hash':'coarse-cylinder-source','units':'mm','vertices':vertices.tolist(),'triangles':np.arange(len(vertices)).reshape(-1,3).tolist(),'max_deviation':.03,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}}}
+    return {'id':'coarse-cylinder','source_hash':'coarse-cylinder-source','units':'mm','vertices':vertices.tolist(),'triangles':np.arange(len(vertices)).reshape(-1,3).tolist(),'max_deviation':.03,'measure_shape':_shape_measurements,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}}}
 
 
 class IterativeComparisonTests(unittest.TestCase):
@@ -56,6 +57,15 @@ class IterativeComparisonTests(unittest.TestCase):
         self.assertTrue(preview['geometry']['discrepancies'])
         self.assertTrue(all(s['distance'] is None for s in preview['source_samples']))
         self.assertEqual(compare(context,{'shape':None},quality='final')['acceptance'],'fail')
+
+    def test_volume_requirement_measures_many_spanned_splines_exactly(self):
+        ring=[(math.cos(math.pi*i/18)*(20+1.5*math.cos(math.pi*i/3)),math.sin(math.pi*i/18)*(20+1.5*math.cos(math.pi*i/3))) for i in range(36)]
+        shape=cq.Workplane('XY').spline(ring,periodic=True).close().extrude(5).val();context=context_for(cq.Solid.makeBox(1,1,1))
+        curve=next(e for e in shape.Edges() if e.geomType()=='BSPLINE');first,last=curve.bounds()
+        points=np.asarray([curve.positionAt(first+(last-first)*i/20000,mode='parameter').toTuple() for i in range(20000)]);after=np.roll(points,-1,axis=0)
+        volume=abs((points[:,0]*after[:,1]-after[:,0]*points[:,1]).sum())/2*5
+        result=check_requirements(context,target(shape,context),[{'id':'volume','kind':'volume','minimum':volume*(1-1e-5),'maximum':volume*(1+1e-5)}])[0]
+        self.assertEqual(result['status'],'pass',(result,volume))
 
     def test_positive_box_and_step_readback_have_full_bounded_pass(self):
         import tempfile

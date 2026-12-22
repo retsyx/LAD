@@ -137,7 +137,7 @@ class PrintArrangementTests(unittest.TestCase):
             normals, points, weights, planes, _ = worker._print_surface_samples(solid)
             placed = oriented([solid])[0]
         self.assertGreater(len(normals), len(planes) + 10)
-        self.assertAlmostEqual(sum(weights), solid.Area(), places=6)
+        self.assertAlmostEqual(sum(weights), worker._shape_measurements(solid)[0], places=6)
         for normal, point, weight in zip(normals, points, weights):
             self.assertTrue(all(math.isfinite(value) for value in (*normal, *point, weight)))
             self.assertAlmostEqual(sum(value * value for value in normal), 1, places=6)

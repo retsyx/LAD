@@ -121,13 +121,18 @@ the remaining faces take per-face retriangulation and coverage repair, in their
 original order with the same limits and errors, so the preview is identical to
 auditing each face separately.
 
-Exact area/volume and centroid queries share one native integral. Part bounds
-are computed once from analytic geometry and reused for whole-design bounds
-and meshing deflection. Final validation hands its statistics directly to the
-matching preview through a consumed, build-local object; no measurements are
-cached on mutable shapes or retained across builds. Wire perimeters use the
-same native curve adaptor and integrator as CadQuery, with indexed extraction
-for single-edge wires.
+Exact area/volume and centroid queries share one native integral. OpenCascade
+applies one fixed rule across a whole face, which can miss the area inside a
+closed spline of many spans by a tenth. A face on a surface of several spans,
+or trimmed by curves of several, is therefore integrated span by span
+(`_has_spans`, `_face_integrals`), to about 1e-7 of its area. Report
+`_shape_measurements`, not CadQuery's `Volume()`, `Area()` or `Center()`, so
+that all numbers agree. Part bounds are computed once from analytic geometry
+and reused for whole-design bounds and meshing deflection. Final validation
+hands its statistics directly to the matching preview through a consumed,
+build-local object; no measurements are cached on mutable shapes or retained
+across builds. Wire perimeters use the same native curve adaptor and
+integrator as CadQuery, with indexed extraction for single-edge wires.
 
 Without `--defer-step`, the standalone CLI still writes `model.step` and
 `result.json`. The preview JSON contains six bounding-box coordinates, volume

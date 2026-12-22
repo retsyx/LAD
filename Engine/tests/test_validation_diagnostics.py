@@ -130,7 +130,7 @@ class ValidationDiagnosticTests(unittest.TestCase):
                     self.assertEqual(preview['solids'], 1)
                     self.assertEqual(preview['faces'], len(shape.Faces()))
                     self.assertGreater(preview['volume'], 0)
-                    self.assertAlmostEqual(preview['volume'], shape.Volume(), places=5)
+                    self.assertAlmostEqual(preview['volume'], worker._shape_measurements(shape, volume=True)[0], places=5)
                     self.assertTrue(Path(preview['brepPath']).is_file())
                     self.assertTrue((output / 'result.json').is_file())
                     self.assertFalse((output / 'error.json').exists())

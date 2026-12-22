@@ -99,7 +99,7 @@ class FaceDXFExportTests(unittest.TestCase):
     def test_top_face_is_centered_on_its_centroid_with_analytic_curves(self):
         solid = plate()
         index = face_index(solid, (0, 0, 1))
-        cx, cy, _ = worker._shape_entities(solid, 'Face')[index].Center().toTuple()
+        _, (cx, cy, _) = worker._shape_measurements(worker._shape_entities(solid, 'Face')[index])
         self.assertGreater(abs(cx - 30) + abs(cy - 20), 0.1, 'The cutouts move the area centroid off the bounding-box center')
         entities = self.drawing([solid], 0, index)
         self.assertEqual({entity.dxftype() for entity in entities}, {'LINE', 'ARC', 'CIRCLE', 'SPLINE'})
@@ -116,7 +116,7 @@ class FaceDXFExportTests(unittest.TestCase):
     def test_other_faces_are_drawn_from_outside_without_mirroring(self):
         solid = plate()
         index = face_index(solid, (0, 0, -1))
-        cx, cy, _ = worker._shape_entities(solid, 'Face')[index].Center().toTuple()
+        _, (cx, cy, _) = worker._shape_measurements(worker._shape_entities(solid, 'Face')[index])
         bottom = self.drawing([solid], 0, index)
         self.assert_closed_outline(bottom)
         # Seen from below with +X to the right, world +Y points down the page.
@@ -146,7 +146,7 @@ class FaceDXFExportTests(unittest.TestCase):
 
         solids = [cq.Solid.makeBox(1, 1, 1), plate()]
         top = face_index(solids[1], (0, 0, 1))
-        cx, cy, _ = worker._shape_entities(solids[1], 'Face')[top].Center().toTuple()
+        _, (cx, cy, _) = worker._shape_measurements(worker._shape_entities(solids[1], 'Face')[top])
         # A quarter turn about Z, then a translation, at the current assembly pose.
         pose = {'solid': 1, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
         posed = self.drawing(solids, 1, top, solidTransforms=[pose])

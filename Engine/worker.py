@@ -8,7 +8,7 @@ The macOS app additionally sandboxes CAD programs before launch.
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -63,6 +63,29 @@ PREVIEW_SPLINE_DENSE_POLES = 100
 # Acceptance evaluates the normals of spline faces' triangulations with at
 # least this many nodes in NumPy; ComputeNormals is faster for fewer.
 PREVIEW_SPLINE_NORMAL_NODES = 1_024
+# Quadrature rules on [-1, 1] with an embedded Gauss rule that estimates their
+# error: the positive half of the nodes, the weights, and the Gauss weights of
+# every second node. Kronrod's 7 points extend a 3-point rule, and 15 a 7-point.
+KRONROD_RULES = {
+    7: ((0.960491268708020283, 0.774596669241483377, 0.434243749346802558, 0.0),
+        (0.104656226026467265, 0.268488089868333441, 0.401397414775962223, 0.450916538658474142),
+        (0.555555555555555556, 0.888888888888888889)),
+    15: ((0.991455371120812639, 0.949107912342758525, 0.864864423359769073, 0.741531185599394440,
+          0.586087235467691130, 0.405845151377397167, 0.207784955007898468, 0.0),
+         (0.022935322010529225, 0.063092092629978553, 0.104790010322250184, 0.140653259715525919,
+          0.169004726639267903, 0.190350578064785410, 0.204432940075298892, 0.209482141084727828),
+         (0.129484966168869693, 0.279705391489276668, 0.381830050505118945, 0.417959183673469388)),
+}
+# The estimated error `_face_integrals` accepts, relative to a face's area, and
+# for its volume integrals also to its reach; the actual one is far smaller. It
+# grows with the square of the work beyond so many samples of a rough surface.
+# Integration starts from about so many spans across a surface or along a trim,
+# halves them at most so many times, and samples in blocks of at most so many.
+FACE_INTEGRAL_TOLERANCE = 1e-7
+FACE_INTEGRAL_EFFORT = 300_000
+MAX_FACE_INTEGRAL_SPANS = 32
+MAX_FACE_INTEGRAL_PASSES = 12
+MAX_FACE_INTEGRAL_SAMPLES = 200_000
 GEOMETRY_TOLERANCE_MM = 1e-4
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
@@ -485,7 +508,7 @@ def validate_shape(shape, preview_stats=None, exact=True):
                 raise ModelError("Design contains an open or inconsistently oriented solid shell.")
     solid_bounds, coordinates = _preview_bounds(solids)
     surfaces = [_solid_surfaces(solid) for solid in solids]
-    properties = [part_metadata(solid, index, bounds=solid_bounds[index], area=surfaces[index][0])
+    properties = [part_metadata(solid, index, bounds=solid_bounds[index], area=surfaces[index][0], spanned=surfaces[index][3])
                   for index, solid in enumerate(solids)]
     if any(not math.isfinite(part["volume"]) or part["volume"] <= 1e-10 for part in properties):
         raise ModelError("Every design part must have a positive finite volume.")
@@ -504,7 +527,7 @@ def validate_shape(shape, preview_stats=None, exact=True):
         preview_stats.update(shape=shape, solids=solids, solidBounds=solid_bounds,
                              solidProperties=properties, bounds=coordinates,
                              volume=volume, area=area, faces=face_count,
-                             faceSurfaces=[faces for _, faces, _ in surfaces])
+                             faceSurfaces=[faces for _, faces, _, _ in surfaces])
     return shape
 
 
@@ -525,7 +548,6 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
     measurements and final commit, and share measurements only within this
     build's explicit single-use preview handoff.
     """
-    from bisect import bisect_left, bisect_right
     expected = preview_stats
     if expected is None:
         expected = {}
@@ -1526,13 +1548,12 @@ def _topology_describers():
     names once per traversal spares an import of each name on every call.
     """
     from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE, geom_LUT_FACE
+    from cadquery.occ_impl.shapes import Face
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
-    from OCP.BRepGProp import BRepGProp
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.GeomAbs import GeomAbs_CurveType, GeomAbs_SurfaceType
     from OCP.GeomAdaptor import GeomAdaptor_Surface
-    from OCP.GProp import GProp_GProps
     from OCP.ShapeAnalysis import ShapeAnalysis
     from OCP.ShapeExtend import ShapeExtend_WireData
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_Orientation, TopAbs_WIRE
@@ -1655,8 +1676,8 @@ def _topology_describers():
     def describe_face(face, solid_index, local_index, measured=None, wire_types=None):
         """Describe a native face with the values of CadQuery's Face methods.
 
-        Area and center are `_shape_measurements`'s single native integral,
-        or `measured`, the (area, center) validation already integrated.
+        Area and center are `_shape_measurements`, or `measured`, the
+        (area, center) validation already integrated.
         Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
         it from the face's untransformed surface; an unrestricted adaptor skips
         measuring the face's UV bounds. Its analytic surfaces do not depend on
@@ -1665,9 +1686,7 @@ def _topology_describers():
         curve type value of each wire's length adaptor is appended to it.
         """
         if measured is None:
-            properties = GProp_GProps()
-            BRepGProp.SurfaceProperties_s(face, properties)
-            measured = properties.Mass(), list(properties.CentreOfMass().Coord())
+            measured = _shape_measurements(Face(face))
         surface = BRepAdaptor_Surface(face, False)
         kind = surface.GetType().value
         if kind == other_surface:
@@ -1732,26 +1751,476 @@ def edge_metadata(edge, solid_index, local_index, polyline):
     return _topology_describers()[1](edge, solid_index, local_index, polyline)
 
 
-def _shape_measurements(shape, volume=False):
-    """Compute an exact measure and its centroid with one native integral.
+@cache
+def _kronrod_rule(count):
+    """One of KRONROD_RULES on [0, 1]: nodes, weights, and the weights of its error."""
+    import numpy as np
+    nodes, weights, gauss = KRONROD_RULES[count]
+    nodes = np.array([-node for node in nodes] + list(nodes[-2::-1]))
+    weights, embedded = np.array(weights + weights[-2::-1]), np.zeros(count)
+    embedded[1::2] = gauss + gauss[-2::-1]
+    return (nodes + 1) / 2, weights / 2, (weights - embedded) / 2
 
-    These are the same default OpenCascade calls used separately by
-    CadQuery's Area/Volume and Center methods. Keep their default flags so
-    exact surfaces, shared boundaries and orientations retain their existing
-    semantics; display triangulation is never a measurement approximation.
+
+@cache
+def _gauss_rule(count):
+    """A Gauss rule on [0, 1], in `_kronrod_rule`'s form, for integrands it is
+    exact for: the eigenvalues of its polynomials' recurrence."""
+    import numpy as np
+    index = np.arange(1, count)
+    values, vectors = np.linalg.eigh(np.diag(index / np.sqrt(4.0 * index * index - 1), -1))
+    return (values + 1) / 2, vectors[0] ** 2, None
+
+
+@cache
+def _span_finder():
+    """The function behind `_has_spans`, binding its native names once."""
+    from OCP.BRep import BRep_Tool
+    from OCP.Geom import (Geom_BezierCurve, Geom_BezierSurface, Geom_BSplineCurve, Geom_BSplineSurface, Geom_Circle,
+                          Geom_Conic, Geom_ElementarySurface, Geom_Line, Geom_OffsetSurface, Geom_Plane,
+                          Geom_RectangularTrimmedSurface, Geom_SweptSurface, Geom_TrimmedCurve)
+    from OCP.Geom2d import (Geom2d_BezierCurve, Geom2d_BSplineCurve, Geom2d_Conic, Geom2d_Line,
+                            Geom2d_TrimmedCurve)
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    simple = (Geom_Line, Geom_Conic, Geom_BezierCurve, Geom2d_Line, Geom2d_Conic, Geom2d_BezierCurve)
+    splines = (Geom_BSplineCurve, Geom2d_BSplineCurve)
+    trimmed = (Geom_TrimmedCurve, Geom2d_TrimmedCurve)
+
+    def untrimmed(curve):
+        while isinstance(curve, trimmed):
+            curve = curve.BasisCurve()
+        return curve
+
+    def several(curve):
+        if isinstance(curve, simple):
+            return False
+        curve = untrimmed(curve)
+        return not (isinstance(curve, simple) or isinstance(curve, splines) and curve.NbKnots() == 2)
+
+    def has_spans(face):
+        location, placement = TopLoc_Location(), TopLoc_Location()
+        surface = basis = BRep_Tool.Surface_s(face, location)
+        while isinstance(basis, Geom_RectangularTrimmedSurface):
+            basis = basis.BasisSurface()
+        if isinstance(basis, (Geom_ElementarySurface, Geom_BezierSurface)):
+            spans = False
+        elif isinstance(basis, Geom_SweptSurface):
+            curve = untrimmed(basis.BasisCurve())
+            # One rule around a whole extruded ellipse also misses.
+            spans = several(curve) or isinstance(curve, Geom_Conic) and not isinstance(curve, Geom_Circle)
+        elif isinstance(basis, Geom_BSplineSurface):
+            spans = basis.NbUKnots() > 2 or basis.NbVKnots() > 2
+        elif isinstance(basis, Geom_OffsetSurface):
+            spans = True
+        else:
+            return False
+        planar, bounded = isinstance(basis, Geom_Plane), False
+        explorer = TopExp_Explorer(face, TopAbs_EDGE)
+        while explorer.More():
+            edge = TopoDS.Edge_s(explorer.Current())
+            explorer.Next()
+            bounded = bounded or edge.Orientation() in (TopAbs_FORWARD, TopAbs_REVERSED)
+            # A plane's trims are its edges' curves, whose projection is slow.
+            curve = BRep_Tool.Curve_s(edge, placement, 0.0, 0.0) if planar else None
+            if curve is None:
+                curve = BRep_Tool.CurveOnSurface_s(edge, surface, location, 0.0, 0.0)
+                if curve is None:
+                    return False
+            spans = spans or several(curve)
+        return spans and bounded
+
+    return has_spans
+
+
+def _has_spans(face):
+    """Whether BRepGProp's integrals of a native face can be far off.
+
+    BRepGProp applies one Gauss rule across a face's whole surface and one
+    along each edge, of 18 points for most kinds and at most 61. That is exact
+    to rounding or nearly so for an analytic surface, a single polynomial or
+    rational patch and trims of the same kinds. A spline of several spans is a
+    different polynomial in each, which one rule across them all can miss by
+    several percent; an offset surface has its basis surface's spans. Such a
+    face needs `_face_integrals`. A face without trims, or with one missing,
+    stays with BRepGProp.
     """
-    from OCP.BRepGProp import BRepGProp
+    return _span_finder()(face)
+
+
+def _face_sampler(surface, lower, upper):
+    """How `_face_integrals` samples a surface between two parameter pairs.
+
+    Returns the axis of the parameter to integrate along first, its
+    breakpoints, a quadrature rule for each interval between them, the other
+    parameter's breakpoints, and a function that samples the surface at values
+    of the other parameter and, for all of them or for each, a row of values
+    along the first axis. It returns positions and natural normals, the cross
+    products of the derivatives, as (outer, inner, 3) arrays.
+
+    Translating a curve makes both linear in the translation, and revolving
+    one makes them trigonometric in the angle. A fixed rule from the lower
+    bound is then exact, and only the curve is sampled natively.
+    """
+    import numpy as np
+    from OCP.Geom import (Geom_BezierSurface, Geom_ElementarySurface, Geom_OffsetSurface, Geom_Plane,
+                          Geom_RectangularTrimmedSurface, Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution)
+    from OCP.GeomAdaptor import GeomAdaptor_Surface
+    from OCP.GeomConvert import GeomConvert
+    from OCP.gp import gp_Pnt, gp_Vec
+    adaptor = GeomAdaptor_Surface(surface, lower[0], upper[0], lower[1], upper[1])
+    breaks = (_span_breaks(adaptor.NbUIntervals, adaptor.UIntervals),
+              _span_breaks(adaptor.NbVIntervals, adaptor.VIntervals))
+    basis, distance = surface, 0.0
+    while isinstance(basis, (Geom_RectangularTrimmedSurface, Geom_OffsetSurface)):
+        distance += basis.Offset() if isinstance(basis, Geom_OffsetSurface) else 0.0
+        basis = basis.BasisSurface()
+
+    def evaluate(parameters):
+        point, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        rows = []
+        for u, v in parameters:
+            surface.D1(u, v, point, along_u, along_v)
+            rows.append(point.Coord() + along_u.Coord() + along_v.Coord())
+        rows = np.array(rows)
+        return rows[:, :3], rows[:, 3:6], rows[:, 6:]
+
+    if isinstance(basis, (Geom_Plane, Geom_SurfaceOfLinearExtrusion)):
+        def translated(outer, inner):
+            if isinstance(basis, Geom_Plane):
+                points, along_u, along_v = evaluate([(0.0, lower[1])])
+                points = points + outer[:, None] * along_u
+            else:
+                points, along_u, along_v = evaluate(zip(outer.tolist(), repeat(lower[1])))
+            return (points[:, None] + (inner - lower[1])[..., None] * along_v[:, None],
+                    np.broadcast_to(np.cross(along_u, along_v)[:, None], inner.shape + (3,)))
+        return 1, [lower[1]], _gauss_rule(1), breaks[0], translated
+
+    if isinstance(basis, (Geom_ElementarySurface, Geom_SurfaceOfRevolution)):
+        if isinstance(basis, Geom_SurfaceOfRevolution):
+            center, axis = basis.Location(), basis.Direction()
+        else:
+            # A mirrored frame turns about the opposite of its main axis.
+            frame = basis.Position()
+            center, axis = frame.Location(), frame.XDirection().Crossed(frame.YDirection())
+        center, axis = np.array(center.Coord()), np.array(axis.Coord())
+
+        def revolved(outer, inner):
+            points, along_u, along_v = evaluate(zip(repeat(0.0), outer.tolist()))
+            cosine, sine = np.cos(inner)[..., None], np.sin(inner)[..., None]
+
+            def turned(vectors):
+                along = (vectors @ axis)[:, None] * axis
+                across = vectors - along
+                return along[:, None] + cosine * across[:, None] + sine * np.cross(axis, across)[:, None]
+            return center + turned(points - center), turned(np.cross(along_u, along_v))
+        angle = upper[0] - lower[0]
+        return 0, [lower[0]], _gauss_rule(5 if angle < 1 else 8 if angle < math.pi else 12 if angle < 7 else 24), breaks[1], revolved
+
+    if isinstance(basis, Geom_BezierSurface):
+        basis = GeomConvert.SurfaceToBSplineSurface_s(basis)
+    spline, order = _PreviewSpline(basis), 2 if distance else 1
+    # Integrate first across the fewer spans: samples along a trim cross them all.
+    axis = 0 if len(breaks[0]) <= len(breaks[1]) else 1
+
+    def within(values, knots, degree, periodic):
+        first, last = knots.item(degree), knots.item(-degree - 1)
+        return np.where((values < first) | (values > last), first + (values - first) % (last - first),
+                        values) if periodic else values
+
+    def splined(outer, inner):
+        common = inner.ndim == 1
+        pair = (outer, inner) if common else (np.repeat(outer, inner.shape[1]), inner.ravel())
+        u, v = pair if axis else pair[::-1]
+        u = within(u, spline.uknots, spline.udegree, basis.IsUPeriodic())
+        v = within(v, spline.vknots, spline.vdegree, basis.IsVPeriodic())
+        if common:
+            sampled = spline.grid(spline.ubasis(u, order), spline.vbasis(v, order))
+            sampled = sampled if axis else {key: values.swapaxes(0, 1) for key, values in sampled.items()}
+        else:
+            sampled = {key: values.reshape(inner.shape + (3,)) for key, values in spline.scattered(u, v, order).items()}
+        points, along_u, along_v = sampled[0, 0], sampled[1, 0], sampled[0, 1]
+        normals = np.cross(along_u, along_v)
+        if distance:
+            # The offset scales the normal by 1 - 2Hd + Kd², H and K being the
+            # surface's mean and Gaussian curvatures.
+            unit = _preview_unit(normals)
+            e, f, g = (np.einsum("...i,...i", a, b) for a, b in ((along_u, along_u), (along_u, along_v), (along_v, along_v)))
+            l, m, n = (np.einsum("...i,...i", unit, sampled[key]) for key in ((2, 0), (1, 1), (0, 2)))
+            scale = 1 + distance * (distance * (l * n - m * m) - (l * g - 2 * m * f + n * e)) / (e * g - f * f)
+            points, normals = points + distance * unit, normals * scale[..., None]
+        return points, normals
+    return axis, breaks[axis], _kronrod_rule(15 if len(breaks[axis]) <= 8 else 7), breaks[1 - axis], splined
+
+
+def _span_breaks(count, read):
+    """A native adaptor's parameters between spans. Of many smooth joins only
+    some are kept: `_face_integrals` finds where that is too few."""
+    from OCP.GeomAbs import GeomAbs_C1, GeomAbs_CN
+    from OCP.TColStd import TColStd_Array1OfReal
+
+    def breaks(continuity):
+        values = TColStd_Array1OfReal(1, count(continuity) + 1)
+        read(values, continuity)
+        return [values.Value(index) for index in range(1, values.Length() + 1)]
+    spans = breaks(GeomAbs_CN)
+    step = math.ceil((len(spans) - 1) / MAX_FACE_INTEGRAL_SPANS)
+    return spans if step < 2 else sorted({*spans[::step], *breaks(GeomAbs_C1)})
+
+
+def _face_integrals(face, origin):
+    """A native face's area and volume integrals about a point, span by span.
+
+    Returns the area, the area integral of the offset from `origin` (three
+    values), the outward flux of that offset, and the integral of the offset
+    weighted by its flux (three values). A solid's volume is a third of its
+    faces' summed fluxes, and its first moment a quarter of their weighted ones.
+
+    Green's theorem turns the integral over the trimmed parameter domain into
+    one along its oriented trims of an integral across the surface, as
+    BRepGProp's does. Both are divided at the spans' ends, where splines lose
+    smoothness, and halved wherever the embedded rule disagrees with the full
+    one by more than FACE_INTEGRAL_TOLERANCE.
+    """
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+    from OCP.GeomAbs import GeomAbs_Line
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec2d
+    location = TopLoc_Location()
+    surface = BRep_Tool.Surface_s(face, location)
+    placement = location.Transformation()
+    origin = np.array(gp_Pnt(*origin).Transformed(placement.Inverted()).Coord())
+
+    def trace(curve, parameters):
+        """A trim's positions and derivatives at parameters, as rows of four."""
+        if curve.GetType() == GeomAbs_Line:
+            line = curve.Line()
+            start, direction = np.array(line.Location().Coord()), np.array(line.Direction().Coord())
+            return np.hstack((start + parameters[:, None] * direction, np.broadcast_to(direction, (len(parameters), 2))))
+        point, tangent = gp_Pnt2d(), gp_Vec2d()
+        rows = []
+        for parameter in parameters.tolist():
+            curve.D1(parameter, point, tangent)
+            rows.append(point.Coord() + tangent.Coord())
+        return np.array(rows)
+
+    trims, forward = [], TopoDS.Face_s(face.Oriented(TopAbs_FORWARD))
+    explorer = TopExp_Explorer(forward, TopAbs_EDGE)
+    while explorer.More():
+        edge = TopoDS.Edge_s(explorer.Current())
+        explorer.Next()
+        if edge.Orientation() in (TopAbs_FORWARD, TopAbs_REVERSED):
+            curve = BRepAdaptor_Curve2d(edge, forward)
+            breaks = np.array(_span_breaks(curve.NbIntervals, curve.Intervals))
+            if curve.GetType() != GeomAbs_Line:
+                # The positions between must show the trim's extent.
+                breaks = np.interp(np.arange(4 * len(breaks) - 3) / 4, np.arange(len(breaks)), breaks)
+            trims.append((curve, 1.0 if edge.Orientation() == TopAbs_FORWARD else -1.0, breaks, trace(curve, breaks)[:, :2]))
+    corners = np.concatenate([positions for _, _, _, positions in trims])
+    lower, upper = corners.min(axis=0), corners.max(axis=0)
+    axis, cells, (nodes, weights, checks), crossings, sample = _face_sampler(surface, lower.tolist(), upper.tolist())
+    cells, small = np.array(cells), 1e-12 * (upper - lower)
+    owners, starts, ends = [], [], []
+    for index, (curve, _, breaks, positions) in enumerate(trims):
+        along = positions[:, 1 - axis].tolist()
+        added = [first + (last - first) * (crossing - a) / (b - a)
+                 for first, last, a, b in zip(breaks, breaks[1:], along, along[1:]) if a != b
+                 for crossing in crossings[bisect_right(crossings, min(a, b)):bisect_left(crossings, max(a, b))]]
+        breaks = np.unique(np.concatenate((breaks if curve.GetType() == GeomAbs_Line else breaks[::4], added)))
+        owners += [index] * (len(breaks) - 1)
+        starts.append(breaks[:-1])
+        ends.append(breaks[1:])
+    owners, starts, ends = np.array(owners), np.concatenate(starts), np.concatenate(ends)
+    # Integrating along u needs dv along the trims, and along v, -du.
+    signs = np.array([sign for _, sign, _, _ in trims]) * (1 - 2 * axis)
+    steps, outer_weights, outer_checks = _kronrod_rule(15 if len(starts) <= 16 else 7)
+    reach = max(np.linalg.norm(np.array(surface.Value(*corner).Coord()) - origin)
+                for corner in corners[::math.ceil(len(corners) / 16)].tolist())
+
+    def moments(points, normals):
+        offsets = points - origin
+        areas = np.sqrt(np.einsum("...i,...i", normals, normals))[..., None]
+        fluxes = np.einsum("...i,...i", offsets, normals)[..., None]
+        return np.concatenate((areas, areas * offsets, fluxes, fluxes * offsets), axis=-1)
+
+    work = 0
+
+    def across(outer, ends, cells):
+        """The integrals from the first cell's start to each end, and the
+        error in them of each cell's rule."""
+        nonlocal work
+        last = np.clip(np.searchsorted(cells, ends + small[axis], side="right") - 1, 0, None)
+        values, errors = np.zeros((len(outer), 8)), np.zeros((len(outer), len(cells), 8))
+        lengths = ends - cells[last]
+        part = np.flatnonzero(np.abs(lengths) > small[axis])
+        if len(part):
+            sampled = moments(*sample(outer[part], cells[last[part]][:, None] + lengths[part, None] * nodes))
+            values[part] = weights @ sampled * lengths[part, None]
+            if checks is not None:
+                errors[part, np.minimum(last[part], len(cells) - 2)] = checks @ sampled * lengths[part, None]
+        whole = int(last.max())
+        work += len(outer) * (whole + 1) * len(nodes)
+        if whole:
+            widths = np.diff(cells[:whole + 1])
+            sampled = moments(*sample(outer, (cells[:whole, None] + widths[:, None] * nodes).ravel()))
+            sampled = sampled.reshape(len(outer), whole, len(nodes), 8)
+            used = (np.arange(whole) < last[:, None]) * widths
+            values += np.einsum("tjc,tj->tc", weights @ sampled, used)
+            errors[:, :whole] += checks @ sampled * used[..., None]
+        return values, np.abs(errors)
+
+    def along(cells):
+        """The integrals along the trims, or None and finer cells where their
+        rules' errors add up to too much."""
+        total, limits = np.zeros(8), None
+        owner, start, end = owners, starts, ends
+        for remaining in reversed(range(MAX_FACE_INTEGRAL_PASSES)):
+            count, sizes = len(owner), end - start
+            parameters = start[:, None] + sizes[:, None] * steps
+            traced = np.empty((count, len(steps), 4))
+            for index in np.unique(owner):
+                chosen = owner == index
+                traced[chosen] = trace(trims[index][0], parameters[chosen].ravel()).reshape(-1, len(steps), 4)
+            outer, stops = traced[..., 1 - axis].ravel(), traced[..., axis].ravel()
+            speeds = (traced[..., 3 - axis] * (sizes * signs[owner])[:, None]).ravel()
+            # Most trims run along an axis, and those contribute nothing but along the far one.
+            active = np.flatnonzero((np.abs(speeds) > small[1 - axis]) & (np.abs(stops - cells[0]) > small[axis]))
+            values, cell_errors = np.zeros((len(outer), 8)), np.zeros((len(cells), 8))
+            step = max(1, MAX_FACE_INTEGRAL_SAMPLES // (len(nodes) * len(cells)))
+            for part in (active[first:first + step] for first in range(0, len(active), step)):
+                integrals, errors = across(outer[part], stops[part], cells)
+                values[part] = integrals * speeds[part, None]
+                cell_errors += np.einsum("tjc,t->jc", errors, np.abs(speeds[part]) * outer_weights[part % len(steps)])
+            values = values.reshape(count, len(steps), 8)
+            integrals = outer_weights @ values
+            errors = np.abs(outer_checks @ values)
+            if limits is None:
+                area = abs(integrals[:, 0].sum())
+                size = max(reach, math.sqrt(area))
+                # Opposite trims' integrals cancel, which leaves their rounding.
+                limits = np.maximum(FACE_INTEGRAL_TOLERANCE * area * np.array([1.0] + [size] * 4 + [size * size] * 3),
+                                    1e-12 * (outer_weights @ np.abs(values)).sum(axis=0))
+            allowed = limits * max(1.0, work / FACE_INTEGRAL_EFFORT) ** 2
+            if (cell_errors.sum(axis=0) > allowed).any() and len(cells) <= 8 * MAX_FACE_INTEGRAL_SPANS:
+                halved = np.flatnonzero((cell_errors[:-1] > allowed / len(cells)).any(axis=1))
+                return None, np.sort(np.concatenate((cells, (cells[halved] + cells[halved + 1]) / 2)))
+            split = (errors > allowed / count).any(axis=1)
+            if not remaining or (errors.sum(axis=0) <= allowed).all():
+                return total + integrals.sum(axis=0), cells
+            total += integrals[~split].sum(axis=0)
+            middle = (start[split] + end[split]) / 2
+            owner = np.concatenate((owner[split], owner[split]))
+            start, end = np.concatenate((start[split], middle)), np.concatenate((middle, end[split]))
+
+    total = None
+    while total is None:
+        total, cells = along(cells)
+    linear = np.array([[placement.Value(row, column) for column in (1, 2, 3)] for row in (1, 2, 3)])
+    outward = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
+    return [total.item(0), *(linear @ total[1:4]).tolist(),
+            outward * total.item(4), *(outward * (linear @ total[5:])).tolist()]
+
+
+def _faces(shape):
+    """A shape's native faces, one for each occurrence, in explorer order."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    faces, explorer = [], TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while explorer.More():
+        faces.append(TopoDS.Face_s(explorer.Current()))
+        explorer.Next()
+    return faces
+
+
+def _spanned_faces(shape, faces=None):
+    """`_face_integrals` of each of a shape's `_faces` that `_has_spans`, by
+    its index, and the point they are about. A face they are not finite for,
+    over a singular surface, stays with BRepGProp.
+
+    Edges' tolerances leave small gaps between faces, through which volume
+    integrals depend a little on that point. The middle of the shape's
+    vertices keeps that small, and alike for a copy that lists them in
+    another order.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    integrals = {}
+    bounds = Bnd_Box()
+    BRepBndLib.AddClose_s(shape.wrapped, bounds)
+    origin = (0.0, 0.0, 0.0)
+    if not bounds.IsVoid():
+        low, high = bounds.CornerMin().Coord(), bounds.CornerMax().Coord()
+        origin = tuple((a + b) / 2 for a, b in zip(low, high))
+    for index, face in enumerate(_faces(shape) if faces is None else faces):
+        if _has_spans(face):
+            values = _face_integrals(face, origin)
+            if all(map(math.isfinite, values)):
+                integrals[index] = values
+    return integrals, origin
+
+
+def _shape_measurements(shape, volume=False, spanned=None):
+    """Compute an exact measure and its centroid from native geometry.
+
+    A shape without `_spanned_faces` takes one native integral. These are the
+    same default OpenCascade calls used separately by CadQuery's Area/Volume
+    and Center methods. Keep their default flags so exact surfaces, shared
+    boundaries and orientations retain their existing semantics; display
+    triangulation is never a measurement approximation. Otherwise the same
+    integrals are summed face by face about one point, with BRepGProp's for
+    the other faces.
+    """
+    from OCP.BRepGProp import BRepGProp, BRepGProp_Domain, BRepGProp_Face, BRepGProp_Vinert
     from OCP.GProp import GProp_GProps
-    properties = GProp_GProps()
-    calculate = BRepGProp.VolumeProperties_s if volume else BRepGProp.SurfaceProperties_s
-    calculate(shape.wrapped, properties)
-    return properties.Mass(), list(properties.CentreOfMass().Coord())
+    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.gp import gp_Pnt
+    integrals, origin = _spanned_faces(shape) if spanned is None else spanned
+    if not integrals:
+        properties = GProp_GProps()
+        calculate = BRepGProp.VolumeProperties_s if volume else BRepGProp.SurfaceProperties_s
+        calculate(shape.wrapped, properties)
+        return properties.Mass(), list(properties.CentreOfMass().Coord())
+    total, moment, surface = 0.0, [0.0, 0.0, 0.0], BRepGProp_Face()
+    for index, face in enumerate(_faces(shape)):
+        if volume and face.Orientation() not in (TopAbs_FORWARD, TopAbs_REVERSED):
+            continue
+        if index in integrals:
+            values = integrals[index]
+            mass, offsets = ((values[4] / 3, [value / 4 for value in values[5:]]) if volume
+                             else (values[0], values[1:4]))
+        else:
+            if volume:
+                surface.Load(face)
+                properties = BRepGProp_Vinert()
+                properties.SetLocation(gp_Pnt(*origin))
+                if face.NbChildren():
+                    properties.Perform(surface, BRepGProp_Domain(face))
+                else:
+                    properties.Perform(surface)
+            else:
+                properties = GProp_GProps()
+                BRepGProp.SurfaceProperties_s(face, properties)
+            mass = properties.Mass()
+            offsets = [mass * (value - start) for value, start in zip(properties.CentreOfMass().Coord(), origin)]
+        total += mass
+        moment = [value + offset for value, offset in zip(moment, offsets)]
+    return total, [start + value / total if total else start for start, value in zip(origin, moment)]
 
 
-def part_metadata(solid, solid_index, bounds=None, area=None):
-    volume, centroid = _shape_measurements(solid, volume=True)
-    return {"solidIndex": solid_index, "area": solid.Area() if area is None else area, "volume": volume,
-            "bounds": exact_bounds(solid) if bounds is None else bounds, "centroid": centroid}
+def part_metadata(solid, solid_index, bounds=None, area=None, spanned=None):
+    if spanned is None:
+        spanned = _spanned_faces(solid)
+    volume, centroid = _shape_measurements(solid, volume=True, spanned=spanned)
+    return {"solidIndex": solid_index, "area": _shape_measurements(solid, spanned=spanned)[0] if area is None else area,
+            "volume": volume, "bounds": exact_bounds(solid) if bounds is None else bounds, "centroid": centroid}
 
 
 def _solid_surfaces(solid):
@@ -1759,54 +2228,51 @@ def _solid_surfaces(solid):
 
     BRepGProp measures a shape's area face by face in explorer order, and a
     face's area does not depend on the origin of its integrals, so the running
-    sum of each face's own measurement is Shape.Area() bit for bit. Returns
-    the area, each face's (area, centroid) in `_shape_entities` order, as
-    measured at its first occurrence, which a preview describes its faces
-    with instead of integrating them again, and every occurrence's area.
+    sum of each face's own measurement is Shape.Area() bit for bit where no
+    face `_has_spans`. Returns the area, each face's (area, centroid) in
+    `_shape_entities` order, as measured at its first occurrence, which a
+    preview describes its faces with instead of integrating them again, every
+    occurrence's area, and the solid's `_spanned_faces`, whose integrals its
+    volume shares.
     """
     from OCP.BRepGProp import BRepGProp
     from OCP.GProp import GProp_GProps
-    from OCP.TopAbs import TopAbs_FACE
-    from OCP.TopExp import TopExp_Explorer
     from OCP.TopTools import TopTools_IndexedMapOfShape
     listed, faces, areas, area = TopTools_IndexedMapOfShape(), [], [], 0.0
-    explorer = TopExp_Explorer(solid.wrapped, TopAbs_FACE)
-    while explorer.More():
-        face = explorer.Current()
-        properties = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(face, properties)
-        mass = properties.Mass()
+    occurrences = _faces(solid)
+    integrals, origin = _spanned_faces(solid, occurrences)
+    for index, face in enumerate(occurrences):
+        if index in integrals:
+            mass, *moment = integrals[index][:4]
+            centroid = [start + value / mass if mass else start for start, value in zip(origin, moment)]
+        else:
+            properties = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, properties)
+            mass, centroid = properties.Mass(), list(properties.CentreOfMass().Coord())
         area += mass
         areas.append(mass)
         # TopExp.MapShapes lists faces as this map does.
         if listed.Add(face) > len(faces):
-            faces.append((mass, list(properties.CentreOfMass().Coord())))
-        explorer.Next()
-    return area, faces, areas
+            faces.append((mass, centroid))
+    return area, faces, areas, (integrals, origin)
 
 
 def _face_occurrences(shape):
     """The number of face occurrences BRepGProp integrates for a shape."""
-    from OCP.TopAbs import TopAbs_FACE
-    from OCP.TopExp import TopExp_Explorer
-    explorer, occurrences = TopExp_Explorer(shape.wrapped, TopAbs_FACE), 0
-    while explorer.More():
-        occurrences += 1
-        explorer.Next()
-    return occurrences
+    return len(_faces(shape))
 
 
 def _shape_area(shape, surfaces):
-    """Shape.Area() from its solids' `_solid_surfaces`.
+    """The area of a shape from its solids' `_solid_surfaces`.
 
     A shape whose face occurrences are exactly its solids' in turn, as for a
     solid or a compound of distinct solids, sums the same areas in the same
     order. Any other shape is integrated again.
     """
-    if _face_occurrences(shape) != sum(len(areas) for _, _, areas in surfaces):
-        return shape.Area()
+    if _face_occurrences(shape) != sum(len(areas) for _, _, areas, _ in surfaces):
+        return _shape_measurements(shape)[0]
     area = 0.0
-    for _, _, areas in surfaces:
+    for _, _, areas, _ in surfaces:
         for face_area in areas:
             area += face_area
     return area
@@ -1822,9 +2288,15 @@ def _shape_volume(shape, solids, surfaces, properties):
     one occurrence of one solid, which its explorer descends into as the
     solid's own does. Integrals about another mean differ in rounding, so a
     design of several parts is integrated again. CadQuery measures a
-    compound by its first non-compound leaf, which must be that solid.
+    compound by its first non-compound leaf, which must be that solid. Where
+    any face `_has_spans`, the volume is the sum of the parts' instead.
     """
-    if len(solids) != 1 or _face_occurrences(shape) != len(surfaces[0][2]):
+    occurrences = _face_occurrences(shape)
+    if any(integrals for _, _, _, (integrals, _) in surfaces):
+        if occurrences != sum(len(areas) for _, _, areas, _ in surfaces):
+            return _shape_measurements(shape, volume=True)[0]
+        return sum(part["volume"] for part in properties)
+    if len(solids) != 1 or occurrences != len(surfaces[0][2]):
         return shape.Volume()
     leaf = shape
     while leaf.ShapeType() == "Compound":
@@ -6861,8 +7333,8 @@ def make_preview(shape, preview_stats=None):
         "topology": topology,
         "parts": parts,
         "bounds": bounds,
-        "volume": prepared["volume"] if prepared is not None else shape.Volume(),
-        "area": prepared["area"] if prepared is not None else shape.Area(),
+        "volume": prepared["volume"] if prepared is not None else _shape_measurements(shape, volume=True)[0],
+        "area": prepared["area"] if prepared is not None else _shape_measurements(shape)[0],
         "solids": len(solids),
         "faces": prepared["faces"] if prepared is not None else len(_shape_entities(shape, "Face")),
     }
@@ -7572,7 +8044,9 @@ def print_orientation(solid, cq):
     normals, points, weights, planes, axes = _print_surface_samples(solid)
     properties = GProp_GProps()
     BRepGProp.VolumeProperties_s(solid.wrapped, properties)
-    centroid = properties.CentreOfMass().Coord()
+    spanned = _spanned_faces(solid)
+    centroid = (_shape_measurements(solid, volume=True, spanned=spanned)[1] if spanned[0]
+                else properties.CentreOfMass().Coord())
     directions = _print_candidates(solid, planes, axes, properties)
     normals, points, weights = np.asarray(normals), np.asarray(points), np.asarray(weights)
     # Centre the dot products to preserve precision for parts far from origin.
@@ -8368,8 +8842,6 @@ def clearance_brep(spec, asset_directory, cq, threads):
 
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
 
     def combined(posed, indices):
         return posed[indices[0]] if len(indices) == 1 else cq.Compound.makeCompound([posed[index] for index in indices])
@@ -8402,10 +8874,9 @@ def clearance_brep(spec, asset_directory, cq, threads):
                 common = BRepAlgoAPI_Common(a.wrapped, b.wrapped)
                 volume = None
                 if common.IsDone():
-                    properties = GProp_GProps()
-                    BRepGProp.VolumeProperties_s(common.Shape(), properties)
-                    if math.isfinite(properties.Mass()):
-                        volume = max(0.0, properties.Mass())
+                    overlap = _shape_measurements(cq.Shape.cast(common.Shape()), volume=True)[0]
+                    if math.isfinite(overlap):
+                        volume = max(0.0, overlap)
                 item["overlapVolume"] = volume
                 if common.IsDone() and volume is not None and volume > CONTACT_DISTANCE:
                     item["interferenceFeatures"] = [interfering_faces(common, posed, side) for side in (first, second)]

@@ -329,7 +329,7 @@ def check_requirements(context,target,requirements):
                 if type(count) is not int or count<1:raise ValueError("Body count must be a positive integer")
                 actual=len(shape.Solids());results.append(_result_requirement(requirement,"pass" if actual==count else "fail",observed=actual,expected=count))
             elif kind=="volume":
-                value=sum(s.Volume() for s in shape.Solids());low=requirement.get("minimum",-math.inf);high=requirement.get("maximum",math.inf);tol=float(requirement.get("tolerance",1e-8))
+                value=sum(context["measure_shape"](s,volume=True)[0] for s in shape.Solids());low=requirement.get("minimum",-math.inf);high=requirement.get("maximum",math.inf);tol=float(requirement.get("tolerance",1e-8))
                 if any(isinstance(requirement[k],bool) or not isinstance(requirement[k],(int,float)) or not math.isfinite(requirement[k]) for k in ("minimum","maximum") if k in requirement) or not math.isfinite(tol) or tol<=0 or low>high:raise ValueError("Volume limits and tolerance must be finite, positive-tolerance ordered numbers")
                 status="fail" if value<low-tol or value>high+tol else "inconclusive" if abs(value-low)<=tol or abs(value-high)<=tol else "pass"
                 results.append(_result_requirement(requirement,status,observed=value,units=context["units"]+"^3",method="OCCT native volume integrals with declared tolerance",tolerance=tol))

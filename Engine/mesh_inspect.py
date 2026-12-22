@@ -498,8 +498,9 @@ def inspect(context,revision,query,resolve_evidence=None):
                 cad_used=True;shape=revision.get("_shape")
                 if shape is None:diagnostics.append(diagnostic("CAD_UNAVAILABLE","The empty revision has no native CAD measurements"))
                 else:
-                    bounds=shape.BoundingBox();solids=shape.Solids()
-                    cad_measurements={"area":float(shape.Area()),"volume":float(shape.Volume()) if solids else None,"centroid":list(shape.Center().toTuple()),
+                    bounds=shape.BoundingBox();measure=context["measure_shape"];area,centroid=measure(shape);volume=None
+                    if shape.Solids():volume,centroid=measure(shape,volume=True)
+                    cad_measurements={"area":area,"volume":volume,"centroid":centroid,
                                       "bounds":{"min":[bounds.xmin,bounds.ymin,bounds.zmin],"max":[bounds.xmax,bounds.ymax,bounds.zmax]},
                                       "method":"native_analytic_integrals","guarantee":"kernel_numeric","cad_revision":revision["id"]}
         else:raise EvidenceError("UNSUPPORTED_QUERY",f"Unsupported inspect query kind: {kind}")

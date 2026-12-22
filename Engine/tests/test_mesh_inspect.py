@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from mesh_inspect import inspect
+from worker import _shape_measurements
 
 
 def context(vertices,triangles):
@@ -87,8 +88,10 @@ class InspectTests(unittest.TestCase):
         result=inspect(c,revision,{"kind":"section","source":"both","plane":{"origin":[0,0,1],"normal":[0,0,1]}})
         self.assertEqual(result["status"],"ok",result)
         self.assertTrue(result["payload"]["sections"][1]["curves"])
-        measured=inspect(c,revision,{"kind":"measure","source":"cad"})
+        measured=inspect({**c,"measure_shape":_shape_measurements},revision,{"kind":"measure","source":"cad"})
         self.assertAlmostEqual(measured["payload"]["cad_measurements"]["volume"],8)
+        self.assertAlmostEqual(measured["payload"]["cad_measurements"]["area"],24)
+        self.assertEqual(measured["payload"]["cad_measurements"]["centroid"],list(shape.Center().toTuple()))
         self.assertAlmostEqual(shape.Volume(),8)
 
     def test_unavailable_cad_stale_handles_and_limits_are_explicit(self):

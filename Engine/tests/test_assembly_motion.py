@@ -343,6 +343,30 @@ class NativePoseTests(unittest.TestCase):
         local = cq.Vertex.makeVertex(*(p - o for p, o in zip(point, offset)))
         self.assertLess(local.distance(entity), 1e-6)
 
+    def test_posed_measurements_and_overlaps_of_many_spanned_splines_are_exact(self):
+        import cadquery as cq
+        points = [((20 + 1.5 * math.cos(6 * angle)) * math.cos(angle), (20 + 1.5 * math.cos(6 * angle)) * math.sin(angle))
+                  for angle in (math.pi * index / 18 for index in range(36))]
+        knob = cq.Workplane("XY").spline(points, periodic=True).close().extrude(20).val()
+        # A dense polygon's area, independent of OpenCascade's integrals.
+        curve = next(edge for edge in knob.Edges() if edge.geomType() == "BSPLINE")
+        first, last = curve.bounds()
+        samples = [curve.positionAt(first + (last - first) * index / 20_000, mode="parameter") for index in range(20_000)]
+        area = abs(sum(a.x * b.y - b.x * a.y for a, b in zip(samples, samples[1:] + samples[:1]))) / 2
+        shape = cq.Compound.makeCompound([knob, cq.Solid.makeBox(60, 60, 30, cq.Vector(-30, -30, 15))])
+        face = next(index for index, face in enumerate(knob.Faces()) if face.geomType() == "PLANE")
+        pose = [{"solid": 0, "matrix": rotation_y(0, (7, 0, 0))}]
+        with tempfile.TemporaryDirectory() as directory:
+            measured = self.native_operation(Path(directory), shape, {
+                "operation": "measure", "features": [{"kind": "face", "solidIndex": 0, "localIndex": face}],
+                "solidIndices": [0], "solidTransforms": pose})["topology"]
+            overlap = self.native_operation(Path(directory), shape, {
+                "operation": "clearance", "pairs": [[[0], [1]]], "poses": [pose]})["samples"][0][0]["overlapVolume"]
+        self.assertAlmostEqual(measured["parts"][0]["volume"] / (area * 20), 1, places=5)
+        self.assertAlmostEqual(measured["parts"][0]["centroid"][2], 10, places=4)
+        self.assertAlmostEqual(measured["faces"][0]["area"] / area, 1, places=5)
+        self.assertAlmostEqual(overlap / (area * 5), 1, places=5)
+
     def test_measurement_and_clearance_name_the_features_owning_closest_points(self):
         import cadquery as cq
         solids = [cq.Solid.makeBox(1, 1, 1), cq.Solid.makeBox(1, 1, 1).translate((5, 0.25, 0.25))]
