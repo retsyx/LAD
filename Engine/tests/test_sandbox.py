@@ -109,6 +109,46 @@ result = cq.Workplane('XY').box(1,2,3)
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 6)
 
+    def test_other_processes_are_hidden(self):
+        # A program with a secret among its arguments and in its environment,
+        # which macOS shows to the same user's processes. Not a platform
+        # binary: macOS withholds those environments.
+        secret = "lad-sandbox-secret-" + os.urandom(8).hex()
+        other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", secret + "-argument"],
+                                 env={"LAD_TEST_KEY": secret + "-environment"}, stdin=subprocess.PIPE)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.stdin.close)
+        source = """
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+def sysctl(*name):
+    mib = (ctypes.c_int * len(name))(*name)
+    data, size = ctypes.create_string_buffer(1 << 20), ctypes.c_size_t(1 << 20)
+    return data.raw[:size.value] if libc.sysctl(mib, len(name), data, ctypes.byref(size), None, 0) == 0 else b''
+def info(pid, flavor):
+    data = ctypes.create_string_buffer(4096)
+    return data.raw[:max(libc.proc_pidinfo(pid, flavor, ctypes.c_uint64(0), data, 4096), 0)]
+def path(pid):
+    data = ctypes.create_string_buffer(4096)
+    return data.raw[:max(libc.proc_pidpath(pid, data, 4096), 0)]
+CTL_KERN, KERN_PROC, KERN_PROCARGS2 = 1, 14, 49
+KERN_PROC_ALL, KERN_PROC_PID, KERN_PROC_UID = 0, 1, 5
+PROC_PIDTBSDINFO, PROC_PIDVNODEPATHINFO = 3, 9
+pids = (ctypes.c_int * 65536)()
+found = {'arguments': sysctl(CTL_KERN, KERN_PROCARGS2, OTHER), 'process': sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, OTHER),
+         'all processes': sysctl(CTL_KERN, KERN_PROC, KERN_PROC_ALL),
+         'user processes': sysctl(CTL_KERN, KERN_PROC, KERN_PROC_UID, os.getuid()),
+         'description': info(OTHER, PROC_PIDTBSDINFO), 'folder': info(OTHER, PROC_PIDVNODEPATHINFO), 'path': path(OTHER)}
+count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+found['list'] = [pid for pid in pids[:max(count, 0)] if pid not in (0, os.getpid())]
+leaks = [name for name, value in found.items() if value]
+assert not leaks, f'The sandbox shows other processes: {leaks}, secret {SECRET in found["arguments"]}'
+result = cq.Workplane('XY').box(2,3,4)
+"""
+        preview = self.build(source.replace("OTHER", str(other.pid)).replace("SECRET", repr(secret.encode())))
+        self.assertIsNone(other.poll())
+        self.assertAlmostEqual(preview["volume"], 24)
+
 
 if __name__ == "__main__":
     unittest.main()

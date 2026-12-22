@@ -529,7 +529,8 @@ The macOS app starts CAD programs through `sandbox-exec` using `script.sb`.
 This denies networking and process creation, allows reads only from the
 installed runtime, worker, system libraries/fonts and build directory, and
 allows writes only within that build directory. File metadata is visible only
-for those paths and their ancestors, and symbolic links cannot be created. The
+for those paths and their ancestors, and symbolic links cannot be created. Other
+processes, including their arguments and environments, are hidden. The
 worker receives a small environment allowlist without ambient API keys. The
 interpreter and dependencies come from LAD’s managed runtime, provisioned offline from the bundled payload.
 Font construction is supported using installed
