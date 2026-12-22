@@ -233,6 +233,36 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         XCTAssertEqual(tools.demonstrations().map(\.id), [nil, "slide", "four", "five", "base"])
     }
 
+    /// A response is saved in one record, which holds only so much.
+    @MainActor
+    func testDemonstrationsTooLargeToSaveTogetherAreRejectedWhenStaged() async throws {
+        let fixture = try DemonstrationToolFixture(jointed: false, boxes: 450)
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        // The folder's 448 parts with their offsets take about 275 KB in every step.
+        let explode: [String: Any] = ["explode": [["parts": ["boxes"], "offset": [0, 0, 5]]]]
+        func stage(_ id: String, steps: Int) async throws {
+            _ = try await tools.handle(name: "lad_demonstrate", arguments: [
+                "id": id, "title": "Exploded \(id)", "steps": [explode] + Array(repeating: ["hold": 1], count: steps - 1)])
+        }
+        func refusal(_ id: String, steps: Int) async -> String {
+            do { try await stage(id, steps: steps); XCTFail("Staged \(steps) steps"); return "" } catch { return error.localizedDescription }
+        }
+        let alone = await refusal("all", steps: 64)
+        XCTAssertTrue(alone.hasPrefix("This demonstration takes 1"), alone)
+        XCTAssertTrue(alone.contains("16.0 MB together") && alone.contains("Use fewer steps"), alone)
+        XCTAssertFalse(alone.contains("Also staged"), alone)
+        XCTAssertTrue(tools.demonstrations().isEmpty)
+
+        try await stage("first", steps: 8)
+        let second = await refusal("second", steps: 60)
+        XCTAssertTrue(second.contains("Also staged: id ‘first’ “Exploded first”, ") && second.contains("empty steps list"), second)
+        XCTAssertEqual(tools.demonstrations().map(\.id), ["first"])
+        let bytes = try ProjectPackage.encodedBytes(tools.demonstrations())
+        XCTAssertGreaterThan(bytes, 1_900_000)
+        XCTAssertLessThan(bytes, ProjectDemonstration.maximumEncodedBytesPerResponse)
+    }
+
     @MainActor
     func testAFlawedDemonstrationIsRejectedWholeAndKeepsTheStagedOne() async throws {
         let fixture = try DemonstrationToolFixture(coupled: true)
@@ -871,7 +901,8 @@ struct DemonstrationToolFixture {
     /// coupled fixture adds an arm on the lid whose Swing joint follows Travel
     /// through a cam: 0 up to Travel 0, rising to 10 at Travel 2 and back to
     /// 0 at Travel 5, beyond Swing's limit of 5 between Travel 1 and 3.5.
-    init(jointed: Bool = true, coupled: Bool = false) throws {
+    /// `boxes` adds a folder of boxes, with IDs of 600 characters, to have that many.
+    init(jointed: Bool = true, coupled: Bool = false, boxes: Int? = nil) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-tool-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let native = directory.appendingPathComponent("model.brep")
@@ -880,9 +911,14 @@ struct DemonstrationToolFixture {
             [[x-2,-2,-1],[x,-2,-1],[x,2,-1],[x-2,2,-1],[x-2,-2,1],[x,-2,1],[x,2,1],[x-2,2,1]]
         }
         let faces = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
-        let solids = coupled ? 3 : 2
+        let solids = boxes ?? (coupled ? 3 : 2)
         var nodes = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
         if coupled { nodes.append(PartNode(id: "arm", name: "Arm", solidIndices: [2])) }
+        if boxes != nil {
+            nodes.append(PartNode(id: "boxes", name: "Boxes", solidIndices: [], children: (nodes.count..<solids).map {
+                PartNode(id: "\($0)-".padding(toLength: 600, withPad: "box", startingAt: 0), name: "Box \($0)", solidIndices: [$0])
+            }))
+        }
         parts = nodes
         var mesh = PreviewMesh(vertices: (0..<solids).flatMap { box(-1 + 4 * Double($0)) },
             triangles: (0..<solids).flatMap { solid in faces.map { $0.map { $0 + 8 * solid } } },

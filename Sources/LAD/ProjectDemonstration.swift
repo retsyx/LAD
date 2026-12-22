@@ -308,6 +308,9 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     var steps: [ProjectDemonstrationStep]
 
     static let maximumPerResponse = 5
+    /// A response's demonstrations are saved in one record with it. They get
+    /// half of what a record holds, and a sixteenth of all the design's.
+    static let maximumEncodedBytesPerResponse = ProjectPackage.maximumMetadataRecordBytes / 2
     static let maximumIDLength = 32
 
     /// A short ID: letters, digits, hyphens and underscores.

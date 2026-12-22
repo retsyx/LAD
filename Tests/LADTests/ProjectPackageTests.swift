@@ -372,6 +372,69 @@ final class ProjectPackageTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: url).taskAudits, value.taskAudits)
     }
 
+    /// Reading refuses a record over its limit, so saving one would lock the
+    /// user out of the design.
+    func testSaveRefusesARecordThatReadingWouldRefuse() throws {
+        let url = try temporaryPackage()
+        var value = project()
+        try ProjectStore.write(value, to: url)
+        func respond(megabytes: Int) {
+            var step = ProjectDemonstrationStep(transition: 1, hold: 1)
+            step.hiddenPartIDs = Array(repeating: String(repeating: "x", count: 1_000_000), count: megabytes)
+            var response = ChatMessage(role: "assistant", content: "Here is how it moves.")
+            response.demonstrations = [ProjectDemonstration(title: "Motion", revisionID: value.revisions[0].id,
+                                                            scriptedAspects: [.visibility], steps: [step])]
+            value.messages = [value.messages[0], response]
+        }
+        respond(megabytes: 31)
+        try ProjectStore.write(value, to: url)
+        try assertColdRoundtrip(value, at: url)
+        let saved = value
+        respond(megabytes: 32)
+        XCTAssertThrowsError(try ProjectStore.write(value, to: url)) {
+            XCTAssertEqual($0.localizedDescription,
+                           "The design's history is too large to save. Save New continues from the current version in a new design.")
+        }
+        try assertColdRoundtrip(saved, at: url)
+    }
+
+    /// Reading also limits the records' total, manifest included.
+    func testSaveCountsEveryRecordThatReadingCounts() throws {
+        let reference = try temporaryPackage(), url = try temporaryPackage()
+        func size() throws -> Int {
+            try snapshot(reference).filter { $0.key.hasSuffix(".json") && !$0.key.hasSuffix("index-1.json") && !$0.key.hasSuffix("index-2.json") }
+                .values.reduce(0) { $0 + $1.count } + currentIndexes()
+        }
+        func currentIndexes() throws -> Int {
+            let root = try root(reference)
+            return try ["revisions", "conversation", "activity", "catalog"].reduce(0) {
+                $0 + (try Data(contentsOf: reference.appendingPathComponent(XCTUnwrap(self.reference(root, $1)["path"] as? String)))).count
+            }
+        }
+        var value = project()
+        let user = value.messages[0].id
+        let edits: [(inout LADProject) -> Void] = [
+            { $0.draftPrompt = "State only" },
+            { $0.messages.append(ChatMessage(role: "assistant", content: "Done")) },
+            { $0.revisions[0].partColors = ["body": PartColor(red: Double($0.messages.count) / 10, green: 0, blue: 0)] },
+            { $0.taskAudits = ($0.taskAudits ?? []) + [ProjectTaskAudit(userMessageID: user, model: "test", reasoningEffort: "high",
+                events: [ProjectActivityEvent(id: "one", category: "tool", title: "Look", status: "completed", output: "Found")])] },
+            { $0.draftPrompt = "State only, again" }
+        ]
+        for url in [reference, url] { try ProjectPackage.write(value, to: url) }
+        for cold in [false, true] {
+            value.draftPrompt = nil
+            for edit in edits {
+                edit(&value)
+                try ProjectPackage.write(value, to: reference)
+                let limit = try size()
+                if cold { ProjectPackage.clearSessionCache() }
+                XCTAssertThrowsError(try ProjectPackage.write(value, to: url, metadataLimit: limit - 1))
+                try ProjectPackage.write(value, to: url, metadataLimit: limit)
+            }
+        }
+    }
+
     func testDamagedUncommittedHashFileIsNotAdopted() throws {
         struct Interrupted: Error {}
         let url = try temporaryPackage()

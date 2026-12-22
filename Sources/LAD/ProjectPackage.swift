@@ -22,7 +22,7 @@ enum ProjectPackage {
     private static let inlineCatalogFormatVersion = 5
     static let maximumRootBytes = 32_000_000
     static let maximumChunkBytes = 512_000
-    static let maximumMetadataRecordBytes = 8_000_000
+    static let maximumMetadataRecordBytes = 32_000_000
     static let maximumMetadataBytes = 256_000_000
     static let maximumChunkRecords = 128
     /// Parsed sessions serve the open designs' next incremental writes. Closed
@@ -334,6 +334,8 @@ enum ProjectPackage {
         var rootData: Data
         var assets: [String: Data]
         var files: Set<String>
+        /// The size of each record file.
+        var recordBytes: [String: Int]
         var sections: Sections
         /// The current-encoding identity of the retained thumbnail.
         var thumbnailIdentity: String?
@@ -406,11 +408,12 @@ enum ProjectPackage {
 
     // MARK: - Writing
 
+    /// Refuses, before publishing it, a save that reading would refuse.
     /// beforePublication is a fault-injection point: throwing must leave the
     /// previously committed root and all its dependencies readable.
     @discardableResult
     static func write(_ project: LADProject, to url: URL, thumbnail: Data? = nil,
-                      beforePublication: (() throws -> Void)? = nil,
+                      metadataLimit: Int = maximumMetadataBytes, beforePublication: (() throws -> Void)? = nil,
                       didFinish: ((WriteMetrics) -> Void)? = nil) throws -> Data {
         let lease = acquirePackage(url); defer { releasePackage(lease) }
         let save = Save(url: url)
@@ -457,6 +460,7 @@ enum ProjectPackage {
             // Unchanged history and attachments keep every section and payload.
             save.sections = previous.sections
             save.files = previous.files
+            save.recordBytes = previous.recordBytes
             revisions = previous.manifest.revisions
             conversation = previous.manifest.conversation
             activity = previous.manifest.activity
@@ -499,7 +503,9 @@ enum ProjectPackage {
         manifest.parentCommitID = previous?.manifest.commitID
         save.metrics.rootEncodings += 1
         let data = try encode(manifest)
-        guard data.count <= maximumRootBytes else { throw invalid("The design manifest exceeds its size limit.") }
+        guard data.count <= maximumRootBytes, save.recordBytes.values.reduce(data.count, +) <= metadataLimit else {
+            throw tooLargeToRead
+        }
         save.endPhase("manifest")
         for directory in save.directories.sorted(by: { $0.count > $1.count }) {
             try synchronizeDirectory(url.appendingPathComponent(directory))
@@ -512,7 +518,7 @@ enum ProjectPackage {
         committed.fileOrigin = ProjectFileOrigin(url: url, data: data)
         committed.thumbnailData = savedThumbnail?.bytes
         remember(Session(project: committed, manifest: manifest, rootData: data, assets: assets, files: save.files,
-                         sections: save.sections,
+                         recordBytes: save.recordBytes, sections: save.sections,
                          thumbnailIdentity: savedThumbnail == nil ? nil : identity), key: key)
         // Cleanup follows publication and cannot invalidate an unsuccessful save.
         // The inactive index slot is retained for the next alternating write.
@@ -537,6 +543,7 @@ enum ProjectPackage {
         var sections = Sections()
         var writer = ProjectArchive.AssetWriter()
         var files = Set<String>()
+        var recordBytes = [String: Int]()
         var directories = Set<String>()
         var metrics = WriteMetrics()
         private var phaseStart = ProcessInfo.processInfo.systemUptime
@@ -562,18 +569,22 @@ enum ProjectPackage {
 
         func keep(_ reference: Reference) -> Reference {
             files.insert(reference.path)
+            recordBytes[reference.path] = previous?.recordBytes[reference.path]
             return reference
         }
 
         private func keepFiles(prefix: String) {
             files.formUnion((previous?.files ?? []).filter { $0.hasPrefix(prefix) })
+            recordBytes.merge((previous?.recordBytes ?? [:]).filter { $0.key.hasPrefix(prefix) }) { $1 }
         }
 
         func store(_ data: Data, directory: String, prefix: String) throws -> Reference {
+            guard data.count <= maximumMetadataRecordBytes else { throw tooLargeToRead }
             let hash = SHA256.hexDigest(data)
             let path = "\(directory)/\(prefix)-\(hash).json"
             try writeImmutable(data, path: path, in: url, verified: verified, directories: &directories)
             files.insert(path)
+            recordBytes[path] = data.count
             return Reference(path: path, sha256: hash)
         }
 
@@ -581,6 +592,7 @@ enum ProjectPackage {
         func index<Value: Encodable>(_ value: Value, directory: String, old: Reference?) throws -> Reference {
             metrics.encodedSectionIndexes += 1
             let data = try encode(value), hash = SHA256.hexDigest(data)
+            guard data.count <= maximumMetadataRecordBytes else { throw tooLargeToRead }
             if let old, old.sha256 == hash {
                 try requireRegularFile(old.path, in: url)
                 return keep(old)
@@ -589,6 +601,7 @@ enum ProjectPackage {
             let path = "\(directory)/index-\(slot).json"
             try writeAtomic(data, path: path, in: url, directories: &directories)
             files.insert(path)
+            recordBytes[path] = data.count
             return Reference(path: path, sha256: hash)
         }
 
@@ -873,6 +886,7 @@ enum ProjectPackage {
         let url: URL
         var metadataBytes: Int
         var files = Set<String>()
+        var recordBytes = [String: Int]()
 
         mutating func data(_ reference: Reference, prefix: String) throws -> Data {
             let path = reference.path, hash = reference.sha256
@@ -887,6 +901,7 @@ enum ProjectPackage {
             guard metadataBytes <= maximumMetadataBytes else { throw invalid("The design metadata exceeds its size limit.") }
             guard SHA256.hexDigest(bytes) == hash else { throw invalid("A saved design record failed its integrity check.") }
             files.insert(path)
+            recordBytes[path] = bytes.count
             return bytes
         }
 
@@ -1027,7 +1042,7 @@ enum ProjectPackage {
             }
         }
         let session = Session(project: project, manifest: manifest, rootData: data, assets: assets, files: reader.files,
-                              sections: sections, thumbnailIdentity: thumbnailIdentity)
+                              recordBytes: reader.recordBytes, sections: sections, thumbnailIdentity: thumbnailIdentity)
         if caching { remember(session, key: sessionKey(url)) }
         return session
     }
@@ -1246,6 +1261,9 @@ enum ProjectPackage {
     private static func assetPath(_ hash: String) -> String { "assets/sha256/\(hash.prefix(2))/\(hash)" }
     private static func validHash(_ hash: String) -> Bool { hash.utf8.count == 64 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }
 
+    /// The size of a value in the record or manifest that stores it.
+    static func encodedBytes<Value: Encodable>(_ value: Value) throws -> Int { try encode(value).count }
+
     /// The one encoder for every package file. Sorted keys make each record's
     /// bytes, and therefore its content hash, a function of its value.
     private static func encode<Value: Encodable>(_ value: Value) throws -> Data {
@@ -1260,4 +1278,7 @@ enum ProjectPackage {
     }
 
     private static func invalid(_ reason: String) -> LADError { .message("Invalid LAD design. \(reason)") }
+
+    private static let tooLargeToRead = LADError.message(
+        "The design's history is too large to save. Save New continues from the current version in a new design.")
 }

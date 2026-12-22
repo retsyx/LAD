@@ -34,6 +34,7 @@ final class CADAgentTools {
     private struct StagedDemonstration {
         var demonstration: ProjectDemonstration
         var poses: [AssemblyPose?]
+        var encodedBytes: Int
     }
     private let workspace: CADAgentWorkspace
     private let python: String
@@ -1977,7 +1978,10 @@ final class CADAgentTools {
             }
             try demonstration.validate()
         }
-        let staged = StagedDemonstration(demonstration: demonstration, poses: poses)
+        let encoding = Task.detached(priority: .userInitiated) { [demonstration] in try ProjectPackage.encodedBytes(demonstration) }
+        let staged = StagedDemonstration(demonstration: demonstration, poses: poses, encodedBytes: try await encoding.value)
+        try checkCancellation()
+        try Self.checkSize(of: staged, among: artifacts[artifact.id]?.demonstrations ?? [])
 
         // One frame per step as it arrives, through the real renderer.
         let tile = CADAgentContactSheet.tileSize(count: demonstration.steps.count)
@@ -1995,6 +1999,7 @@ final class CADAgentTools {
         // Another call may have staged meanwhile; the list stays within its limits.
         var list = artifacts[artifact.id]?.demonstrations ?? []
         try Self.checkRoom(for: id, title: demonstration.title, among: list)
+        try Self.checkSize(of: staged, among: list)
         let url = try workspace.write(sheet, path: "renders/demonstration-\(UUID().uuidString).png")
         if let index = list.firstIndex(where: { $0.demonstration.id == id }) { list[index] = staged } else { list.append(staged) }
         artifacts[artifact.id]?.demonstrations = list
@@ -2044,6 +2049,20 @@ final class CADAgentTools {
         if let same = others.first(where: { ProjectDemonstration.titlesMatch($0.demonstration.title, title) }) {
             throw LADError.message("The staged demonstration \(describe([same])) already has this title; give each demonstration its own title, or pass its id to replace it.")
         }
+    }
+
+    /// Rejects a demonstration too large to save with the others in one response.
+    private static func checkSize(of staged: StagedDemonstration, among list: [StagedDemonstration]) throws {
+        let others = list.filter { $0.demonstration.id != staged.demonstration.id }
+        let maximum = ProjectDemonstration.maximumEncodedBytesPerResponse
+        guard staged.encodedBytes > maximum - others.reduce(0, { $0 + $1.encodedBytes }) else { return }
+        func megabytes(_ bytes: Int) -> String { String(format: "%.1f MB", Double(bytes) / 1_000_000) }
+        var message = "This demonstration takes \(megabytes(staged.encodedBytes)) to save, and a response's demonstrations can take \(megabytes(maximum)) together."
+        if !others.isEmpty {
+            message += " Also staged: " + others.map { describe([$0]) + ", \(megabytes($0.encodedBytes))" }.joined(separator: "; ") + "."
+        }
+        throw LADError.message(message + " Every step saves each part it displaces, hides, ghosts or highlights, including those a folder names and those carried forward from the step before. Use fewer steps or fewer such parts"
+            + (others.isEmpty ? "." : ", or remove a staged demonstration with an empty steps list."))
     }
 
     /// Staged demonstrations by ID and title, for messages.
