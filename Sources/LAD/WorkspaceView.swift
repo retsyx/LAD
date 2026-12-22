@@ -617,6 +617,8 @@ private struct WorkspaceMessageList: View {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.6)) { highlightedFocus = nil }
                 }
             }
+            // A request the user sends shows in the conversation.
+            .onChange(of: state.sentRequestCount) { _, _ in filter.isOn = false }
             .onChange(of: matches.count, initial: true) { _, count in search.matchCount = count }
             .onChange(of: search.query) { _, _ in revealMatch(0, proxy: proxy) }
             // A search goes on in what then shows, from its first match,

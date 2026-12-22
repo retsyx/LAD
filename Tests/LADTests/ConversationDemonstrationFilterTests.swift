@@ -206,6 +206,28 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
             return NSRect(x: area.minX, y: 0, width: area.width, height: host.bounds.height)
         }
 
+        /// The request editor, once it shows `text`.
+        func composer(showing text: String) async throws -> PromptTextView {
+            let deadline = ContinuousClock.now + .seconds(3)
+            var editor: PromptTextView?
+            repeat {
+                await settle()
+                editor = descendants(host).compactMap { $0 as? PromptTextView }.first { $0.string == text }
+            } while editor == nil && ContinuousClock.now < deadline
+            return try XCTUnwrap(editor, "The request editor does not show “\(text)”.")
+        }
+
+        func returnKey() throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        }
+
+        func distanceFromEnd(_ scroll: NSScrollView) -> CGFloat {
+            guard let document = scroll.documentView else { return .infinity }
+            return max(0, document.bounds.height - scroll.contentSize.height) - distanceFromTop(scroll)
+        }
+
         func distanceFromTop(_ scroll: NSScrollView) -> CGFloat {
             guard let document = scroll.documentView else { return 0 }
             let visible = scroll.documentVisibleRect
@@ -567,6 +589,88 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         XCTAssertEqual(state.conversationFocus?.messageID, design.responses[3])
         state.revealDemonstrationResponse(messageID: request)
         XCTAssertEqual(state.conversationFocus?.messageID, design.responses[3], "Only a response with demonstrations is revealed as one.")
+    }
+
+    /// A request the user sends shows in the conversation, whether it starts
+    /// or waits in the queue. Saving a queued request's edit sends nothing,
+    /// and a queued request that starts by itself leaves the demonstrations
+    /// listed.
+    @MainActor
+    func testSendingARequestLeavesTheDemonstrationsForTheConversation() async throws {
+        TestScreen.hold()
+        var design = Design()
+        let fixture = try Fixture { state, directory in design.make(in: state, directory) }
+        defer { fixture.close() }
+        let state = fixture.state
+        let conversation = try await fixture.conversation()
+        /// Presses Return in the request editor once it shows `text`.
+        func pressReturn(with text: String) async throws {
+            state.prompt = text
+            try await fixture.composer(showing: text).keyDown(with: try fixture.returnKey())
+        }
+        func list(_ what: String) async throws {
+            fixture.filter.isOn = true
+            try await fixture.wait(what) { fixture.filter.isOn && fixture.scrolls.count == 2 }
+        }
+
+        // While the agent works, a sent request waits in the queue.
+        state.isWorking = true
+        try await list("The demonstrations are listed.")
+        try await pressReturn(with: "Add a gasket groove.")
+        XCTAssertEqual(state.queuedRequests.map(\.content), ["Add a gasket groove."])
+        try await fixture.wait("A request sent to the queue shows the conversation.") { !fixture.filter.isOn && fixture.scrolls.count == 1 }
+
+        // Saving the queued request's edit sends nothing.
+        try await list("The demonstrations are listed again.")
+        let queued = try XCTUnwrap(state.queuedRequests.first?.id)
+        state.beginEditingQueuedRequest(id: queued)
+        XCTAssertEqual(state.editingQueuedRequestID, queued)
+        try await pressReturn(with: "Add a gasket groove 2 mm deep.")
+        XCTAssertNil(state.editingQueuedRequestID)
+        XCTAssertEqual(state.queuedRequests.map(\.content), ["Add a gasket groove 2 mm deep."])
+        await fixture.settle(for: .milliseconds(200))
+        XCTAssertTrue(fixture.filter.isOn, "Saving a queued request's edit leaves the demonstrations listed.")
+        XCTAssertEqual(fixture.scrolls.count, 2)
+
+        // The queued request starts by itself once the agent is done.
+        // The fixture's design left its queue paused.
+        state.resumeQueue()
+        XCTAssertEqual(state.queuedRequests.count, 1, "The queue waits for the agent.")
+        state.isWorking = false
+        try await fixture.wait("The queued request starts.") {
+            state.messages.contains { $0.role == "user" && $0.content == "Add a gasket groove 2 mm deep." }
+        }
+        await fixture.settle(for: .milliseconds(200))
+        XCTAssertTrue(fixture.filter.isOn, "A queued request that starts by itself leaves the demonstrations listed.")
+        XCTAssertEqual(fixture.scrolls.count, 2)
+
+        // A request that starts at once shows at the conversation's end.
+        try await fixture.wait("The started request ends without an agent.", seconds: 10) { !state.isWorking }
+        state.error = nil
+        await fixture.scroll(conversation, toDistanceFromTop: 420)
+        XCTAssertTrue(fixture.filter.isOn)
+        try await pressReturn(with: "Round the lid's corners.")
+        XCTAssertEqual(state.messages.last { $0.role == "user" }?.content, "Round the lid's corners.")
+        try await fixture.wait("A sent request shows the conversation.") { !fixture.filter.isOn && fixture.scrolls.count == 1 }
+        // The conversation follows the request to its end. Without an agent
+        // the request fails at once, and the error then shown can leave the
+        // conversation short of its end by the error's height, as it does
+        // when the demonstrations were never listed.
+        try await fixture.wait("The conversation shows the request at its end.") { fixture.distanceFromEnd(conversation) < 200 }
+        await fixture.settle(for: .milliseconds(200))
+        let column = try await fixture.column(), area = fixture.host.convert(conversation.bounds, from: conversation)
+        let top = fixture.host.isFlipped ? area.minY : fixture.host.bounds.height - area.maxY
+        let shown = CGRect(x: column.minX, y: top, width: column.width, height: area.height)
+        let request = Self.blend(Palette.raised, 0.65, over: Palette.panel)
+        for scale: CGFloat in [1, 2] {
+            let image = try fixture.image(scale: scale)
+            let buttons = try fixture.headerButtons(in: image, above: top)
+            XCTAssertEqual(try buttons.map { try fixture.look(of: $0, in: image) }, [.muted, .muted, .muted, .muted],
+                           "The demonstrations button is off at \(Int(scale))x.")
+            XCTAssertFalse(image.points(showing: request, in: shown).isEmpty, "The sent request shows at \(Int(scale))x.")
+        }
+        // The requests this test started finish saving before the design closes.
+        await state.prepareToQuit()
     }
 
     /// Among the demonstrations, search finds only their titles, in the

@@ -42,6 +42,10 @@ final class AppState {
         var reveals: Bool
     }
     private(set) var conversationFocus: ConversationFocus?
+    /// Counts the requests the user has sent: submitted, also to the queue,
+    /// or sent now from the queue. The conversation shows itself for each.
+    /// A queued request that starts by itself is not counted.
+    private(set) var sentRequestCount = 0
     /// A shown request's selection, applied once its version's geometry is displayed.
     @ObservationIgnored private var pendingRequestSelection: ProjectRequestView?
     var mesh: PreviewMesh? {
@@ -963,6 +967,7 @@ final class AppState {
         // or fails. Drafts and settings alone must not create an empty file.
         projectSavingEnabled = true
         prompt = ""; pendingAttachments = []
+        sentRequestCount &+= 1
         if enqueue {
             queuedRequests.append(request)
             if generationFeedback == nil { queueCanAdvance = true }
@@ -1144,6 +1149,7 @@ final class AppState {
         guard canSteerQueuedRequests, codex.canSteer, !preparingQueuedRequestIDs.contains(id),
               let request = queuedRequests.first(where: { $0.id == id }), let auditID = projectActivity.activeTaskID else { return }
         let token = operationID, session = projectSessionID
+        sentRequestCount &+= 1
         isSendingQueuedRequestID = id
         refreshSteeringAvailability()
         steeringTask = Task { [weak self] in
