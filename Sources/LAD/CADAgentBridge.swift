@@ -169,7 +169,11 @@ final class CADAgentBridge {
         var arguments: [String: Any] = [:]
         do {
             let data = try EngineArtifact.read(file, in: requests, maximumBytes: 1_000_000)
+            // Foundation reads an overflowing number such as -1e999 as an
+            // infinity, then raises an exception Swift cannot catch when a
+            // tool or the activity log writes it again.
             guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  JSONSerialization.isValidJSONObject(request),
                   request["id"] as? String == requestID,
                   let toolName = request["name"] as? String,
                   toolName.utf8.count <= 256,

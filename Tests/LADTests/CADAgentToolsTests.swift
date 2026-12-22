@@ -124,6 +124,31 @@ final class CADAgentToolsTests: XCTestCase {
         XCTAssertNotNil(tools.validatedPreview(for: renamed), "Provenance names and prose do not affect the injected geometry.")
     }
 
+    /// Foundation raises an exception Swift cannot catch, which stops the main
+    /// queue for good, when it writes anything but a JSON array or object.
+    @MainActor
+    func testMeasureRejectsFeaturesThatAreNotAListAndTreatsNullAsNone() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        func failure(_ features: Any?) async -> String? {
+            var arguments: [String: Any] = ["solidIndices": [0]]
+            arguments["features"] = features
+            do { _ = try await tools.handle(name: "lad_measure", arguments: arguments); return nil }
+            catch { return error.localizedDescription }
+        }
+        let list = #"[{"kind":"face","solidIndex":1,"localIndex":0}]"#
+        for features in [7, true, "face", list, ["kind": "face", "solidIndex": 1, "localIndex": 0], [1], ["face"], [NSNull()],
+                         [["kind": "face"]], [["kind": "face", "solidIndex": "1", "localIndex": 0]]] as [Any] {
+            let message = await failure(features)
+            XCTAssertEqual(message, "List the features to measure as {kind, solidIndex, localIndex} from lad_inspect.", "\(features)")
+        }
+        for features in [nil, NSNull(), [Any]()] as [Any?] {
+            let message = await failure(features)
+            XCTAssertNil(message, "The whole part is measured.")
+        }
+    }
+
     @MainActor
     func testNativeAgentBuildInspectMeasureRenderExportAndPortableExternalImport() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {

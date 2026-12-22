@@ -738,8 +738,16 @@ final class CADAgentTools {
             try allowed(arguments, ["artifactID", "features", "solidIndices"])
             let artifact = try await artifact(arguments)
             let preview = artifact.preview!
-            let raw = arguments["features"] ?? []
-            let features = try JSONDecoder().decode([CADFeatureID].self, from: JSONSerialization.data(withJSONObject: raw))
+            var features = [CADFeatureID]()
+            if let raw = arguments["features"], !(raw is NSNull) {
+                // Only a list may reach JSONSerialization: it raises an
+                // exception Swift cannot catch for null or a single value.
+                guard let entries = raw as? [Any],
+                      let decoded = try? JSONDecoder().decode([CADFeatureID].self, from: JSONSerialization.data(withJSONObject: entries)) else {
+                    throw LADError.message("List the features to measure as {kind, solidIndex, localIndex} from lad_inspect.")
+                }
+                features = decoded
+            }
             guard features.count <= 256 else { throw LADError.message("Measure at most 256 features at once.") }
             let measured = try await engine.measure(preview, features: features, solids: try indices(arguments, preview: preview, allowEmpty: true) ?? [],
                                                     python: python, threads: threads)

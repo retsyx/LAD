@@ -95,6 +95,30 @@ final class CADAgentBridgeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.appendingPathComponent(".lad-tools/closed").path))
     }
 
+    /// Foundation reads -1e999 as an infinity it then refuses to write by
+    /// raising an exception, which would stop the main queue for good.
+    @MainActor
+    func testARequestWithAnUnrepresentableNumberIsRefused() async throws {
+        let fixture = try workspace()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let bridge = try makeBridge(workspace: fixture, capture: BridgeActivityCapture(), python: "/missing/python")
+        bridge.start()
+        defer { bridge.stop() }
+        let id = UUID().uuidString, control = fixture.appendingPathComponent(".lad-tools")
+        let request = control.appendingPathComponent("requests/\(id)")
+        try Data(#"{"id":"\#(id)","name":"lad_versions","arguments":{"offset":-1e999}}"#.utf8)
+            .write(to: request.appendingPathExtension("tmp"))
+        try FileManager.default.moveItem(at: request.appendingPathExtension("tmp"), to: request.appendingPathExtension("json"))
+        let response = control.appendingPathComponent("responses/\(id).json")
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !FileManager.default.fileExists(atPath: response.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: response)) as? [String: Any])
+        XCTAssertEqual(reply["isError"] as? Bool, true)
+        XCTAssertEqual((reply["content"] as? [[String: Any]])?.first?["text"] as? String, "The CAD tool request is invalid.")
+    }
+
     @MainActor
     func testNativeBuildInspectMeasureRenderAndExportRoundTripThroughMCP() async throws {
         try requireNativeRuntime()
