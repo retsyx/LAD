@@ -254,6 +254,7 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { AgentVendorChoicePrompt.presentIfNeeded() }
     }
+    func applicationDidBecomeActive(_ notification: Notification) { projectWindows.checkForNewerFiles() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateLater }

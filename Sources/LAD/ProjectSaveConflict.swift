@@ -1,7 +1,6 @@
 import AppKit
 import CryptoKit
 import Foundation
-import UniformTypeIdentifiers
 
 /// A coordinated read/write baseline. Never stored in the portable package.
 struct ProjectFileOrigin: Sendable, Equatable {
@@ -33,32 +32,48 @@ struct ProjectFileOrigin: Sendable, Equatable {
 struct ProjectSaveConflict: LocalizedError, Sendable, Equatable {
     var file: ProjectFileOrigin
     var errorDescription: String? {
-        "The design changed outside LAD. Overwrite the file or save with a different name."
+        "The design was also changed elsewhere. Choose which version to keep."
+    }
+
+    /// Reading the same file again finds the same conflict.
+    static func == (left: Self, right: Self) -> Bool {
+        left.file.url == right.file.url && left.file.sha256 == right.file.sha256
     }
 }
 
+/// Asks what to do when a design's file and its window both have changes the
+/// other lacks.
 @MainActor
 enum ProjectSaveConflictPrompt {
-    enum Choice { case overwrite, saveAs(URL), cancel }
+    enum Choice { case keepBoth, useNewer, overwrite, cancel }
 
     static func choose(_ conflict: ProjectSaveConflict, in window: NSWindow) async -> Choice {
+        choice(await alert(conflict).beginSheetModal(for: window))
+    }
+
+    /// Quitting asks without a window to attach the question to.
+    static func chooseModally(_ conflict: ProjectSaveConflict) -> Choice {
+        choice(alert(conflict).runModal())
+    }
+
+    static func alert(_ conflict: ProjectSaveConflict) -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "“\(conflict.file.url.lastPathComponent)” changed outside LAD."
-        alert.informativeText = "Overwrite it with your open design, or save your design with a different name."
+        alert.messageText = "“\(conflict.file.url.deletingPathExtension().lastPathComponent)” was also changed elsewhere."
+        alert.informativeText = "Keep Both saves your version as a copy and opens the newer version. Overwrite replaces the newer version with yours."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Overwrite")
-        alert.addButton(withTitle: "Save with Different Name…")
-        alert.addButton(withTitle: "Cancel")
-        let response = await alert.beginSheetModal(for: window)
-        if response == .alertFirstButtonReturn { return .overwrite }
-        guard response == .alertSecondButtonReturn else { return .cancel }
-        let panel = NSSavePanel()
-        panel.title = "Save Design with Different Name"
-        panel.allowedContentTypes = [ProjectPackage.contentType]
-        panel.directoryURL = conflict.file.url.deletingLastPathComponent()
-        panel.nameFieldStringValue = conflict.file.url.deletingPathExtension().lastPathComponent + " copy.lad"
-        let result = await panel.beginSheetModal(for: window)
-        guard result == .OK, let url = panel.url else { return .cancel }
-        return .saveAs(url)
+        alert.addButton(withTitle: "Keep Both")
+        alert.addButton(withTitle: "Use Newer Version")
+        alert.addButton(withTitle: "Overwrite").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        return alert
+    }
+
+    private static func choice(_ response: NSApplication.ModalResponse) -> Choice {
+        switch response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue {
+        case 0: return .keepBoth
+        case 1: return .useNewer
+        case 2: return .overwrite
+        default: return .cancel
+        }
     }
 }

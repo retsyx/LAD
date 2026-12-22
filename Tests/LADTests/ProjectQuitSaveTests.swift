@@ -162,18 +162,24 @@ final class ProjectQuitSaveTests: XCTestCase {
         remote.messages.append(ChatMessage(role: "user", content: "A change from another Mac"))
         try ProjectStore.write(remote, to: originalURL)
         let originalBytes = try ProjectStore.readArchive(from: originalURL)
+        state.messages.append(ChatMessage(role: "user", content: "A change made here"))
         state.prompt = "My local unsaved draft"
         await state.prepareToQuit()
         XCTAssertTrue(state.hasUnsavedChanges)
 
         var prompts = 0
-        await ProjectQuitSave.save(state, chooseAction: { _ in .save }, chooseURL: { _ in
-            prompts += 1
-            return nil
+        let quits = await ProjectQuitSave.save(state, chooseAction: { _ in
+            XCTFail("The newer file has its own choices")
+            return .cancel
         }, onFailure: { error in
             XCTFail("Cancel must not attempt a write: \(error)")
+        }, resolveConflict: { conflict in
+            XCTAssertTrue(conflict.file.matches(originalURL))
+            prompts += 1
+            return .cancel
         })
 
+        XCTAssertFalse(quits)
         XCTAssertEqual(prompts, 1)
         XCTAssertTrue(state.hasUnsavedChanges, "Cancel preserves the unsaved design and prevents quitting")
         XCTAssertEqual(state.prompt, "My local unsaved draft")

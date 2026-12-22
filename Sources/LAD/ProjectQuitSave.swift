@@ -12,9 +12,18 @@ enum ProjectQuitSave {
         _ state: AppState,
         chooseAction: @MainActor (AppState) -> Choice = chooseAction,
         chooseURL: @MainActor (AppState) -> URL? = chooseDestination,
-        onFailure: @MainActor (Error) -> Void = showError
+        onFailure: @MainActor (Error) -> Void = showError,
+        resolveConflict: @MainActor (ProjectSaveConflict) -> ProjectSaveConflictPrompt.Choice = ProjectSaveConflictPrompt.chooseModally
     ) async -> Bool {
         while state.hasUnsavedChanges {
+            if let conflict = state.saveConflict {
+                let choice = resolveConflict(conflict)
+                do { try await state.resolveSaveConflict(choice, closing: true) }
+                catch where error is ProjectSaveConflict {} // The file changed again, so ask again.
+                catch { onFailure(error) }
+                if case .cancel = choice { return false }
+                continue
+            }
             switch chooseAction(state) {
             case .dontSave: return true
             case .cancel: return false

@@ -13,9 +13,9 @@ final class AppStateSaveConflictTests: XCTestCase {
         await state.prepareToQuit()
         let url = try XCTUnwrap(state.projectURL)
         var remote = try ProjectStore.read(from: url)
-        remote.draftPrompt = "Remote edit"
+        remote.messages.append(ChatMessage(role: "user", content: "Remote edit"))
         try ProjectStore.write(remote, to: url)
-        state.prompt = "Local edit"
+        state.messages.append(ChatMessage(role: "user", content: "Local edit"))
         await state.prepareToQuit()
         XCTAssertNotNil(state.saveConflict)
 
@@ -61,9 +61,9 @@ final class AppStateSaveConflictTests: XCTestCase {
         await state.prepareToQuit()
         let url = try XCTUnwrap(state.projectURL)
         var remote = try ProjectStore.read(from: url)
-        remote.draftPrompt = "Remote edit"
+        remote.messages.append(ChatMessage(role: "user", content: "Remote edit"))
         try ProjectStore.write(remote, to: url)
-        state.prompt = "Local edit"
+        state.messages.append(ChatMessage(role: "user", content: "Local edit"))
         await state.prepareToQuit()
         XCTAssertNotNil(state.saveConflict)
         _ = NSApplication.shared
@@ -97,9 +97,10 @@ final class AppStateSaveConflictTests: XCTestCase {
         await state.prepareToQuit()
         let url = try XCTUnwrap(state.projectURL)
         var remote = try ProjectStore.read(from: url)
-        remote.draftPrompt = "Remote draft"
+        remote.messages.append(ChatMessage(role: "user", content: "Remote edit"))
         try ProjectStore.write(remote, to: url)
         let remoteBytes = try ProjectStore.readArchive(from: url)
+        state.messages.append(ChatMessage(role: "user", content: "Local edit"))
         state.prompt = "Local draft"
         await state.prepareToQuit()
         XCTAssertNotNil(state.saveConflict)
@@ -123,40 +124,6 @@ final class AppStateSaveConflictTests: XCTestCase {
     }
 
     @MainActor
-    func testSavingDifferentNameForksTheCompleteLocalDocumentAndContinuesAutosavingThere() async throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanUp() }
-        let state = fixture.state
-        state.newProjectWithSubmittedRequest("Keep my complete conversation")
-        await state.prepareToQuit()
-        let original = try XCTUnwrap(state.projectURL)
-        let identity = state.projectDocumentID
-        var remote = try ProjectStore.read(from: original)
-        remote.draftPrompt = "Remote changes"
-        try ProjectStore.write(remote, to: original)
-        let remoteBytes = try ProjectStore.readArchive(from: original)
-        state.prompt = "My local changes"
-        await state.prepareToQuit()
-        let destination = fixture.directory.appendingPathComponent("Local copy.lad")
-        try await state.resolveSaveConflict(.saveAs(destination))
-        XCTAssertNil(state.saveConflict)
-        XCTAssertNotEqual(state.projectDocumentID, identity)
-        XCTAssertEqual(state.projectURL, destination)
-        XCTAssertEqual(try ProjectStore.readArchive(from: original), remoteBytes)
-        let copy = try ProjectStore.read(from: destination)
-        XCTAssertEqual(copy.messages, state.messages)
-        XCTAssertEqual(copy.draftPrompt, state.prompt)
-        XCTAssertEqual(copy.projectName, "Local copy")
-        XCTAssertFalse(state.hasUnsavedChanges)
-        state.prompt = "Later local edits"
-        await state.prepareToQuit()
-        XCTAssertEqual(state.projectURL, destination)
-        XCTAssertEqual(try ProjectStore.read(from: destination).draftPrompt, state.prompt)
-        XCTAssertEqual(try ProjectStore.readArchive(from: original), remoteBytes)
-        XCTAssertNil(state.saveConflict)
-    }
-
-    @MainActor
     func testOverwriteRequiresASecondDecisionWhenTheFileChangesAgain() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -165,12 +132,12 @@ final class AppStateSaveConflictTests: XCTestCase {
         await state.prepareToQuit()
         let url = try XCTUnwrap(state.projectURL)
         var remote = try ProjectStore.read(from: url)
-        remote.draftPrompt = "First remote edit"
+        remote.messages.append(ChatMessage(role: "user", content: "First remote edit"))
         try ProjectStore.write(remote, to: url)
-        state.prompt = "Local edit"
+        state.messages.append(ChatMessage(role: "user", content: "Local edit"))
         await state.prepareToQuit()
         let first = try XCTUnwrap(state.saveConflict)
-        remote.draftPrompt = "Second remote edit while the dialog is open"
+        remote.messages.append(ChatMessage(role: "user", content: "Second remote edit while the dialog is open"))
         try ProjectStore.write(remote, to: url)
         let secondBytes = try ProjectStore.readArchive(from: url)
         do {

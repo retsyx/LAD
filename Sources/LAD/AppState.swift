@@ -210,6 +210,13 @@ final class AppState {
     /// Regression tests compare it, like `projectThumbnailWork`.
     @ObservationIgnored private(set) var startedSaves = 0
     private(set) var saveConflict: ProjectSaveConflict?
+    /// A conflict to ask the user about now. Work in progress finishes
+    /// first, and quitting asks by itself.
+    var unpresentedSaveConflict: ProjectSaveConflict? {
+        isWorking || isQuitting || presentedSaveConflict == saveConflict ? nil : saveConflict
+    }
+    /// LAD is saving its designs to quit.
+    private(set) var isQuitting = false
     private(set) var hasUnsavedChanges = false
     var notice: String?
     var selectedSolids: Set<Int> = [] {
@@ -266,12 +273,12 @@ final class AppState {
     /// version and view the user had before switching to it.
     @ObservationIgnored private var pendingDemonstrationStart: (responseMessageID: UUID, index: Int)?
     @ObservationIgnored private var demonstrationReturn: DemonstrationReturn?
-    /// The view Stop gives back once the version it returned to is displayed;
-    /// a fit for that version's saved pose keeps it.
+    /// The view Stop, or a newer file's version, gives back once its version
+    /// is displayed; a fit for that version's saved pose keeps it.
     @ObservationIgnored private var pendingDemonstrationViewReturn: DemonstrationReturn?
     @ObservationIgnored private var demonstrationReturnCamera: (revisionID: UUID, action: ViewportCommand.Action)?
-    /// Whether the version just selected is the one a demonstration's Stop
-    /// returned to, with Section View on.
+    /// Whether the version just selected keeps Section View on: the one a
+    /// demonstration's Stop returned to, or a newer file's.
     private(set) var returnsToSectionView = false
     private(set) var assemblyPose: AssemblyPose?
     private(set) var isSolvingAssembly = false
@@ -402,8 +409,33 @@ final class AppState {
     /// matched, by native solid path. The displayed preview keeps its value.
     private var verifiedReplayReceipts: [String: String] = [:]
     private var projectID = UUID()
-    private var autosavedProjectURL: URL?
+    private var autosavedProjectURL: URL? {
+        didSet { if autosavedProjectURL != oldValue { monitorProjectFile() } }
+    }
     private var projectFileOrigin: ProjectFileOrigin?
+    /// The design as last loaded from its file or saved to it. Only what
+    /// differs from it has changed here.
+    @ObservationIgnored private var savedProject: LADProject?
+    @ObservationIgnored private var savedSequence = 0
+    @ObservationIgnored private var projectFileMonitor: ProjectFileMonitor?
+    @ObservationIgnored private var projectFileCheck: Task<Void, Never>?
+    @ObservationIgnored private var projectFileCheckRepeats = false
+    /// A newer file waits for the current work to end. Saves and the queue
+    /// wait with it.
+    @ObservationIgnored private var newerFileWaits = false
+    /// The save that found the file changed, and whether later ones wait for it.
+    @ObservationIgnored private var refusedSave: ProjectSaveConflict?
+    @ObservationIgnored private var holdsSave = false
+    /// Counts the newer versions shown in this window.
+    @ObservationIgnored private var newerVersionsLoaded = 0
+    @ObservationIgnored private var isLoadingNewerFile = false
+    /// Closing brings in a newer file itself, without displaying it.
+    @ObservationIgnored private var isFlushingProject = false
+    @ObservationIgnored private var needsStoredRevision = false
+    /// After a newer version loads, what this Mac works out from it, such as
+    /// its thumbnail, waits for a change made here. An idle window never
+    /// writes over a design being worked on elsewhere.
+    @ObservationIgnored private var holdsDerivedSaves = false
     private var projectThumbnailTask: Task<Void, Never>?
     private var projectThumbnailToken = UUID()
     private var projectThumbnailInput: ProjectThumbnail.Input?
@@ -711,7 +743,11 @@ final class AppState {
 
     func normalizeCodexSelection() {
         guard projectReady else { return }
-        updateCodexSettings(normalizedCodexSettings(codexSettings))
+        let settings = normalizedCodexSettings(codexSettings)
+        guard settings != codexSettings else { return }
+        if savedProject?.codexSettings == codexSettings { savedProject?.codexSettings = settings }
+        codexSettings = settings
+        autosaveDerived()
     }
 
     private func updateCodexSettings(_ settings: CodexProjectSettings) {
@@ -835,17 +871,35 @@ final class AppState {
         await finishAssemblyMotion()
         guard canSaveProject else { return }
         if let saveConflict { throw saveConflict }
+        isFlushingProject = true
+        defer { isFlushingProject = false }
+        stopCheckingProjectFile()
+        // Another Mac can save again while this window brings in its version.
+        for remaining in (0..<4).reversed() {
+            if holdsDerivedSaves, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
+            do { return try await saveProjectNow() }
+            catch let conflict as ProjectSaveConflict {
+                guard remaining > 0 else { recordSaveFailure(conflict); throw conflict }
+                try await bringInNewerFileWhileClosing(conflict)
+                if !hasUnsavedChanges { return }
+            }
+        }
+    }
+
+    private func saveProjectNow() async throws {
         // This snapshot supersedes any follow-up of an autosave in progress.
         if autosaveWrite?.session == projectSessionID { autosaveWrite?.followUp = false }
         autosaveSequence += 1
         let sequence = autosaveSequence, sessionID = projectSessionID
+        let snapshot = projectSnapshot()
         hasUnsavedChanges = true
         let preferExactName = pendingProjectRename
         do {
-            let url = try await autosaveStore.write(project: projectSnapshot(), projectID: projectID, title: autosaveTitle,
+            let url = try await autosaveStore.write(project: snapshot, projectID: projectID, title: autosaveTitle,
                                                    sequence: sequence, preferredURL: autosavedProjectURL,
                                                    preferExactName: preferExactName)
             guard projectSessionID == sessionID else { return }
+            noteSaved(snapshot, sequence: sequence)
             autosavedProjectURL = url
             rememberAutosavedProject(url)
             if sequence == autosaveSequence {
@@ -854,12 +908,33 @@ final class AppState {
                 hasUnsavedChanges = false
                 saveStatus = nil
             }
+        } catch let conflict as ProjectSaveConflict {
+            throw conflict
         } catch {
             if projectSessionID == sessionID, autosaveSequence == sequence {
                 recordSaveFailure(error)
             }
             throw error
         }
+    }
+
+    /// Nothing changed here leaves nothing to save, even while only part of
+    /// the newer file has arrived.
+    private func bringInNewerFileWhileClosing(_ conflict: ProjectSaveConflict) async throws {
+        for delay in [100, 200, 400, 800, nil] {
+            do {
+                try await bringInNewerFile(displaying: false)
+                break
+            } catch {
+                guard let delay else {
+                    guard hasChangesSinceSaved() else { hasUnsavedChanges = false; saveStatus = nil; return }
+                    recordSaveFailure(conflict)
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(delay))
+            }
+        }
+        if let saveConflict { throw saveConflict }
     }
 
     /// A quit-time recovery copy preserves the complete design. Unlike the
@@ -874,6 +949,7 @@ final class AppState {
             let origin = try await autosaveStore.writeCopy(snapshot, to: url)
             if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
             if projectSessionID == sessionID, autosaveSequence == sequence {
+                savedProject = Self.withoutPreviews(snapshot)
                 projectFileOrigin = origin
                 autosavedProjectURL = url
                 if projectURL != url { projectURL = url }
@@ -905,6 +981,8 @@ final class AppState {
         saveConflict = nil
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        stopCheckingProjectFile()
+        savedProject = nil; holdsDerivedSaves = false; needsStoredRevision = false
         projectFileOrigin = nil
         projectSessionID = UUID()
         projectID = UUID()
@@ -954,6 +1032,11 @@ final class AppState {
         guard !enteredText.isEmpty || !pendingAttachments.isEmpty else { return }
         guard enteredText.utf8.count <= 1_000_000 else {
             error = "The request exceeds the design file's 1 MB message limit."; return
+        }
+        // A request is made on the newest version of the design.
+        if !isWorking, saveConflict == nil, autosavedProjectURL != nil, autosaveStore.hasUncheckedFile(projectID: projectID) {
+            checkForNewerFile()
+            if let projectFileCheck { submit(after: projectFileCheck); return }
         }
         let enqueue = submissionWillQueue
         guard !enqueue || queuedRequests.count < 10_000 else {
@@ -1266,7 +1349,7 @@ final class AppState {
     private func drainQueueIfPossible() {
         guard queueCanAdvance, !queuePaused, !isWorking, isSendingQueuedRequestID == nil,
               editingQueuedRequestID == nil, let first = queuedRequests.first,
-              !preparingQueuedRequestIDs.contains(first.id) else { return }
+              !preparingQueuedRequestIDs.contains(first.id), !awaitsNewerFile else { return }
         if !unpreparedSourceURLs(for: first).isEmpty { prepareQueuedSources(for: first.id); return }
         queuedRequests.removeFirst()
         queuedRequestErrors.removeValue(forKey: first.id)
@@ -1296,10 +1379,11 @@ final class AppState {
     }
 
     private func scheduleDebouncedAutosave() {
-        guard canSaveProject else { return }
+        guard canSaveProject, !isLoadingNewerFile else { return }
         // Invalidate older in-flight writes immediately, and coalesce typing
         // or divider dragging before serializing the complete project.
         autosaveSequence += 1
+        holdsDerivedSaves = false
         // Observation notifies on every assignment. Typing must not invalidate
         // views that show the unchanged dirty state.
         if !hasUnsavedChanges { hasUnsavedChanges = true }
@@ -2058,7 +2142,8 @@ final class AppState {
         }
     }
 
-    private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false, grab: AssemblyGrabSession? = nil) {
+    private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false, restoring: Bool = false,
+                                    grab: AssemblyGrabSession? = nil) {
         assemblyMotionError = nil
         if assemblyPose != pose {
             assemblyPose = pose
@@ -2068,7 +2153,7 @@ final class AppState {
         }
         if fit, let action = viewportFit(for: revisionID) { viewportCommand = ViewportCommand(action) }
         if let grab { grab.reachedPositions = pose.positions }
-        else { recordJointPositions(pose.positions, in: revisionID) }
+        else { recordJointPositions(pose.positions, in: revisionID, restoring: restoring) }
     }
 
     /// How the viewport frames a version's newly solved saved pose: the view
@@ -2080,11 +2165,20 @@ final class AppState {
         return .fit
     }
 
-    private func recordJointPositions(_ positions: [String: Double], in revisionID: UUID) {
+    private func recordJointPositions(_ positions: [String: Double], in revisionID: UUID, restoring: Bool = false) {
         guard let index = revisions.firstIndex(where: { $0.id == revisionID }),
               revisions[index].jointPositions != positions else { return }
+        if restoring { updateSavedRevision(revisionID, \.jointPositions, from: revisions[index].jointPositions, to: positions) }
         revisions[index].jointPositions = positions
-        scheduleDebouncedAutosave()
+        if !restoring || !holdsDerivedSaves { scheduleDebouncedAutosave() }
+    }
+
+    /// A value LAD worked out again for a version isn't a change to it.
+    private func updateSavedRevision<Value: Equatable>(_ id: UUID, _ path: WritableKeyPath<ProjectRevision, Value>,
+                                                       from previous: Value, to value: Value) {
+        guard previous != value, let index = savedProject?.revisions.firstIndex(where: { $0.id == id }),
+              savedProject?.revisions[index][keyPath: path] == previous else { return }
+        savedProject?.revisions[index][keyPath: path] = value
     }
 
     private func loadAssemblyPose() {
@@ -2097,10 +2191,10 @@ final class AppState {
         guard let motion = mesh?.assemblyMotion else { return }
         let saved = revisions.first(where: { $0.id == selectedRevisionID })?.jointPositions
         if let saved, saved != assemblyPose?.positions {
-            requestAssemblyPose(positions: saved, driving: nil, fit: true)
+            requestAssemblyPose(positions: saved, driving: nil, fit: true, restoring: true)
         } else if assemblyPose == nil {
             requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }),
-                                driving: nil, fit: true)
+                                driving: nil, fit: true, restoring: true)
         }
     }
 
@@ -2127,7 +2221,8 @@ final class AppState {
         requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }), driving: nil)
     }
 
-    private func requestAssemblyPose(positions: [String: Double], driving: String?, fit: Bool = false) {
+    /// `restoring` shows the design's saved pose, which isn't a change to it.
+    private func requestAssemblyPose(positions: [String: Double], driving: String?, fit: Bool = false, restoring: Bool = false) {
         guard let preview = mesh, let motion = preview.assemblyMotion, let revisionID = selectedRevisionID else { return }
         assemblyMotionTask?.cancel()
         let token = UUID(); assemblyMotionToken = token
@@ -2144,7 +2239,7 @@ final class AppState {
                 guard let self, self.assemblyMotionToken == token, self.selectedRevisionID == revisionID,
                       self.mesh?.stepPath == preview.stepPath, !Task.isCancelled else { return }
                 self.isSolvingAssembly = false; self.assemblyMotionTask = nil
-                self.acceptAssemblyPose(pose, revisionID: revisionID, fit: fit)
+                self.acceptAssemblyPose(pose, revisionID: revisionID, fit: fit, restoring: restoring)
             } catch is CancellationError {
             } catch {
                 guard let self, self.assemblyMotionToken == token else { return }
@@ -3958,6 +4053,7 @@ final class AppState {
         guard projectReady, !preserveUnreadableSession,
               let url = autosavedProjectURL ?? projectURL ?? fallbackURL else { return }
         noteRecentProject(at: url)
+        checkForNewerFile()
     }
 
     /// Open Recent lists a design once it contains its initial design, whose
@@ -3972,7 +4068,9 @@ final class AppState {
 
     func setActiveProject(_ active: Bool) {
         isActiveProject = active
-        if active, let url = autosavedProjectURL { rememberAutosavedProject(url) }
+        guard active, let url = autosavedProjectURL else { return }
+        rememberAutosavedProject(url)
+        checkForNewerFile()
     }
 
     private func restore(_ project: LADProject) {
@@ -3985,6 +4083,8 @@ final class AppState {
         saveConflict = nil
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        stopCheckingProjectFile()
+        holdsDerivedSaves = false; needsStoredRevision = false
         projectFileOrigin = project.fileOrigin
         hasUnsavedChanges = false
         resetQueueWork()
@@ -4026,26 +4126,38 @@ final class AppState {
         pendingAttachments = project.draftAttachments ?? []
         error = nil; notice = nil; saveStatus = nil
         selectedSolids = []; selectedPartNodeIDs = []; hiddenSolids = []
-        // Package loading already checks this optional image against its
-        // persisted presentation identity. Keep it during replay; a matching
-        // validation receipt can bind it to the new session's artifact paths.
-        if let bytes = project.thumbnailData,
-           let revision = revisions.first(where: { $0.id == selectedRevisionID }) {
-            projectThumbnailData = bytes
-            projectThumbnailImagePresentation = ProjectThumbnailPresentation(revisionID: revision.id,
-                generation: projectThumbnailRevisionGeneration, validationHash: revision.validatedHash,
-                projection: projectionMode, display: displayMode, hiddenSolids: Set(revision.hiddenSolids ?? []))
-        }
+        useSavedThumbnail(project.thumbnailData)
+        savedProject = Self.withoutPreviews(projectSnapshot())
     }
+
+    /// Package loading already checks this optional image against its
+    /// persisted presentation identity. Keep it during replay; a matching
+    /// validation receipt can bind it to the new session's artifact paths.
+    private func useSavedThumbnail(_ bytes: Data?) {
+        guard let bytes, let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return }
+        projectThumbnailData = bytes
+        projectThumbnailImagePresentation = ProjectThumbnailPresentation(revisionID: revision.id,
+            generation: projectThumbnailRevisionGeneration, validationHash: revision.validatedHash,
+            projection: projectionMode, display: displayMode, hiddenSolids: Set(revision.hiddenSolids ?? []))
+    }
+
+    /// Saves what this Mac worked out from the design's saved contents,
+    /// rather than a change the user or an agent made.
+    private func autosaveDerived() {
+        if !holdsDerivedSaves { autosave() }
+    }
+
     private func autosave() {
-        guard canSaveProject else { return }
+        guard canSaveProject, !isLoadingNewerFile else { return }
         // This snapshot includes the latest draft, divider and audit edits.
         // Their pending timers would only request the same save again.
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         projectActivity.cancelPendingSave()
         hasUnsavedChanges = true
         autosaveSequence += 1
+        holdsDerivedSaves = false
         guard saveConflict == nil else { return }
+        guard !newerFileWaits else { holdsSave = true; return }
         // One autosave is written at a time. However many changes arrive
         // meanwhile, a single follow-up then writes the latest snapshot.
         if autosaveWrite?.session == projectSessionID {
@@ -4064,6 +4176,7 @@ final class AppState {
                 let url = try await autosaveStore.write(project: snapshot, projectID: documentID, title: name,
                                                        sequence: sequence, preferredURL: preferredURL,
                                                        preferExactName: preferExactName)
+                if projectSessionID == sessionID { noteSaved(snapshot, sequence: sequence) }
                 if projectSessionID == sessionID, autosaveSequence == sequence {
                     if projectURL != url { projectURL = url }
                     autosavedProjectURL = url
@@ -4072,6 +4185,8 @@ final class AppState {
                     hasUnsavedChanges = false
                     saveStatus = nil
                 }
+            } catch let conflict as ProjectSaveConflict {
+                if projectSessionID == sessionID, autosaveSequence == sequence { refusedSave = conflict; checkForNewerFile() }
             } catch {
                 if projectSessionID == sessionID, autosaveSequence == sequence { recordSaveFailure(error) }
             }
@@ -4093,8 +4208,7 @@ final class AppState {
     /// Shared document views coalesce onto one native conflict sheet.
     func presentSaveConflict(in window: NSWindow?,
         choose: @escaping @MainActor (ProjectSaveConflict, NSWindow) async -> ProjectSaveConflictPrompt.Choice = ProjectSaveConflictPrompt.choose) {
-        guard let window, let conflict = saveConflict, saveConflictPromptTask == nil,
-              presentedSaveConflict != conflict else { return }
+        guard let window, let conflict = unpresentedSaveConflict, saveConflictPromptTask == nil else { return }
         presentedSaveConflict = conflict
         let session = projectSessionID
         saveConflictPromptTask = Task { [weak self] in
@@ -4103,6 +4217,7 @@ final class AppState {
             self.saveConflictPromptTask = nil
             do { try await self.resolveSaveConflict(choice) }
             catch { self.recordSaveFailure(error) }
+            self.drainQueueIfPossible()
         }
     }
 
@@ -4111,54 +4226,404 @@ final class AppState {
         presentSaveConflict(in: window)
     }
 
-    func resolveSaveConflict(_ choice: ProjectSaveConflictPrompt.Choice) async throws {
+    func resolveSaveConflict(_ choice: ProjectSaveConflictPrompt.Choice, closing: Bool = false) async throws {
         guard let conflict = saveConflict, projectReady, !preserveUnreadableSession else { return }
-        if case .cancel = choice { return }
+        if case .cancel = choice { presentedSaveConflict = conflict; return }
+        // A request sent meanwhile, from another window of the design,
+        // finishes on the version it is changing. Then the design asks again.
+        if hasRequestInProgress { presentedSaveConflict = nil; return }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
-        autosaveSequence += 1
-        let sequence = autosaveSequence, session = projectSessionID
-        var snapshot = projectSnapshot()
+        let session = projectSessionID
         startedSaves += 1
         saveStatus = "Saving…"; hasUnsavedChanges = true
         do {
             switch choice {
             case .cancel: return
-            case .overwrite:
-                let url = try await autosaveStore.write(project: snapshot, projectID: projectID, title: autosaveTitle,
-                    sequence: sequence, preferredURL: conflict.file.url, preferExactName: pendingProjectRename,
-                    resolving: conflict)
-                guard projectSessionID == session else { return }
-                autosavedProjectURL = url
-                if projectURL != url { projectURL = url }
-                rememberAutosavedProject(url)
-                pendingProjectRename = false
-            case .saveAs(let target):
-                guard !conflict.file.matches(target) else {
-                    throw LADError.message("Choose a different filename to preserve the other design file.")
-                }
-                let name = try ProjectNaming.userName(target.deletingPathExtension().lastPathComponent)
-                let identity = UUID()
-                snapshot.projectID = identity
-                snapshot.projectName = name
-                snapshot.fileOrigin = nil
-                let origin = try await autosaveStore.writeCopy(snapshot, to: target,
-                    preserving: conflict.file.url, projectID: projectID)
-                guard projectSessionID == session else { return }
-                projectID = identity; projectName = name; projectFileOrigin = origin
-                autosavedProjectURL = target
-                projectURL = target
-                pendingProjectRename = false
-                noteRecentProject(at: target)
+            case .overwrite: try await overwriteChangedFile(conflict)
+            case .keepBoth: try await loadNewerFile(conflict, keepingCopy: true, displaying: !closing)
+            case .useNewer: try await loadNewerFile(conflict, keepingCopy: false, displaying: !closing)
             }
-            saveConflict = nil
-            if autosaveSequence == sequence {
-                hasUnsavedChanges = false; saveStatus = nil
-            } else { autosave() }
         } catch {
             if projectSessionID == session { recordSaveFailure(error) }
             throw error
         }
+        if closing { try await flushProject() }
     }
+
+    private func overwriteChangedFile(_ conflict: ProjectSaveConflict) async throws {
+        autosaveSequence += 1
+        let sequence = autosaveSequence, session = projectSessionID
+        let snapshot = projectSnapshot()
+        let url = try await autosaveStore.write(project: snapshot, projectID: projectID, title: autosaveTitle,
+            sequence: sequence, preferredURL: conflict.file.url, preferExactName: pendingProjectRename,
+            resolving: conflict)
+        guard projectSessionID == session else { return }
+        noteSaved(snapshot, sequence: sequence)
+        autosavedProjectURL = url
+        if projectURL != url { projectURL = url }
+        rememberAutosavedProject(url)
+        pendingProjectRename = false
+        saveConflict = nil
+        if autosaveSequence == sequence {
+            hasUnsavedChanges = false; saveStatus = nil
+        } else { autosave() }
+    }
+
+    /// Shows the newer file in this window. The version shown until now is
+    /// first saved beside it as a design of its own, or given up.
+    private func loadNewerFile(_ conflict: ProjectSaveConflict, keepingCopy: Bool, displaying: Bool) async throws {
+        let session = projectSessionID, url = conflict.file.url, identity = UUID()
+        var copy: (url: URL, origin: ProjectFileOrigin)?
+        while projectSessionID == session {
+            let open = projectSnapshot(), sequence = autosaveSequence
+            if keepingCopy {
+                copy = try await autosaveStore.saveCopy(open, identity: identity, beside: url, replacing: copy?.url)
+                guard projectSessionID == session else { return }
+            }
+            let file: LADProject
+            do { file = try await Self.readWholeProject(at: url) }
+            catch {
+                guard projectSessionID == session else { return }
+                guard let copy else { throw error }
+                // The copy holds everything here, so the window goes on in it.
+                projectID = identity
+                projectName = copy.url.deletingPathExtension().lastPathComponent
+                projectFileOrigin = copy.origin
+                autosavedProjectURL = copy.url
+                projectURL = copy.url
+                pendingProjectRename = false
+                noteRecentProject(at: copy.url)
+                savedProject = Self.withoutPreviews(projectSnapshot())
+                saveConflict = nil; saveStatus = nil; hasUnsavedChanges = false
+                if autosaveSequence != sequence { autosave() }
+                self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(error.localizedDescription)"
+                return
+            }
+            guard projectSessionID == session else { return }
+            // A change made meanwhile belongs in the copy too.
+            guard autosaveSequence == sequence else { continue }
+            show(ProjectReconciliation.load(file, keepingRequestOf: open, base: savedProject), of: file, displaying: displaying)
+            if let copy {
+                notice = "Your version was saved as “\(copy.url.deletingPathExtension().lastPathComponent)”"
+                onRecentProjectChanged?(ProjectFileOrigin.canonicalURL(copy.url), nil)
+                noteRecentProject(at: url)
+            }
+            return
+        }
+    }
+
+    /// A file that is still arriving becomes readable within moments, or not at all for now.
+    private static func readWholeProject(at url: URL) async throws -> LADProject {
+        for delay in [100, 200, 400, 800] {
+            if let project = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: url) }).value {
+                return project
+            }
+            try await Task.sleep(for: .milliseconds(delay))
+        }
+        return try await Task.detached(priority: .userInitiated) { try ProjectAutosaveStore.readProject(from: url) }.value
+    }
+
+    // MARK: - Newer files
+
+    private static func withoutPreviews(_ project: LADProject) -> LADProject {
+        var project = project
+        for index in project.revisions.indices where project.revisions[index].preview != nil { project.revisions[index].preview = nil }
+        return project
+    }
+
+    private func noteSaved(_ snapshot: LADProject, sequence: Int) {
+        // An older save can finish after the one that superseded it.
+        guard sequence > savedSequence else { return }
+        savedSequence = sequence
+        savedProject = Self.withoutPreviews(snapshot)
+    }
+
+    private func hasChangesSinceSaved() -> Bool {
+        savedProject.map { ProjectReconciliation.hasChanges(projectSnapshot(), since: $0) } ?? true
+    }
+
+    private func monitorProjectFile() {
+        projectFileMonitor = autosavedProjectURL.map { url in
+            ProjectFileMonitor(url: url) { [weak self] in
+                Task { @MainActor in self?.checkForNewerFile() }
+            }
+        }
+    }
+
+    private func stopCheckingProjectFile() {
+        projectFileCheck?.cancel(); projectFileCheck = nil
+        projectFileCheckRepeats = false
+        newerFileWaits = false
+        refusedSave = nil; holdsSave = false
+    }
+
+    /// The queue waits for a newer file to be brought in, and for the user's
+    /// choice when it needs one.
+    private var awaitsNewerFile: Bool {
+        newerFileWaits || saveConflictPromptTask != nil || unpresentedSaveConflict != nil
+    }
+
+    /// Work a newer file must not interrupt.
+    private var isBusyForNewerFile: Bool {
+        isWorking || isGrabbingAssembly || isSolvingAssembly || editingQueuedRequestID != nil ||
+            isSendingQueuedRequestID != nil || !preparingQueuedRequestIDs.isEmpty || isReadingPromptAttachments ||
+            partColorEditor != nil
+    }
+
+    private static let newerFileArrivalLimit = Duration.seconds(120)
+    private static let newerFileArriving = "Changes made elsewhere are still arriving"
+
+    /// Looks for a version of the design another Mac or program saved, and
+    /// brings it in.
+    func checkForNewerFile() {
+        guard canSaveProject, autosavedProjectURL != nil, saveConflict == nil, saveConflictPromptTask == nil,
+              !isFlushingProject, !isQuitting else { return }
+        guard projectFileCheck == nil else { projectFileCheckRepeats = true; return }
+        let session = projectSessionID
+        projectFileCheck = Task { [weak self] in await self?.runProjectFileChecks(session: session) }
+    }
+
+    private func runProjectFileChecks(session: UUID) async {
+        var delay = Duration.milliseconds(250), waited = Duration.zero
+        while !Task.isCancelled, projectSessionID == session {
+            projectFileCheckRepeats = false
+            do {
+                try await bringInNewerFile(displaying: true)
+                // Answering a conflict reads the file again.
+                guard projectFileCheckRepeats, saveConflict == nil else { break }
+                delay = .milliseconds(250); waited = .zero
+            } catch {
+                guard !Task.isCancelled, projectSessionID == session else { return }
+                guard waited < Self.newerFileArrivalLimit else {
+                    if hasUnsavedChanges, let refusedSave { recordSaveFailure(refusedSave) }
+                    break
+                }
+                if waited >= .seconds(1) {
+                    if hasUnsavedChanges { saveStatus = "Not saved: \(Self.newerFileArriving)." }
+                    if notice == nil { notice = Self.newerFileArriving }
+                }
+                do { try await Task.sleep(for: delay) } catch { return }
+                waited += delay
+                delay = min(delay * 2, .seconds(10))
+            }
+        }
+        guard !Task.isCancelled, projectSessionID == session else { return }
+        projectFileCheck = nil
+        if notice == Self.newerFileArriving { notice = nil }
+        if !newerFileWaits {
+            let saves = refusedSave != nil || holdsSave
+            refusedSave = nil; holdsSave = false
+            if saves, hasUnsavedChanges { autosave() }
+        }
+        drainQueueIfPossible()
+    }
+
+    /// Throws while only part of the file has arrived.
+    private func bringInNewerFile(displaying: Bool) async throws {
+        guard let url = autosavedProjectURL else { return }
+        let session = projectSessionID
+        guard let file = try await autosaveStore.newerProject(projectID: projectID, origin: projectFileOrigin, at: url) else {
+            if projectSessionID == session, !Task.isCancelled { newerFileWaits = false }
+            return
+        }
+        while projectSessionID == session, !Task.isCancelled {
+            if displaying, isBusyForNewerFile, !hasRequestInProgress { waitForWorkToEnd(); return }
+            let open = projectSnapshot(), sequence = autosaveSequence, base = savedProject
+            let merge = await Task.detached(priority: .userInitiated) {
+                base.flatMap { ProjectReconciliation.merge(file: file, open: open, base: $0) }
+            }.value
+            guard projectSessionID == session, !Task.isCancelled else { return }
+            guard autosaveSequence == sequence else { continue }
+            if displaying, hasRequestInProgress {
+                guard let merge, !merge.loadsContents else {
+                    if merge == nil { saveStatus = "Not saved: The design was also changed elsewhere." }
+                    waitForWorkToEnd()
+                    return
+                }
+                // Only view settings changed elsewhere. The request goes on, and its saves with it.
+                newerFileWaits = false
+                projectFileOrigin = file.fileOrigin
+                savedProject = file
+                autosave()
+                return
+            }
+            if displaying, isBusyForNewerFile { continue }
+            newerFileWaits = false
+            if let merge { show(merge, of: file, displaying: displaying) }
+            else if let origin = file.fileOrigin {
+                hasUnsavedChanges = true
+                recordSaveFailure(ProjectSaveConflict(file: origin))
+            }
+            return
+        }
+    }
+
+    private func waitForWorkToEnd() {
+        newerFileWaits = true
+        withObservationTracking { _ = isBusyForNewerFile } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.newerFileWaits else { return }
+                if self.isBusyForNewerFile { self.waitForWorkToEnd() } else { self.checkForNewerFile() }
+            }
+        }
+    }
+
+    /// Shows what the design's newer file and this window make together. The
+    /// window keeps its camera, section and panes.
+    private func show(_ merge: ProjectReconciliation.Merge, of file: LADProject, displaying: Bool) {
+        let project = merge.project
+        isLoadingNewerFile = true
+        autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
+        projectActivity.cancelPendingSave()
+        // Saves already on their way started from the former file.
+        autosaveSequence += 1
+        projectFileOrigin = file.fileOrigin
+        if let id = file.projectID, id != projectID {
+            projectID = id
+            if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }
+        }
+        if merge.loadsContents {
+            pendingProjectRename = false
+            // Agents know the former contents.
+            onProjectAgentInvalidated?()
+            codex.endConversation()
+        }
+
+        let queue = project.queuedRequests ?? []
+        if queuedRequests != queue {
+            queuedRequests = queue
+            queuedRequestErrors = [:]; queuePauseReason = nil
+            queuePaused = !queue.isEmpty; queueCanAdvance = false
+        }
+        if let editing = editingQueuedRequestID, !queue.contains(where: { $0.id == editing }) {
+            restoreQueuedRequestComposerDraft()
+            refreshSteeringAvailability()
+        }
+        let settings = normalizedCodexSettings(project.codexSettings ?? CodexProjectSettings())
+        if queuedRequestComposerDraft != nil {
+            queuedRequestComposerDraft?.prompt = project.draftPrompt ?? ""
+            queuedRequestComposerDraft?.attachments = project.draftAttachments ?? []
+            queuedRequestComposerDraft?.codexSettings = settings
+        } else {
+            if prompt != project.draftPrompt ?? "" { prompt = project.draftPrompt ?? "" }
+            if pendingAttachments != project.draftAttachments ?? [] { pendingAttachments = project.draftAttachments ?? [] }
+            if codexSettings != settings { codexSettings = settings }
+        }
+
+        if projectName != project.projectName { projectName = project.projectName }
+        if recentPartColors != project.recentPartColors ?? [] { recentPartColors = project.recentPartColors ?? [] }
+        if projectMaterials != project.projectMaterials ?? [] { projectMaterials = project.projectMaterials ?? [] }
+        if library.items != project.library ?? [] { library = ProjectLibrary(validated: project.library ?? []) }
+        let expanded = Set(project.libraryExpandedFolderIDs ?? [])
+        if libraryExpandedFolderIDs != expanded { libraryExpandedFolderIDs = expanded }
+        saveNewCopiesLibrary = project.saveNewCopiesLibrary ?? false
+        if partsPaneFraction != project.partsPaneFraction { partsPaneFraction = project.partsPaneFraction }
+        if taskAudits != project.taskAudits ?? [] { projectActivity.replaceTasks(with: project.taskAudits ?? [], keepingRunning: !merge.loadsContents) }
+
+        let shown = revisions.first { $0.id == selectedRevisionID }
+        let camera = mesh == nil ? nil : viewportView?.userCameraRig, section = viewportView?.userSectionPlane
+        if messages != project.messages { messages = project.messages }
+        if let focus = conversationFocus, !messages.contains(where: { $0.id == focus.messageID }) { conversationFocus = nil }
+        revisions = keepingPreviews(project.revisions)
+        if let display = demonstrationDisplay,
+           demonstration(forResponse: display.responseMessageID, index: display.index) != display.demonstration { stopDemonstration() }
+        let selected = revisions.first { $0.id == project.selectedRevisionID }
+        let reloads = selected?.id != shown?.id || selected?.model != shown?.model
+        if selectedRevisionID != selected?.id { selectedRevisionID = selected?.id }
+        if !reloads, let selected {
+            let hidden = Set(selected.hiddenSolids ?? [])
+            if hiddenSolids != hidden {
+                hiddenSolids = hidden
+                if !hidden.isDisjoint(with: selectedPartSolids) { deselectParts(hidden) }
+            }
+            if let motion = mesh?.assemblyMotion, selected.jointPositions != shown?.jointPositions {
+                requestAssemblyPose(positions: selected.jointPositions ?? Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }),
+                                    driving: nil, restoring: true)
+            }
+        }
+        if reloads, displaying { mesh = nil; builtRevisionID = nil }
+        projectionMode = project.projectionMode ?? .perspective
+        displayMode = project.displayMode ?? .edges
+        showGrid = project.showGrid ?? true
+        printVersionView = project.printVersionView ?? false
+        printLayoutView = project.printLayoutView ?? false
+        if !merge.needsSave {
+            cancelProjectThumbnail()
+            useSavedThumbnail(file.thumbnailData)
+            scheduleProjectThumbnail()
+        }
+
+        savedProject = merge.needsSave ? file : Self.withoutPreviews(projectSnapshot())
+        saveConflict = nil; presentedSaveConflict = nil
+        saveStatus = nil; hasUnsavedChanges = merge.needsSave
+        holdsDerivedSaves = true
+        isLoadingNewerFile = false
+        if merge.loadsContents {
+            newerVersionsLoaded += 1
+            notice = "Updated with changes made elsewhere"
+        }
+        if merge.needsSave, displaying { autosave() }
+        guard reloads else { return }
+        needsStoredRevision = true
+        guard displaying else { return }
+        if let camera, let id = selectedRevisionID {
+            pendingDemonstrationViewReturn = DemonstrationReturn(revisionID: id, selection: nil, camera: camera, section: section)
+            returnsToSectionView = section != nil
+        }
+        showStoredRevisionIfNeeded()
+    }
+
+    /// Displays the version a newer file brought while the design was closing.
+    private func showStoredRevisionIfNeeded() {
+        guard needsStoredRevision else { return }
+        needsStoredRevision = false
+        if loadStoredRevision() { applyPendingRequestSelection() }
+        else { mesh = nil; builtRevisionID = nil; selectedSolids = []; selectedPartNodeIDs = []; hiddenSolids = [] }
+    }
+
+    /// Versions keep the previews this session built for them.
+    private func keepingPreviews(_ incoming: [ProjectRevision]) -> [ProjectRevision] {
+        let current = Dictionary(revisions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return incoming.map { incoming in
+            var revision = incoming
+            revision.preview = nil
+            guard let shown = current[revision.id], var preview = shown.preview, shown.model == revision.model,
+                  let restored = try? Self.restoredPartState(for: revision, preview: preview, selected: []) else { return revision }
+            preview.parts = restored.parts
+            revision.parts = restored.parts
+            revision.partLayout = restored.layout
+            revision.hiddenSolids = restored.hidden.sorted()
+            revision.preview = preview
+            return revision
+        }
+    }
+
+    /// Sends the request once the file has been checked. A newer version is
+    /// shown first, and the request stays in the composer to send on it.
+    private func submit(after check: Task<Void, Never>) {
+        let session = projectSessionID, loaded = newerVersionsLoaded, text = prompt
+        Task { [weak self] in
+            await check.value
+            guard let self, self.projectSessionID == session, self.newerVersionsLoaded == loaded,
+                  self.saveConflict == nil, self.prompt == text else { return }
+            self.submit()
+        }
+    }
+
+    /// Quitting saves every design, then asks about those it could not save.
+    /// A design stays open after all when the user cancels.
+    func setQuitting(_ quitting: Bool) {
+        isQuitting = quitting
+        if !quitting { continueShowing() }
+    }
+
+    /// Goes on with a design that was closing.
+    func continueShowing() {
+        showStoredRevisionIfNeeded()
+        checkForNewerFile()
+    }
+
+    func askAgainAboutSaveConflict() { presentedSaveConflict = nil }
 
     @discardableResult
     func loadStoredRevision() -> Bool {
@@ -4194,7 +4659,7 @@ final class AppState {
                 // the worker was busy remain authoritative.
                 let receipt = revisions[index].validatedHash
                 try cacheReplayedPreview(preview, at: index)
-                if revisions[index].validatedHash != receipt { autosave() }
+                if revisions[index].validatedHash != receipt { autosaveDerived() }
                 viewportCommand = ViewportCommand(.fit)
                 activity = "Ready"; isWorking = false; operation = nil
                 applyPendingRequestSelection()
@@ -4249,7 +4714,7 @@ final class AppState {
                 revision.preview?.pendingValidationHash = nil
                 revision.validatedHash = receipt
                 revisions[index] = revision
-                autosave()
+                autosaveDerived()
             } catch is CancellationError {
             } catch {
                 guard projectSessionID == session, revisions.contains(where: { $0.id == revisionID && $0.preview?.brepPath == path })
@@ -4289,6 +4754,7 @@ final class AppState {
         let restored = try Self.restoredPartState(for: revisions[index], preview: generated, selected: selectedSolids)
         var preview = generated
         preview.parts = restored.parts
+        updateSavedRevision(revisions[index].id, \.hiddenSolids, from: revisions[index].hiddenSolids, to: restored.hidden.sorted())
         revisions[index].parts = restored.parts
         revisions[index].partLayout = restored.layout
         revisions[index].hiddenSolids = restored.hidden.sorted()
@@ -4487,7 +4953,7 @@ final class AppState {
                 self.projectThumbnailData = data
                 self.projectThumbnailImagePresentation = presentation
                 self.projectThumbnailTask = nil
-                self.autosave()
+                self.autosaveDerived()
             } catch {
                 // Finder can fall back to the registered LAD icon. Thumbnail
                 // failure must never fail a required save or interrupt CAD work.
@@ -4561,7 +5027,10 @@ extension AppState {
     }
 
     /// Await the existing writer without canceling any other design work.
-    func flushExternalAgentCommit() async throws { try await flushProject() }
+    func flushExternalAgentCommit() async throws {
+        defer { showStoredRevisionIfNeeded() }
+        try await flushProject()
+    }
 
     var agentPersistenceStatus: [String: Any] {
         var value: [String: Any] = ["status": hasUnsavedChanges ? "pending" : (projectURL == nil ? "memory" : "saved")]

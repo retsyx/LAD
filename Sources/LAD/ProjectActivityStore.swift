@@ -103,11 +103,18 @@ final class ProjectActivityStore: ObservableObject {
     }
 
     func restore(_ saved: [ProjectTaskAudit] = []) {
-        cancelPendingSave()
         images.reset()
+        replaceTasks(with: saved)
+    }
+
+    /// Shows a newer file's tasks. The images of this session's tasks stay,
+    /// and a task still running here can stay so.
+    func replaceTasks(with saved: [ProjectTaskAudit], keepingRunning: Bool = false) {
+        let running = keepingRunning ? Set(tasks.filter { $0.status == "running" }.map(\.id)) : []
+        cancelPendingSave()
         activeTaskID = nil
         var restored = saved
-        for index in restored.indices where restored[index].status == "running" {
+        for index in restored.indices where restored[index].status == "running" && !running.contains(restored[index].id) {
             restored[index].status = "interrupted"
             restored[index].finishedAt = Date()
             for item in restored[index].events.indices where restored[index].events[item].status == "running" {

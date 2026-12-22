@@ -140,7 +140,7 @@ struct WorkspaceView: View {
         .onChange(of: state.canRenameProject) { _, allowed in
             if !allowed { cancelProjectRename() }
         }
-        .onChange(of: state.saveConflict) { _, conflict in
+        .onChange(of: state.unpresentedSaveConflict) { _, conflict in
             if conflict != nil { state.presentSaveConflict(in: viewportReference.window) }
         }
         .sheet(item: $previewImageAttachment) { attachment in PromptImagePreview(attachment: attachment) }
@@ -155,10 +155,10 @@ struct WorkspaceView: View {
                 .overlay(alignment: .bottom) {
                     if let message = projectRenameError ?? state.saveStatus {
                         Group {
-                            if projectRenameError == nil, state.saveConflict != nil {
+                            if projectRenameError == nil, state.saveConflict != nil, !state.isWorking {
                                 Button { state.retrySaveConflict(in: viewportReference.window) } label: { Text(message).underline() }
                                     .buttonStyle(.plain)
-                                    .accessibilityHint("Choose how to save the conflicting design")
+                                    .accessibilityHint("Choose which version of the design to keep")
                             } else { Text(message) }
                         }
                             .font(.system(size: 10)).foregroundStyle(Palette.accent)

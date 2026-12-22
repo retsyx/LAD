@@ -141,7 +141,7 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         do {
             _ = try await store.write(project: initial, projectID: id, title: "Case", sequence: 2)
             XCTFail("An unmerged remote edit must not be overwritten")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("changed outside LAD")) }
+        } catch { XCTAssertTrue(error is ProjectSaveConflict) }
         XCTAssertEqual(try ProjectStore.readArchive(from: url), remoteBytes)
     }
 

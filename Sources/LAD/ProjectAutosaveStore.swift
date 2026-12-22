@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 
 /// Serializes incremental project packages in place, or into the default folder.
 /// All file coordination and package work stays off the main actor.
@@ -12,6 +13,15 @@ actor ProjectAutosaveStore {
     private nonisolated let rootDirectory: URL?
     private nonisolated let defaultDirectoryProvider: @Sendable () -> URL
     private var saved: [UUID: SavedFile] = [:]
+    private nonisolated let observations = OSAllocatedUnfairLock(initialState: Observations())
+
+    /// The files as this writer last wrote or checked them, for a quick look
+    /// from the main actor.
+    private struct Observations {
+        struct File { var url: URL; var fingerprint: Fingerprint }
+        var files: [UUID: File] = [:]
+        var writing = false
+    }
 
     private struct Fingerprint: Equatable {
         var size: UInt64
@@ -49,6 +59,8 @@ actor ProjectAutosaveStore {
             guard FileManager.default.fileExists(atPath: previous.url.path) else { throw changedExternally() }
             return previous.url
         }
+        observations.withLock { $0.writing = true }
+        defer { observations.withLock { $0.writing = false } }
         var portable = project
         portable.projectID = projectID
         let base: String
@@ -187,6 +199,72 @@ actor ProjectAutosaveStore {
 
     nonisolated static func readProject(from url: URL) throws -> LADProject {
         try readSnapshot(from: url).project
+    }
+
+    /// Whether a design's file changed since this writer last wrote or checked
+    /// it, from two file attributes. A save in progress checks for itself.
+    nonisolated func hasUncheckedFile(projectID: UUID) -> Bool {
+        let file = observations.withLock { $0.writing ? nil : $0.files[projectID] }
+        guard let file, let current = try? Self.fingerprint(file.url) else { return false }
+        return current != file.fingerprint
+    }
+
+    /// The design's file when it is no longer the one last read or written
+    /// here; nil while it is, and when it is gone, which the next save
+    /// reports. Throws while only part of the file has arrived.
+    func newerProject(projectID: UUID, origin: ProjectFileOrigin?, at url: URL) throws -> LADProject? {
+        var located = URL(fileURLWithPath: url.path, isDirectory: false)
+        located.removeAllCachedResourceValues()
+        let status = (try? located.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+        // iCloud may know of a newer file before it has any of it.
+        if let status, status != .current { try? FileManager.default.startDownloadingUbiquitousItem(at: located) }
+        guard FileManager.default.fileExists(atPath: located.path) else { return nil }
+        let prior = saved[projectID].flatMap { $0.origin.matches(url) ? $0 : nil }
+        let supplied = origin.flatMap { $0.matches(url) ? $0 : nil }
+        let (expected, fingerprint) = Self.baseline(supplied: supplied, prior: prior)
+        if let fingerprint, (try? Self.fingerprint(located)) == fingerprint {
+            observe(located, fingerprint: fingerprint, projectID: projectID)
+            return nil
+        }
+        if status == .notDownloaded { throw LADError.message("The design is still being downloaded.") }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var outcome: Result<(LADProject?, Fingerprint), Error>?
+        coordinator.coordinate(readingItemAt: located, options: [], error: &coordinationError) { readable in
+            outcome = Result {
+                let current = try Self.fingerprint(readable)
+                let observed = ProjectFileOrigin(url: readable, data: try ProjectStore.readArchive(from: readable))
+                if observed.sha256 == expected?.sha256 { return (nil, current) }
+                return (try ProjectStore.read(from: readable), current)
+            }
+        }
+        guard let outcome else { throw coordinationError ?? NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError) }
+        let (project, current) = try outcome.get()
+        observe(located, fingerprint: current, projectID: projectID)
+        return project
+    }
+
+    private func observe(_ url: URL, fingerprint: Fingerprint, projectID: UUID) {
+        observations.withLock { $0.files[projectID] = Observations.File(url: url, fingerprint: fingerprint) }
+    }
+
+    /// Saves a complete design beside `url` as a design of its own, named
+    /// after it as Finder names a copy. `existing` is an earlier copy to bring
+    /// up to date.
+    func saveCopy(_ project: LADProject, identity: UUID, beside url: URL, replacing existing: URL? = nil) throws -> (url: URL, origin: ProjectFileOrigin) {
+        var stem = url.deletingPathExtension().lastPathComponent
+        while stem.utf8.count > 200 { stem.removeLast() }
+        let directory = url.deletingLastPathComponent()
+        var destination = existing, number = 1
+        while destination == nil {
+            let candidate = directory.appendingPathComponent(number == 1 ? "\(stem) copy.lad" : "\(stem) copy \(number).lad", isDirectory: false)
+            if FileManager.default.fileExists(atPath: candidate.path) { number += 1 } else { destination = candidate }
+        }
+        var copy = project
+        copy.projectID = identity
+        copy.projectName = try ProjectNaming.userName(destination!.deletingPathExtension().lastPathComponent)
+        copy.fileOrigin = nil
+        return (destination!, try writeCopy(copy, to: destination!, preserving: url))
     }
 
     /// Explicit Save As uses the same writer so it cannot race an autosave to
@@ -334,11 +412,9 @@ actor ProjectAutosaveStore {
         guard let current = try? Self.fingerprint(url) else { return false }
         let supplied = project.fileOrigin.flatMap { $0.matches(url) ? $0 : nil }
         let prior = previous.flatMap { $0.origin.matches(url) ? $0 : nil }
-        // The read token distinguishes a deliberate reopen from subsequent
-        // snapshots of one open session, whose own earlier writes are allowed.
-        let baseline = supplied != prior?.sourceOrigin ? supplied ?? prior?.origin : prior?.origin ?? supplied
+        let (baseline, fingerprint) = Self.baseline(supplied: supplied, prior: prior)
         let authorization = conflict?.file.matches(url) == true ? conflict?.file : nil
-        if authorization == nil, supplied == prior?.sourceOrigin, prior?.fingerprint == current { return true }
+        if authorization == nil, fingerprint == current { return true }
         let bytes = try ProjectStore.readArchive(from: url)
         let observed = ProjectFileOrigin(url: url, data: bytes)
         if let expected = authorization ?? baseline {
@@ -356,6 +432,15 @@ actor ProjectAutosaveStore {
             throw ProjectSaveConflict(file: observed)
         }
         return true
+    }
+
+    /// The version of its file an open design started from, and the attributes
+    /// that identify it without reading it. The read token distinguishes a
+    /// deliberate reopen from subsequent snapshots of one open session, whose
+    /// own earlier writes are allowed.
+    private nonisolated static func baseline(supplied: ProjectFileOrigin?, prior: SavedFile?) -> (origin: ProjectFileOrigin?, fingerprint: Fingerprint?) {
+        guard supplied == prior?.sourceOrigin else { return (supplied ?? prior?.origin, nil) }
+        return (prior?.origin ?? supplied, prior?.fingerprint)
     }
 
     private func ownedSource(_ url: URL, project: LADProject, projectID: UUID, previous: SavedFile?, resolving conflict: ProjectSaveConflict?) throws -> URL? {
@@ -380,6 +465,7 @@ actor ProjectAutosaveStore {
 
     private func remember(_ receipt: WriteReceipt, projectID: UUID, sequence: Int, sourceOrigin: ProjectFileOrigin?, managesFilename: Bool) {
         saved[projectID] = SavedFile(url: receipt.url, sequence: sequence, fingerprint: receipt.fingerprint, origin: receipt.origin, sourceOrigin: sourceOrigin, managesFilename: managesFilename)
+        observe(receipt.url, fingerprint: receipt.fingerprint, projectID: projectID)
     }
 
     private func isManaged(_ url: URL, directory: URL) -> Bool {

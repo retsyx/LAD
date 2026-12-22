@@ -276,7 +276,10 @@ final class ProjectWindowCoordinator: ObservableObject {
                     return
                 }
                 reserve(destination, for: request.id, token: request.id)
-                if closing.state.hasUnsavedChanges { reopeningStates[request.id] = closing.state }
+                if closing.state.hasUnsavedChanges {
+                    closing.state.askAgainAboutSaveConflict()
+                    reopeningStates[request.id] = closing.state
+                }
                 createWindow(ProjectWindowRequest(id: request.id, fileURL: destination))
             }
             return request.id
@@ -463,6 +466,7 @@ final class ProjectWindowCoordinator: ObservableObject {
                 focus(id)
             } catch {
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
+                session.state.continueShowing()
                 session.state.error = "Unable to open design. \(error.localizedDescription)"
             }
         }
@@ -555,13 +559,15 @@ final class ProjectWindowCoordinator: ObservableObject {
         for id in Array(replacements.keys) { cancelReplacement(in: id) }
         let closing = Array(closeTasks.values)
         let sessions = uniqueStates()
+        let asked = sessions + closing.map(\.state)
+        for state in asked { state.setQuitting(true) }
         for state in sessions { state.cancelForClosing(preservingAssemblyMotion: true) }
         let task = Task { [closeSession, saveUnsavedProject] in
             for replacement in replacing { await replacement.value }
             for closingSession in closing { await closingSession.task.value }
             for state in sessions { await closeSession(state) }
             var seen = Set<ObjectIdentifier>()
-            for state in sessions + closing.map(\.state) where seen.insert(ObjectIdentifier(state)).inserted {
+            for state in asked where seen.insert(ObjectIdentifier(state)).inserted {
                 if state.hasUnsavedChanges, !(await saveUnsavedProject(state)) { return false }
             }
             return true
@@ -571,6 +577,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         if !shouldQuit {
             quitTask = nil
             isQuitting = false
+            for state in asked { state.setQuitting(false) }
             updateActiveStates()
             reopenUnsavedClosedProjects()
         }
@@ -585,6 +592,13 @@ final class ProjectWindowCoordinator: ObservableObject {
             reopeningStates[request.id] = closing.state
             onReopenProjectWindow(request)
         }
+    }
+
+    /// Other apps, and other Macs through iCloud, may have saved open designs
+    /// while LAD was in the background.
+    func checkForNewerFiles() {
+        guard !isQuitting else { return }
+        for state in uniqueStates() { state.checkForNewerFile() }
     }
 
     fileprivate func bind(_ window: NSWindow, id: UUID) {
@@ -677,6 +691,7 @@ final class ProjectWindowCoordinator: ObservableObject {
             closeTasks.removeValue(forKey: token)
             closingURLs = closingURLs.filter { $0.value != token }
         }
+        if !tokens.isEmpty { state.continueShowing() }
         return aliases
     }
 
