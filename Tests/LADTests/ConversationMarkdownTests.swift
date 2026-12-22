@@ -131,6 +131,21 @@ final class ConversationMarkdownTests: XCTestCase {
         XCTAssertTrue(style(text, "After").textBlocks.isEmpty)
     }
 
+    /// Foundation puts a paragraph directly above a table, and text after an
+    /// address it links, on line 0.
+    func testTextTheParserMisplacesKeepsItsLines() {
+        for (markdown, shown) in [
+            ("Final dimensions:\n| Part | Mass |\n|---|---|\n| Lid | 12 g |\n\nDesign ready.", "Final dimensions:\nPart\nMass\nLid\n12 g\n\nDesign ready."),
+            ("Four holes, M3@12.5mm pitch.", "Four holes, M3@12.5mm pitch."),
+            ("M3@12.5mm pitch\n\nDesign ready.", "M3@12.5mm pitch\n\nDesign ready."),
+            ("| M3@12.5mm pitch | B |\n|---|---|\n| 1 | 2 |", "M3@12.5mm pitch\nB\n1\n2"),
+            ("First.\n\nOne\n[two](https://example.com)\n| A | B |\n|---|---|\n\n\nOne\n| A | B |\n|---|---|\n| 1 | 2 |",
+             "First.\n\nOne\ntwo\nA\nB\n\n\nOne\nA\nB\n1\n2")
+        ] {
+            XCTAssertEqual(ConversationMarkdown.format(markdown).string, shown)
+        }
+    }
+
     func testTableFillsEveryCell() throws {
         let text = ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n| Lid | 12 g |\n| Base |  |\n\nAfter")
         XCTAssertEqual(text.string, "Part\nMass\nLid\n12 g\nBase\n\n\nAfter", "The empty cell keeps its place.")

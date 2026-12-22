@@ -293,6 +293,12 @@ private struct MarkdownRun {
     /// The text's place in the source, without the syntax around it.
     var source: NSRange?
     var exact = false
+    /// The parser gave the text a wrong place, or a link none (`MarkdownUnit.place`).
+    var misplaced = false
+
+    var isBreak: Bool { !inline.isDisjoint(with: [.softBreak, .lineBreak]) }
+    /// A mail address the parser linked, which has no link syntax.
+    var isAddress: Bool { misplaced && link?.absoluteString == "mailto:" + text }
 }
 
 /// A paragraph, heading, code block, table cell or thematic break.
@@ -377,6 +383,7 @@ private enum MarkdownUnit {
                let line = (next...max(next, lines.count)).first(where: { $0 <= lines.count && !MarkdownSource.isBlank(lines[$0 - 1]) }) {
                 units[index].lines = line...line
             }
+            units[index].place(in: source, below: index > 0 ? units[index - 1] : nil)
             if let lines = units[index].lines { next = lines.upperBound + 1 }
         }
         return units
@@ -397,7 +404,13 @@ private enum MarkdownUnit {
                 if text.hasSuffix("\n") { text.removeLast() }
             }
             var piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link)
-            let position = run.markdownSourcePosition
+            var position = run.markdownSourcePosition
+            let last = blocks.last.flatMap { $0.leaf.identity == path[path.count - 1].identity ? $0 : nil }
+            if position.map({ $0.startLine < 1 }) ?? (run.link != nil) ||
+                (position != nil && last?.runs.first(where: { $0.misplaced || $0.source != nil })?.misplaced == true) {
+                piece.misplaced = true
+                position = nil
+            }
             let startLine = position.map { $0.startLine + skipped }, endLine = position.map { $0.endLine + skipped }
             if let position, let startLine, let endLine {
                 let start = source.offset(line: startLine, column: position.startColumn)
@@ -414,7 +427,7 @@ private enum MarkdownUnit {
                 let end = position.endColumn == 0 ? endLine - 1 : endLine
                 lines = startLine...max(startLine, end)
             }
-            if let last = blocks.last, last.leaf.identity == path[path.count - 1].identity {
+            if let last {
                 blocks[blocks.count - 1].runs.append(piece)
                 blocks[blocks.count - 1].lines = merge(last.lines, lines)
             } else {
@@ -422,6 +435,85 @@ private enum MarkdownUnit {
             }
         }
         return blocks
+    }
+
+    /// Finds the text the parser misplaces. It counts lines from 1, but gives
+    /// a mail address it links no place and puts the text after one on line
+    /// 0. It counts a paragraph directly above a table from line 0, giving
+    /// links there no place, and puts the table's header on the paragraph's
+    /// first line.
+    private mutating func place(in source: MarkdownSource, below previous: MarkdownUnit?) {
+        guard let lines else { return }
+        switch self {
+        case .block(var block):
+            guard block.runs.contains(where: \.misplaced) else { return }
+            let last = min(lines.lowerBound + block.runs.filter(\.isBreak).count, source.lines.count)
+            let placed = lines.lowerBound...max(lines.upperBound, last)
+            block.lines = placed
+            block.runs = Self.place(block.runs, in: placed, of: source)
+            self = .block(block)
+        case .table(var table):
+            var header = lines.lowerBound
+            if case .block(let paragraph)? = previous, let above = paragraph.lines, above.lowerBound == header {
+                header = above.upperBound + 1
+                table.cells[0] = table.cells[0]?.mapValues { runs in
+                    runs.map { run in
+                        var run = run
+                        if run.source != nil { run.misplaced = true; run.source = nil }
+                        return run
+                    }
+                }
+            }
+            // The delimiter row, which no text is on, follows the header.
+            table.lines = header...max(header + 1, lines.upperBound)
+            for (row, cells) in table.cells where cells.values.contains(where: { $0.contains(where: \.misplaced) }) {
+                let line = row == 0 ? header : header + row + 1
+                let columns = cells.keys.sorted()
+                var runs = Self.place(columns.flatMap { cells[$0] ?? [] }, in: line...line, of: source)[...]
+                for column in columns {
+                    let count = cells[column]?.count ?? 0
+                    table.cells[row]?[column] = Array(runs.prefix(count))
+                    runs = runs.dropFirst(count)
+                }
+            }
+            self = .table(table)
+        }
+    }
+
+    /// Finds runs' text, in order, in the lines that hold it.
+    private static func place(_ runs: [MarkdownRun], in lines: ClosedRange<Int>, of source: MarkdownSource) -> [MarkdownRun] {
+        var next = source.line(lines.lowerBound).location
+        let end = NSMaxRange(source.line(lines.upperBound))
+        return runs.map { run in
+            guard !run.isBreak else { return run }
+            var run = run
+            next = min(max(next, run.source?.location ?? 0), end)
+            let rest = NSRange(location: next, length: end - next)
+            var found = source.text.range(of: run.text, options: .literal, range: rest)
+            if found.location == NSNotFound {
+                found = source.text.range(of: writtenPattern(run.text), options: .regularExpression, range: rest)
+            }
+            if found.location != NSNotFound {
+                next = NSMaxRange(found)
+                run.source = found
+                run.exact = source.text.substring(with: found) == run.text
+                // A link's address may hold the text after it.
+                if run.link != nil, source.text.substring(with: NSRange(location: next, length: end - next)).hasPrefix("](") {
+                    next = NSMaxRange(source.text.range(of: ")", range: NSRange(location: next, length: end - next)))
+                }
+            } else if run.misplaced {
+                run.source = rest
+            }
+            return run
+        }
+    }
+
+    /// Matches text whose punctuation may be escaped, or written as entities.
+    private static func writtenPattern(_ text: String) -> String {
+        text.map { character in
+            let pattern = NSRegularExpression.escapedPattern(for: String(character))
+            return character.isASCII && (character.isLetter || character.isNumber) ? pattern : "(?:\\\\?\(pattern)|&#?\\w+;)"
+        }.joined()
     }
 
     private static func merge(_ first: ClosedRange<Int>?, _ second: ClosedRange<Int>?) -> ClosedRange<Int>? {
@@ -614,7 +706,7 @@ private struct MarkdownWriter {
                 index = last + 1
             }
         }
-        wrap({ $0.link?.absoluteString }) { MarkdownWrapper(open: "[", close: "](\($0))", content: $1) }
+        wrap({ $0.isAddress ? nil : $0.link?.absoluteString }) { MarkdownWrapper(open: "[", close: "](\($0))", content: $1) }
         for (style, marker) in [(InlinePresentationIntent.stronglyEmphasized, "**"), (.emphasized, "*"), (.strikethrough, "~~")] {
             wrap({ $0.inline.contains(style) ? marker : nil }) { MarkdownWrapper(open: $0, close: $0, content: $1) }
         }

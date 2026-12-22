@@ -86,6 +86,25 @@ final class ConversationCopyTests: XCTestCase {
                        "| Part | Mass |\n|:-----|-----:|\n| Lid  | 12 g |\n| Base | 31 g |")
     }
 
+    /// Foundation gives this text wrong places in the source, or none.
+    func testTextBesideAddressesAndAboveTablesCopiesItsSource() {
+        let reply = "Ready.\n\nHoles &amp; pins, see\n[the guide](https://example.com/a.b).\n| Part | Hole |\n|---|---|\n| Lid | M3@12.5mm or M3@12.5mm |\n\nUse M3@12.5mm **pitch** only."
+        let shown = ConversationMarkdown.format(reply)
+        func markdown(_ start: String, _ end: String) -> String? {
+            let text = shown.string as NSString
+            let from = text.range(of: start).location
+            let to = NSMaxRange(text.range(of: end, range: NSRange(location: from, length: text.length - from)))
+            return ConversationMarkdown.markdown(for: NSRange(location: from, length: to - from), in: shown)
+        }
+        XCTAssertEqual(markdown("Holes", "guide."), "Holes &amp; pins, see\n[the guide](https://example.com/a.b).")
+        XCTAssertEqual(markdown("guide", "guide"), "[guide](https://example.com/a.b)")
+        XCTAssertEqual(markdown("the guide", "Part\nHole"), "[the guide](https://example.com/a.b).\n| Part | Hole |")
+        XCTAssertEqual(markdown("Lid", "M3@12.5mm"), "| Part | Hole |\n|---|---|\n| Lid | M3@12.5mm or M3@12.5mm |")
+        XCTAssertEqual(markdown("or M3", "12.5mm"), "or M3@12.5mm")
+        XCTAssertEqual(markdown("Use", "M3@12.5mm"), "Use M3@12.5mm")
+        XCTAssertEqual(markdown("12.5mm pitch", "pitch"), "12.5mm **pitch**")
+    }
+
     func testRequestsCopyAsPlainText() throws {
         let request = ChatMessage(role: "user", content: "Make the **bracket** thicker.")
         let shown = ConversationText.attributedText(for: request)

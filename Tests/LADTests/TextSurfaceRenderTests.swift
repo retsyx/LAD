@@ -197,6 +197,36 @@ final class TextSurfaceRenderTests: XCTestCase {
         }
     }
 
+    /// A paragraph directly above a table shows right above it, and a blank
+    /// line below the paragraph before it, as the agent wrote them.
+    func testAParagraphDirectlyAboveATableKeepsItsPlace() throws {
+        let text = NSMutableAttributedString(attributedString: ConversationMarkdown.format("First\n\nSecond\n| A | B |\n|---|---|\n| 1 | 2 |"))
+        let all = NSRange(location: 0, length: text.length)
+        text.addAttribute(.foregroundColor, value: NSColor.clear, range: all)
+        for (word, color) in [("First", NSColor.blue), ("Second", .red)] {
+            text.addAttribute(.backgroundColor, value: color, range: (text.string as NSString).range(of: word))
+        }
+        text.enumerateAttribute(.paragraphStyle, in: all) { value, _, _ in
+            guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock else { return }
+            cell.backgroundColor = cell.startingRow == 0 ? .green : nil
+        }
+        let (window, _) = try message(text, width: 300)
+        defer { window.close() }
+        let backdrop = try XCTUnwrap(window.contentView)
+        for scale: CGFloat in [1, 2] {
+            let image = try render(backdrop, scale: scale)
+            func rows(_ color: NSColor) throws -> ClosedRange<CGFloat> {
+                let rows = image.points(showing: color).map(\.y)
+                return try XCTUnwrap(rows.min()) / scale...XCTUnwrap(rows.max()) / scale
+            }
+            let first = try rows(.blue), second = try rows(.red), header = try rows(.green)
+            let line = first.upperBound - first.lowerBound
+            XCTAssertGreaterThan(second.lowerBound - first.upperBound, line, "A blank line parts the paragraphs at \(Int(scale))x.")
+            XCTAssertGreaterThan(header.lowerBound, second.upperBound, "The table is below its paragraph at \(Int(scale))x.")
+            XCTAssertLessThan(header.lowerBound - second.upperBound, line, "No blank line parts the table from its paragraph at \(Int(scale))x.")
+        }
+    }
+
     // MARK: Found text in titles
 
     /// A title whose found text can be told apart from everything else:
