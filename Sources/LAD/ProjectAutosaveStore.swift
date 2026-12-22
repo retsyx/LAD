@@ -280,12 +280,14 @@ actor ProjectAutosaveStore {
     func givenName(of project: LADProject, at url: URL) -> String? {
         let name = project.projectName ?? Self.filenameStem(project.revisions.last?.model.title ?? "Untitled design")
         guard Self.matchingStem(url, stem: name) == nil, isManaged(url, directory: managedDirectory) else { return nil }
-        return try? Self.projectName(ofFileNamed: url.deletingPathExtension().lastPathComponent)
+        return Self.projectName(ofFileAt: url)
     }
 
-    /// A file can have a name designs can't.
-    private nonisolated static func projectName(ofFileNamed name: String) throws -> String {
-        try (try? ProjectNaming.userName(name)) ?? ProjectNaming.userName(filenameStem(name))
+    /// The name a design takes from its file. File URLs spell accented
+    /// characters differently, and a file can have a name designs can't.
+    nonisolated static func projectName(ofFileAt url: URL) -> String {
+        let name = url.deletingPathExtension().lastPathComponent
+        return (try? ProjectNaming.userName(name)) ?? filenameStem(name)
     }
 
     private nonisolated static func downloadingStatus(_ url: URL) -> URLUbiquitousItemDownloadingStatus? {
@@ -349,7 +351,7 @@ actor ProjectAutosaveStore {
         }
         var copy = project
         copy.projectID = identity
-        copy.projectName = try Self.projectName(ofFileNamed: destination!.deletingPathExtension().lastPathComponent)
+        copy.projectName = Self.projectName(ofFileAt: destination!)
         copy.fileOrigin = nil
         return (destination!, try writeCopy(copy, to: destination!, preserving: url))
     }

@@ -3736,7 +3736,7 @@ final class AppState {
         guard let target = chosen else { return }
         var newProject = snapshot
         if options.copiesLibrary { SaveNewProject.copyLibrary(from: original, to: &newProject) }
-        newProject.projectName = target.deletingPathExtension().lastPathComponent
+        newProject.projectName = ProjectAutosaveStore.projectName(ofFileAt: target)
         Task {
             do {
                 try await autosaveStore.writeCopy(newProject, to: target, preserving: sourceURL, projectID: sourceID)
@@ -4312,7 +4312,7 @@ final class AppState {
                 guard let copy else { throw error }
                 // The copy holds everything here, so the window goes on in it.
                 projectID = identity
-                projectName = copy.url.deletingPathExtension().lastPathComponent
+                projectName = ProjectAutosaveStore.projectName(ofFileAt: copy.url)
                 fileNameIsNew = false; givenProjectName = nil
                 projectFileOrigin = copy.origin
                 autosavedProjectURL = copy.url

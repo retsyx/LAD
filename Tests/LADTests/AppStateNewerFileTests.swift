@@ -188,6 +188,23 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent("Design copy.lad")).draftPrompt, "Later")
     }
 
+    func testGoingOnInACopyWithAccentsInItsNameSavesThere() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let named = try await fixture.rename(to: "Gehäuse")
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        try Data("{".utf8).write(to: named.appendingPathComponent("project.json"), options: .atomic)
+        state.newerFileArrivalLimit = .zero
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the design asks which version to keep") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.keepBoth)
+        XCTAssertEqual(state.projectName, "Gehäuse copy")
+        state.prompt = "Later"
+        await state.prepareToQuit()
+        XCTAssertFalse(state.hasUnsavedChanges, state.saveStatus ?? "")
+        XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent("Gehäuse copy.lad")).draftPrompt, "Later")
+    }
+
     func testTwoMacsWithTheDesignOpenSettleAfterEachChange() async throws {
         let fixture = try await Fixture(self)
         let here = fixture.state, there = try fixture.openElsewhere()
