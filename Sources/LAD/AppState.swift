@@ -118,6 +118,11 @@ final class AppState {
     @ObservationIgnored var runSaveNewPanel: @MainActor (NSSavePanel) -> URL? = {
         SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
     }
+    /// Runs a part export's dialog and returns where to save, or nil when
+    /// cancelled. Tests answer it instead.
+    @ObservationIgnored var runPartsExportPanel: @MainActor (NSSavePanel) -> URL? = {
+        SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
+    }
     /// Opens a library document's staged copy with the app LAD checked. Tests
     /// observe it instead.
     @ObservationIgnored var openLibraryFile: @MainActor (_ file: URL, _ application: URL) async throws -> Void = { file, application in
@@ -3744,19 +3749,28 @@ final class AppState {
     }
 
     func exportSelectedPartsSTEP() {
+        exportPartsSTEP(selectedPartSolids, title: "Export selected parts", name: "\(safeName(title)) selected parts")
+    }
+
+    /// Export a part or folder by itself, whatever is selected.
+    func exportPartsSTEP(in node: PartNode) {
+        exportPartsSTEP(node.allSolidIndices, title: "Export parts", name: safeName(node.name))
+    }
+
+    private func exportPartsSTEP(_ solids: Set<Int>, title panelTitle: String, name: String) {
         let solidCount = currentSolidCount
-        let solids = selectedPartSolids.intersection(Set(0..<solidCount))
+        let solids = solids.intersection(Set(0..<solidCount))
         guard canExport, !solids.isEmpty else { return }
         let revisionID = selectedRevisionID, sessionID = projectSessionID
         let parts = STEPIndividualExport.parts(in: partTree, selected: solids, solidCount: solidCount)
         let panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSelectedPartsSTEP")
-        panel.title = "Export selected parts"
+        panel.title = panelTitle
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
-        panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(safeName(title)) selected parts.step"
+        panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(name).step"
         let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
         panel.accessoryView = options
-        guard SavePanelPresentation.runModal(panel) == .OK, let url = panel.url,
+        guard let url = runPartsExportPanel(panel),
               revisionID == selectedRevisionID, sessionID == projectSessionID else { return }
         exportSTEP(to: url, solidIndices: solids, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)

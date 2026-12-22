@@ -307,6 +307,45 @@ final class PartsSidebarInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testRowContextMenuExportsItsPartsOrTheSelectionItBelongsTo() async throws {
+        TestScreen.hold()
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel")) != nil else { throw XCTSkip("Save panels are unavailable.") }
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let window = makeWindow(state: state)
+        defer { close(window) }
+        let host = try XCTUnwrap(window.contentView)
+        XCTAssertTrue(state.loadStoredRevision())
+        var exports = [String]()
+        state.runPartsExportPanel = { panel in
+            exports.append("\(panel.title ?? ""): \(panel.nameFieldStringValue)")
+            return nil
+        }
+
+        // An unselected row stands for itself, even while a feature or a
+        // whole part of another row is selected, and changes no selection.
+        let vertex = CADFeatureID(kind: .vertex, solidIndex: 0, localIndex: 0)
+        state.selectFeatures([vertex])
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+        try await perform("Export STEP…", onRow: "board", in: host)
+        XCTAssertEqual(exports.popLast(), "Export parts: Board.step")
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+        XCTAssertTrue(state.selectedSolids.isEmpty)
+        state.clearSelections()
+        state.selectPartNodes(["board"])
+        try await perform("Export STEP…", onRow: "case", in: host)
+        XCTAssertEqual(exports.popLast(), "Export parts: Case.step")
+        XCTAssertEqual(state.selectedPartNodeIDs, ["board"])
+
+        // A selected row stands for the whole selection.
+        state.selectFeatures([vertex])
+        try await perform("Export STEP…", onRow: "board", in: host)
+        XCTAssertEqual(exports.popLast(), "Export selected parts: Parts interaction fixture selected parts.step")
+        XCTAssertTrue(exports.isEmpty)
+    }
+
+    @MainActor
     func testRowContextMenuHidesItsPartsTheSelectionOrTheOtherParts() async throws {
         TestScreen.hold()
         let fixture = try Fixture()
@@ -518,7 +557,8 @@ final class PartsSidebarInteractionTests: XCTestCase {
             var preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0, 0, 0, 3, 1, 1],
                 volume: 3, area: 18, solids: 3, faces: 18, buildSeconds: 0, threads: 1,
                 stepPath: directory.appendingPathComponent("selection-preview").path, parts: parts)
-            preview.topology = CADTopology(vertices: [], edges: [], faces: [], parts: (0..<3).map { index in
+            preview.topology = CADTopology(vertices: [CADVertex(id: CADFeatureID(kind: .vertex, solidIndex: 0, localIndex: 0),
+                                                                position: [0, 0, 0])], edges: [], faces: [], parts: (0..<3).map { index in
                 CADPart(solidIndex: index, area: 6, volume: 1,
                         bounds: [Double(index), 0, 0, Double(index + 1), 1, 1], centroid: [Double(index) + 0.5, 0.5, 0.5])
             })

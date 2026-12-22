@@ -377,11 +377,9 @@ private struct PartActionsMenu: View {
     var body: some View {
         Section {
             Button("Export STEP…") {
-                if let node, rowTarget != nil { state.selectPartNodes([node.id]) }
-                state.exportSelectedPartsSTEP()
+                if let node, rowTarget != nil { state.exportPartsSTEP(in: node) } else { state.exportSelectedPartsSTEP() }
             }
-            // An unselected row exports by selecting itself.
-            .disabled(!state.canExport || targetSolids.isEmpty || (rowTarget != nil && !state.allowsSelectionChanges))
+            .disabled(!state.canExport || targetSolids.isEmpty)
         }
         Section {
             if let node, !node.allSolidIndices.isEmpty {

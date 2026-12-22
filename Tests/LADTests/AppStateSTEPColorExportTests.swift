@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import LAD
@@ -115,6 +116,42 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         try assertPart(at: [22.5, 8, 10.5], volume: 30, bounds: [20, 7, 9, 25, 9, 12], color: blue, in: exported)
         XCTAssertEqual(fixture.state.revisions[0].partColors?["second"], green)
         XCTAssertEqual(fixture.state.revisions.map(\.id), [revision.id])
+    }
+
+    @MainActor
+    func testExportingARowLeavesOutPartsWithSelectedFeatures() async throws {
+        try requireRuntime()
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel")) != nil else { throw XCTSkip("Save panels are unavailable.") }
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts)
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview,
+            partLayout: PartLayout(nodes: parts), parts: parts, partColors: ["first": red, "second": green])
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let first = try XCTUnwrap(parts.flatMap(\.flattened).first { $0.id == "first" })
+        let second = try XCTUnwrap(parts.flatMap(\.flattened).first { $0.id == "second" })
+        let vertex = CADFeatureID(kind: .vertex, solidIndex: first.solidIndices[0], localIndex: 0)
+        state.selectFeatures([vertex])
+        XCTAssertEqual(state.selectedPartSolids, Set(first.solidIndices))
+
+        let row = fixture.directory.appendingPathComponent("row.step")
+        state.runPartsExportPanel = { _ in row }
+        state.exportPartsSTEP(in: second)
+        try await finish(state, expecting: row)
+        var exported = try await readParts(row)
+        XCTAssertEqual(exported.count, 1)
+        try assertPart(at: [22.5, 8, 10.5], volume: 30, bounds: [20, 7, 9, 25, 9, 12], color: green, in: exported)
+        XCTAssertEqual(state.selectedFeatures, [vertex])
+
+        let selection = fixture.directory.appendingPathComponent("selection.step")
+        state.runPartsExportPanel = { _ in selection }
+        state.exportSelectedPartsSTEP()
+        try await finish(state, expecting: selection)
+        exported = try await readParts(selection)
+        XCTAssertEqual(exported.count, 1)
+        try assertPart(at: [1, 1.5, 2], volume: 24, bounds: [0, 0, 0, 2, 3, 4], color: red, in: exported)
     }
 
     @MainActor
