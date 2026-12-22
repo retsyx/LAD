@@ -782,9 +782,10 @@ final class AppStateNewerFileTests: XCTestCase {
         let fixture = try await Fixture(self)
         let here = fixture.state
         let renamed = try await fixture.rename(to: "My bracket")
-        // LAD names a design opened from there after its contents.
         let there = fixture.newState()
         there.loadProject(try ProjectAutosaveStore.readProject(from: renamed), from: renamed)
+        try await fixture.waitUntil("the design is open elsewhere") { !there.isWorking }
+        try there.renameProject(to: "Design")
         try await fixture.waitUntil("the name shows on both") { [here, there].allSatisfy { $0.projectURL?.lastPathComponent == "Design.lad" } && !there.isWorking }
         there.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")); there.showGrid.toggle()
         try await fixture.waitUntil("the message shows here") { here.messages.last?.content == "Asked elsewhere" }

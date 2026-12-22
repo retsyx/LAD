@@ -116,6 +116,11 @@ final class AppState {
     @ObservationIgnored var runSaveNewPanel: @MainActor (NSSavePanel) -> URL? = {
         SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
     }
+    /// Runs Save Design As's dialog and returns where to save, or nil when
+    /// cancelled. Tests answer it instead.
+    @ObservationIgnored var runSaveAsPanel: @MainActor (NSSavePanel) -> URL? = {
+        SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
+    }
     /// Runs a part export's dialog and returns where to save, or nil when
     /// cancelled. Tests answer it instead.
     @ObservationIgnored var runPartsExportPanel: @MainActor (NSSavePanel) -> URL? = {
@@ -827,7 +832,7 @@ final class AppState {
                     return
                 }
                 guard operationID == token else { return }
-                restore(saved)
+                restore(saved, from: source)
                 autosavedProjectURL = source; projectURL = source
                 projectReady = true
                 if let source { rememberAutosavedProject(source) }
@@ -963,12 +968,13 @@ final class AppState {
         guard canSaveProject else { return }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
-        let snapshot = projectSnapshot()
+        let snapshot = projectSnapshot(savedTo: url)
         do {
             let origin = try await autosaveStore.writeCopy(snapshot, to: url)
             if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
             if projectSessionID == sessionID, autosaveSequence == sequence {
                 savedProject = Self.withoutPreviews(snapshot); fileNameIsNew = false; givenProjectName = nil
+                projectName = snapshot.projectName
                 projectFileOrigin = origin
                 autosavedProjectURL = url
                 if projectURL != url { projectURL = url }
@@ -3775,9 +3781,9 @@ final class AppState {
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveProject")
         panel.title = "Save LAD design"
         panel.allowedContentTypes = [ProjectPackage.contentType]
-        panel.nameFieldStringValue = "\(safeName(title)).lad"
-        guard SavePanelPresentation.runModal(panel) == .OK, let target = panel.url else { return }
-        let snapshot = projectSnapshot(), sessionID = projectSessionID
+        panel.nameFieldStringValue = "\(filenameStem).lad"
+        guard let target = runSaveAsPanel(panel) else { return }
+        let snapshot = projectSnapshot(savedTo: target), sessionID = projectSessionID
         startedSaves += 1
         saveStatus = "Saving…"
         Task {
@@ -3826,14 +3832,15 @@ final class AppState {
     func loadProject(_ project: LADProject, from source: URL) {
         loaded = true
         cancel()
-        restore(project)
+        restore(project, from: source)
         autosavedProjectURL = source
         projectURL = source
         isWorking = false
         projectReady = true
         noteRecentProject(at: source)
         if !loadStoredRevision(), let current { buildExisting(current) }
-        autosave()
+        if givenProjectName == nil || project.projectID == nil || project.codexSettings != codexSettings { autosave() }
+        else { rememberAutosavedProject(source) }
     }
 
     func exportSTEP() {
@@ -4032,6 +4039,8 @@ final class AppState {
         return safe.isEmpty ? "Design" : String(safe.prefix(100))
     }
     private var autosaveTitle: String { title }
+    /// The filename the design's name gives it.
+    var filenameStem: String { projectName ?? ProjectAutosaveStore.filenameStem(title) }
 
     /// Identifies this design's agent conversation on this Mac once it has a file.
     private var agentConversationKey: AgentConversationKey? {
@@ -4080,7 +4089,7 @@ final class AppState {
         checkForNewerFile()
     }
 
-    private func restore(_ project: LADProject) {
+    private func restore(_ project: LADProject, from source: URL?) {
         onProjectAgentInvalidated?()
         codex.endConversation()
         cancelProjectThumbnail()
@@ -4135,6 +4144,9 @@ final class AppState {
         selectedSolids = []; selectedPartNodeIDs = []; hiddenSolids = []
         useSavedThumbnail(project.thumbnailData)
         savedProject = Self.withoutPreviews(projectSnapshot())
+        fileNameIsNew = false
+        givenProjectName = source.flatMap { autosaveStore.givenName(ofOpening: project, at: $0) }
+        if let givenProjectName { projectName = givenProjectName }
     }
 
     /// Package loading already checks this optional image against its
@@ -4277,7 +4289,7 @@ final class AppState {
         // The file can have been given a name since the design asked.
         if fileNameIsNew, !pendingProjectRename,
            let changed = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: file) }).value,
-           let givenName = await autosaveStore.givenName(of: changed, at: file), projectSessionID == session, !pendingProjectRename { projectName = givenName }
+           let givenName = autosaveStore.givenName(of: changed, at: file), projectSessionID == session, !pendingProjectRename { projectName = givenName }
         guard projectSessionID == session else { return }
         autosaveSequence += 1
         let sequence = autosaveSequence
@@ -4328,7 +4340,7 @@ final class AppState {
                 self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(error.localizedDescription)"
                 return
             }
-            let givenName = await autosaveStore.givenName(of: file, at: url)
+            let givenName = autosaveStore.givenName(of: file, at: url)
             guard projectSessionID == session else { return }
             // A change made meanwhile belongs in the copy too.
             guard autosaveSequence == sequence else { continue }
@@ -4972,6 +4984,16 @@ final class AppState {
                    queuePaused: queuedRequests.isEmpty ? nil : queuePaused,
                    partsPaneFraction: partsPaneFraction, fileOrigin: projectFileOrigin,
                    thumbnailData: currentProjectThumbnailPresentation() == projectThumbnailImagePresentation ? projectThumbnailData : nil)
+    }
+
+    /// The design for a file the user chose. A filename other than the one the
+    /// design would have anyway names the design in it.
+    private func projectSnapshot(savedTo url: URL) -> LADProject {
+        var project = projectSnapshot()
+        let name = ProjectAutosaveStore.projectName(ofFileAt: url)
+        let replacesOwnFile = autosavedProjectURL.map(ProjectFileOrigin.canonicalURL) == ProjectFileOrigin.canonicalURL(url)
+        if name != filenameStem, !replacesOwnFile { project.projectName = name }
+        return project
     }
 
     /// This descriptor is cheap to compare during an unrelated autosave. Its

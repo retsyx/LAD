@@ -277,10 +277,38 @@ actor ProjectAutosaveStore {
 
     /// The name someone gave the design's file itself, in the default folder,
     /// where a design and its file share one.
-    func givenName(of project: LADProject, at url: URL) -> String? {
-        let name = project.projectName ?? Self.filenameStem(project.revisions.last?.model.title ?? "Untitled design")
-        guard Self.matchingStem(url, stem: name) == nil, isManaged(url, directory: managedDirectory) else { return nil }
+    nonisolated func givenName(of project: LADProject, at url: URL) -> String? {
+        let url = Self.spelledAsOnDisk(url)
+        guard !Self.isNamed(url, after: project.projectName ?? Self.filenameStem(project.revisions.last?.model.title ?? "Untitled design")),
+              isManaged(url, directory: managedDirectory) else { return nil }
         return Self.projectName(ofFileAt: url)
+    }
+
+    /// `givenName(of:at:)` for a design that is being opened. LAD can have
+    /// named its file after an earlier version, and not have renamed it since;
+    /// such a name still changes with the title. While iCloud has a later
+    /// version, the title that goes with the name is still to come.
+    nonisolated func givenName(ofOpening project: LADProject, at url: URL) -> String? {
+        guard let name = givenName(of: project, at: url) else { return nil }
+        if project.projectName == nil {
+            let titles = ["Untitled design"] + project.revisions.map(\.model.title)
+            let file = Self.spelledAsOnDisk(url)
+            guard !titles.contains(where: { Self.isNamed(file, after: Self.filenameStem($0)) }) else { return nil }
+        }
+        let status = Self.downloadingStatus(url)
+        return status == nil || status == .current ? name : nil
+    }
+
+    /// A path can have the name in another case than the file.
+    private nonisolated static func spelledAsOnDisk(_ url: URL) -> URL {
+        guard let name = (try? url.resourceValues(forKeys: [.nameKey]))?.name else { return url }
+        return url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: false)
+    }
+
+    /// Whether LAD names a file so for a design of that name, also with a
+    /// number that tells it from another.
+    private nonisolated static func isNamed(_ url: URL, after name: String) -> Bool {
+        matchingStem(url, stem: name) == url.deletingPathExtension().lastPathComponent
     }
 
     /// The name a design takes from its file. File URLs spell accented
@@ -593,7 +621,7 @@ actor ProjectAutosaveStore {
         observe(receipt.url, fingerprint: receipt.fingerprint, projectID: projectID)
     }
 
-    private func isManaged(_ url: URL, directory: URL) -> Bool {
+    private nonisolated func isManaged(_ url: URL, directory: URL) -> Bool {
         Self.isProjectFile(url) &&
             url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path
     }
