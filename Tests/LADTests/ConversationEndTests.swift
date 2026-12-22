@@ -259,7 +259,8 @@ final class ConversationEndTests: XCTestCase {
                 isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
             bitmap.size = host.bounds.size
             host.cacheDisplay(in: host.bounds, to: bitmap)
-            let pane = host.convert(scroll.bounds, from: scroll)
+            // What the pane shows, beside a scroll bar that takes room.
+            let pane = host.convert(scroll.contentView.bounds, from: scroll.contentView)
             let top = host.isFlipped ? pane.minY : host.bounds.height - pane.maxY
             // A request's background on the pane's.
             let raised = NSColor(Palette.raised).usingColorSpace(.sRGB)!, panel = NSColor(Palette.panel).usingColorSpace(.sRGB)!

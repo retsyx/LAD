@@ -351,7 +351,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
             XCTAssertEqual(buttons.count, 4, "The header has four buttons at \(Int(scale))x.")
             guard buttons.count == 4 else { return }
             button = buttons[1]
-            XCTAssertEqual(try buttons.map { try fixture.look(of: $0, in: image) }, [.muted, .muted, .muted, .muted],
+            XCTAssertEqual(try fixture.looks(of: buttons, in: image), [.muted, .muted, .muted, .muted],
                            "No header button is in the accent color while off at \(Int(scale))x.")
             XCTAssertGreaterThan(share(of: request, in: list.insetBy(dx: 24, dy: 0), of: image), 0.6,
                                  "A request fills the conversation's pane at \(Int(scale))x.")
@@ -363,7 +363,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         for scale: CGFloat in [1, 2] {
             let image = try fixture.image(scale: scale)
             let buttons = try fixture.headerButtons(in: image, above: top)
-            XCTAssertEqual(try buttons.map { try fixture.look(of: $0, in: image) }, [.muted, .accent, .muted, .muted],
+            XCTAssertEqual(try fixture.looks(of: buttons, in: image), [.muted, .accent, .muted, .muted],
                            "Only the demonstrations button is in the accent color at \(Int(scale))x.")
 
             // Three versions' chips at the list's leading edge.
@@ -433,7 +433,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
             XCTAssertEqual(buttons.count, 4)
             guard buttons.count == 4 else { return }
             button = buttons[1]
-            XCTAssertEqual(try buttons.map { try fixture.look(of: $0, in: image) }, [.muted, .dimmed, .muted, .muted],
+            XCTAssertEqual(try fixture.looks(of: buttons, in: image), [.muted, .dimmed, .muted, .muted],
                            "The demonstrations button alone is dimmed at \(Int(scale))x.")
         }
         try fixture.click(CGPoint(x: button.midX, y: button.midY))
@@ -663,7 +663,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         for scale: CGFloat in [1, 2] {
             let image = try fixture.image(scale: scale)
             let buttons = try fixture.headerButtons(in: image, above: top)
-            XCTAssertEqual(try buttons.map { try fixture.look(of: $0, in: image) }, [.muted, .muted, .muted, .muted],
+            XCTAssertEqual(try fixture.looks(of: buttons, in: image), [.muted, .muted, .muted, .muted],
                            "The demonstrations button is off at \(Int(scale))x.")
             XCTAssertFalse(image.points(showing: request, in: shown).isEmpty, "The sent request shows at \(Int(scale))x.")
         }
@@ -829,10 +829,17 @@ private extension ConversationDemonstrationFilterTests.Fixture {
     /// while off, and dimmed while disabled.
     enum Look: Equatable { case accent, muted, dimmed, unclear }
 
+    /// The looks of the header's buttons. Only the demonstrations button, the
+    /// second, is ever disabled. Others' symbols have thinner strokes, which
+    /// at 1x can cover little more than half of any pixel.
+    func looks(of buttons: [CGRect], in image: NSBitmapImageRep) throws -> [Look] {
+        try buttons.enumerated().map { try look(of: $0.element, in: image, mutedFrom: $0.offset == 1 ? 0.65 : 0.45) }
+    }
+
     /// A header button's look, by the pixel its symbol covers most: thin
     /// strokes cover none whole at 1x, so its color is compared along the
     /// way from the pane's color to each look's.
-    func look(of button: CGRect, in image: NSBitmapImageRep) throws -> Look {
+    func look(of button: CGRect, in image: NSBitmapImageRep, mutedFrom full: Double = 0.65) throws -> Look {
         let pane = image.components(of: NSColor(Palette.panel))
         func offset(_ color: (red: Int, green: Int, blue: Int)) -> SIMD3<Double> {
             SIMD3(Double(color.red - pane.red), Double(color.green - pane.green), Double(color.blue - pane.blue))
@@ -849,7 +856,7 @@ private extension ConversationDemonstrationFilterTests.Fixture {
         let toAccent = along(accent), toMuted = along(muted)
         if toAccent.off < toMuted.off { return toAccent.share > 0.6 ? .accent : .unclear }
         // A disabled button draws at half strength by itself, and dimmed at a quarter.
-        return toMuted.share > 0.65 ? .muted : toMuted.share < 0.4 ? .dimmed : .unclear
+        return toMuted.share > full ? .muted : toMuted.share < 0.4 ? .dimmed : .unclear
     }
 }
 
