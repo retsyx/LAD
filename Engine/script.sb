@@ -42,6 +42,14 @@
 ; LAD stages requests in OUTPUT while a long-lived process runs there, so no
 ; path in it may lead outside it.
 (deny file-write-create (vnode-type SYMLINK))
+; LAD limits the bytes a process writes, so none may reserve space without
+; writing it.
+(deny system-fcntl (fcntl-command F_PREALLOCATE))
+; LAD deletes OUTPUT, whatever a process left in it, as long as it finds its
+; lease there. Access control lists could deny that even to the files' owner.
+(deny file-write* (regex #"/\.lad-build-lease$"))
+(deny file-write-mode (literal (param "OUTPUT")))
+(deny file-write-acl)
 (allow process-exec (literal (param "PYTHON")) (literal (param "ENTRY_PYTHON")))
 (allow signal (target self))
 ; Other processes stay hidden: their arguments and environments can hold keys.

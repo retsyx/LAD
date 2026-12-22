@@ -65,23 +65,61 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         return EngineBuildArtifacts(folder: folder, containsSTEP: containsSTEP, lease: lease, parent: parent)
     }
 
-    /// stdin carries an otherwise unused duplicate of the lease into the
-    /// worker. Even if LAD crashes, the live worker keeps cleanup locked out.
+    /// stdin carries an otherwise unused lease of the worker's own. Even if LAD
+    /// crashes, the live worker keeps cleanup locked out. Its program can
+    /// neither write the lease nor release LAD's.
     func workerInput() throws -> FileHandle {
-        let descriptor = Darwin.fcntl(lease.fileDescriptor, F_DUPFD_CLOEXEC, 3)
+        let descriptor = Darwin.open(folder.appendingPathComponent(Self.leaseName).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw LADError.message("Could not reserve the CAD worker's build directory.") }
-        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard lockBuildFile(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            throw LADError.message("Could not reserve the CAD worker's build directory.")
+        }
+        return input
     }
 
     /// Once a build's results are decoded, its request, staged inputs, logs,
     /// worker scratch files and result JSON are never read again. Only the
     /// named native outputs stay for export and measurement.
     func discardAll(except retained: Set<String>) {
-        let manager = FileManager.default
-        guard let names = try? manager.contentsOfDirectory(atPath: folder.path) else { return }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
         for name in names where name != Self.leaseName && !retained.contains(name) {
-            try? manager.removeItem(at: folder.appendingPathComponent(name))
+            Self.remove(folder.appendingPathComponent(name))
         }
+    }
+
+    /// Delete `item`, whatever a program that has ended did to it. Ordinary
+    /// removal fails on folders without owner permission, locked files and
+    /// folders nested too deeply for a path to name.
+    @discardableResult
+    private static func remove(_ item: URL) -> Bool {
+        if (try? FileManager.default.removeItem(at: item)) != nil { return true }
+        /// Whether `path` itself is a folder, after unlocking it. Links are
+        /// not followed, so nothing outside `item` changes.
+        func unlock(_ path: String) -> Bool {
+            var info = stat()
+            guard Darwin.lstat(path, &info) == 0 else { return false }
+            if info.st_flags != 0 { Darwin.lchflags(path, 0) }
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else { return false }
+            Darwin.fchmodat(AT_FDCWD, path, 0o700, AT_SYMLINK_NOFOLLOW)
+            return true
+        }
+        guard unlock(item.path) else { return Darwin.unlink(item.path) == 0 }
+        // Move every folder found up to `item` itself, so no path grows.
+        var folders = [item.path]
+        while let folder = folders.popLast() {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] {
+                let path = folder + "/" + name
+                if unlock(path) {
+                    let moved = item.path + "/" + UUID().uuidString
+                    if Darwin.rename(path, moved) == 0 { folders.append(moved) }
+                } else {
+                    Darwin.unlink(path)
+                }
+            }
+            if folder != item.path { Darwin.rmdir(folder) }
+        }
+        return Darwin.rmdir(item.path) == 0
     }
 
     deinit {
@@ -125,7 +163,6 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         var current = stat()
         guard Darwin.lstat(folder.path, &current) == 0,
               current.st_dev == directoryInfo.st_dev, current.st_ino == directoryInfo.st_ino else { return false }
-        do { try FileManager.default.removeItem(at: folder); return true }
-        catch { return false }
+        return remove(folder)
     }
 }

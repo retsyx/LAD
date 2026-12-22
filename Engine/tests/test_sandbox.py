@@ -109,6 +109,37 @@ result = cq.Workplane('XY').box(1,2,3)
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 6)
 
+    def test_space_cannot_be_taken_without_writing_and_files_stay_deletable(self):
+        # LAD limits what a program writes and deletes what it leaves.
+        source = """
+import ctypes, fcntl, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+os.chdir(os.environ['LAD_MODEL_OUTPUT'])
+file = os.open('reserved', os.O_RDWR | os.O_CREAT)
+def reserve():
+    F_PREALLOCATE, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 4, 3
+    fcntl.fcntl(file, F_PREALLOCATE, struct.pack('IiqqQ', F_ALLOCATEALL, F_PEOFPOSMODE, 0, 1_000_000, 0))
+def protect():
+    ACL_TYPE_EXTENDED = 0x100
+    libc.acl_from_text.restype, libc.acl_from_text.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    everyone = 'ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C'
+    entry = libc.acl_from_text(f'!#acl 1\\ngroup:{everyone}:everyone:12:deny:delete\\n'.encode())
+    assert entry
+    if libc.acl_set_file(b'reserved', ACL_TYPE_EXTENDED, entry):
+        raise OSError(ctypes.get_errno(), 'acl_set_file')
+for action in reserve, protect:
+    try:
+        action()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError(f'The sandbox let a program {action.__name__}')
+assert os.fstat(file).st_blocks == 0
+result = cq.Workplane('XY').box(1,2,3)
+"""
+        self.assertAlmostEqual(self.build(source)["volume"], 6)
+
     def test_other_processes_are_hidden(self):
         # A program with a secret among its arguments and in its environment,
         # which macOS shows to the same user's processes. Not a platform

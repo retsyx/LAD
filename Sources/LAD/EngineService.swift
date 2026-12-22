@@ -864,12 +864,13 @@ final class EngineService {
         let folder = artifacts.folder
         defer { withExtendedLifetime(artifacts) {} }
         let request = folder.appendingPathComponent("request.json")
-        let staged: EngineOutputUsage?
+        let staged: Int?
         do {
             staged = try await Task.detached(priority: .userInitiated) {
                 try prepare(folder)
                 // A program's own files are measured beyond what LAD staged.
-                return scriptMode ? EngineOutputUsage(of: folder) : nil
+                guard scriptMode, case let .count(entries) = EngineOutputEntries(of: folder) else { return nil }
+                return entries
             }.value
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
         } catch {
@@ -904,10 +905,10 @@ final class EngineService {
             task = try Self.workerJob(python: python, sandboxed: scriptMode, arguments: arguments, artifacts: artifacts)
         }
         let running = task!
-        if let staged {
+        if scriptMode {
             var limits = resourceLimits
             limits.outputBytes += inputCopyBytes
-            running.watch(limits, above: staged)
+            running.watch(limits, above: staged ?? 0)
         }
         job = running
         defer { if job === running { job = nil } }
@@ -1216,9 +1217,8 @@ enum EngineArtifact {
     }
 }
 
-/// Owns process lifecycle away from the main actor, including launch races,
-/// deadline and resource enforcement and a hard-kill fallback for native
-/// geometry calls.
+/// Owns process lifecycle away from the main actor, including launch races
+/// and deadline and resource enforcement.
 private final class EngineProcessJob: @unchecked Sendable {
     private let process = Process()
     private let lock = NSLock()
@@ -1227,7 +1227,7 @@ private final class EngineProcessJob: @unchecked Sendable {
     private var launched = false
     private var timedOut = false
     /// The limits a sandboxed program runs under, with the folder's ceiling.
-    private var watched: (limits: EngineResourceLimits, ceiling: EngineOutputUsage)?
+    private var watched: (limits: EngineResourceLimits, entries: Int)?
     /// Why the watchdog stopped the program.
     private var overrun: EngineBuildFailure?
     private let directory: URL
@@ -1307,12 +1307,10 @@ private final class EngineProcessJob: @unchecked Sendable {
         guard written == options.count else { throw LADError.message("The prepared CAD worker did not accept its build.") }
     }
 
-    /// Stop the program once its folder holds more than `limits` allow beyond
-    /// `staged`, what LAD put there before the program could run, or once its
-    /// memory footprint exceeds them. Applies to the next `run`.
-    func watch(_ limits: EngineResourceLimits, above staged: EngineOutputUsage) {
-        let ceiling = EngineOutputUsage(bytes: staged.bytes + limits.outputBytes, entries: staged.entries + limits.outputEntries)
-        lock.withLock { watched = (limits, ceiling) }
+    /// Stop the program once it exceeds `limits`. Its folder already holds
+    /// `staged` entries, which LAD put there. Applies to the next `run`.
+    func watch(_ limits: EngineResourceLimits, above staged: Int) {
+        lock.withLock { watched = (limits, staged + limits.outputEntries) }
     }
 
     func run() async throws -> Int32 {
@@ -1329,7 +1327,7 @@ private final class EngineProcessJob: @unchecked Sendable {
                             lock.lock(); timedOut = true; lock.unlock()
                             cancel()
                         }
-                        // Memory is one cheap query; the folder is walked less often.
+                        // Memory and writes are one cheap query; the folder is walked less often.
                         if let watched, lock.withLock({ !cancelled }) {
                             let scan = Date() >= nextScan
                             if scan { nextScan = Date().addingTimeInterval(0.25) }
@@ -1356,38 +1354,35 @@ private final class EngineProcessJob: @unchecked Sendable {
     }
 
     /// The failure that stops a watched program now over one of its limits.
-    private func exceeded(_ watched: (limits: EngineResourceLimits, ceiling: EngineOutputUsage),
-                          scanningFolder: Bool) -> EngineBuildFailure? {
+    private func exceeded(_ watched: (limits: EngineResourceLimits, entries: Int), scanningFolder: Bool) -> EngineBuildFailure? {
+        func failure(_ reason: String) -> EngineBuildFailure {
+            EngineBuildFailure(kind: .resources, message: "The CAD engine stopped this design after it \(reason). Simplify the design and try again.")
+        }
         let limits = watched.limits
-        if let footprint = EngineResourceLimits.memoryFootprint(of: process.processIdentifier), footprint > limits.memoryBytes {
-            let memory = ByteCountFormatter.string(fromByteCount: Int64(clamping: limits.memoryBytes), countStyle: .memory)
-            return EngineBuildFailure(kind: .resources, message: "The CAD engine stopped this design after it used more than \(memory) of memory. Simplify the design and try again.")
+        if let usage = EngineProcessUsage(of: process.processIdentifier) {
+            if usage.memoryBytes > limits.memoryBytes {
+                let memory = ByteCountFormatter.string(fromByteCount: Int64(clamping: limits.memoryBytes), countStyle: .memory)
+                return failure("used more than \(memory) of memory")
+            }
+            if usage.writtenBytes > UInt64(limits.outputBytes) {
+                return failure("wrote more than \(ByteCountFormatter.string(fromByteCount: Int64(limits.outputBytes), countStyle: .file)) of files")
+            }
         }
         guard scanningFolder else { return nil }
-        let usage = EngineOutputUsage(of: directory, stoppingAbove: watched.ceiling)
-        if usage.entries > watched.ceiling.entries {
-            return EngineBuildFailure(kind: .resources, message: "The CAD engine stopped this design after it created more than \(limits.outputEntries.formatted()) files. Simplify the design and try again.")
+        switch EngineOutputEntries(of: directory, stoppingAbove: watched.entries) {
+        case .unreadable:
+            return EngineBuildFailure(kind: .resources, message: "The CAD engine stopped this design because it created a folder LAD cannot read.")
+        case let .count(entries):
+            return entries > watched.entries ? failure("created more than \(limits.outputEntries.formatted()) files") : nil
         }
-        if usage.bytes > watched.ceiling.bytes {
-            let bytes = ByteCountFormatter.string(fromByteCount: Int64(limits.outputBytes), countStyle: .file)
-            return EngineBuildFailure(kind: .resources, message: "The CAD engine stopped this design after it wrote more than \(bytes) of files. Simplify the design and try again.")
-        }
-        return nil
     }
 
+    /// SIGKILL at once: a program can ignore any other signal and go on
+    /// writing, and the worker has nothing to finish.
     func cancel() {
-        lock.lock()
-        cancelled = true
-        let running = launched && !finished && process.isRunning
-        let pid = running ? process.processIdentifier : 0
-        if running { process.terminate() }
-        lock.unlock()
-        if pid > 0 {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [self] in
-                lock.lock()
-                if !finished && process.isRunning { Darwin.kill(pid, SIGKILL) }
-                lock.unlock()
-            }
+        lock.withLock {
+            cancelled = true
+            if launched, !finished, process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         }
     }
 }

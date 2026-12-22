@@ -20,7 +20,8 @@ final class EngineBuildArtifactsTests: XCTestCase {
     }
 
     private func waitForRemoval(_ folder: URL) async throws {
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
             if !FileManager.default.fileExists(atPath: folder.path) { return }
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -81,6 +82,52 @@ final class EngineBuildArtifactsTests: XCTestCase {
         worker.waitUntilExit()
         _ = EngineBuildArtifacts.removeAbandoned(in: root)
         try await waitForRemoval(folder)
+    }
+
+    /// Whatever a program did to its files, LAD deletes them all and nothing
+    /// outside the folder changes.
+    func testFoldersThatResistDeletionAreRemovedWithoutFollowingLinks() async throws {
+        let root = try directory()
+        defer { HostileFolder.remove(root) }
+        let outside = root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        let kept = outside.appendingPathComponent("kept")
+        try Data("kept".utf8).write(to: kept)
+        XCTAssertEqual(chmod(outside.path, 0o500), 0)
+        XCTAssertEqual(chflags(kept.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(kept.path, 0); chmod(outside.path, 0o700) }
+
+        func litter(_ folder: URL) throws {
+            let manager = FileManager.default
+            let hidden = folder.appendingPathComponent("hidden"), inner = hidden.appendingPathComponent("inner")
+            try manager.createDirectory(at: inner, withIntermediateDirectories: true)
+            let locked = inner.appendingPathComponent("locked")
+            try Data(count: 10).write(to: locked)
+            try manager.linkItem(at: locked, to: folder.appendingPathComponent("second name"))
+            try manager.createSymbolicLink(at: folder.appendingPathComponent("folder link"), withDestinationURL: outside)
+            try manager.createSymbolicLink(at: inner.appendingPathComponent("file link"), withDestinationURL: kept)
+            try HostileFolder.nest(in: hidden)
+            XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
+            XCTAssertEqual(chmod(inner.path, 0), 0)
+            XCTAssertEqual(chflags(inner.path, UInt32(UF_APPEND)), 0)
+            XCTAssertEqual(chmod(hidden.path, 0o300), 0)
+        }
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        let folder = try XCTUnwrap(owner?.folder)
+        try litter(folder)
+        try Data(count: 1).write(to: folder.appendingPathComponent("model.brep"))
+        owner?.discardAll(except: ["model.brep"])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), ["model.brep", ".lad-build-lease"])
+        try litter(folder)
+        owner = nil
+        try await waitForRemoval(folder)
+
+        XCTAssertEqual(try Data(contentsOf: kept), Data("kept".utf8))
+        var info = stat()
+        XCTAssertEqual(lstat(kept.path, &info), 0)
+        XCTAssertEqual(info.st_flags & UInt32(UF_IMMUTABLE), UInt32(UF_IMMUTABLE))
+        XCTAssertEqual(lstat(outside.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o500)
     }
 
     func testUnmarkedAndSymlinkedDirectoriesArePreserved() throws {

@@ -566,12 +566,19 @@ system fonts. Runtime paths are provided as profile parameters rather than
 embedded user paths.
 
 The native process runner enforces a 10-minute deadline and cancellation with
-a hard-kill fallback. It also stops a program whose build directory grows by
-more than 8 GB or 10,000 entries beyond what the app staged there, plus room
-for each imported input's copy, or whose memory footprint exceeds three quarters of
-the Mac's physical memory. Python model files, including stderr logs, have a hard
-512 MB (512,000,000-byte) per-file limit. Geometry inputs, STEP verification,
-exports and native BREP artifacts share that limit. On completion the app accepts only bounded regular
+SIGKILL. It also stops a program that writes more than 8 GB, plus room for each
+imported input's copy, that adds more than 10,000 entries to its build directory
+or makes a folder there the app cannot list, or whose memory footprint exceeds
+three quarters of the Mac's physical memory. Writes are macOS's count for the
+process, which includes resource forks and files since deleted or rewritten; the
+sandbox denies reserving space without writing it. Real designs write up to about
+120 MB, twice what they leave. The app deletes the directory whatever the program
+did to its contents: the sandbox keeps the program from changing the directory's
+mode, its lease file and access control lists.
+
+Python model files, including stderr logs, have a hard 512 MB (512,000,000-byte)
+per-file limit. Geometry inputs, STEP verification, exports and native BREP
+artifacts share that limit. On completion the app accepts only bounded regular
 output files, rejects symbolic links and hardlinks, verifies private native
 solid paths and STEP delimiters, and reads only a bounded diagnostic tail on failure.
 The sandbox fails closed if its tool or profile is unavailable. Direct CLI

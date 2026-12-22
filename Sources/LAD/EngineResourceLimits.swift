@@ -4,10 +4,10 @@ import Foundation
 /// Ceilings that stop a sandboxed program before it exhausts the Mac's disk or
 /// memory. The engine's time limit bounds its CPU.
 struct EngineResourceLimits: Sendable, Equatable {
-    /// Bytes a program may add to the files LAD staged in its build folder:
-    /// its native solid, STEP, preview, logs and scratch files.
+    /// Bytes a program may write in all: its native solid, STEP, preview, logs
+    /// and scratch files, including those it replaces or deletes.
     var outputBytes: Int
-    /// Files and folders it may add there.
+    /// Files and folders it may add to those LAD staged in its build folder.
     var outputEntries: Int
     /// Its process's physical memory footprint.
     var memoryBytes: UInt64
@@ -23,39 +23,48 @@ struct EngineResourceLimits: Sendable, Equatable {
     static func inputCopyBytes(forInputs sizes: [Int]) -> Int {
         sizes.reduce(0) { $0 + min(ProjectStore.maximumSTEPBytes, 64 * $1 + 4_000_000) }
     }
+}
 
-    /// The physical memory footprint of process `pid`, if it is still running.
-    static func memoryFootprint(of pid: pid_t) -> UInt64? {
+/// What macOS charges to one running process.
+struct EngineProcessUsage: Sendable {
+    /// Its physical memory footprint.
+    var memoryBytes: UInt64
+    /// Bytes it has written to files, counted as it writes them. So nothing a
+    /// program does to a file afterwards hides it: deleting it while open,
+    /// making its folder unreadable or keeping data in resource forks. The
+    /// sandbox denies the one way to take space without writing.
+    var writtenBytes: UInt64
+
+    /// The usage of process `pid`, if it is still running.
+    init?(of pid: pid_t) {
         var info = rusage_info_v4()
         let status = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
-        return status == 0 ? info.ri_phys_footprint : nil
+        guard status == 0 else { return nil }
+        memoryBytes = info.ri_phys_footprint
+        writtenBytes = info.ri_logical_writes
     }
 }
 
-/// The total file bytes and the files and folders a build folder holds.
-struct EngineOutputUsage: Sendable, Equatable {
-    var bytes = 0
-    var entries = 0
+/// The files and folders a build folder holds.
+enum EngineOutputEntries: Sendable, Equatable {
+    case count(Int)
+    /// The program made a folder LAD cannot list, which could hold any number.
+    case unreadable
 
-    init(bytes: Int, entries: Int) {
-        self.bytes = bytes; self.entries = entries
-    }
-
-    /// Measure `folder` without following links. Counting stops once either
-    /// total exceeds `ceiling`, so a crowded folder costs at most the
-    /// ceiling's entries to measure.
-    init(of folder: URL, stoppingAbove ceiling: EngineOutputUsage? = nil) {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
-        guard let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys),
-                                                         errorHandler: { _, _ in true }) else { return }
-        for case let item as URL in items {
-            entries += 1
-            if let values = try? item.resourceValues(forKeys: keys), values.isRegularFile == true {
-                bytes += values.fileSize ?? 0
-            }
-            if let ceiling, bytes > ceiling.bytes || entries > ceiling.entries { return }
+    /// Count what `folder` holds without following links. Counting stops at
+    /// the first entry above `ceiling`, so a crowded folder costs at most the
+    /// ceiling's entries to count.
+    init(of folder: URL, stoppingAbove ceiling: Int = .max) {
+        var count = 0, unreadable = false
+        let items = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil) { _, error in
+            // Without permission, or nested too deeply to name. Anything else
+            // is a folder the program removed meanwhile.
+            unreadable = [.fileReadNoPermission, .fileReadInvalidFileName].contains((error as? CocoaError)?.code)
+            return !unreadable
         }
+        while count <= ceiling, items?.nextObject() != nil { count += 1 }
+        self = unreadable ? .unreadable : .count(count)
     }
 }
