@@ -50,6 +50,58 @@ def _circle(points):
     return origin, radius, float(np.abs(np.linalg.norm(points-origin, axis=1)-radius).max())
 
 
+def _facet_turns(angles):
+    """Angle each facet spans about a circle's center, from its corners' angles."""
+    ordered = np.sort(angles,axis=1)
+    return 2*math.pi-np.max(np.diff(np.c_[ordered,ordered[:,0]+2*math.pi],axis=1),axis=1)
+
+
+def _typical_turn(turns, areas):
+    order = np.argsort(turns)
+    covered = np.cumsum(areas[order])
+    return float(turns[order][np.searchsorted(covered,covered[-1]/2)])
+
+
+# A square's or a hexagon's corners lie on a circle too. Facets that typically
+# span more than this, fewer than seven a turn, describe the polygon instead.
+ROUND_TURN = math.radians(55)
+
+
+def _cylindrical_groups(candidates, tri, areas, adjacency, model, tolerance, minimum):
+    """Connected facets that belong to the cylinder their corners lie on."""
+    x,y,axis = _frame(np.asarray(model["axis"]))
+    result = []
+    for group in connected_components(candidates,adjacency):
+        if len(group) < minimum:
+            continue
+        relative = tri[group]-np.asarray(model["origin"])
+        angles = np.arctan2(relative@y,relative@x)
+        turns = _facet_turns(angles)
+        typical = _typical_turn(turns,areas[group])
+        # Chamfering a regular polygon leaves its corners on one circle, but they
+        # alternate wide and narrow steps around every rim. A tessellated rim has
+        # even steps, with narrower ones only where something else ends it.
+        levels = relative@axis
+        following = np.roll(levels,-1,axis=1)
+        rim = np.abs(levels-following) <= tolerance
+        steps = np.abs((np.roll(angles,-1,axis=1)-angles+math.pi)%(2*math.pi)-math.pi)[rim]
+        order = np.argsort(levels[rim])
+        rims = np.split(steps[order],np.flatnonzero(np.diff(levels[rim][order]) > tolerance)+1) if len(steps) else []
+        step = _typical_turn(steps,steps) if len(steps) else typical
+        narrow = [np.count_nonzero(row < .8*_typical_turn(row,row)) for row in rims]
+        if typical > ROUND_TURN or rims and all(count > 2 and count*3 > len(row) for count,row in zip(narrow,rims)):
+            # The wide facets are flats. Arcs may remain between them.
+            arcs = [tid for tid,turn in zip(group,turns) if turn < .8*max(typical,step)]
+            result.extend(_cylindrical_groups(arcs,tri,areas,adjacency,model,tolerance,minimum))
+            continue
+        # A flat cut into the cylinder has its corners on it as well. Steps of
+        # one tessellated cylinder differ by up to a factor of two between faces.
+        arcs = [tid for tid,turn in zip(group,turns) if turn <= 2.2*step] if rims else group
+        parts = connected_components(arcs,adjacency)
+        result.extend(parts if parts and all(len(part) >= minimum for part in parts) else [group])
+    return result
+
+
 def _axes(points, normals, areas):
     candidates = []
     # Cap/large planar normals are stronger evidence than density-biased PCA.
@@ -289,9 +341,11 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
         tids = tids[~assigned[tids]]
         if len(tids) < 12:
             continue
-        for connected in connected_components(tids,adjacency):
-            if len(connected) < 8:
-                continue
+        if item["model"]["kind"] == "cylinder":
+            connections = _cylindrical_groups(tids,tri,areas,adjacency,item["model"],scale*3e-6,8)
+        else:
+            connections = [connected for connected in connected_components(tids,adjacency) if len(connected) >= 8]
+        for connected in connections:
             assigned[connected] = True
             groups.append((connected,item))
     for tids in plane_groups:
@@ -374,10 +428,61 @@ def _frames(regions):
     return result
 
 
-def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,frame_regions=None):
+def _determines_torus(angles,around,areas,minor_radius,tolerance):
+    """Whether facets with their corners on a torus single out that torus.
+
+    `angles` are the corners' angles around its tube and `around` those around
+    its axis. The corners lie on rings around the axis. Two rings, such as the
+    ends of a bore or a cone, lie on infinitely many tori, any three on exactly
+    one, and so do the four of a symmetric profile. Up to there only the even
+    steps of a tessellated arc tell a torus from a chain of cones. A single step
+    around the axis says nothing either: it may be a straight round edge.
+    """
+    ordered=np.sort(around,axis=None);span=2*math.pi-np.diff(np.r_[ordered,ordered[0]+2*math.pi]).max()
+    if span<1.5*_typical_turn(_facet_turns(around),areas):return False
+    turns=_facet_turns(angles)
+    ordered=np.sort(angles,axis=None);gaps=np.diff(np.r_[ordered,ordered[0]+2*math.pi])
+    bulge=minor_radius*(1-math.cos(min(math.pi,2*math.pi-gaps.max())/2))
+    if bulge<=10*tolerance or _typical_turn(turns,areas)>ROUND_TURN:return False
+    rings=np.count_nonzero(gaps*minor_radius>4*tolerance)
+    steps=turns[turns*minor_radius>4*tolerance]
+    return rings>=5 or rings>=3 and len(steps)>0 and steps.max()<=1.1*steps.min()
+
+
+def _torus_groups(candidates,tri,areas,adjacency,model,free,known,tolerance):
+    """Connected facets on a torus that is known already or that some of them determine."""
+    own=candidates[free[candidates]]
+    if not len(own):return []
+    x,y,axis=_frame(np.asarray(model["axis"]));relative=tri[candidates]-np.asarray(model["center"]);height=relative@axis
+    angles=np.zeros((len(tri),3));around=np.zeros((len(tri),3))
+    around[candidates]=np.arctan2(relative@y,relative@x)
+    angles[candidates]=np.arctan2(height,np.linalg.norm(relative-height[...,None]*axis,axis=-1)-model["major_radius"])
+    turns=_facet_turns(angles)
+    # A cylinder ground onto a torus has its rims on that torus, but is wider
+    # than the facets around it.
+    joining=free[candidates]|(turns[candidates]<=1.25*_typical_turn(turns[own],areas[own]))
+    groups=[group for group in connected_components(candidates[joining].tolist(),adjacency) if len(group)>=12]
+    if not any(abs(float(axis@other["axis"]))>1-1e-8 and max(np.linalg.norm(np.subtract(model["center"],other["center"])),abs(model["major_radius"]-other["major_radius"]),
+                                                             abs(model["minor_radius"]-other["minor_radius"]))<=20*tolerance for other in known):
+        evidence=[[tid for tid in group if free[tid]] for group in groups]
+        if not any(len(group)>=12 and _determines_torus(angles[group],around[group],areas[group],model["minor_radius"],tolerance) for group in evidence):return []
+        known.append(model)
+    return groups
+
+
+def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,frame_regions=None,cylindrical=()):
+    """Split unresolved regions into the tori and cylinders they contain.
+
+    `cylindrical` triangles already belong to a recognized cylinder. They join
+    a torus that the other triangles determine, and never establish one. The
+    band of facets along a torus's equator looks like a short cylinder.
+    """
     tri = points[triangles]
     output = []
     frames = _frames(regions if frame_regions is None else frame_regions)
+    free = np.ones(len(triangles),dtype=bool)
+    free[list(cylindrical)] = False
+    tori = []
     for region in regions:
         if region.get("surface_kind") != "unresolved_curved" or len(region["triangle_ids"])<24:
             output.append(region)
@@ -424,9 +529,11 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
                 proposals.append((float(areas[ids].sum()),ids,model))
         for _,ids,model in sorted(proposals,key=lambda item:-item[0]):
             available = sorted(set(ids.tolist())&remaining)
-            for connected in connected_components(available,adjacency):
-                if len(connected)<12:
-                    continue
+            if model["kind"]=="torus":
+                groups = _torus_groups(np.asarray(available,int),tri,areas,adjacency,model,free,tori,scale*7e-7)
+            else:
+                groups = _cylindrical_groups(available,tri,areas,adjacency,model,scale*3e-6,12)
+            for connected in groups:
                 remaining.difference_update(connected)
                 values = tri[connected].reshape(-1,3)
                 axis = np.asarray(model["axis"]);reference=model.get("center",model.get("origin"));relative=values-reference
@@ -749,7 +856,8 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
             # Treat their union as an alternative search scope, not evidence
             # that each facet is an intentional planar design feature.
             pooled={"id":"pooled-torus-search","surface_kind":"unresolved_curved","triangle_ids":list(range(len(triangles))),"area":float(areas.sum()),"bounds":{"min":points.min(axis=0).tolist(),"max":points.max(axis=0).tolist()}}
-            found=refine_torus_regions(points,triangles,normals,areas,adjacency,[pooled],scale,frame_regions=regions+hints)
+            cylindrical=[tid for region in regions if region["surface_kind"]=="cylinder" for tid in region["triangle_ids"]]
+            found=refine_torus_regions(points,triangles,normals,areas,adjacency,[pooled],scale,frame_regions=regions+hints,cylindrical=cylindrical)
             tori=[region for region in found if region["surface_kind"]=="torus"]
             covered={tid for region in tori for tid in region["triangle_ids"]}
             if covered:
@@ -763,13 +871,13 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
     helices=helical_profile_evidence(points,triangles,normals,regions+hints,scale) if "helical_sweep" in requested else []
     rounded=rounded_extrusion_evidence(points,triangles,regions+hints,scale) if "rounded_rectangle_extrusion" in requested else []
     records=[]
-    def add(family,geometry,local_ids,error,**details):
+    def add(family,geometry,local_ids,error,interior=None,**details):
         local_ids=sorted(set(int(i) for i in local_ids))
         if not local_ids:return
         original=[selected[i] for i in local_ids];values=faces[local_ids].reshape(-1,3)
         bounds={"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()}
         record={"family":family,"geometry":geometry,"triangle_ids":original,"bounds":bounds,
-                "area":float(areas[local_ids].sum()),"fit_report":{"source_vertex_maximum":float(error),"guarantee":"sampled_local_fit_only","final_acceptance":"not_evaluated"},
+                "area":float(areas[local_ids].sum()),"fit_report":{"source_vertex_maximum":float(error),**({} if interior is None else {"triangle_centroid_maximum":float(interior)}),"guarantee":"sampled_local_fit_only","final_acceptance":"not_evaluated"},
                 "observed_extent":{"bounds":bounds,"triangle_ids":original,"classification":"observed_surface_support_only","terminal_faces_observed":False},
                 "material_role":"unknown","unresolved_decisions":["material_side","finite_construction_extent","unobserved_trims_and_neighboring_features"],**details}
         record["id"]="recognition-"+canonical_digest([context["source_hash"],record])[:24]
@@ -783,17 +891,16 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
             normal=np.asarray(region["plane"]["normal"]);x,_y,_axis=_frame(normal)
             geometry={"kind":"plane","normal":normal.tolist(),"origin":(normal*region["plane"]["offset"]).tolist(),"x_direction":x.tolist()}
         if not geometry:continue
-        error=region.get("fit_error",{}).get("source_vertex_maximum",0.)
         if family=="plane":
-            values=faces[region["triangle_ids"]]
-            error=float(np.abs((values-geometry["origin"])@np.asarray(geometry["normal"])).max())
+            offsets=(faces[region["triangle_ids"]]-geometry["origin"])@np.asarray(geometry["normal"])
+            error,interior=np.abs(offsets).max(),np.abs(offsets.mean(axis=1)).max()
+        else:error,interior=region["fit_error"]["source_vertex_maximum"],region["fit_error"]["triangle_centroid_maximum"]
         if family=="cylinder":
             height=geometry.pop("height");interval=[0.,height]
-            record=add(family,geometry,region["triangle_ids"],error,orientation_agreement=region.get("orientation_agreement"))
+            record=add(family,geometry,region["triangle_ids"],error,interior,orientation_agreement=region.get("orientation_agreement"))
             if record:record["observed_extent"]["axial_interval"]=interval
         else:
-            record=add(family,geometry,region["triangle_ids"],error,orientation_agreement=region.get("orientation_agreement"))
-            if record and family=="plane":record["fit_report"]["triangle_centroid_maximum"]=float(np.abs((values.mean(axis=1)-geometry["origin"])@np.asarray(geometry["normal"])).max())
+            add(family,geometry,region["triangle_ids"],error,interior,orientation_agreement=region.get("orientation_agreement"))
     for feature in helices:
         geometry=copy.deepcopy(feature["model"]);height=geometry.pop("height")
         geometry["profile"]={"origin":[0,0,0],"normal":[0,0,1],"x_direction":[1,0,0],"loops":[{"closed":True,"points":geometry["profile"]["outer"]}]}
@@ -826,7 +933,7 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
                 if np.linalg.norm(np.asarray(a["center"])-b["center"])>scale*1e-5:continue
                 common=(np.asarray(a["center"])+b["center"])/2;owned=outer["triangle_ids"]+inner["triangle_ids"]
                 error=max(float(np.abs(np.linalg.norm(points[triangles[region["triangle_ids"]]]-common,axis=2)-model["radius"]).max()) for region,model in ((outer,a),(inner,b)))
-                add("concentric_spherical_shell",{"kind":"concentric_spherical_shell","center":common.tolist(),"outer_radius":a["radius"],"inner_radius":b["radius"]},owned,error,
+                add("concentric_spherical_shell",{"kind":"concentric_spherical_shell","center":common.tolist(),"outer_radius":a["radius"],"inner_radius":b["radius"]},owned,error,max(region["fit_error"]["triangle_centroid_maximum"] for region in (outer,inner)),
                     surface_members=[{"role":"outer","triangle_ids":[selected[i] for i in outer["triangle_ids"]]},{"role":"inner","triangle_ids":[selected[i] for i in inner["triangle_ids"]]}])
     # Recompute IDs after support extents were added; record files and handles
     # remain content addressed and independent of the current CAD revision.

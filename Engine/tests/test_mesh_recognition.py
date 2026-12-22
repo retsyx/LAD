@@ -25,6 +25,17 @@ def mesh_for(shape):
     return {"vertices":[v.toTuple() for v in vertices],"triangles":triangles}
 
 
+def stl_mesh(shape,deflection=.1,angle=.3,turned=False):
+    """The shape as a single-precision STL holds it, optionally off every axis."""
+    vertices,triangles=shape.copy(mesh=False).tessellate(deflection,angle)
+    points=np.asarray([v.toTuple() for v in vertices])
+    if turned:
+        axis=np.array([1,2,3])/math.sqrt(14);cross=np.cross(np.eye(3),axis)
+        points=points@(np.eye(3)+math.sin(.7)*cross+(1-math.cos(.7))*cross@cross)+[13.7,-41.3,8.9]
+    corners=points.astype(np.float32)[np.asarray(triangles)].reshape(-1,3)
+    return {"vertices":corners.astype(float).tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
+
+
 def screw_mesh(pitch=4.,rotation=None,translation=None):
     vertices=[];faces=[];count=128;period=abs(pitch)
     p0,p1,p2,p3=(period*.125,period*.375,period*.625,period*.875)
@@ -71,6 +82,100 @@ class RecognitionTests(unittest.TestCase):
         self.assertEqual(c,before)
         later=inspect(c,{"id":"later-r7"},{"kind":"recognize","scope":"all","families":["torus"]})
         self.assertEqual(evidence["id"],later["payload"]["id"])
+
+    def surfaces(self,mesh,families="auto"):
+        """Recognized curved surfaces as (family, radii), each with its record."""
+        records=self.recognize(context(mesh),families)["recognition_records"]
+        return sorted((((r["family"],*[round(r["geometry"][k],3) for k in ("radius","major_radius","minor_radius") if k in r["geometry"]]),r)
+                       for r in records if r["family"]!="plane"),key=lambda item:item[0])
+
+    def test_bores_fillets_and_steps_are_cylinders_and_never_tori(self):
+        plate=cq.Workplane().box(60,40,8)
+        parts={"bore":(plate.faces(">Z").workplane().hole(6),[3]),
+               "four bores":(plate.faces(">Z").workplane().rect(40,20,forConstruction=True).vertices().hole(6),[3]*4),
+               "vertical fillets":(plate.edges("|Z").fillet(5),[5]*4),
+               "slot":(plate.faces(">Z").workplane().slot2D(20,6).cutThruAll(),[3]*2),
+               "counterbore":(plate.faces(">Z").workplane().cboreHole(6,12,4),[3,6]),
+               "stepped shaft":(cq.Workplane().circle(5).extrude(12).faces(">Z").workplane().circle(8).extrude(10).faces(">Z").workplane().circle(4).extrude(15),[4,5,8])}
+        for name,(part,radii) in parts.items():
+            for turned in (False,True):
+                with self.subTest(part=name,turned=turned):
+                    mesh=stl_mesh(part.val(),.02,.1,turned);found=self.surfaces(mesh)
+                    self.assertEqual([key for key,_ in found],[("cylinder",r) for r in radii])
+                    for (_,radius),record in found:
+                        # Facets miss the surface by the chord error of a 0.1 radian step.
+                        deviation=record["fit_report"]["triangle_centroid_maximum"]
+                        self.assertGreater(deviation,0);self.assertLess(deviation,radius*.1**2/8)
+                    self.assertEqual(self.surfaces(mesh,["torus"]),[])
+
+    def test_flats_cut_into_a_cylinder_are_not_part_of_it(self):
+        shaft=cq.Workplane().circle(8).extrude(20)
+        bar=cq.Workplane().polygon(6,16).extrude(30)
+        # The flats of the turned bar are wider than the arcs its corners keep.
+        parts={"two flats":(shaft.intersect(cq.Workplane().rect(12,40).extrude(20)),8,4),
+               "turned square bar":(cq.Workplane().rect(12,12).extrude(20).intersect(cq.Workplane().circle(6.5).extrude(20)),6.5,6),
+               "neck inside a hexagonal bar's corners":(bar.cut(cq.Workplane().circle(20).circle(7).extrude(2).translate((0,0,14))),7,20)}
+        for name,(part,radius,planes) in parts.items():
+            with self.subTest(part=name):
+                mesh=stl_mesh(part.val(),.05,.1,True)
+                self.assertEqual({key for key,_ in self.surfaces(mesh)},{("cylinder",radius)})
+                flats=[r["area"] for r in self.recognize(context(mesh),["plane"])["recognition_records"]]
+                self.assertEqual(len(flats),planes)
+                self.assertAlmostEqual(sum(flats),sum(f.Area() for f in part.faces("%PLANE").vals()),delta=.5)
+
+    def test_polygons_with_their_corners_on_a_circle_are_not_cylinders(self):
+        block=cq.Workplane().box(60,60,10)
+        square=cq.Workplane().box(30,30,10).edges("|Z").chamfer(6)
+        hexagon=cq.Workplane().polygon(6,30).extrude(10,both=True).edges("|Z").chamfer(1.5)
+        for name,pocket in (("square",square),("hexagon",hexagon)):
+            with self.subTest(pocket=name):
+                self.assertEqual(self.surfaces(stl_mesh(block.cut(pocket).val())),[])
+        # A part splits a hexagonal bar's sides into more facets, still six a turn.
+        rings=[[8*math.cos(i*math.pi/3),8*math.sin(i*math.pi/3),z] for z in (0,3,7,12) for i in range(6)]
+        sides=[t for k in range(3) for i in range(6) for a,b in [(6*k+i,6*k+(i+1)%6)] for t in ([a,b,b+6],[a,b+6,a+6])]
+        self.assertEqual(self.surfaces({"vertices":rings,"triangles":sides}),[])
+
+    def test_tori_are_found_beside_the_cylinders_they_touch(self):
+        plate=cq.Workplane().box(50,50,6)
+        boss=(plate.faces(">Z").workplane().circle(8).extrude(12).edges(cq.selectors.BoxSelector((-9,-9,2.5),(9,9,3.5))).fillet(3)
+              .faces("<Z").workplane().pushPoints([(18,18),(-18,18)]).hole(5))
+        groove=cq.Workplane().circle(10).extrude(20).cut(cq.Solid.makeTorus(10,1.5,cq.Vector(0,0,10)))
+        ground=cq.Solid.makeTorus(10,3).intersect(cq.Solid.makeCylinder(12.4,20,cq.Vector(0,0,-10)))
+        half=cq.Solid.makeTorus(10,3).intersect(cq.Solid.makeBox(40,40,40,cq.Vector(-20,0,-20)))
+        parts={"ring":(cq.Workplane(obj=cq.Solid.makeTorus(10,3)),set(),(10,3)),
+               "half ring":(cq.Workplane(obj=half),set(),(10,3)),
+               "fillet between a boss and its plate":(boss,{2.5,8},(11,3)),
+               "groove":(groove,{10},(10,1.5)),
+               "cylinder ground onto a ring":(cq.Workplane(obj=ground),{12.4},(10,3))}
+        for name,(part,radii,torus) in parts.items():
+            for deflection,angle in ((.5,.8),(.05,.2)):
+                with self.subTest(part=name,deflection=deflection):
+                    # No plane or cylinder gives the coarse half ring's axis away.
+                    if name=="half ring" and deflection>.1:continue
+                    found=self.surfaces(stl_mesh(part.val(),deflection,angle,True))
+                    self.assertEqual({key[1:] for key,_ in found if key[0]=="torus"},{tuple(map(float,torus))})
+                    cylinders={key[1] for key,_ in found if key[0]=="cylinder"}
+                    self.assertTrue(radii<=cylinders,cylinders)
+
+    def test_a_straight_round_edge_square_to_a_bore_is_not_a_torus(self):
+        # Both ends of the edge lie on a torus about the bore's axis.
+        lever=(cq.Workplane().box(30,4,1.5,centered=(False,True,True)).union(cq.Workplane().circle(6).extrude(1.5).translate((0,0,-.75)))
+               .cut(cq.Workplane().circle(3).extrude(4,both=True)).union(cq.Workplane("XZ").center(30,0).circle(.75).extrude(2,both=True)))
+        for deflection,angle in ((.1,.5),(.02,.2)):
+            with self.subTest(deflection=deflection):
+                found={key for key,_ in self.surfaces(stl_mesh(lever.val(),deflection,angle,True))}
+                self.assertNotIn("torus",{key[0] for key in found});self.assertIn(("cylinder",3),found)
+
+    def test_few_uneven_rings_do_not_establish_a_torus(self):
+        # Three rings lie on one torus: a roller of two tapers, unlike an arc
+        # tessellated in two even steps, says nothing for that torus.
+        def turned(profile,count=48):
+            points=[[r*math.cos(2*math.pi*i/count),r*math.sin(2*math.pi*i/count),z] for r,z in profile for i in range(count)]
+            sides=[t for k in range(len(profile)-1) for i in range(count) for a,b in [(count*k+i,count*k+(i+1)%count)] for t in ([a,b,b+count],[a,b+count,a+count])]
+            return {"vertices":points,"triangles":sides}
+        self.assertNotIn("torus",[key[0] for key,_ in self.surfaces(turned([(20,0),(25,5),(20,15)]))])
+        arc=[(16+3*math.cos(a),3*math.sin(a)) for a in (0,math.pi/4,math.pi/2)]
+        self.assertEqual({key for key,_ in self.surfaces(turned(arc),["torus"])},{("torus",16.,3.)})
 
     def test_signed_pitch_flanks_survive_rotated_translated_frames(self):
         angle=.63;rotation=np.array([[1,0,0],[0,math.cos(angle),-math.sin(angle)],[0,math.sin(angle),math.cos(angle)]])
