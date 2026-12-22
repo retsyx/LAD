@@ -28,7 +28,7 @@ import worker
 
 WATSON = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Watson
 DELABELLA = IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
-FIRST = "first native mesh"  # _PreviewNativeMesh: Watson, and Delabella where Watson is slow.
+FIRST = "first native mesh"  # _PreviewNativeMesh: Watson, except where Watson is slow.
 
 
 def spheres_only(faces, deflection):
@@ -39,7 +39,7 @@ def spheres_only(faces, deflection):
     into freed memory when the garbage collector finds the mock.
     """
     return [index for index, face in enumerate(faces)
-            if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_Sphere]
+            if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_Sphere], {}
 
 
 def trimmed_sphere(radius=5):
@@ -229,7 +229,7 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
-    def test_only_large_densely_trimmed_surfaces_of_revolution_and_holed_planes_count_as_slow_for_watson(self):
+    def test_only_large_densely_trimmed_surfaces_of_revolution_and_planes_count_as_slow_for_watson(self):
         def holed(solid, holes, radius, direction):
             for index in range(holes):
                 angle = 2 * math.pi * index / holes
@@ -280,15 +280,13 @@ class PreviewMeshRetryTests(unittest.TestCase):
                                  GeomAbs_SurfaceType.GeomAbs_Plane, GeomAbs_SurfaceType.GeomAbs_BSplineSurface,
                                  GeomAbs_SurfaceType.GeomAbs_SurfaceOfExtrusion},
                          "Every excluded kind of face must be large and densely trimmed.")
-        slow = worker._preview_watson_slow(faces, deflection)
+        slow, slow_planes = worker._preview_watson_slow(faces, deflection)
         planes = [index for index, (kind, count) in enumerate(zip(kinds, nodes))
                   if kind == GeomAbs_SurfaceType.GeomAbs_Plane and count >= 400]
-        holed = [index for index in planes if faces[index].WiresNb() > 1]
-        self.assertEqual((len(planes), len(holed), [index for index in planes if nodes[index] >= 4000 and index in holed]),
-                         (4, 3, [slow[1]]), "The plate's dense faces have a few holes, the panel's many, the outline's none.")
-        self.assertEqual([kinds[index] for index in slow],
-                         [GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Plane])
-        self.assertEqual(sum(nodes[index] >= 4000 for index in planes), 2)
+        self.assertEqual((len(planes), slow_planes), (4, {index: nodes[index] for index in planes if nodes[index] >= 1000}))
+        self.assertEqual(sorted(faces[index].WiresNb() for index in slow_planes), [1, 13, 13, 122],
+                         "The plate's dense faces have a few holes, the panel's many, the outline's none.")
+        self.assertEqual([kinds[index] for index in slow], [GeomAbs_SurfaceType.GeomAbs_Sphere])
         self.assertGreaterEqual(nodes[slow[0]], 400)
         self.assertEqual(sum(kind == GeomAbs_SurfaceType.GeomAbs_Sphere for kind in kinds), 2,
                          "The small trimmed sphere is not Watson-slow.")

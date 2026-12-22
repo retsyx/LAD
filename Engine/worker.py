@@ -43,6 +43,9 @@ MAX_PREVIEW_SHADING_PROJECTIONS = 512
 MAX_PREVIEW_SHADING_NODES = 8_192
 MAX_PREVIEW_SHADING_PASSES = 4
 MAX_PREVIEW_GRID_NODES = 200_000
+MAX_PREVIEW_PLANE_PASSES = 10_000
+MAX_PREVIEW_PLANE_DIVISIONS = 8
+MAX_PREVIEW_CROSSING_PAIRS = 500_000
 # Structured meshes (_preview_grid_meshes) aim at these fractions of the
 # native deflection and interior angle, and keep interpolated normals within
 # this angle of the surface's.
@@ -54,6 +57,11 @@ PREVIEW_GRID_SHADING = math.radians(1.0)
 # Smaller faces mesh as fast with Watson, in parallel.
 PREVIEW_GRID_MIN_BOUNDARY_NODES = 60
 PREVIEW_GRID_MIN_NODES = 1_000
+# Watson's time grows with the square of a plane's trim nodes; planes with at
+# least this many are triangulated in NumPy (_preview_plane_meshes).
+PREVIEW_PLANE_MIN_NODES = 4_000
+# From this many, Watson may not finish if they cross, and Delabella on any.
+PREVIEW_RISKY_PLANE_MIN_NODES = 1_000
 PREVIEW_SHADING_NORMAL_DOT = math.cos(math.radians(1.0))
 # Shading refines faces with more cells one at a time, and the rest together.
 PREVIEW_SHADING_BATCH_CELLS = 2_048
@@ -4475,8 +4483,61 @@ def _preview_native_faces(solids, faces, groups):
     return compound
 
 
+def _preview_surface_kinds(faces):
+    """The GeomAbs_SurfaceType value of each of a meshing model's faces."""
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.IMeshData import IMeshData_Face
+    return np.fromiter(map(int, map(BRepAdaptor_Surface.GetType, map(IMeshData_Face.GetSurface, faces))), dtype=np.int64,
+                       count=len(faces))
+
+
+def _preview_trims_cross(face):
+    """Whether segments between a meshing model's nodes on a plane's edges
+    meet other than in shared nodes, or nearly so."""
+    import numpy as np
+    from OCP.IMeshData import IMeshData_PCurve
+    from OCP.gp import gp_Pnt2d
+    native, trims = face.GetFace(), []
+    for wire in map(face.GetWire, range(face.WiresNb())):
+        for edge in map(wire.GetEdge, range(wire.EdgesNb())):
+            trims += [trim for trim in map(edge.GetPCurve, range(edge.PCurvesNb())) if trim.GetFace().GetFace().IsSame(native)]
+    sizes = list(map(IMeshData_PCurve.ParametersNb, trims))
+    points = map(IMeshData_PCurve.GetPoint, chain.from_iterable(map(repeat, trims, sizes)), chain.from_iterable(map(range, sizes)))
+    uv = np.fromiter(chain.from_iterable(map(gp_Pnt2d.Coord, points)), dtype=float, count=2 * sum(sizes)).reshape(-1, 2)
+    first = np.delete(np.arange(len(uv)), np.cumsum(sizes) - 1)
+    ends = np.stack((uv[first], uv[first + 1]))
+    slack = 1e-12 * np.ptp(uv)
+    low, high = ends.min(axis=0) - slack, ends.max(axis=0) + slack
+    # Pairs of segments that overlap along one axis: the one with fewer pairs.
+    sweeps = []
+    for axis in range(2):
+        order = np.argsort(low[:, axis])
+        counts = np.searchsorted(low[order, axis], high[order, axis], side="right") - np.arange(1, len(order) + 1)
+        sweeps.append((counts.sum(), axis, order, counts))
+    total, axis, order, counts = min(sweeps, key=lambda sweep: sweep[0])
+    if total > MAX_PREVIEW_CROSSING_PAIRS:
+        return True  # The triangulation in NumPy finds out sooner.
+    one = np.repeat(np.arange(len(order)), counts)
+    two = order[one + 1 + np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)]
+    one = order[one]
+    close = (low[one, 1 - axis] <= high[two, 1 - axis]) & (low[two, 1 - axis] <= high[one, 1 - axis])
+    (a, b), (c, d) = ends[:, one[close]], ends[:, two[close]]
+    apart = ~np.any([(p == q).all(axis=1) for p in (a, b) for q in (c, d)], axis=0)
+    a, b, c, d = a[apart], b[apart], c[apart], d[apart]
+
+    def meets(a, b, c, d):
+        """Whether c and d are on different sides of the line ab, or one is on it."""
+        first, second = ((b[:, 0] - a[:, 0]) * (node[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (node[:, 0] - a[:, 0])
+                         for node in (c, d))
+        return (first * second <= 0) | (np.minimum(np.abs(first), np.abs(second)) <= slack * np.ptp(uv))
+    return bool((meets(a, b, c, d) & meets(c, d, a, b)).any())
+
+
 def _preview_watson_slow(faces, deflection):
-    """Indices of the faces of a meshing model that Watson would take long on.
+    """The faces of a meshing model that Watson would or might take long on:
+    a list of curved faces' indices, for Delabella, and the number of trim
+    nodes by index of planes with PREVIEW_RISKY_PLANE_MIN_NODES or more.
 
     Watson triangulates a face's trim nodes alone and then inserts its
     interior nodes one at a time, recovering the trims as it goes. On a large
@@ -4489,22 +4550,21 @@ def _preview_watson_slow(faces, deflection):
     spheres and tori fold more often under Delabella, so a face must span
     600 tolerances in both chart directions within at least 400 trim nodes.
 
-    Planes take no interior nodes and are flat, so any triangulation of
-    their trims shades alike. Watson's time on them grows faster than their
-    trim nodes: about 10 ms for 1000 nodes, 28 ms for 2200 and 270 ms for
-    each of a couch's two panels of 8544 nodes around 101 holes, which
-    Delabella meshed in 20 ms. Delabella's pass follows Watson's, though, and
-    a small annulus took it 13 ms against Watson's 2, so only planes of at
-    least 4000 trim nodes qualify. Only planes with holes are counted: every
-    dense plane of 24 user designs has holes, and counting the trim nodes of
-    every plane cost more than it saved.
+    Planes take no interior nodes, and Watson's time on them grows with the
+    square of their trim nodes: about 28 ms for 2200 nodes, 270 ms for 8500
+    and 30 to 60 s for the 134,000 around 1600 round holes. It may not finish
+    where trims cross, as around 18 holes 0.01 mm from a round rim. Delabella
+    takes 20 ms for 8500 nodes around some holes, but on other layouts, such
+    as concentric rings of 100 holes, it did not finish in minutes.
     """
+    import numpy as np
     from OCP.BRepTools import BRepTools
     from OCP.GeomAbs import GeomAbs_SurfaceType
-    from OCP.IMeshData import IMeshData_Failure, IMeshData_Reused
+    from OCP.IMeshData import IMeshData_Curve, IMeshData_Edge, IMeshData_Failure, IMeshData_Reused, IMeshData_Wire
     from OCP.gp import gp_Pnt
-    kinds = (GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Torus,
-             GeomAbs_SurfaceType.GeomAbs_SurfaceOfRevolution)
+    plane = int(GeomAbs_SurfaceType.GeomAbs_Plane)
+    counted = [plane, *map(int, (GeomAbs_SurfaceType.GeomAbs_Sphere, GeomAbs_SurfaceType.GeomAbs_Torus,
+                                 GeomAbs_SurfaceType.GeomAbs_SurfaceOfRevolution))]
     steps = [step / 20 for step in range(21)]
 
     def extent(surface, lines):
@@ -4512,29 +4572,618 @@ def _preview_watson_slow(faces, deflection):
         return sum(sum(map(gp_Pnt.Distance, points, points[1:]))
                    for points in ([surface.Value(u, v) for u, v in line] for line in lines)) / len(lines)
 
-    slow = []
-    plane = GeomAbs_SurfaceType.GeomAbs_Plane
-    for index, face in enumerate(faces):
-        surface = face.GetSurface()
-        kind = surface.GetType()
-        if ((kind not in kinds and (kind != plane or face.WiresNb() < 2))
-                or face.IsSet(IMeshData_Reused) or face.IsSet(IMeshData_Failure)):
+    slow, planes, kinds = [], {}, _preview_surface_kinds(faces)
+    # Count nodes in one pass over all wires, but not on planes with one wire
+    # of few edges. A design can have thousands of those, and an edge gets
+    # only about 40 nodes a turn.
+    owners, wires = [], []
+    for index in np.flatnonzero(np.isin(kinds, counted)).tolist():
+        face = faces[index]
+        count, first = face.WiresNb(), face.GetWire(0)
+        if count > 1 or kinds[index] != plane or first.EdgesNb() >= 8:
+            owners += [index] * count
+            wires += [first, *map(face.GetWire, range(1, count))]
+    sizes = list(map(IMeshData_Wire.EdgesNb, wires))
+    edges = map(IMeshData_Wire.GetEdge, chain.from_iterable(map(repeat, wires, sizes)), chain.from_iterable(map(range, sizes)))
+    nodes = np.fromiter(map(IMeshData_Curve.ParametersNb, map(IMeshData_Edge.GetCurve, edges)), dtype=np.int64)
+    owners = np.repeat(np.array(owners, dtype=np.int64), np.array(sizes, dtype=np.int64))
+    nodes = np.bincount(owners, nodes - 1, len(faces))
+    for index in np.flatnonzero(nodes >= 400).tolist():
+        face, surface = faces[index], faces[index].GetSurface()
+        if face.IsSet(IMeshData_Reused) or face.IsSet(IMeshData_Failure):
             continue
-        wires = list(map(face.GetWire, range(face.WiresNb())))
-        nodes = sum(wire.GetEdge(edge).GetCurve().ParametersNb() - 1
-                    for wire in wires for edge in range(wire.EdgesNb()))
-        if kind == plane:
-            if nodes >= 4000:
-                slow.append(index)
-            continue
-        if nodes < 400:
+        if kinds[index] == plane:
+            if nodes[index] >= PREVIEW_RISKY_PLANE_MIN_NODES:
+                planes[index] = nodes[index]
             continue
         u0, u1, v0, v1 = BRepTools.UVBounds_s(face.GetFace())
         if min(extent(surface, [[(u0 + (u1 - u0) * step, v) for step in steps] for v in (v0, (v0 + v1) / 2, v1)]),
                extent(surface, [[(u, v0 + (v1 - v0) * step) for step in steps] for u in (u0, (u0 + u1) / 2, u1)])
                ) >= 600 * deflection:
             slow.append(index)
-    return slow
+    return slow, planes
+
+
+class _PreviewPlaneBoundary:
+    """A plane's trims in a meshing model: `uv` and `xyz` hold its nodes, the
+    latter in the face's own coordinates, `segments` their consecutive pairs,
+    with the face on the left, and `polygons` each wire edge's (model edge,
+    index of its pcurve on the edge, node indices, pcurve parameters).
+
+    Raises ValueError unless every wire is a closed chain of edges.
+    """
+    __slots__ = ("uv", "xyz", "segments", "polygons", "placement")
+
+    def __init__(self, face):
+        import numpy as np
+        from OCP.TopAbs import TopAbs_Orientation
+        from OCP.Precision import Precision
+        from OCP.gp import gp_Pnt, gp_Pnt2d
+        native = face.GetFace()
+        self.placement = native.Location().Transformation()
+        inverse = None if native.Location().IsIdentity() else self.placement.Inverted()
+        every_uv, every_xyz, every_node, self.polygons, first = [], [], [], [], 0
+        for wire in map(face.GetWire, range(face.WiresNb())):
+            start, previous = first, len(every_uv)
+            for position in range(wire.EdgesNb()):
+                edge, orientation = wire.GetEdge(position), wire.GetEdgeOrientation(position)
+                found = [index for index, pcurve in enumerate(map(edge.GetPCurve, range(edge.PCurvesNb())))
+                         if pcurve.GetOrientation() == orientation and pcurve.GetFace().GetFace().IsSame(native)]
+                curve, count = edge.GetCurve(), edge.GetCurve().ParametersNb()
+                if edge.GetDegenerated() or len(found) != 1 or count < 2:
+                    raise ValueError("a plane's edge has no single trim curve")
+                pcurve = edge.GetPCurve(found[0])
+                if pcurve.ParametersNb() != count:
+                    raise ValueError("a plane's edge and trim curve differ")
+                points = map(curve.GetPoint, range(count))
+                if inverse is not None:
+                    points = map(gp_Pnt.Transformed, points, repeat(inverse))
+                xyz = np.fromiter(chain.from_iterable(map(gp_Pnt.Coord, points)), dtype=float,
+                                  count=3 * count).reshape(-1, 3)
+                uv = np.fromiter(chain.from_iterable(map(gp_Pnt2d.Coord, map(pcurve.GetPoint, range(count)))),
+                                 dtype=float, count=2 * count).reshape(-1, 2)
+                parameters = np.fromiter(map(pcurve.GetParameter, range(count)), dtype=float, count=count)
+                nodes = first + np.arange(count)
+                forward = slice(None, None, -1 if orientation == TopAbs_Orientation.TopAbs_REVERSED else 1)
+                every_uv.append(uv[forward])
+                every_xyz.append(xyz[forward])
+                every_node.append(nodes)
+                self.polygons.append((edge, found[0], nodes[forward], parameters))
+                # The next edge's first node repeats this edge's last.
+                first += count - 1
+            if first == start:
+                raise ValueError("a plane has an empty wire")
+            every_node[-1][-1] = start  # In the last edge's polygon too, a view of the same nodes.
+            for values in (every_uv, every_xyz):
+                loop = values[previous:]
+                if any(np.abs(last[-1] - following[0]).max() > Precision.Confusion_s()
+                       for last, following in zip(loop, loop[1:] + loop[:1])):
+                    raise ValueError("a plane's wire is not closed")
+        self.uv = np.concatenate([values[:-1] for values in every_uv])
+        self.xyz = np.concatenate([values[:-1] for values in every_xyz])
+        self.segments = np.concatenate([np.stack((nodes[:-1], nodes[1:]), axis=1) for nodes in every_node])
+        # Wires that touch share the node there. The squares that decide what
+        # is one point are offset, as models have many round coordinates.
+        near = np.floor(self.xyz / Precision.Confusion_s() + .3717)
+        order = np.lexsort(near.T)
+        new = np.concatenate(([True], (near[order[1:]] != near[order[:-1]]).any(axis=1)))
+        if not new.all():
+            names = np.empty(first, dtype=np.int64)
+            names[order] = order[np.maximum.accumulate(np.where(new, np.arange(first), 0))]
+            kept, names = np.unique(names, return_inverse=True)
+            self.uv, self.xyz, self.segments = self.uv[kept], self.xyz[kept], names[self.segments]
+            self.polygons = [(edge, pcurve, names[nodes], parameters)
+                             for edge, pcurve, nodes, parameters in self.polygons]
+
+    def divide(self, meetings):
+        """Add nodes to the model's edges where segments meet although the
+        edges do not: chords of edges that nearly touch cross. `meetings` has
+        two segments' nodes in each row; each segment's edge gets a node
+        opposite each end of the other segment. Returns whether any was added.
+        """
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        from OCP.BRepMesh import BRepMesh_EdgeDiscret
+        from OCP.Precision import Precision
+        from OCP.gp import gp_Pnt, gp_Vec
+        places, opposite, divided = {}, {}, False
+        for number, (_, _, nodes, _) in enumerate(self.polygons):
+            for position, (a, b) in enumerate(zip(nodes[:-1].tolist(), nodes[1:].tolist())):
+                places[a, b] = places[b, a] = number, position
+        for a, b, c, d in meetings:
+            for ends, others in (((a, b), (c, d)), ((c, d), (a, b))):
+                if ends in places:  # Else a node on the other segment.
+                    number, position = places[ends]
+                    opposite.setdefault(number, {}).setdefault(position, set()).update(others)
+        for number, positions in opposite.items():
+            edge = self.polygons[number][0]
+            curve, exact, added = edge.GetCurve(), BRepAdaptor_Curve(edge.GetEdge()), False
+            known = [(gp_Pnt(*curve.GetPoint(index).Coord()), curve.GetParameter(index))
+                     for index in range(curve.ParametersNb())]
+            nodes = known[:1]
+            for position, (last, end) in enumerate(zip(known, known[1:])):
+                chord, between = gp_Vec(last[0], end[0]), []
+                for node in positions.get(position, ()):
+                    target = gp_Pnt(*self.xyz[node].tolist()).Transformed(self.placement)
+                    share = gp_Vec(last[0], target).Dot(chord) / chord.SquareMagnitude()
+                    parameter, point, tangent = last[1] + share * (end[1] - last[1]), gp_Pnt(), gp_Vec()
+                    for _ in range(4):  # Newton's method, from close by.
+                        parameter = min(max(parameter, last[1]), end[1])
+                        exact.D1(parameter, point, tangent)
+                        parameter += gp_Vec(point, target).Dot(tangent) / max(tangent.SquareMagnitude(), 1e-300)
+                    if last[1] < parameter < end[1]:
+                        between.append((exact.Value(parameter), parameter))
+                for node in sorted(between, key=lambda node: node[1]):
+                    if min(node[0].Distance(nodes[-1][0]), node[0].Distance(end[0])) > Precision.Confusion_s():
+                        nodes.append(node)
+                        added = True
+                nodes.append(end)
+            if added:
+                edge.Clear(True)  # But for its ends.
+                for index, (point, parameter) in enumerate(nodes[1:-1], 1):
+                    curve.InsertPoint(index, point, parameter)
+                BRepMesh_EdgeDiscret.Tessellate2d_s(edge, False)
+                divided = True
+        return divided
+
+
+def _preview_exact_cross(ax, ay, bx, by):
+    """ax * by - ay * bx with its exact sign, for integers up to 2^51 as floats."""
+    import numpy as np
+
+    def rounding(a, b, product):
+        """What rounding took from a * b (Dekker's product), an integer too."""
+        (a_high, a_low), (b_high, b_low) = _preview_split(a), _preview_split(b)
+        return a_low * b_low - (((product - a_high * b_high) - a_low * b_high) - a_high * b_low)
+    first, second = ax * by, ay * bx
+    cross = first - second
+    close = np.flatnonzero(np.abs(cross) < 4e-16 * (np.abs(first) + np.abs(second)))
+    if len(close):  # There the products' difference is exact.
+        cross[close] += (rounding(ax[close], by[close], first[close])
+                         - rounding(ay[close], bx[close], second[close]))
+    return cross
+
+
+class _PreviewPlaneMesh:
+    """A constrained Delaunay triangulation of a plane's trims, without added
+    nodes, in time that grows about linearly with their number on any layout.
+
+    The nodes go into a square around them in batches that double in size,
+    every triangle taking one node at a time, and edges flip until each
+    triangle's circle is empty (Lawson's algorithm), both as array passes. A
+    batch takes nodes evenly along the wires, so that no layout, however
+    regular, is entered in a bad order. A long segment is recovered while the
+    nodes are still few: nodes join in stages by the length of their longer
+    segment, up to STAGE_RATIO times the shortest's in a stage, and each stage
+    ends by recovering the segments among its nodes.
+
+    Coordinates are rounded to integers of 2^-50 of the plane's extent, about
+    as finely as UV nodes are, so that orientation tests can be exact.
+    Triangles therefore never fold or overlap, and `triangles` checks the
+    result against the segments. `meetings` lists segments that meet other
+    than in shared nodes, as (a, b, c, d) for segments ab and cd, or c twice
+    for a node c on ab; `parts` maps ac and cb to ab. Nodes on one circle, as
+    around every hole, leave ties; an edge flips only where it is better
+    beyond rounding, so flipping always ends.
+
+    Triangle t has the half-edges 3t to 3t + 2, counterclockwise: `origin`
+    holds each one's first node, `twin` the half-edge on its other side, the
+    last being beyond the square, and `fixed` whether it may not flip.
+    `moved` and `claims` are scratch space for half-edges and triangles.
+    """
+    __slots__ = ("uv", "segments", "x", "y", "origin", "twin", "fixed", "count", "following", "preceding", "moved",
+                 "claims", "meetings", "parts")
+    STAGE_RATIO = 128
+
+    def __init__(self, uv, segments):
+        import numpy as np
+        self.uv, self.segments, self.meetings, self.parts, size = uv, segments, [], {}, len(uv)
+        low = uv.min(axis=0)
+        grid = np.rint((uv - low) * (2.0 ** 50 / (uv.max(axis=0) - low).max()))
+        near, far = -2.0 ** 49, 2.0 ** 50 + 2.0 ** 49
+        self.x, self.y = np.concatenate((grid, [(near, near), (far, near), (far, far), (near, far)])).T.copy()
+        beyond = 3 * (2 * size + 2)
+        self.origin = np.zeros(beyond + 1, dtype=np.int64)
+        self.twin = np.full(beyond + 1, beyond)
+        self.fixed = np.zeros(beyond + 1, dtype=bool)
+        self.origin[:6] = size, size + 1, size + 2, size, size + 2, size + 3
+        self.twin[[2, 3]] = 3, 2
+        self.fixed[[0, 1, 4, 5, beyond]] = True
+        self.count = 2
+        # Each half-edge's distance to the next and previous of its triangle.
+        self.following = np.tile([1, 1, -2], 2 * size + 3)[:beyond + 1]
+        self.preceding = np.tile([2, -1, -1], 2 * size + 3)[:beyond + 1]
+        self.moved, self.claims = np.empty(beyond + 1, dtype=np.int64), np.empty(2 * size + 2, dtype=np.int64)
+
+    def side(self, a, b, c):
+        """Twice the area of each triangle a, b, c, with its exact sign;
+        positive counterclockwise."""
+        x, y = self.x, self.y
+        ax, ay = x[a], y[a]
+        return _preview_exact_cross(x[b] - ax, y[b] - ay, x[c] - ax, y[c] - ay)
+
+    def triangles(self):
+        """The triangles, counterclockwise in UV, or None if there are
+        `meetings`. Raises ValueError if the segments do not bound a face."""
+        import numpy as np
+        segments, size = self.segments, len(self.uv)
+        lengths = np.hypot(*(self.uv[segments[:, 1]] - self.uv[segments[:, 0]]).T)
+        reach = np.zeros(size)
+        np.maximum.at(reach, segments.ravel(), np.repeat(lengths, 2))
+        order = np.argsort(-reach, kind="stable")
+        # Multiples of the golden ratio, modulo one, space any first few nodes
+        # evenly along the wires.
+        spread = np.arange(size, dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        inserted, waiting, first = np.empty(0, dtype=np.int64), np.ones(len(segments), dtype=bool), 0
+        while first < size:
+            limit = reach[order[first]] / self.STAGE_RATIO
+            last = first + int(np.count_nonzero(reach[order[first:]] >= limit))
+            stage, begin, end = order[first:last], 0, 32
+            stage = stage[np.argsort(spread[stage])]
+            while begin < len(stage):
+                self.insert(stage[begin:end], inserted)
+                inserted = np.sort(np.concatenate((inserted, stage[begin:end])))
+                begin, end = end, 2 * end
+            ready = waiting & (reach[segments] >= limit).all(axis=1)
+            self.recover(segments[ready])
+            waiting[ready] = False
+            first = last
+        return None if self.meetings else self.inside()
+
+    def insert(self, nodes, inserted):
+        """Add `nodes` to the triangulation, which holds the sorted nodes `inserted`."""
+        import numpy as np
+        origin, twin, fixed, moved, claims = self.origin, self.twin, self.fixed, self.moved, self.claims
+        where = np.zeros(len(nodes), dtype=np.int64)
+        if len(inserted):
+            # Walk to each node from the nearest of three inserted ones: those
+            # before and after it along the wires, and one in its square of a
+            # grid with about as many squares as inserted nodes.
+            across, above = math.isqrt(len(inserted)) + 1, np.searchsorted(inserted, nodes)
+            squares = [((self.x[some] * (across / 2.0 ** 50)).astype(np.int64) * (across + 1)
+                        + (self.y[some] * (across / 2.0 ** 50)).astype(np.int64)) for some in (inserted, nodes)]
+            known = np.full((across + 1) ** 2, inserted[0])
+            known[squares[0]] = inserted
+            near = np.stack((known[squares[1]], inserted[np.maximum(above - 1, 0)],
+                             inserted[np.minimum(above, len(inserted) - 1)]))
+            nearest = (np.abs(self.x[near] - self.x[nodes]) + np.abs(self.y[near] - self.y[nodes])).argmin(axis=0)
+            corner = np.empty(len(self.x), dtype=np.int64)
+            corner[origin[:3 * self.count]] = np.arange(3 * self.count)
+            where = corner[near[nearest, np.arange(len(nodes))]] // 3
+        while len(nodes):
+            self.locate(nodes, where)
+            # The first node in each triangle divides it.
+            rank = np.arange(len(nodes))
+            claims[where[::-1]] = rank[::-1]
+            chosen = claims[where] == rank
+            node, start = nodes[chosen], 3 * where[chosen]
+            a, b, c = origin[start], origin[start + 1], origin[start + 2]
+            on = np.stack((self.side(a, b, node), self.side(b, c, node), self.side(c, a, node))) == 0
+            crossing = np.flatnonzero(on.any(axis=0))
+            if len(crossing):
+                # A node on an edge also needs the triangle across, where
+                # earlier nodes go first; the others wait.
+                edges = start[crossing] + on[:, crossing].argmax(axis=0)
+                if (on.sum(axis=0) > 1).any():
+                    raise ValueError("a plane has two trim nodes in one place")
+                across, rank = twin[edges] // 3, np.arange(len(node), 0, -1)
+                claims[across] = 0
+                claims[start // 3] = rank
+                np.maximum.at(claims, across, rank[crossing])
+                kept = claims[start // 3] == rank
+                kept[crossing] &= claims[across] == rank[crossing]
+                chosen[np.flatnonzero(chosen)[~kept]] = False
+                node, start, a, b, c, on = node[kept], start[kept], a[kept], b[kept], c[kept], on[:, kept]
+            second = 3 * (self.count + np.arange(len(node)))
+            third = second + 3 * len(node)
+            self.count += 2 * len(node)
+            outer = [twin[start], twin[start + 1], twin[start + 2]]
+            for edges in outer:
+                moved[edges] = edges
+            moved[start + 1], moved[start + 2] = second, third
+            for edges, other in ((second, moved[outer[1]]), (third, moved[outer[2]])):
+                twin[edges], twin[other] = other, edges
+            origin[start + 2] = node
+            origin[second], origin[second + 1], origin[second + 2] = b, c, node
+            origin[third], origin[third + 1], origin[third + 2] = c, a, node
+            fixed[second], fixed[third] = fixed[start + 1], fixed[start + 2]
+            fixed[start + 1] = fixed[start + 2] = False
+            for edges, other in ((start + 1, second + 2), (second + 1, third + 2), (third + 1, start + 2)):
+                twin[edges], twin[other] = other, edges
+            changed = np.stack((start, second, third))
+            flat = changed[on]
+            for edge in flat[fixed[flat]].tolist():
+                a, b, node = origin[edge:edge + 3].tolist()
+                self.meet(a, b, node)
+                for half in (edge + 1, edge + 2):
+                    fixed[half] = fixed[twin[half]] = True
+            self.improve(np.concatenate((changed.ravel(), self.flip(flat))) if len(flat) else changed.ravel())
+            nodes, where = nodes[~chosen], where[~chosen]
+
+    def meet(self, a, b, c, d=None):
+        """Note that the segment along ab meets the one along cd, or node c."""
+        whole = self.parts.get((a, b), (a, b))
+        if d is None:
+            self.meetings.append((*whole, c, c))
+            self.parts.update(dict.fromkeys(((a, c), (c, a), (b, c), (c, b)), whole))
+        else:
+            self.meetings.append((*whole, *self.parts.get((c, d), (c, d))))
+
+    def locate(self, nodes, where):
+        """Walk from each node's triangle in `where` to one holding it."""
+        import numpy as np
+        x, y, origin = self.x, self.y, self.origin
+        active = np.arange(len(nodes))
+        for turn in range(MAX_PREVIEW_PLANE_PASSES):
+            start, node = 3 * where[active], nodes[active]
+            px, py = x[node], y[node]
+            (ax, bx, cx), (ay, by, cy) = [[values[origin[start + corner]] - at for corner in range(3)]
+                                          for values, at in ((x, px), (y, py))]
+            outside = np.stack((_preview_exact_cross(ax, ay, bx, by), _preview_exact_cross(bx, by, cx, cy),
+                                _preview_exact_cross(cx, cy, ax, ay))) < 0
+            leaving = np.flatnonzero(outside.any(axis=0))
+            active = active[leaving]
+            if not len(active):
+                return
+            # Preferring another side on each step keeps a walk from circling.
+            sides = np.arange(turn, turn + 3) % 3
+            sides = sides[outside[sides[:, None], leaving].argmax(axis=0)]
+            where[active] = self.twin[start[leaving] + sides] // 3
+        raise ValueError("a plane's trim node could not be located")
+
+    def flip(self, edges):
+        """Turn edges, no two in one triangle, to their quadrilaterals' other
+        diagonals. Returns the quadrilaterals' sides."""
+        import numpy as np
+        origin, twin, fixed, moved = self.origin, self.twin, self.fixed, self.moved
+        other = twin[edges]
+        after, beyond = edges + self.following[edges], other + self.following[other]
+        apex, opposite = origin[edges + self.preceding[edges]], origin[other + self.preceding[other]]
+        first, second = twin[after], twin[beyond]
+        moved[first], moved[second] = first, second
+        moved[after], moved[beyond] = other, edges
+        first, second = moved[first], moved[second]
+        origin[after], origin[beyond] = opposite, apex
+        for side, across in ((other, first), (edges, second), (after, beyond)):
+            twin[side], twin[across] = across, side
+        fixed[other], fixed[edges] = fixed[after], fixed[beyond]
+        fixed[after] = fixed[beyond] = False
+        return np.concatenate((edges, other, edges + self.preceding[edges], other + self.preceding[other]))
+
+    def improve(self, edges):
+        """Flip `edges`, and those around each flip, until none has the node
+        across it inside its triangle's circle."""
+        import numpy as np
+        x, y, origin, twin, claims = self.x, self.y, self.origin, self.twin, self.claims
+        for _ in range(MAX_PREVIEW_PLANE_PASSES):
+            edges = edges[~self.fixed[edges]]
+            if not len(edges):
+                return
+            other = twin[edges]
+            corners = (origin[edges], origin[other], origin[edges + self.preceding[edges]])
+            opposite = origin[other + self.preceding[other]]
+            px, py = x[opposite], y[opposite]
+            (ax, bx, cx), (ay, by, cy) = [[values[corner] - at for corner in corners] for values, at in ((x, px), (y, py))]
+            better = 0.0
+            for ux, uy, vx, vy, wx, wy in ((ax, ay, bx, by, cx, cy), (bx, by, cx, cy, ax, ay), (cx, cy, ax, ay, bx, by)):
+                lift, first, second = ux * ux + uy * uy, vx * wy, wx * vy
+                # The determinant's rounding error is below this fraction of
+                # its products (Shewchuk's bound for exact differences).
+                better = better + lift * (first - second - 1.2e-15 * (np.abs(first) + np.abs(second)))
+            better = better > 0
+            edges, other = edges[better], other[better]
+            # The last edge claiming both its triangles flips; the rest wait.
+            rank = np.arange(len(edges))
+            pairs = np.stack((edges, other), axis=1) // 3
+            claims[pairs.ravel()] = np.repeat(rank, 2)
+            chosen = (claims[pairs] == rank[:, None]).all(axis=1)
+            waiting = edges[~chosen]
+            self.moved[waiting] = waiting
+            sides = self.flip(edges[chosen])
+            edges = np.concatenate((self.moved[waiting], sides))
+        raise ValueError("a plane's triangulation could not be improved")
+
+    def recover(self, segments):
+        """Fix the edges along `segments`, whose nodes are all inserted.
+
+        A missing segment's crossed triangles leave a polygon on each side of
+        it. Every node of a polygon's chain sees the segment along an edge
+        that crossed it, and those edges do not cross each other, so any three
+        consecutive nodes that turn toward the segment can be cut off.
+        """
+        import numpy as np
+        size, half = len(self.x), np.arange(3 * self.count)
+        origin = self.origin[half]
+        codes = origin * size + self.origin[half + self.following[half]]
+        order, wanted = np.argsort(codes), segments[:, 0] * size + segments[:, 1]
+        found = order[np.minimum(np.searchsorted(codes, wanted, sorter=order), len(order) - 1)]
+        present = codes[found] == wanted
+        self.fixed[found[present]] = self.fixed[self.twin[found[present]]] = True
+        if present.all():
+            return
+        corners = np.empty(size, dtype=np.int64)
+        corners[origin] = half
+        # Python's integers keep the tests below exact.
+        x, y, origin, twin, fixed, corner = map(memoryview, (self.x.astype(np.int64), self.y.astype(np.int64),
+                                                             self.origin, self.twin, self.fixed, corners))
+        following, preceding = (1, 1, -2), (2, -1, -1)
+
+        def side(a, b, c):
+            ax, ay = x[a], y[a]
+            return (x[b] - ax) * (y[c] - ay) - (y[b] - ay) * (x[c] - ax)
+        changed, missing = [], segments[~present].tolist()
+        while missing:
+            a, b = missing.pop()
+            edge = first = corner[a]
+            while True:
+                right, left = origin[edge + following[edge % 3]], origin[edge + preceding[edge % 3]]
+                turn = side(a, b, right)
+                ahead = turn == 0 and (x[right] - x[a]) * (x[b] - x[a]) + (y[right] - y[a]) * (y[b] - y[a]) > 0
+                if ahead or turn < 0 < side(a, b, left):
+                    break
+                edge = twin[edge + preceding[edge % 3]]
+                if edge == first:
+                    raise ValueError("a plane's trim could not be recovered")
+            if right == b:  # Recovering another segment made this one.
+                fixed[edge] = fixed[twin[edge]] = True
+                continue
+            if ahead:
+                self.meet(a, b, right)
+                fixed[edge] = fixed[twin[edge]] = True
+                missing.append((right, b))
+                continue
+            # The chains right and left of the segment, from a to b, and the
+            # half-edges along them, on the crossed triangles.
+            free, rights, lefts, meets = [edge // 3], [right], [left], False
+            along_rights, along_lefts = [edge], [edge + preceding[edge % 3]]
+            edge += following[edge % 3]
+            while True:
+                if fixed[edge]:
+                    self.meet(a, b, origin[edge], origin[twin[edge]])
+                    meets = True
+                edge = twin[edge]
+                free.append(edge // 3)
+                after, before = edge + following[edge % 3], edge + preceding[edge % 3]
+                node = origin[before]
+                turn = 0 if node == b else side(a, b, node)
+                if turn >= 0:
+                    along_lefts.append(before)
+                if turn <= 0:
+                    along_rights.append(after)
+                if node == b:
+                    break
+                if turn == 0:
+                    self.meet(a, b, node)
+                    missing += (a, node), (node, b)
+                    meets = True
+                    break
+                (lefts if turn > 0 else rights).append(node)
+                edge = after if turn > 0 else before
+            if meets:
+                continue
+            # New triangles' nodes with the links of their first two sides: a
+            # half-edge the side replaces, or ~n for the third side of the
+            # nth new triangle.
+            built, bases = [], []
+            for end, nodes, links in ((b, lefts[::-1] + [a], along_lefts[::-1]), (a, rights + [b], along_rights)):
+                stack, open_links = [end], []
+                for node, link in zip(nodes, links):
+                    while len(stack) > 1 and side(stack[-2], stack[-1], node) > 0:
+                        middle = stack.pop()
+                        built.append(((stack[-1], middle, node), (open_links.pop(), link)))
+                        link = ~(len(built) - 1)
+                    stack.append(node)
+                    open_links.append(link)
+                bases += open_links
+            if len(bases) != 2 or len(built) != len(free):
+                raise ValueError("a plane's trim could not be recovered")
+            # Both sides of an edge can lie along the chains, so every side is
+            # replaced before any is joined.
+            outside = {half: (twin[half], fixed[half]) for half in along_lefts + along_rights}
+            replaced, joined = {}, [tuple(3 * free[~link] + 2 for link in bases)]
+            for triangle, (nodes, links) in zip(free, built):
+                for half, node in enumerate(nodes, 3 * triangle):
+                    origin[half], fixed[half], corner[node] = node, False, half
+                    changed.append(half)
+                for half, link in enumerate(links, 3 * triangle):
+                    if link < 0:
+                        joined.append((half, 3 * free[~link] + 2))
+                    else:
+                        replaced[link] = half
+            for link, half in replaced.items():
+                across, fixed[half] = outside[link]
+                joined.append((half, replaced.get(across, across)))
+            for half, across in joined:
+                twin[half], twin[across] = across, half
+            fixed[joined[0][0]] = fixed[joined[0][1]] = True
+        self.improve(np.array(changed, dtype=np.int64))
+
+    def inside(self):
+        """The triangles left of every segment, or None if rounding puts a
+        node onto a segment. Raises ValueError unless they have exactly the
+        segments as their boundary."""
+        import numpy as np
+        size, segments = len(self.uv), self.segments
+        after, before = np.full(size, -1), np.full(size, -1)
+        after[segments[:, 0]], before[segments[:, 1]] = segments[:, 1], segments[:, 0]
+        cells = self.origin[:3 * self.count].reshape(-1, 3)
+        inner = np.flatnonzero((cells < size).all(axis=1))
+        cells = cells[inner]
+        # A triangle lies on the face if it does so at one of its nodes: from
+        # there, its next node is the segment's, or between the segment to
+        # that node and the one from it. Wires do not touch at that node.
+        single = np.bincount(segments[:, 0], minlength=size) == 1
+        rows, corner = np.arange(len(cells)), single[cells].argmax(axis=1)
+        node, following = cells[rows, corner], cells[rows, (corner + 1) % 3]
+        ahead, behind = after[node], before[node]
+        left, right = self.side(node, ahead, following) > 0, self.side(node, behind, following) < 0
+        held = np.where(self.side(behind, node, ahead) > 0, left & right, left | right)
+        inner = inner[(held | (following == ahead)) & (following != behind)]
+        kept = np.zeros(len(self.twin) // 3 + 1, dtype=bool)
+        kept[inner] = True
+        half = (3 * inner[:, None] + np.arange(3)).ravel()
+        border = self.fixed[half]
+        triangles = self.origin[half].reshape(-1, 3)
+        corners = self.uv[triangles]
+        sides = np.roll(corners, -1, axis=1) - corners
+        flat = np.flatnonzero(sides[:, 0, 0] * sides[:, 1, 1] - sides[:, 0, 1] * sides[:, 1, 0] <= 0)
+        longest = half[3 * flat + (sides[flat] ** 2).sum(axis=2).argmax(axis=1)]
+        if ((kept[self.twin[half] // 3] == border).any() or np.count_nonzero(border) != len(segments)
+                or not self.fixed[longest].all()):
+            raise ValueError("a plane's trims do not bound it")
+        for edge in longest.tolist():
+            self.meet(*self.origin[[edge, self.twin[edge], edge + self.preceding[edge]]].tolist())
+        return None if len(flat) else triangles
+
+
+def _preview_plane_meshes(faces, planes):
+    """Store triangulations (`_PreviewPlaneMesh`) on the `planes` of a meshing
+    model's faces, and return the indices of those that have one.
+
+    Where edges nearly touch, their chords can cross. BRepMesh's healing
+    leaves shallow crossings, on which Watson may not finish, so those edges
+    get more nodes (`_PreviewPlaneBoundary.divide`), for every face they
+    bound. A plane whose trims still cross is marked as failed. Watson meshes
+    planes without a triangulation for other reasons, such as open wires.
+    The two sides of a plate usually have the same trims in UV, and then share
+    a triangulation.
+    """
+    import numpy as np
+    from OCP.IMeshData import IMeshData_Failure
+    meshes, known = {}, {}
+    for divisions in range(MAX_PREVIEW_PLANE_DIVISIONS + 1):
+        crossing, divided = [], False
+        for index in planes:
+            try:
+                boundary = _PreviewPlaneBoundary(faces[index])
+                if index in meshes and len(boundary.segments) == len(meshes[index][0].segments):
+                    continue  # None of its edges was divided.
+                meshes.pop(index, None)
+                order, rank = np.lexsort(boundary.uv.T), np.empty(len(boundary.uv), dtype=np.int64)
+                rank[order] = np.arange(len(order))
+                segments = rank[boundary.segments]
+                key = boundary.uv[order].tobytes(), segments[np.argsort(segments[:, 0], kind="stable")].tobytes()
+                if key not in known:
+                    mesh = _PreviewPlaneMesh(boundary.uv, boundary.segments)
+                    triangles = mesh.triangles()
+                    if triangles is None:
+                        crossing.append(index)
+                        if divisions < MAX_PREVIEW_PLANE_DIVISIONS:
+                            divided |= boundary.divide(mesh.meetings)
+                        continue
+                    known[key] = rank[triangles]
+                meshes[index] = boundary, (boundary.uv, boundary.xyz, order[known[key]])
+            except Exception:
+                continue
+        if not divided:
+            break
+    for index in crossing:
+        faces[index].SetStatus(IMeshData_Failure)
+    if meshes:
+        try:
+            _preview_grid_attach(faces, meshes)
+        except Exception:
+            return []  # Watson remeshes every face, replacing any mesh stored.
+    return list(meshes)
 
 
 def _preview_spline_basis(knots, degree, parameters, order, compact=False):
@@ -5477,14 +6126,14 @@ def _preview_grid_meshes(faces, angle):
     mesh, or whose mesh cannot be stored, is left to Watson.
     """
     from collections import Counter
+    import numpy as np
     from OCP.GeomAbs import GeomAbs_SurfaceType
     from OCP.IMeshData import IMeshData_Failure, IMeshData_Reused
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopTools import TopTools_IndexedMapOfShape
     splines, natives, identity = [], TopTools_IndexedMapOfShape(), TopLoc_Location()
-    for index, face in enumerate(faces):
-        if face.GetSurface().GetType() == GeomAbs_SurfaceType.GeomAbs_BSplineSurface:
-            splines.append((index, natives.Add(face.GetFace().Located(identity))))
+    for index in np.flatnonzero(_preview_surface_kinds(faces) == int(GeomAbs_SurfaceType.GeomAbs_BSplineSurface)).tolist():
+        splines.append((index, natives.Add(faces[index].GetFace().Located(identity))))
     shared = Counter(key for _, key in splines)
     candidates = []
     for index, key in splines:
@@ -5576,6 +6225,7 @@ def _preview_grid_attach(faces, meshes):
     from OCP.Poly import Poly_PolygonOnTriangulation, Poly_Triangulation
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Iterator, TopoDS_Shape
+    from OCP.TopTools import TopTools_IndexedMapOfShape
     builder, compound = BRep_Builder(), TopoDS_Compound()
     builder.MakeCompound(compound)
     for _ in meshes:
@@ -5606,19 +6256,17 @@ def _preview_grid_attach(faces, meshes):
             raise ValueError("unexpected triangulation order")
         face = faces[index].GetFace()
         builder.UpdateFace(face, poly)
-        location, deflection, polygons = face.Location(), poly.Deflection(), []
+        location, deflection, natives, polygons = face.Location(), poly.Deflection(), TopTools_IndexedMapOfShape(), []
         for edge, pcurve, indices, parameters in boundary.polygons:
             polygon = Poly_PolygonOnTriangulation(len(indices), True)
             deque(map(polygon.SetNode, range(1, len(indices) + 1), (indices + 1).tolist()), maxlen=0)
             deque(map(polygon.SetParameter, range(1, len(indices) + 1), parameters.tolist()), maxlen=0)
             polygon.Deflection(deflection)
             native = edge.GetEdge()
-            for known, items in polygons:
-                if known.IsSame(native):
-                    items.append((pcurve, polygon))
-                    break
-            else:
-                polygons.append((native, [(pcurve, polygon)]))
+            number = natives.Add(native)
+            if number > len(polygons):
+                polygons.append((native, []))
+            polygons[number - 1][1].append((pcurve, polygon))
         for native, items in polygons:
             items.sort(key=lambda item: item[0])
             builder.UpdateEdge(native, *[polygon for _, polygon in items], poly, location)
@@ -5626,12 +6274,16 @@ def _preview_grid_attach(faces, meshes):
 
 class _PreviewNativeMesh:
     """BRepMesh_IncrementalMesh with Watson, except that Delabella meshes the
-    faces Watson would take long on (_preview_watson_slow), and structured
-    grids the spline faces they suit (_preview_grid_meshes).
+    curved faces Watson would take long on (_preview_watson_slow), NumPy the
+    planes (_preview_plane_meshes), and structured grids the spline faces they
+    suit (_preview_grid_meshes).
 
-    One native model serves all three, so every edge keeps one
-    discretization and every other face its Watson mesh. `delabella` and
-    `structured` list the faces Delabella and the grids meshed.
+    One native model serves them all, so every edge keeps one discretization
+    and every other face its Watson mesh. `delabella` and `structured` list
+    the faces Delabella and the grids meshed, and `planes` the planes with
+    many trim nodes, whichever meshed them. A `retry` meshes every face with
+    the triangulator of its parameters, as BRepMesh_IncrementalMesh does,
+    except the planes that triangulator would or might take long on.
     """
 
     def __del__(self):
@@ -5640,12 +6292,12 @@ class _PreviewNativeMesh:
         # so the faces go here, while the model is still alive.
         self._faces = []
 
-    def __init__(self, target, parameters):
+    def __init__(self, target, parameters, retry=False):
         from OCP.BRepMesh import (BRepMesh_DelabellaMeshAlgoFactory, BRepMesh_EdgeDiscret, BRepMesh_FaceDiscret,
                                   BRepMesh_MeshAlgoFactory, BRepMesh_ModelBuilder, BRepMesh_ModelHealer,
                                   BRepMesh_ModelPostProcessor, BRepMesh_ModelPreProcessor)
         from OCP.IMeshData import IMeshData_Reused
-        from OCP.IMeshTools import IMeshTools_Context, IMeshTools_Parameters
+        from OCP.IMeshTools import IMeshTools_Context, IMeshTools_MeshAlgoType, IMeshTools_Parameters
         from OCP.Message import Message_ProgressRange
         from OCP.Precision import Precision
         context = IMeshTools_Context()
@@ -5653,7 +6305,9 @@ class _PreviewNativeMesh:
         context.SetEdgeDiscret(BRepMesh_EdgeDiscret())
         context.SetModelHealer(BRepMesh_ModelHealer())
         context.SetPreProcessor(BRepMesh_ModelPreProcessor())
-        context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_MeshAlgoFactory()))
+        delabella = retry and parameters.MeshAlgo == IMeshTools_MeshAlgoType.IMeshTools_MeshAlgoType_Delabella
+        context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_DelabellaMeshAlgoFactory() if delabella
+                                                    else BRepMesh_MeshAlgoFactory()))
         context.SetPostProcessor(BRepMesh_ModelPostProcessor())
         context.SetShape(target)
         # BRepMesh_IncrementalMesh's derived defaults for these parameters.
@@ -5664,7 +6318,8 @@ class _PreviewNativeMesh:
         settings.Relative, settings.InParallel = parameters.Relative, parameters.InParallel
         settings.ControlSurfaceDeflection = parameters.ControlSurfaceDeflection
         settings.CleanModel = False
-        self._context, self._faces, self._status, self.delabella, self.structured = context, [], None, [], []
+        self._context, self._faces, self._status = context, [], None
+        self.delabella, self.planes, self.structured = [], [], []
         if not context.BuildModel():
             return
         # Each edge's discretization allocates its points from the model's one
@@ -5680,12 +6335,19 @@ class _PreviewNativeMesh:
             return
         model = context.GetModel()
         self._faces = faces = list(map(model.GetFace, range(model.FacesNb())))
-        # Structured meshes replace Watson's on the faces they suit; both
-        # passes skip those faces as if their meshes were reused.
-        structured = _preview_grid_meshes(faces, settings.AngleInterior)
-        for index in structured:
+        # Planar and structured meshes replace Watson's on the faces they
+        # suit; both passes skip those faces as if their meshes were reused.
+        # The planes come first, as they can add nodes to edges.
+        slow, planes = _preview_watson_slow(faces, parameters.Deflection)
+        dense = [index for index, nodes in planes.items()
+                 if delabella or nodes >= PREVIEW_PLANE_MIN_NODES or _preview_trims_cross(faces[index])]
+        planar = _preview_plane_meshes(faces, dense)
+        structured = [] if retry else _preview_grid_meshes(faces, settings.AngleInterior)
+        for index in planar + structured:
             faces[index].SetStatus(IMeshData_Reused)
-        slow = _preview_watson_slow(faces, parameters.Deflection)
+        if retry:
+            # Delabella might not finish on a plane NumPy could not mesh.
+            slow = [index for index in dense if index not in planar] if delabella else []
         # Each pass skips the other's faces as if their meshes were reused.
         for index in slow:
             faces[index].SetStatus(IMeshData_Reused)
@@ -5697,14 +6359,16 @@ class _PreviewNativeMesh:
             others = [face for index, face in enumerate(faces) if index not in chosen and not face.IsSet(IMeshData_Reused)]
             for face in others:
                 face.SetStatus(IMeshData_Reused)
-            context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_DelabellaMeshAlgoFactory()))
+            context.SetFaceDiscret(BRepMesh_FaceDiscret(BRepMesh_MeshAlgoFactory() if delabella
+                                                        else BRepMesh_DelabellaMeshAlgoFactory()))
             done = context.DiscretizeFaces(Message_ProgressRange()) and done
             for face in others:
                 face.UnsetStatus(IMeshData_Reused)
         if done and context.PostProcessModel():
-            self.delabella = [faces[index].GetFace() for index in slow]
-        for index in structured:
+            self.delabella = [] if retry else [faces[index].GetFace() for index in slow]
+        for index in planar + structured:
             faces[index].UnsetStatus(IMeshData_Reused)
+        self.planes = [faces[index].GetFace() for index in planes]
         self.structured = [faces[index].GetFace() for index in structured]
 
     def IsDone(self):
@@ -5771,7 +6435,8 @@ def _preview_mesh(shape, solids, tolerance):
         if algorithm == mixed:
             return _PreviewNativeMesh(target, parameters)
         parameters.MeshAlgo = algorithm
-        return BRepMesh_IncrementalMesh(target, parameters)
+        return (_PreviewNativeMesh(target, parameters, retry=True) if perforated
+                else BRepMesh_IncrementalMesh(target, parameters))
 
     def compound(shapes):
         target, builder = TopoDS_Compound(), BRep_Builder()
@@ -5929,6 +6594,7 @@ def _preview_mesh(shape, solids, tolerance):
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.
     mesher = mesh(_preview_native_faces(solids, faces, [group["solids"] for group in groups]), attempts[0])
+    perforated = bool(mesher.planes)
     prefetched = _preview_accept_faces([((solid_index, local_index), face, edges) for group in groups
                                         for solid_index in group["solids"]
                                         for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])

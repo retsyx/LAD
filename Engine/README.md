@@ -501,6 +501,16 @@ steer surface refinement elsewhere and left some cells visibly worse, so splines
 stay with Watson. Delabella never meshes planes, where it crashed, or extrusions,
 which it leaves without triangles.
 
+Planes with at least 4,000 trim nodes, such as perforated plates, are
+triangulated in NumPy instead. Watson's time grows with the square of a plane's
+trim nodes and reached a minute for 1,600 holes; Delabella is fast on some hole
+layouts and does not finish on others. The NumPy triangulation is constrained
+Delaunay over the same edge discretization, takes time about proportional to the
+nodes on any layout, and decides orientations exactly. From 1,000 nodes, it also
+takes planes on which the chords of nearly touching edges cross, where Watson may
+not finish, and every plane that Delabella would mesh in a retry. Edges whose
+chords cross first get more nodes, for every face they bound, until they do not.
+
 A face whose native mesh fails the display audit is meshed again with the next
 setting, together with the faces sharing its edges. BRepMesh reuses the meshes of
 the faces around that patch and reads the discretization of the edges they share
