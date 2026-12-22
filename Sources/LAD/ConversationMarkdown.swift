@@ -377,13 +377,13 @@ private enum MarkdownUnit {
         // A thematic break carries no source position: it is the first
         // nonblank line after the preceding block.
         let lines = source.lines
-        var next = skipped + 1
+        var next = skipped + 1, reading = readingToPlace
         for index in units.indices {
             if units[index].lines == nil,
                let line = (next...max(next, lines.count)).first(where: { $0 <= lines.count && !MarkdownSource.isBlank(lines[$0 - 1]) }) {
                 units[index].lines = line...line
             }
-            units[index].place(in: source, below: index > 0 ? units[index - 1] : nil)
+            units[index].place(in: source, below: index > 0 ? units[index - 1] : nil, reading: &reading)
             if let lines = units[index].lines { next = lines.upperBound + 1 }
         }
         return units
@@ -392,27 +392,36 @@ private enum MarkdownUnit {
     private static func blocks(in parsed: AttributedString, source: MarkdownSource, after skipped: Int) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         var html = 0
+        // Whether the first run with a place in the last block has a wrong one.
+        var misplaced: Bool?
         for run in parsed.runs {
+            // Innermost first.
             let components = run.presentationIntent?.components ?? []
             var text = String(parsed[run.range].characters)
-            var path = components.reversed().map { MarkdownNode(kind: $0.kind, identity: $0.identity) }
             // An HTML block has no intent, and its text ends with the line
             // break the next line shows.
-            if path.isEmpty {
+            if components.isEmpty {
                 html -= 1
-                path = [MarkdownNode(kind: .paragraph, identity: html)]
                 if text.hasSuffix("\n") { text.removeLast() }
             }
+            // A block can hold as many runs as the text has characters, so
+            // no run reads or copies the runs or the path before it.
+            let identity = components.first?.identity ?? html
+            if blocks.isEmpty || blocks[blocks.count - 1].leaf.identity != identity {
+                let path = components.isEmpty ? [MarkdownNode(kind: .paragraph, identity: html)]
+                    : components.reversed().map { MarkdownNode(kind: $0.kind, identity: $0.identity) }
+                blocks.append(MarkdownBlock(path: path))
+                misplaced = nil
+            }
+            let last = blocks.count - 1
             var piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link)
             var position = run.markdownSourcePosition
-            let last = blocks.last.flatMap { $0.leaf.identity == path[path.count - 1].identity ? $0 : nil }
-            if position.map({ $0.startLine < 1 }) ?? (run.link != nil) ||
-                (position != nil && last?.runs.first(where: { $0.misplaced || $0.source != nil })?.misplaced == true) {
+            if position.map({ $0.startLine < 1 }) ?? (run.link != nil) || (position != nil && misplaced == true) {
                 piece.misplaced = true
                 position = nil
             }
-            let startLine = position.map { $0.startLine + skipped }, endLine = position.map { $0.endLine + skipped }
-            if let position, let startLine, let endLine {
+            if let position {
+                let startLine = position.startLine + skipped, endLine = position.endLine + skipped
                 let start = source.offset(line: startLine, column: position.startColumn)
                 // Columns end with the run's last byte; column 0 is the line break before.
                 let end = position.endColumn == 0 ? source.offset(line: endLine, column: 1) :
@@ -420,19 +429,11 @@ private enum MarkdownUnit {
                 let range = NSRange(location: start, length: max(0, end - start))
                 piece.source = range
                 piece.exact = source.text.substring(with: range) == piece.text
-            }
-            var lines: ClosedRange<Int>?
-            if let position, let startLine, let endLine {
                 // A position ending at column 0 ends with the previous line's break.
-                let end = position.endColumn == 0 ? endLine - 1 : endLine
-                lines = startLine...max(startLine, end)
+                blocks[last].lines = merge(blocks[last].lines, startLine...max(startLine, position.endColumn == 0 ? endLine - 1 : endLine))
             }
-            if let last {
-                blocks[blocks.count - 1].runs.append(piece)
-                blocks[blocks.count - 1].lines = merge(last.lines, lines)
-            } else {
-                blocks.append(MarkdownBlock(path: path, runs: [piece], lines: lines))
-            }
+            if misplaced == nil, piece.misplaced || piece.source != nil { misplaced = piece.misplaced }
+            blocks[last].runs.append(piece)
         }
         return blocks
     }
@@ -442,7 +443,7 @@ private enum MarkdownUnit {
     /// 0. It counts a paragraph directly above a table from line 0, giving
     /// links there no place, and puts the table's header on the paragraph's
     /// first line.
-    private mutating func place(in source: MarkdownSource, below previous: MarkdownUnit?) {
+    private mutating func place(in source: MarkdownSource, below previous: MarkdownUnit?, reading: inout Int) {
         guard let lines else { return }
         switch self {
         case .block(var block):
@@ -450,7 +451,7 @@ private enum MarkdownUnit {
             let last = min(lines.lowerBound + block.runs.filter(\.isBreak).count, source.lines.count)
             let placed = lines.lowerBound...max(lines.upperBound, last)
             block.lines = placed
-            block.runs = Self.place(block.runs, in: placed, of: source)
+            block.runs = Self.place(block.runs, in: placed, of: source, reading: &reading)
             self = .block(block)
         case .table(var table):
             var header = lines.lowerBound
@@ -469,7 +470,7 @@ private enum MarkdownUnit {
             for (row, cells) in table.cells where cells.values.contains(where: { $0.contains(where: \.misplaced) }) {
                 let line = row == 0 ? header : header + row + 1
                 let columns = cells.keys.sorted()
-                var runs = Self.place(columns.flatMap { cells[$0] ?? [] }, in: line...line, of: source)[...]
+                var runs = Self.place(columns.flatMap { cells[$0] ?? [] }, in: line...line, of: source, reading: &reading)[...]
                 for column in columns {
                     let count = cells[column]?.count ?? 0
                     table.cells[row]?[column] = Array(runs.prefix(count))
@@ -480,25 +481,39 @@ private enum MarkdownUnit {
         }
     }
 
+    /// The most character comparisons spent looking for misplaced text. Text
+    /// written with escapes isn't found as shown, which reads all the text
+    /// after it, so a crafted paragraph could take hours. Text left unplaced
+    /// copies with the text around it.
+    private static let readingToPlace = 1_000_000_000
+
     /// Finds runs' text, in order, in the lines that hold it.
-    private static func place(_ runs: [MarkdownRun], in lines: ClosedRange<Int>, of source: MarkdownSource) -> [MarkdownRun] {
+    private static func place(_ runs: [MarkdownRun], in lines: ClosedRange<Int>, of source: MarkdownSource,
+                              reading: inout Int) -> [MarkdownRun] {
         var next = source.line(lines.lowerBound).location
         let end = NSMaxRange(source.line(lines.upperBound))
+        func find(_ text: String, _ options: NSString.CompareOptions, cost: Int) -> NSRange {
+            guard reading > 0 else { return NSRange(location: NSNotFound, length: 0) }
+            let found = source.text.range(of: text, options: options, range: NSRange(location: next, length: end - next))
+            reading -= ((found.location == NSNotFound ? end : found.location) - next) * cost
+            return found
+        }
         return runs.map { run in
             guard !run.isBreak else { return run }
             var run = run
             next = min(max(next, run.source?.location ?? 0), end)
             let rest = NSRange(location: next, length: end - next)
-            var found = source.text.range(of: run.text, options: .literal, range: rest)
-            if found.location == NSNotFound {
-                found = source.text.range(of: writtenPattern(run.text), options: .regularExpression, range: rest)
-            }
+            let length = run.text.utf16.count
+            var found = find(run.text, .literal, cost: length)
+            // A pattern takes several times as long to match as text.
+            if found.location == NSNotFound { found = find(writtenPattern(run.text), .regularExpression, cost: 8 * length) }
             if found.location != NSNotFound {
                 next = NSMaxRange(found)
                 run.source = found
                 run.exact = source.text.substring(with: found) == run.text
                 // A link's address may hold the text after it.
-                if run.link != nil, source.text.substring(with: NSRange(location: next, length: end - next)).hasPrefix("](") {
+                if run.link != nil,
+                   source.text.range(of: "](", options: [.anchored, .literal], range: NSRange(location: next, length: end - next)).length > 0 {
                     next = NSMaxRange(source.text.range(of: ")", range: NSRange(location: next, length: end - next)))
                 }
             } else if run.misplaced {

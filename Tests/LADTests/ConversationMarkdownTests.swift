@@ -146,6 +146,21 @@ final class ConversationMarkdownTests: XCTestCase {
         }
     }
 
+    /// A paragraph's lines and styled text are runs of one block. Formatting
+    /// them takes time in proportion to their number, not to its square.
+    func testFormattingTimeGrowsWithTheText() {
+        func time(_ markdown: String) -> Double {
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            _ = ConversationMarkdown.format(markdown)
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+        }
+        _ = time("x")
+        for (name, piece) in [("lines", "x\n"), ("styled text", "**b** `c` "), ("quoted lines", "> x\n")] {
+            let short = time(String(repeating: piece, count: 1_000)), long = time(String(repeating: piece, count: 8_000))
+            XCTAssertLessThan(long, 2 * 8 * short, "\(name): \(short) s for 1,000 and \(long) s for 8,000")
+        }
+    }
+
     func testTableFillsEveryCell() throws {
         let text = ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n| Lid | 12 g |\n| Base |  |\n\nAfter")
         XCTAssertEqual(text.string, "Part\nMass\nLid\n12 g\nBase\n\n\nAfter", "The empty cell keeps its place.")
