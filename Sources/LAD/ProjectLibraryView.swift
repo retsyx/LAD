@@ -23,8 +23,10 @@ final class ProjectLibraryPanelController: ProjectPanelController {
     }
 
     override func content(state: AppState) -> AnyView {
-        // A new outline replaces the one hidden with the pane's last content.
+        // A new outline replaces the one hidden with the pane's last content,
+        // and a new search the one that ended with it.
         outline.coordinator = nil
+        outline.search = ProjectLibrarySearch()
         return AnyView(ProjectLibraryView(state: state, outline: outline))
     }
 
@@ -37,19 +39,21 @@ final class ProjectLibraryPanelController: ProjectPanelController {
 
 /// Browses and arranges a design's library. Double-clicking a document opens
 /// it: a Markdown document in LAD, others in the app the system opens their
-/// kind of file with.
+/// kind of file with. Its search field lists the items a name finds.
 struct ProjectLibraryView: View {
     let state: AppState
     let outline: ProjectLibraryOutlineController
 
     var body: some View {
+        let search = outline.search
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Library").font(.headline)
+                    Text("Library").font(.headline).fixedSize()
                     Text(state.projectDisplayName).font(.caption).foregroundStyle(Palette.muted).lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 0)
+                ProjectLibrarySearchField(search: search, outline: outline)
                 Button { outline.addDocuments() } label: { Image(systemName: "plus") }
                     .buttonStyle(.plain).foregroundStyle(Palette.muted)
                     .help("Add documents").accessibilityLabel("Add Documents")
@@ -59,16 +63,76 @@ struct ProjectLibraryView: View {
             }.padding(16)
             Divider()
             ProjectLibraryOutline(state: state, library: state.library, expandedFolderIDs: state.libraryExpandedFolderIDs,
-                                  controller: outline)
+                                  query: search.query, controller: outline)
                 .overlay {
                     if state.library.isEmpty {
                         ContentUnavailableView("No documents", systemImage: "books.vertical").allowsHitTesting(false)
+                    } else if let text = ProjectLibraryOutlineContents.searchText(search.query),
+                              !ProjectLibraryOutlineContents.finds(text, in: state.library) {
+                        ContentUnavailableView.search(text: text).allowsHitTesting(false)
                     }
                 }
         }
         .frame(minWidth: 460, minHeight: 280)
         .background(Palette.background)
         .accessibilityLabel("Library")
+    }
+}
+
+/// The library pane's search. It is transient, never saved with the design,
+/// and ends when the pane hides.
+@MainActor @Observable
+final class ProjectLibrarySearch {
+    var query = ""
+    /// Requests to focus the search field, handled once each.
+    private(set) var focusRequest = 0
+
+    func focus() { focusRequest &+= 1 }
+}
+
+/// The pane's search field, in the look of LAD's other search fields. Return
+/// and Down Arrow move to the found items; Escape clears the search, and
+/// with nothing to clear returns to the list.
+private struct ProjectLibrarySearchField: View {
+    @Bindable var search: ProjectLibrarySearch
+    let outline: ProjectLibraryOutlineController
+    @FocusState private var focused: Bool
+
+    static let width: CGFloat = 200
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Palette.muted)
+            TextField("Search", text: $search.query)
+                .textFieldStyle(.plain).font(.system(size: 12))
+                .focused($focused)
+                .onSubmit { outline.focusList(selectingFound: true) }
+                .onKeyPress(.downArrow) {
+                    outline.focusList(selectingFound: true)
+                    return .handled
+                }
+                .onExitCommand {
+                    if search.query.isEmpty { outline.focusList(selectingFound: false) } else { search.query = "" }
+                }
+                .accessibilityLabel("Search library")
+            if !search.query.isEmpty {
+                Button { search.query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 11))
+                }
+                .buttonStyle(.plain).foregroundStyle(Palette.muted)
+                .help("Clear search").accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .frame(width: Self.width)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.line, lineWidth: 1) }
+        .tint(Palette.accent)
+        .task(id: search.focusRequest) {
+            guard search.focusRequest > 0 else { return }
+            await Task.yield()
+            if !Task.isCancelled { focused = true }
+        }
     }
 }
 
@@ -123,17 +187,23 @@ enum ProjectLibraryIcon {
     }
 }
 
-/// Connects the pane's header buttons with its outline.
+/// Connects the pane's header buttons and search field with its outline.
 @MainActor
 final class ProjectLibraryOutlineController {
     weak var coordinator: ProjectLibraryOutline.Coordinator?
     /// Shows a document LAD opens itself.
     var onView: ((UUID, AppState) -> Void)?
+    /// The search of the pane's current showing.
+    fileprivate(set) var search = ProjectLibrarySearch()
     /// A document to reveal once the outline lists it.
     private var pendingReveal: UUID?
 
     func addDocuments() { coordinator?.addDocuments(to: coordinator?.selectedFolder()) }
     func newFolder() { coordinator?.newFolder(in: coordinator?.selectedFolder()) }
+
+    /// Gives the list the keyboard, highlighting the first found item when
+    /// `selectingFound` and nothing is highlighted.
+    func focusList(selectingFound: Bool) { coordinator?.focusList(selectingFound: selectingFound) }
 
     func reveal(_ id: UUID) {
         pendingReveal = id
@@ -150,13 +220,22 @@ final class ProjectLibraryOutlineController {
 
 /// Return, Enter or Command-Down Arrow opens the highlighted documents, or
 /// opens or closes a highlighted folder; Delete deletes. Command-O stays the
-/// app's Open Design.
+/// app's Open Design. Command-F searches the library, before the app's Find
+/// menu, which finds in the conversation.
 final class ProjectLibraryOutlineView: NSOutlineView {
     var onOpen: (() -> Void)?
     var onDelete: (() -> Void)?
+    var onFind: (() -> Void)?
     /// A folder about to close, and whether the open folders inside it close
     /// too, as Option makes them; otherwise they open again with it.
     var onCollapse: ((_ item: Any?, _ withFolders: Bool) -> Void)?
+
+    /// The list, not the search field above it, has the keyboard when its
+    /// pane shows again.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.initialFirstResponder = self
+    }
 
     /// Clicking, the keyboard and Option all close folders here.
     override func collapseItem(_ item: Any?, collapseChildren: Bool) {
@@ -179,8 +258,14 @@ final class ProjectLibraryOutlineView: NSOutlineView {
     }
 
     /// Command keys reach the menus before keyDown; the outline answers its
-    /// own while it has focus.
+    /// own while it has focus, and Command-F wherever its pane's focus is.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "f", let window, event.window === window,
+           let onFind {
+            onFind()
+            return true
+        }
         guard window?.firstResponder === self, event.modifierFlags.contains(.command) else { return super.performKeyEquivalent(with: event) }
         return handle(event) || super.performKeyEquivalent(with: event)
     }
@@ -201,6 +286,8 @@ struct ProjectLibraryOutline: NSViewRepresentable {
     /// Read by the pane's body, so a library change updates the outline.
     let library: ProjectLibrary
     let expandedFolderIDs: Set<UUID>
+    /// The search field's text; see `ProjectLibraryOutlineContents`.
+    var query = ""
     let controller: ProjectLibraryOutlineController
 
     static let itemType = NSPasteboard.PasteboardType("studio.lad.library-item")
@@ -242,7 +329,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         context.coordinator.attach(outline)
         context.coordinator.controller = controller
         controller.coordinator = context.coordinator
-        context.coordinator.show(library, expanded: expandedFolderIDs)
+        context.coordinator.show(library, expanded: expandedFolderIDs, query: query)
         controller.revealPending()
         return scroll
     }
@@ -251,7 +338,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         context.coordinator.state = state
         context.coordinator.controller = controller
         controller.coordinator = context.coordinator
-        context.coordinator.show(library, expanded: expandedFolderIDs)
+        context.coordinator.show(library, expanded: expandedFolderIDs, query: query)
         controller.revealPending()
     }
 
@@ -268,16 +355,22 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         private weak var outline: ProjectLibraryOutlineView?
         private var library = ProjectLibrary()
         private var items = [UUID: ProjectLibraryItem]()
-        private var children = [UUID?: [ProjectLibraryItem]]()
+        /// Every folder's items in name order, and those the outline lists.
+        private var allChildren = [UUID?: [ProjectLibraryItem]]()
+        private var contents = ProjectLibraryOutlineContents()
         private var nodes = [UUID: Node]()
         /// The folders the design keeps open, including those inside a
         /// closed folder.
         private var expanded = Set<UUID>()
+        /// The search field's text, and the folders open during its search,
+        /// which the design does not keep.
+        private var query = ""
+        private var searchExpanded = Set<UUID>()
         /// Reloading collapses and reopens folders without the user.
         private var isReloading = false
-        /// The item being renamed, and a library change that waits for it.
+        /// The item being renamed, and a change that waits for it.
         private var renamingID: UUID?
-        private var waiting: (library: ProjectLibrary, expanded: Set<UUID>)?
+        private var waiting: (library: ProjectLibrary, expanded: Set<UUID>, query: String)?
 
         init(state: AppState) { self.state = state }
 
@@ -292,55 +385,79 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             outline.menu = menu
             outline.onOpen = { [weak self] in self?.openSelection() }
             outline.onDelete = { [weak self] in self?.confirmRemoval(self?.selectedIDs() ?? []) }
+            outline.onFind = { [weak self] in self?.controller?.search.focus() }
             outline.onCollapse = { [weak self] item, withFolders in self?.collapsing(item, withFolders: withFolders) }
         }
 
         // MARK: Contents
 
-        func show(_ library: ProjectLibrary, expanded: Set<UUID>) {
-            guard library != self.library || expanded != self.expanded else { return }
-            guard renamingID == nil else { waiting = (library, expanded); return }
+        func show(_ library: ProjectLibrary, expanded: Set<UUID>, query: String) {
+            guard library != self.library || expanded != self.expanded || query != self.query else { return }
+            guard renamingID == nil else { waiting = (library, expanded, query); return }
             let selected = selectedIDs()
+            let searchChanged = ProjectLibraryOutlineContents.searchText(query) != ProjectLibraryOutlineContents.searchText(self.query)
+            let libraryChanged = library != self.library
             self.library = library
             self.expanded = expanded
-            items = Dictionary(uniqueKeysWithValues: library.items.map { ($0.id, $0) })
-            nodes = nodes.filter { items[$0.key] != nil }
+            self.query = query
+            if libraryChanged {
+                items = Dictionary(uniqueKeysWithValues: library.items.map { ($0.id, $0) })
+                nodes = nodes.filter { items[$0.key] != nil }
+                // Each level lists its folders and documents together in name order, as Finder does.
+                allChildren = library.childrenByFolder()
+            }
+            if libraryChanged || searchChanged {
+                let opened = contents.openedFolderIDs
+                contents = ProjectLibraryOutlineContents(children: allChildren, query: query)
+                // A search opens the folders around what it finds. A library
+                // change during it keeps the others as the user left them.
+                searchExpanded = searchChanged ? contents.openedFolderIDs
+                    : searchExpanded.filter(contents.lists).union(contents.openedFolderIDs.subtracting(opened))
+            }
             reload(selected: selected)
         }
 
         /// Shows the design's library as it is now.
-        private func refresh() { show(state.library, expanded: state.libraryExpandedFolderIDs) }
+        private func refresh() {
+            show(state.library, expanded: state.libraryExpandedFolderIDs, query: controller?.search.query ?? query)
+        }
+
+        /// The folders left open: the design's, or during a search its own.
+        private var openFolderIDs: Set<UUID> { contents.isSearch ? searchExpanded : expanded }
 
         private func reload(selected: [UUID]) {
-            // Each level lists its folders and documents together in name order, as Finder does.
-            children = Dictionary(grouping: library.items, by: \.parentID).mapValues { $0.sorted(by: ProjectLibrary.nameOrder) }
             guard let outline else { return }
             isReloading = true
             outline.reloadData()
-            // The outline keeps its items' expansion; the design's open folders replace it.
+            // The outline keeps its items' expansion; the open folders replace it.
             for node in nodes.values where outline.isItemExpanded(node) && !isOpen(node.id) {
                 outline.collapseItem(node, collapseChildren: true)
             }
             // Parents first, so each folder is in the outline when expanded.
-            for id in expanded.filter(isOpen).sorted(by: { depth($0) < depth($1) }) {
+            for id in openFolderIDs.filter(isOpen).sorted(by: { depth($0) < depth($1) }) {
                 outline.expandItem(node(id))
             }
             isReloading = false
             select(selected)
         }
 
-        /// Whether a folder shows open: it and every folder around it are open.
+        /// Whether a folder shows open: it is listed, and it and every folder
+        /// around it are open.
         private func isOpen(_ id: UUID) -> Bool {
-            guard items[id]?.isFolder == true, expanded.contains(id) else { return false }
+            guard items[id]?.isFolder == true, contents.lists(id), openFolderIDs.contains(id) else { return false }
             return items[id]?.parentID.map(isOpen) ?? true
         }
 
         func outlineViewItemDidExpand(_ notification: Notification) {
             guard !isReloading, let id = (notification.userInfo?["NSObject"] as? Node)?.id else { return }
-            expanded.insert(id)
-            state.setLibraryFolderExpanded(id, isExpanded: true)
+            if contents.isSearch {
+                searchExpanded.insert(id)
+            } else {
+                expanded.insert(id)
+                state.setLibraryFolderExpanded(id, isExpanded: true)
+            }
             // Folders left open inside it open with it.
-            for child in children[id] ?? [] where expanded.contains(child.id) { outline?.expandItem(node(child.id)) }
+            for child in contents.children[id] ?? [] where openFolderIDs.contains(child.id) { outline?.expandItem(node(child.id)) }
         }
 
         /// The outline reports the open folders inside a closing folder as
@@ -348,7 +465,9 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         /// recorded as it starts.
         private func collapsing(_ item: Any?, withFolders: Bool) {
             guard !isReloading, let node = item as? Node, outline?.isItemExpanded(node) == true else { return }
-            for id in withFolders ? library.subtree(of: node.id) : [node.id] where expanded.remove(id) != nil {
+            let closing = withFolders ? library.subtree(of: node.id) : [node.id]
+            guard !contents.isSearch else { searchExpanded.subtract(closing); return }
+            for id in closing where expanded.remove(id) != nil {
                 state.setLibraryFolderExpanded(id, isExpanded: false)
             }
         }
@@ -411,6 +530,11 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         func lists(_ id: UUID) -> Bool { items[id] != nil }
 
         func reveal(_ id: UUID) {
+            // A search that hides the item ends, so the outline lists it.
+            if items[id] != nil, !contents.lists(id) {
+                controller?.search.query = ""
+                refresh()
+            }
             var ancestors = [UUID](), next = items[id]?.parentID
             while let current = next { ancestors.insert(current, at: 0); next = items[current]?.parentID }
             // The outline loads its rows lazily; a folder it has not loaded
@@ -420,6 +544,19 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             select([id])
             if let row = nodes[id].map({ outline?.row(forItem: $0) ?? -1 }), row >= 0 { outline?.scrollRowToVisible(row) }
             if let outline, let window = outline.window { window.makeFirstResponder(outline) }
+        }
+
+        func focusList(selectingFound: Bool) {
+            guard let outline else { return }
+            if selectingFound, outline.selectedRowIndexes.isEmpty, outline.numberOfRows > 0 {
+                // Folders around a found item come before it.
+                let row = (0..<outline.numberOfRows).first { row in
+                    (outline.item(atRow: row) as? Node).map { contents.foundIDs.contains($0.id) } ?? false
+                } ?? 0
+                outline.selectRowIndexes([row], byExtendingSelection: false)
+                outline.scrollRowToVisible(row)
+            }
+            outline.window?.makeFirstResponder(outline)
         }
 
         func outlineViewSelectionDidChange(_ notification: Notification) { updateSelectionColors() }
@@ -436,11 +573,11 @@ struct ProjectLibraryOutline: NSViewRepresentable {
         // MARK: Data source
 
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-            children[(item as? Node)?.id]?.count ?? 0
+            contents.children[(item as? Node)?.id]?.count ?? 0
         }
 
         func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-            node(children[(item as? Node)?.id]![index].id)
+            node(contents.children[(item as? Node)?.id]![index].id)
         }
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { entry(item)?.isFolder == true }
@@ -671,7 +808,7 @@ struct ProjectLibraryOutline: NSViewRepresentable {
             updateSelectionColors()
             if let waiting {
                 self.waiting = nil
-                show(waiting.library, expanded: waiting.expanded)
+                show(waiting.library, expanded: waiting.expanded, query: waiting.query)
             }
         }
 

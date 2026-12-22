@@ -7,7 +7,7 @@ import XCTest
 /// A design's library keeps long-term documents with it, never programs or
 /// scripts, and both the user and the agent arrange it.
 /// Files dragged from Finder, as a drop destination sees them.
-private final class FinderDrag: NSObject, NSDraggingInfo {
+final class FinderDrag: NSObject, NSDraggingInfo {
     let draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("LAD-library-drop-\(UUID().uuidString)"))
     var draggingFormation: NSDraggingFormation = .default
     var animatesToDestination = false
