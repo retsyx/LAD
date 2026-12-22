@@ -366,6 +366,13 @@ enum ProjectPackage {
         return identity.projectID
     }
 
+    /// Whether the package is in a format this version of LAD can't read.
+    static func isUnsupported(at url: URL) -> Bool {
+        struct Format: Decodable { var formatVersion: Int }
+        guard let format = try? decode(Format.self, from: rootData(from: url)) else { return false }
+        return !readableFormatVersions.contains(format.formatVersion)
+    }
+
     /// Renames a package without replacing an existing file, keeping its
     /// validated session under the new path.
     static func rename(_ source: URL, to destination: URL) throws {

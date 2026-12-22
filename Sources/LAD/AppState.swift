@@ -423,9 +423,17 @@ final class AppState {
     /// A newer file waits for the current work to end. Saves and the queue
     /// wait with it.
     @ObservationIgnored private var newerFileWaits = false
-    /// The save that found the file changed, and whether later ones wait for it.
-    @ObservationIgnored private var refusedSave: ProjectSaveConflict?
+    /// A newer file has been read and is about to show.
+    @ObservationIgnored private var newerFileShows = false
+    /// Why the file refused a save, and whether later ones wait for it.
+    @ObservationIgnored private var refusedSave: (any Error)?
     @ObservationIgnored private var holdsSave = false
+    /// The request to send once the file is checked, unless a newer version
+    /// loads first.
+    private struct HeldRequest { var text: String; var newerVersionsLoaded: Int }
+    @ObservationIgnored private var heldRequest: HeldRequest?
+    /// The user's choice between two versions is being carried out.
+    @ObservationIgnored private var isResolvingSaveConflict = false
     /// Counts the newer versions shown in this window.
     @ObservationIgnored private var newerVersionsLoaded = 0
     @ObservationIgnored private var isLoadingNewerFile = false
@@ -878,10 +886,10 @@ final class AppState {
         for remaining in (0..<4).reversed() {
             if holdsDerivedSaves, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
             do { return try await saveProjectNow() }
-            catch let conflict as ProjectSaveConflict {
-                guard remaining > 0 else { recordSaveFailure(conflict); throw conflict }
-                try await bringInNewerFileWhileClosing(conflict)
-                if !hasUnsavedChanges { return }
+            catch where error is ProjectSaveConflict || error is ProjectFileMissing {
+                let found = remaining > 0 ? try await bringInNewerFileWhileClosing(error) : false
+                if found, !hasUnsavedChanges { return }
+                guard found || (remaining > 0 && error is ProjectSaveConflict) else { recordSaveFailure(error); throw error }
             }
         }
     }
@@ -908,8 +916,8 @@ final class AppState {
                 hasUnsavedChanges = false
                 saveStatus = nil
             }
-        } catch let conflict as ProjectSaveConflict {
-            throw conflict
+        } catch where error is ProjectSaveConflict || error is ProjectFileMissing {
+            throw error
         } catch {
             if projectSessionID == sessionID, autosaveSequence == sequence {
                 recordSaveFailure(error)
@@ -918,23 +926,25 @@ final class AppState {
         }
     }
 
-    /// Nothing changed here leaves nothing to save, even while only part of
-    /// the newer file has arrived.
-    private func bringInNewerFileWhileClosing(_ conflict: ProjectSaveConflict) async throws {
+    /// Whether the file that refused a save was a newer one. Nothing changed
+    /// here leaves nothing to save, even while only part of it has arrived.
+    private func bringInNewerFileWhileClosing(_ refusal: any Error) async throws -> Bool {
         for delay in [100, 200, 400, 800, nil] {
             do {
-                try await bringInNewerFile(displaying: false)
-                break
+                let found = try await bringInNewerFile(displaying: false)
+                if let saveConflict { throw saveConflict }
+                return found
+            } catch let conflict as ProjectSaveConflict {
+                throw conflict
             } catch {
-                guard let delay else {
-                    guard hasChangesSinceSaved() else { hasUnsavedChanges = false; saveStatus = nil; return }
-                    recordSaveFailure(conflict)
-                    break
-                }
+                guard let delay else { break }
                 try? await Task.sleep(for: .milliseconds(delay))
             }
         }
-        if let saveConflict { throw saveConflict }
+        guard hasChangesSinceSaved() else { hasUnsavedChanges = false; saveStatus = nil; return true }
+        let conflict = await unreadableFileConflict(refusal)
+        recordSaveFailure(conflict)
+        throw conflict
     }
 
     /// A quit-time recovery copy preserves the complete design. Unlike the
@@ -1022,7 +1032,9 @@ final class AppState {
         projectReady = true
     }
 
-    func submit() {
+    func submit() { submit(fileChecked: false) }
+
+    private func submit(fileChecked: Bool) {
         guard !isReadingPromptAttachments else { return }
         if editingQueuedRequestID != nil {
             commitEditingQueuedRequest()
@@ -1033,10 +1045,13 @@ final class AppState {
         guard enteredText.utf8.count <= 1_000_000 else {
             error = "The request exceeds the design file's 1 MB message limit."; return
         }
-        // A request is made on the newest version of the design.
-        if !isWorking, saveConflict == nil, autosavedProjectURL != nil, autosaveStore.hasUncheckedFile(projectID: projectID) {
-            checkForNewerFile()
-            if let projectFileCheck { submit(after: projectFileCheck); return }
+        // A request is made on the newest version of the design. One loaded
+        // meanwhile leaves the request in the composer to send on it.
+        if isResolvingSaveConflict || !fileChecked && !isWorking && mustCheckFile() {
+            heldRequest = HeldRequest(text: prompt, newerVersionsLoaded: newerVersionsLoaded)
+            // The editor stays open during other work, which would keep the file waiting.
+            if newerFileWaits { endPartColorEdit() }
+            return
         }
         let enqueue = submissionWillQueue
         guard !enqueue || queuedRequests.count < 10_000 else {
@@ -1346,10 +1361,10 @@ final class AppState {
         preparingQueuedRequestIDs.remove(id)
     }
 
-    private func drainQueueIfPossible() {
+    private func drainQueueIfPossible(fileChecked: Bool = false) {
         guard queueCanAdvance, !queuePaused, !isWorking, isSendingQueuedRequestID == nil,
               editingQueuedRequestID == nil, let first = queuedRequests.first,
-              !preparingQueuedRequestIDs.contains(first.id), !awaitsNewerFile else { return }
+              !preparingQueuedRequestIDs.contains(first.id), !awaitsNewerFile, fileChecked || !mustCheckFile() else { return }
         if !unpreparedSourceURLs(for: first).isEmpty { prepareQueuedSources(for: first.id); return }
         queuedRequests.removeFirst()
         queuedRequestErrors.removeValue(forKey: first.id)
@@ -4185,8 +4200,8 @@ final class AppState {
                     hasUnsavedChanges = false
                     saveStatus = nil
                 }
-            } catch let conflict as ProjectSaveConflict {
-                if projectSessionID == sessionID, autosaveSequence == sequence { refusedSave = conflict; checkForNewerFile() }
+            } catch where error is ProjectSaveConflict || error is ProjectFileMissing {
+                if projectSessionID == sessionID, autosaveSequence == sequence { refusedSave = error; checkForNewerFile() }
             } catch {
                 if projectSessionID == sessionID, autosaveSequence == sequence { recordSaveFailure(error) }
             }
@@ -4234,6 +4249,8 @@ final class AppState {
         if hasRequestInProgress { presentedSaveConflict = nil; return }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let session = projectSessionID
+        isResolvingSaveConflict = true
+        defer { if projectSessionID == session { isResolvingSaveConflict = false; sendHeldRequest() } }
         startedSaves += 1
         saveStatus = "Saving…"; hasUnsavedChanges = true
         do {
@@ -4302,6 +4319,7 @@ final class AppState {
             guard projectSessionID == session else { return }
             // A change made meanwhile belongs in the copy too.
             guard autosaveSequence == sequence else { continue }
+            followFile(to: url)
             show(ProjectReconciliation.load(file, keepingRequestOf: open, base: savedProject), of: file, displaying: displaying)
             if let copy {
                 notice = "Your version was saved as “\(copy.url.deletingPathExtension().lastPathComponent)”"
@@ -4354,13 +4372,29 @@ final class AppState {
         projectFileCheck?.cancel(); projectFileCheck = nil
         projectFileCheckRepeats = false
         newerFileWaits = false
-        refusedSave = nil; holdsSave = false
+        refusedSave = nil; holdsSave = false; heldRequest = nil
+    }
+
+    /// Whether the file changed since the last look at it, which this starts
+    /// if needed. A look at a file saved here holds nothing up.
+    private func mustCheckFile() -> Bool {
+        guard autosavedProjectURL != nil, saveConflict == nil,
+              newerFileWaits || newerFileShows || autosaveStore.hasUncheckedFile(projectID: projectID) else { return false }
+        if projectFileCheck == nil { checkForNewerFile() }
+        return projectFileCheck != nil
+    }
+
+    private func sendHeldRequest() {
+        guard let held = heldRequest else { return }
+        heldRequest = nil
+        guard held.newerVersionsLoaded == newerVersionsLoaded, held.text == prompt, saveConflict == nil else { return }
+        submit(fileChecked: true)
     }
 
     /// The queue waits for a newer file to be brought in, and for the user's
     /// choice when it needs one.
     private var awaitsNewerFile: Bool {
-        newerFileWaits || saveConflictPromptTask != nil || unpresentedSaveConflict != nil
+        newerFileWaits || isResolvingSaveConflict || saveConflictPromptTask != nil || unpresentedSaveConflict != nil
     }
 
     /// Work a newer file must not interrupt.
@@ -4370,14 +4404,14 @@ final class AppState {
             partColorEditor != nil
     }
 
-    private static let newerFileArrivalLimit = Duration.seconds(120)
+    @ObservationIgnored var newerFileArrivalLimit = Duration.seconds(120)
     private static let newerFileArriving = "Changes made elsewhere are still arriving"
 
     /// Looks for a version of the design another Mac or program saved, and
     /// brings it in.
     func checkForNewerFile() {
         guard canSaveProject, autosavedProjectURL != nil, saveConflict == nil, saveConflictPromptTask == nil,
-              !isFlushingProject, !isQuitting else { return }
+              !isResolvingSaveConflict, !isFlushingProject, !isQuitting else { return }
         guard projectFileCheck == nil else { projectFileCheckRepeats = true; return }
         let session = projectSessionID
         projectFileCheck = Task { [weak self] in await self?.runProjectFileChecks(session: session) }
@@ -4394,10 +4428,12 @@ final class AppState {
                 delay = .milliseconds(250); waited = .zero
             } catch {
                 guard !Task.isCancelled, projectSessionID == session else { return }
-                guard waited < Self.newerFileArrivalLimit else {
-                    if hasUnsavedChanges, let refusedSave { recordSaveFailure(refusedSave) }
+                guard waited < newerFileArrivalLimit, let url = autosavedProjectURL,
+                      !(await Task.detached { ProjectAutosaveStore.isUnsupported(url) }.value) else {
+                    await giveUpOnNewerFile()
                     break
                 }
+                guard !Task.isCancelled, projectSessionID == session else { return }
                 if waited >= .seconds(1) {
                     if hasUnsavedChanges { saveStatus = "Not saved: \(Self.newerFileArriving)." }
                     if notice == nil { notice = Self.newerFileArriving }
@@ -4414,48 +4450,84 @@ final class AppState {
             let saves = refusedSave != nil || holdsSave
             refusedSave = nil; holdsSave = false
             if saves, hasUnsavedChanges { autosave() }
+            sendHeldRequest()
         }
-        drainQueueIfPossible()
+        drainQueueIfPossible(fileChecked: true)
     }
 
-    /// Throws while only part of the file has arrived.
-    private func bringInNewerFile(displaying: Bool) async throws {
-        guard let url = autosavedProjectURL else { return }
+    /// The newer file can't be read. What waits for it goes on once the user
+    /// chooses, as when both versions changed.
+    private func giveUpOnNewerFile() async {
         let session = projectSessionID
-        guard let file = try await autosaveStore.newerProject(projectID: projectID, origin: projectFileOrigin, at: url) else {
-            if projectSessionID == session, !Task.isCancelled { newerFileWaits = false }
-            return
+        let conflict = await unreadableFileConflict(refusedSave)
+        guard projectSessionID == session, !Task.isCancelled else { return }
+        newerFileWaits = false
+        let queueWaits = queueCanAdvance && !queuePaused && !queuedRequests.isEmpty
+        guard hasUnsavedChanges || heldRequest != nil || queueWaits else { return }
+        recordSaveFailure(conflict)
+    }
+
+    private func unreadableFileConflict(_ refusal: (any Error)?) async -> ProjectSaveConflict {
+        if let conflict = refusal as? ProjectSaveConflict { return conflict }
+        return await autosaveStore.fileConflict(at: autosavedProjectURL ?? ProjectAutosaveStore.defaultDirectory)
+    }
+
+    /// Whether there was a newer file. Throws while only part of it has arrived.
+    @discardableResult
+    private func bringInNewerFile(displaying: Bool) async throws -> Bool {
+        guard let url = autosavedProjectURL else { return false }
+        let session = projectSessionID
+        let state = try await autosaveStore.checkFile(projectID: projectID, origin: projectFileOrigin, at: url)
+        guard projectSessionID == session, !Task.isCancelled else { return false }
+        guard case .newer(let newer) = state else {
+            newerFileWaits = false
+            // Another try would find the file missing again.
+            if displaying, let refusal = refusedSave as? ProjectFileMissing { refusedSave = nil; recordSaveFailure(refusal) }
+            return false
         }
+        let file = newer.project
+        newerFileShows = true
+        defer { newerFileShows = false }
+        followFile(to: newer.url)
         while projectSessionID == session, !Task.isCancelled {
-            if displaying, isBusyForNewerFile, !hasRequestInProgress { waitForWorkToEnd(); return }
+            if displaying, isBusyForNewerFile, !hasRequestInProgress { waitForWorkToEnd(); return true }
             let open = projectSnapshot(), sequence = autosaveSequence, base = savedProject
             let merge = await Task.detached(priority: .userInitiated) {
                 base.flatMap { ProjectReconciliation.merge(file: file, open: open, base: $0) }
             }.value
-            guard projectSessionID == session, !Task.isCancelled else { return }
+            guard projectSessionID == session, !Task.isCancelled else { return true }
             guard autosaveSequence == sequence else { continue }
             if displaying, hasRequestInProgress {
+                // What changed elsewhere beside the contents doesn't concern the request.
                 guard let merge, !merge.loadsContents else {
                     if merge == nil { saveStatus = "Not saved: The design was also changed elsewhere." }
                     waitForWorkToEnd()
-                    return
+                    return true
                 }
-                // Only view settings changed elsewhere. The request goes on, and its saves with it.
-                newerFileWaits = false
-                projectFileOrigin = file.fileOrigin
-                savedProject = file
-                autosave()
-                return
-            }
-            if displaying, isBusyForNewerFile { continue }
+            } else if displaying, isBusyForNewerFile { continue }
             newerFileWaits = false
-            if let merge { show(merge, of: file, displaying: displaying) }
-            else if let origin = file.fileOrigin {
+            if let merge {
+                show(merge, of: file, displaying: displaying)
+                if let name = newer.givenName, projectName == file.projectName {
+                    projectName = name
+                    if displaying { autosave() } else { hasUnsavedChanges = true }
+                }
+            } else if let origin = file.fileOrigin {
                 hasUnsavedChanges = true
                 recordSaveFailure(ProjectSaveConflict(file: origin))
             }
-            return
+            return true
         }
+        return true
+    }
+
+    /// The design's file has another name now. Saves go on there.
+    private func followFile(to url: URL) {
+        guard let former = autosavedProjectURL, ProjectFileOrigin.canonicalURL(former) != ProjectFileOrigin.canonicalURL(url) else { return }
+        autosavedProjectURL = url
+        projectURL = url
+        projectFileOrigin?.url = ProjectFileOrigin.canonicalURL(url)
+        rememberAutosavedProject(url)
     }
 
     private func waitForWorkToEnd() {
@@ -4469,12 +4541,12 @@ final class AppState {
     }
 
     /// Shows what the design's newer file and this window make together. The
-    /// window keeps its camera, section and panes.
+    /// window keeps its camera, section and panes. Without newer contents,
+    /// work in progress goes on.
     private func show(_ merge: ProjectReconciliation.Merge, of file: LADProject, displaying: Bool) {
         let project = merge.project
         isLoadingNewerFile = true
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
-        projectActivity.cancelPendingSave()
         // Saves already on their way started from the former file.
         autosaveSequence += 1
         projectFileOrigin = file.fileOrigin
@@ -4487,18 +4559,21 @@ final class AppState {
             // Agents know the former contents.
             onProjectAgentInvalidated?()
             codex.endConversation()
-        }
-
-        let queue = project.queuedRequests ?? []
-        if queuedRequests != queue {
-            queuedRequests = queue
-            queuedRequestErrors = [:]; queuePauseReason = nil
-            queuePaused = !queue.isEmpty; queueCanAdvance = false
-        }
-        if let editing = editingQueuedRequestID, !queue.contains(where: { $0.id == editing }) {
-            restoreQueuedRequestComposerDraft()
-            refreshSteeringAvailability()
-        }
+            let queue = project.queuedRequests ?? []
+            if queuedRequests != queue {
+                queuedRequests = queue
+                queuedRequestErrors = [:]; queuePauseReason = nil
+                queuePaused = !queue.isEmpty; queueCanAdvance = false
+            }
+            if let editing = editingQueuedRequestID, !queue.contains(where: { $0.id == editing }) {
+                restoreQueuedRequestComposerDraft()
+                refreshSteeringAvailability()
+            }
+            if projectName != project.projectName { projectName = project.projectName }
+            if projectMaterials != project.projectMaterials ?? [] { projectMaterials = project.projectMaterials ?? [] }
+            if library.items != project.library ?? [] { library = ProjectLibrary(validated: project.library ?? []) }
+            projectActivity.replaceTasks(with: project.taskAudits ?? [])
+        } else { projectActivity.updateTasks(from: project.taskAudits ?? []) }
         let settings = normalizedCodexSettings(project.codexSettings ?? CodexProjectSettings())
         if queuedRequestComposerDraft != nil {
             queuedRequestComposerDraft?.prompt = project.draftPrompt ?? ""
@@ -4510,23 +4585,21 @@ final class AppState {
             if codexSettings != settings { codexSettings = settings }
         }
 
-        if projectName != project.projectName { projectName = project.projectName }
         if recentPartColors != project.recentPartColors ?? [] { recentPartColors = project.recentPartColors ?? [] }
-        if projectMaterials != project.projectMaterials ?? [] { projectMaterials = project.projectMaterials ?? [] }
-        if library.items != project.library ?? [] { library = ProjectLibrary(validated: project.library ?? []) }
         let expanded = Set(project.libraryExpandedFolderIDs ?? [])
         if libraryExpandedFolderIDs != expanded { libraryExpandedFolderIDs = expanded }
         saveNewCopiesLibrary = project.saveNewCopiesLibrary ?? false
         if partsPaneFraction != project.partsPaneFraction { partsPaneFraction = project.partsPaneFraction }
-        if taskAudits != project.taskAudits ?? [] { projectActivity.replaceTasks(with: project.taskAudits ?? [], keepingRunning: !merge.loadsContents) }
 
         let shown = revisions.first { $0.id == selectedRevisionID }
         let camera = mesh == nil ? nil : viewportView?.userCameraRig, section = viewportView?.userSectionPlane
-        if messages != project.messages { messages = project.messages }
-        if let focus = conversationFocus, !messages.contains(where: { $0.id == focus.messageID }) { conversationFocus = nil }
-        revisions = keepingPreviews(project.revisions)
-        if let display = demonstrationDisplay,
-           demonstration(forResponse: display.responseMessageID, index: display.index) != display.demonstration { stopDemonstration() }
+        if merge.loadsContents {
+            if messages != project.messages { messages = project.messages }
+            if let focus = conversationFocus, !messages.contains(where: { $0.id == focus.messageID }) { conversationFocus = nil }
+            revisions = keepingPreviews(project.revisions)
+            if let display = demonstrationDisplay,
+               demonstration(forResponse: display.responseMessageID, index: display.index) != display.demonstration { stopDemonstration() }
+        } else { showViewSettings(of: project.revisions) }
         let selected = revisions.first { $0.id == project.selectedRevisionID }
         let reloads = selected?.id != shown?.id || selected?.model != shown?.model
         if selectedRevisionID != selected?.id { selectedRevisionID = selected?.id }
@@ -4553,7 +4626,11 @@ final class AppState {
             scheduleProjectThumbnail()
         }
 
-        savedProject = merge.needsSave ? file : Self.withoutPreviews(projectSnapshot())
+        var saved = merge.needsSave ? file : Self.withoutPreviews(projectSnapshot())
+        // A task running elsewhere shows as interrupted, which is no change made here.
+        let tasks = Dictionary(taskAudits.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        saved.taskAudits = saved.taskAudits?.map { $0.status == "running" ? tasks[$0.id] ?? $0 : $0 }
+        savedProject = saved
         saveConflict = nil; presentedSaveConflict = nil
         saveStatus = nil; hasUnsavedChanges = merge.needsSave
         holdsDerivedSaves = true
@@ -4581,6 +4658,28 @@ final class AppState {
         else { mesh = nil; builtRevisionID = nil; selectedSolids = []; selectedPartNodeIDs = []; hiddenSolids = [] }
     }
 
+    /// The parts hidden, posed and collapsed elsewhere. Agents' work depends
+    /// on the versions, so they change only when these do.
+    private func showViewSettings(of incoming: [ProjectRevision]) {
+        let incoming = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var updated = revisions, changed = false
+        for index in updated.indices {
+            guard let taken = incoming[updated[index].id] else { continue }
+            if (updated[index].hiddenSolids ?? []) != (taken.hiddenSolids ?? []) {
+                updated[index].hiddenSolids = taken.hiddenSolids; changed = true
+            }
+            if (updated[index].jointPositions ?? [:]) != (taken.jointPositions ?? [:]) {
+                updated[index].jointPositions = taken.jointPositions; changed = true
+            }
+            if (updated[index].partLayout?.collapsedNodeIDs ?? []) != (taken.partLayout?.collapsedNodeIDs ?? []) {
+                if updated[index].partLayout == nil { updated[index].partLayout = taken.partLayout }
+                else { updated[index].partLayout?.collapsedNodeIDs = taken.partLayout?.collapsedNodeIDs ?? [] }
+                changed = true
+            }
+        }
+        if changed { revisions = updated }
+    }
+
     /// Versions keep the previews this session built for them.
     private func keepingPreviews(_ incoming: [ProjectRevision]) -> [ProjectRevision] {
         let current = Dictionary(revisions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -4595,18 +4694,6 @@ final class AppState {
             revision.hiddenSolids = restored.hidden.sorted()
             revision.preview = preview
             return revision
-        }
-    }
-
-    /// Sends the request once the file has been checked. A newer version is
-    /// shown first, and the request stays in the composer to send on it.
-    private func submit(after check: Task<Void, Never>) {
-        let session = projectSessionID, loaded = newerVersionsLoaded, text = prompt
-        Task { [weak self] in
-            await check.value
-            guard let self, self.projectSessionID == session, self.newerVersionsLoaded == loaded,
-                  self.saveConflict == nil, self.prompt == text else { return }
-            self.submit()
         }
     }
 
@@ -4998,7 +5085,7 @@ extension AppState {
                              expectedStateToken: String, key: String, snapshot: ProjectAgentSnapshot) throws -> UUID {
         guard projectReady, !preserveUnreadableSession, projectID == snapshot.projectID,
               projectSessionID == snapshot.editingID, agentStateToken == expectedStateToken,
-              expectedStateToken == snapshot.stateToken, !isWorking else {
+              expectedStateToken == snapshot.stateToken, !isWorking, !isResolvingSaveConflict else {
             throw ProjectAgentError.conflict("The design changed or is busy. Start a new task against its current state before committing.")
         }
         guard projectActivity.isRunningExternal(id: taskID) else { throw ProjectAgentError.unavailable }
@@ -5028,7 +5115,7 @@ extension AppState {
 
     /// Await the existing writer without canceling any other design work.
     func flushExternalAgentCommit() async throws {
-        defer { showStoredRevisionIfNeeded() }
+        defer { showStoredRevisionIfNeeded(); drainQueueIfPossible() }
         try await flushProject()
     }
 

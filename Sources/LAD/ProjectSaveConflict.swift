@@ -41,6 +41,13 @@ struct ProjectSaveConflict: LocalizedError, Sendable, Equatable {
     }
 }
 
+/// The open design's file is gone, or its place is taken by something else.
+struct ProjectFileMissing: LocalizedError, Sendable {
+    var errorDescription: String? {
+        "The design changed outside LAD. Open the latest .lad file before continuing, or save a separate copy."
+    }
+}
+
 /// Asks what to do when a design's file and its window both have changes the
 /// other lacks.
 @MainActor

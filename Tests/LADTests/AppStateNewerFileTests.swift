@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import SwiftUI
 import XCTest
@@ -334,12 +335,10 @@ final class AppStateNewerFileTests: XCTestCase {
     func testCancelingQuitShowsTheNewerVersionFoundWhileSaving() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
-        let other = fixture.newState()
+        // Another design can't be saved, and its question is answered with Cancel.
+        let other = fixture.newState(savingIn: fixture.directory.appendingPathComponent("missing/folder", isDirectory: true))
         other.newProjectWithSubmittedRequest()
-        let coordinator = ProjectWindowCoordinator(closeSession: {
-            await $0.prepareToQuit()
-            if $0 === other { other.prompt = "Unsaved" }
-        }, saveUnsavedProject: { _ in false })
+        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in false })
         coordinator.register(state, id: UUID(), sourceURL: fixture.url)
         coordinator.register(other, id: UUID(), sourceURL: nil)
         let version = ProjectRevision(model: try await fixture.cachedModel("second"), parts: fixture.parts)
@@ -355,11 +354,7 @@ final class AppStateNewerFileTests: XCTestCase {
         let fixture = try await Fixture(self)
         let state = fixture.state
         let identity = UUID()
-        var other = try ProjectStore.read(from: fixture.url, caching: false)
-        other.projectID = identity; other.messages = [ChatMessage(role: "user", content: "Another design")]
-        let elsewhere = fixture.url.deletingLastPathComponent().appendingPathComponent(".other")
-        try ProjectStore.write(other, to: elsewhere, thumbnail: other.thumbnailData)
-        _ = try FileManager.default.replaceItemAt(fixture.url, withItemAt: elsewhere)
+        try fixture.replaceWithAnotherDesign(identity)
         try await fixture.waitUntil("the design asks which version to keep") { state.saveConflict != nil }
         XCTAssertEqual(state.messages.last?.content, "Make a bracket")
         try await state.resolveSaveConflict(.useNewer)
@@ -439,6 +434,319 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertEqual(state.messages.last?.content, "Asked elsewhere")
     }
 
+    // MARK: - Work on both Macs at once
+
+    func testTextTypedElsewhereSurvivesARequestRunningHere() async throws {
+        let codex = try FakeCodex(responseJSON: Self.reply, delay: 6)
+        let fixture = try await Fixture(self, codex: codex)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        here.prompt = "Asked here"
+        here.submit()
+        XCTAssertTrue(here.hasRequestInProgress)
+        try await fixture.waitUntil("the request shows elsewhere") { there.messages.contains { $0.content == "Asked here" } && there.prompt.isEmpty }
+        there.prompt = "Typed elsewhere"
+        there.showGrid = false
+        try await fixture.waitUntil("the text shows here") { here.prompt == "Typed elsewhere" && !here.showGrid }
+        XCTAssertTrue(here.hasRequestInProgress)
+        try await fixture.waitUntil("the request ends") { !here.hasRequestInProgress && !here.hasUnsavedChanges }
+        try await fixture.waitUntil("its reply shows elsewhere") { there.messages.last?.content == "Done." }
+        XCTAssertEqual(there.prompt, "Typed elsewhere")
+        XCTAssertFalse(there.showGrid)
+        let saved = try ProjectStore.read(from: fixture.url, caching: false)
+        XCTAssertEqual(saved.draftPrompt, "Typed elsewhere")
+        XCTAssertEqual(saved.taskAudits?.map(\.status), ["completed"])
+        XCTAssertNil(here.saveConflict); XCTAssertNil(there.saveConflict)
+    }
+
+    func testAnExternalAgentsWorkGoesOnThroughViewChangesElsewhere() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        let id = UUID()
+        try here.beginExternalAgentAudit(id: id, client: ProjectExternalAgentIdentity(clientID: UUID().uuidString, name: "Agent"), request: "Make it taller")
+        try await fixture.waitUntil("the task shows elsewhere") { there.taskAudits.contains { $0.id == id } && !here.hasUnsavedChanges }
+        let token = here.agentStateToken
+        there.showGrid.toggle()
+        try await fixture.waitUntil("the view change shows here") { here.showGrid == there.showGrid && !here.hasUnsavedChanges }
+        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).taskAudits?.first?.status, "running")
+        XCTAssertEqual(here.agentStateToken, token)
+        XCTAssertTrue(here.projectActivity.isRunningExternal(id: id))
+        here.finishExternalAgentAudit(id: id, status: "completed")
+        try await fixture.waitUntil("its end shows elsewhere") { there.taskAudits.first { $0.id == id }?.status == "completed" }
+    }
+
+    func testLookingAtAnOlderVersionGoesOnWhileMessagesArrive() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let first = try XCTUnwrap(state.selectedRevisionID)
+        let version = ProjectRevision(model: try await fixture.cachedModel("second"), parts: fixture.parts)
+        try fixture.changeElsewhere { $0.revisions.append(version); $0.selectedRevisionID = version.id }
+        try await fixture.waitUntil("the new version shows") { state.selectedRevisionID == version.id && !state.isWorking }
+        state.selectRevision(first)
+        try await fixture.waitUntil("the older one shows") { state.selectedRevisionID == first && !state.isWorking && !state.hasUnsavedChanges }
+        try fixture.changeElsewhere { $0.selectedRevisionID = version.id; $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        try await fixture.waitUntil("the message arrives") { state.messages.last?.content == "Asked elsewhere" }
+        XCTAssertEqual(state.selectedRevisionID, first)
+        XCTAssertFalse(state.hasUnsavedChanges)
+    }
+
+    func testBothSidesAttachmentsAreKeptOrAskedAbout() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        func files(_ prefix: String, _ count: Int) -> [SourceAttachment] {
+            (0..<count).map { SourceAttachment(name: "\(prefix)\($0).py", path: "/tmp/\(prefix)\($0).py", content: "x = \($0)", sha256: SHA256.hexDigest(Data("x = \($0)".utf8))) }
+        }
+        state.pendingAttachments = files("here", 2)
+        try fixture.changeElsewhere { $0.draftAttachments = files("there", 2) }
+        try await fixture.waitUntil("all are kept") { state.pendingAttachments.count == 4 && !state.hasUnsavedChanges }
+        state.pendingAttachments = files("again", 3)
+        try fixture.changeElsewhere { $0.draftAttachments = files("more", 3) }
+        try await fixture.waitUntil("too many for one request ask") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.keepBoth)
+        XCTAssertEqual(state.pendingAttachments.map(\.name), ["more0.py", "more1.py", "more2.py"])
+        let copy = try ProjectStore.read(from: fixture.directory.appendingPathComponent("Design copy.lad"), caching: false)
+        XCTAssertEqual(copy.draftAttachments?.map(\.name), ["again0.py", "again1.py", "again2.py"])
+        XCTAssertFalse(state.hasUnsavedChanges, state.saveStatus ?? "")
+    }
+
+    func testAFolderCollapsedHereAndRemovedElsewhereLeavesTheDesignSavable() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        state.createPartFolder(named: "Group")
+        let folder = try XCTUnwrap(state.partTree.first { $0.isGroup }?.id)
+        try await fixture.waitUntil("the folder is saved") { !state.hasUnsavedChanges }
+        try fixture.changeElsewhere { try $0.revisions[0].partLayout?.ungroup(folder) }
+        state.setPartFolderExpanded(folder, isExpanded: false)
+        try await fixture.waitUntil("the folder is gone") { !state.partTree.contains { $0.isGroup } && !state.hasUnsavedChanges }
+        XCTAssertNil(state.saveStatus)
+    }
+
+    // MARK: - Requests and the newest version
+
+    func testARequestMadeWhileAChoiceIsCarriedOutStaysInTheComposer() async throws {
+        for choice in [ProjectSaveConflictPrompt.Choice.useNewer, .keepBoth, .overwrite] {
+            let codex = try FakeCodex(responseJSON: Self.reply, delay: 1)
+            let fixture = try await Fixture(self, codex: codex)
+            let state = fixture.state
+            state.prompt = "The next request"
+            try fixture.changeBothSides()
+            try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+            let resolving = Task { try await state.resolveSaveConflict(choice) }
+            await Task.yield()
+            state.submit()
+            XCTAssertFalse(state.hasRequestInProgress)
+            try await resolving.value
+            if choice == .overwrite {
+                try await fixture.waitUntil("the request is answered") { state.messages.last?.content == "Done." && !state.hasRequestInProgress }
+                XCTAssertTrue(state.messages.contains { $0.content == "The next request" })
+            } else {
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertFalse(state.hasRequestInProgress)
+                XCTAssertEqual(state.prompt, "The next request")
+                XCTAssertEqual(state.messages.last?.content, "Asked elsewhere")
+            }
+        }
+    }
+
+    func testARequestSentWithTheColorEditorOpenWaitsForTheNewerVersion() async throws {
+        let codex = try FakeCodex(responseJSON: Self.reply, delay: 1)
+        let fixture = try await Fixture(self, codex: codex)
+        let state = fixture.state
+        state.beginPartColorEdit(for: "body")
+        XCTAssertNotNil(state.partColorEditor)
+        try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertNotEqual(state.messages.last?.content, "Asked elsewhere", "The editor stays")
+        state.prompt = "Asked here"
+        state.submit()
+        try await fixture.waitUntil("the newer version shows") { state.messages.last?.content == "Asked elsewhere" }
+        XCTAssertFalse(state.hasRequestInProgress)
+        XCTAssertEqual(state.prompt, "Asked here")
+        XCTAssertNil(state.partColorEditor)
+        state.submit()
+        try await fixture.waitUntil("the request is answered") { state.messages.last?.content == "Done." && !state.hasUnsavedChanges }
+        XCTAssertNil(state.saveConflict)
+    }
+
+    func testAResumedQueueStartsOnTheNewestVersion() async throws {
+        let codex = try FakeCodex(responseJSON: Self.reply, delay: 1)
+        let fixture = try await Fixture(self, codex: codex)
+        try fixture.changeElsewhere { $0.queuedRequests = [ProjectQueuedRequest(content: "Queued")]; $0.queuePaused = true }
+        let state = fixture.state
+        try await fixture.waitUntil("the queued request shows") { state.queuedRequests.count == 1 }
+        try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        state.resumeQueue()
+        XCTAssertFalse(state.hasRequestInProgress, "The file is checked first")
+        try await fixture.waitUntil("the request is answered") { state.messages.last?.content == "Done." && !state.hasUnsavedChanges }
+        let asked = state.messages.filter { $0.role == "user" }.map(\.content)
+        XCTAssertEqual(asked, ["Make a bracket", "Asked elsewhere", "Queued"])
+        XCTAssertNil(state.saveConflict)
+    }
+
+    // MARK: - Files that can't be read
+
+    func testChangesHeldForAFileThatStaysUnreadableAreAskedAbout() async throws {
+        for later in [true, false] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            state.newerFileArrivalLimit = .seconds(2)
+            state.isWorking = true
+            try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+            try await Task.sleep(for: .milliseconds(600))
+            state.messages.append(ChatMessage(role: "assistant", content: "Made here"))
+            state.showGrid.toggle()
+            try fixture.breakFile(later: later)
+            state.isWorking = false
+            try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+            try await state.resolveSaveConflict(later ? .keepBoth : .overwrite)
+            XCTAssertNil(state.saveConflict); XCTAssertFalse(state.hasUnsavedChanges)
+            XCTAssertEqual(state.messages.last?.content, "Made here")
+            let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL), caching: false)
+            XCTAssertEqual(saved.messages.last?.content, "Made here")
+            XCTAssertEqual(state.projectURL?.lastPathComponent, later ? "Design copy.lad" : "Design.lad")
+        }
+    }
+
+    func testARequestForAFileThatStaysUnreadableAsksFirst() async throws {
+        let codex = try FakeCodex(responseJSON: Self.reply, delay: 1)
+        let fixture = try await Fixture(self, codex: codex)
+        let state = fixture.state
+        state.newerFileArrivalLimit = .seconds(2)
+        state.prompt = "Asked here"
+        try await fixture.waitUntil("the text is saved") { !state.hasUnsavedChanges }
+        try fixture.breakFile(later: false)
+        state.submit()
+        try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        XCTAssertEqual(state.prompt, "Asked here")
+        try await state.resolveSaveConflict(.cancel)
+        state.submit()
+        XCTAssertTrue(state.hasRequestInProgress, "The user goes on with this version")
+        try await fixture.waitUntil("the design asks again") { !state.hasRequestInProgress && state.saveConflict != nil }
+        try await state.resolveSaveConflict(.overwrite)
+        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).messages.last?.content, "Done.")
+    }
+
+    // MARK: - Names
+
+    func testADesignRenamedByLADElsewhereIsFollowed() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        try there.renameProject(to: "Wall bracket")
+        try await fixture.waitUntil("the name shows here") { here.projectURL?.lastPathComponent == "Wall bracket.lad" && here.title == "Wall bracket" }
+        XCTAssertFalse(here.hasUnsavedChanges)
+
+        // A new title names the file of a design without a name of its own.
+        here.messages.append(ChatMessage(role: "user", content: "Asked here")); here.showGrid.toggle()
+        try await fixture.waitUntil("the message shows elsewhere") { there.messages.last?.content == "Asked here" && !there.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["Wall bracket.lad"])
+        await here.prepareToQuit()
+        XCTAssertFalse(here.hasUnsavedChanges, here.saveStatus ?? "")
+    }
+
+    func testANewTitleElsewhereAndClosingAtOnceLeaveOneFile() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        var model = try await fixture.cachedModel("third")
+        model.title = "Shelf"
+        let version = ProjectRevision(model: model, parts: fixture.parts)
+        there.revisions.append(version); there.selectedRevisionID = version.id; there.showGrid.toggle()
+        // The other window is untouched and closes before it hears of this.
+        await there.prepareToQuit()
+        await here.prepareToQuit()
+        XCTAssertFalse(here.hasUnsavedChanges, here.saveStatus ?? "")
+        XCTAssertNil(here.saveConflict)
+        XCTAssertEqual(try fixture.designs(), ["Shelf.lad"])
+        XCTAssertEqual(here.revisions.count, 2)
+    }
+
+    func testAFileRenamedInFinderNamesTheDesign() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        try FileManager.default.moveItem(at: fixture.url, to: fixture.directory.appendingPathComponent("My bracket.lad"))
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        try await fixture.waitUntil("the design is saved there") { !state.hasUnsavedChanges && state.projectDisplayName == "My bracket" }
+        XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
+        let saved = try ProjectStore.read(from: fixture.directory.appendingPathComponent("My bracket.lad"), caching: false)
+        XCTAssertEqual(saved.messages.last?.content, "Asked here")
+        XCTAssertEqual(saved.projectName, "My bracket")
+    }
+
+    func testAnOlderCopyIsNotTakenForTheDeletedDesign() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let copy = fixture.directory.appendingPathComponent("Design backup.lad")
+        try FileManager.default.copyItem(at: fixture.url, to: copy)
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        try await fixture.waitUntil("the change is saved") { !state.hasUnsavedChanges }
+        let backup = try Data(contentsOf: copy.appendingPathComponent("project.json"))
+        try FileManager.default.removeItem(at: fixture.url)
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the save fails") { state.saveStatus?.hasPrefix("Not saved: The design changed outside LAD.") == true }
+        XCTAssertEqual(state.messages.last?.content, "Asked here")
+        XCTAssertEqual(state.projectURL?.lastPathComponent, "Design.lad")
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("project.json")), backup)
+    }
+
+    // MARK: - Choices in unusual places
+
+    func testOverwritingReplacesAnotherDesignInTheFilesPlace() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        try fixture.replaceWithAnotherDesign()
+        try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.overwrite)
+        XCTAssertNil(state.saveConflict); XCTAssertFalse(state.hasUnsavedChanges)
+        let saved = try ProjectStore.read(from: fixture.url, caching: false)
+        XCTAssertEqual(saved.projectID, state.projectDocumentID)
+        XCTAssertEqual(saved.messages.last?.content, "Make a bracket")
+        state.messages.append(ChatMessage(role: "user", content: "Later")); state.showGrid.toggle()
+        try await fixture.waitUntil("later changes are saved") { !state.hasUnsavedChanges }
+        XCTAssertNil(state.saveStatus)
+    }
+
+    func testKeepBothWorksForAFileNamedAsDesignsCannotBe() async throws {
+        let fixture = try await Fixture(self)
+        let outside = fixture.directory.deletingLastPathComponent().appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        // Finder shows the colon as a slash.
+        let url = outside.appendingPathComponent("Front:rear.lad")
+        var project = try ProjectStore.read(from: fixture.url, caching: false)
+        project.projectID = UUID()
+        try ProjectStore.write(project, to: url)
+        let state = fixture.newState()
+        state.loadProject(try ProjectAutosaveStore.readProject(from: url), from: url)
+        try await fixture.waitUntil("the design is open") { !state.isWorking && !state.hasUnsavedChanges }
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        project = try ProjectStore.read(from: url, caching: false)
+        project.messages.append(ChatMessage(role: "user", content: "Asked elsewhere"))
+        try ProjectStore.write(project, to: url)
+        try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.keepBoth)
+        XCTAssertEqual(state.messages.last?.content, "Asked elsewhere")
+        let copy = try ProjectStore.read(from: outside.appendingPathComponent("Front:rear copy.lad"), caching: false)
+        XCTAssertEqual(copy.messages.last?.content, "Asked here")
+        XCTAssertEqual(copy.projectName, "Front rear copy")
+    }
+
+    func testADesignOpenedInAnotherWindowWhileClosingShowsItsNewerVersion() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let version = ProjectRevision(model: try await fixture.cachedModel("second"), parts: fixture.parts)
+        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in true })
+        let id = UUID(), otherID = UUID()
+        let receiver = fixture.newState(); receiver.newProject()
+        coordinator.register(state, id: id, sourceURL: fixture.url)
+        coordinator.register(receiver, id: otherID, sourceURL: nil)
+        try fixture.changeElsewhere { $0.revisions.append(version); $0.selectedRevisionID = version.id }
+        coordinator.windowClosed(id)
+        coordinator.replaceProject(at: fixture.url, in: otherID)
+        try await fixture.waitUntil("the newer version shows") { state.agentSnapshot().preview != nil && state.selectedRevisionID == version.id }
+        XCTAssertTrue(coordinator.agentProjects.first === state)
+    }
+
     func testReadingTheSameFileAgainIsTheSameConflict() {
         let url = URL(fileURLWithPath: "/tmp/Design.lad")
         let conflict = ProjectSaveConflict(file: ProjectFileOrigin(url: url, data: Data("newer".utf8)))
@@ -456,6 +764,8 @@ final class AppStateNewerFileTests: XCTestCase {
         await fulfillment(of: [changed], timeout: 5)
         withExtendedLifetime(monitor) {}
     }
+
+    private static let reply = #"{"status":"message","message":"Done.","model":null,"assetIDs":[]}"#
 
     private static func files(in folder: URL) throws -> Set<String> {
         Set(try FileManager.default.subpathsOfDirectory(atPath: folder.path).filter {
@@ -513,8 +823,8 @@ final class AppStateNewerFileTests: XCTestCase {
             }
         }
 
-        func newState() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: python,
+        func newState(savingIn folder: URL? = nil) -> AppState {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: folder ?? directory), python: python,
                                  thumbnailRenderer: { _, _ in Self.thumbnail }, geometryCache: cache, defaults: preferences.defaults)
             states.append(state)
             return state
@@ -553,6 +863,26 @@ final class AppStateNewerFileTests: XCTestCase {
         func changeBothSides() throws {
             state.messages.append(ChatMessage(role: "user", content: "Asked here"))
             try changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        }
+
+        func replaceWithAnotherDesign(_ identity: UUID = UUID()) throws {
+            var other = try ProjectStore.read(from: url, caching: false)
+            other.projectID = identity
+            other.messages = [ChatMessage(role: "user", content: "Another design")]
+            let elsewhere = directory.appendingPathComponent(".other")
+            try ProjectStore.write(other, to: elsewhere, thumbnail: other.thumbnailData)
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: elsewhere)
+        }
+
+        /// Leaves a manifest from a later LAD, or half of one.
+        func breakFile(later: Bool) throws {
+            var data = try bytes()
+            if later {
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                object["formatVersion"] = ProjectPackage.formatVersion + 1
+                data = try JSONSerialization.data(withJSONObject: object)
+            } else { data = data.prefix(data.count / 2) }
+            try data.write(to: url.appendingPathComponent("project.json"), options: .atomic)
         }
 
         /// The design's window as it ships.

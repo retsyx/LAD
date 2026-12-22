@@ -56,7 +56,7 @@ actor ProjectAutosaveStore {
     func write(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL? = nil,
                preferExactName: Bool = false, resolving conflict: ProjectSaveConflict? = nil) throws -> URL {
         if let previous = saved[projectID], sequence <= previous.sequence {
-            guard FileManager.default.fileExists(atPath: previous.url.path) else { throw changedExternally() }
+            guard FileManager.default.fileExists(atPath: previous.url.path) else { throw ProjectFileMissing() }
             return previous.url
         }
         observations.withLock { $0.writing = true }
@@ -89,7 +89,7 @@ actor ProjectAutosaveStore {
             source = try ownedSource(proposed, project: portable, projectID: projectID, previous: previous, resolving: conflict)
         }
         if source == nil, previous != nil || preferred.map({ portable.fileOrigin?.matches($0) == true }) == true {
-            throw changedExternally()
+            throw ProjectFileMissing()
         }
         let managesFilename: Bool
         if let source {
@@ -112,7 +112,7 @@ actor ProjectAutosaveStore {
                 remember(result, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
                 return result.url
             }
-            throw changedExternally()
+            throw ProjectFileMissing()
         }
 
         // A deliberate inline rename can reclaim its exact name after a
@@ -201,30 +201,53 @@ actor ProjectAutosaveStore {
         try readSnapshot(from: url).project
     }
 
-    /// Whether a design's file changed since this writer last wrote or checked
-    /// it, from two file attributes. A save in progress checks for itself.
+    /// Whether a design's file changed or left its place since this writer
+    /// last wrote or checked it, from two file attributes. A save in progress
+    /// checks for itself.
     nonisolated func hasUncheckedFile(projectID: UUID) -> Bool {
-        let file = observations.withLock { $0.writing ? nil : $0.files[projectID] }
-        guard let file, let current = try? Self.fingerprint(file.url) else { return false }
-        return current != file.fingerprint
+        guard let file = observations.withLock({ $0.writing ? nil : $0.files[projectID] }) else { return false }
+        return (try? Self.fingerprint(file.url)) != file.fingerprint
     }
 
-    /// The design's file when it is no longer the one last read or written
-    /// here; nil while it is, and when it is gone, which the next save
-    /// reports. Throws while only part of the file has arrived.
-    func newerProject(projectID: UUID, origin: ProjectFileOrigin?, at url: URL) throws -> LADProject? {
+    /// What became of an open design's file.
+    enum FileState: Sendable {
+        /// Still the file last read or written here.
+        case unchanged
+        /// Gone, or not the file of this design that a save expects.
+        case missing
+        case newer(NewerFile)
+    }
+
+    struct NewerFile: Sendable {
+        var project: LADProject
+        /// Where the file is now. LAD on another Mac renames it with the design.
+        var url: URL
+        /// The name someone gave the file itself in the default folder, where
+        /// a design and its file share one.
+        var givenName: String?
+    }
+
+    /// Finds the design's file, also under a new name in its folder, and
+    /// reads it when it is no longer the one last read or written here.
+    /// Throws while only part of it has arrived.
+    func checkFile(projectID: UUID, origin: ProjectFileOrigin?, at url: URL) throws -> FileState {
         var located = URL(fileURLWithPath: url.path, isDirectory: false)
+        if !FileManager.default.fileExists(atPath: located.path) {
+            // This writer's own rename, which the window is about to learn of.
+            if let own = saved[projectID]?.url, own.path != located.path, FileManager.default.fileExists(atPath: own.path) { return .unchanged }
+            guard let moved = try renamedFile(projectID: projectID, from: located) else { return .missing }
+            located = moved
+        }
         located.removeAllCachedResourceValues()
         let status = (try? located.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
         // iCloud may know of a newer file before it has any of it.
         if let status, status != .current { try? FileManager.default.startDownloadingUbiquitousItem(at: located) }
-        guard FileManager.default.fileExists(atPath: located.path) else { return nil }
-        let prior = saved[projectID].flatMap { $0.origin.matches(url) ? $0 : nil }
-        let supplied = origin.flatMap { $0.matches(url) ? $0 : nil }
+        let prior = saved[projectID].flatMap { $0.origin.matches(located) ? $0 : nil }
+        let supplied = origin.flatMap { $0.matches(located) ? $0 : nil }
         let (expected, fingerprint) = Self.baseline(supplied: supplied, prior: prior)
         if let fingerprint, (try? Self.fingerprint(located)) == fingerprint {
             observe(located, fingerprint: fingerprint, projectID: projectID)
-            return nil
+            return .unchanged
         }
         if status == .notDownloaded { throw LADError.message("The design is still being downloaded.") }
         let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -241,8 +264,41 @@ actor ProjectAutosaveStore {
         guard let outcome else { throw coordinationError ?? NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError) }
         let (project, current) = try outcome.get()
         observe(located, fingerprint: current, projectID: projectID)
-        return project
+        guard let project else { return .unchanged }
+        var newer = NewerFile(project: project, url: ProjectFileOrigin.documentURL(located))
+        if located.path != url.standardizedFileURL.path, isManaged(located, directory: managedDirectory) {
+            let name = project.projectName ?? Self.filenameStem(project.revisions.last?.model.title ?? "Untitled design")
+            if Self.matchingStem(located, stem: name) == nil {
+                newer.givenName = try? ProjectNaming.userName(located.deletingPathExtension().lastPathComponent)
+            }
+        }
+        return .newer(newer)
     }
+
+    /// The design's file under another name in the same folder: the package
+    /// itself, or one saved since in its place. A copy made of it in Finder
+    /// keeps its older date and is a separate file.
+    private func renamedFile(projectID: UUID, from url: URL) throws -> URL? {
+        guard let known = observations.withLock({ $0.files[projectID]?.fingerprint }),
+              let designs = try? FileManager.default.contentsOfDirectory(at: url.deletingLastPathComponent(), includingPropertiesForKeys: nil,
+                                                                         options: [.skipsHiddenFiles]) else { return nil }
+        var later: [URL] = []
+        for design in designs where Self.isProjectFile(design) {
+            guard let found = try? Self.fingerprint(design) else { continue }
+            if found.inode == known.inode {
+                if try ProjectStore.projectID(at: design) == projectID { return design }
+            } else if found.modified > known.modified, (try? ProjectStore.projectID(at: design)) == projectID { later.append(design) }
+        }
+        return later.count == 1 ? later[0] : nil
+    }
+
+    /// The file as a conflict names it, even when it can't be read as a design.
+    func fileConflict(at url: URL) -> ProjectSaveConflict {
+        ProjectSaveConflict(file: ProjectFileOrigin(url: url, data: (try? ProjectStore.readArchive(from: url)) ?? Data()))
+    }
+
+    /// Whether a later version of LAD wrote the file. Waiting doesn't change that.
+    nonisolated static func isUnsupported(_ url: URL) -> Bool { ProjectPackage.isUnsupported(at: url) }
 
     private func observe(_ url: URL, fingerprint: Fingerprint, projectID: UUID) {
         observations.withLock { $0.files[projectID] = Observations.File(url: url, fingerprint: fingerprint) }
@@ -262,7 +318,9 @@ actor ProjectAutosaveStore {
         }
         var copy = project
         copy.projectID = identity
-        copy.projectName = try ProjectNaming.userName(destination!.deletingPathExtension().lastPathComponent)
+        let name = destination!.deletingPathExtension().lastPathComponent
+        // A file outside the default folder can have a name designs can't.
+        copy.projectName = try (try? ProjectNaming.userName(name)) ?? ProjectNaming.userName(Self.filenameStem(name))
         copy.fileOrigin = nil
         return (destination!, try writeCopy(copy, to: destination!, preserving: url))
     }
@@ -291,20 +349,7 @@ actor ProjectAutosaveStore {
                 try protectSource(at: writable)
                 // Explicit replacement publishes a fully prepared package, including
                 // when the destination contains a different project's identity.
-                let staging = writable.deletingLastPathComponent()
-                    .appendingPathComponent(".LAD-copy-\(UUID().uuidString).lad", isDirectory: true)
-                defer {
-                    ProjectStore.releaseCache(for: staging)
-                    try? FileManager.default.removeItem(at: staging)
-                }
-                let manifest = try ProjectStore.write(project, to: staging, thumbnail: project.thumbnailData)
-                if FileManager.default.fileExists(atPath: writable.path) {
-                    _ = try FileManager.default.replaceItemAt(writable, withItemAt: staging,
-                                                              options: .usingNewMetadataOnly)
-                } else {
-                    try FileManager.default.moveItem(at: staging, to: writable)
-                }
-                return try Self.receipt(at: writable, manifest: manifest)
+                return try Self.receipt(at: writable, manifest: try Self.publish(project, to: writable))
             }
         }
         guard let outcome else { throw coordinationError ?? NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError) }
@@ -317,6 +362,23 @@ actor ProjectAutosaveStore {
             else { saved.removeValue(forKey: id) }
         }
         return written.origin
+    }
+
+    /// Puts a complete new package in place of whatever is there.
+    private static func publish(_ project: LADProject, to url: URL) throws -> Data {
+        let staging = url.deletingLastPathComponent()
+            .appendingPathComponent(".LAD-copy-\(UUID().uuidString).lad", isDirectory: true)
+        defer {
+            ProjectStore.releaseCache(for: staging)
+            try? FileManager.default.removeItem(at: staging)
+        }
+        let manifest = try ProjectStore.write(project, to: staging, thumbnail: project.thumbnailData)
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: staging, options: .usingNewMetadataOnly)
+        } else {
+            try FileManager.default.moveItem(at: staging, to: url)
+        }
+        return manifest
     }
 
     @discardableResult
@@ -353,6 +415,8 @@ actor ProjectAutosaveStore {
         var coordinationError: NSError?
         var outcome: Result<WriteReceipt?, Error>?
         let moving = source.map { $0.standardizedFileURL.path != destination.standardizedFileURL.path } ?? false
+        // Overwriting can replace a file that isn't a readable version of this design.
+        let replaces = conflict != nil && source.map { (try? ProjectStore.read(from: $0).projectID) != projectID } ?? false
         let accessor: (URL?, URL) -> Void = { old, target in
             outcome = Result {
                 let expected = destination.deletingLastPathComponent().resolvingSymlinksInPath()
@@ -379,9 +443,10 @@ actor ProjectAutosaveStore {
                     // A removed/replaced source cannot become a new destination.
                     guard manager.fileExists(atPath: old.path),
                           try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
-                        throw self.changedExternally()
+                        throw ProjectFileMissing()
                     }
-                    let manifest = try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData)
+                    let manifest = replaces ? try Self.publish(project, to: old)
+                        : try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData)
                     if moving {
                         coordinator.item(at: old, willMoveTo: target)
                         try ProjectStore.rename(old, to: target)
@@ -399,7 +464,7 @@ actor ProjectAutosaveStore {
                 accessor($0, $1)
             }
         } else {
-            coordinator.coordinate(writingItemAt: destination, options: [], error: &coordinationError) { accessor(source, $0) }
+            coordinator.coordinate(writingItemAt: destination, options: replaces ? .forReplacing : [], error: &coordinationError) { accessor(source, $0) }
         }
         if let outcome {
             return try outcome.get()
@@ -475,10 +540,6 @@ actor ProjectAutosaveStore {
 
     private nonisolated static func isProjectFile(_ url: URL) -> Bool {
         url.isFileURL && url.pathExtension.lowercased() == "lad"
-    }
-
-    private func changedExternally() -> LADError {
-        .message("The design changed outside LAD. Open the latest .lad file before continuing, or save a separate copy.")
     }
 
     private nonisolated static func readSnapshot(from url: URL) throws -> (project: LADProject, fingerprint: Fingerprint) {

@@ -107,21 +107,27 @@ final class ProjectActivityStore: ObservableObject {
         replaceTasks(with: saved)
     }
 
-    /// Shows a newer file's tasks. The images of this session's tasks stay,
-    /// and a task still running here can stay so.
-    func replaceTasks(with saved: [ProjectTaskAudit], keepingRunning: Bool = false) {
-        let running = keepingRunning ? Set(tasks.filter { $0.status == "running" }.map(\.id)) : []
+    /// Shows a newer file's tasks. The images of this session's tasks stay.
+    func replaceTasks(with saved: [ProjectTaskAudit]) {
         cancelPendingSave()
         activeTaskID = nil
-        var restored = saved
-        for index in restored.indices where restored[index].status == "running" && !running.contains(restored[index].id) {
-            restored[index].status = "interrupted"
-            restored[index].finishedAt = Date()
-            for item in restored[index].events.indices where restored[index].events[item].status == "running" {
-                restored[index].events[item].status = "interrupted"
-            }
-        }
-        tasks = restored
+        tasks = saved.map(Self.stopped)
+    }
+
+    /// Takes in the tasks another Mac ran, while those running here go on.
+    func updateTasks(from saved: [ProjectTaskAudit]) {
+        let running = Dictionary(tasks.filter { $0.status == "running" }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let updated = saved.map { running[$0.id] ?? Self.stopped($0) }
+        if tasks != updated { tasks = updated }
+    }
+
+    private static func stopped(_ task: ProjectTaskAudit) -> ProjectTaskAudit {
+        guard task.status == "running" else { return task }
+        var task = task
+        task.status = "interrupted"
+        task.finishedAt = Date()
+        for item in task.events.indices where task.events[item].status == "running" { task.events[item].status = "interrupted" }
+        return task
     }
 
     /// Any immediate document snapshot includes all audit edits, so its save

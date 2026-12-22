@@ -403,7 +403,11 @@ final class ProjectWindowCoordinator: ObservableObject {
             // A superseded flush may ignore cancellation while coordinating a
             // disk write. Finish it before another transition can save this state.
             await previous?.task.value
-            defer { finishReplacement(token, in: id) }
+            defer {
+                finishReplacement(token, in: id)
+                // Saving it to be replaced may have brought in a newer file.
+                if session.state === entry.state { entry.state.continueShowing() }
+            }
             guard replacementIsCurrent(token, in: id, session: session) else { return }
             do {
                 let target = try await replacementTarget(at: canonical, in: id, token: token)
@@ -466,7 +470,6 @@ final class ProjectWindowCoordinator: ObservableObject {
                 focus(id)
             } catch {
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
-                session.state.continueShowing()
                 session.state.error = "Unable to open design. \(error.localizedDescription)"
             }
         }
@@ -691,7 +694,7 @@ final class ProjectWindowCoordinator: ObservableObject {
             closeTasks.removeValue(forKey: token)
             closingURLs = closingURLs.filter { $0.value != token }
         }
-        if !tokens.isEmpty { state.continueShowing() }
+        state.continueShowing()
         return aliases
     }
 

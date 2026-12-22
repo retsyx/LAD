@@ -18,7 +18,8 @@ enum ProjectReconciliation {
         var needsSave: Bool
     }
 
-    /// Nil when both sides changed the contents, and differently.
+    /// Nil when both sides changed the contents, and differently, or when a
+    /// design can't hold what was typed and attached on both.
     static func merge(file: LADProject, open: LADProject, base: LADProject) -> Merge? {
         // Another design in the file's place is not a newer version of this one.
         guard file.projectID == open.projectID else { return nil }
@@ -39,7 +40,10 @@ enum ProjectReconciliation {
             if changed, open[keyPath: path] != file[keyPath: path] { needsSave = true }
         }
         // Another Mac's look through the history leaves this window's version.
-        if loadsContents { keepChanged(\.selectedRevisionID) }
+        // Only new versions there replace the one shown here.
+        if loadsContents, open.selectedRevisionID == base.selectedRevisionID,
+           file.revisions.map(\.id) == base.revisions.map(\.id) { project.selectedRevisionID = open.selectedRevisionID }
+        else if loadsContents { keepChanged(\.selectedRevisionID) }
         else if open.selectedRevisionID != base.selectedRevisionID, open.selectedRevisionID != file.selectedRevisionID { needsSave = true }
         keepChanged(\.codexSettings)
         keepChanged(\.showGrid)
@@ -55,8 +59,9 @@ enum ProjectReconciliation {
             project.selectedRevisionID = file.selectedRevisionID ?? project.revisions.last?.id
         }
 
-        project.draftPrompt = draft(file: file.draftPrompt, open: open.draftPrompt, base: base.draftPrompt)
-        project.draftAttachments = attachments(file: file.draftAttachments, open: open.draftAttachments, base: base.draftAttachments)
+        guard let request = request(file: file, open: open, base: base) else { return nil }
+        project.draftPrompt = request.prompt
+        project.draftAttachments = request.attachments
         if project.draftPrompt != file.draftPrompt || project.draftAttachments != file.draftAttachments { needsSave = true }
 
         let audits = taskAudits(file: file.taskAudits ?? [], open: open.taskAudits ?? [], base: base.taskAudits ?? [])
@@ -83,20 +88,23 @@ enum ProjectReconciliation {
                              base: base.partLayout?.collapsedNodeIDs ?? [])
             // A side without a layout shows the program's own hierarchy.
             if project.revisions[index].partLayout == nil { project.revisions[index].partLayout = open.partLayout ?? file.partLayout }
-            if collapsed.open == collapsed.base { project.revisions[index].partLayout?.collapsedNodeIDs = collapsed.file }
-            else {
-                project.revisions[index].partLayout?.collapsedNodeIDs = collapsed.open
-                if collapsed.open != collapsed.file { needsSave = true }
-            }
+            // The other side may have removed a folder collapsed here.
+            let folders = Set((project.revisions[index].partLayout?.nodes ?? []).flatMap(\.flattened).filter(\.isGroup).map(\.id))
+            let shown = (collapsed.open == collapsed.base ? collapsed.file : collapsed.open).filter(folders.contains)
+            project.revisions[index].partLayout?.collapsedNodeIDs = shown
+            if collapsed.open != collapsed.base, shown != collapsed.file { needsSave = true }
         }
         return Merge(project: project, loadsContents: loadsContents, needsSave: needsSave)
     }
 
-    /// The file as it is, with the window's unsent request kept.
+    /// The file as it is, with the window's unsent request kept if the design
+    /// can hold it beside the file's.
     static func load(_ file: LADProject, keepingRequestOf open: LADProject, base: LADProject?) -> Merge {
         var project = file
-        project.draftPrompt = draft(file: file.draftPrompt, open: open.draftPrompt, base: base?.draftPrompt)
-        project.draftAttachments = attachments(file: file.draftAttachments, open: open.draftAttachments, base: base?.draftAttachments)
+        if let request = request(file: file, open: open, base: base) {
+            project.draftPrompt = request.prompt
+            project.draftAttachments = request.attachments
+        }
         return Merge(project: project, loadsContents: true, needsSave: project.draftPrompt != file.draftPrompt ||
                         project.draftAttachments != file.draftAttachments)
     }
@@ -141,6 +149,14 @@ enum ProjectReconciliation {
         }
     }
 
+    /// Nil when both sides' text and attachments exceed what one request holds.
+    private static func request(file: LADProject, open: LADProject, base: LADProject?) -> (prompt: String?, attachments: [SourceAttachment]?)? {
+        let prompt = draft(file: file.draftPrompt, open: open.draftPrompt, base: base?.draftPrompt)
+        let attachments = attachments(file: file.draftAttachments, open: open.draftAttachments, base: base?.draftAttachments)
+        guard prompt?.utf8.count ?? 0 <= 1_000_000, (try? SourceImport.validateAttachments(attachments ?? [])) != nil else { return nil }
+        return (prompt, attachments)
+    }
+
     /// Text typed on both sides is all kept, the window's first so the
     /// insertion point stays where the user is typing.
     private static func draft(file: String?, open: String?, base: String?) -> String? {
@@ -159,16 +175,16 @@ enum ProjectReconciliation {
         return all.isEmpty ? nil : all
     }
 
-    /// Each task keeps the record of the side that ran it.
+    /// Each task keeps the record of the side that ran it. A task running here
+    /// looks interrupted to every other Mac.
     private static func taskAudits(file: [ProjectTaskAudit], open: [ProjectTaskAudit], base: [ProjectTaskAudit]) -> [ProjectTaskAudit] {
-        if open == base { return file }
         if file == base { return open }
         let opens = Dictionary(open.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let bases = Dictionary(base.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let saved = Set(file.map(\.id))
         return file.map { task in
-            guard let open = opens[task.id], open != bases[task.id] else { return task }
+            guard let open = opens[task.id], open.status == "running" || open != bases[task.id] else { return task }
             return open
-        } + open.filter { !saved.contains($0.id) }
+        } + open.filter { !saved.contains($0.id) && ($0.status == "running" || $0 != bases[$0.id]) }
     }
 }

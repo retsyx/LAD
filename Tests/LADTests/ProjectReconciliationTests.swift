@@ -123,8 +123,8 @@ final class ProjectReconciliationTests: XCTestCase {
 
     func testTasksKeepTheRecordOfTheSideThatRanThem() throws {
         var base = project()
-        let shared = ProjectTaskAudit(status: "running")
-        base.taskAudits = [shared]
+        // A task running elsewhere shows as interrupted.
+        base.taskAudits = [ProjectTaskAudit(status: "interrupted")]
         var open = base, file = base
         open.taskAudits?.append(ProjectTaskAudit(model: "here", status: "completed"))
         file.taskAudits?[0].status = "completed"
@@ -132,6 +132,13 @@ final class ProjectReconciliationTests: XCTestCase {
         let merged = try XCTUnwrap(ProjectReconciliation.merge(file: file, open: open, base: base)).project
         XCTAssertEqual(merged.taskAudits?.map(\.model), [nil, "elsewhere", "here"])
         XCTAssertEqual(merged.taskAudits?.first?.status, "completed")
+
+        base.taskAudits = [ProjectTaskAudit(status: "running")]
+        file = base
+        file.taskAudits?[0].status = "interrupted"
+        let running = try XCTUnwrap(ProjectReconciliation.merge(file: file, open: base, base: base))
+        XCTAssertEqual(running.project.taskAudits?.first?.status, "running", "Another Mac can't end a task running here")
+        XCTAssertTrue(running.needsSave)
     }
 
     private func project() -> LADProject {
