@@ -76,6 +76,9 @@ class ProjectPanelController: NSObject, ObservableObject, NSWindowDelegate {
                                             styleMask: [.titled, .closable, .resizable],
                                             backing: .buffered, defer: false)
             panel.title = title
+            // The content's preferred color scheme does not reach the window
+            // from a hosting view that is not its content view.
+            panel.appearance = NSAppearance(named: .darkAqua)
             panel.contentMinSize = minimumSize
             panel.isReleasedWhenClosed = false
             panel.isFloatingPanel = true

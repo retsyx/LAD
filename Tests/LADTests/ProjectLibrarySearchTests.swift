@@ -542,6 +542,10 @@ final class ProjectLibrarySearchTests: XCTestCase {
     @MainActor
     func testTheHeaderDrawsItsTitleSearchFieldAndButtonsApartAtThePanesMinimumWidth() async throws {
         TestScreen.hold()
+        // The pane is dark, also while the system's appearance is light.
+        let appearance = NSApplication.shared.appearance
+        NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        defer { NSApplication.shared.appearance = appearance }
         let root = try temporaryDirectory()
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
         state.newProject()

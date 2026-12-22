@@ -79,6 +79,48 @@ final class LADHelpWindowTests: XCTestCase {
         XCTAssertNil(NSApplication.shared.modalWindow)
     }
 
+    /// Help is dark, also while the system's appearance is light.
+    @MainActor
+    func testHelpDrawsLightTextOnDarkInALightSystem() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let appearance = NSApplication.shared.appearance
+        NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        defer { NSApplication.shared.appearance = appearance }
+        let controller = LADHelpWindowController()
+        defer { controller.close() }
+        controller.showWindow(nil)
+        // The whole window, with its title bar.
+        let view = try XCTUnwrap(controller.window?.contentView?.superview)
+        view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+
+        for scale: CGFloat in [1, 2] {
+            let space = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds)).colorSpace
+            let image = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int((view.bounds.width * scale).rounded(.up)),
+                pixelsHigh: Int((view.bounds.height * scale).rounded(.up)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
+            image.size = view.bounds.size
+            view.cacheDisplay(in: view.bounds, to: image)
+            /// The brightest pixel of an area in points from the window's top left.
+            func brightest(_ area: CGRect) throws -> CGFloat {
+                var brightest: CGFloat = 0
+                for y in Int(area.minY * scale)..<Int(area.maxY * scale) {
+                    for x in Int(area.minX * scale)..<Int(area.maxX * scale) {
+                        let color = try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                        XCTAssertEqual(color.alphaComponent, 1, accuracy: 0.01, "The window draws at \(x), \(y).")
+                        brightest = max(brightest, min(color.redComponent, color.greenComponent, color.blueComponent))
+                    }
+                }
+                return brightest
+            }
+            XCTAssertLessThan(try brightest(CGRect(x: 380, y: 8, width: 40, height: 16)), 0.3, "The title bar is dark at \(Int(scale))x.")
+            XCTAssertLessThan(try brightest(CGRect(x: 4, y: 200, width: 12, height: 100)), 0.3, "The background is dark at \(Int(scale))x.")
+            XCTAssertGreaterThan(try brightest(CGRect(x: 30, y: 50, width: 112, height: 22)), 0.7, "The heading is light at \(Int(scale))x.")
+        }
+    }
+
     @MainActor
     private func requireWindowServer() throws {
         _ = NSApplication.shared

@@ -14,6 +14,9 @@ final class LADHelpWindowController: NSWindowController {
                             styleMask: [.titled, .closable, .miniaturizable, .resizable],
                             backing: .buffered, defer: false)
         help.title = "LAD Help"
+        // The content's preferred color scheme does not reach the window
+        // from a hosting view that is not its content view.
+        help.appearance = NSAppearance(named: .darkAqua)
         help.identifier = NSUserInterfaceItemIdentifier("LAD.Help")
         help.isReleasedWhenClosed = false
         help.isRestorable = false
