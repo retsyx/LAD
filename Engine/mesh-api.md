@@ -186,6 +186,11 @@ and explicit body bindings. It enables the full bundled CadQuery/OCP vocabulary
 without a feature-node graph interpreter. Never inline program source in tool
 arguments or import generated BREP/STEP/meshes. Complete program snapshots are
 the replay truth; native geometry and previews are temporary task data.
+LAD adds its own `_lad_recon_*` helpers around the supplied source, and the
+representation audit judges the supplied source alone. Source that uses those
+helpers, imports OCP, looks names up dynamically, or builds faces, shells and
+polygon wires directly stays `inconclusive`: its preview can be inspected but
+not committed.
 
 Typed dimensions may use explicit bindings such as
 `{"parameter":"base-width","value":20,"min":1}`. Later `update_parameters`

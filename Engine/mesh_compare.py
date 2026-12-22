@@ -525,21 +525,45 @@ def _representation(context,target):
         forbidden={"triangle_mesh","mesh_to_brep","per_triangle_faces","faceted_import","triangle_spline_wrapping"}
         if any(isinstance(op,dict) and (op.get("kind") in forbidden or op.get("operation") in forbidden or op.get("per_triangle") is True) for op in operations):return {"kind":"reconstructed_representation","status":"fail","reason":"Construction provenance repeats source triangles"}
         return {"kind":"reconstructed_representation","status":"pass","method":"host typed compact CAD construction provenance","operations":operations}
-    if record.get("status")=="reconstructed_brep" and method=="authored_program":
-        import ast
-        try:
-            tree=ast.parse(target.get("script", ""));calls=[]
-            for node in ast.walk(tree):
-                if isinstance(node,ast.Call):
-                    def name(value):return name(value.value)+"."+value.attr if isinstance(value,ast.Attribute) else value.id if isinstance(value,ast.Name) else ""
-                    calls.append(name(node.func))
-            dangerous={"makeFromWires","makePolygon","BRepBuilderAPI_MakeFace","Add","Read_s","importStep","importBrep"}
-            wrapping=any(isinstance(n,(ast.For,ast.While,ast.ListComp)) for n in ast.walk(tree)) and any(c.split('.')[-1] in dangerous for c in calls)
-            if wrapping:return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Looped low-level surface construction needs explicit regional provenance; no automatic triangle-wrap approval"}
-            known={"box","cylinder","sphere","cone","torus","extrude","revolve","loft","sweep","hole","cut","union","intersect","fillet","chamfer","makeBox","makeCylinder","makeSphere","makeCone","makeTorus"}
-            if calls and any(c.split('.')[-1] in known for c in calls) and not any(c.split('.')[-1] in dangerous for c in calls):return {"kind":"reconstructed_representation","status":"pass","method":"authored compact primitive/profile program audit","source_hash":context["source_hash"]}
-        except (SyntaxError,ValueError):pass
+    if record.get("status")=="reconstructed_brep" and method=="authored_program":return _authored_representation(context,target.get("authored_program"))
     return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Reconstructed regional construction provenance is unavailable or unsupported"}
+
+
+# Any mention of these builds a face, shell or solid directly, so naming one
+# without calling it is enough to hand it to a loop or map.
+_DIRECT_CONSTRUCTION={"makePlane","makeFace","makeShell","makeSolid","makeFromWires","makePolygon","BRep_Builder","BRepBuilderAPI_MakeFace","Read_s","importStep","importBrep"}
+# These also have harmless uses, such as Solid in Solid.makeBox.
+_DIRECT_CONSTRUCTION_CALLS={"Face","Solid","Shell","Compound","solid","add","Add"}
+_DYNAMIC_LOOKUP={"exec","eval","getattr","globals","locals","vars","builtins","importlib","__import__","__builtins__","__dict__","__getattribute__"}
+_COMPACT_CONSTRUCTION={"box","cylinder","sphere","cone","torus","extrude","revolve","loft","sweep","hole","cut","union","intersect","fillet","chamfer","makeBox","makeCylinder","makeSphere","makeCone","makeTorus"}
+
+
+def _authored_representation(context,program):
+    """Judge the caller's own source, without the helpers LAD runs it with."""
+    import ast
+    def result(status,**details):return {"kind":"reconstructed_representation","status":status,**details}
+    try:tree=ast.parse(program or "")
+    except (SyntaxError,ValueError):return result("inconclusive",reason="The authored program is not valid Python")
+    names,called,modules=set(),set(),set()
+    for node in ast.walk(tree):
+        if isinstance(node,ast.Name):names.add(node.id)
+        elif isinstance(node,ast.Attribute):names.add(node.attr)
+        elif isinstance(node,ast.Import):modules.update(alias.name for alias in node.names)
+        elif isinstance(node,ast.ImportFrom):
+            modules.add(node.module or "");names.update(alias.name for alias in node.names)
+            called.update(alias.name for alias in node.names if alias.name=="solid")
+        if isinstance(node,ast.Call):called.add(getattr(node.func,"attr",getattr(node.func,"id","")))
+    # LAD's helpers accept polygon loops, and replacing one would change what
+    # later typed edits build. Their names therefore belong to LAD alone.
+    if "_lad_recon" in ast.dump(tree):return result("inconclusive",reason="Authored source uses LAD's generated _lad_recon helpers; write the program with CadQuery operations only")
+    direct=sorted(names&_DIRECT_CONSTRUCTION|called&_DIRECT_CONSTRUCTION_CALLS)
+    if direct:return result("inconclusive",reason="Low-level authored face construction needs explicit meaningful regional provenance: "+", ".join(direct))
+    if "occ_impl" in names or any(module.split(".")[0]=="OCP" or "occ_impl" in module.split(".") for module in modules):
+        return result("inconclusive",reason="Direct native authored construction requires regional provenance audit")
+    dynamic=sorted(names&_DYNAMIC_LOOKUP|modules&_DYNAMIC_LOOKUP)
+    if dynamic:return result("inconclusive",reason="Authored construction cannot be audited through dynamic lookup: "+", ".join(dynamic))
+    if called&_COMPACT_CONSTRUCTION:return result("pass",method="authored compact primitive/profile program audit",source_hash=context["source_hash"])
+    return result("inconclusive",reason="Reconstructed regional construction provenance is unavailable or unsupported")
 
 
 def _requirements(context,target,key):
@@ -606,22 +630,6 @@ def _circular_strip_check(source,shape):
     return {"kind":"circular_tessellation_replay","status":"inconclusive" if supports else "pass","suspect_supports":supports,"reason":"Co-circular source rims are replayed as many planar axial strips; independent polygonal-feature intent is required" if supports else None,"method":"source rim incidence/circle evidence plus actual exposed planar strip geometry; face count alone is not used"}
 
 
-def _representation_strict(context,target):
-    result=_representation(context,target)
-    if target.get("representation",{}).get("method")=="authored_program" and result["status"]=="pass":
-        import ast
-        tree=ast.parse(target.get("script",""))
-        low_level={"makePlane","makeFace","makeShell","makeSolid","makeFromWires","makePolygon","Face","Solid","Shell","Compound","BRep_Builder","BRepBuilderAPI_MakeFace","add","Add"}
-        called=[]
-        for node in ast.walk(tree):
-            if isinstance(node,ast.Call):called.append(node.func.attr if isinstance(node.func,ast.Attribute) else node.func.id if isinstance(node.func,ast.Name) else "")
-        if any(name in low_level for name in called):return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Low-level authored face construction needs explicit meaningful regional provenance"}
-        for node in ast.walk(tree):
-            if isinstance(node,ast.ImportFrom) and (node.module or "").startswith("OCP"):
-                return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Direct native authored construction requires regional provenance audit"}
-    return result
-
-
 def compare(context,target,scope="all",quality="preview"):
     if quality not in {"preview","final"}:raise ValueError("Comparison quality must be preview or final")
     settings=_settings(context);source=_reference(context);target=dict(target) if isinstance(target,dict) else {"shape":target}
@@ -679,7 +687,7 @@ def compare(context,target,scope="all",quality="preview"):
                 "triangle_ids":sorted({r["triangle_id"] for r in rows}),
                 "minimum_distance":min(r["distance"] for r in rows),
                 "maximum_distance":max(r["distance"] for r in rows),"complete":False,"guarantee":"sampled"})
-    validity=_native_checks(shape,False);representation=_representation_strict(context,target) if faces else {"kind":"reconstructed_representation","status":"not_evaluated","reason":"No current CAD boundary"}
+    validity=_native_checks(shape,False);representation=_representation(context,target) if faces else {"kind":"reconstructed_representation","status":"not_evaluated","reason":"No current CAD boundary"}
     completion=check_requirements(context,target,_requirements(context,target,"completion_obligations"));invariants=check_requirements(context,target,_requirements(context,target,"active_invariants"));constraints=check_requirements(context,target,_requirements(context,target,"constraints"))
     feature_checks={"completion_obligations":completion,"active_invariants":invariants,"constraints":constraints,"observed_features":{"status":"not_evaluated","reason":"Protected source topology is a final-only computation"}}
     material={"available":False,"assumptions":policy.get("reference_interpretation",{"material":"unknown"}),"estimates_or_bounds":None,"ambiguous_regions":[],"reason":"Unsigned surface distances are supplied; signed material differences are not computed"}

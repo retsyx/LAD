@@ -165,6 +165,50 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertNotIn("unprocessed_triangle_ids",coverage)
             self.assertEqual(sum(last-first+1 for first,last in coverage["unprocessed_triangle_ranges"]),coverage["unprocessed_triangle_count"])
 
+    def test_authored_program_replacement_commits_and_supports_later_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            policy={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"}}
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh(),policyAsset=policy)
+            context=opened["payload"]["context"];empty=opened["payload"]["revision"]
+            replace={"kind":"body","operation":"program_replace"}
+            def attempt(revision,edit,program=None,brep=None):
+                assets={"programAsset":program} if program else {}
+                if brep:assets["brepAsset"]=brep
+                metadata,record,folder=calls.call("try_edit",contextAsset=context,revisionAsset=revision,editAsset=edit,**assets)
+                self.assertNotIn("import cadquery",json.dumps(metadata),"Tool text never carries program source")
+                return record["payload"],(folder/"model.brep").read_bytes()
+            def commit(preview,identity):
+                self.assertTrue(preview["commit_eligible"],preview["representation_checks"])
+                return {**{key:value for key,value in preview.items() if key not in ("quick_comparison","base_revision","commit_eligible","state")},"id":identity}
+            def accepted(revision,brep):
+                _,compared,_=calls.call("compare",options={"quality":"final"},contextAsset=context,revisionAsset=revision,brepAsset=brep)
+                return compared["payload"]["acceptance"]
+            half=b"import cadquery as cq\nresult = cq.Workplane('XY').rect(2, 3, centered=False).extrude(2)\n"
+            preview,brep=attempt(empty,replace,half)
+            first=commit(preview,"r1")
+            self.assertEqual(first["authored_program"],half.decode())
+            self.assertEqual(accepted(first,brep),"fail")
+            # A typed edit keeps judging the authored part of the program.
+            preview,taller=attempt(first,{"kind":"body","operation":"fuse","target_body":"body-main",
+                "tool":{"family":"box","geometry":{"origin":[0,0,2],"size":[2,3,{"parameter":"top","value":2}]}}},brep=brep)
+            second=commit(preview,"r2")
+            self.assertEqual(second["representation"]["method"],"authored_program")
+            self.assertEqual(second["authored_program"],half.decode())
+            preview,_=attempt(second,{"kind":"body","operation":"update_parameters","values":{"top":1}},brep=taller)
+            self.assertTrue(preview["commit_eligible"],preview["representation_checks"])
+            # So does a complete replacement, which discards the earlier source.
+            preview,whole=attempt(second,replace,b"import cadquery as cq\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n",taller)
+            third=commit(preview,"r3")
+            self.assertEqual(accepted(third,whole),"pass")
+            faces=("import cadquery as cq\nv = %r\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n"%box_mesh()["vertices"]
+                   +"result = cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*v[i]) for i in t], close=True)) for t in %r]))\n"%box_mesh()["triangles"]).encode()
+            for wrapped in (faces,faces.replace(b"cq.Wire.makePolygon([cq.Vector(*v[i]) for i in t], close=True)",b"_lad_recon_wire({'points': [v[i] for i in t]}, cq.Plane.XY())")):
+                preview,facets=attempt(third,replace,wrapped,whole)
+                self.assertEqual(preview["representation_checks"][0]["status"],"inconclusive")
+                self.assertFalse(preview["commit_eligible"])
+                self.assertEqual(accepted({**preview,"id":"p4"},facets),"inconclusive")
+
     def test_script_worker_runs_mesh_tools_without_loading_itself_again(self):
         # Run as a script, the worker module is __main__. A mesh edit must use
         # that module's CAD pipeline rather than import worker.py again as a

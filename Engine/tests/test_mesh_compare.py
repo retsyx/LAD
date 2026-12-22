@@ -113,14 +113,45 @@ class IterativeComparisonTests(unittest.TestCase):
 
     def test_authored_triangle_loop_and_circular_facet_replay_are_not_approved(self):
         box=cq.Solid.makeBox(2,3,4);context=context_for(box)
-        script='import cadquery as cq\nfaces=[]\nfor triangle in triangles:\n    faces.append(cq.Face.makeFromWires(cq.Wire.makePolygon(triangle,close=True)))\n'
-        item=target(box,context,script=script);item['representation']['method']='authored_program'
+        item=target(box,context,authored_program='import cadquery as cq\nfaces=[]\nfor triangle in triangles:\n    faces.append(cq.Face.makeFromWires(cq.Wire.makePolygon(triangle,close=True)))\n')
+        item['representation']['method']='authored_program'
         self.assertNotEqual(compare(context,item,quality='final')['acceptance'],'pass')
         context=cylinder_reference();ring=[[math.cos(2*math.pi*i/24),math.sin(2*math.pi*i/24)] for i in range(24)]
         faceted=cq.Workplane('XY').polyline(ring).close().extrude(2).val()
         result=compare(context,target(faceted,context),quality='final')
         self.assertNotEqual(result['acceptance'],'pass')
         self.assertEqual(next(c for c in result['representation_checks'] if c['kind']=='circular_tessellation_replay')['status'],'inconclusive')
+
+    def test_representation_audit_reads_the_authored_source_and_not_the_generated_program(self):
+        box=cq.Solid.makeBox(2,3,4);context=context_for(box)
+        def status(authored):
+            item=target(box,context,authored_program=authored,script='helper = [cq.Wire.makePolygon(p) for p in loops]\n')
+            item['representation']['method']='authored_program'
+            return compare(context,item)['representation_checks'][0]
+        for source in ("result = cq.Workplane('XY').box(2, 3, 4)\n",
+                       "body = cq.Workplane('XY').rect(2, 3).extrude(4)\nfor x in (0, 1):\n    body = body.cut(cq.Solid.makeCylinder(.1, 4, cq.Vector(x, 0, 0)))\nresult = body\n",
+                       "solid = cq.Workplane('XY').rect(2, 3).workplane(offset=4).rect(1, 2).loft()\nresult = solid.shell(-.1).edges('|Z').chamfer(.1)\n"):
+            self.assertEqual(status(source)['status'],'pass',source)
+        facets="tris = [((0, 0, 0), (1, 0, 0), (0, 1, 0))]\nbase = cq.Workplane('XY').box(1, 1, 1)\n"
+        for source in ("result = cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon(t)) for t in tris]))\n",
+                       "make, faces = cq.Face.makeFromWires, []\nfor t in tris: faces.append(make(edges(t)))\nresult = sew(faces)\n",
+                       "result = sew(map(cq.Wire.makePolygon, tris))\n",
+                       "from cadquery.func import face, polygon, shell, solid as body\nresult = body(shell(*[face(polygon(*t)) for t in tris]))\n",
+                       "result = cq.func.solid(cq.func.shell(*[cq.func.face(cq.func.polygon(*t)) for t in tris]))\n",
+                       "from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing as Sew\nresult = Sew()\n",
+                       "import OCP.BRepBuilderAPI as api\nresult = api.BRepBuilderAPI_Sewing()\n",
+                       "result = cq.occ_impl.shapes.BRepBuilderAPI_Sewing()\n",
+                       "result = getattr(cq.Solid, 'make' + 'Solid')(tris)\n",
+                       "exec('result = cq.Solid.make' + 'Solid(tris)')\n",
+                       # LAD's own helpers turn point loops into faces as well.
+                       "result = [_lad_recon_extrude({'loops': [{'points': t}]}, (0, 0, 1), {'mode': 'depth', 'depth': 1}) for t in tris]\n",
+                       "wire = _lad_recon_wire\nresult = sew(wire({'points': t}, cq.Plane.XY()) for t in tris)\n",
+                       "result = globals()['_lad_recon_wire']({'points': tris[0]}, cq.Plane.XY())\n",
+                       "def _lad_recon_box(*size): return replay(tris)\n"):
+            check=status(facets+source)
+            self.assertEqual(check['status'],'inconclusive',source)
+        self.assertIn('makePolygon',status(facets+'wire = cq.Wire.makePolygon(tris[0])\n')['reason'])
+        for missing in (None,'','def broken(:\n'):self.assertEqual(status(missing)['status'],'inconclusive')
 
     def test_genuine_small_polyhedral_profile_can_pass(self):
         shape=cq.Workplane('XY').polyline([[0,0],[3,0],[1,2]]).close().extrude(2).val();context=context_for(shape)

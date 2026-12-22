@@ -390,7 +390,8 @@ def _state(revision):
             'active_invariants': copy.deepcopy(raw.get('active_invariants', [])),
             'completion_obligations': copy.deepcopy(raw.get('completion_obligations', [])),
             'features': copy.deepcopy(raw.get('features', {})),
-            'generated_program': bool(raw.get('generated_program', False))}
+            'generated_program': bool(raw.get('generated_program', False)),
+            'authored_program': raw.get('authored_program')}
 
 
 def _profile(value, state, *, radial=False, allow_open=False):
@@ -706,6 +707,9 @@ def _custom_program(program, body_ids, bindings, state):
     source += _header(state) + '\n# Complete caller-authored CAD program\n' + ''.join(lines[prefix_end:]).rstrip() + '\n'
     source += '\n_lad_recon_bodies = {' + ', '.join(f'{identity!r}: _lad_recon_one({symbol}, {identity!r})' for identity, symbol in bindings.items()) + '}\n'
     source += 'result = _lad_recon_result(_lad_recon_bodies)\n'
+    # Everything else in the complete source is generated here, so the
+    # representation audit judges this text alone.
+    state['authored_program'] = program
     return source
 
 

@@ -207,6 +207,93 @@ final class CADAgentMeshToolsTests: XCTestCase {
                        ["vertices": vertices, "triangles": triangles] as NSDictionary)
     }
 
+    @MainActor
+    func testAuthoredProgramCommitsTakesLaterEditsAndIsDelivered() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-authored-reconstruction-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools = try CADAgentTools(directory: root,
+            python: ProcessInfo.processInfo.environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython,
+            threads: 2, current: nil, currentPreview: nil, engine: EngineService())
+        defer { tools.cancel() }
+        func write(_ value: Any, _ path: String) throws {
+            try JSONSerialization.data(withJSONObject: value).write(to: root.appendingPathComponent(path))
+        }
+        let vertices: [[Double]] = [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]]
+        let triangles = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
+        try write(["vertices": vertices, "triangles": triangles], "source.json")
+        try write(["reference_interpretation": ["material": "oriented_closed_boundary", "nesting": "single_component"]], "policy.json")
+        let opened = try object(try await tools.handle(name: "lad_mesh_open_reference", arguments: ["path": "source.json", "units": "mm", "maxDeviation": 0.03, "policyPath": "policy.json"]))
+        let context = try XCTUnwrap(opened["contextID"] as? String)
+        var revision = try XCTUnwrap(opened["revisionID"] as? String)
+        func attempt(_ edit: [String: Any], program: String? = nil) async throws -> [String: Any] {
+            try write(edit, "edit.json")
+            var arguments = ["contextID": context, "revisionID": revision, "editPath": "edit.json"]
+            if let program {
+                try Data(program.utf8).write(to: root.appendingPathComponent("program.py"))
+                arguments["programPath"] = "program.py"
+            }
+            return try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: arguments))
+        }
+        func commit(_ preview: [String: Any]) async throws {
+            let committed = try object(try await tools.handle(name: "lad_mesh_commit", arguments: [
+                "contextID": context, "previewID": XCTUnwrap(preview["previewID"] as? String), "expectedRevisionID": revision]))
+            revision = try XCTUnwrap(committed["revisionID"] as? String)
+        }
+        func compare() async throws -> String? {
+            let report = try object(try await tools.handle(name: "lad_mesh_compare", arguments: ["contextID": context, "targetID": revision, "quality": "final"]))
+            return (report["payload"] as? [String: Any])?["acceptance"] as? String
+        }
+        func model(_ result: [String: Any]) throws -> ModelSpec {
+            ModelSpec(title: "Authored box", summary: "Source reconstruction.", units: "mm",
+                      script: try String(contentsOfFile: XCTUnwrap(result["programPath"] as? String), encoding: .utf8))
+        }
+        let replacement: [String: Any] = ["kind": "body", "operation": "program_replace"]
+
+        let first = try await attempt(replacement, program: "import cadquery as cq\nresult = cq.Workplane('XY').rect(2, 3, centered=False).extrude(2)\n")
+        XCTAssertEqual((first["payload"] as? [String: Any])?["commit_eligible"] as? Bool, true, String(describing: first["payload"]))
+        let parts = try object(try await tools.handle(name: "lad_inspect", arguments: ["artifactID": XCTUnwrap(first["artifactID"] as? String), "kind": "parts"]))
+        XCTAssertEqual((parts["items"] as? [Any])?.count, 1)
+        let firstModel = try model(first)
+        XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: firstModel), "An uncommitted program is not deliverable")
+        try await commit(first)
+        _ = try await tools.handle(name: "lad_mesh_set_delivery", arguments: ["contextID": context, "revisionID": revision, "mode": "intermediate",
+                                   "reason": "The upper half is missing", "unresolved": ["Full height"]])
+        XCTAssertEqual(try tools.finalDeliveryDisclosure(for: firstModel)?.contains("Full height"), true)
+
+        let second = try await attempt(["kind": "body", "operation": "fuse", "target_body": "body-main",
+                                        "tool": ["family": "box", "geometry": ["origin": [0, 0, 2], "size": [2, 3, 2]]]])
+        try await commit(second)
+        let third = try await attempt(replacement, program: "import cadquery as cq\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n")
+        try await commit(third)
+        let thirdModel = try model(third)
+        XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: thirdModel), "A commit alone is not acceptance")
+        let acceptance = try await compare()
+        XCTAssertEqual(acceptance, "pass")
+        XCTAssertNil(try tools.finalDeliveryDisclosure(for: thirdModel))
+        XCTAssertEqual(tools.validatedPreview(for: thirdModel)?.volume ?? 0, 24, accuracy: 1e-7)
+
+        let facets = try await attempt(replacement, program: """
+        import cadquery as cq
+        box = cq.Workplane('XY').box(1, 1, 1)
+        v = \(vertices)
+        faces = [cq.Face.makeFromWires(_lad_recon_wire({'points': [(0, 0), (1, 0), (0, 1)]}, cq.Plane.XY()))]
+        faces = [cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*v[i]) for i in t], close=True)) for t in \(triangles)]
+        result = cq.Solid.makeSolid(cq.Shell.makeShell(faces))
+        """)
+        let rejected = try XCTUnwrap(facets["payload"] as? [String: Any])
+        XCTAssertEqual((rejected["validity_checks"] as? [String: Any])?["native_exact"] as? Bool, true)
+        XCTAssertEqual(rejected["commit_eligible"] as? Bool, false)
+        do {
+            try await commit(facets)
+            XCTFail("Source triangles rebuilt as faces cannot be committed")
+        } catch { }
+        XCTAssertNil(try tools.finalDeliveryDisclosure(for: thirdModel), "A rejected preview leaves the accepted revision deliverable")
+    }
+
     private func object(_ result: CADAgentToolResult) throws -> [String: Any] {
         result.metadata
     }
