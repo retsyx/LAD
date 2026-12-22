@@ -143,9 +143,9 @@ class CandidateSTEPRoundtripTests(unittest.TestCase):
                 stream.truncate(512_000_000)
             original_import = worker.import_step
 
-            def import_fixture(path, runtime, preview_stats=None):
+            def import_fixture(path, runtime, validate=True):
                 self.assertEqual(path, step)
-                return worker.validate_shape(source, preview_stats=preview_stats)
+                return source
 
             with mock.patch.object(worker, "import_step", side_effect=import_fixture) as reader:
                 worker.validate_step_roundtrip(source, cq, step)
@@ -234,6 +234,97 @@ class CandidateSTEPRoundtripTests(unittest.TestCase):
                     step = self.write_step(replacement, Path(directory))
                     with self.assertRaises(worker.ModelError):
                         worker.validate_step_roundtrip(source, cq, step)
+
+    @staticmethod
+    def shelled_bowl(wall=2.5):
+        bowl = (cq.Workplane("XZ").lineTo(20, 0).threePointArc((38, 14), (45, 40)).lineTo(0, 40).close()
+                .revolve(360, (0, 0, 0), (0, 1, 0)))
+        return bowl.faces(">Z").shell(-wall).val()
+
+    @staticmethod
+    def shelled_vase(wall=2):
+        vase = (cq.Workplane("XZ").lineTo(20, 0).spline([(30, 20), (18, 50), (25, 80)], includeCurrent=True)
+                .lineTo(0, 80).close().revolve(360, (0, 0, 0), (0, 1, 0)))
+        return vase.faces(">Z").shell(-wall).val()
+
+    @staticmethod
+    def cut_ellipsoid(height=12):
+        sphere = cq.Workplane("XY").sphere(1).val()
+        ellipsoid = sphere.transformGeometry(cq.Matrix([[15, 0, 0, 0], [0, 20, 0, 0], [0, 0, height, 0], [0, 0, 0, 1]]))
+        return cq.Workplane(obj=ellipsoid).cut(cq.Workplane("XY").box(100, 100, 100).translate((0, 0, -54))).val()
+
+    @staticmethod
+    def cross_hole(radius, hole, fillet, height):
+        side = cq.Workplane("YZ").workplane(offset=-2 * radius).center(0, height / 2).circle(hole).extrude(4 * radius)
+        rim = cq.selectors.BoxSelector((-3 * radius, -hole - 1, height / 2 - hole - 1),
+                                       (3 * radius, hole + 1, height / 2 + hole + 1))
+        return cq.Workplane("XY").circle(radius).extrude(height).cut(side).edges(rim).fillet(fillet).val()
+
+    def test_accepts_curved_designs_and_rejects_small_damage_to_them(self):
+        designs = {
+            "shelled bowl": (self.shelled_bowl(), lambda: self.shelled_bowl(2.501)),
+            "shelled vase": (self.shelled_vase(), lambda: self.shelled_vase(2.001)),
+            "cut ellipsoid": (self.cut_ellipsoid(), lambda: self.cut_ellipsoid(12.001)),
+            "filleted cross hole": (self.cross_hole(20, 8, 2, 60), lambda: self.cross_hole(20, 8.001, 2, 60)),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            for name, (source, moved_face) in designs.items():
+                with self.subTest(design=name):
+                    worker.validate_step_roundtrip(source, cq, self.write_step(source, Path(directory)))
+                low, _, bottom, high, _, _ = worker.exact_bounds(source)
+                pin = cq.Solid.makeCylinder(0.05, 200, cq.Vector((low + 3 * high) / 4, 0, bottom - 50))
+                damage = {
+                    "a face moved by a micron": moved_face(),
+                    "a 0.1 mm hole gained": source.cut(pin),
+                    "scaled by 10 parts per million": source.scale(1 + 1e-5),
+                    "moved by a micron": source.translate((1e-3, 0, 0)),
+                    "missing beside another part": cq.Solid.makeBox(1, 1, 1),
+                }
+                for label, damaged in damage.items():
+                    original = (cq.Compound.makeCompound([source, damaged])
+                                if label.startswith("missing") else source)
+                    with self.subTest(design=name, damage=label):
+                        self.assertTrue(damaged.isValid())
+                        with self.assertRaises(worker.ModelError):
+                            worker.validate_step_roundtrip(original, cq, self.write_step(damaged, Path(directory)))
+
+    def test_accepts_trims_moved_within_tolerance_on_small_parts(self):
+        # A part's volume and area change here by some 3 millionths.
+        with tempfile.TemporaryDirectory() as directory:
+            for sizes in ((3, 1, 0.3, 9), (5, 2, 0.4, 15)):
+                with self.subTest(sizes=sizes):
+                    source = self.cross_hole(*sizes)
+                    worker.validate_step_roundtrip(source, cq, self.write_step(source, Path(directory)))
+
+    def test_accepts_edges_read_back_with_a_tolerance_just_below_their_gap(self):
+        source = self.cross_hole(15, 6, 1, 60)
+        with tempfile.TemporaryDirectory() as directory:
+            step = self.write_step(source, Path(directory))
+            imported = worker.import_step(step, cq, validate=False)
+            self.assertFalse(BRepCheck_Analyzer(imported.wrapped, True, False, True).IsValid(),
+                             "The fixture must need more than the tolerances read from its STEP.")
+            worker.validate_step_roundtrip(source, cq, step)
+
+    def test_rejects_a_flipped_face(self):
+        from OCP.BRep import BRep_Builder
+        from OCP.TopoDS import TopoDS_Shell
+        source = self.shelled_bowl()
+        for flipped in range(len(source.Faces())):
+            builder, shell = BRep_Builder(), TopoDS_Shell()
+            builder.MakeShell(shell)
+            for index, face in enumerate(source.Faces()):
+                builder.Add(shell, face.wrapped.Reversed() if index == flipped else face.wrapped)
+            shell.Closed(True)
+            damaged = cq.Solid.makeSolid(cq.Shell(shell))
+            with self.subTest(face=flipped), tempfile.TemporaryDirectory() as directory:
+                step = self.write_step(source, Path(directory))
+                # Leave only the comparison to notice: exact validation refuses this too.
+                exact = worker.validate_shape
+                with (mock.patch.object(worker, "import_step", return_value=damaged),
+                      mock.patch.object(worker, "validate_shape", side_effect=lambda shape, preview_stats=None:
+                                        exact(shape, preview_stats=preview_stats, exact=shape is source)),
+                      self.assertRaisesRegex(worker.ModelError, "conversion changed|positive finite volume")):
+                    worker.validate_step_roundtrip(source, cq, step)
 
     def test_rejects_part_movement_hidden_by_unchanged_whole_design_totals(self):
         enclosure = cq.Solid.makeBox(10, 10, 10)

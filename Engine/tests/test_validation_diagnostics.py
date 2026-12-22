@@ -138,8 +138,9 @@ class ValidationDiagnosticTests(unittest.TestCase):
 
     def test_above_tolerance_step_error_retains_edge_face_context_and_resets_scope(self):
         # Scaling this representation-sensitive case makes its STEP discrepancy
-        # genuinely exceed 1e-4 mm, preserving a real readback failure fixture.
-        shape = slot_shape(3).scale(1000)
+        # genuinely exceed the shape's own tolerance, preserving a real readback
+        # failure fixture.
+        shape = slot_shape(3).scale(3000)
         worker.validate_shape(shape)
         with tempfile.TemporaryDirectory() as directory:
             step = Path(directory) / 'above-tolerance.step'
@@ -164,7 +165,7 @@ class ValidationDiagnosticTests(unittest.TestCase):
             self.assertTrue(any(failure['maxDeviation'] > max(1e-4, failure['tolerance'])
                                 for failure in edge_failures))
             self.assertIn('STEP readback indices must not be used as selections', str(caught.exception))
-            readback = cq.importers.importStep(str(step)).val()
+            readback = worker.import_step(step, cq, validate=False)
             self.assert_references_match_native_statuses(readback, diagnostic)
             self.assertEqual(worker._validation_scope.get(), 'native_candidate')
             # A subsequent unrelated failure must not inherit STEP identity.
@@ -218,7 +219,7 @@ class ValidationDiagnosticTests(unittest.TestCase):
                                          "result = cq.Solid.makeBox(1, 1, 1)"}
             del trusted['validateInputs']
             self.assertAlmostEqual(worker.build_shape(trusted, 2, folder).Volume(), 1, places=9)
-            shape = slot_shape(3).scale(1000)
+            shape = slot_shape(3).scale(3000)
             step = folder / 'candidate.step'
             worker.write_step(worker._shape_entities(shape, 'Solid'), step, cq)
             with self.assertRaises(worker.ModelError) as transferred:
@@ -280,7 +281,7 @@ class ValidationDiagnosticTests(unittest.TestCase):
             folder = Path(directory)
             request = folder / 'request.json'
             request.write_text(json.dumps({'title': 'Rear cutout', 'summary': 'Center-plane extrusion',
-                                           'units': 'mm', 'script': slot_program(3) + '\nresult = result.scale(1000)\n'}))
+                                           'units': 'mm', 'script': slot_program(3) + '\nresult = result.scale(3000)\n'}))
             output = folder / 'output'
             process = subprocess.run([sys.executable, str(ENGINE / 'worker.py'), '--request', str(request),
                                       '--output', str(output), '--threads', '2', '--defer-step'],

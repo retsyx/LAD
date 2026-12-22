@@ -439,8 +439,11 @@ locations and analytic surfaces remain unchanged; larger existing tolerances
 are preserved. STEP import requests this precision; export declares the greatest
 native tolerance, at least this floor. Translation settings are scoped to each
 operation and restored afterwards. Exact BRep, shell and part-integrity checks
-remain enabled. Linear STEP bounds/centroid comparisons use at least this
-tolerance; surface-area and volume checks retain their relative criteria.
+remain enabled. Edges read back for verification may have gaps up to the
+design's own greatest tolerance plus this one. Linear STEP bounds/centroid
+comparisons use at least this tolerance; surface area and volume may differ by
+one millionth or, on small and thin parts, by what moving one side of a cube of
+the same surface area by the linear tolerance would change.
 
 External tools are user-managed. The bundled CAD baseline needs no extra install.
 Before an optional download or installation, Codex calls `lad_request_permission`

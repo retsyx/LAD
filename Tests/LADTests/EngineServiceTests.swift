@@ -402,8 +402,8 @@ final class EngineServiceTests: XCTestCase {
         try requireRuntime()
         // Scaling is confined to this regression fixture. The actual-size
         // radius-three construction above must pass without changing shape.
-        let spec = ModelSpec(title: "Oversized STEP discrepancy", summary: "A transferred curve defect above the numerical tolerance must remain rejected.",
-                             units: "mm", script: roundedSlotProgram(radius: 3, scale: 1_000))
+        let spec = ModelSpec(title: "Oversized STEP discrepancy", summary: "A transferred curve defect above the design's own tolerance must remain rejected.",
+                             units: "mm", script: roundedSlotProgram(radius: 3, scale: 3_000))
         do {
             _ = try await EngineService().buildPreview(spec, python: EngineService.defaultPython, threads: 2)
             XCTFail("STEP readback with a genuine above-tolerance curve discrepancy must not be accepted.")

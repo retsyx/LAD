@@ -153,7 +153,7 @@ def validation_scope(scope, input_asset=None):
         _validation_scope.reset(scope_token)
 
 
-def apply_geometry_tolerance(shape):
+def apply_geometry_tolerance(shape, minimum=GEOMETRY_TOLERANCE_MM):
     """Allow sub-micron boundary discrepancies without moving any geometry.
 
     WIRE applies to edges and vertices. A zero upper limit means minimum-only:
@@ -162,7 +162,7 @@ def apply_geometry_tolerance(shape):
     """
     from OCP.ShapeFix import ShapeFix_ShapeTolerance
     from OCP.TopAbs import TopAbs_WIRE
-    ShapeFix_ShapeTolerance().LimitTolerance(shape.wrapped, GEOMETRY_TOLERANCE_MM, 0.0, TopAbs_WIRE)
+    ShapeFix_ShapeTolerance().LimitTolerance(shape.wrapped, minimum, 0.0, TopAbs_WIRE)
     return shape
 
 
@@ -554,12 +554,20 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
         validate_shape(shape, preview_stats=expected)
     if expected.get("shape") is not shape:
         raise ModelError("STEP verification measurements belong to a different build.")
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
     actual = {}
     try:
         if not 0 < Path(step_path).stat().st_size <= MAX_GEOMETRY_BYTES:
             raise ModelError("The STEP design is empty or exceeds 512 MB.")
         with validation_scope("step_readback"):
-            import_step(step_path, cq, preview_stats=actual)
+            # STEP keeps no tolerance per edge. Reading estimates one from a
+            # few samples, often just below the edge's actual gap, and makes
+            # trims anew to our read precision. The design's own greatest
+            # tolerance, which the file declares, and that precision are fine.
+            imported = import_step(step_path, cq, validate=False)
+            greatest = ShapeAnalysis_ShapeTolerance().Tolerance(shape.wrapped, 1)
+            apply_geometry_tolerance(imported, greatest + GEOMETRY_TOLERANCE_MM)
+            validate_shape(imported, preview_stats=actual)
     except Exception as error:
         raise ModelError(f"Design failed STEP verification before acceptance: {error}",
                          diagnostic=getattr(error, "diagnostic", None) or {
@@ -570,8 +578,10 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
                          diagnostic={"stage": "step_geometry_comparison", "geometryScope": "step_readback",
                                      "expectedSolids": len(before), "receivedSolids": len(after)})
     # Bounds and centroids use a linear tolerance relative to each part's own
-    # size, independent of world-space translation. Measures use a small
-    # relative allowance for analytic surface conversion and integration.
+    # size, independent of world-space translation. STEP moves trims within
+    # their edges' tolerance, so measures may differ by a small fraction, or on
+    # small or thin parts by what the linear tolerance is worth: the change of
+    # a cube of the part's area when one side moves by it.
     def tolerance(part):
         bounds = part["bounds"]
         return max(GEOMETRY_TOLERANCE_MM,
@@ -585,11 +595,11 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
                      bisect_right(starts, part["bounds"][0] + maximum_tolerance))
 
     def equivalent(original, part):
-        linear = tolerance(original)
+        linear, side = tolerance(original), math.sqrt(original["area"] / 6)
         return (all(abs(a - b) <= linear for key in ("bounds", "centroid")
                     for a, b in zip(original[key], part[key]))
-                and all(math.isclose(original[key], part[key], rel_tol=1e-6, abs_tol=1e-7)
-                        for key in ("volume", "area")))
+                and all(math.isclose(original[key], part[key], rel_tol=1e-6, abs_tol=allowance)
+                        for key, allowance in (("volume", linear * side * side), ("area", 4 * linear * side))))
 
     owners, assigned = {}, {}
     for source_index, part in enumerate(after):
