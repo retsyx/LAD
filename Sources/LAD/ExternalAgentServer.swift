@@ -608,7 +608,8 @@ final class ExternalAgentServer: ObservableObject {
     private var baseURL: String { endpoint.map { String($0.dropLast(4)) } ?? "" }
     private func downloadURL(taskID: UUID, fileID: String) -> String { baseURL + "/tasks/\(taskID.uuidString)/files/\(fileID)" }
     /// The MCP form of a native tool result: its text and image, then every
-    /// task file handle with its download URL.
+    /// task file handle with its download URL. It has no structured content:
+    /// clients show their agent that instead of the text and image.
     private func mcpResult(_ output: ProjectAgentToolResult, taskID: UUID) -> [String: Any] {
         let files = output.files.map { item -> [String: Any] in
             var item = item
@@ -620,7 +621,7 @@ final class ExternalAgentServer: ObservableObject {
             content.append(["type": "image", "mimeType": "image/png", "data": image.data.base64EncodedString()])
         }
         if !files.isEmpty { content += Self.toolResult(["files": files])["content"] as? [[String: Any]] ?? [] }
-        var result: [String: Any] = ["content": content, "files": files, "structuredContent": ["files": files]]
+        var result: [String: Any] = ["content": content]
         if output.result.isError { result["isError"] = true }
         return result
     }

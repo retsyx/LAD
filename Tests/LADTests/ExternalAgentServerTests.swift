@@ -59,7 +59,10 @@ final class ExternalAgentServerTests: XCTestCase {
         let firstTask = try await begin(fixture.server, state: first, client: one)
         let secondTask = try await begin(fixture.server, state: second, client: two)
         let firstID = try XCTUnwrap(firstTask["taskID"] as? String), secondID = try XCTUnwrap(secondTask["taskID"] as? String)
-        _ = try await fixture.server.call(name: "lad_versions", arguments: ["taskID": firstID], client: one)
+        let versions = try await fixture.server.call(name: "lad_versions", arguments: ["taskID": firstID], client: one)
+        XCTAssertEqual(Array(versions.keys), ["content"],
+                       "Agents see structured content instead of the text and images when a result has both.")
+        XCTAssertNotNil(try metadata(versions)["items"])
         _ = try await fixture.server.call(name: "lad_versions", arguments: ["taskID": secondID], client: two)
         do {
             _ = try await fixture.server.call(name: "lad_task_status", arguments: ["taskID": firstID], client: two)
@@ -353,14 +356,14 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(renderEvent.imageData, png, "Tool Activity must retain the exact PNG returned over MCP.")
         let exported = try await httpTool(client, endpoint: endpoint, token: issued.token, name: "lad_export_step", arguments: ["taskID": taskID, "artifactID": artifactID])
         let stepID = try XCTUnwrap(metadata(exported)["path"] as? String)
-        let standardFiles = try XCTUnwrap((exported["structuredContent"] as? [String: Any])?["files"] as? [[String: Any]])
-        let file = try XCTUnwrap(standardFiles.first { $0["fileID"] as? String == stepID })
-        let textFileBlocks = (exported["content"] as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
+        // Clients that prefer structured content show their agent nothing else.
+        for result in [rendered, exported] { XCTAssertNil(result["structuredContent"]) }
+        let files = (exported["content"] as? [[String: Any]] ?? []).compactMap { item -> [String: Any]? in
             guard let text = item["text"] as? String, let bytes = text.data(using: .utf8) else { return nil }
             return try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
         }.flatMap { $0["files"] as? [[String: Any]] ?? [] }
-        XCTAssertTrue(textFileBlocks.contains { $0["fileID"] as? String == stepID && $0["downloadURL"] is String },
-                      "Clients that forward standard text content must receive usable download references.")
+        let file = try XCTUnwrap(files.first { $0["fileID"] as? String == stepID },
+                                 "The text content must carry usable download references.")
         var download = URLRequest(url: try XCTUnwrap(URL(string: try XCTUnwrap(file["downloadURL"] as? String))))
         download.setValue("Bearer \(issued.token)", forHTTPHeaderField: "Authorization")
         let (step, stepResponse) = try await client.data(for: download)
