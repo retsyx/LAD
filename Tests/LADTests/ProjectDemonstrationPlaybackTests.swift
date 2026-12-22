@@ -553,7 +553,7 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
                 ProjectDemonstrationStepSpec(camera: .exactly(ProjectDemonstrationCamera(target: [0.5, 0.5, 0.5], yaw: 1, elevation: 0.3,
                                                                                          distance: 5)),
                                              highlight: [ProjectDemonstrationHighlightGroup(parts: [lid])], transition: 1)
-            ], version: version) { positions, _ in AssemblyPose(positions: positions, solidTransforms: [:]) }
+            ], version: version) { positions, requested, _ in AssemblyPose(positions: positions.merging(requested) { $1 }, solidTransforms: [:]) }
             multiple = try ProjectDemonstration.resolve(title: "Around the box", steps: [
                 ProjectDemonstrationStepSpec(camera: .exactly(ProjectDemonstrationCamera(target: [0.5, 0.5, 0.5], yaw: 1, elevation: 0.3,
                                                                                          distance: 5)),
@@ -564,9 +564,9 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
                                              hide: ["base"], caption: "The other side.", transition: 1, hold: 1),
                 ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(label: "A", parts: [lid])],
                                              caption: "The lid.", transition: 0, hold: 2)
-            ], version: version) { positions, driving in
-                try assembly?.solve(parts: parts, positions: positions, driving: driving)
-                    ?? AssemblyPose(positions: positions, solidTransforms: [:])
+            ], version: version) { positions, requested, driving in
+                try assembly?.move(parts: parts, from: positions, to: requested, driving: driving)
+                    ?? AssemblyPose(positions: positions.merging(requested) { $1 }, solidTransforms: [:])
             }
             state.messages += [ChatMessage(role: "user", content: "Show me the box."),
                                ChatMessage(id: multipleID, role: "assistant", content: "Here it is.", phase: "response",

@@ -367,17 +367,17 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     /// and dimensioned parts are taken out of the hidden ones. A step's camera
     /// is resolved like `lad_render`'s for the parts the step shows, where its
     /// pose and explode place them; the neutral camera frames the first
-    /// step's. `solve` completes a requested pose, given the driving joint, as
-    /// `AssemblyMotion.solve` does. A pose it cannot solve, or a part or
-    /// folder ID naming no part with geometry, rejects the whole
-    /// demonstration with an error naming the step and the item.
+    /// step's. `solve` moves the pose before to a step's joint positions, given
+    /// the driving joint, as `AssemblyMotion.move` does. A pose it cannot
+    /// reach, or a part or folder ID naming no part with geometry, rejects the
+    /// whole demonstration with an error naming the step and the item.
     ///
     /// Scripted dimensions resolve to empty lists: the caller measures the
     /// requests `dimensionRequests` carries to each step at the step's pose.
     /// A dimension between two parts of a design with joints holds the pose
     /// it is measured at, so it scripts the pose.
     static func resolve(title: String, steps specs: [ProjectDemonstrationStepSpec], version: ProjectDemonstrationVersion,
-                        solve: ([String: Double], String?) throws -> AssemblyPose) throws -> ProjectDemonstration {
+                        solve: ([String: Double], [String: Double], String?) throws -> AssemblyPose) throws -> ProjectDemonstration {
         var aspects = Set<ProjectDemonstrationAspect>()
         for spec in specs {
             if spec.camera != nil { aspects.insert(.camera) }
@@ -421,7 +421,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             }
             if let requested = spec.jointPositions {
                 do {
-                    let pose = try solve(positions.merging(requested) { $1 }, spec.drivingJoint)
+                    let pose = try solve(positions, requested, spec.drivingJoint)
                     positions = pose.positions
                     placements = pose.solidTransforms
                 } catch let error as LADError {

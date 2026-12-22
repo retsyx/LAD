@@ -4,7 +4,7 @@ import XCTest
 final class AssemblyCouplingTests: XCTestCase {
     func testLinearCouplingTurnsTheFollowerAboutItsOwnAxisAndIgnoresStaleCoordinates() throws {
         let motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
-        let pose = try motion.solve(parts: parts, positions: ["a": 40, "b": 999], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 40, "b": 999], driving: "a")
         XCTAssertEqual(pose.positions["a"], 40)
         XCTAssertEqual(pose.positions["b"]!, -20, accuracy: 1e-12)
         assertPoint(transform([15, 0, 0], pose.solidTransforms[2]), [10 + 5 * cos(-.pi / 9), 5 * sin(-.pi / 9), 0])
@@ -17,7 +17,7 @@ final class AssemblyCouplingTests: XCTestCase {
             let motion = gears(.table(id: "index", driver: "a", follower: "b", samples: samples, period: 360, advance: -60))
             for (driver, expected) in [(0.0, 0.0), (60, 0), (180, -30), (240, -60), (360, -60), (540, -90),
                                        (720, -120), (-180, 30), (-360, 60)] {
-                let pose = try motion.solve(parts: parts, positions: ["a": driver], driving: "a")
+                let pose = try motion.move(parts: parts, to: ["a": driver], driving: "a")
                 XCTAssertEqual(pose.positions["b"]!, expected, accuracy: 1e-9, "driver \(driver)")
             }
         }
@@ -26,14 +26,14 @@ final class AssemblyCouplingTests: XCTestCase {
     func testNonperiodicTableInterpolatesWithinItsDriverLimits() throws {
         var motion = gears(.table(id: "cam", driver: "a", follower: "b", samples: [[-90, 0], [0, 10], [90, 0]]))
         motion.joints[0].limits = [-90, 90]
-        let pose = try motion.solve(parts: parts, positions: ["a": 45], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 45], driving: "a")
         XCTAssertEqual(pose.positions["b"]!, 5, accuracy: 1e-12)
-        XCTAssertThrowsError(try motion.solve(parts: parts, positions: ["a": 91], driving: "a"))
+        XCTAssertThrowsError(try motion.move(parts: parts, to: ["a": 91], driving: "a"))
     }
 
     func testFollowerCannotBeDrivenDirectlyOrLeaveItsLimits() {
         var motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
-        XCTAssertThrowsError(try motion.solve(parts: parts, positions: ["b": 10], driving: "b")) { error in
+        XCTAssertThrowsError(try motion.move(parts: parts, to: ["b": 10], driving: "b")) { error in
             XCTAssertTrue(error.localizedDescription.contains("follows Driver"))
         }
         XCTAssertThrowsError(try motion.requireIndependent("b"))
@@ -41,8 +41,8 @@ final class AssemblyCouplingTests: XCTestCase {
         XCTAssertEqual(motion.driver(of: "b")?.id, "a")
         XCTAssertNil(motion.driver(of: "a"))
         motion.joints[1].limits = [-15, 15]
-        XCTAssertNoThrow(try motion.solve(parts: parts, positions: ["a": 30], driving: "a"))
-        XCTAssertThrowsError(try motion.solve(parts: parts, positions: ["a": 40], driving: "a"))
+        XCTAssertNoThrow(try motion.move(parts: parts, to: ["a": 30], driving: "a"))
+        XCTAssertThrowsError(try motion.move(parts: parts, to: ["a": 40], driving: "a"))
     }
 
     func testIndependentPositionsOmitFollowersAndFixedJoints() throws {
@@ -57,7 +57,7 @@ final class AssemblyCouplingTests: XCTestCase {
     func testChainedCouplingsResolveInDependencyOrder() throws {
         var motion = gears(.linear(id: "second", driver: "b", follower: "c", ratio: 3))
         motion.couplings.append(.linear(id: "first", driver: "a", follower: "b", ratio: -0.5, offset: 1))
-        let pose = try motion.solve(parts: parts, positions: ["a": 10], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 10], driving: "a")
         XCTAssertEqual(pose.positions["b"]!, -4, accuracy: 1e-12)
         XCTAssertEqual(pose.positions["c"]!, -12, accuracy: 1e-12)
     }
@@ -145,13 +145,25 @@ final class AssemblyCouplingTests: XCTestCase {
         motion.connectors += [.init(id: "m0", part: "ground", origin: [0, -5, 0]), .init(id: "m1", part: "motor", origin: [0, -5, 0])]
         motion.joints.append(.init(id: "motor", type: .revolute, parent: "m0", child: "m1", limits: [-120, 120]))
         motion.couplings = [.linear(id: "reduction", driver: "motor", follower: "a", ratio: 0.5)]
-        let pose = try motion.solve(parts: parts, positions: ["motor": 60], driving: "motor")
+        let pose = try motion.move(parts: parts, to: ["motor": 60], driving: "motor")
         XCTAssertEqual(pose.positions["motor"]!, 60, accuracy: 1e-12)
         XCTAssertEqual(pose.positions["a"]!, 30, accuracy: 1e-9)
         XCTAssertEqual(pose.positions["b"]!, -30, accuracy: 1e-5)
         XCTAssertEqual(pose.positions["d"]!, 30, accuracy: 1e-5)
         let coupled = transform([4, 1, 0], pose.solidTransforms[2]), follower = transform([4, 1, 0], pose.solidTransforms[3])
         assertPoint(coupled, follower, accuracy: 1e-6)
+    }
+
+    func testClosedMechanismStaysInItsConfigurationHoweverFarItsRootDriverMoves() throws {
+        var linkage = PlanarLinkage.sliderCrank(at: 30)
+        linkage.join("motor", "ground", "motor", at: [0, -60])
+        linkage.motion.couplings = [.linear(id: "reduction", driver: "motor", follower: "crank", ratio: -0.5)]
+        for motor in [90.0, -240, 360, 700, -1000] {
+            let pose = try linkage.motion.move(parts: linkage.parts, to: ["motor": motor], driving: "motor")
+            XCTAssertEqual(pose.positions["motor"], motor)
+            XCTAssertEqual(pose.positions["crank"]!, -motor / 2, accuracy: 1e-9)
+            XCTAssertEqual(pose.positions["slide"]!, PlanarLinkage.pistonX(30 - motor / 2) - PlanarLinkage.pistonX(30), accuracy: 1e-6)
+        }
     }
 
     func testDraggingAFollowerPartMovesItsDriver() throws {
@@ -186,7 +198,7 @@ final class AssemblyCouplingTests: XCTestCase {
         XCTAssertEqual(motion.couplings, [.table(id: "index", driver: "a", follower: "b",
                                                  samples: [[0, 0], [120, 0], [240, -60]], period: 360, advance: -60)])
         XCTAssertEqual(try JSONDecoder().decode(AssemblyMotion.self, from: JSONEncoder().encode(motion)), motion)
-        XCTAssertEqual(try motion.solve(parts: Array(parts.prefix(3)), positions: ["a": 180], driving: "a").positions["b"]!,
+        XCTAssertEqual(try motion.move(parts: Array(parts.prefix(3)), to: ["a": 180], driving: "a").positions["b"]!,
                        -30, accuracy: 1e-12)
         let plain = try JSONDecoder().decode(AssemblyMotion.self, from: Data("""
         {"grounded":[],"connectors":[],"joints":[]}

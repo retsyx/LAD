@@ -99,6 +99,48 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testJointControlsKeepAClosedMechanismInItsConfiguration() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        state.newProjectWithSubmittedRequest()
+        let linkage = PlanarLinkage.sliderCrank(at: 30)
+        var preview = PreviewMesh(vertices: [[0,0,0]], triangles: [[0,0,0]], edges: [], bounds: [-20,-20,0,80,20,1],
+                                  volume: 1, area: 1, solids: 4, faces: 4, buildSeconds: 0, threads: 1, stepPath: "motion-fixture")
+        preview.parts = linkage.parts; preview.assemblyMotion = linkage.motion
+        preview.assemblyPose = try linkage.motion.solve(parts: linkage.parts)
+        var revision = ProjectRevision(model: model, preview: preview, parts: linkage.parts)
+        // Saved with the crank straight down.
+        revision.jointPositions = try linkage.motion.move(parts: linkage.parts, to: ["crank": -120]).positions
+        state.revisions = [revision]; state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        func assertCrank(_ crank: Double, line: UInt = #line) throws {
+            let positions = try XCTUnwrap(state.assemblyPose?.positions, line: line)
+            XCTAssertEqual(try XCTUnwrap(positions["crank"]), crank, accuracy: 1e-6, line: line)
+            XCTAssertEqual(try XCTUnwrap(positions["slide"]), PlanarLinkage.pistonX(30 + crank) - PlanarLinkage.pistonX(30), accuracy: 1e-6, line: line)
+            XCTAssertNil(state.assemblyMotionError, line: line)
+        }
+        // A joint set before the saved pose shows moves from that pose.
+        state.setJointPosition("crank", to: 60)
+        try await waitForPose(state)
+        try assertCrank(60)
+        for crank in [-120.0, 150, 330] {
+            state.setJointPosition("crank", to: crank)
+            try await waitForPose(state)
+            try assertCrank(crank)
+        }
+        // The last of several positions set at once wins.
+        state.setJointPosition("crank", to: 200)
+        state.setJointPosition("crank", to: 90)
+        try await waitForPose(state)
+        try assertCrank(90)
+        state.resetAssemblyMotion()
+        try await waitForPose(state)
+        try assertCrank(0)
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testNativePoseMeasurementsAndExportsAgreeAndDoNotMutateTheBuild() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly integration.")
@@ -111,7 +153,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         let native = URL(fileURLWithPath: try XCTUnwrap(preview.brepPath))
         let originalBytes = try Data(contentsOf: native)
         let motion = try XCTUnwrap(preview.assemblyMotion)
-        preview.assemblyPose = try motion.solve(parts: try XCTUnwrap(preview.parts), positions: ["hinge": 90], driving: "hinge")
+        preview.assemblyPose = try motion.move(parts: try XCTUnwrap(preview.parts), to: ["hinge": 90], driving: "hinge")
         let arm = try XCTUnwrap(preview.parts?.flatMap(\.flattened).first { $0.id == "arm" }?.solidIndices.first)
         let report = try await engine.measure(preview, features: [], solids: [arm], python: python, threads: 1)
         let centroid = try XCTUnwrap(report.metrics.first { $0.id == "parts:centroid" }?.values)

@@ -32,8 +32,8 @@ final class ProjectDemonstrationTests: XCTestCase {
         try request.resolved(bounds: bounds)
     }
 
-    private static func posed(_ positions: [String: Double], _ driving: String?) -> AssemblyPose {
-        AssemblyPose(positions: positions, solidTransforms: [:])
+    private static func posed(_ positions: [String: Double], _ requested: [String: Double], _ driving: String?) -> AssemblyPose {
+        AssemblyPose(positions: positions.merging(requested) { $1 }, solidTransforms: [:])
     }
 
     private func section(x: Double) -> ProjectRequestSection {
@@ -52,7 +52,7 @@ final class ProjectDemonstrationTests: XCTestCase {
     }
 
     private func resolve(_ steps: [ProjectDemonstrationStepSpec], joints: [String: Double] = ["lid": 35],
-                         solve: ([String: Double], String?) throws -> AssemblyPose = ProjectDemonstrationTests.posed)
+                         solve: ([String: Double], [String: Double], String?) throws -> AssemblyPose = ProjectDemonstrationTests.posed)
         throws -> ProjectDemonstration {
         try ProjectDemonstration.resolve(title: "Where the latch binds", steps: steps, version: version(joints: joints), solve: solve)
     }
@@ -130,9 +130,9 @@ final class ProjectDemonstrationTests: XCTestCase {
                                                               version: spares, solve: Self.posed)) { error in
             XCTAssertEqual(error.localizedDescription, "steps[0]: ‘spares’ in hide is a part or folder without geometry.")
         }
-        let limited: ([String: Double], String?) throws -> AssemblyPose = { positions, _ in
-            guard positions["lid"] ?? 0 <= 90 else { throw LADError.message("The position of Lid is outside its motion limits.") }
-            return Self.posed(positions, nil)
+        let limited: ([String: Double], [String: Double], String?) throws -> AssemblyPose = { positions, requested, _ in
+            guard requested["lid"] ?? 0 <= 90 else { throw LADError.message("The position of Lid is outside its motion limits.") }
+            return Self.posed(positions, requested, nil)
         }
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "First."),
                                           ProjectDemonstrationStepSpec(jointPositions: ["lid": 120])], solve: limited)) { error in
@@ -143,19 +143,20 @@ final class ProjectDemonstrationTests: XCTestCase {
     }
 
     func testPosesAreSolvedFromThePreviousPoseWithTheDrivingJoint() throws {
-        var calls = [([String: Double], String?)]()
+        var calls = [([String: Double], [String: Double], String?)]()
         let demonstration = try resolve([
             ProjectDemonstrationStepSpec(jointPositions: ["lid": 10], drivingJoint: "lid"),
             ProjectDemonstrationStepSpec(caption: "Hold."),
             ProjectDemonstrationStepSpec(jointPositions: ["slide": 4])
-        ], joints: ["lid": 35, "slide": 0, "latch": 0]) { positions, driving in
-            calls.append((positions, driving))
-            var solved = positions
-            solved["latch"] = (positions["lid"] ?? 0) / 10
-            return Self.posed(solved, driving)
+        ], joints: ["lid": 35, "slide": 0, "latch": 0]) { positions, requested, driving in
+            calls.append((positions, requested, driving))
+            var solved = requested
+            solved["latch"] = (requested["lid"] ?? positions["lid"] ?? 0) / 10
+            return Self.posed(positions, solved, driving)
         }
-        XCTAssertEqual(calls.map(\.0), [["lid": 10, "slide": 0, "latch": 0], ["lid": 10, "slide": 4, "latch": 1]])
-        XCTAssertEqual(calls.map(\.1), ["lid", nil])
+        XCTAssertEqual(calls.map(\.0), [["lid": 35, "slide": 0, "latch": 0], ["lid": 10, "slide": 0, "latch": 1]])
+        XCTAssertEqual(calls.map(\.1), [["lid": 10], ["slide": 4]])
+        XCTAssertEqual(calls.map(\.2), ["lid", nil])
         XCTAssertEqual(demonstration.steps.map(\.jointPositions),
                        [["lid": 10, "slide": 0, "latch": 1], ["lid": 10, "slide": 0, "latch": 1], ["lid": 10, "slide": 4, "latch": 1]])
     }
@@ -214,7 +215,9 @@ final class ProjectDemonstrationTests: XCTestCase {
             ProjectDemonstrationStepSpec(camera: .exactly(ProjectDemonstrationCamera(target: [0, 0, 0], yaw: 0, elevation: 0,
                                                                                      distance: 100))),
             ProjectDemonstrationStepSpec(showOnly: ["case", "pcb"])
-        ], version: version) { positions, _ in AssemblyPose(positions: positions, solidTransforms: [1: lifted]) }
+        ], version: version) { positions, requested, _ in
+            AssemblyPose(positions: positions.merging(requested) { $1 }, solidTransforms: [1: lifted])
+        }
         func fitted(_ bounds: [Double], view: String = "isometric", camera: CADAgentCamera = CADAgentCamera()) throws
             -> ProjectDemonstrationCamera {
             try ProjectDemonstrationCameraRequest(view: view, camera: camera).resolved(bounds: bounds)

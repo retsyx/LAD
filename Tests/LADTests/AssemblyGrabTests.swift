@@ -75,7 +75,7 @@ final class AssemblyGrabTests: XCTestCase {
 
     func testClosedFourBarGrabClosesBothEndsAndKeepsTheContinuousBranch() throws {
         let (motion, parts) = fourBar()
-        let initial = try motion.solve(parts: parts, positions: ["a": 20], driving: "a")
+        let initial = try motion.move(parts: parts, to: ["a": 20], driving: "a")
         let context = try XCTUnwrap(motion.prepareGrab(parts: parts, positions: initial.positions,
             solidIndex: 2, point: [20, 10, 0], projection: orthographic))
         let goal = try screen([15, sqrt(75), 0], using: orthographic)

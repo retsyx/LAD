@@ -287,6 +287,8 @@ final class AppState {
     private var assemblyMotionTask: Task<Void, Never>?
     private var assemblyMotionToken = UUID()
     private var requestedJointPositions: [String: Double] = [:]
+    /// A whole pose being solved, which joints move from until it shows.
+    private var restoringJointPositions: [String: Double]?
     private final class AssemblyGrabSession {
         let ownerID: UUID
         let revisionID: UUID
@@ -2159,7 +2161,7 @@ final class AppState {
 
     private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false, restoring: Bool = false,
                                     grab: AssemblyGrabSession? = nil) {
-        assemblyMotionError = nil
+        assemblyMotionError = nil; restoringJointPositions = nil
         if assemblyPose != pose {
             assemblyPose = pose
             requestedJointPositions = pose.positions
@@ -2200,16 +2202,16 @@ final class AppState {
         cancelAssemblyGrab()
         assemblyMotionTask?.cancel(); assemblyMotionTask = nil
         assemblyMotionToken = UUID()
-        isSolvingAssembly = false; assemblyMotionError = nil
+        isSolvingAssembly = false; assemblyMotionError = nil; restoringJointPositions = nil
         assemblyPose = mesh?.assemblyPose
         requestedJointPositions = assemblyPose?.positions ?? [:]
         guard let motion = mesh?.assemblyMotion else { return }
         let saved = revisions.first(where: { $0.id == selectedRevisionID })?.jointPositions
         if let saved, saved != assemblyPose?.positions {
-            requestAssemblyPose(positions: saved, driving: nil, fit: true, restoring: true)
+            requestAssemblyPose(positions: saved, fit: true, restoring: true)
         } else if assemblyPose == nil {
             requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }),
-                                driving: nil, fit: true, restoring: true)
+                                fit: true, restoring: true)
         }
     }
 
@@ -2227,25 +2229,29 @@ final class AppState {
         cancelAssemblyGrab()
         var positions = requestedJointPositions
         positions[id] = value
-        requestAssemblyPose(positions: positions, driving: id)
+        requestAssemblyPose(positions: positions, moving: id)
     }
 
     func resetAssemblyMotion() {
         guard !isWorking, !demonstrationScriptedAspects.contains(.pose), let motion = mesh?.assemblyMotion else { return }
         cancelAssemblyGrab()
-        requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }), driving: nil)
+        requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }))
     }
 
+    /// Shows the whole pose `positions` describe, or with a `moving` joint,
+    /// the one the joints that differ lead to from the pose before.
     /// `restoring` shows the design's saved pose, which isn't a change to it.
-    private func requestAssemblyPose(positions: [String: Double], driving: String?, fit: Bool = false, restoring: Bool = false) {
+    private func requestAssemblyPose(positions: [String: Double], moving: String? = nil, fit: Bool = false, restoring: Bool = false) {
         guard let preview = mesh, let motion = preview.assemblyMotion, let revisionID = selectedRevisionID else { return }
         assemblyMotionTask?.cancel()
         let token = UUID(); assemblyMotionToken = token
         requestedJointPositions = positions
         isSolvingAssembly = true; assemblyMotionError = nil
-        let parts = preview.parts ?? partTree
+        if moving == nil { restoringJointPositions = positions }
+        let parts = preview.parts ?? partTree, start = restoringJointPositions ?? assemblyPose?.positions ?? [:]
         let calculation = Task.detached(priority: .userInitiated) {
-            try motion.solve(parts: parts, positions: positions, driving: driving)
+            guard let moving else { return try motion.solve(parts: parts, positions: positions) }
+            return try motion.move(parts: parts, from: start, to: positions.filter { start[$0.key] != $0.value }, driving: moving)
         }
         assemblyMotionTask = Task { [weak self] in
             do {
@@ -2258,7 +2264,7 @@ final class AppState {
             } catch is CancellationError {
             } catch {
                 guard let self, self.assemblyMotionToken == token else { return }
-                self.isSolvingAssembly = false; self.assemblyMotionTask = nil
+                self.isSolvingAssembly = false; self.assemblyMotionTask = nil; self.restoringJointPositions = nil
                 self.requestedJointPositions = self.assemblyPose?.positions ?? [:]
                 self.assemblyMotionError = error.localizedDescription
             }
@@ -2356,7 +2362,7 @@ final class AppState {
                     assemblyMotionToken = UUID(); isSolvingAssembly = false
                     acceptAssemblyPose(pose, revisionID: revisionID)
                 } else {
-                    requestAssemblyPose(positions: positions, driving: nil)
+                    requestAssemblyPose(positions: positions)
                 }
             }
         }
@@ -3564,7 +3570,7 @@ final class AppState {
         if !preservingAssemblyMotion {
             assemblyMotionTask?.cancel(); assemblyMotionTask = nil
             assemblyMotionToken = UUID(); isSolvingAssembly = false
-            requestedJointPositions = assemblyPose?.positions ?? [:]
+            requestedJointPositions = assemblyPose?.positions ?? [:]; restoringJointPositions = nil
         }
         queuePaused = true; queueCanAdvance = false
         queuePauseReason = nil
@@ -4611,7 +4617,7 @@ final class AppState {
             }
             if let motion = mesh?.assemblyMotion, selected.jointPositions != shown?.jointPositions {
                 requestAssemblyPose(positions: selected.jointPositions ?? Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }),
-                                    driving: nil, restoring: true)
+                                    restoring: true)
             }
         }
         if reloads, displaying { mesh = nil; builtRevisionID = nil }

@@ -150,6 +150,78 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
     }
 
     @MainActor
+    func testRendersAndDemonstrationsKeepAClosedMechanismInItsConfiguration() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal is unavailable") }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let linkage = PlanarLinkage.sliderCrank(at: 0)
+        var preview = try mesh()
+        let vertices = preview.vertices, triangles = preview.triangles
+        preview.vertices += vertices; preview.triangles += triangles.map { $0.map { $0 + vertices.count } }
+        preview.triangleSolids = preview.triangles.indices.map { $0 / 12 }
+        preview.solids = 4; preview.parts = linkage.parts
+        preview.assemblyMotion = linkage.motion
+        preview.assemblyPose = try linkage.motion.solve(parts: linkage.parts)
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1,
+            current: .bracket, currentPreview: preview, engine: EngineService())
+        func assertCrank(_ report: [String: Any], _ crank: Double, line: UInt = #line) throws {
+            let positions = try XCTUnwrap(report["jointPositions"] as? [String: Double], line: line)
+            XCTAssertEqual(try XCTUnwrap(positions["crank"]), crank, accuracy: 1e-6, line: line)
+            XCTAssertEqual(try XCTUnwrap(positions["slide"]), PlanarLinkage.pistonX(crank) - 70, accuracy: 1e-6, line: line)
+        }
+        for crank in [120.0, 180, -200] {
+            for driving in ["crank", nil] {
+                var arguments: [String: Any] = ["view": "top", "width": 320, "height": 256, "jointPositions": ["crank": crank]]
+                arguments["drivingJoint"] = driving
+                try assertCrank(try content(try await tools.handle(name: "lad_render", arguments: arguments)), crank)
+            }
+        }
+        let staged = try content(try await tools.handle(name: "lad_demonstrate", arguments: ["title": "The crank turns", "steps": [
+            ["jointPositions": ["crank": 120], "drivingJoint": "crank"], ["jointPositions": ["crank": 300]], ["jointPositions": ["crank": 0]]] as [[String: Any]]]))
+        let steps = try XCTUnwrap(staged["steps"] as? [[String: Any]])
+        for (step, crank) in zip(steps, [120.0, 300, 0]) { try assertCrank(step, crank) }
+    }
+
+    @MainActor
+    func testMotionSweepOfAClosedMechanismStartsInTheConfigurationShown() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly tool integration.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // A stop 10 beyond the end of the piston's travel, which its mirror image is far from.
+        let program = """
+        def pin(name,part,x,axis=(0,0,1)):
+            return {'id':name,'part':part,'origin':[x,0,0],'xAxis':[1,0,0] if axis[2] else [0,1,0],'zAxis':list(axis)}
+        motion={'grounded':['frame'],'connectors':[pin('a0','frame',0),pin('a1','crank',0),pin('b0','crank',20),pin('b1','rod',20),
+            pin('c0','rod',70),pin('c1','piston',70),pin('d0','frame',70,(1,0,0)),pin('d1','piston',70,(1,0,0))],
+            'joints':[{'id':'crank','type':'revolute','parent':'a0','child':'a1'},{'id':'pin','type':'revolute','parent':'b0','child':'b1'},
+                      {'id':'wrist','type':'revolute','parent':'c0','child':'c1'},{'id':'slide','type':'slider','parent':'d0','child':'d1'}]}
+        result=cq.Assembly(metadata={'lad_motion':motion})
+        result.add(cq.Solid.makeBox(2,2,2).translate((80,-1,-1)),name='Stop',metadata={'lad_id':'frame'})
+        result.add(cq.Solid.makeBox(20,2,1).translate((0,-1,2)),name='Crank',metadata={'lad_id':'crank'})
+        result.add(cq.Solid.makeBox(50,2,1).translate((20,-1,4)),name='Rod',metadata={'lad_id':'rod'})
+        result.add(cq.Solid.makeBox(2,2,2).translate((68,-1,-1)),name='Piston',metadata={'lad_id':'piston'})
+        """
+        let model = ModelSpec(title: "Piston", summary: "Closed sweep", units: "mm", script: program)
+        let engine = EngineService()
+        let preview = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2,
+            current: model, currentPreview: preview, engine: engine)
+        let report = try content(try await tools.handle(name: "lad_check_motion", arguments: [
+            "joint": "crank", "from": -180, "to": 180, "steps": 13, "pairs": [["piston", "frame"]]]))
+        XCTAssertEqual(report["unreachablePositions"] as? [Double], [])
+        let samples = try XCTUnwrap(report["samples"] as? [[String: Any]])
+        XCTAssertEqual(samples.count, 13)
+        for (index, sample) in samples.enumerated() {
+            let piston = PlanarLinkage.pistonX(-180 + 30 * Double(index))
+            XCTAssertEqual(try XCTUnwrap((sample["jointPositions"] as? [String: Double])?["slide"]), piston - 70, accuracy: 1e-6)
+            XCTAssertEqual(try XCTUnwrap(sample["distances"] as? [Double])[0], 80 - piston, accuracy: 1e-5)
+        }
+        XCTAssertEqual(try XCTUnwrap((report["pairs"] as? [[String: Any]])?.first?["minimumDistance"] as? Double), 10, accuracy: 1e-6)
+    }
+
+    @MainActor
     func testCoupledFollowersAndInvalidSweepsFailBeforeNativeWork() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

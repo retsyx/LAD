@@ -221,7 +221,7 @@ final class AppStateDemonstrationTests: XCTestCase {
                                           anchor: ProjectSelectionAnchor(geometryType: "PLANE"))
         let demonstration = try ProjectDemonstration.resolve(title: "This face", steps: [
             ProjectDemonstrationStepSpec(highlight: [ProjectDemonstrationHighlightGroup(parts: [arm], features: [face])], transition: 0)
-        ], version: version) { positions, _ in AssemblyPose(positions: positions, solidTransforms: [:]) }
+        ], version: version) { positions, _, _ in AssemblyPose(positions: positions, solidTransforms: [:]) }
         let responseID = UUID()
         state.messages.append(ChatMessage(id: responseID, role: "assistant", content: "This one.", phase: "response",
                                           demonstrations: [demonstration]))
@@ -412,8 +412,9 @@ final class AppStateDemonstrationTests: XCTestCase {
                                              caption: "The arm.", transition: 1, hold: 1),
                 ProjectDemonstrationStepSpec(section: .plane(section), jointPositions: ["slide": 3], ghost: ["base"],
                                              transition: 2, hold: 1)
-            ], version: version) { positions, driving in try motion.solve(parts: mesh.parts ?? [], positions: positions,
-                                                                          driving: driving) }
+            ], version: version) { positions, requested, driving in
+                try motion.move(parts: mesh.parts ?? [], from: positions, to: requested, driving: driving)
+            }
             state.messages += [ChatMessage(id: requestID, role: "user", content: "How does it move?"),
                                ChatMessage(id: responseID, role: "assistant", content: "It slides.", phase: "response",
                                            demonstrations: [demonstration])]

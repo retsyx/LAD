@@ -212,18 +212,101 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         }
     }
 
-    /// The named driving joint keeps its requested position. Other joints in a
-    /// closed mechanism may move to satisfy closure, using the supplied pose as
-    /// a continuity hint. A failed solve never publishes a partial pose.
-    func solve(parts: [PartNode], positions: [String: Double] = [:], driving: String? = nil) throws -> AssemblyPose {
+    /// The pose that `positions` describe as a whole, such as a saved one;
+    /// joints they leave out are at the design's own positions. A closed
+    /// mechanism takes the nearest closure, whichever configuration that is:
+    /// to move one, use `move`.
+    func solve(parts: [PartNode], positions: [String: Double] = [:]) throws -> AssemblyPose {
         try Task.checkCancellation()
-        let graph = try graph(parts: parts)
-        return try solve(graph: graph, positions: positions, driving: driving)
+        return try solve(graph: graph(parts: parts), positions: positions)
     }
 
-    private func solve(graph: Graph, positions: [String: Double], driving: String? = nil,
-                       allowedFree: Set<Int>? = nil) throws -> AssemblyPose {
+    /// The pose that moving joints to the `requested` positions leads to from
+    /// `start`, the pose the assembly is in; joints it leaves out are at the
+    /// design's own positions. A closed mechanism is followed all the way, so
+    /// it stays in its configuration however far the joints move. Requested
+    /// positions are exact. When a closed mechanism cannot meet all of them,
+    /// only the driving joint's is, or without one the first it can reach.
+    /// An unreachable position never gives a partial pose.
+    func move(parts: [PartNode], from start: [String: Double] = [:], to requested: [String: Double],
+              driving: String? = nil) throws -> AssemblyPose {
         try Task.checkCancellation()
+        let graph = try graph(parts: parts), target = start.merging(requested) { $1 }
+        let named = joints.indices.filter { graph.closureVariables.contains($0) && requested[joints[$0].id] != nil }
+        let moved = named.filter { requested[joints[$0].id] != start[joints[$0].id] ?? joints[$0].position }
+        guard !moved.isEmpty else { return try solve(graph: graph, positions: target, driving: driving) }
+        let end = try coordinates(target, driving: driving, graph: graph)
+        if moved.count > 1, let pose = try wholePose(end, named: named, driving: driving, graph: graph) { return pose }
+
+        let opening = try solve(graph: graph, positions: start).positions
+        // Joints outside the closed mechanisms are there at once.
+        let begin = joints.indices.map { graph.closureVariables.contains($0) ? opening[joints[$0].id]! : end[$0] }
+        func home() -> [Double]? {
+            (try? solve(graph: graph, positions: [:]).positions).map { own in joints.map { own[$0.id]! } }
+        }
+        var reached = named.count > 1 ? try LinkagePath(self, graph, from: begin, to: end, held: named).end(home: home) : nil
+        let drivers = named.filter { joints[$0].id == driving }
+        for index in drivers.isEmpty ? moved : drivers where reached == nil {
+            reached = try follow(index, from: begin, to: end, home: home, graph: graph)
+        }
+        guard let reached, (try? checkLimits(graph.resolve(reached))) != nil else { throw closureError(driving) }
+        return try solve(graph: graph, positions: coordinates(reached), driving: driving)
+    }
+
+    /// The pose that requested positions already are: they close together, or
+    /// name every joint and all but close, as when they are rounded or were
+    /// recorded before a small change to the design.
+    private func wholePose(_ values: [Double], named: [Int], driving: String?, graph: Graph) throws -> AssemblyPose? {
+        let isComplete = graph.closureVariables.allSatisfy { named.contains($0) || !joints[$0].isMovable }
+        guard isComplete || Self.isClosed(graph.evaluate(joints: joints, positions: values).residual, scale: graph.scale),
+              let pose = try nearest(to: values, driving: driving, graph: graph) else { return nil }
+        let isNear = named.allSatisfy {
+            abs(pose.positions[joints[$0].id]! - values[$0]) <= (joints[$0].type == .revolute ? 5 : 0.1 * graph.scale)
+        }
+        return isNear ? pose : nil
+    }
+
+    /// Moves one joint of a closed mechanism, the others following. A joint
+    /// that turns freely also gets to an angle the other way round.
+    private func follow(_ index: Int, from start: [Double], to end: [Double], home: () -> [Double]?, graph: Graph) throws -> [Double]? {
+        var targets = [end[index]]
+        if let short = shortened(index, from: start[index], to: end[index], graph: graph) {
+            targets = [short, end[index] - 360 * ((end[index] - start[index]) / 360).rounded(.awayFromZero)]
+        }
+        for target in targets {
+            var there = end
+            there[index] = target
+            if var reached = try LinkagePath(self, graph, from: start, to: there, held: [index]).end(home: home) {
+                reached[index] = end[index]
+                return reached
+            }
+        }
+        return nil
+    }
+
+    /// Where a joint that turns freely and that no other follows gets to with
+    /// less than two turns: a linkage is back where it was after one, or at
+    /// most two. Nil for other joints.
+    fileprivate func shortened(_ index: Int, from start: Double, to end: Double, graph: Graph) -> Double? {
+        guard joints[index].type == .revolute, joints[index].limits == nil,
+              !graph.couplings.contains(where: { $0.driver == index }) else { return nil }
+        return start + (end - start).truncatingRemainder(dividingBy: 720)
+    }
+
+    /// The closure nearest to `values`, with the driving joint in place.
+    fileprivate func nearest(to values: [Double], driving: String?, graph: Graph) throws -> AssemblyPose? {
+        do { return try solve(graph: graph, positions: coordinates(values), driving: driving) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return nil }
+    }
+
+    private func coordinates(_ values: [Double]) -> [String: Double] {
+        Dictionary(uniqueKeysWithValues: joints.indices.map { (joints[$0].id, values[$0]) })
+    }
+
+    /// Every joint's position: the supplied one or the design's own, and for
+    /// followers the one their drivers give them. All are within their limits.
+    private func coordinates(_ positions: [String: Double], driving: String?, graph: Graph) throws -> [Double] {
         let byID = Dictionary(uniqueKeysWithValues: joints.enumerated().map { ($0.element.id, $0.offset) })
         guard positions.keys.allSatisfy({ byID[$0] != nil }),
               driving == nil || byID[driving!].map({ joints[$0].isMovable }) == true else {
@@ -236,8 +319,15 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         guard supplied.allSatisfy({ $0.isFinite && abs($0) <= 1e9 }) else {
             throw LADError.message("The design's assembly pose contains an invalid joint position.")
         }
-        var values = graph.resolve(supplied)
+        let values = graph.resolve(supplied)
         try checkLimits(values)
+        return values
+    }
+
+    private func solve(graph: Graph, positions: [String: Double], driving: String? = nil,
+                       allowedFree: Set<Int>? = nil) throws -> AssemblyPose {
+        try Task.checkCancellation()
+        var values = try coordinates(positions, driving: driving, graph: graph)
         let free = joints.indices.filter {
             joints[$0].isMovable && joints[$0].id != driving && graph.closureVariables.contains($0)
                 && graph.drivers[$0] == nil && (allowedFree?.contains($0) ?? true)
@@ -318,8 +408,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
             if zip(rows, AssemblyPose.identityTransform).allSatisfy({ abs($0 - $1) <= 1e-12 }) { continue }
             for solid in graph.solids[part] ?? [] { transforms[solid] = rows }
         }
-        return AssemblyPose(positions: Dictionary(uniqueKeysWithValues: joints.indices.map { (joints[$0].id, values[$0]) }),
-                            solidTransforms: transforms)
+        return AssemblyPose(positions: coordinates(values), solidTransforms: transforms)
     }
 
     func canGrab(solidIndex: Int, parts: [PartNode]) -> Bool {
@@ -746,7 +835,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         return (laws, drivers, roots)
     }
 
-    private static func isClosed(_ residual: [Double], scale: Double) -> Bool {
+    fileprivate static func isClosed(_ residual: [Double], scale: Double) -> Bool {
         residual.enumerated().allSatisfy { index, value in
             let tolerance = index % 6 < 3 ? 1e-7 / scale + 1e-12 : 1e-8
             return value.isFinite && abs(value) <= tolerance
@@ -756,7 +845,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
 
     /// Partial pivoting is sufficient for the damped positive definite normal
     /// system and keeps this small joint solver independent of extra runtimes.
-    private static func linearSolve(_ input: [[Double]], _ inputRHS: [Double]) throws -> [Double]? {
+    fileprivate static func linearSolve(_ input: [[Double]], _ inputRHS: [Double]) throws -> [Double]? {
         var matrix = input, rhs = inputRHS
         let count = rhs.count
         for column in 0..<count {
@@ -794,5 +883,262 @@ struct AssemblyGrabContext: Sendable {
 
     func solve(positions: [String: Double] = [:], screenPoint: [Double]) throws -> AssemblyPose {
         try motion.solveGrab(context: self, positions: positions, screenPoint: screenPoint)
+    }
+}
+
+/// How a closed mechanism gets from one pose to another while its `held`
+/// joints move in proportion and closure moves the passive others. The nearest
+/// closure of a distant position can be another configuration, such as a
+/// linkage's mirror image, so the way there is followed in steps. Each step
+/// predicts the passive joints from how they are moving, and is halved until
+/// closure corrects that only slightly and the configuration is the same.
+///
+/// Where configurations meet, as in a linkage folded flat, the passive joints
+/// go on the way they were moving. A held joint at the end of its travel, such
+/// as a piston at its dead centre, goes no further.
+fileprivate struct LinkagePath {
+    /// The passive joints in solver units, radians and fractions of the
+    /// assembly's size, after the held ones moved `distance`; how the closure
+    /// residual changes with each; and how they move per unit of distance.
+    typealias Point = (distance: Double, joints: [Double], slopes: [[Double]], heading: [Double])
+
+    private let motion: AssemblyMotion, graph: AssemblyMotion.Graph
+    private let start: [Double], target: [Double]
+    private let held: [Int], free: [Int]
+    private let factors: [Double], lower: [Double], upper: [Double]
+    /// How far the held joint that moves furthest goes, in solver units.
+    private let length: Double
+
+    init(_ motion: AssemblyMotion, _ graph: AssemblyMotion.Graph, from start: [Double], to target: [Double], held: [Int]) {
+        let joints = motion.joints
+        func factor(_ index: Int) -> Double { joints[index].type == .revolute ? 180 / Double.pi : graph.scale }
+        self.motion = motion; self.graph = graph; self.start = start; self.target = target; self.held = held
+        free = joints.indices.filter {
+            joints[$0].isMovable && graph.closureVariables.contains($0) && !held.contains($0)
+                && !(joints[$0].limits.map { $0[0] == $0[1] } ?? false)
+        }
+        factors = free.map(factor)
+        lower = free.map { (joints[$0].limits?[0] ?? -1e9) / factor($0) }
+        upper = free.map { (joints[$0].limits?[1] ?? 1e9) / factor($0) }
+        length = held.map { abs(target[$0] - start[$0]) / factor($0) }.max() ?? 0
+    }
+
+    /// Every joint's position at the target, or nil when the mechanism cannot
+    /// get there. `home` is the design's own pose.
+    func end(home: () -> [Double]?) throws -> [Double]? {
+        guard length > 0 else { return start }
+        guard let point = try follow(home: home) else { return nil }
+        return positions(point.joints, at: length)
+    }
+
+    private func follow(home: () -> [Double]?) throws -> Point? {
+        let x = zip(free, factors).map { start[$0.0] / $0.1 }, slopes = try slopes(x, at: 0)
+        guard let heading = try heading(slopes, x, at: 0) else { return nil }
+        let point = (distance: 0.0, joints: x, slopes: slopes, heading: heading)
+        return try follow(from: departure(from: point, home: home) ?? point)
+    }
+
+    private func follow(from first: Point) throws -> Point? {
+        var point = first, reach = Double.infinity, isExact = false
+        steps: while point.distance < length {
+            let speed = point.heading.map(abs).max() ?? 0, left = length - point.distance
+            var step = min(reach, left)
+            // Passive joints that need no correction move evenly, and can go on so.
+            if !isExact {
+                let turning = free.indices.filter { motion.joints[free[$0]].type == .revolute }.map { abs(point.heading[$0]) }.max() ?? 0
+                step = min(step, 0.35 / max(turning, 1e-9))
+            }
+            while step == left || step > 1e-6 {
+                let distance = step == left ? length : point.distance + step
+                let predicted = clamped(zip(point.joints, point.heading).map { $0 + $1 * step })
+                if let (x, corrected) = try close(predicted, at: distance, within: max(1e-3, 0.3 * speed * step)) {
+                    let there = try self.slopes(x, at: distance)
+                    if speed * step <= 0.0175 || !Self.areOpposed(point.slopes, there) {
+                        let moved = zip(x, point.joints).map { ($0 - $1) / step }
+                        guard let heading = try heading(there, x, at: distance, near: moved) else { return nil }
+                        point = (distance, x, there, heading); reach = 2 * step; isExact = !corrected
+                        continue steps
+                    }
+                }
+                step /= 2
+            }
+            // The end of the travel, such as a dead centre, is where two
+            // closures become one and the prediction fails just before it.
+            guard left < 1e-5, let x = try nearest(to: point.joints, at: length),
+                  zip(x, point.joints).allSatisfy({ abs($0 - $1) < 0.02 }) else { return nil }
+            return (length, x, point.slopes, point.heading)
+        }
+        return point
+    }
+
+    /// The closure next to `predicted`, unless it takes a correction of more than `limit`.
+    private func close(_ predicted: [Double], at distance: Double, within limit: Double) throws -> (x: [Double], corrected: Bool)? {
+        var x = predicted, error = residual(x, at: distance)
+        if AssemblyMotion.isClosed(error, scale: graph.scale) { return (x, false) }
+        let slopes = try slopes(predicted, at: distance)
+        var last = Double.infinity
+        for _ in 0..<12 {
+            guard let change = try Self.step(slopes, cancelling: error, from: x, lower, upper) else { return nil }
+            let size = change.map(abs).max() ?? 0
+            guard size <= last / 2 else { return nil }
+            last = size
+            x = clamped(zip(x, change).map { $0 + $1 })
+            guard zip(x, predicted).allSatisfy({ abs($0 - $1) <= limit }) else { return nil }
+            error = residual(x, at: distance)
+            if AssemblyMotion.isClosed(error, scale: graph.scale) { return (x, true) }
+        }
+        return nil
+    }
+
+    /// Where to go on from a first point where configurations meet, which does
+    /// not tell by itself: the way the mechanism was moving when it got there
+    /// from the design's own pose, or when it cannot have, the way on which
+    /// its joints move most evenly.
+    private func departure(from point: Point, home: () -> [Double]?) throws -> Point? {
+        guard held.count == 1, let way = try loosestWay(point.slopes), way.play < 1e-5,
+              let nearby = try loosestWay(self.slopes(clamped(zip(point.joints, way.joints).map { $0 + 0.01 * $1 }), at: 0)),
+              nearby.play > max(1e-14, 100 * way.play) else { return nil }
+        let joint = held[0]
+        if let home = home(), home[joint] != start[joint] {
+            var here = home
+            here[joint] = motion.shortened(joint, from: home[joint], to: start[joint], graph: graph) ?? start[joint]
+            let path = LinkagePath(motion, graph, from: home, to: here, held: held)
+            if let arrived = try path.follow(home: { nil }), zip(free.indices, zip(arrived.joints, point.joints)).allSatisfy({ index, joints in
+                let gap = joints.0 - joints.1
+                return abs(motion.joints[free[index]].type == .revolute ? remainder(gap, 2 * .pi) : gap) <= 1e-3
+            }) {
+                let ahead = (target[joint] > start[joint]) == (here[joint] > home[joint])
+                return (0, point.joints, point.slopes, ahead ? arrived.heading : arrived.heading.map { -$0 })
+            }
+        }
+        let step = min(length, 0.035)
+        var best: (point: Point, bend: Double)?
+        for side in [0.3, -0.3] {
+            let guess = clamped(point.joints.indices.map { point.joints[$0] + point.heading[$0] * step + side * way.joints[$0] })
+            guard let x = try nearest(to: guess, at: step) else { continue }
+            let moved = zip(x, point.joints).map { ($0 - $1) / step }
+            let slopes = try slopes(x, at: step)
+            guard let heading = try heading(slopes, x, at: step) else { continue }
+            let bend = zip(heading, moved).map { abs($0 - $1) }.max() ?? 0
+            if bend < (best?.bend ?? .infinity) * 0.99 { best = ((step, x, slopes, heading), bend) }
+        }
+        return best?.point
+    }
+
+    /// The closure nearest to passive joints at `x`, however far.
+    private func nearest(to x: [Double], at distance: Double) throws -> [Double]? {
+        guard held.count == 1, let pose = try motion.nearest(to: positions(x, at: distance),
+                                                             driving: motion.joints[held[0]].id, graph: graph) else { return nil }
+        return zip(free, factors).map { pose.positions[motion.joints[$0].id]! / $1 }
+    }
+
+    private func clamped(_ x: [Double]) -> [Double] { x.indices.map { min(upper[$0], max(lower[$0], x[$0])) } }
+
+    private func positions(_ x: [Double], at distance: Double) -> [Double] {
+        var positions = start
+        for index in held {
+            positions[index] = distance == length ? target[index] : start[index] + (target[index] - start[index]) * (distance / length)
+        }
+        for index in free.indices {
+            let value = x[index] * factors[index]
+            // Exactly the limit for a joint that is at it.
+            positions[free[index]] = motion.joints[free[index]].limits.map { min($0[1], max($0[0], value)) } ?? value
+        }
+        return positions
+    }
+
+    private func residual(_ x: [Double], at distance: Double) -> [Double] {
+        graph.evaluate(joints: motion.joints, positions: positions(x, at: distance)).residual
+    }
+
+    /// How the closure residual changes with each passive joint.
+    private func slopes(_ x: [Double], at distance: Double) throws -> [[Double]] {
+        try x.indices.map { index in
+            try Task.checkCancellation()
+            var plus = x, minus = x
+            plus[index] = min(upper[index], x[index] + 1e-5); minus[index] = max(lower[index], x[index] - 1e-5)
+            let span = plus[index] - minus[index]
+            return zip(residual(plus, at: distance), residual(minus, at: distance)).map { ($0 - $1) / span }
+        }
+    }
+
+    /// How the passive joints move with the held ones, the way they `moved`
+    /// so far where closure leaves that open.
+    private func heading(_ slopes: [[Double]], _ x: [Double], at distance: Double, near moved: [Double]? = nil) throws -> [Double]? {
+        let drive = zip(residual(x, at: distance + 1e-5), residual(x, at: distance - 1e-5)).map { ($0 - $1) / 2e-5 }
+        return try Self.step(slopes, cancelling: drive, near: moved, from: x, lower, upper)
+    }
+
+    /// The smallest change of the passive joints that best cancels
+    /// `residual`, or the one nearest to `guess`. Joints at a limit stay
+    /// there rather than pass it.
+    private static func step(_ slopes: [[Double]], cancelling residual: [Double], near guess: [Double]? = nil,
+                             from x: [Double], _ lower: [Double], _ upper: [Double]) throws -> [Double]? {
+        var active = Array(x.indices), result = Array(repeating: 0.0, count: x.count)
+        while !active.isEmpty {
+            var remaining = residual
+            if let guess {
+                for index in active { for row in remaining.indices { remaining[row] += slopes[index][row] * guess[index] } }
+            }
+            var normal = products(active.map { slopes[$0] })
+            for index in active.indices { normal[index][index] += (guess == nil ? 1e-12 : 1e-6) * max(1, normal[index][index]) }
+            guard let change = try AssemblyMotion.linearSolve(normal, active.map { -dot(slopes[$0], remaining) }) else { return nil }
+            let total = active.indices.map { change[$0] + (guess?[active[$0]] ?? 0) }
+            let kept = active.indices.filter {
+                (total[$0] >= -1e-12 || x[active[$0]] > lower[active[$0]]) && (total[$0] <= 1e-12 || x[active[$0]] < upper[active[$0]])
+            }
+            if kept.count == active.count {
+                for index in active.indices { result[active[index]] = total[index] }
+                break
+            }
+            active = kept.map { active[$0] }
+        }
+        return result
+    }
+
+    /// The motion of the passive joints alone that closure resists least, and
+    /// how much it does, by inverse iteration.
+    private func loosestWay(_ slopes: [[Double]]) throws -> (joints: [Double], play: Double)? {
+        guard !slopes.isEmpty else { return nil }
+        var normal = Self.products(slopes)
+        for index in normal.indices { normal[index][index] += 1e-12 }
+        var way = slopes.indices.map { 1 + 0.1 * Double($0) }
+        for _ in 0..<2 {
+            guard let next = try AssemblyMotion.linearSolve(normal, way) else { return nil }
+            let size = Self.dot(next, next).squareRoot()
+            way = next.map { $0 / size }
+        }
+        let resisted = slopes[0].indices.map { row in way.indices.reduce(0) { $0 + slopes[$1][row] * way[$1] } }
+        return (way, Self.dot(resisted, resisted))
+    }
+
+    /// Whether the closure slopes of two nearby poses are oriented oppositely,
+    /// as they are in a linkage and its mirror image.
+    private static func areOpposed(_ a: [[Double]], _ b: [[Double]]) -> Bool {
+        var matrix = a.map { row in b.map { dot(row, $0) } }, isOpposed = false
+        for column in matrix.indices {
+            let pivot = (column..<matrix.count).max { abs(matrix[$0][column]) < abs(matrix[$1][column]) }!
+            // Passive joints that closure leaves loose have no orientation.
+            guard abs(matrix[pivot][column]) > 1e-9 else { return false }
+            if pivot != column { matrix.swapAt(pivot, column); isOpposed.toggle() }
+            if matrix[column][column] < 0 { isOpposed.toggle() }
+            for row in matrix.indices.dropFirst(column + 1) {
+                let factor = matrix[row][column] / matrix[column][column]
+                for index in column..<matrix.count { matrix[row][index] -= factor * matrix[column][index] }
+            }
+        }
+        return isOpposed
+    }
+
+    private static func dot(_ a: [Double], _ b: [Double]) -> Double { zip(a, b).reduce(0) { $0 + $1.0 * $1.1 } }
+
+    private static func products(_ columns: [[Double]]) -> [[Double]] {
+        var result = Array(repeating: Array(repeating: 0.0, count: columns.count), count: columns.count)
+        for row in columns.indices {
+            for column in 0...row {
+                result[row][column] = dot(columns[row], columns[column]); result[column][row] = result[row][column]
+            }
+        }
+        return result
     }
 }

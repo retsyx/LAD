@@ -7,7 +7,7 @@ final class AssemblyMotionTests: XCTestCase {
             .init(id: "base-axis", part: "base", origin: [1, 2, 3]),
             .init(id: "arm-axis", part: "arm", origin: [10, 0, 0])
         ], joints: [.init(id: "hinge", name: "Hinge", type: .revolute, parent: "base-axis", child: "arm-axis")])
-        let pose = try motion.solve(parts: pair, positions: ["hinge": 90], driving: "hinge")
+        let pose = try motion.move(parts: pair, to: ["hinge": 90], driving: "hinge")
         XCTAssertNil(pose.solidTransforms[0])
         assertPoint(transform([10, 0, 0], pose.solidTransforms[1]), [1, 2, 3])
         assertPoint(transform([11, 0, 0], pose.solidTransforms[1]), [1, 3, 3])
@@ -19,14 +19,14 @@ final class AssemblyMotionTests: XCTestCase {
             .init(id: "base-axis", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
             .init(id: "arm-axis", part: "arm", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])
         ], joints: [.init(id: "slide", type: .slider, parent: "base-axis", child: "arm-axis", limits: [-20, 20])])
-        let pose = try motion.solve(parts: pair, positions: ["slide": 12.5], driving: "slide")
+        let pose = try motion.move(parts: pair, to: ["slide": 12.5], driving: "slide")
         assertPoint(transform([1, 2, 3], pose.solidTransforms[1]), [13.5, 2, 3])
     }
 
     func testGroundingChildTraversesJointInReverse() throws {
         var motion = hinge()
         motion.grounded = ["arm"]
-        let pose = try motion.solve(parts: pair, positions: ["hinge": 90], driving: "hinge")
+        let pose = try motion.move(parts: pair, to: ["hinge": 90], driving: "hinge")
         XCTAssertNil(pose.solidTransforms[1])
         assertPoint(transform([1, 0, 0], pose.solidTransforms[0]), [0, -1, 0])
     }
@@ -38,7 +38,7 @@ final class AssemblyMotionTests: XCTestCase {
         motion.connectors += [.init(id: "arm-tip", part: "arm", origin: [2, 0, 0]),
                               .init(id: "tool-mount", part: "tool", origin: [2, 0, 0])]
         motion.joints += [.init(id: "mount", type: .fixed, parent: "arm-tip", child: "tool-mount")]
-        let pose = try motion.solve(parts: parts, positions: ["hinge": 90], driving: "hinge")
+        let pose = try motion.move(parts: parts, to: ["hinge": 90], driving: "hinge")
         assertPoint(transform([3, 0, 0], pose.solidTransforms[2]), [0, 3, 0])
         XCTAssertNil(pose.solidTransforms[3])
         XCTAssertEqual(pose.positions["mount"], 0)
@@ -79,13 +79,13 @@ final class AssemblyMotionTests: XCTestCase {
     func testRequestedPositionOutsideLimitsIsRejectedWithoutClamping() {
         var motion = hinge()
         motion.joints[0].limits = [-45, 45]
-        XCTAssertThrowsError(try motion.solve(parts: pair, positions: ["hinge": 46], driving: "hinge"))
-        XCTAssertNoThrow(try motion.solve(parts: pair, positions: ["hinge": -45], driving: "hinge"))
+        XCTAssertThrowsError(try motion.move(parts: pair, to: ["hinge": 46], driving: "hinge"))
+        XCTAssertNoThrow(try motion.move(parts: pair, to: ["hinge": -45], driving: "hinge"))
     }
 
     func testClosedFourBarUpdatesPassiveJointsAndPreservesBranchContinuity() throws {
         let (motion, parts) = fourBar()
-        let pose = try motion.solve(parts: parts, positions: ["a": 30], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 30], driving: "a")
         XCTAssertEqual(pose.positions["a"]!, 30, accuracy: 1e-8)
         XCTAssertEqual(pose.positions["b"]!, -30, accuracy: 1e-5)
         XCTAssertEqual(pose.positions["c"]!, 30, accuracy: 1e-5)
@@ -97,22 +97,103 @@ final class AssemblyMotionTests: XCTestCase {
         for solid in pose.solidTransforms.keys {
             assertPoint(transform([1, 2, 3], replay.solidTransforms[solid]), transform([1, 2, 3], pose.solidTransforms[solid]), accuracy: 1e-6)
         }
-        var nextPositions = pose.positions; nextPositions["a"] = 35
-        let next = try motion.solve(parts: parts, positions: nextPositions, driving: "a")
+        let next = try motion.move(parts: parts, from: pose.positions, to: ["a": 35], driving: "a")
         XCTAssertEqual(next.positions["b"]!, -35, accuracy: 1e-5)
         XCTAssertEqual(next.positions["d"]!, 35, accuracy: 1e-5)
+    }
+
+    func testClosedMechanismStaysInItsConfigurationHoweverFarAJointMoves() throws {
+        let linkage = PlanarLinkage.sliderCrank(at: 30)
+        for start in [0.0, 30, 100, -170] {
+            let from = try linkage.motion.move(parts: linkage.parts, from: ["crank": 0], to: ["crank": start - 30], driving: "crank")
+            for turn in [15.0, 75, 105, -120, 179, 180, -180, 270, -350, 360, 725] {
+                let crank = start - 30 + turn
+                let pose = try linkage.motion.move(parts: linkage.parts, from: from.positions, to: ["crank": crank], driving: "crank")
+                XCTAssertEqual(pose.positions["crank"], crank)
+                assertPoint(transform([PlanarLinkage.pistonX(30), 0, 0], pose.solidTransforms[3]),
+                            [PlanarLinkage.pistonX(start + turn), 0, 0], accuracy: 1e-6)
+            }
+        }
+    }
+
+    func testSweepFromHalfATurnBackStaysInTheConfigurationShown() throws {
+        let linkage = PlanarLinkage.sliderCrank(at: 0)
+        var current = [String: Double]()
+        for crank in stride(from: -180.0, through: 180, by: 5) {
+            let pose = try linkage.motion.move(parts: linkage.parts, from: current, to: ["crank": crank], driving: "crank")
+            XCTAssertEqual(pose.positions["slide"]!, PlanarLinkage.pistonX(crank) - 70, accuracy: 1e-6)
+            current = pose.positions
+        }
+    }
+
+    func testDrivenPistonGoesToTheEndsOfItsTravelAndNoFurther() throws {
+        // The crank is 20 long and the rod 50, so the piston travels from 30 to 70.
+        let linkage = PlanarLinkage.sliderCrank(at: 60), built = PlanarLinkage.pistonX(60)
+        for x in [30.0, 30.5, 45, 69.5, 70] {
+            let pose = try linkage.motion.move(parts: linkage.parts, to: ["slide": x - built], driving: "slide")
+            let crank = 60 + pose.positions["crank"]!
+            XCTAssertEqual(PlanarLinkage.pistonX(crank), x, accuracy: 1e-6)
+            XCTAssertTrue((-1e-3...180.001).contains(crank), "The crank stays on its side: \(crank)")
+        }
+        for x in [-45.0, 0, 29.9, 70.1, 500] {
+            XCTAssertThrowsError(try linkage.motion.move(parts: linkage.parts, to: ["slide": x - built], driving: "slide")) {
+                XCTAssertTrue($0.localizedDescription.contains("cannot reach this position"), $0.localizedDescription)
+                XCTAssertTrue($0.localizedDescription.contains("slide"), $0.localizedDescription)
+            }
+        }
+    }
+
+    func testFreelyTurningJointReachesAnAngleTheOtherWayRound() throws {
+        // The crank passes 0 but not 180, where the other links are too short.
+        let linkage = try XCTUnwrap(PlanarLinkage.fourBar(ground: 40, crank: 30, coupler: 25, rocker: 30, at: 60))
+        let pose = try linkage.motion.move(parts: linkage.parts, to: ["a": 240], driving: "a")
+        XCTAssertEqual(pose.positions["a"], 240)
+        let reached = try XCTUnwrap(PlanarLinkage.fourBar(ground: 40, crank: 30, coupler: 25, rocker: 30, at: 300))
+        let built = linkage.motion.connectors.first { $0.id == "c1" }!.origin
+        assertPoint(transform(built, pose.solidTransforms[2]), reached.motion.connectors.first { $0.id == "c1" }!.origin, accuracy: 1e-6)
+        XCTAssertThrowsError(try linkage.motion.move(parts: linkage.parts, to: ["a": 120], driving: "a"))
+    }
+
+    func testParallelogramStaysOneThroughAndFromItsFlatPoses() throws {
+        // Flat, it could also go on as an antiparallelogram.
+        let linkage = try XCTUnwrap(PlanarLinkage.fourBar(ground: 40, crank: 20, coupler: 40, rocker: 20, at: 90))
+        for (start, end) in [(0.0, 180.0), (0, -250), (90, 91), (90, 170), (90, 45), (-90, 0), (-90, 200), (30, 750)] {
+            let from = try linkage.motion.move(parts: linkage.parts, to: ["a": start], driving: "a")
+            let pose = try linkage.motion.move(parts: linkage.parts, from: from.positions, to: ["a": end], driving: "a")
+            XCTAssertEqual(remainder(pose.positions["d"]! - end, 360), 0, accuracy: 1e-4, "\(start) to \(end)")
+            XCTAssertEqual(remainder(pose.positions["b"]! + end, 360), 0, accuracy: 1e-4, "\(start) to \(end)")
+        }
+    }
+
+    func testRequestedPositionsOfAClosedMechanismAreExact() throws {
+        let linkage = PlanarLinkage.sliderCrank(at: 30)
+        func move(_ requested: [String: Double], driving: String? = nil) throws -> [String: Double] {
+            try linkage.motion.move(parts: linkage.parts, to: requested, driving: driving).positions
+        }
+        let far = try move(["crank": 170])
+        XCTAssertEqual(far["crank"], 170)
+        XCTAssertEqual(far["slide"]!, PlanarLinkage.pistonX(200) - PlanarLinkage.pistonX(30), accuracy: 1e-6)
+        // A whole pose is taken as it is, in its own configuration.
+        let turn = 180 + 2 * asin(0.2) * 180 / .pi, travel = -2 * (2500 - 100.0).squareRoot()
+        let mirrored = try move(["crank": 0, "pin": turn, "wrist": -turn, "slide": travel])
+        XCTAssertEqual(mirrored["crank"]!, 0, accuracy: 1e-6)
+        XCTAssertEqual(mirrored["slide"]!, travel, accuracy: 1e-6)
+        // Otherwise the driving joint's is, whatever else is asked of the others.
+        let driven = try move(["crank": 150, "slide": 1], driving: "crank")
+        XCTAssertEqual(driven["crank"], 150)
+        XCTAssertEqual(driven["slide"]!, PlanarLinkage.pistonX(180) - PlanarLinkage.pistonX(30), accuracy: 1e-6)
     }
 
     func testClosedMechanismCannotViolatePassiveJointLimit() {
         var (motion, parts) = fourBar()
         motion.joints[1].limits = [-20, 20]
-        XCTAssertThrowsError(try motion.solve(parts: parts, positions: ["a": 30], driving: "a"))
+        XCTAssertThrowsError(try motion.move(parts: parts, to: ["a": 30], driving: "a"))
     }
 
     func testLargeClosedMechanismKeepsPhysicalClosureTolerance() throws {
         var (motion, parts) = fourBar()
         for index in motion.connectors.indices { motion.connectors[index].origin = motion.connectors[index].origin.map { $0 * 100_000 } }
-        let pose = try motion.solve(parts: parts, positions: ["a": 30], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 30], driving: "a")
         let coupled = transform([400_000, 100_000, 0], pose.solidTransforms[2])
         let follower = transform([400_000, 100_000, 0], pose.solidTransforms[3])
         assertPoint(coupled, follower, accuracy: 1e-6)
@@ -127,7 +208,7 @@ final class AssemblyMotionTests: XCTestCase {
             motion.joints.append(.init(id: identity, type: .revolute, parent: "a0", child: identity,
                                        position: 20, limits: index == 199 ? [20, 20] : [-45, 45]))
         }
-        let pose = try motion.solve(parts: parts, positions: ["a": 30], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 30], driving: "a")
         XCTAssertEqual(pose.positions["b"]!, -30, accuracy: 1e-5)
         for index in 0..<200 {
             XCTAssertEqual(pose.positions["open-\(index)"], 20)
@@ -141,7 +222,7 @@ final class AssemblyMotionTests: XCTestCase {
         motion.grounded = ["mount"]
         motion.connectors.append(.init(id: "mount", part: "mount", origin: [0, 0, 0]))
         motion.joints.append(.init(id: "mount", type: .revolute, parent: "mount", child: "a0", position: 17))
-        let pose = try motion.solve(parts: parts, positions: ["a": 30], driving: "a")
+        let pose = try motion.move(parts: parts, to: ["a": 30], driving: "a")
         XCTAssertEqual(pose.positions["mount"], 17)
         XCTAssertEqual(pose.positions["b"]!, -30, accuracy: 1e-5)
         let x = -0.5, y = sqrt(3) / 2, angle = 17 * Double.pi / 180
@@ -172,12 +253,12 @@ final class AssemblyMotionTests: XCTestCase {
         motion.joints += [.init(id: "other", type: .fixed, parent: "other-base", child: "other-arm")]
         XCTAssertThrowsError(try motion.solve(parts: pair))
         motion = hinge(); motion.grounded = ["base", "arm"]
-        XCTAssertThrowsError(try motion.solve(parts: pair, positions: ["hinge": 30], driving: "hinge"))
+        XCTAssertThrowsError(try motion.move(parts: pair, to: ["hinge": 30], driving: "hinge"))
     }
 
     func testConnectedAssembliesRequireExplicitGroundAndUnusedPartsStayStationary() throws {
         var motion = hinge(); motion.grounded = []
-        XCTAssertThrowsError(try motion.solve(parts: pair, positions: ["hinge": 90], driving: "hinge"))
+        XCTAssertThrowsError(try motion.move(parts: pair, to: ["hinge": 90], driving: "hinge"))
         motion.joints = []
         let pose = try motion.solve(parts: pair)
         XCTAssertNil(pose.solidTransforms[0])
@@ -222,5 +303,55 @@ final class AssemblyMotionTests: XCTestCase {
                              file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.count, expected.count, file: file, line: line)
         for (actual, expected) in zip(actual, expected) { XCTAssertEqual(actual, expected, accuracy: accuracy, file: file, line: line) }
+    }
+}
+
+/// Parts pinned together at points and sliding along X, in the XY plane. Joint
+/// positions count from the pose it is built in; its first part is the ground.
+struct PlanarLinkage {
+    var parts = [PartNode(id: "ground", name: "ground", solidIndices: [0])]
+    var motion = AssemblyMotion(grounded: ["ground"], connectors: [], joints: [])
+
+    mutating func join(_ id: String, _ parent: String, _ child: String, at point: [Double],
+                       type: AssemblyJoint.Kind = .revolute, limits: [Double]? = nil) {
+        for (end, part) in [(0, parent), (1, child)] {
+            if !parts.contains(where: { $0.id == part }) { parts.append(.init(id: part, name: part, solidIndices: [parts.count])) }
+            motion.connectors.append(.init(id: "\(id)\(end)", part: part, origin: point + [0],
+                                           xAxis: type == .slider ? [0, 1, 0] : [1, 0, 0], zAxis: type == .slider ? [1, 0, 0] : [0, 0, 1]))
+        }
+        motion.joints.append(.init(id: id, type: type, parent: "\(id)0", child: "\(id)1", limits: limits))
+    }
+
+    /// A crank 20 long at the origin, and a rod 50 long to a piston on X.
+    static func sliderCrank(at degrees: Double) -> PlanarLinkage {
+        var linkage = PlanarLinkage()
+        let angle = degrees * .pi / 180, piston = [pistonX(degrees), 0]
+        linkage.join("crank", "ground", "crank", at: [0, 0])
+        linkage.join("pin", "crank", "rod", at: [20 * cos(angle), 20 * sin(angle)])
+        linkage.join("wrist", "rod", "piston", at: piston)
+        linkage.join("slide", "ground", "piston", at: piston, type: .slider)
+        return linkage
+    }
+
+    /// Where the piston is with the crank at `degrees`.
+    static func pistonX(_ degrees: Double) -> Double {
+        let angle = degrees * .pi / 180
+        return 20 * cos(angle) + (2500 - pow(20 * sin(angle), 2)).squareRoot()
+    }
+
+    /// Pins a, b, c and d around a four-bar whose ground is on X, its crank
+    /// at `degrees`. The rocker's end is left of the line from the crank's.
+    static func fourBar(ground: Double, crank: Double, coupler: Double, rocker: Double, at degrees: Double) -> PlanarLinkage? {
+        var linkage = PlanarLinkage()
+        let angle = degrees * .pi / 180, x = crank * cos(angle), y = crank * sin(angle)
+        let dx = ground - x, dy = -y, span = hypot(dx, dy)
+        let along = (coupler * coupler - rocker * rocker + span * span) / (2 * span), square = coupler * coupler - along * along
+        guard square >= 0 else { return nil }
+        let aside = square.squareRoot()
+        linkage.join("a", "ground", "crank", at: [0, 0])
+        linkage.join("b", "crank", "coupler", at: [x, y])
+        linkage.join("c", "coupler", "rocker", at: [x + (dx * along - dy * aside) / span, y + (dy * along + dx * aside) / span])
+        linkage.join("d", "ground", "rocker", at: [ground, 0])
+        return linkage
     }
 }

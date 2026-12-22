@@ -888,16 +888,17 @@ final class CADAgentTools {
             }
             let involved = Set(pairs.flatMap { $0.flatMap { $0 } })
             let parts = artifact.parts
-            let start = (preview.assemblyPose?.positions ?? [:]).merging(overrides) { _, requested in requested }
+            let shown = preview.assemblyPose?.positions ?? [:]
             let solving = Task.detached(priority: .userInitiated) { () throws -> [AssemblyPose?] in
-                var hint = start, poses = [AssemblyPose?]()
+                // Each pose is reached from the last reachable one.
+                var current = try motion.move(parts: parts, from: shown, to: overrides.filter { $0.key != jointID }).positions
+                var poses = [AssemblyPose?]()
                 for step in 0..<steps {
                     try Task.checkCancellation()
-                    hint[jointID] = from + (to - from) * Double(step) / Double(steps - 1)
                     do {
-                        let pose = try motion.solve(parts: parts, positions: hint, driving: jointID)
-                        // Carry closure continuity from the last reachable pose.
-                        hint = pose.positions; poses.append(pose)
+                        let pose = try motion.move(parts: parts, from: current,
+                                                   to: [jointID: from + (to - from) * Double(step) / Double(steps - 1)], driving: jointID)
+                        current = pose.positions; poses.append(pose)
                     } catch is CancellationError { throw CancellationError() }
                     catch { poses.append(nil) }
                 }
@@ -1745,9 +1746,9 @@ final class CADAgentTools {
             }
             for id in jointPositions.keys.sorted() { try motion.requireIndependent(id) }
             let parts = artifact.parts
-            let positions = (preview.assemblyPose?.positions ?? [:]).merging(jointPositions) { _, requested in requested }
+            let shown = preview.assemblyPose?.positions ?? [:]
             let solving = Task.detached(priority: .userInitiated) {
-                try motion.solve(parts: parts, positions: positions, driving: drivingJoint)
+                try motion.move(parts: parts, from: shown, to: jointPositions, driving: drivingJoint)
             }
             preview.assemblyPose = try await withTaskCancellationHandler(operation: { try await solving.value }, onCancel: { solving.cancel() })
             try checkCancellation()
@@ -1928,11 +1929,11 @@ final class CADAgentTools {
         let resolving = Task.detached(priority: .userInitiated) { [version] () throws -> (ProjectDemonstration, [AssemblyPose?]) in
             var solved = [Int: AssemblyPose]()
             var posing = specs.indices.filter { specs[$0].jointPositions != nil }.makeIterator()
-            let demonstration = try ProjectDemonstration.resolve(title: title, steps: specs, version: version) { positions, driving in
+            let demonstration = try ProjectDemonstration.resolve(title: title, steps: specs, version: version) { positions, requested, driving in
                 guard let step = posing.next(), let motion else {
-                    return AssemblyPose(positions: positions, solidTransforms: version.solidTransforms)
+                    return AssemblyPose(positions: positions.merging(requested) { $1 }, solidTransforms: version.solidTransforms)
                 }
-                let pose = try motion.solve(parts: parts, positions: positions, driving: driving)
+                let pose = try motion.move(parts: parts, from: positions, to: requested, driving: driving)
                 solved[step] = pose
                 return pose
             }

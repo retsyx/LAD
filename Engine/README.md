@@ -211,6 +211,13 @@ Closed loops and grabs act on each follower's independent root driver. Pose
 requests cannot drive a follower directly; supplied follower coordinates are
 recomputed.
 
+The nearest closure of a distant position can be another configuration of the
+same linkage, such as its mirror image, and passes every closure check. So
+`AssemblyMotion.move` takes the pose to move from and follows a closed mechanism
+to the requested positions in steps; every request to move joints goes through
+it. `AssemblyMotion.solve` takes a whole pose, such as a saved one, and closes
+it where it is. Never pass it a pose with one joint changed.
+
 The worker validates and normalizes this metadata as preview `assemblyMotion`;
 the native app solves the rigid poses without rebuilding construction geometry.
 Definitions remain part of the complete saved Python program, while poses and
