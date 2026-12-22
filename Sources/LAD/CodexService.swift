@@ -123,7 +123,8 @@ final class CodexService {
         permissionController: AgentPermissionController? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
         library: ProjectLibraryConnection? = nil,
-        attachedImages: [SourceAttachment] = []
+        attachedImages: [SourceAttachment] = [],
+        stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
@@ -176,7 +177,7 @@ final class CodexService {
                     hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
                     partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController,
-                    library: library, attachedImages: attachedImages)
+                    library: library, attachedImages: attachedImages, stagedColors: stagedColors, stagedMaterials: stagedMaterials)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
                 if self.conversation === conversation { discard(conversation) }
@@ -554,6 +555,27 @@ final class CodexService {
     /// turn's tools keep running, so its builds and staged changes remain.
     nonisolated static func correctionRequest(_ reason: String) -> String {
         "LAD could not accept your final response: \(reason)\nThis turn's builds, artifact IDs and staged changes are still available. Send a corrected final response."
+    }
+
+    /// What becomes of the work staged on a design LAD rejected, for the
+    /// request to repair it. Empty when nothing was staged.
+    nonisolated static func stagedWork(colors: [CADPartColorChange], materials: CADPartMaterialPatch, images: [SourceAttachment],
+                                       demonstrations: [ProjectDemonstration]) -> String {
+        func item(_ name: String, _ values: [String]) -> String? {
+            guard !values.isEmpty else { return nil }
+            let encoder = JSONEncoder(); encoder.outputFormatting = .withoutEscapingSlashes
+            // Bounded, so that no number of parts makes the request too long to send.
+            let listed = (try? encoder.encode(Array(values.prefix(100)))).map { String(decoding: $0, as: UTF8.self) } ?? ""
+            return "- \(name): \(listed)" + (values.count > 100 ? " and \(values.count - 100) more" : "")
+        }
+        let parts = [item("part colors", colors.map(\.partID)), item("part materials", materials.changes.map(\.partID))].compactMap { $0 }
+        let response = [item("materials you defined", materials.definitions.map(\.name)),
+                        item("attached images", images.map(CADAgentTools.imageTitle(of:)))].compactMap { $0 }
+        let dropped = [item("demonstrations", demonstrations.map(\.title))].compactMap { $0 }
+        return [("LAD kept what you staged on the rejected design for these part IDs. It applies to the parts with the same IDs in every design you build now, until you stage something else for them:", parts),
+                ("LAD also kept, for your response:", response),
+                ("LAD did not keep these, because they were made for the rejected geometry. Your response includes them only if you stage them again:", dropped)]
+            .filter { !$0.1.isEmpty }.map { "\n\n" + ([$0.0] + $0.1).joined(separator: "\n") }.joined()
     }
 
     /// Adds references and user text to the same active turn. A successful

@@ -106,11 +106,14 @@ final class CADAgentTools {
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
          permissionController: AgentPermissionController? = nil, permissionWindow: NSWindow? = nil,
-         library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = []) throws {
+         library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = [],
+         stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         workspace = try CADAgentWorkspace(directory: directory)
         self.library = library
-        // A repair continues the response, with the images it attached so far.
+        // A repair continues the response, with the images it attached so far
+        // and the colors and materials staged on the design it repairs.
         self.attachedImages = attachedImages.map { (Self.imageTitle(of: $0), $0) }
+        definedMaterials = stagedMaterials.definitions
         self.python = python
         self.threads = threads
         self.current = current
@@ -171,8 +174,9 @@ final class CADAgentTools {
             artifacts["current"] = Artifact(id: "current", model: current, preview: currentPreview,
                 programURL: programURL,
                 metadataURL: workspace.root.appendingPathComponent("artifacts/current/metadata.json"),
-                parts: currentParts, partLayout: partLayout, partColors: currentColors,
-                partMaterials: initialPartMaterials)
+                parts: currentParts, partLayout: partLayout, partColors: Self.applying(stagedColors, to: currentColors),
+                colorChanges: stagedColors, partMaterials: Self.applying(stagedMaterials.changes, to: initialPartMaterials),
+                materialChanges: stagedMaterials.changes)
             if currentPreview != nil, let artifact = artifacts["current"] {
                 _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys]),
                                         path: "artifacts/current/metadata.json")
@@ -1078,16 +1082,20 @@ final class CADAgentTools {
         let inherited = previous?.partColors ?? (versionID != nil ? version?.partColors ?? [:]
             : artifacts["current"]?.partColors ?? initialPartColors)
         let physicalIDs = Self.physicalIDs(in: nodes)
-        let patch = previous?.colorChanges ?? (versionID == nil ? artifacts["current"]?.colorChanges ?? [] : [])
+        let patch = (previous?.colorChanges ?? (versionID == nil ? artifacts["current"]?.colorChanges ?? [] : []))
+            .filter { physicalIDs.contains($0.partID) }
         let inheritedMaterials = previous?.partMaterials ?? (versionID != nil ? version?.partMaterials ?? [:]
             : artifacts["current"]?.partMaterials ?? initialPartMaterials)
-        let materialPatch = previous?.materialChanges ?? (versionID == nil ? artifacts["current"]?.materialChanges ?? [] : [])
+        let materialPatch = (previous?.materialChanges ?? (versionID == nil ? artifacts["current"]?.materialChanges ?? [] : []))
+            .filter { physicalIDs.contains($0.partID) }
+        // A repair's current design can have staged changes for parts its own
+        // layout does not list yet, so a build applies the changes it inherits.
         var artifact = Artifact(id: id, model: model, preview: preview, programURL: programURL, metadataURL: metadataURL,
             versionID: versionID, parts: nodes, partLayout: resolvedLayout,
-            partColors: Self.completePartColors(in: nodes, colors: inherited),
-            colorChanges: patch.filter { physicalIDs.contains($0.partID) },
-            partMaterials: inheritedMaterials.filter { physicalIDs.contains($0.key) && $0.value.isValid },
-            materialChanges: materialPatch.filter { physicalIDs.contains($0.partID) }, print: print)
+            partColors: Self.completePartColors(in: nodes, colors: Self.applying(patch, to: inherited)),
+            colorChanges: patch,
+            partMaterials: Self.applying(materialPatch, to: inheritedMaterials.filter { physicalIDs.contains($0.key) && $0.value.isValid }),
+            materialChanges: materialPatch, print: print)
         // Rebuilding an evicted artifact keeps what was staged on its geometry.
         if let previous, previous.print == print, constructionMatches(previous.model, model) {
             artifact.demonstrations = previous.demonstrations
@@ -1198,6 +1206,14 @@ final class CADAgentTools {
                 green: try component("green"), blue: try component("blue"),
                 alpha: components["alpha"] == nil ? 1 : try component("alpha")))
         }
+    }
+
+    private static func applying(_ changes: [CADPartColorChange], to colors: [String: PartColor]) -> [String: PartColor] {
+        changes.reduce(into: colors) { $0[$1.partID] = $1.color ?? PartColorState.defaultFinish }
+    }
+
+    private static func applying(_ changes: [CADPartMaterialChange], to materials: [String: PartMaterial]) -> [String: PartMaterial] {
+        changes.reduce(into: materials) { $0[$1.partID] = $1.material }
     }
 
     private static func completePartColors(in nodes: [PartNode], colors: [String: PartColor]) -> [String: PartColor] {
@@ -2226,7 +2242,7 @@ final class CADAgentTools {
 
     private static func imageName(title: String, extension ext: String) -> String { title + "." + ext }
 
-    static func imageTitle(of image: SourceAttachment) -> String {
+    nonisolated static func imageTitle(of image: SourceAttachment) -> String {
         String(image.name.dropLast(image.fileExtension.count + 1))
     }
 

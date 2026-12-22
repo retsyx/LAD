@@ -32,7 +32,8 @@ final class CADAgentBridge {
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
          permissionController: AgentPermissionController? = nil, library: ProjectLibraryConnection? = nil,
-         attachedImages: [SourceAttachment] = []) throws {
+         attachedImages: [SourceAttachment] = [],
+         stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         self.workspace = try EngineArtifact.canonicalDirectory(workspace)
         access = try CADAgentWorkspace(directory: self.workspace)
         control = self.workspace.appendingPathComponent(".lad-tools", isDirectory: true)
@@ -63,7 +64,8 @@ final class CADAgentBridge {
                                       currentPreview: currentPreview, engine: engine, viewport: viewport, requestViews: requestViews,
                                       hiddenSolids: hiddenSolids, solidColors: solidColors,
                                       referenceAssets: referenceAssets, versions: versions, partLayout: partLayout, partColors: partColors, materials: materials,
-                                      permissionController: permissionController, library: library, attachedImages: attachedImages)
+                                      permissionController: permissionController, library: library, attachedImages: attachedImages,
+                                      stagedColors: stagedColors, stagedMaterials: stagedMaterials)
         } catch {
             Darwin.close(controlFD); Darwin.close(responseFD); Darwin.close(eventFD)
             throw error

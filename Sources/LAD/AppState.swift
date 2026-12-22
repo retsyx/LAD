@@ -1626,6 +1626,8 @@ final class AppState {
                     messages.append(ChatMessage(role: "system", content: "CAD validation failed: \(diagnostic)\nRepairing the design (one attempt)."))
                     activity = "Repairing the geometry…"
                     autosave()
+                    let earlierImages = codex.responseImages
+                    let stagedColors = codex.partColorChanges, stagedMaterials = codex.partMaterialPatch
                     let repairRequest = """
                     Repair the current design for the original request below. The CAD engine rejected its CadQuery program.
 
@@ -1633,9 +1635,9 @@ final class AppState {
                     CAD validation error: \(diagnostic)
 
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
-                    """
+                    """ + CodexService.stagedWork(colors: stagedColors, materials: stagedMaterials, images: earlierImages,
+                                                  demonstrations: codex.demonstrations)
                     earlierLibraryDocuments = codex.responseLibraryDocuments
-                    let earlierImages = codex.responseImages
                     let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
@@ -1649,7 +1651,8 @@ final class AppState {
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
                        permissionController: permissionController,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
-                       library: libraryConnection(), attachedImages: earlierImages)
+                       library: libraryConnection(), attachedImages: earlierImages,
+                       stagedColors: stagedColors, stagedMaterials: stagedMaterials)
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
                     }
@@ -1659,14 +1662,10 @@ final class AppState {
                     switch repairResult {
                     case .ready(let project): spec = project
                     case .response(let message):
-                        try applyAgentPartColorChanges(codex.partColorChanges, to: sourceRevisionID,
-                                                      matching: previous, startedWith: previousColors)
-                        try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
-                                                          matching: previous, startedWith: materialContext.assignments)
+                        // Colors, materials and demonstrations of this turn's current
+                        // design are the rejected one's, not the previous version's.
                         addProjectMaterials(codex.partMaterialPatch.definitions)
-                        finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
-                                                                                                 revisionID: sourceRevisionID, model: previous),
-                                                   images: codex.responseImages,
+                        finishConversationResponse(message, images: codex.responseImages,
                                                    libraryDocuments: responseLibraryDocuments(after: earlierLibraryDocuments))
                         return
                     }
