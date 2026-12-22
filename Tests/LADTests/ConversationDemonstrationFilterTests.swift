@@ -652,11 +652,9 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         try await pressReturn(with: "Round the lid's corners.")
         XCTAssertEqual(state.messages.last { $0.role == "user" }?.content, "Round the lid's corners.")
         try await fixture.wait("A sent request shows the conversation.") { !fixture.filter.isOn && fixture.scrolls.count == 1 }
-        // The conversation follows the request to its end. Without an agent
-        // the request fails at once, and the error then shown can leave the
-        // conversation short of its end by the error's height, as it does
-        // when the demonstrations were never listed.
-        try await fixture.wait("The conversation shows the request at its end.") { fixture.distanceFromEnd(conversation) < 200 }
+        // The conversation rests with its last message above its 20-point
+        // margin, also above the error of a request that fails without an agent.
+        try await fixture.wait("The conversation shows the request at its end.") { fixture.distanceFromEnd(conversation) < 20.5 }
         await fixture.settle(for: .milliseconds(200))
         let column = try await fixture.column(), area = fixture.host.convert(conversation.bounds, from: conversation)
         let top = fixture.host.isFlipped ? area.minY : fixture.host.bounds.height - area.maxY

@@ -524,6 +524,7 @@ private struct WorkspaceMessageList: View {
     @State private var heldMessageID: UUID?
     @State private var highlightedFocus: AppState.ConversationFocus?
     @State private var reveal = ConversationReveal()
+    @State private var end = ConversationEnd()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let userMessagePadding: CGFloat = 13
@@ -564,8 +565,9 @@ private struct WorkspaceMessageList: View {
                                     .id(message.id)
                             }
                             if state.isWorking { workingRow.id("activity") }
-                            Color.clear.frame(height: 1).id("bottom")
+                            ConversationEndMarker { endChanged($0, proxy: proxy) }.id("bottom")
                         }
+                        .coordinateSpace(.named(ConversationEndGeometry.content))
                         // Read only when revealing a match; resizing must not
                         // re-render the conversation.
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth.value = $0 }
@@ -594,13 +596,13 @@ private struct WorkspaceMessageList: View {
             // Keep a found match in place while the conversation continues.
             .onChange(of: state.messages.count) { _, _ in
                 heldMessageID = nil
-                if !search.isActive { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                if !search.isActive { follow(proxy) }
             }
             .onChange(of: state.messages.last?.content) { _, _ in
-                if state.isWorking, !search.isActive, heldMessageID == nil { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                if state.isWorking, !search.isActive, heldMessageID == nil { follow(proxy) }
             }
             .onChange(of: state.isWorking) { _, _ in
-                if !search.isActive, heldMessageID == nil { withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+                if !search.isActive, heldMessageID == nil { follow(proxy) }
             }
             .onChange(of: state.conversationFocus) { _, focus in
                 guard let focus else { return }
@@ -609,6 +611,7 @@ private struct WorkspaceMessageList: View {
                 // A revealed message shows in the conversation.
                 if listedDemonstrations != nil { reveal.leftDemonstrations = true }
                 filter.isOn = false
+                end.isFollowed = false
                 withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(focus.messageID, anchor: .top) }
                 highlightedFocus = focus
                 Task {
@@ -654,9 +657,39 @@ private struct WorkspaceMessageList: View {
         }
     }
 
+    /// Scrolls to the conversation's end, which the conversation then follows.
+    private func follow(_ proxy: ScrollViewProxy) {
+        end.isFollowed = true
+        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+    }
+
+    /// Keeps a followed end in view when the height of the conversation's
+    /// pane changes, as when an error shows below it: a scroll to the end
+    /// that started for the pane's earlier height stops short of the end.
+    /// A conversation showing its end follows it, until it is scrolled away.
+    private func endChanged(_ new: ConversationEndGeometry, proxy: ScrollViewProxy) {
+        let old = end.geometry
+        end.geometry = new
+        guard let old else { return }
+        if new.isShown {
+            end.isFollowed = true
+        } else if new.paneHeight != old.paneHeight {
+            guard end.isFollowed else { return }
+            // The pane takes its new height as this layout ends; until
+            // then a scroll to the end is still one for its earlier height.
+            Task { @MainActor in
+                if end.isFollowed, !search.isActive, heldMessageID == nil { follow(proxy) }
+            }
+        } else if new.contentEnd == old.contentEnd, old.isShown {
+            // Scrolled away from the end, which neither moved nor lost room.
+            end.isFollowed = false
+        }
+    }
+
     /// Selects a match and scrolls its line, or the title it is in, into view.
     private func revealMatch(_ index: Int, proxy: ScrollViewProxy) {
         search.index = index
+        end.isFollowed = false
         let listed = listedDemonstrations
         let matches = searchMatches(in: listed)
         guard matches.indices.contains(index) else { return }
@@ -808,6 +841,42 @@ private final class ConversationTextWidth {
 /// demonstrations listed alone. Read once, as the conversation shows again.
 private final class ConversationReveal {
     var leftDemonstrations = false
+}
+
+/// Where the conversation's end lies: the height of the conversation's
+/// pane, the end's place in the conversation, and whether the pane shows it.
+private struct ConversationEndGeometry: Equatable {
+    /// The coordinate space of the conversation's content.
+    static let content = "conversation"
+
+    var paneHeight: CGFloat
+    var contentEnd: CGFloat
+    var isShown: Bool
+
+    init(_ marker: GeometryProxy) {
+        let pane = marker.bounds(of: .scrollView)
+        paneHeight = pane?.height ?? 0
+        contentEnd = marker.frame(in: .named(Self.content)).maxY
+        // Following rests the end on the pane's bottom edge.
+        isShown = pane.map { $0.maxY >= marker.size.height - 0.5 } ?? false
+    }
+}
+
+/// The conversation's end, reporting where it lies as that changes.
+private struct ConversationEndMarker: View {
+    let onChange: (ConversationEndGeometry) -> Void
+
+    var body: some View {
+        Color.clear.frame(height: 1)
+            .onGeometryChange(for: ConversationEndGeometry.self) { ConversationEndGeometry($0) } action: { onChange($0) }
+    }
+}
+
+/// Whether the conversation follows its end: it shows its end or is
+/// scrolling to it. Session view state that never re-renders the conversation.
+private final class ConversationEnd {
+    var isFollowed = false
+    var geometry: ConversationEndGeometry?
 }
 
 private struct ConversationSearchBar: View {
