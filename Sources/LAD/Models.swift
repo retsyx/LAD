@@ -241,6 +241,9 @@ struct ProjectRevision: Codable, Sendable, Identifiable {
 enum ProjectRevisionNaming {
     static let maximumNameBytes = 512
 
+    /// The name a version shows: the user's, or its place in the history.
+    static func displayName(_ name: String?, position: Int) -> String { name ?? "v\(position + 1)" }
+
     static func userName(_ entered: String) throws -> String? {
         guard entered.unicodeScalars.allSatisfy({
             !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)

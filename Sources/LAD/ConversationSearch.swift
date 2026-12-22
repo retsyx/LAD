@@ -83,6 +83,22 @@ struct ConversationSearchHighlights: Equatable {
     }
 }
 
+extension ConversationSearchHighlights {
+    /// The matches in demonstration titles listed alone, by the catalog
+    /// entry they are in.
+    static func byEntry(_ matches: [ConversationSearchMatch],
+                        current: ConversationSearchMatch?) -> [ProjectDemonstrationCatalog.Entry.ID: ConversationSearchHighlights] {
+        var highlights: [ProjectDemonstrationCatalog.Entry.ID: ConversationSearchHighlights] = [:]
+        for match in matches {
+            guard case .demonstration(let place) = match.element else { continue }
+            let entry = ProjectDemonstrationCatalog.Entry.ID(responseMessageID: match.messageID, index: place)
+            highlights[entry, default: ConversationSearchHighlights()].ranges.append(match.range)
+            if match == current { highlights[entry]?.current = match.range }
+        }
+        return highlights
+    }
+}
+
 extension Dictionary where Key == ConversationSearchElement, Value == ConversationSearchHighlights {
     /// A response's highlights in its demonstrations' titles, by their place.
     var demonstrationTitles: [Int: ConversationSearchHighlights] {
@@ -119,17 +135,33 @@ enum ConversationSearch {
         var matches: [ConversationSearchMatch] = []
         for message in messages {
             for (element, text) in [(.text, displayedText(message))] + titles(of: message, in: library) {
-                let text = text as NSString
-                var start = 0
-                while start < text.length {
-                    let range = text.range(of: query, options: options, range: NSRange(location: start, length: text.length - start))
-                    guard range.location != NSNotFound, range.length > 0 else { break }
-                    matches.append(ConversationSearchMatch(messageID: message.id, element: element, range: range))
-                    start = NSMaxRange(range)
-                }
+                matches += ranges(of: query, in: text).map { ConversationSearchMatch(messageID: message.id, element: element, range: $0) }
             }
         }
         return matches
+    }
+
+    /// Non-overlapping matches in the demonstration titles a catalog lists,
+    /// in its order, for the conversation while it lists them alone.
+    static func matches(in catalog: ProjectDemonstrationCatalog, for query: String) -> [ConversationSearchMatch] {
+        guard isActive(query) else { return [] }
+        return catalog.entries.flatMap { entry in
+            ranges(of: query, in: entry.demonstration.title).map {
+                ConversationSearchMatch(messageID: entry.responseMessageID, element: .demonstration(entry.index), range: $0)
+            }
+        }
+    }
+
+    private static func ranges(of query: String, in text: String) -> [NSRange] {
+        let text = text as NSString
+        var ranges: [NSRange] = [], start = 0
+        while start < text.length {
+            let range = text.range(of: query, options: options, range: NSRange(location: start, length: text.length - start))
+            guard range.location != NSNotFound, range.length > 0 else { break }
+            ranges.append(range)
+            start = NSMaxRange(range)
+        }
+        return ranges
     }
 
     /// The titles a message shows below its text, in the order it draws

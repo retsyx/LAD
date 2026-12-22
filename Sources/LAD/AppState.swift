@@ -646,7 +646,7 @@ final class AppState {
 
     func revisionName(for id: UUID) -> String {
         guard let index = revisions.firstIndex(where: { $0.id == id }) else { return "" }
-        return revisions[index].name ?? "v\(index + 1)"
+        return ProjectRevisionNaming.displayName(revisions[index].name, position: index)
     }
 
     /// Naming is independent of history navigation and native CAD preparation.
@@ -2146,6 +2146,12 @@ final class AppState {
 
     // MARK: Demonstrations
 
+    /// The design's demonstrations by version, as the conversation lists
+    /// them alone.
+    var demonstrationCatalog: ProjectDemonstrationCatalog {
+        ProjectDemonstrationCatalog(messages: messages, revisions: revisions)
+    }
+
     /// The demonstrations saved with an assistant response, in order.
     func demonstrations(forResponse messageID: UUID) -> [ProjectDemonstration] {
         messages.first { $0.id == messageID && $0.role == "assistant" }?.demonstrations ?? []
@@ -2578,7 +2584,13 @@ final class AppState {
     /// Scrolls to and briefly marks the response the shown demonstration belongs to.
     func revealDemonstrationResponse() {
         guard let display = demonstrationDisplay else { return }
-        conversationFocus = ConversationFocus(messageID: display.responseMessageID, reveals: true)
+        revealDemonstrationResponse(messageID: display.responseMessageID)
+    }
+
+    /// Scrolls to and briefly marks a response that carries demonstrations.
+    func revealDemonstrationResponse(messageID: UUID) {
+        guard !demonstrations(forResponse: messageID).isEmpty else { return }
+        conversationFocus = ConversationFocus(messageID: messageID, reveals: true)
     }
 
     func toggleDemonstrationPlayback() {

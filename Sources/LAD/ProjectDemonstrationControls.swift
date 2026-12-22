@@ -38,7 +38,9 @@ struct ProjectDemonstrationResponseControls: View {
 /// It starts from a play circle. While a multi-step demonstration plays or
 /// pauses, the circle widens into a pill of pause or play with stop beside
 /// it, and once the demonstration holds its last frame, play again with
-/// stop. While a single step shows, it is a circle with stop alone.
+/// stop. While a single step shows, it is a circle with stop alone. The
+/// conversation's list of the demonstrations alone shows the same control,
+/// with a button that shows its response.
 struct ProjectDemonstrationResponseControl: View {
     let state: AppState
     let messageID: UUID
@@ -49,6 +51,8 @@ struct ProjectDemonstrationResponseControl: View {
     var compact = false
     /// What the conversation's search found in the title.
     var titleHighlights: ConversationSearchHighlights? = nil
+    /// Shows its response, where it is listed apart from that response.
+    var onShowResponse: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -57,6 +61,9 @@ struct ProjectDemonstrationResponseControl: View {
     /// The leading controls' room: the pill's width, so the circle widens
     /// without moving the title.
     private static let controlsWidth: CGFloat = 42
+    /// The button that shows the response, and its distance from the row's end.
+    private static let showResponseWidth: CGFloat = 22
+    private static let showResponseInset: CGFloat = 4
 
     private var single: Bool { demonstration.steps.count == 1 }
 
@@ -80,9 +87,11 @@ struct ProjectDemonstrationResponseControl: View {
             .buttonStyle(.plain)
             .help(demonstration.title)
             .accessibilityHidden(true)
+            // Room for the button drawn over the row's end.
+            if onShowResponse != nil { Color.clear.frame(width: Self.showResponseWidth) }
         }
         .disabled(!enabled)
-        .padding(.leading, 5).padding(.trailing, 10)
+        .padding(.leading, 5).padding(.trailing, onShowResponse == nil ? 10 : Self.showResponseInset)
         .frame(height: compact ? 30 : 32)
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
         .overlay(alignment: .bottomLeading) {
@@ -99,6 +108,21 @@ struct ProjectDemonstrationResponseControl: View {
         .clipShape(shape)
         .overlay(shape.strokeBorder(live ? Palette.agent.opacity(0.75) : Color.white.opacity(0.12), lineWidth: 1))
         .opacity(enabled ? 1 : 0.5)
+        // Its response shows even while it cannot play, so this button is
+        // neither disabled nor dimmed with the row.
+        .overlay(alignment: .trailing) {
+            if let onShowResponse {
+                Button(action: onShowResponse) {
+                    Image(systemName: "text.bubble").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .frame(width: Self.showResponseWidth, height: 22).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, Self.showResponseInset)
+                .help("Show response")
+                .accessibilityLabel("Show response")
+                .accessibilityValue(demonstration.title)
+            }
+        }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: phase)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Demonstration")

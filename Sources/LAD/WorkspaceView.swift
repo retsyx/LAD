@@ -88,10 +88,13 @@ struct WorkspaceView: View {
     @StateObject private var viewportReference = WorkspaceViewportReference()
     @StateObject private var sectionControl = ViewportSectionControl()
     @State private var conversationSearch: ConversationSearchController
+    @State private var demonstrationFilter: ConversationDemonstrationFilter
 
-    init(state: AppState, conversationSearch: ConversationSearchController? = nil) {
+    init(state: AppState, conversationSearch: ConversationSearchController? = nil,
+         demonstrationFilter: ConversationDemonstrationFilter? = nil) {
         self.state = state
         _conversationSearch = State(initialValue: conversationSearch ?? ConversationSearchController())
+        _demonstrationFilter = State(initialValue: demonstrationFilter ?? ConversationDemonstrationFilter())
     }
 
     var body: some View {
@@ -104,7 +107,7 @@ struct WorkspaceView: View {
                     .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
                 WorkspaceConversation(state: state, activityPanel: activityPanel, libraryPanel: libraryPanel,
                                       viewportReference: viewportReference,
-                                      search: conversationSearch,
+                                      search: conversationSearch, demonstrationFilter: demonstrationFilter,
                                       promptFocused: $promptFocused, previewImageAttachment: $previewImageAttachment)
                     .frame(minWidth: 340, idealWidth: 390, maxWidth: 520, maxHeight: .infinity)
             }
@@ -127,6 +130,7 @@ struct WorkspaceView: View {
             activityPanel.close()
             libraryPanel.close()
             conversationSearch.hide()
+            demonstrationFilter.isOn = false
         }
         .onChange(of: state.selectedRevisionID) { _, _ in sectionControl.isEnabled = state.returnsToSectionView }
         .onChange(of: state.printLayoutView) { _, enabled in
@@ -441,6 +445,7 @@ private struct WorkspaceConversation: View {
     @ObservedObject var libraryPanel: ProjectLibraryPanelController
     @ObservedObject var viewportReference: WorkspaceViewportReference
     let search: ConversationSearchController
+    let demonstrationFilter: ConversationDemonstrationFilter
     @Binding var promptFocused: Bool
     @Binding var previewImageAttachment: SourceAttachment?
 
@@ -456,6 +461,7 @@ private struct WorkspaceConversation: View {
                 }
                 .buttonStyle(.plain).help(search.isVisible ? "Hide search" : "Search conversation (⌘F)")
                 .accessibilityLabel("Search Conversation").accessibilityValue(search.isVisible ? "Shown" : "Hidden")
+                ConversationDemonstrationFilterButton(state: state, filter: demonstrationFilter)
                 Button { libraryPanel.toggle(state: state, owner: viewportReference.window ?? viewportReference.view?.window) } label: {
                     Image(systemName: "books.vertical")
                         .foregroundStyle(libraryPanel.isVisible ? Palette.accent : Palette.muted)
@@ -470,7 +476,8 @@ private struct WorkspaceConversation: View {
                 .accessibilityLabel("Tool Activity").accessibilityValue(activityPanel.isVisible ? "Shown" : "Hidden")
             }.padding(.horizontal, 20).padding(.vertical, 19)
             Rectangle().fill(Palette.line).frame(height: 1)
-            WorkspaceMessageList(state: state, search: search, onPreview: { previewImageAttachment = $0 },
+            WorkspaceMessageList(state: state, search: search, filter: demonstrationFilter,
+                                 onPreview: { previewImageAttachment = $0 },
                                  onRevealLibraryDocument: { id in
                 libraryPanel.reveal(id, state: state, owner: viewportReference.window ?? viewportReference.view?.window)
             })
@@ -507,6 +514,7 @@ private struct WorkspaceConversation: View {
 private struct WorkspaceMessageList: View {
     let state: AppState
     let search: ConversationSearchController
+    let filter: ConversationDemonstrationFilter
     let onPreview: (SourceAttachment) -> Void
     let onRevealLibraryDocument: (UUID) -> Void
     @State private var textWidth = ConversationTextWidth()
@@ -515,48 +523,72 @@ private struct WorkspaceMessageList: View {
     /// replay activity to the bottom, until the conversation changes.
     @State private var heldMessageID: UUID?
     @State private var highlightedFocus: AppState.ConversationFocus?
+    @State private var reveal = ConversationReveal()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let userMessagePadding: CGFloat = 13
 
-    private var searchMatches: [ConversationSearchMatch] {
+    /// The demonstrations the conversation lists alone while its filter is on.
+    private var listedDemonstrations: ProjectDemonstrationCatalog? {
+        guard filter.isOn else { return nil }
+        let catalog = state.demonstrationCatalog
+        return catalog.isEmpty ? nil : catalog
+    }
+
+    /// What search finds in what shows: the conversation, or the titles of
+    /// the demonstrations listed alone.
+    private func searchMatches(in listed: ProjectDemonstrationCatalog?) -> [ConversationSearchMatch] {
         guard search.isActive else { return [] }
+        if let listed { return ConversationSearch.matches(in: listed, for: search.query) }
         return ConversationSearch.matches(in: state.messages, for: search.query, library: state.library) { texts.text(for: $0).string }
     }
 
     var body: some View {
         texts.keep(state.messages)
-        let matches = searchMatches
+        let listed = listedDemonstrations
+        let matches = searchMatches(in: listed)
         let current = matches.isEmpty ? nil : min(search.index, matches.count - 1)
-        let highlights = Dictionary(grouping: matches, by: \.messageID)
+        let highlights = listed == nil ? Dictionary(grouping: matches, by: \.messageID) : [:]
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if search.isVisible {
                     ConversationSearchBar(search: search, current: current)
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        HStack(spacing: 8) {
-                            Rectangle().fill(Palette.line).frame(height: 1)
-                            Text("DESIGN CONVERSATION").font(.system(size: 8, weight: .medium)).tracking(1.3).foregroundStyle(Palette.muted).fixedSize()
-                            Rectangle().fill(Palette.line).frame(height: 1)
-                        }.padding(.top, 6)
-                        ForEach(state.messages) { message in
-                            messageView(message, highlights: highlights[message.id], current: current.map { matches[$0] })
-                                .id(message.id)
+                ZStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 24) {
+                            rule("DESIGN CONVERSATION")
+                            ForEach(state.messages) { message in
+                                messageView(message, highlights: highlights[message.id],
+                                            current: listed == nil ? current.map { matches[$0] } : nil)
+                                    .id(message.id)
+                            }
+                            if state.isWorking { workingRow.id("activity") }
+                            Color.clear.frame(height: 1).id("bottom")
                         }
-                        if state.isWorking {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text(state.activityStatus).font(.system(size: 12)).foregroundStyle(Palette.muted)
-                            }.id("activity")
-                        }
-                        Color.clear.frame(height: 1).id("bottom")
+                        // Read only when revealing a match; resizing must not
+                        // re-render the conversation.
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth.value = $0 }
+                        .padding(20)
                     }
-                    // Read only when revealing a match; resizing must not
-                    // re-render the conversation.
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth.value = $0 }
-                    .padding(20)
+                    // Behind the demonstrations listed alone, the conversation
+                    // stays where the user left it.
+                    .opacity(listed == nil ? 1 : 0)
+                    .allowsHitTesting(listed == nil)
+                    .accessibilityHidden(listed != nil)
+                    if let listed {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 24) {
+                                rule("DEMONSTRATIONS")
+                                ConversationDemonstrationList(
+                                    state: state, catalog: listed,
+                                    titleHighlights: ConversationSearchHighlights.byEntry(matches, current: current.map { matches[$0] }),
+                                    onShowResponse: { state.revealDemonstrationResponse(messageID: $0) })
+                                if state.isWorking { workingRow }
+                            }
+                            .padding(20)
+                        }
+                    }
                 }
             }
             // Keep a found match in place while the conversation continues.
@@ -574,6 +606,9 @@ private struct WorkspaceMessageList: View {
                 guard let focus else { return }
                 heldMessageID = focus.messageID
                 guard focus.reveals else { return }
+                // A revealed message shows in the conversation.
+                if listedDemonstrations != nil { reveal.leftDemonstrations = true }
+                filter.isOn = false
                 withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(focus.messageID, anchor: .top) }
                 highlightedFocus = focus
                 Task {
@@ -584,9 +619,17 @@ private struct WorkspaceMessageList: View {
             }
             .onChange(of: matches.count, initial: true) { _, count in search.matchCount = count }
             .onChange(of: search.query) { _, _ in revealMatch(0, proxy: proxy) }
+            // A search goes on in what then shows, from its first match,
+            // which it leaves a revealed message in view for.
+            .onChange(of: listed != nil) { _, _ in
+                let revealed = reveal.leftDemonstrations
+                reveal.leftDemonstrations = false
+                guard search.isActive else { return }
+                if revealed { search.index = 0 } else { revealMatch(0, proxy: proxy) }
+            }
             .onChange(of: search.stepRequest) { _, step in
                 guard let step else { return }
-                let matches = searchMatches
+                let matches = searchMatches(in: listedDemonstrations)
                 guard !matches.isEmpty else { return }
                 revealMatch(ConversationSearch.step(from: min(search.index, matches.count - 1), count: matches.count,
                                                     forward: step.forward), proxy: proxy)
@@ -594,12 +637,34 @@ private struct WorkspaceMessageList: View {
         }
     }
 
+    private func rule(_ label: String) -> some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(Palette.line).frame(height: 1)
+            Text(label).font(.system(size: 8, weight: .medium)).tracking(1.3).foregroundStyle(Palette.muted).fixedSize()
+            Rectangle().fill(Palette.line).frame(height: 1)
+        }.padding(.top, 6)
+    }
+
+    private var workingRow: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(state.activityStatus).font(.system(size: 12)).foregroundStyle(Palette.muted)
+        }
+    }
+
     /// Selects a match and scrolls its line, or the title it is in, into view.
     private func revealMatch(_ index: Int, proxy: ScrollViewProxy) {
         search.index = index
-        let matches = searchMatches
-        guard matches.indices.contains(index),
-              let message = state.messages.first(where: { $0.id == matches[index].messageID }) else { return }
+        let listed = listedDemonstrations
+        let matches = searchMatches(in: listed)
+        guard matches.indices.contains(index) else { return }
+        if listed != nil {
+            guard case .demonstration(let place) = matches[index].element else { return }
+            proxy.scrollTo(ProjectDemonstrationCatalog.Entry.ID(responseMessageID: matches[index].messageID, index: place),
+                           anchor: .center)
+            return
+        }
+        guard let message = state.messages.first(where: { $0.id == matches[index].messageID }) else { return }
         // Aligning the same relative point of the text, or of the titles
         // stacked together, and the visible area keeps the match on screen
         // even where they are taller than it.
@@ -709,16 +774,9 @@ private struct RequestRevisionButton: View {
             let name = state.revisionName(for: id)
             let hasSelection = message.requestView.map { $0.hasSelection && $0.revisionID == id } ?? false
             Button { state.showRequestRevision(messageID: message.id) } label: {
-                HStack(spacing: 3) {
-                    if hasSelection { Image(systemName: "scope").font(.system(size: 8, weight: .semibold)) }
-                    Text(name).lineLimit(1).truncationMode(.middle)
-                }
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundStyle(Palette.accent)
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(Palette.accent.opacity(0.1), in: Capsule())
-                .frame(maxWidth: 140)
-                .contentShape(Capsule())
+                ProjectRevisionChip(name: name, hasSelection: hasSelection)
+                    .frame(maxWidth: 140)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(state.isWorking)
@@ -742,6 +800,12 @@ private struct ConversationSearchPartID: Hashable {
 
 private final class ConversationTextWidth {
     var value: CGFloat = 0
+}
+
+/// Whether revealing a message just returned the conversation from the
+/// demonstrations listed alone. Read once, as the conversation shows again.
+private final class ConversationReveal {
+    var leftDemonstrations = false
 }
 
 private struct ConversationSearchBar: View {
