@@ -75,7 +75,7 @@ struct CADViewportPreparedMesh: Sendable {
         var solidBounds = [Int: [Double]]()
         for (index, part) in (mesh.topology?.parts ?? []).enumerated() {
             if index.isMultiple(of: 256) { try Task.checkCancellation() }
-            if part.bounds.count == 6, part.bounds.allSatisfy(\.isFinite) { solidBounds[part.solidIndex] = part.bounds }
+            if validBounds(part.bounds) { solidBounds[part.solidIndex] = part.bounds }
         }
         // Exact native bounds take precedence. Synthetic previews retain the
         // existing triangle-buffer fallback without changing fit or ownership.

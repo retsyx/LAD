@@ -44,13 +44,21 @@ struct CameraRig: Equatable {
     /// Half the visible vertical extent, matching perspective at the target.
     var orthographicScale: Double { distance * tangent }
 
-    mutating func fit(bounds: [Double], width: Double, height: Double) {
-        guard bounds.count == 6, bounds.allSatisfy(\.isFinite) else { return }
+    /// The sphere around `bounds`, or nil where they are too large to calculate one.
+    private static func sphere(around bounds: [Double]) -> (center: SIMD3<Double>, radius: Double)? {
+        guard bounds.count == 6 else { return nil }
         let low = SIMD3(bounds[0], bounds[1], bounds[2])
         let high = SIMD3(bounds[3], bounds[4], bounds[5])
-        target = (low + high) / 2
+        let center = (low + high) / 2, radius = simd_length(high - low) / 2
+        guard radius.isFinite, (0..<3).allSatisfy({ center[$0].isFinite }) else { return nil }
+        return (center, max(radius, 0.001))
+    }
+
+    mutating func fit(bounds: [Double], width: Double, height: Double) {
+        guard let sphere = Self.sphere(around: bounds) else { return }
+        target = sphere.center
         orbitCenter = target
-        radius = max(simd_length(high - low) / 2, 0.001)
+        radius = sphere.radius
         let aspect = max(width, 1) / max(height, 1)
         let angle = atan(tangent * min(aspect, 1))
         distance = radius / sin(angle) * 1.12
@@ -59,11 +67,9 @@ struct CameraRig: Equatable {
     /// Orbit about and limit zoom by new design bounds without moving the
     /// camera, for another display of the same design.
     mutating func adoptBounds(_ bounds: [Double]) {
-        guard bounds.count == 6, bounds.allSatisfy(\.isFinite) else { return }
-        let low = SIMD3(bounds[0], bounds[1], bounds[2])
-        let high = SIMD3(bounds[3], bounds[4], bounds[5])
-        orbitCenter = (low + high) / 2
-        radius = max(simd_length(high - low) / 2, 0.001)
+        guard let sphere = Self.sphere(around: bounds) else { return }
+        orbitCenter = sphere.center
+        radius = sphere.radius
     }
 
     /// Intersect a screen ray at design-center depth while it is ahead of the

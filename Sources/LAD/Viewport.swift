@@ -1914,6 +1914,7 @@ final class CADSceneView: NSView {
     private func rebuildGrid(minimumZ: Double? = nil) {
         gridNode.childNodes.forEach { $0.removeFromParentNode() }
         let extent = max(rig.radius * 2.8, 1)
+        guard extent.isFinite else { return }
         let ideal = extent / 16
         let scale = pow(10, floor(log10(ideal)))
         let step = (ideal / scale < 2 ? 1.0 : ideal / scale < 5 ? 2.0 : 5.0) * scale

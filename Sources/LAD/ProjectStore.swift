@@ -292,7 +292,7 @@ enum ProjectStore {
               mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
               (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
               (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
-              mesh.volume.isFinite, mesh.volume > 0, mesh.area.isFinite, mesh.area > 0,
+              mesh.volume > 0, mesh.volume <= CADMeasurements.sizeLimit, mesh.area > 0, mesh.area <= CADMeasurements.sizeLimit,
               (1...4_096).contains(mesh.solids), mesh.faces > 0,
               mesh.buildSeconds.isFinite, mesh.buildSeconds >= 0, (1...256).contains(mesh.threads),
               mesh.stepPath.utf8.count <= 16_384 else { throw invalid("Embedded preview metadata is invalid.") }

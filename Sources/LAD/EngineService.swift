@@ -751,10 +751,11 @@ final class EngineService {
         let report = try await Task.detached(priority: .userInitiated) {
             let data = try EngineArtifact.read(output.folder.appendingPathComponent("result.json"), in: output.folder, maximumBytes: 32_000_000)
             let report = try JSONDecoder().decode(Report.self, from: data)
+            let limit = CADMeasurements.sizeLimit
             guard report.samples.count == poses.count, report.samples.allSatisfy({ sample in
                 sample.count == pairs.count && sample.allSatisfy { item in
-                    item.distance.isFinite && item.distance >= 0 && (item.overlapVolume.map { $0.isFinite && $0 >= 0 } ?? true)
-                        && item.closestPoints.count == 2 && item.closestPoints.allSatisfy { $0.count == 3 && $0.allSatisfy(\.isFinite) }
+                    item.distance >= 0 && item.distance <= limit && (item.overlapVolume.map { $0 >= 0 && $0 <= limit } ?? true)
+                        && item.closestPoints.count == 2 && item.closestPoints.allSatisfy { $0.count == 3 && $0.allSatisfy { abs($0) <= limit } }
                         && (item.closestFeatures.map { $0.count == 2 } ?? true) && (item.interferenceFeatures.map { $0.count == 2 } ?? true)
                 }
             }) else { throw LADError.message("The CAD engine returned an invalid clearance report.") }
@@ -782,8 +783,11 @@ final class EngineService {
         let exact = try await Task.detached(priority: .userInitiated) {
             let data = try EngineArtifact.read(output.folder.appendingPathComponent("result.json"), in: output.folder, maximumBytes: 32_000_000)
             let result = try JSONDecoder().decode(NativeMeasurement.self, from: data)
-            guard result.metrics.allSatisfy({ !$0.values.isEmpty && $0.values.allSatisfy(\.isFinite) }),
-                  result.closestPoints.map({ $0.count == 2 && $0.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }) }) ?? true else {
+            // Posed parts may lie anywhere their motion takes them, beyond the coordinate limit of a build.
+            let limit = CADMeasurements.sizeLimit
+            guard result.metrics.allSatisfy({ !$0.values.isEmpty && $0.values.allSatisfy { abs($0) <= limit } }),
+                  result.closestPoints.map({ $0.count == 2 && $0.allSatisfy({ $0.count == 3 && $0.allSatisfy { abs($0) <= limit } }) }) ?? true,
+                  result.topology.map({ CADMeasurements.validGeometry($0, coordinateLimit: limit) }) ?? true else {
                 throw LADError.message("The CAD engine returned an invalid measurement.")
             }
             return result

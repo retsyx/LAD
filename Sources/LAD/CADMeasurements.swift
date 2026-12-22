@@ -137,6 +137,39 @@ struct CADMeasurementReport: Codable, Sendable {
 }
 
 enum CADMeasurements {
+    /// The largest length, area or volume accepted from a build. It is far
+    /// beyond anything the coordinate limit has room for, while sums and
+    /// products of such values stay finite.
+    static let sizeLimit = 1e24
+
+    /// Whether every number describing the geometry can safely be calculated
+    /// with. Finite alone is not enough: huge numbers overflow once combined.
+    static func validGeometry(_ topology: CADTopology, coordinateLimit: Double) -> Bool {
+        func coordinates(_ values: [Double]) -> Bool { values.allSatisfy { abs($0) <= coordinateLimit } }
+        func point(_ values: [Double]) -> Bool { values.count == 3 && coordinates(values) }
+        func optionalPoint(_ values: [Double]?) -> Bool { values.map(point) ?? true }
+        func size(_ value: Double) -> Bool { value >= 0 && value <= sizeLimit }
+        func positive(_ value: Double) -> Bool { value > 0 && value <= sizeLimit }
+        func optionalPositive(_ value: Double?) -> Bool { value.map(positive) ?? true }
+        return topology.vertices.allSatisfy({ point($0.position) }) &&
+            topology.edges.allSatisfy({ edge in
+                size(edge.length) && edge.polyline.allSatisfy(point) && optionalPositive(edge.radius) && optionalPositive(edge.diameter) &&
+                optionalPositive(edge.majorRadius) && optionalPositive(edge.minorRadius) && optionalPoint(edge.center) && optionalPoint(edge.axis) &&
+                optionalPoint(edge.direction) && optionalPoint(edge.startPoint) && optionalPoint(edge.endPoint) &&
+                (edge.sweepDegrees.map { $0 >= 0 && $0 <= 360.0001 } ?? true)
+            }) &&
+            topology.faces.allSatisfy({ face in
+                positive(face.area) && point(face.center) &&
+                optionalPoint(face.normal) && optionalPoint(face.axis) && optionalPositive(face.radius) && optionalPositive(face.diameter) &&
+                optionalPositive(face.majorRadius) && optionalPositive(face.minorRadius) &&
+                (face.perimeter.map(size) ?? true) && (face.semiAngleDegrees.map { $0 >= 0 && $0 <= 90 } ?? true)
+            }) &&
+            topology.parts.allSatisfy({ part in
+                positive(part.area) && positive(part.volume) && part.bounds.count == 6 && coordinates(part.bounds) &&
+                (0..<3).allSatisfy({ part.bounds[$0] <= part.bounds[$0 + 3] }) && point(part.centroid)
+            })
+    }
+
     /// Validate the app/worker contract before any picking code indexes these
     /// arrays. Complete topology ownership is required when metadata is present.
     static func validateTopology(_ preview: PreviewMesh) throws {
@@ -146,16 +179,13 @@ enum CADMeasurements {
             }
             return
         }
-        func point(_ values: [Double]) -> Bool { values.count == 3 && values.allSatisfy { $0.isFinite && abs($0) <= 1_000_000.1 } }
-        func optionalPoint(_ values: [Double]?) -> Bool { values.map(point) ?? true }
-        func positive(_ value: Double?) -> Bool { value.map { $0.isFinite && $0 > 0 } ?? true }
         // Curved edge polygons share the surface mesher's boundary nodes.
         // Bound their total by the existing preview segment budget instead of
         // truncating individual curves and moving their chords into the solid.
         var remainingEdgeSegments = 250_000
         func polyline(_ points: [[Double]]) -> Bool {
             let segments = max(0, points.count - 1)
-            guard segments <= remainingEdgeSegments, points.allSatisfy(point) else { return false }
+            guard segments <= remainingEdgeSegments else { return false }
             remainingEdgeSegments -= segments
             return true
         }
@@ -173,27 +203,10 @@ enum CADMeasurements {
         guard topology.vertices.count <= 1_000_000, topology.edges.count <= 250_000, topology.faces.count <= 1_000_000,
               identities(topology.vertices.map(\.id), kind: .vertex), identities(topology.edges.map(\.id), kind: .edge),
               identities(topology.faces.map(\.id), kind: .face),
-              topology.vertices.allSatisfy({ point($0.position) }),
-              topology.edges.allSatisfy({ edge in
-                  !edge.type.isEmpty && edge.type.count <= 32 && edge.length.isFinite && edge.length >= 0 &&
-                  polyline(edge.polyline) && positive(edge.radius) && positive(edge.diameter) &&
-                  positive(edge.majorRadius) && positive(edge.minorRadius) && optionalPoint(edge.center) && optionalPoint(edge.axis) &&
-                  optionalPoint(edge.direction) && optionalPoint(edge.startPoint) && optionalPoint(edge.endPoint) &&
-                  (edge.sweepDegrees.map { $0.isFinite && $0 >= 0 && $0 <= 360.0001 } ?? true)
-              }),
-              topology.faces.allSatisfy({ face in
-                  !face.type.isEmpty && face.type.count <= 32 && face.area.isFinite && face.area > 0 && point(face.center) &&
-                  optionalPoint(face.normal) && optionalPoint(face.axis) && positive(face.radius) && positive(face.diameter) &&
-                  positive(face.majorRadius) && positive(face.minorRadius) &&
-                  (face.perimeter.map { $0.isFinite && $0 >= 0 } ?? true) &&
-                  (face.semiAngleDegrees.map { $0.isFinite && $0 >= 0 && $0 <= 90 } ?? true)
-              }),
+              topology.edges.allSatisfy({ !$0.type.isEmpty && $0.type.count <= 32 && polyline($0.polyline) }),
+              topology.faces.allSatisfy({ !$0.type.isEmpty && $0.type.count <= 32 }),
+              validGeometry(topology, coordinateLimit: 1_000_000.1),
               topology.parts.count == preview.solids, Set(topology.parts.map(\.solidIndex)) == Set(0..<preview.solids),
-              topology.parts.allSatisfy({ part in
-                  part.area.isFinite && part.area > 0 && part.volume.isFinite && part.volume > 0 &&
-                  part.bounds.count == 6 && part.bounds.allSatisfy(\.isFinite) &&
-                  (0..<3).allSatisfy({ part.bounds[$0] <= part.bounds[$0 + 3] }) && point(part.centroid)
-              }),
               let faces = preview.triangleFaces, faces.count == preview.triangleCount,
               faces.allSatisfy({ topology.faces.indices.contains($0) }),
               let edges = preview.edgeFeatures, edges.count == preview.edgeSegmentCount,

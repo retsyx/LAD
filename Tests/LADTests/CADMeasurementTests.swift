@@ -85,6 +85,52 @@ final class CADMeasurementTests: XCTestCase {
         XCTAssertThrowsError(try CADMeasurements.validateTopology(invalid))
     }
 
+    func testNumbersTooLargeToCalculateWithAreRefused() throws {
+        let original = preview()
+        func assertRefused(_ name: String, _ change: (inout CADTopology) -> Void) {
+            var invalid = original
+            change(&invalid.topology!)
+            XCTAssertThrowsError(try CADMeasurements.validateTopology(invalid), name)
+        }
+        for huge in [2e6, 1e155, 1e200, .greatestFiniteMagnitude, .infinity, .nan] {
+            for axis in 0..<3 {
+                assertRefused("part minimum \(huge)") { $0.parts[0].bounds[axis] = -huge }
+                assertRefused("part maximum \(huge)") { $0.parts[0].bounds[axis + 3] = huge }
+                assertRefused("centroid \(huge)") { $0.parts[0].centroid[axis] = huge }
+            }
+        }
+        assertRefused("reversed part bounds") { $0.parts[0].bounds = [3, 0, 0, 0, 4, 5] }
+        for huge in [1e25, 1e200, .greatestFiniteMagnitude, .infinity, .nan] {
+            assertRefused("part volume \(huge)") { $0.parts[0].volume = huge }
+            assertRefused("part area \(huge)") { $0.parts[0].area = huge }
+            assertRefused("edge length \(huge)") { $0.edges[0].length = huge }
+            assertRefused("edge radius \(huge)") { $0.edges[0].radius = huge }
+            assertRefused("edge diameter \(huge)") { $0.edges[0].diameter = huge }
+            assertRefused("edge major radius \(huge)") { $0.edges[0].majorRadius = huge }
+            assertRefused("edge minor radius \(huge)") { $0.edges[0].minorRadius = huge }
+            assertRefused("face area \(huge)") { $0.faces[1].area = huge }
+            assertRefused("face perimeter \(huge)") { $0.faces[1].perimeter = huge }
+            assertRefused("face radius \(huge)") { $0.faces[1].radius = huge }
+            assertRefused("face diameter \(huge)") { $0.faces[1].diameter = huge }
+            assertRefused("face major radius \(huge)") { $0.faces[1].majorRadius = huge }
+            assertRefused("face minor radius \(huge)") { $0.faces[1].minorRadius = huge }
+            var invalid = original
+            invalid.volume = huge
+            XCTAssertThrowsError(try ProjectStore.validatePreview(invalid), "volume \(huge)")
+            invalid = original
+            invalid.area = huge
+            XCTAssertThrowsError(try ProjectStore.validatePreview(invalid), "area \(huge)")
+        }
+
+        // The largest box the coordinate limit has room for, and a nearly flat curve.
+        var large = original
+        large.topology!.parts[0].bounds = [-1e6, -1e6, -1e6, 1e6, 1e6, 1e6]
+        large.topology!.parts[0].volume = 8e18
+        large.topology!.parts[0].area = 2.4e13
+        large.topology!.faces[1].radius = 1e12
+        XCTAssertNoThrow(try CADMeasurements.validateTopology(large))
+    }
+
     func testTopologyAndMeasurementsAreNeverEmbeddedInProjectArchives() throws {
         let revision = ProjectRevision(model: .bracket, preview: preview())
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())

@@ -289,6 +289,24 @@ final class CameraRigTests: XCTestCase {
         XCTAssertEqual(rig.target, rig.orbitCenter)
     }
 
+    func testBoundsTooLargeToFrameLeaveTheCameraAsItWas() {
+        var rig = CameraRig()
+        rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)
+        let fitted = rig
+        for huge in [1e155, 1e200, .greatestFiniteMagnitude, .infinity, .nan] {
+            for bounds in [[0, 0, 0, huge, 1, 1], [0, 0, -huge, 1, 1, 1], [-huge, -huge, -huge, huge, huge, huge],
+                           [huge, huge, huge, huge, huge, huge]] {
+                rig.fit(bounds: bounds, width: 1200, height: 800)
+                rig.adoptBounds(bounds)
+                XCTAssertTrue(rig.radius.isFinite && rig.distance.isFinite)
+                XCTAssertTrue((0..<3).allSatisfy { rig.target[$0].isFinite && rig.orbitCenter[$0].isFinite })
+            }
+        }
+        rig = fitted
+        rig.adoptBounds([0, 0, 0, 1e200, 1, 1])
+        XCTAssertEqual(rig, fitted)
+    }
+
     func testOffsetPCBRemainsAtSameScreenPositionDuringOrbit() {
         var rig = CameraRig()
         rig.fit(bounds: [115, -107, -6, 177, -75, 8], width: 1200, height: 800)

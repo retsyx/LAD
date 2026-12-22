@@ -107,6 +107,23 @@ final class ViewportAssemblyMotionTests: XCTestCase {
     }
 
     @MainActor
+    func testPartBoundsTooLargeToCalculateWithAreReplacedByTheirTriangles() async throws {
+        for huge in [1e155, 1e200, .greatestFiniteMagnitude] {
+            let view = try makeView()
+            var preview = mesh()
+            preview.topology!.parts = (0..<2).map {
+                CADPart(solidIndex: $0, area: 64, volume: 1, bounds: [-huge, -4, 0, huge, 4, 0], centroid: [0, 0, 0])
+            }
+            // The grid and camera are sized by the posed parts.
+            view.update(mesh: preview, mode: .edges, grid: true, command: ViewportCommand(.fit),
+                        selectedSolids: [], hiddenSolids: [], solidTransforms: [1: moved])
+            try await ready(view)
+            XCTAssertEqual(view.cameraRig.orbitCenter, SIMD3(-1.5, 2, 0))
+            XCTAssertEqual(view.cameraRig.radius, (17.0 * 17 + 12 * 12).squareRoot() / 2, accuracy: 1e-9)
+        }
+    }
+
+    @MainActor
     func testMotionAfterIdleProducesFreshLiveFramesAndReturnsToIdle() async throws {
         TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live assembly motion.") }
