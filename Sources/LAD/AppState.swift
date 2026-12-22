@@ -422,9 +422,12 @@ final class AppState {
     @ObservationIgnored private var projectFileMonitor: ProjectFileMonitor?
     /// Where the system saw the file go.
     @ObservationIgnored private var movedProjectURL: URL?
-    /// The design took the name its file was given, which is saved with the
-    /// next change or when the design closes.
-    @ObservationIgnored private var savesGivenName = false
+    /// The file was renamed, and its name not looked at yet.
+    @ObservationIgnored private var fileNameIsNew = false
+    /// The name the design has from its file, where someone gave it one. The
+    /// file's contents get it with the next change, or when the design closes:
+    /// every Mac with the design open sees it, so none saves it at once.
+    @ObservationIgnored private var givenProjectName: String?
     @ObservationIgnored private var projectFileCheck: Task<Void, Never>?
     @ObservationIgnored private var projectFileCheckRepeats = false
     /// A newer file waits for the current work to end. Saves and the queue
@@ -891,7 +894,7 @@ final class AppState {
         stopCheckingProjectFile()
         // Another Mac can save again while this window brings in its version.
         for remaining in (0..<4).reversed() {
-            if holdsDerivedSaves, !savesGivenName, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
+            if holdsDerivedSaves, givenProjectName == nil, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
             do { return try await saveProjectNow() }
             catch where error is ProjectSaveConflict || error is ProjectFileMissing {
                 let found = remaining > 0 ? try await bringInNewerFileWhileClosing(error) : false
@@ -966,7 +969,7 @@ final class AppState {
             let origin = try await autosaveStore.writeCopy(snapshot, to: url)
             if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
             if projectSessionID == sessionID, autosaveSequence == sequence {
-                savedProject = Self.withoutPreviews(snapshot)
+                savedProject = Self.withoutPreviews(snapshot); fileNameIsNew = false; givenProjectName = nil
                 projectFileOrigin = origin
                 autosavedProjectURL = url
                 if projectURL != url { projectURL = url }
@@ -999,8 +1002,8 @@ final class AppState {
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
         stopCheckingProjectFile()
-        autosaveStore.forgetObservedFiles()
-        savedProject = nil; savesGivenName = false; holdsDerivedSaves = false; needsStoredRevision = false
+        savedSequence = autosaveSequence
+        savedProject = nil; fileNameIsNew = false; givenProjectName = nil; holdsDerivedSaves = false; needsStoredRevision = false
         projectFileOrigin = nil
         projectSessionID = UUID()
         projectID = UUID()
@@ -4272,7 +4275,7 @@ final class AppState {
         saveStatus = "Saving…"; hasUnsavedChanges = true
         do {
             // The file can have another name since the design asked.
-            if let url = try? await autosaveStore.locateFile(projectID: projectID, at: conflict.file.url, movedTo: movedProjectURL) {
+            if let url = await autosaveStore.locateFile(projectID: projectID, at: conflict.file.url, movedTo: movedProjectURL, savedSequence: savedSequence) {
                 guard projectSessionID == session else { return }
                 followFile(to: url)
                 conflict.file.url = ProjectFileOrigin.canonicalURL(url)
@@ -4328,6 +4331,7 @@ final class AppState {
                 // The copy holds everything here, so the window goes on in it.
                 projectID = identity
                 projectName = copy.url.deletingPathExtension().lastPathComponent
+                fileNameIsNew = false; givenProjectName = nil
                 projectFileOrigin = copy.origin
                 autosavedProjectURL = copy.url
                 projectURL = copy.url
@@ -4339,11 +4343,12 @@ final class AppState {
                 self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(error.localizedDescription)"
                 return
             }
+            let givenName = await autosaveStore.givenName(of: file, at: url)
             guard projectSessionID == session else { return }
             // A change made meanwhile belongs in the copy too.
             guard autosaveSequence == sequence else { continue }
             followFile(to: url)
-            show(ProjectReconciliation.load(file, keepingRequestOf: open, base: savedProject), of: file, displaying: displaying)
+            show(ProjectReconciliation.load(file, keepingRequestOf: open, base: savedProject), of: file, givenName: givenName, displaying: displaying)
             if let copy {
                 notice = "Your version was saved as “\(copy.url.deletingPathExtension().lastPathComponent)”"
                 onRecentProjectChanged?(ProjectFileOrigin.canonicalURL(copy.url), nil)
@@ -4377,11 +4382,19 @@ final class AppState {
         guard sequence > savedSequence else { return }
         savedSequence = sequence
         savedProject = Self.withoutPreviews(snapshot)
-        savesGivenName = false
+        if snapshot.projectName == projectName { fileNameIsNew = false; givenProjectName = nil }
+    }
+
+    /// The design to compare with its file, which has no part in a name only
+    /// the file was given.
+    private func comparedSnapshot() -> LADProject {
+        var project = projectSnapshot()
+        if givenProjectName != nil, projectName == givenProjectName { project.projectName = savedProject?.projectName }
+        return project
     }
 
     private func hasChangesSinceSaved() -> Bool {
-        savedProject.map { ProjectReconciliation.hasChanges(projectSnapshot(), since: $0) } ?? true
+        savedProject.map { ProjectReconciliation.hasChanges(comparedSnapshot(), since: $0) } ?? true
     }
 
     private func monitorProjectFile() {
@@ -4505,7 +4518,16 @@ final class AppState {
     private func bringInNewerFile(displaying: Bool) async throws -> Bool {
         guard let url = autosavedProjectURL else { return false }
         let session = projectSessionID
-        let state = try await autosaveStore.checkFile(projectID: projectID, origin: projectFileOrigin, at: url, movedTo: movedProjectURL)
+        let state: ProjectAutosaveStore.FileState
+        do {
+            state = try await autosaveStore.checkFile(projectID: projectID, origin: projectFileOrigin, at: url, movedTo: movedProjectURL,
+                                                      savedSequence: savedSequence, readsName: fileNameIsNew)
+        } catch {
+            // What becomes of an unreadable file is decided where it is now.
+            let located = await autosaveStore.locateFile(projectID: projectID, at: url, movedTo: movedProjectURL, savedSequence: savedSequence)
+            if let located, projectSessionID == session, !Task.isCancelled { followFile(to: located) }
+            throw error
+        }
         guard projectSessionID == session, !Task.isCancelled else { return false }
         guard case .newer(let newer) = state else {
             newerFileWaits = false
@@ -4519,8 +4541,13 @@ final class AppState {
         followFile(to: newer.url)
         while projectSessionID == session, !Task.isCancelled {
             if displaying, isBusyForNewerFile, !hasRequestInProgress { waitForWorkToEnd(); return true }
-            let open = projectSnapshot(), sequence = autosaveSequence, base = savedProject
-            let merge = await Task.detached(priority: .userInitiated) {
+            var open = comparedSnapshot(), base = savedProject
+            let sequence = autosaveSequence
+            if givenProjectName != nil, projectName == givenProjectName, file.projectName == givenProjectName {
+                // Another Mac saved the name the file was given.
+                open.projectName = givenProjectName; base?.projectName = givenProjectName
+            }
+            let merge = await Task.detached(priority: .userInitiated) { [open, base] in
                 base.flatMap { ProjectReconciliation.merge(file: file, open: open, base: $0) }
             }.value
             guard projectSessionID == session, !Task.isCancelled else { return true }
@@ -4535,14 +4562,8 @@ final class AppState {
             } else if displaying, isBusyForNewerFile { continue }
             newerFileWaits = false
             if let merge {
-                show(merge, of: file, displaying: displaying)
-                if let name = newer.givenName, projectName == file.projectName {
-                    // Every Mac with the design open sees the name, so none saves it at once.
-                    projectName = name
-                    savedProject?.projectName = name
-                    savesGivenName = true
-                    if !displaying { hasUnsavedChanges = true }
-                }
+                if newer.isLatest || !fileNameIsNew { show(merge, of: file, givenName: newer.givenName, displaying: displaying) }
+                else { show(merge, of: file, givenName: nil, displaying: displaying); fileNameIsNew = true }
             } else if let origin = file.fileOrigin {
                 hasUnsavedChanges = true
                 recordSaveFailure(ProjectSaveConflict(file: origin))
@@ -4558,6 +4579,7 @@ final class AppState {
         autosavedProjectURL = url
         projectURL = url
         projectFileOrigin?.url = ProjectFileOrigin.canonicalURL(url)
+        fileNameIsNew = true
         rememberAutosavedProject(url)
     }
 
@@ -4573,15 +4595,20 @@ final class AppState {
 
     /// Shows what the design's newer file and this window make together. The
     /// window keeps its camera, section and panes. Without newer contents,
-    /// work in progress goes on.
-    private func show(_ merge: ProjectReconciliation.Merge, of file: LADProject, displaying: Bool) {
+    /// work in progress goes on. `givenName` counts once the file was renamed
+    /// while the design is open, unless the design was named otherwise.
+    private func show(_ merge: ProjectReconciliation.Merge, of file: LADProject, givenName: String?, displaying: Bool) {
         let project = merge.project
         isLoadingNewerFile = true
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         // Saves already on their way started from the former file.
         autosaveSequence += 1
         projectFileOrigin = file.fileOrigin
-        savesGivenName = false
+        let takesGivenName = (fileNameIsNew || givenProjectName != nil) && project.projectName == file.projectName
+        fileNameIsNew = false
+        givenProjectName = takesGivenName ? givenName : nil
+        let name = givenProjectName ?? project.projectName
+        if projectName != name { projectName = name }
         if let id = file.projectID, id != projectID {
             projectID = id
             if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }
@@ -4601,7 +4628,6 @@ final class AppState {
                 restoreQueuedRequestComposerDraft()
                 refreshSteeringAvailability()
             }
-            if projectName != project.projectName { projectName = project.projectName }
             if projectMaterials != project.projectMaterials ?? [] { projectMaterials = project.projectMaterials ?? [] }
             if library.items != project.library ?? [] { library = ProjectLibrary(validated: project.library ?? []) }
             projectActivity.replaceTasks(with: project.taskAudits ?? [])
@@ -4659,12 +4685,13 @@ final class AppState {
         }
 
         var saved = merge.needsSave ? file : Self.withoutPreviews(projectSnapshot())
+        saved.projectName = file.projectName
         // A task running elsewhere shows as interrupted, which is no change made here.
         let tasks = Dictionary(taskAudits.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         saved.taskAudits = saved.taskAudits?.map { $0.status == "running" ? tasks[$0.id] ?? $0 : $0 }
         savedProject = saved
         saveConflict = nil; presentedSaveConflict = nil
-        saveStatus = nil; hasUnsavedChanges = merge.needsSave
+        saveStatus = nil; hasUnsavedChanges = merge.needsSave || (givenProjectName != nil && !displaying)
         holdsDerivedSaves = true
         isLoadingNewerFile = false
         if merge.loadsContents {

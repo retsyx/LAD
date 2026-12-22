@@ -729,17 +729,118 @@ final class AppStateNewerFileTests: XCTestCase {
         let saves = here.startedSaves + there.startedSaves
         let renamed = fixture.directory.appendingPathComponent("My bracket.lad")
         try FileManager.default.moveItem(at: fixture.url, to: renamed)
-        try await fixture.waitUntil("both show the name") { here.projectDisplayName == "My bracket" && there.projectDisplayName == "My bracket" }
+        try await fixture.waitUntil("both show the name") { here.projectName == "My bracket" && there.projectName == "My bracket" }
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(here.startedSaves + there.startedSaves, saves)
         XCTAssertFalse(here.hasUnsavedChanges)
         await here.prepareToQuit()
         XCTAssertFalse(here.hasUnsavedChanges, here.saveStatus ?? "")
         XCTAssertEqual(try ProjectStore.read(from: renamed, caching: false).projectName, "My bracket")
+        // The name saved here is no change of the contents there.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(there.notice)
         await there.prepareToQuit()
         XCTAssertFalse(there.hasUnsavedChanges, there.saveStatus ?? "")
         XCTAssertNil(there.saveConflict)
         XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
+    }
+
+    func testARenameUndoneInFinderIsFollowedBack() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the design is saved from this window") { !state.hasUnsavedChanges }
+        try await fixture.rename(to: "My bracket")
+        try FileManager.default.moveItem(at: fixture.directory.appendingPathComponent("My bracket.lad"), to: fixture.url)
+        try await fixture.waitUntil("the former name shows") { state.projectURL?.lastPathComponent == "Design.lad" && state.projectName == nil }
+        XCTAssertFalse(state.hasUnsavedChanges)
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        try await fixture.waitUntil("the design is saved there") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["Design.lad"])
+        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).messages.last?.content, "Asked here")
+        XCTAssertNil(state.projectName)
+    }
+
+    func testAFileNamedBackByLADElsewhereIsFollowed() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state
+        let renamed = try await fixture.rename(to: "My bracket")
+        // LAD names a design opened from there after its contents.
+        let there = fixture.newState()
+        there.loadProject(try ProjectAutosaveStore.readProject(from: renamed), from: renamed)
+        try await fixture.waitUntil("the name shows on both") { [here, there].allSatisfy { $0.projectURL?.lastPathComponent == "Design.lad" } && !there.isWorking }
+        there.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")); there.showGrid.toggle()
+        try await fixture.waitUntil("the message shows here") { here.messages.last?.content == "Asked elsewhere" }
+        here.messages.append(ChatMessage(role: "user", content: "Asked here")); here.showGrid.toggle()
+        try await fixture.waitUntil("the answer shows elsewhere") { there.messages.last?.content == "Asked here" && !here.hasUnsavedChanges }
+        XCTAssertNil(here.saveConflict); XCTAssertNil(there.saveConflict)
+        XCTAssertEqual(try fixture.designs(), ["Design.lad"])
+    }
+
+    func testANewVersionRenamedAsItArrivesIsFollowed() async throws {
+        for pause in [0, 200] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            try await fixture.replaceCoordinated { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+            try await Task.sleep(for: .milliseconds(pause))
+            try await fixture.moveCoordinated(to: "Wall bracket.lad")
+            try await fixture.waitUntil("the version and name show, after \(pause) ms") {
+                state.messages.last?.content == "Asked elsewhere" && state.projectURL?.lastPathComponent == "Wall bracket.lad"
+            }
+            state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+            try await fixture.waitUntil("the design is saved there, after \(pause) ms") { !state.hasUnsavedChanges }
+            XCTAssertEqual(try fixture.designs(), ["Wall bracket.lad"])
+            XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent("Wall bracket.lad"), caching: false).messages.map(\.content),
+                           ["Make a bracket", "Asked elsewhere", "Asked here"])
+        }
+    }
+
+    func testANameGivenInFinderSurvivesChangesElsewhere() async throws {
+        // A view setting alone doesn't load the contents again, or end an agent's work.
+        var fixture = try await Fixture(self)
+        var state = fixture.state
+        var renamed = try await fixture.rename(to: "My bracket")
+        let token = state.agentStateToken
+        try fixture.changeElsewhere(at: renamed) { $0.showGrid = false }
+        try await fixture.waitUntil("the view setting shows") { !state.showGrid }
+        XCTAssertEqual(state.projectDisplayName, "My bracket")
+        XCTAssertEqual(state.agentStateToken, token)
+        XCTAssertNil(state.notice)
+        // New contents load under the name, which the next change saves.
+        try fixture.changeElsewhere(at: renamed) { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        try await fixture.waitUntil("the message shows") { state.messages.last?.content == "Asked elsewhere" }
+        XCTAssertEqual(state.projectDisplayName, "My bracket")
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
+        XCTAssertEqual(try ProjectStore.read(from: renamed, caching: false).projectName, "My bracket")
+
+        // The name alone is no reason to ask.
+        fixture = try await Fixture(self)
+        state = fixture.state
+        renamed = try await fixture.rename(to: "My bracket")
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        try fixture.changeElsewhere(at: renamed) { $0.showGrid = false }
+        state.saveProject()
+        try await fixture.waitUntil("both are saved") { !state.hasUnsavedChanges && !state.showGrid }
+        XCTAssertNil(state.saveConflict)
+        let saved = try ProjectStore.read(from: renamed, caching: false)
+        XCTAssertEqual(saved.messages.last?.content, "Asked here"); XCTAssertEqual(saved.projectName, "My bracket")
+        XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
+    }
+
+    func testRenamingTheFileAgainLeavesAnExternalAgentsTaskRunning() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let renamed = try await fixture.rename(to: "My bracket")
+        let id = UUID()
+        try state.beginExternalAgentAudit(id: id, client: ProjectExternalAgentIdentity(clientID: UUID().uuidString, name: "Agent"), request: "One")
+        try FileManager.default.moveItem(at: renamed, to: fixture.directory.appendingPathComponent("Second name.lad"))
+        try await fixture.waitUntil("the second name shows") { state.projectName == "Second name" && state.projectURL?.lastPathComponent == "Second name.lad" }
+        XCTAssertTrue(state.projectActivity.isRunningExternal(id: id))
+        state.finishExternalAgentAudit(id: id, status: "completed")
+        try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["Second name.lad"])
     }
 
     func testTypingAfterARenameGoesOnUnderTheNewName() async throws {
@@ -856,6 +957,22 @@ final class AppStateNewerFileTests: XCTestCase {
             }
             XCTAssertEqual(state.messages.last?.content, choice == .overwrite ? "Asked here" : "Asked elsewhere")
         }
+    }
+
+    func testOverwritingReplacesALaterVersionsFileThatWasRenamed() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        try fixture.breakFile(later: true)
+        let renamed = fixture.directory.appendingPathComponent("Wall bracket.lad")
+        try FileManager.default.moveItem(at: fixture.url, to: renamed)
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        // Without waiting for more of the file, which is complete.
+        try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.overwrite)
+        XCTAssertNil(state.saveConflict); XCTAssertFalse(state.hasUnsavedChanges)
+        let files = try fixture.designs()
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent(files[0]), caching: false).messages.last?.content, "Asked here")
     }
 
     func testOverwritingReplacesAPackageWithoutItsManifest() async throws {
@@ -1040,11 +1157,52 @@ final class AppStateNewerFileTests: XCTestCase {
 
         /// Changes the file directly, as iCloud does, and returns its manifest.
         @discardableResult
-        func changeElsewhere(_ change: (inout LADProject) throws -> Void) throws -> Data {
+        func changeElsewhere(at other: URL? = nil, _ change: (inout LADProject) throws -> Void) throws -> Data {
+            let url = other ?? self.url
             var project = try ProjectStore.read(from: url, caching: false)
             try change(&project)
             try ProjectStore.write(project, to: url, thumbnail: project.thumbnailData)
-            return try bytes()
+            return try ProjectStore.readArchive(from: url)
+        }
+
+        /// Renames the file as in Finder, and waits until its window shows that.
+        @discardableResult
+        func rename(to name: String) async throws -> URL {
+            let renamed = directory.appendingPathComponent("\(name).lad")
+            try FileManager.default.moveItem(at: url, to: renamed)
+            try await waitUntil("the name shows") { self.state.projectName == name && self.state.projectURL?.lastPathComponent == renamed.lastPathComponent }
+            return renamed
+        }
+
+        /// Puts another package in the file's place, telling its presenters as iCloud does.
+        func replaceCoordinated(_ change: (inout LADProject) -> Void) async throws {
+            var project = try ProjectStore.read(from: url, caching: false)
+            change(&project)
+            let staged = directory.appendingPathComponent(".staged.lad"), url = url
+            try ProjectStore.write(project, to: staged, thumbnail: project.thumbnailData)
+            try await Task.detached {
+                var failure: NSError?, result = Result<Void, any Error>.success(())
+                NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: .forReplacing, error: &failure) { place in
+                    result = Result { _ = try FileManager.default.replaceItemAt(place, withItemAt: staged) }
+                }
+                if let failure { throw failure }
+                try result.get()
+            }.value
+        }
+
+        func moveCoordinated(to name: String) async throws {
+            let target = directory.appendingPathComponent(name), url = url
+            try await Task.detached {
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                var failure: NSError?, result = Result<Void, any Error>.success(())
+                coordinator.coordinate(writingItemAt: url, options: .forMoving, writingItemAt: target, options: .forReplacing, error: &failure) { from, to in
+                    coordinator.item(at: from, willMoveTo: to)
+                    result = Result { try FileManager.default.moveItem(at: from, to: to) }
+                    coordinator.item(at: from, didMoveTo: to)
+                }
+                if let failure { throw failure }
+                try result.get()
+            }.value
         }
 
         func changeBothSides() throws {
