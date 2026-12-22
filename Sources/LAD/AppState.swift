@@ -84,9 +84,7 @@ final class AppState {
     var activity = "Ready"
     private(set) var runningCodexSelection: String?
     private(set) var codexSettings = CodexProjectSettings()
-    private(set) var projectName: String? {
-        didSet { if projectName != oldValue { agentStateGeneration &+= 1 } }
-    }
+    private(set) var projectName: String?
     private(set) var recentPartColors: [PartColor] = []
     /// The open part color editor and the parts it opened for. The
     /// selection stays as it is until the editor closes.
@@ -699,7 +697,9 @@ final class AppState {
         let name = try ProjectNaming.userName(enteredName)
         guard name != projectDisplayName else { return }
         pendingProjectRename = true
+        fileNameIsNew = false; givenProjectName = nil
         projectName = name
+        agentStateGeneration &+= 1
         autosave()
     }
 
@@ -4294,11 +4294,17 @@ final class AppState {
     }
 
     private func overwriteChangedFile(_ conflict: ProjectSaveConflict) async throws {
+        let session = projectSessionID, file = conflict.file.url
+        // The file can have been given a name since the design asked.
+        if fileNameIsNew, !pendingProjectRename,
+           let changed = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: file) }).value,
+           let givenName = await autosaveStore.givenName(of: changed, at: file), projectSessionID == session, !pendingProjectRename { projectName = givenName }
+        guard projectSessionID == session else { return }
         autosaveSequence += 1
-        let sequence = autosaveSequence, session = projectSessionID
+        let sequence = autosaveSequence
         let snapshot = projectSnapshot()
         let url = try await autosaveStore.write(project: snapshot, projectID: projectID, title: autosaveTitle,
-            sequence: sequence, preferredURL: conflict.file.url, preferExactName: pendingProjectRename,
+            sequence: sequence, preferredURL: file, preferExactName: pendingProjectRename,
             resolving: conflict)
         guard projectSessionID == session else { return }
         noteSaved(snapshot, sequence: sequence)
@@ -4394,7 +4400,7 @@ final class AppState {
     }
 
     private func hasChangesSinceSaved() -> Bool {
-        savedProject.map { ProjectReconciliation.hasChanges(comparedSnapshot(), since: $0) } ?? true
+        pendingProjectRename || savedProject.map { ProjectReconciliation.hasChanges(comparedSnapshot(), since: $0) } ?? true
     }
 
     private func monitorProjectFile() {
@@ -4604,7 +4610,9 @@ final class AppState {
         // Saves already on their way started from the former file.
         autosaveSequence += 1
         projectFileOrigin = file.fileOrigin
-        let takesGivenName = (fileNameIsNew || givenProjectName != nil) && project.projectName == file.projectName
+        // A name given here still goes to the file, even its saved one.
+        let isRenamed = pendingProjectRename && project.projectName == projectName
+        let takesGivenName = !isRenamed && (fileNameIsNew || givenProjectName != nil) && project.projectName == file.projectName
         fileNameIsNew = false
         givenProjectName = takesGivenName ? givenName : nil
         let name = givenProjectName ?? project.projectName
@@ -4613,8 +4621,8 @@ final class AppState {
             projectID = id
             if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }
         }
+        pendingProjectRename = isRenamed
         if merge.loadsContents {
-            pendingProjectRename = false
             // Agents know the former contents.
             onProjectAgentInvalidated?()
             codex.endConversation()
@@ -4691,14 +4699,14 @@ final class AppState {
         saved.taskAudits = saved.taskAudits?.map { $0.status == "running" ? tasks[$0.id] ?? $0 : $0 }
         savedProject = saved
         saveConflict = nil; presentedSaveConflict = nil
-        saveStatus = nil; hasUnsavedChanges = merge.needsSave || (givenProjectName != nil && !displaying)
+        saveStatus = nil; hasUnsavedChanges = merge.needsSave || isRenamed || (givenProjectName != nil && !displaying)
         holdsDerivedSaves = true
         isLoadingNewerFile = false
         if merge.loadsContents {
             newerVersionsLoaded += 1
             notice = "Updated with changes made elsewhere"
         }
-        if merge.needsSave, displaying { autosave() }
+        if merge.needsSave || isRenamed, displaying { autosave() }
         guard reloads else { return }
         needsStoredRevision = true
         guard displaying else { return }

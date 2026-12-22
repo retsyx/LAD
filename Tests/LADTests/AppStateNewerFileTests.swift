@@ -829,18 +829,105 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
     }
 
-    func testRenamingTheFileAgainLeavesAnExternalAgentsTaskRunning() async throws {
+    func testAnExternalAgentsWorkGoesInAfterTheFileIsRenamedAgain() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
         let renamed = try await fixture.rename(to: "My bracket")
         let id = UUID()
         try state.beginExternalAgentAudit(id: id, client: ProjectExternalAgentIdentity(clientID: UUID().uuidString, name: "Agent"), request: "One")
+        let snapshot = state.agentSnapshot()
         try FileManager.default.moveItem(at: renamed, to: fixture.directory.appendingPathComponent("Second name.lad"))
         try await fixture.waitUntil("the second name shows") { state.projectName == "Second name" && state.projectURL?.lastPathComponent == "Second name.lad" }
         XCTAssertTrue(state.projectActivity.isRunningExternal(id: id))
-        state.finishExternalAgentAudit(id: id, status: "completed")
+        let candidate = ProjectAgentCandidate(model: try XCTUnwrap(state.current), preview: try XCTUnwrap(state.mesh), colorChanges: [])
+        XCTAssertNoThrow(try state.commitExternalAgent(candidate, taskID: id, artifactID: "current", expectedStateToken: snapshot.stateToken,
+                                                       key: "key", snapshot: snapshot), "The agent never sees the name")
         try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
         XCTAssertEqual(try fixture.designs(), ["Second name.lad"])
+    }
+
+    /// The other Mac changes something else before the rename here is saved.
+    func testNamingADesignBackHereCountsWhateverChangesElsewhere() async throws {
+        for (changesContents, closes) in [(false, false), (true, false), (false, true)] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            try state.renameProject(to: "Bracket")
+            try await fixture.waitUntil("the name is saved") { !state.hasUnsavedChanges }
+            let given = fixture.directory.appendingPathComponent("My bracket.lad")
+            try FileManager.default.moveItem(at: fixture.directory.appendingPathComponent("Bracket.lad"), to: given)
+            try await fixture.waitUntil("the file's name shows") { state.checkForNewerFile(); return state.projectName == "My bracket" }
+            try fixture.changeElsewhere(at: given) {
+                $0.showGrid = false
+                if changesContents { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+            }
+            try state.renameProject(to: "Bracket")
+            if closes { try await state.flushForReplacement() }
+            try await fixture.waitUntil("both changes are saved") { !state.hasUnsavedChanges && !state.showGrid }
+            XCTAssertNil(state.saveConflict)
+            XCTAssertEqual(state.projectDisplayName, "Bracket")
+            XCTAssertEqual(try fixture.designs(), ["Bracket.lad"])
+            let file = try ProjectStore.read(from: fixture.directory.appendingPathComponent("Bracket.lad"), caching: false)
+            XCTAssertEqual(file.projectName, "Bracket")
+            XCTAssertEqual(file.messages.count, changesContents ? 2 : 1)
+        }
+    }
+
+    func testAFileNamedAsDesignsCannotBeStillNamesTheDesign() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        // Finder shows the colon as a slash.
+        try FileManager.default.moveItem(at: fixture.url, to: fixture.directory.appendingPathComponent("Front:rear.lad"))
+        try await fixture.waitUntil("the name shows") { state.projectName == "Front rear" }
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["Front rear.lad"])
+        XCTAssertEqual(state.projectDisplayName, "Front rear")
+    }
+
+    func testACopyUnderTheFormerNameIsNeitherLoadedNorReplaced() async throws {
+        for choice in [ProjectSaveConflictPrompt.Choice.useNewer, .overwrite, .keepBoth] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            let copy = fixture.directory.appendingPathComponent("Copy.lad")
+            try FileManager.default.copyItem(at: fixture.url, to: copy)
+            try fixture.changeElsewhere(at: copy) { $0.messages.append(ChatMessage(role: "user", content: "In the copy")) }
+            try fixture.changeBothSides()
+            state.checkForNewerFile()
+            try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+            let aside = fixture.directory.appendingPathComponent("Aside.lad")
+            try FileManager.default.moveItem(at: fixture.url, to: aside)
+            try FileManager.default.moveItem(at: copy, to: fixture.url)
+            let bytes = try fixture.bytes()
+            try await state.resolveSaveConflict(choice)
+            try await fixture.waitUntil("the choice is saved") { !state.hasUnsavedChanges && state.saveConflict == nil }
+            XCTAssertEqual(try fixture.bytes(), bytes, "The copy stays as it is")
+            XCTAssertEqual(state.projectURL?.lastPathComponent, "Aside.lad")
+            let last = if case .overwrite = choice { "Asked here" } else { "Asked elsewhere" }
+            XCTAssertEqual(state.messages.last?.content, last)
+            XCTAssertEqual(try ProjectStore.read(from: aside, caching: false).messages.last?.content, last)
+        }
+    }
+
+    /// Moved without telling anyone, so nothing reports where the file went.
+    func testACopyPutUnderTheFormerNameAtOnceIsNotTakenForTheDesign() async throws {
+        for pause in [0, 200] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            let copy = fixture.directory.appendingPathComponent("Copy.lad"), aside = fixture.directory.appendingPathComponent("Aside.lad")
+            try FileManager.default.copyItem(at: fixture.url, to: copy)
+            try fixture.changeElsewhere(at: copy) { $0.messages.append(ChatMessage(role: "user", content: "In the copy")) }
+            let bytes = try ProjectStore.readArchive(from: copy)
+            try FileManager.default.moveItem(at: fixture.url, to: aside)
+            try await Task.sleep(for: .milliseconds(pause))
+            try FileManager.default.moveItem(at: copy, to: fixture.url)
+            try await fixture.waitUntil("the window follows its file") { state.checkForNewerFile(); return state.projectURL?.lastPathComponent == "Aside.lad" }
+            state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+            state.showGrid.toggle()
+            try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
+            XCTAssertEqual(try fixture.bytes(), bytes, "The copy stays as it is")
+            XCTAssertEqual(try ProjectStore.read(from: aside, caching: false).messages.map(\.content), ["Make a bracket", "Asked here"])
+        }
     }
 
     func testTypingAfterARenameGoesOnUnderTheNewName() async throws {

@@ -281,7 +281,12 @@ actor ProjectAutosaveStore {
     func givenName(of project: LADProject, at url: URL) -> String? {
         let name = project.projectName ?? Self.filenameStem(project.revisions.last?.model.title ?? "Untitled design")
         guard Self.matchingStem(url, stem: name) == nil, isManaged(url, directory: managedDirectory) else { return nil }
-        return try? ProjectNaming.userName(url.deletingPathExtension().lastPathComponent)
+        return try? Self.projectName(ofFileNamed: url.deletingPathExtension().lastPathComponent)
+    }
+
+    /// A file can have a name designs can't.
+    private nonisolated static func projectName(ofFileNamed name: String) throws -> String {
+        try (try? ProjectNaming.userName(name)) ?? ProjectNaming.userName(filenameStem(name))
     }
 
     private nonisolated static func downloadingStatus(_ url: URL) -> URLUbiquitousItemDownloadingStatus? {
@@ -291,26 +296,29 @@ actor ProjectAutosaveStore {
     /// The design's file, also when it was renamed in its folder: the same
     /// package, or the one at `moved`, where the system saw it go. A file that
     /// only holds the same design, such as a copy the user made, is never
-    /// taken for it, but this one may be unreadable for now.
+    /// taken for it while the design's own is there, even under its former
+    /// name. This one may be unreadable for now.
     func locateFile(projectID: UUID, at url: URL, movedTo moved: URL? = nil, savedSequence: Int) -> URL? {
         let url = URL(fileURLWithPath: url.path, isDirectory: false)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let inode = Self.packageInode(url), isThere = inode != nil || FileManager.default.fileExists(atPath: url.path)
         let folder = url.deletingLastPathComponent()
         func holdsAnotherDesign(_ url: URL) -> Bool {
             guard let found = try? ProjectStore.projectID(at: url) else { return false }
             return found != projectID
         }
-        if let moved, isManaged(moved, directory: folder), FileManager.default.fileExists(atPath: moved.path), !holdsAnotherDesign(moved) {
+        if !isThere, let moved, isManaged(moved, directory: folder), FileManager.default.fileExists(atPath: moved.path), !holdsAnotherDesign(moved) {
             return ProjectFileOrigin.documentURL(moved)
         }
+        let former = isThere ? url : nil
         // The last look can also have been at another file of the design that
         // the window showed before, or at one a save has just renamed.
-        guard let known = observations.withLock({ $0.files[projectID] }), known.fingerprint.inode != 0,
-              ProjectFileOrigin.canonicalURL(known.url) == ProjectFileOrigin.canonicalURL(url) ||
-                saved[projectID].map({ $0.sequence > savedSequence && $0.url == known.url }) == true else { return nil }
+        guard let known = observations.withLock({ $0.files[projectID] }), known.fingerprint.inode != 0, known.fingerprint.inode != inode,
+              // Only the folder's path resolves while the file is gone.
+              (known.url.lastPathComponent == url.lastPathComponent && isManaged(known.url, directory: folder)) ||
+                saved[projectID].map({ $0.sequence > savedSequence && $0.url == known.url }) == true else { return former }
         let designs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         guard let renamed = designs.first(where: { Self.isProjectFile($0) && Self.packageInode($0) == known.fingerprint.inode }),
-              !holdsAnotherDesign(renamed) else { return nil }
+              !holdsAnotherDesign(renamed) else { return former }
         let place = ProjectFileOrigin.documentURL(renamed)
         observe(place, fingerprint: known.fingerprint, projectID: projectID)
         return place
@@ -342,9 +350,7 @@ actor ProjectAutosaveStore {
         }
         var copy = project
         copy.projectID = identity
-        let name = destination!.deletingPathExtension().lastPathComponent
-        // A file outside the default folder can have a name designs can't.
-        copy.projectName = try (try? ProjectNaming.userName(name)) ?? ProjectNaming.userName(Self.filenameStem(name))
+        copy.projectName = try Self.projectName(ofFileNamed: destination!.deletingPathExtension().lastPathComponent)
         copy.fileOrigin = nil
         return (destination!, try writeCopy(copy, to: destination!, preserving: url))
     }
