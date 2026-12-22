@@ -226,9 +226,10 @@ struct ProjectQueuedRequest: Codable, Sendable, Identifiable, Equatable {
     var attachments: [SourceAttachment]? = nil
     /// Capture the choice at enqueue time without changing later composer choices.
     var codexSettings: CodexProjectSettings? = nil
-    /// Exact user-reference paths already snapshotted, including aliases that
-    /// may disappear or be retargeted before this request is dispatched.
-    var capturedSourcePaths: [String]? = nil
+    /// The path of the attachment holding each file the text names, by the
+    /// reference as written. The file may disappear, an alias may be retargeted
+    /// and another account's home folder differs before the request is sent.
+    var capturedSources: [String: String]? = nil
     /// Retained while queued, edited or sent as same-turn information.
     var requestView: ProjectRequestView? = nil
     /// The version displayed at submission, not the one current at dispatch.

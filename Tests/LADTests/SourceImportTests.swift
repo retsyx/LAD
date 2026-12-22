@@ -12,11 +12,13 @@ final class SourceImportTests: XCTestCase {
     }
 
     func testExtractsFileURLsTildeAndDeduplicatesWithoutReading() {
-        let prompt = "Import file:///tmp/My%20Part.fs and /tmp/My Part.fs; also ~/Designs/case.fs."
-        let urls = SourceImport.referencedURLs(in: prompt)
-        XCTAssertEqual(urls.map(\.path), ["/tmp/My Part.fs", FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Designs/case.fs").path])
-        XCTAssertTrue(SourceImport.referencedURLs(in: "https://example.com/design.fs onshape/std/common.fs /tmp/design.fsx").isEmpty)
-        XCTAssertTrue(SourceImport.referencedURLs(in: "https://example.com/-/part.fs").isEmpty)
+        let prompt = "Import file:///tmp/My%20Part.fs and /tmp/My Part.fs; also ~/Designs/case.fs. Keep /tmp/My Part.fs's holes."
+        let references = SourceImport.references(in: prompt)
+        XCTAssertEqual(references.map(\.text), ["file:///tmp/My%20Part.fs", "/tmp/My Part.fs", "~/Designs/case.fs"])
+        XCTAssertEqual(references.map(\.url.path), ["/tmp/My Part.fs", "/tmp/My Part.fs",
+                                                    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Designs/case.fs").path])
+        XCTAssertTrue(SourceImport.references(in: "https://example.com/design.fs onshape/std/common.fs /tmp/design.fsx").isEmpty)
+        XCTAssertTrue(SourceImport.references(in: "https://example.com/-/part.fs").isEmpty)
     }
 
     func testLoadsExactUTF8TextAndStableHashAndCodableSnapshot() throws {
@@ -83,7 +85,7 @@ final class SourceImportTests: XCTestCase {
         let board = directory.appendingPathComponent("Main board.kicad_pcb")
         let contents = "(kicad_pcb\n  (version 20241229)\n; " + String(repeating: "x", count: 948_780) + "\n)\n"
         try Data(contents.utf8).write(to: board)
-        let urls = SourceImport.referencedURLs(in: "Use \"\(board.path)\".")
+        let urls = SourceImport.references(in: "Use \"\(board.path)\".").map(\.url)
         XCTAssertEqual(urls, [board])
         let attachment = try XCTUnwrap(SourceImport.load(urls: urls).first)
         XCTAssertEqual(attachment.fileExtension, "kicad_pcb")

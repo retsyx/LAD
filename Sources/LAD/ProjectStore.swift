@@ -87,14 +87,6 @@ enum ProjectStore {
                         throw invalid("A queued request's view belongs to another version.")
                     }
                 }
-                if let captured = request.capturedSourcePaths {
-                    let referenced = Set(SourceImport.referencedURLs(in: request.content).map { $0.standardizedFileURL.path })
-                    guard captured.count <= 10_000, Set(captured).count == captured.count,
-                          captured.isEmpty || request.attachments?.isEmpty == false,
-                          captured.allSatisfy({ $0.utf8.count <= 16_384 && referenced.contains($0) }) else {
-                        throw invalid("A queued request contains invalid captured source references.")
-                    }
-                }
             }
         }
         if let colors = project.recentPartColors {

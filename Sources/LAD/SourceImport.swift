@@ -21,6 +21,30 @@ struct SourceAttachment: Codable, Sendable, Identifiable, Equatable {
     var byteCount: Int { imageData?.count ?? content.utf8.count }
 }
 
+/// A local source file named in a prompt.
+struct SourceReference: Sendable {
+    /// As written, which every account and Mac reads alike.
+    var text: String
+    /// The file it names on this Mac now.
+    var url: URL
+
+    /// The path its attachment has once read.
+    var filePath: String { url.standardizedFileURL.resolvingSymlinksInPath().path }
+}
+
+extension ProjectQueuedRequest {
+    /// The path of the attachment holding the file a reference names. The one
+    /// recorded when the file was read counts even where the reference names
+    /// another file now, or none.
+    func capturedPath(of reference: SourceReference) -> String? {
+        guard ["", "localhost"].contains(reference.url.host?.lowercased() ?? "") else { return nil }
+        let paths = (attachments ?? []).map(\.path)
+        if let path = capturedSources?[reference.text], paths.contains(path) { return path }
+        let file = reference.filePath
+        return paths.first { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path == file }
+    }
+}
+
 enum SourceImport {
     static let maximumFileBytes = 1_048_576
     static let maximumTotalBytes = 2_097_152
@@ -160,10 +184,11 @@ enum SourceImport {
         ] as CFDictionary)
     }
 
-    /// Extract only explicitly named local source paths. The path ends at its
-    /// source extension, which also permits unquoted paths containing spaces.
-    /// No directory enumeration, nested import resolution or shell is involved.
-    static func referencedURLs(in prompt: String) -> [URL] {
+    /// Extract only explicitly named local source paths, each spelling once.
+    /// The path ends at its source extension, which also permits unquoted paths
+    /// containing spaces. No directory enumeration, nested import resolution or
+    /// shell is involved.
+    static func references(in prompt: String) -> [SourceReference] {
         let source = prompt as NSString
         let range = NSRange(location: 0, length: source.length)
         let remotePattern = #"\b(?!file://)[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>“”‘’]+"#
@@ -171,11 +196,12 @@ enum SourceImport {
             .matches(in: prompt, range: range).map(\.range) ?? []
         let pattern = #"(?<![\p{L}\p{N}_/])(?:file://|~/|/)[^\r\n\"'`<>“”‘’]*?\.(?:kicad_pcb|scad|json|txt|py|fs)(?=$|[\s\"'`.,;:!?)\]}>“”‘’])"#
         guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
-        var result: [URL] = []
+        var result: [SourceReference] = []
         var seen = Set<String>()
         for match in expression.matches(in: prompt, range: range) {
             guard !remoteRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
             let candidate = source.substring(with: match.range)
+            guard seen.insert(candidate).inserted else { continue }
             let url: URL
             if candidate.lowercased().hasPrefix("file://") {
                 // URLComponents handles percent-encoded spaces as well as
@@ -186,8 +212,7 @@ enum SourceImport {
                 let path = (candidate as NSString).expandingTildeInPath
                 url = URL(fileURLWithPath: path).standardizedFileURL
             }
-            guard seen.insert(url.absoluteString).inserted else { continue }
-            result.append(url)
+            result.append(SourceReference(text: candidate, url: url))
         }
         return result
     }

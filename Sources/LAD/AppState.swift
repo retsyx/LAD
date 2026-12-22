@@ -382,7 +382,6 @@ final class AppState {
     }
     private var queuedRequestComposerDraft: QueuedRequestComposerDraft?
     private var queuedEditorInitialAttachments: [SourceAttachment] = []
-    private var queuedEditorReferenceTargets: [String: String] = [:]
     private var queuedAttachmentTask: Task<Void, Never>?
     private var queuedAttachmentToken = UUID()
     private var promptAttachmentReads: [PromptAttachmentInput] = []
@@ -1150,9 +1149,6 @@ final class AppState {
         cancelQueuedAttachmentRead()
         editingQueuedRequestID = id
         queuedEditorInitialAttachments = request.attachments ?? []
-        queuedEditorReferenceTargets = Dictionary(SourceImport.referencedURLs(in: request.content).map {
-            ($0.standardizedFileURL.path, $0.standardizedFileURL.resolvingSymlinksInPath().path)
-        }, uniquingKeysWith: { first, _ in first })
         prompt = request.content
         pendingAttachments = queuedEditorInitialAttachments
         codexSettings = normalizedCodexSettings(request.codexSettings ?? queuedRequestComposerDraft!.codexSettings)
@@ -1169,34 +1165,21 @@ final class AppState {
         guard canCommitQueuedRequest else { return false }
         normalizeCodexSelection()
         let latest = queuedRequests[index]
-        let references = SourceImport.referencedURLs(in: prompt)
-        let referencePaths = Set(references.map { $0.standardizedFileURL.path })
-        let originalPaths = Set(SourceImport.referencedURLs(in: latest.content).map { $0.standardizedFileURL.path })
         let initialAttachmentPaths = Set(queuedEditorInitialAttachments.map(\.path))
-        let referencedTargets = Set(references.map { reference in
-            queuedEditorReferenceTargets[reference.standardizedFileURL.path] ?? reference.resolvingSymlinksInPath().path
-        })
+        let referencedPaths = Set(SourceImport.references(in: prompt).compactMap(latest.capturedPath))
         // Source capture can finish after editing begins. Retain those exact
         // snapshots for unchanged references instead of rereading their files.
         let lateAttachments = (latest.attachments ?? []).filter {
-            !initialAttachmentPaths.contains($0.path) &&
-                (referencePaths == originalPaths || referencedTargets.contains($0.path))
+            !initialAttachmentPaths.contains($0.path) && referencedPaths.contains($0.path)
         }
         let attachments: [SourceAttachment]
         do { attachments = try Self.mergedSources(lateAttachments, pendingAttachments) }
         catch { self.error = error.localizedDescription; return false }
-        let attachmentPaths = Set(attachments.map(\.path))
-        let allOriginalAttachmentsRetained = (latest.attachments ?? []).allSatisfy { attachmentPaths.contains($0.path) }
-        let verified = (latest.capturedSourcePaths ?? []).filter { path in
-            guard referencePaths.contains(path) else { return false }
-            return allOriginalAttachmentsRetained || attachmentPaths.contains(queuedEditorReferenceTargets[path] ?? path)
-        }
         var settings = codexSettings
         settings.reasoningEffort = reasoningEffort.rawValue
         queuedRequests[index].content = prompt
         queuedRequests[index].attachments = attachments.isEmpty ? nil : attachments
         queuedRequests[index].codexSettings = settings
-        queuedRequests[index].capturedSourcePaths = verified.isEmpty ? nil : verified
         prepareQueuedSources(for: id)
         restoreQueuedRequestComposerDraft()
         refreshSteeringAvailability()
@@ -1219,7 +1202,6 @@ final class AppState {
         queuedRequestComposerDraft = nil
         editingQueuedRequestID = nil
         queuedEditorInitialAttachments = []
-        queuedEditorReferenceTargets = [:]
         if let draft {
             prompt = draft.prompt
             pendingAttachments = draft.attachments
@@ -1326,16 +1308,10 @@ final class AppState {
         queueSourceTasks.removeValue(forKey: id)?.cancel()
         queueSourceTokens.removeValue(forKey: id)
         preparingQueuedRequestIDs.remove(id)
-        guard let request = queuedRequests.first(where: { $0.id == id }) else { return }
-        let captured = request.attachments ?? []
-        let references = SourceImport.referencedURLs(in: request.content)
-        let urls = unpreparedSourceURLs(for: request)
-        let missingPaths = Set(urls.map { $0.standardizedFileURL.path })
-        let verified = Self.uniqueReferencePaths(references.filter { !missingPaths.contains($0.standardizedFileURL.path) })
-        if let index = queuedRequests.firstIndex(where: { $0.id == id }) {
-            queuedRequests[index].capturedSourcePaths = verified.isEmpty ? nil : verified
-        }
-        guard !urls.isEmpty else {
+        guard let index = queuedRequests.firstIndex(where: { $0.id == id }) else { return }
+        let captured = queuedRequests[index].attachments ?? []
+        let missing = Self.recordCapturedSources(of: &queuedRequests[index])
+        guard !missing.isEmpty else {
             queuedRequestErrors.removeValue(forKey: id)
             return
         }
@@ -1344,11 +1320,14 @@ final class AppState {
         preparingQueuedRequestIDs.insert(id)
         queueSourceTasks[id] = Task { [weak self] in
             do {
-                let read = try await Task.detached(priority: .userInitiated) { try SourceImport.load(urls: urls) }.value
+                let (read, files) = try await Task.detached(priority: .userInitiated) {
+                    let files = Dictionary(uniqueKeysWithValues: missing.map { ($0.text, $0.filePath) })
+                    return (try SourceImport.load(urls: missing.map(\.url)), files)
+                }.value
                 guard let self, self.projectSessionID == session, self.queueSourceTokens[id] == token,
                       let index = self.queuedRequests.firstIndex(where: { $0.id == id }) else { return }
                 self.queuedRequests[index].attachments = try Self.mergedSources(captured, read)
-                self.queuedRequests[index].capturedSourcePaths = Self.uniqueReferencePaths(references)
+                self.queuedRequests[index].capturedSources = files.merging(self.queuedRequests[index].capturedSources ?? [:]) { $1 }
                 self.finishQueuedSourcePreparation(id: id)
                 self.queuedRequestErrors.removeValue(forKey: id)
                 self.autosave()
@@ -1376,7 +1355,7 @@ final class AppState {
         guard queueCanAdvance, !queuePaused, !isWorking, isSendingQueuedRequestID == nil,
               editingQueuedRequestID == nil, let first = queuedRequests.first,
               !preparingQueuedRequestIDs.contains(first.id), !awaitsNewerFile, fileChecked || !mustCheckFile() else { return }
-        if !unpreparedSourceURLs(for: first).isEmpty { prepareQueuedSources(for: first.id); return }
+        if !unpreparedSources(for: first).isEmpty { prepareQueuedSources(for: first.id); return }
         queuedRequests.removeFirst()
         queuedRequestErrors.removeValue(forKey: first.id)
         // startRequest saves the queue removal together with the sent user
@@ -1385,23 +1364,19 @@ final class AppState {
         startRequest(first)
     }
 
-    private func unpreparedSourceURLs(for request: ProjectQueuedRequest) -> [URL] {
-        let verifiedReferences = Set(request.capturedSourcePaths ?? [])
-        let capturedFiles = Set((request.attachments ?? []).map {
-            URL(fileURLWithPath: $0.path).standardizedFileURL.resolvingSymlinksInPath().path
-        })
-        return SourceImport.referencedURLs(in: request.content).filter { url in
-            guard url.host == nil || url.host == "" || url.host?.lowercased() == "localhost" else { return true }
-            // Exact original references remain authoritative even if a file
-            // alias was removed or now points at different source bytes.
-            if verifiedReferences.contains(url.standardizedFileURL.path) { return false }
-            return !capturedFiles.contains(url.standardizedFileURL.resolvingSymlinksInPath().path)
-        }
+    private func unpreparedSources(for request: ProjectQueuedRequest) -> [SourceReference] {
+        SourceImport.references(in: request.content).filter { request.capturedPath(of: $0) == nil }
     }
 
-    private static func uniqueReferencePaths(_ urls: [URL]) -> [String] {
-        var seen = Set<String>()
-        return urls.map { $0.standardizedFileURL.path }.filter { seen.insert($0).inserted }
+    /// Records which attachment holds each file the request names, while this
+    /// Mac can still tell, and returns the references whose files are unread.
+    private static func recordCapturedSources(of request: inout ProjectQueuedRequest) -> [SourceReference] {
+        var captured = [String: String](), missing = [SourceReference]()
+        for reference in SourceImport.references(in: request.content) {
+            if let path = request.capturedPath(of: reference) { captured[reference.text] = path } else { missing.append(reference) }
+        }
+        request.capturedSources = captured.isEmpty ? nil : captured
+        return missing
     }
 
     private func scheduleDebouncedAutosave() {
@@ -1446,7 +1421,6 @@ final class AppState {
         cancelQueuedAttachmentRead()
         queuedRequestComposerDraft = nil
         queuedEditorInitialAttachments = []
-        queuedEditorReferenceTargets = [:]
         isReadingDraftAttachments = false
         queuedRequestErrors = [:]; queuePauseReason = nil
         queueCanAdvance = false
@@ -1525,7 +1499,7 @@ final class AppState {
                 runningCodexSelection = modelStatus
                 // Snapshot only explicit source-file references. The agent
                 // chooses whether to inspect directories or invoke a converter.
-                let sourceURLs = unpreparedSourceURLs(for: request)
+                let sourceURLs = unpreparedSources(for: request).map(\.url)
                 let read = try await Task.detached(priority: .userInitiated) { try SourceImport.load(urls: sourceURLs) }.value
                 guard operationID == token else { return }
                 try Task.checkCancellation()

@@ -312,7 +312,7 @@ final class AppStateRequestQueueTests: XCTestCase {
             await state.prepareToQuit()
             let file = try XCTUnwrap(state.projectURL)
             let saved = try ProjectStore.read(from: file)
-            XCTAssertEqual(saved.queuedRequests?.first?.capturedSourcePaths, [alias.standardizedFileURL.path])
+            XCTAssertEqual(saved.queuedRequests?.first?.capturedSources, [alias.path: source.resolvingSymlinksInPath().path])
             let restored = fixture.state()
             restored.loadProject(saved, from: file)
             restored.resumeQueue()
@@ -322,6 +322,77 @@ final class AppStateRequestQueueTests: XCTestCase {
             XCTAssertEqual(restored.messages.first(where: { $0.role == "user" })?.attachments?.first?.content, original)
             await restored.prepareToQuit()
         }
+    }
+
+    /// How a path reads can change once its file is gone: macOS drops a leading
+    /// `/private` only from the paths of existing files.
+    @MainActor
+    func testCapturedReferenceIsRecognizedAfterItsTemporaryFileIsRemoved() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let source = fixture.directory.appendingPathComponent("bracket.py")
+        let path = source.resolvingSymlinksInPath().path
+        let written = path.hasPrefix("/private/") ? path : "/private" + path
+        try Data("width = 23\n".utf8).write(to: source)
+        let state = fixture.state()
+        state.isWorking = true
+        state.prompt = "Widen \"\(written)\""
+        state.submit()
+        try await waitForSources(state)
+        try FileManager.default.removeItem(at: source)
+        await state.prepareToQuit()
+        XCTAssertNil(state.error)
+
+        let file = try XCTUnwrap(state.projectURL)
+        ProjectPackage.discardSession(at: file)
+        let restored = fixture.state()
+        restored.loadProject(try ProjectStore.read(from: file), from: file)
+        restored.resumeQueue()
+        try await waitForWork(restored)
+        XCTAssertEqual(restored.error, CodexExecutable.setupMessage, "The captured file must not be read again.")
+        XCTAssertEqual(restored.messages.first { $0.role == "user" }?.attachments?.first?.content, "width = 23\n")
+        await restored.prepareToQuit()
+    }
+
+    /// `~` names another folder on another account, where the file is missing
+    /// or a different one.
+    @MainActor
+    func testReferenceCapturedOnAnotherAccountIsSentAndEditedWithItsCapturedFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let name = "LAD-missing-\(UUID().uuidString)/bracket.py", other = "/Users/another-account/\(name)"
+        let source = SourceAttachment(name: "bracket.py", path: other, content: "width = 23\n",
+                                      sha256: SHA256.hexDigest(Data("width = 23\n".utf8)))
+        let requests = ["Widen ~/\(name)", "Compare ~/\(name) with ~/\(name)"].map {
+            ProjectQueuedRequest(content: $0, attachments: [source], capturedSources: ["~/\(name)": other])
+        }
+        let file = fixture.directory.appendingPathComponent("Shared.lad", isDirectory: true)
+        try ProjectStore.write(LADProject(messages: [], revisions: [], projectID: UUID(), queuedRequests: requests, queuePaused: true), to: file)
+        ProjectPackage.discardSession(at: file)
+        let state = fixture.state()
+        state.loadProject(try ProjectStore.read(from: file), from: file)
+        XCTAssertEqual(state.queuedRequests, requests)
+
+        state.beginEditingQueuedRequest(id: requests[0].id)
+        state.prompt = "Widen ~/\(name) by 4 mm"
+        XCTAssertTrue(state.commitEditingQueuedRequest())
+        XCTAssertTrue(state.preparingQueuedRequestIDs.isEmpty, "An edit that keeps the reference must not read the file again.")
+        XCTAssertEqual(state.queuedRequests[0].attachments, [source])
+
+        state.resumeQueue()
+        try await waitForWork(state)
+        XCTAssertEqual(state.error, CodexExecutable.setupMessage)
+        XCTAssertEqual(state.messages.first { $0.role == "user" }?.content, "Widen ~/\(name) by 4 mm")
+        XCTAssertEqual(state.messages.first { $0.role == "user" }?.attachments, [source])
+
+        // Without its captured file, a reference is read from this Mac again.
+        state.beginEditingQueuedRequest(id: requests[1].id)
+        state.pendingAttachments = []
+        XCTAssertTrue(state.commitEditingQueuedRequest())
+        try await waitForSources(state)
+        XCTAssertNil(state.queuedRequests.first?.capturedSources)
+        XCTAssertTrue(state.queuedRequestErrors[requests[1].id]?.contains("LAD-missing") == true)
+        await state.prepareToQuit()
     }
 
     @MainActor

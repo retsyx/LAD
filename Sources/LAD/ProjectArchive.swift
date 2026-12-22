@@ -221,7 +221,7 @@ enum ProjectArchive {
         var date: Date
         var attachments: [ArchivedAttachment]?
         var codexSettings: CodexProjectSettings?
-        var capturedSourcePaths: [String]?
+        var capturedSources: [String: String]?
         var requestView: ProjectRequestView?
         var originRevisionID: UUID?
 
@@ -232,7 +232,7 @@ enum ProjectArchive {
             if let old, old.request.attachments == request.attachments { attachments = old.record.attachments }
             else { attachments = try request.attachments?.map { try ArchivedAttachment($0, writer: &writer) } }
             codexSettings = request.codexSettings
-            capturedSourcePaths = request.capturedSourcePaths
+            capturedSources = request.capturedSources
             requestView = request.requestView
             originRevisionID = request.originRevisionID
         }
@@ -242,7 +242,7 @@ enum ProjectArchive {
         func restored(reader: inout AssetReader) throws -> ProjectQueuedRequest {
             ProjectQueuedRequest(id: id, content: content, date: date,
                 attachments: try attachments?.map { try $0.restored(reader: &reader) }, codexSettings: codexSettings,
-                capturedSourcePaths: capturedSourcePaths, requestView: requestView, originRevisionID: originRevisionID)
+                capturedSources: capturedSources, requestView: requestView, originRevisionID: originRevisionID)
         }
     }
 
