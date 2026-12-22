@@ -152,6 +152,41 @@ final class AppStateSaveConflictTests: XCTestCase {
     }
 
     @MainActor
+    func testOverwriteThatCannotRenameTheFileSettlesTheConflict() async throws {
+        guard getuid() != 0 else { throw XCTSkip("Filesystem permission failures need an unprivileged test process.") }
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.newProjectWithSubmittedRequest()
+        await state.prepareToQuit()
+        let url = try XCTUnwrap(state.projectURL)
+        var remote = try ProjectStore.read(from: url)
+        remote.messages.append(ChatMessage(role: "user", content: "Remote edit"))
+        try ProjectStore.write(remote, to: url)
+        state.messages.append(ChatMessage(role: "user", content: "Local edit"))
+        try state.renameProject(to: "Renamed")
+        await state.prepareToQuit()
+        XCTAssertNotNil(state.saveConflict)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: fixture.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.directory.path) }
+        do {
+            try await state.resolveSaveConflict(.overwrite)
+            XCTFail("The folder can't change")
+        } catch is ProjectRenameFailure {}
+        XCTAssertEqual(try ProjectStore.read(from: url).messages, state.messages, "The file has this window's version")
+        XCTAssertNil(state.saveConflict, "Nothing is left to choose")
+        XCTAssertTrue(state.hasUnsavedChanges)
+        XCTAssertEqual(state.saveStatus?.hasPrefix("Not saved: The design’s file could not be renamed."), true, state.saveStatus ?? "")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.directory.path)
+        await state.prepareToQuit()
+        XCTAssertNil(state.saveConflict)
+        XCTAssertFalse(state.hasUnsavedChanges, state.saveStatus ?? "")
+        XCTAssertEqual(state.projectURL?.lastPathComponent, "Renamed.lad")
+    }
+
+    @MainActor
     private struct Fixture {
         let directory: URL
         let state: AppState

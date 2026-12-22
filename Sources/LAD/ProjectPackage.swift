@@ -380,11 +380,7 @@ enum ProjectPackage {
     static func rename(_ source: URL, to destination: URL) throws {
         let lease = acquirePackage(source); defer { releasePackage(lease) }
         let sourceKey = sessionKey(source)
-        // RENAME_EXCL changes filename case on APFS and makes the move itself
-        // refuse a newly appeared file.
-        guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: destination.path])
-        }
+        try ExclusiveRename.move(source, to: destination)
         let destinationKey = sessionKey(destination)
         cacheLock.lock()
         let moved = sessions.removeValue(forKey: sourceKey)

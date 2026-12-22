@@ -48,6 +48,12 @@ struct ProjectFileMissing: LocalizedError, Sendable {
     }
 }
 
+/// The design is saved, but under its former filename.
+struct ProjectRenameFailure: LocalizedError {
+    var reason: any Error
+    var errorDescription: String? { "The design’s file could not be renamed. \(reason.localizedDescription)" }
+}
+
 /// Asks what to do when a design's file and its window both have changes the
 /// other lacks.
 @MainActor

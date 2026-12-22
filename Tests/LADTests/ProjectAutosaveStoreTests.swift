@@ -491,6 +491,74 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: retained.appendingPathComponent("Case.lad")).projectID, id)
     }
 
+    func testDesignsAreRenamedOnDrivesWithoutExclusiveRename() async throws {
+        for format in [TestVolume.exFAT, TestVolume.fat32] {
+            let root = try TestVolume.mount(format, in: self).appendingPathComponent("LAD", isDirectory: true)
+            let store = ProjectAutosaveStore(rootDirectory: root), id = UUID()
+            var project = makeProject()
+            let first = try await store.write(project: project, projectID: id, title: "Untitled design", sequence: 1)
+            project.messages.append(ChatMessage(role: "assistant", content: "The design has a title now."))
+            let titled = try await store.write(project: project, projectID: id, title: "Bracket", sequence: 2, preferredURL: first)
+            XCTAssertEqual(titled.lastPathComponent, "Bracket.lad", format)
+            XCTAssertEqual(try designs(in: root), ["Bracket.lad"], format)
+            XCTAssertEqual(try ProjectStore.read(from: titled, caching: false).messages, project.messages, format)
+
+            // A new spelling of the same name is this very file.
+            project.projectName = "BRACKET"
+            let spelled = try await store.write(project: project, projectID: id, title: "BRACKET", sequence: 3,
+                                                preferredURL: titled, preferExactName: true)
+            XCTAssertEqual(try designs(in: root), ["BRACKET.lad"], format)
+
+            // Another design keeps its file, whose name this one can't have.
+            let other = root.appendingPathComponent("Housing.lad")
+            try ProjectStore.write(makeProject(), to: other)
+            let bytes = try ProjectStore.readArchive(from: other)
+            project.projectName = "Housing"
+            let numbered = try await store.write(project: project, projectID: id, title: "Housing", sequence: 4,
+                                                 preferredURL: spelled, preferExactName: true)
+            XCTAssertEqual(numbered.lastPathComponent, "Housing (2).lad", format)
+            XCTAssertEqual(try ProjectStore.readArchive(from: other), bytes, format)
+            XCTAssertThrowsError(try ProjectStore.rename(numbered, to: other), format) { XCTAssertEqual(($0 as NSError).code, Int(EEXIST)) }
+
+            project.draftPrompt = "Saved in place after the renames"
+            let saved = try await store.write(project: project, projectID: id, title: "Housing", sequence: 5, preferredURL: numbered)
+            XCTAssertEqual(saved, numbered, format)
+            XCTAssertEqual(try ProjectStore.read(from: saved, caching: false).draftPrompt, project.draftPrompt, format)
+            XCTAssertEqual(try designs(in: root), ["Housing (2).lad", "Housing.lad"], format)
+        }
+    }
+
+    func testAFileThatCouldNotBeRenamedIsStillTheDesignsOwn() async throws {
+        guard getuid() != 0 else { throw XCTSkip("Filesystem permission failures need an unprivileged test process.") }
+        let root = try folder(), store = ProjectAutosaveStore(rootDirectory: root), id = UUID()
+        addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path) }
+        var project = makeProject()
+        let first = try await store.write(project: project, projectID: id, title: "Untitled design", sequence: 1)
+        // Files inside the design can change, but not the names in its folder.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+        for sequence in 2...3 {
+            project.draftPrompt = "Saved under the former name, \(sequence)"
+            do {
+                _ = try await store.write(project: project, projectID: id, title: "Bracket", sequence: sequence, preferredURL: first)
+                XCTFail("The folder can't change")
+            } catch let failure as ProjectRenameFailure {
+                XCTAssertEqual((failure.reason as NSError).code, Int(EACCES))
+            }
+            XCTAssertEqual(try ProjectStore.read(from: first, caching: false).draftPrompt, project.draftPrompt)
+        }
+        let state = try await store.checkFile(projectID: id, origin: nil, at: first, savedSequence: 1)
+        guard case .unchanged = state else { return XCTFail("The file holds what was saved here: \(state)") }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        let renamed = try await store.write(project: project, projectID: id, title: "Bracket", sequence: 4, preferredURL: first)
+        XCTAssertEqual(renamed.lastPathComponent, "Bracket.lad")
+        XCTAssertEqual(try designs(in: root), ["Bracket.lad"])
+    }
+
+    private func designs(in folder: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix(".") }.sorted()
+    }
+
     private final class DirectoryProvider: @unchecked Sendable {
         private let lock = NSLock()
         private var value: URL

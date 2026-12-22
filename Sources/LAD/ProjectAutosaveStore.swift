@@ -105,13 +105,15 @@ actor ProjectAutosaveStore {
                 ProjectFolderIcon.apply(to: directory, identity: directoryIdentity)
             }
         }
+        func written(_ receipt: WriteReceipt) {
+            remember(receipt, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
+        }
         // An opened file outside the default folder keeps its exact filename.
         // Explicit header renaming still operates within that file's folder.
         if let source, !managesFilename, !preferExactName {
-            if let result = try writeCandidate(project: portable, projectID: projectID, source: source,
-                                               destination: source, previous: previous, resolving: conflict) {
-                remember(result, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
-                return result.url
+            if let url = try writeCandidate(project: portable, projectID: projectID, source: source,
+                                            destination: source, previous: previous, resolving: conflict, written: written) {
+                return url
             }
             throw ProjectFileMissing()
         }
@@ -120,9 +122,8 @@ actor ProjectAutosaveStore {
         // collision disappears. Ordinary autosaves retain a stable suffix.
         if preferExactName, let source {
             let destination = directory.appendingPathComponent(base).appendingPathExtension("lad")
-            if let result = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict) {
-                remember(result, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
-                return result.url
+            if let url = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict, written: written) {
+                return url
             }
         }
 
@@ -130,17 +131,15 @@ actor ProjectAutosaveStore {
         // every time another similarly titled project disappears.
         if let source, let matchingName = Self.matchingStem(source, stem: base) {
             let destination = directory.appendingPathComponent(matchingName).appendingPathExtension("lad")
-            if let result = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict) {
-                remember(result, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
-                return result.url
+            if let url = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict, written: written) {
+                return url
             }
         }
         for index in 1...10_000 {
             let name = index == 1 ? base : "\(base) (\(index))"
             let destination = directory.appendingPathComponent(name).appendingPathExtension("lad")
-            if let result = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict) {
-                remember(result, projectID: projectID, sequence: sequence, sourceOrigin: portable.fileOrigin, managesFilename: managesFilename)
-                return result.url
+            if let url = try writeCandidate(project: portable, projectID: projectID, source: source, destination: destination, previous: previous, resolving: conflict, written: written) {
+                return url
             }
         }
         throw LADError.message("Could not choose an available design filename in \(directory.path).")
@@ -440,10 +439,11 @@ actor ProjectAutosaveStore {
         return ProjectFolderIdentity(attributes: attributes)
     }
 
-    private func writeCandidate(project: LADProject, projectID: UUID, source: URL?, destination: URL, previous: SavedFile?, resolving conflict: ProjectSaveConflict?) throws -> WriteReceipt? {
+    private func writeCandidate(project: LADProject, projectID: UUID, source: URL?, destination: URL, previous: SavedFile?, resolving conflict: ProjectSaveConflict?,
+                                written: @escaping (WriteReceipt) -> Void) throws -> URL? {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
-        var outcome: Result<WriteReceipt?, Error>?
+        var outcome: Result<URL?, Error>?
         let moving = source.map { $0.standardizedFileURL.path != destination.standardizedFileURL.path } ?? false
         // Overwriting can replace a file that isn't a readable version of this design.
         let replaces = conflict != nil && source.map { (try? ProjectStore.read(from: $0).projectID) != projectID } ?? false
@@ -477,16 +477,23 @@ actor ProjectAutosaveStore {
                     }
                     let manifest = replaces ? try Self.publish(project, to: old)
                         : try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData)
-                    if moving {
-                        coordinator.item(at: old, willMoveTo: target)
-                        try ProjectStore.rename(old, to: target)
-                        coordinator.item(at: old, didMoveTo: target)
-                        return try Self.receipt(at: target, manifest: manifest)
-                    }
-                    return try Self.receipt(at: old, manifest: manifest)
+                    let saved = try Self.receipt(at: old, manifest: manifest)
+                    // Known before the file is renamed: one that keeps its
+                    // former name must not look changed by someone else.
+                    written(saved)
+                    guard moving else { return saved.url }
+                    coordinator.item(at: old, willMoveTo: target)
+                    do { try ProjectStore.rename(old, to: target) }
+                    catch { throw ProjectRenameFailure(reason: error) }
+                    coordinator.item(at: old, didMoveTo: target)
+                    let renamed = try Self.receipt(at: target, manifest: manifest)
+                    written(renamed)
+                    return renamed.url
                 }
                 let manifest = try ProjectStore.write(project, to: target, thumbnail: project.thumbnailData)
-                return try Self.receipt(at: target, manifest: manifest)
+                let saved = try Self.receipt(at: target, manifest: manifest)
+                written(saved)
+                return saved.url
             }
         }
         if moving, let source {

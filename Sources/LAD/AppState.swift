@@ -4212,6 +4212,8 @@ final class AppState {
     private func recordSaveFailure(_ failure: Error) {
         saveStatus = "Not saved: \(failure.localizedDescription)"
         if let conflict = failure as? ProjectSaveConflict { saveConflict = conflict }
+        // The file holds this window's version now.
+        else if failure is ProjectRenameFailure { saveConflict = nil }
     }
 
     /// Shared document views coalesce onto one native conflict sheet.

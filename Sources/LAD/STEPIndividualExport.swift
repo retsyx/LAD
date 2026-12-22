@@ -88,7 +88,8 @@ enum STEPIndividualExport {
         let manager = FileManager.default
         let container = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
                                         appropriateFor: destination.deletingLastPathComponent(), create: true)
-        defer { try? manager.removeItem(at: container) }
+        var keepsContainer = false
+        defer { if !keepsContainer { try? manager.removeItem(at: container) } }
         let staging = container.appendingPathComponent(destination.lastPathComponent, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         for (part, bytes) in zip(parts, data) {
@@ -97,10 +98,23 @@ enum STEPIndividualExport {
         }
         while true {
             try Task.checkCancellation()
-            if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
-            guard errno == EEXIST || errno == ENOTEMPTY else { throw posixError(at: destination) }
+            do { return try ExclusiveRename.move(staging, to: destination) }
+            catch let error as NSError where [EEXIST, ENOTEMPTY].contains(Int32(error.code)) {}
             guard replaceExisting else { throw destinationExists(destination) }
             if renamex_np(staging.path, destination.path, UInt32(RENAME_SWAP)) == 0 { return }
+            if errno == ENOTSUP {
+                // exFAT and FAT drives can't exchange two items. The old one
+                // waits in the container, and returns if the new one can't
+                // take its place.
+                let former = container.appendingPathComponent(UUID().uuidString)
+                if rename(destination.path, former.path) == 0 {
+                    do { return try ExclusiveRename.move(staging, to: destination) }
+                    catch {
+                        keepsContainer = (try? ExclusiveRename.move(former, to: destination)) == nil
+                        throw error
+                    }
+                }
+            }
             // If the approved item disappeared, try publishing into its empty
             // path. Other errors leave the original item and staging untouched.
             guard errno == ENOENT else { throw posixError(at: destination) }

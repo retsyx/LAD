@@ -126,6 +126,30 @@ final class STEPIndividualExportTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), ["MagSafe Charger Stand"])
     }
 
+    func testExportsAndReplacesOnADriveWithoutExclusiveRename() throws {
+        let root = try TestVolume.mount(TestVolume.exFAT, in: self), manager = FileManager.default
+        func contents(_ folder: URL) throws -> Set<String> {
+            Set(try manager.contentsOfDirectory(atPath: folder.path).filter { !$0.hasPrefix(".") })
+        }
+        let destination = root.appendingPathComponent("Case"), parts = [STEPIndividualExport.Part(name: "Base", solidIndices: [0])]
+        try STEPIndividualExport.write([Data("base".utf8)], parts: parts, to: destination)
+        XCTAssertEqual(try contents(destination), ["Base.step"])
+        XCTAssertThrowsError(try STEPIndividualExport.write([Data("other".utf8)], parts: parts, to: destination))
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("Base.step")), Data("base".utf8))
+
+        try manager.createDirectory(at: destination.appendingPathComponent("Old folder"), withIntermediateDirectories: false)
+        try Data("old".utf8).write(to: destination.appendingPathComponent("Old folder/old.step"))
+        try STEPIndividualExport.write([Data("new base".utf8)], parts: parts, to: destination, replaceExisting: true)
+        XCTAssertEqual(try contents(destination), ["Base.step"])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("Base.step")), Data("new base".utf8))
+
+        let file = root.appendingPathComponent("Existing file")
+        try Data("old file".utf8).write(to: file)
+        try STEPIndividualExport.write([Data("lid".utf8)], parts: parts, to: file, replaceExisting: true)
+        XCTAssertEqual(try contents(file), ["Base.step"])
+        XCTAssertEqual(try contents(root), ["Case", "Existing file"])
+    }
+
     func testApprovedReplacementHandlesFilesAndSymlinksWithoutChangingLinkTargets() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
