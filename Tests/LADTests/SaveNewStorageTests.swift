@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import LAD
@@ -81,6 +82,84 @@ final class SaveNewStorageTests: XCTestCase {
             }
             XCTAssertEqual(try ProjectStore.readArchive(from: source), bytes)
             XCTAssertEqual(try ProjectStore.readArchive(from: sameIdentity), bytes)
+        }
+    }
+
+    /// iCloud hides items with a leading dot, and they stay hidden once they
+    /// are renamed. `HidingFolder` stands in for it.
+    func testCopiesAreVisibleInAFolderThatHidesItemsWithALeadingDot() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ProjectAutosaveStore(rootDirectory: directory)
+        var project = project()
+        var bytes = Data(count: 20_000_000)
+        bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+        project.library = [ProjectLibraryItem(name: "Long write.pdf", addedBy: .user, data: bytes, sha256: SHA256.hexDigest(bytes))]
+        let destination = directory.appendingPathComponent("Copy.lad"), hiding = HidingFolder(directory)
+        try await store.writeCopy(project, to: destination)
+        XCTAssertFalse(try isHidden(destination))
+        try await store.writeCopy(project, to: destination)
+        XCTAssertFalse(try isHidden(destination), "A copy that replaces another")
+        XCTAssertEqual(hiding.stop(), [], "Nothing unfinished shows up in the folder")
+
+        // A volume without a place of its own to prepare the copy in.
+        for expected in ["New", "Replaced"] {
+            let hiding = HidingFolder(directory), url = directory.appendingPathComponent("Fallback.lad")
+            project.projectName = expected
+            _ = try ProjectAutosaveStore.publish(project, to: url, preparedIn: { _ in nil })
+            _ = hiding.stop()
+            XCTAssertFalse(try isHidden(url), expected)
+            XCTAssertEqual(try ProjectStore.read(from: url, caching: false).projectName, expected)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(), ["Copy.lad", "Fallback.lad"])
+    }
+
+    func testACopyIsPreparedOnTheVolumeItIsSavedTo() throws {
+        let volume = try TestVolume.mount(TestVolume.exFAT, in: self), folder = volume.appendingPathComponent("Designs", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let directory = try XCTUnwrap(ProjectAutosaveStore.replacementDirectory(for: folder))
+        XCTAssertTrue(directory.resolvingSymlinksInPath().path.hasPrefix(volume.resolvingSymlinksInPath().path), directory.path)
+        XCTAssertFalse(directory.path.hasPrefix(folder.path))
+        try FileManager.default.removeItem(at: directory)
+        let url = folder.appendingPathComponent("Copy.lad")
+        var project = project()
+        for expected in ["New", "Replaced"] {
+            project.projectName = expected
+            _ = try ProjectAutosaveStore.publish(project, to: url)
+            XCTAssertEqual(try ProjectStore.read(from: url, caching: false).projectName, expected)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["Copy.lad"])
+    }
+
+    private func isHidden(_ url: URL) throws -> Bool {
+        var information = stat()
+        guard lstat(url.path, &information) == 0 else { throw LADError.message("\(url.lastPathComponent) is missing.") }
+        return information.st_flags & UInt32(UF_HIDDEN) != 0
+    }
+
+    /// Marks every item with a leading dot in a folder hidden as soon as it appears.
+    private final class HidingFolder: @unchecked Sendable {
+        private let lock = NSLock(), stopped = DispatchSemaphore(value: 0)
+        private var watches = true
+        private var hidden = Set<String>()
+
+        init(_ folder: URL) {
+            Thread.detachNewThread { [self] in
+                while lock.withLock({ watches }) {
+                    for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(".") {
+                        if chflags(folder.appendingPathComponent(name).path, UInt32(UF_HIDDEN)) == 0 { lock.withLock { _ = hidden.insert(name) } }
+                    }
+                    usleep(500)
+                }
+                stopped.signal()
+            }
+        }
+
+        /// The names it hid.
+        func stop() -> Set<String> {
+            lock.withLock { watches = false }
+            stopped.wait()
+            return hidden
         }
     }
 

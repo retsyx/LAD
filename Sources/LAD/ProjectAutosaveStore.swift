@@ -394,20 +394,38 @@ actor ProjectAutosaveStore {
     }
 
     /// Puts a complete new package in place of whatever is there.
-    private static func publish(_ project: LADProject, to url: URL) throws -> Data {
-        let staging = url.deletingLastPathComponent()
-            .appendingPathComponent(".LAD-copy-\(UUID().uuidString).lad", isDirectory: true)
+    static func publish(_ project: LADProject, to url: URL, preparedIn directory: (URL) -> URL? = replacementDirectory) throws -> Data {
+        let manager = FileManager.default, folder = url.deletingLastPathComponent(), container = directory(folder)
+        let staging = container?.appendingPathComponent(url.lastPathComponent, isDirectory: true)
+            ?? folder.appendingPathComponent(".LAD-copy-\(UUID().uuidString).lad", isDirectory: true)
         defer {
             ProjectStore.releaseCache(for: staging)
-            try? FileManager.default.removeItem(at: staging)
+            try? manager.removeItem(at: container ?? staging)
         }
         let manifest = try ProjectStore.write(project, to: staging, thumbnail: project.thumbnailData)
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: staging, options: .usingNewMetadataOnly)
+        if manager.fileExists(atPath: url.path) {
+            _ = try manager.replaceItemAt(url, withItemAt: staging, options: .usingNewMetadataOnly)
         } else {
-            try FileManager.default.moveItem(at: staging, to: url)
+            try ExclusiveRename.move(staging, to: url)
+        }
+        var information = stat()
+        if lstat(url.path, &information) == 0, information.st_flags & UInt32(UF_HIDDEN) != 0 {
+            _ = chflags(url.path, information.st_flags & ~UInt32(UF_HIDDEN))
         }
         return manifest
+    }
+
+    /// A place to prepare what goes into `folder`, on its volume so that a
+    /// rename publishes it. The folder itself serves only where there is no
+    /// such place: iCloud hides an item with a leading dot in Finder, and it
+    /// stays hidden under its final name.
+    static func replacementDirectory(for folder: URL) -> URL? {
+        let manager = FileManager.default
+        guard let directory = try? manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: folder, create: true) else { return nil }
+        var here = stat(), there = stat()
+        if stat(directory.path, &here) == 0, stat(folder.path, &there) == 0, here.st_dev == there.st_dev { return directory }
+        try? manager.removeItem(at: directory)
+        return nil
     }
 
     @discardableResult
