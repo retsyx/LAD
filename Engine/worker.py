@@ -64,6 +64,8 @@ PREVIEW_SPLINE_DENSE_POLES = 100
 # least this many nodes in NumPy; ComputeNormals is faster for fewer.
 PREVIEW_SPLINE_NORMAL_NODES = 1_024
 GEOMETRY_TOLERANCE_MM = 1e-4
+# Exact bounds ignore surface that would extend them by less than this.
+BOUNDS_TOLERANCE_MM = 1e-8
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
 _validation_scope = ContextVar("validation_scope", default="native_candidate")
@@ -1080,141 +1082,438 @@ def closest_features(extrema, finder, first_owners, second_owners):
 
 
 def exact_bounds(shape):
-    """Use analytic geometry, never the display tessellation, for dimensions."""
-    from OCP.Bnd import Bnd_Box
+    """Use analytic geometry, never the display tessellation, for dimensions.
+
+    A trimmed face reaches its farthest point in a direction on an edge or at
+    a peak of its surface inside them, and a surface with a straight line
+    through each of its points has no such peak. So all edges are measured
+    first, then the faces whose surface reaches beyond them, farthest first.
+    BRepBndLib.AddOptimal would instead estimate those faces from the
+    parameter rectangle around their trims, which can include surface that
+    was cut away or miss the real extreme. BndLib measures lines and conics
+    exactly, but samples other edges evenly in their parameter, so
+    `_raise_to_edge_peaks` completes those reaching farthest.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.BRepBndLib import BRepBndLib
-    box = Bnd_Box()
-    BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
-    return list(box.Get())
+    from OCP.Bnd import Bnd_Box
+    from OCP.BndLib import BndLib_Add3dCurve
+    from OCP.Geom import (Geom_ConicalSurface, Geom_CylindricalSurface, Geom_Plane,
+                          Geom_SurfaceOfLinearExtrusion)
+    from OCP.GeomAbs import (GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_Hyperbola, GeomAbs_Line,
+                             GeomAbs_Parabola)
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    exact = {GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_Hyperbola, GeomAbs_Parabola}
+    ruled = Geom_Plane, Geom_CylindricalSurface, Geom_ConicalSurface, Geom_SurfaceOfLinearExtrusion
+
+    def outward(box):
+        """A box's farthest values along -x, -y, -z, x, y and z."""
+        if box.IsVoid():
+            return [-math.inf] * 6
+        values = box.Get()
+        return [-value for value in values[:3]] + list(values[3:])
+
+    def beyond(reach):
+        return max(value - level if level > -math.inf else math.inf for value, level in zip(reach, levels))
+
+    box, curves, edges = Bnd_Box(), [], TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape.wrapped, TopAbs_EDGE, edges)
+    for index in range(1, edges.Extent() + 1):
+        edge = TopoDS.Edge_s(edges.FindKey(index))
+        # A degenerate edge is a point where the edges beside it end.
+        if BRep_Tool.Degenerated_s(edge) or not BRep_Tool.IsGeometric_s(edge):
+            continue
+        curve = BRepAdaptor_Curve(edge)
+        if curve.GetType() in exact:
+            BndLib_Add3dCurve.AddOptimal_s(curve, 0.0, box)
+        else:
+            around = Bnd_Box()
+            BndLib_Add3dCurve.Add_s(curve, 0.0, around)
+            curves.append((curve, outward(around)))
+    explorer = TopExp_Explorer(shape.wrapped, TopAbs_VERTEX, TopAbs_EDGE)
+    while explorer.More():
+        box.Add(BRep_Tool.Pnt_s(TopoDS.Vertex_s(explorer.Current())))
+        explorer.Next()
+    faces, explorer = [], TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while explorer.More():
+        face, location = TopoDS.Face_s(explorer.Current()), TopLoc_Location()
+        surface = BRep_Tool.Surface_s(face, location)
+        reach = None if surface is None or isinstance(surface, ruled) else _face_reach(surface, location)
+        if reach is not None:
+            faces.append((face, reach))
+        explorer.Next()
+    levels = outward(box)
+    for curve, reach in sorted(curves, key=lambda item: beyond(item[1]), reverse=True):
+        if beyond(reach) > BOUNDS_TOLERANCE_MM:
+            around = Bnd_Box()
+            BndLib_Add3dCurve.AddOptimal_s(curve, 0.0, around)
+            levels = list(map(max, levels, outward(around)))
+            _raise_to_edge_peaks(curve, levels, reach)
+    for face, reach in sorted(faces, key=lambda item: beyond(item[1]), reverse=True):
+        if beyond(reach) > BOUNDS_TOLERANCE_MM:
+            _raise_to_face_peaks(face, levels, reach)
+    if -math.inf in levels:  # Unbounded surface, or nothing at all.
+        BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+        return list(box.Get())
+    return [-level for level in levels[:3]] + levels[3:]
 
 
 def _face_reach(surface, location):
-    """A box holding the box BRepBndLib.AddOptimal gives any native face of
-    this surface and location, when the surface alone decides it, or None.
+    """How far any face of this surface can reach along -x, -y, -z, x, y and
+    z, or None if its edges alone bound it.
 
-    AddOptimal bounds a face of a torus, a sphere, or a B-spline or Bezier
-    surface without a linear direction from points of its surface within
-    the face's UV bounds: those BndLib_AddSurface.AddGenSurf samples and
-    optimizes, enlarging their box by Precision::Confusion, or a sphere
-    patch's extreme points and boundary arcs. It then only shrinks that box
-    toward the face's edges. Each such point lies in the whole surface's
-    box, or, as a convex combination of a spline's poles, in theirs. The
-    margin exceeds that enlargement and evaluation rounding many times over.
+    A surface with a straight line through each of its points has no peak
+    inside a face: along the line, the face extends to an edge at least as
+    far out. A spline lies within its poles' box, and an offset surface
+    within its distance of its basis.
     """
     from OCP.Bnd import Bnd_Box
     from OCP.BndLib import BndLib_AddSurface
-    from OCP.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_RectangularTrimmedSurface,
-                          Geom_SphericalSurface, Geom_ToroidalSurface)
+    from OCP.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_ConicalSurface, Geom_CylindricalSurface,
+                          Geom_Line, Geom_OffsetSurface, Geom_Plane, Geom_RectangularTrimmedSurface,
+                          Geom_SphericalSurface, Geom_SurfaceOfLinearExtrusion, Geom_SurfaceOfRevolution,
+                          Geom_ToroidalSurface, Geom_TrimmedCurve)
     from OCP.GeomAdaptor import GeomAdaptor_Surface
-    while isinstance(surface, Geom_RectangularTrimmedSurface):
+    distance = 0.0
+    while isinstance(surface, (Geom_RectangularTrimmedSurface, Geom_OffsetSurface)):
+        if isinstance(surface, Geom_OffsetSurface):
+            distance += abs(surface.Offset())
         surface = surface.BasisSurface()
+    if isinstance(surface, (Geom_Plane, Geom_CylindricalSurface, Geom_ConicalSurface, Geom_SurfaceOfLinearExtrusion)):
+        # These surfaces' offsets hold the same lines.
+        return None
     if isinstance(surface, Geom_ToroidalSurface):
         torus = surface.Torus().Transformed(location.Transformation())
         major, minor = abs(torus.MajorRadius()), abs(torus.MinorRadius())
         center = torus.Location().Coord()
         # A circle of radius R about a unit axis a reaches R·sqrt(1 - a_k²) along axis k.
         reach = [major * math.sqrt(max(0.0, 1.0 - axis * axis)) + minor for axis in torus.Axis().Direction().Coord()]
-        values = [c - r for c, r in zip(center, reach)] + [c + r for c, r in zip(center, reach)]
+        values = [r - c for c, r in zip(center, reach)] + [c + r for c, r in zip(center, reach)]
     elif isinstance(surface, Geom_SphericalSurface):
         sphere = surface.Sphere().Transformed(location.Transformation())
         center, radius = sphere.Location().Coord(), abs(sphere.Radius())
-        values = [c - radius for c in center] + [c + radius for c in center]
+        values = [radius - c for c in center] + [c + radius for c in center]
     elif isinstance(surface, (Geom_BSplineSurface, Geom_BezierSurface)):
-        # AddOptimal bounds a face of a surface linear in one direction by its edges.
-        if isinstance(surface, Geom_BSplineSurface):
-            linear = ((surface.UDegree() == 1 and surface.NbUKnots() == 2)
-                      or (surface.VDegree() == 1 and surface.NbVKnots() == 2))
-        else:
-            linear = surface.UDegree() == 1 or surface.VDegree() == 1
-        if linear:
-            return None
+        if not distance:
+            if isinstance(surface, Geom_BSplineSurface):
+                linear = ((surface.UDegree() == 1 and surface.NbUKnots() == 2)
+                          or (surface.VDegree() == 1 and surface.NbVKnots() == 2))
+            else:
+                linear = surface.UDegree() == 1 or surface.VDegree() == 1
+            if linear:
+                return None
         # Over the surface's own bounds, BndLib bounds a spline by all its poles.
         poles = Bnd_Box()
         BndLib_AddSurface.Add_s(GeomAdaptor_Surface(surface), 0.0, poles)
-        values = list(poles.Transformed(location.Transformation()).Get())
+        box = poles.Transformed(location.Transformation()).Get()
+        values = [-value for value in box[:3]] + list(box[3:])
     else:
-        return None
-    margin = 1e-6 * (1.0 + max(map(abs, values)))
-    return [value - margin for value in values[:3]] + [value + margin for value in values[3:]]
+        if isinstance(surface, Geom_SurfaceOfRevolution) and not distance:
+            curve = surface.BasisCurve()
+            while isinstance(curve, Geom_TrimmedCurve):
+                curve = curve.BasisCurve()
+            if isinstance(curve, Geom_Line):
+                return None
+        return [math.inf] * 6
+    # Scaled locations scale offset distances too.
+    distance *= abs(location.Transformation().ScaleFactor())
+    return [value + distance for value in values]
 
 
-def _solid_bounds(solid):
-    """exact_bounds(solid) bit for bit, without bounding faces that cannot
-    extend it.
+def _peak_starts(heights, level):
+    """The samples of a grid of heights from which to look for peaks above a
+    level: for each, its row, its column and the height its surroundings can
+    reach, highest sample first.
 
-    AddOptimal updates a solid's box with each face's own box in explorer
-    order, then with any edges outside faces and vertices outside edges.
-    Each coordinate is the faces' extreme value; an equal value keeps the
-    earlier face's, which matters only for the sign of a zero. Faces without
-    a `_face_reach` are bounded together as one compound in their explorer
-    order. Each other face, those reaching farthest out first, is bounded
-    only if its reach is not strictly inside the box so far: a reach inside
-    holds the face's box, which then cannot extend the solid's. Combining
-    boxes out of explorer order is exact unless zeros of opposite signs tie
-    or a value is not a number; such a solid is bounded whole.
+    A peak lies within about one step of a sample whose slope is small enough
+    beside its change, and rises above it by less than that change.
     """
-    from OCP.BRep import BRep_Builder, BRep_Tool
-    from OCP.Bnd import Bnd_Box
-    from OCP.BRepBndLib import BRepBndLib
-    from OCP.Geom import (Geom_BezierSurface, Geom_BSplineSurface, Geom_RectangularTrimmedSurface,
-                          Geom_SphericalSurface, Geom_ToroidalSurface)
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX
+    import numpy as np
+
+    def widen(values):
+        """Values with their outer rows and columns repeated."""
+        rows, columns = (np.arange(-1, count + 1).clip(0, count - 1) for count in values.shape)
+        return values[rows][:, columns]
+
+    with np.errstate(invalid="ignore"):
+        around = widen(heights)
+        twist = np.abs(around[2:, 2:] - around[2:, :-2] - around[:-2, 2:] + around[:-2, :-2]) / 4
+        near, limits = True, heights
+        for before, after in ((np.s_[:-2, 1:-1], np.s_[2:, 1:-1]), (np.s_[1:-1, :-2], np.s_[1:-1, 2:])):
+            bend = np.abs(around[after] - 2 * heights + around[before])
+            wide = widen(bend)
+            bend = np.maximum(np.maximum(wide[before], bend), wide[after]) + twist
+            near = near & (np.abs(around[after] - around[before]) <= 2 * bend)
+            limits = limits + bend
+        rows, columns = np.nonzero(near & (limits > level + BOUNDS_TOLERANCE_MM))
+    order = np.argsort(-heights[rows, columns], kind="stable")
+    rows, columns = rows[order], columns[order]
+    return list(zip(rows.tolist(), columns.tolist(), limits[rows, columns].tolist()))
+
+
+def _peak_samples(count, read, degree):
+    """The parameters to sample for peaks along one direction of a curve or
+    surface of this degree, or None for an angle, and the ranges of its
+    pieces without creases between them. `count` and `read` give its
+    intervals of a continuity."""
+    from OCP.GeomAbs import GeomAbs_C1, GeomAbs_CN
+    from OCP.TColStd import TColStd_Array1OfReal
+    lines = []
+    for continuity in (GeomAbs_CN, GeomAbs_C1):
+        values = TColStd_Array1OfReal(1, count(continuity) + 1)
+        read(values, continuity)
+        lines.append([values.Value(index) for index in range(1, values.Length() + 1)])
+    samples = []
+    for start, end in zip(lines[0], lines[0][1:]):
+        steps = max(4, degree + 1 if degree is not None else math.ceil((end - start) / (math.pi / 8) - 1e-9))
+        samples += [start + (end - start) * step / steps for step in range(steps)]
+    return samples + lines[0][-1:], list(zip(lines[1], lines[1][1:]))
+
+
+def _raise_to_edge_peaks(curve, levels, reach):
+    """Raise `levels`, the farthest values so far along -x, -y, -z, x, y and z,
+    to an edge's own peaks. Each of its smooth pieces is sampled several times."""
+    import numpy as np
+    from OCP.GeomAbs import GeomAbs_BezierCurve, GeomAbs_BSplineCurve
+    from OCP.gp import gp_Pnt
+    degree = curve.Degree() if curve.GetType() in (GeomAbs_BSplineCurve, GeomAbs_BezierCurve) else 7
+    samples, _ = _peak_samples(curve.NbIntervals, curve.Intervals, degree)
+    point, positions = gp_Pnt(), []
+    for parameter in samples:
+        curve.D0(parameter, point)
+        positions.append(point.Coord())
+    positions = np.array(positions)
+    for direction, farthest in enumerate(reach):
+        axis, sign = direction % 3, -1.0 if direction < 3 else 1.0
+        if farthest <= levels[direction] + BOUNDS_TOLERANCE_MM:
+            continue
+
+        def height(parameter):
+            curve.D0(parameter, point)
+            return sign * point.Coord(axis + 1)
+        for index, _, limit in _peak_starts(sign * positions[:, axis:axis + 1], levels[direction]):
+            if limit <= levels[direction] + BOUNDS_TOLERANCE_MM:
+                continue
+            # A golden section search between the neighbouring samples.
+            low, high = samples[max(index - 1, 0)], samples[min(index + 1, len(samples) - 1)]
+            ratio = (math.sqrt(5) - 1) / 2
+            left, right = high - ratio * (high - low), low + ratio * (high - low)
+            left_height, right_height = height(left), height(right)
+            for _ in range(40):
+                if left_height < right_height:
+                    low, left, left_height = left, right, right_height
+                    right = low + ratio * (high - low)
+                    right_height = height(right)
+                else:
+                    high, right, right_height = right, left, left_height
+                    left = high - ratio * (high - low)
+                    left_height = height(left)
+            highest = max(left_height, right_height, sign * float(positions[index, axis]))
+            if highest > levels[direction] + BOUNDS_TOLERANCE_MM:
+                levels[direction] = highest
+
+
+def _raise_to_face_peaks(face, levels, reach):
+    """Raise `levels`, the farthest values so far along -x, -y, -z, x, y and z,
+    at least the face's edges', to its surface's peaks inside those edges.
+
+    Where the surface lies beyond a level it crosses no edge, so either all
+    or none of a peak's surroundings beyond the level belong to the face, and
+    the peak's own point decides. The surface is sampled several times along
+    each of its smooth pieces, and climbed from there.
+    """
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.GeomAbs import (GeomAbs_BezierCurve, GeomAbs_BezierSurface, GeomAbs_BSplineCurve, GeomAbs_BSplineSurface,
+                             GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_OffsetSurface, GeomAbs_Sphere,
+                             GeomAbs_SurfaceOfRevolution, GeomAbs_Torus)
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_IN, TopAbs_ON
     from OCP.TopExp import TopExp_Explorer
-    from OCP.TopLoc import TopLoc_Location
-    from OCP.TopoDS import TopoDS, TopoDS_Compound
-    # The surfaces `_face_reach` may bound, for a cheap test of every face.
-    reachable = (Geom_ToroidalSurface, Geom_SphericalSurface, Geom_BSplineSurface, Geom_BezierSurface,
-                 Geom_RectangularTrimmedSurface)
-    faces = []
-    explorer = TopExp_Explorer(solid.wrapped, TopAbs_FACE)
-    while explorer.More():
-        face = TopoDS.Face_s(explorer.Current())
-        location = TopLoc_Location()
-        surface = BRep_Tool.Surface_s(face, location)
-        faces.append((face, _face_reach(surface, location) if isinstance(surface, reachable) else None))
-        explorer.Next()
-    reached = [(face, reach) for face, reach in faces if reach is not None]
-    if (not reached or TopExp_Explorer(solid.wrapped, TopAbs_EDGE, TopAbs_FACE).More()
-            or TopExp_Explorer(solid.wrapped, TopAbs_VERTEX, TopAbs_EDGE).More()):
-        return exact_bounds(solid)
-    # Adding a face to a compound freezes its shape, as its shell already has.
-    builder, others = BRep_Builder(), TopoDS_Compound()
-    builder.MakeCompound(others)
-    for face, reach in faces:
-        if reach is None:
-            builder.Add(others, face)
-    box = Bnd_Box()
-    BRepBndLib.AddOptimal_s(others, box, False, False)
-    bounds = None if box.IsVoid() else list(box.Get())
-    if bounds is not None:
-        reached.sort(key=lambda item: max(max(bounds[axis] - item[1][axis] for axis in range(3)),
-                                          max(item[1][axis] - bounds[axis] for axis in range(3, 6))), reverse=True)
-    for face, reach in reached:
-        if (bounds is not None and all(reach[axis] > bounds[axis] for axis in range(3))
-                and all(reach[axis] < bounds[axis] for axis in range(3, 6))):
+    from OCP.gp import gp_Pnt, gp_Pnt2d
+    surface = basis = BRepAdaptor_Surface(face)
+    while basis.GetType() == GeomAbs_OffsetSurface:
+        basis = basis.BasisSurface()
+    kind, degrees = basis.GetType(), (7, 7)
+    if kind in (GeomAbs_BSplineSurface, GeomAbs_BezierSurface):
+        degrees = basis.UDegree(), basis.VDegree()
+    elif kind in (GeomAbs_Sphere, GeomAbs_Torus):
+        degrees = None, None
+    elif kind == GeomAbs_SurfaceOfRevolution:
+        curve = basis.BasisCurve()
+        degrees = None, (curve.Degree() if curve.GetType() in (GeomAbs_BSplineCurve, GeomAbs_BezierCurve)
+                         else None if curve.GetType() in (GeomAbs_Circle, GeomAbs_Ellipse) else 7)
+    us, upieces = _peak_samples(surface.NbUIntervals, surface.UIntervals, degrees[0])
+    vs, vpieces = _peak_samples(surface.NbVIntervals, surface.VIntervals, degrees[1])
+    if kind == GeomAbs_BSplineSurface and len(us) * len(vs) > 1_000:
+        # A mirroring location also reverses the basis surface's normals.
+        offset = (surface.OffsetValue() * surface.Trsf().ScaleFactor() if surface.GetType() == GeomAbs_OffsetSurface
+                  else 0.0)
+        sampled = _spline_heights(basis.BSpline(), us, vs, offset)
+    else:
+        point, positions = gp_Pnt(), []
+        for u in us:
+            for v in vs:
+                try:
+                    surface.D0(u, v, point)
+                    positions.append(point.Coord())
+                except Exception:  # An offset surface is undefined where its basis has no normal.
+                    positions.append((math.nan,) * 3)
+        positions = np.array(positions).reshape(len(us), len(vs), 3)
+
+        def sampled(axis, sign, level):
+            return 0, 0, sign * positions[..., axis]
+    trimmed, classifier = TopExp_Explorer(face, TopAbs_EDGE).More(), None
+    for direction, farthest in enumerate(reach):
+        axis, sign = direction % 3, -1.0 if direction < 3 else 1.0
+        if farthest <= levels[direction] + BOUNDS_TOLERANCE_MM:
             continue
-        box = Bnd_Box()
-        BRepBndLib.AddOptimal_s(face, box, False, False)
-        if box.IsVoid():
+        row, column, heights = sampled(axis, sign, levels[direction])
+        if not heights.size:
             continue
-        values = box.Get()
-        if bounds is None:
-            bounds = list(values)
-            continue
-        for axis, value in enumerate(values):
-            if value != value or (value == bounds[axis] == 0
-                                  and math.copysign(1.0, value) != math.copysign(1.0, bounds[axis])):
-                return exact_bounds(solid)
-            if value < bounds[axis] if axis < 3 else value > bounds[axis]:
-                bounds[axis] = value
-    if bounds is None or any(value != value for value in bounds):
-        return exact_bounds(solid)
-    return bounds
+        for i, j, limit in _peak_starts(heights, levels[direction]):
+            i, j = i + row, j + column
+            steps = [(samples[min(k + 1, len(samples) - 1)] - samples[max(k - 1, 0)]) / 2
+                     for samples, k in ((us, i), (vs, j))]
+            for upiece in upieces:
+                for vpiece in vpieces:
+                    if (limit <= levels[direction] + BOUNDS_TOLERANCE_MM
+                            or not (upiece[0] <= us[i] <= upiece[1] and vpiece[0] <= vs[j] <= vpiece[1])):
+                        continue
+                    height, u, v = _climb(surface, axis + 1, sign, (us[i], vs[j]), steps, (upiece, vpiece))
+                    if height <= levels[direction] + BOUNDS_TOLERANCE_MM:
+                        continue
+                    if trimmed:
+                        # The sampled rectangle's sides touch the edges and hold no peak inside them.
+                        if not (us[0] < u < us[-1] and vs[0] < v < vs[-1]):
+                            continue
+                        if classifier is None:
+                            classifier = BRepTopAdaptor_FClass2d(face, 1e-7)
+                        if classifier.Perform(gp_Pnt2d(u, v)) not in (TopAbs_IN, TopAbs_ON):
+                            continue
+                    # A peak at the surface's own reach takes its exact value.
+                    levels[direction] = farthest if abs(farthest - height) <= BOUNDS_TOLERANCE_MM else height
+
+
+def _spline_heights(spline, us, vs, offset=0.0):
+    """Samples a B-spline surface, or one offset from it, with NumPy.
+
+    The returned function gives a coordinate times a sign on the part of the
+    parameter grid where the poles allow it past a level, and that part's
+    first row and column.
+    """
+    import numpy as np
+    (poles, *knots, udegree, vdegree), = _preview_spline_arrays([spline])
+    bases = []
+    for values, sequence, degree, periodic in ((np.array(us), knots[0], udegree, spline.IsUPeriodic()),
+                                               (np.array(vs), knots[1], vdegree, spline.IsVPeriodic())):
+        first, last = sequence[degree], sequence[-degree - 1]
+        if periodic:  # A face can lie any number of periods away.
+            outside = (values < first) | (values > last)
+            values[outside] = first + (values[outside] - first) % (last - first)
+        bases.append(_preview_spline_basis(sequence, degree, values.clip(first, last), 1 if offset else 0))
+
+    def sampled(axis, sign, level):
+        beyond = sign * poles[..., axis] > (level - abs(offset)) * poles[..., 3]
+        parts = []
+        for basis, crossed in ((bases[0], beyond.any(axis=1)), (bases[1], beyond.any(axis=0))):
+            used = np.flatnonzero((basis[0][:, crossed] != 0).any(axis=1))
+            parts.append(slice(used[0], used[-1] + 1) if len(used) else slice(0, 0))
+
+        def evaluate(component, along_u=0, along_v=0):
+            return bases[0][along_u, parts[0]] @ poles[..., component] @ bases[1][along_v, parts[1]].T
+        weights = evaluate(3)
+        heights = sign * evaluate(axis) / weights
+        if offset:
+            positions = [evaluate(component) / weights for component in range(3)]
+            normals = np.cross(*(np.stack([evaluate(component, *order) - evaluate(3, *order) * positions[component]
+                                           for component in range(3)], axis=-1) for order in ((1, 0), (0, 1))))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                heights += sign * offset * normals[..., axis] / np.linalg.norm(normals, axis=-1)
+        return parts[0].start, parts[1].start, heights
+    return sampled
+
+
+def _climb(surface, coordinate, sign, start, steps, pieces):
+    """Climb from a surface point to a nearby peak of one coordinate times
+    `sign` within a smooth piece; the peak's height and parameters.
+
+    Each move goes to the peak of the surface's second-order shape at the
+    point, or uphill where it has none, by up to two grid steps, and halves
+    in length until it gains height.
+    """
+    from OCP.gp import gp_Pnt, gp_Vec
+    point, vectors = gp_Pnt(), [gp_Vec() for _ in range(5)]
+    along_u, along_v = (sign * step for step in steps)
+    # Just inside a crease, derivatives are those of the piece itself.
+    limits = [(low + (high - low) * 1e-7, high - (high - low) * 1e-7) for low, high in pieces]
+
+    def clamp(values):
+        return [min(max(value, low), high) for value, (low, high) in zip(values, limits)]
+
+    def shape(parameters):
+        """The height, and its first and second derivatives per grid step."""
+        try:
+            surface.D2(*parameters, point, *vectors)
+        except Exception:  # An offset surface is undefined where its basis has no normal.
+            return None
+        u, v, uu, vv, uv = vectors
+        return (sign * point.Coord(coordinate), (u.Coord(coordinate) * along_u, v.Coord(coordinate) * along_v),
+                uu.Coord(coordinate) * along_u * steps[0], vv.Coord(coordinate) * along_v * steps[1],
+                uv.Coord(coordinate) * along_u * steps[1])
+
+    here = clamp(start)
+    current, radius = shape(here), 1.0
+    for _ in range(100 if current is not None else 0):
+        height, slopes, uu, vv, uv = current
+        slopes = list(slopes)
+        for index, bend in ((0, uu), (1, vv)):
+            low, high = limits[index]
+            if here[index] <= low and slopes[index] <= 0 or here[index] >= high and slopes[index] >= 0:
+                slopes[index], uv = 0.0, 0.0  # The piece ends here.
+                uu, vv = (-1.0, vv) if index == 0 else (uu, -1.0)
+        # The principal directions of the second-order shape.
+        middle, half = (uu + vv) / 2, (uu - vv) / 2
+        spread, angle = math.hypot(half, uv), math.atan2(uv, half) / 2
+        move, gain = [0.0, 0.0], 0.0
+        for bend, x, y in ((middle + spread, math.cos(angle), math.sin(angle)),
+                           (middle - spread, -math.sin(angle), math.cos(angle))):
+            slope = slopes[0] * x + slopes[1] * y
+            if slope == 0 and bend <= 0:
+                continue
+            length = math.copysign(min(radius, abs(slope / bend)) if bend < 0 else radius, slope)
+            move = [move[0] + length * x, move[1] + length * y]
+            gain += length * (slope + bend * length / 2)
+        there = clamp([here[0] + move[0] * steps[0], here[1] + move[1] * steps[1]])
+        following = shape(there)
+        if following is not None and following[0] > height:
+            here, current, radius = there, following, min(2.0, 2 * radius)
+        else:
+            radius = min(radius, math.hypot(*move)) / 4
+        # The last move leaves far less to gain than it gained.
+        if gain <= BOUNDS_TOLERANCE_MM / 100 or radius < 1e-9:
+            break
+    # Return from just inside a crease or the surface's end to it.
+    ends = [low if value <= inner else high if value >= outer else value
+            for value, (low, high), (inner, outer) in zip(here, pieces, limits)]
+    result = [(current[0], *here)] if current is not None else []
+    for parameters in (ends, start):
+        try:
+            surface.D0(*parameters, point)
+            result.append((sign * point.Coord(coordinate), *parameters))
+        except Exception:
+            pass
+    return max(result, default=(-math.inf, *start))
 
 
 def _preview_bounds(solids):
     """Measure each solid once and reuse the union for whole-design bounds."""
-    solid_bounds = [_solid_bounds(solid) for solid in solids]
+    solid_bounds = [exact_bounds(solid) for solid in solids]
     bounds = [min(item[axis] for item in solid_bounds) for axis in range(3)] + [
         max(item[axis] for item in solid_bounds) for axis in range(3, 6)]
     return solid_bounds, bounds
@@ -8147,9 +8446,7 @@ def verify_brep(spec, asset_directory, output, cq, threads):
     stats = {}
     validate_shape(shape, preview_stats=stats)
     # Compare the STEP readback with the parts the build measured on the shape
-    # it produced, as a build that runs these checks does. The optimal bounds
-    # of some trimmed periodic faces change once the solid is written as BREP
-    # and read again, although its geometry does not.
+    # it produced, as a build that runs these checks does.
     expected = _expected_parts(spec.get("expectedParts"), len(stats["solids"]))
     with tempfile.TemporaryDirectory(prefix=".step-validation-", dir=output) as directory:
         step = Path(directory) / "candidate.step"

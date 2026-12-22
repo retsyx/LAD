@@ -65,8 +65,8 @@ class PreviewBoundsTests(unittest.TestCase):
     def test_native_positions_and_bounds_are_reused_once_for_each_located_part(self):
         shape = self.fresh_assembly()
         expected_parts = [worker.exact_bounds(solid) for solid in shape.Solids()]
-        original = worker._solid_bounds
-        with patch.object(worker, "_solid_bounds", wraps=original) as measured:
+        original = worker.exact_bounds
+        with patch.object(worker, "exact_bounds", wraps=original) as measured:
             preview = worker.make_preview(shape)
         self.assertEqual(measured.call_count, preview["solids"],
                          "Preview preparation must not repeat exact bounds for global dimensions and part measurements.")
@@ -89,12 +89,11 @@ class PreviewBoundsTests(unittest.TestCase):
                     self.assertAlmostEqual(actual, target, places=6)
 
     @staticmethod
-    def bounded_shapes(solid):
-        """Part bounds and the kinds of native shapes boxed to measure them."""
-        from OCP.BRepBndLib import BRepBndLib
-        with patch.object(BRepBndLib, "AddOptimal_s", wraps=BRepBndLib.AddOptimal_s) as bounded:
-            bounds = worker._solid_bounds(solid)
-        return bounds, [call.args[0].ShapeType().name for call in bounded.call_args_list]
+    def climbed_faces(solid):
+        """Part bounds and the number of faces searched for peaks to measure them."""
+        with patch.object(worker, "_raise_to_face_peaks", wraps=worker._raise_to_face_peaks) as raised:
+            bounds = worker.exact_bounds(solid)
+        return bounds, raised.call_count
 
     def test_part_bounds_skip_curved_faces_inside_the_others(self):
         plate = (cq.Workplane("XY").box(20, 14, 6).faces(">Z").workplane().hole(6, 3)
@@ -102,44 +101,29 @@ class PreviewBoundsTests(unittest.TestCase):
         self.assertIn("TORUS", [face.geomType() for face in plate.Faces()],
                       "The fixture must round its pocket's floor with a torus inside the plate's planes.")
         for solid in (plate, plate.located(cq.Location((5, -3, 40), (1, 2, 3), 33))):
-            bounds, boxed = self.bounded_shapes(solid)
-            self.assertEqual(list(map(repr, bounds)), list(map(repr, worker.exact_bounds(solid))))
-            self.assertEqual(boxed, ["TopAbs_COMPOUND"],
-                             "Only the faces without a provable reach are bounded, together.")
+            bounds, climbed = self.climbed_faces(solid)
+            for actual, expected in zip(bounds, self.native_box(solid.copy())):
+                self.assertAlmostEqual(actual, expected, places=6)
+            self.assertEqual(climbed, 0, "Only faces whose surface reaches beyond the edges are searched.")
 
     def test_part_bounds_measure_curved_faces_that_reach_the_extremes(self):
+        # Rounded all over, the box reaches 1.2 from its inner corners in any direction.
         rounded = cq.Workplane("XY").box(8, 6, 4).edges().fillet(1.2).val()
-        for solid in (rounded, rounded.toNURBS(), cq.Solid.makeTorus(5, 1.5), cq.Solid.makeSphere(3),
-                      cq.Solid.makeSphere(3, angleDegrees1=0, angleDegrees2=90).located(
-                          cq.Location((12, -7, 4), (1, 2, 0), 37)),
-                      rounded.toNURBS().located(cq.Location((-3, 9, 1), (0, 1, 1), 71))):
+        ball, tilted = cq.Solid.makeSphere(3, angleDegrees1=-90), cq.Location((12, -7, 4), (1, 2, 0), 37)
+        turn = tilted.wrapped.Transformation()
+        inner = [sum(abs(turn.Value(row, column)) * half for column, half in ((1, 2.8), (2, 1.8), (3, 0.8))) + 1.2
+                 for row in (1, 2, 3)]
+        centered = [-4, -3, -2, 4, 3, 2]
+        turned = [12 - inner[0], -7 - inner[1], 4 - inner[2], 12 + inner[0], -7 + inner[1], 4 + inner[2]]
+        for solid, expected in ((rounded, centered), (rounded.toNURBS(), centered),
+                                (rounded.located(tilted), turned), (rounded.toNURBS().located(tilted), turned),
+                                (cq.Solid.makeTorus(5, 1.5), [-6.5, -6.5, -1.5, 6.5, 6.5, 1.5]),
+                                (ball, [-3, -3, -3, 3, 3, 3]), (ball.located(tilted), [9, -10, 1, 15, -4, 7])):
             with self.subTest(faces=[face.geomType() for face in solid.Faces()]):
-                bounds, boxed = self.bounded_shapes(solid)
-                self.assertEqual(list(map(repr, bounds)), list(map(repr, worker.exact_bounds(solid))),
-                                 "Part bounds must be the native exact bounds bit for bit.")
-                self.assertIn("TopAbs_FACE", boxed)
-                self.assertNotIn("TopAbs_SOLID", boxed)
-
-    def test_part_bounds_with_opposite_zeros_tying_are_measured_whole(self):
-        from OCP.BRepBndLib import BRepBndLib
-        from OCP.TopAbs import TopAbs_FACE
-        hemisphere = cq.Solid.makeSphere(3, angleDegrees1=0, angleDegrees2=90)
-        original = BRepBndLib.AddOptimal_s
-
-        def negative_zero_floor(shape, box, triangulation, tolerance):
-            # Only the spherical face is bounded on its own; its floor ties the disk's.
-            original(shape, box, triangulation, tolerance)
-            if shape.ShapeType() == TopAbs_FACE:
-                values = list(box.Get())
-                values[2] = -0.0
-                box.SetVoid()
-                box.Update(*values)
-
-        with (patch.object(BRepBndLib, "AddOptimal_s", side_effect=negative_zero_floor),
-              patch.object(worker, "exact_bounds", wraps=worker.exact_bounds) as whole):
-            bounds = worker._solid_bounds(hemisphere)
-        self.assertEqual(whole.call_count, 1, "Explorer order decides which zero a tie keeps.")
-        self.assertEqual(repr(bounds[2]), "0.0")
+                for actual, value in zip(worker.exact_bounds(solid), expected):
+                    self.assertAlmostEqual(actual, value, places=6)
+        self.assertEqual(self.climbed_faces(rounded)[1], 0, "Fillets that only touch the box's planes add nothing.")
+        self.assertGreater(self.climbed_faces(ball.located(tilted))[1], 0)
 
 
 if __name__ == "__main__":

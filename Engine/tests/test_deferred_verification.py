@@ -136,10 +136,12 @@ class DeferredVerificationTests(unittest.TestCase):
         preview = self.build(BILL, verify_later=True)
         native = TopoDS_Shape()
         self.assertTrue(BRepTools.Read_s(native, preview["brepPath"], BRep_Builder()))
-        reread = worker.exact_bounds(cq.Shape.cast(native))
-        self.assertGreater(max(abs(a - b) for a, b in zip(reread, preview["bounds"])), 1e-3,
-                           "The fixture must expose bounds that change after a BREP roundtrip.")
+        for reread, built in zip(worker.exact_bounds(cq.Shape.cast(native)), preview["bounds"]):
+            self.assertAlmostEqual(reread, built, places=6, msg="A trimmed torus keeps its bounds in a BREP roundtrip.")
         self.assertTrue(self.verify(preview)["verified"])
+        part = {key: preview["topology"]["parts"][0][key] for key in ("volume", "area", "bounds", "centroid")}
+        with self.assertRaisesRegex(worker.ModelError, "STEP verification"):
+            self.verify(preview, [dict(part, bounds=[part["bounds"][0] - 1e-3, *part["bounds"][1:]])])
         full = self.build(BILL)
         self.assertEqual(full["validatedHash"], preview["pendingValidationHash"])
 
