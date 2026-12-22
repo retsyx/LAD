@@ -234,6 +234,79 @@ final class ProjectQuitSaveTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: destination).draftPrompt, "Latest draft")
     }
 
+    @MainActor
+    func testTheNextLaunchOpensTheFileTheActiveDesignWasSavedToAtQuit() async throws {
+        let fixture = try Fixture()
+        let preferences = TestPreferences(codex: "/nonexistent/codex")
+        var originals: [URL] = []
+        defer {
+            for url in originals { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path) }
+            preferences.remove(); fixture.cleanUp()
+        }
+        let recent = RecentProjects(defaults: preferences.defaults)
+        func state() -> AppState {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.saveDirectory), python: "/nonexistent/python",
+                                 geometryCache: nil, defaults: preferences.defaults)
+            state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
+            return state
+        }
+        let coordinator = ProjectWindowCoordinator(defaults: preferences.defaults, saveUnsavedProject: { state in
+            await ProjectQuitSave.save(state, chooseAction: { _ in .save }, chooseURL: {
+                fixture.directory.appendingPathComponent("\($0.projectName ?? "") rescued.lad")
+            }, onFailure: { XCTFail("The design should save: \($0)") })
+        })
+        var windows: [UUID] = []
+        for name in ["First", "Second", "Third"] {
+            let state = state(), window = UUID()
+            windows.append(window)
+            state.newProjectWithSubmittedRequest()
+            state.addInitialRevision()
+            try state.renameProject(to: name)
+            coordinator.register(state, id: window, sourceURL: nil)
+            await state.prepareToQuit()
+            let url = try XCTUnwrap(state.projectURL)
+            originals.append(url)
+            // Its file can't be written from now on.
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: url.path)
+            state.prompt = "Rescued \(name)"
+        }
+        coordinator.markActive(windows[1])
+        let recentURLs = Set(recent.urls)
+        XCTAssertEqual(recentURLs.count, 3)
+        let quits = await coordinator.prepareToQuit()
+        XCTAssertTrue(quits)
+        XCTAssertEqual(Set(recent.urls), recentURLs.union(["First", "Second", "Third"].map {
+            ProjectFileOrigin.canonicalURL(fixture.directory.appendingPathComponent("\($0) rescued.lad"))
+        }), "Open Recent keeps the former files.")
+
+        let next = state()
+        next.start()
+        let deadline = ContinuousClock.now + .seconds(15)
+        while next.projectURL == nil, next.error == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(next.projectURL?.lastPathComponent, "Second rescued.lad")
+        XCTAssertEqual(next.prompt, "Rescued Second")
+        next.cancel(); next.newProject()
+    }
+
+    @MainActor
+    func testADesignSavedAtQuitBeforeItsFirstVersionIsListedOnceItHasOne() async throws {
+        let fixture = try Fixture(unavailable: true)
+        let preferences = TestPreferences(codex: "/nonexistent/codex")
+        defer { preferences.remove(); fixture.cleanUp() }
+        let recent = RecentProjects(defaults: preferences.defaults)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.saveDirectory), defaults: preferences.defaults)
+        state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
+        state.newProjectWithSubmittedRequest()
+        await state.prepareToQuit()
+        let target = fixture.directory.appendingPathComponent("Rescued.lad")
+        try await state.saveProjectForQuit(to: target)
+        XCTAssertTrue(recent.urls.isEmpty)
+        // Another design canceled quitting, and work goes on.
+        state.addInitialRevision()
+        await state.prepareToQuit()
+        XCTAssertEqual(recent.urls, [ProjectFileOrigin.canonicalURL(target)])
+    }
+
     private func sourceAttachment() -> SourceAttachment {
         let text = "# complete retained reference\nwidth = 23\n"
         let digest = SHA256.hexDigest(Data(text.utf8))

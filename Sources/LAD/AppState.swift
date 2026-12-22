@@ -975,6 +975,9 @@ final class AppState {
                 pendingProjectRename = false
                 hasUnsavedChanges = false
                 saveStatus = nil
+                // The next launch opens this file. Open Recent keeps the former one too.
+                if !snapshot.revisions.isEmpty { lastNotedRecentURL = ProjectFileOrigin.canonicalURL(url) }
+                rememberAutosavedProject(url)
             }
         } catch {
             if projectSessionID == sessionID, autosaveSequence == sequence {
