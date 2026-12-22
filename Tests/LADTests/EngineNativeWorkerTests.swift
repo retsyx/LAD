@@ -77,6 +77,77 @@ final class EngineNativeWorkerTests: XCTestCase {
         XCTAssertEqual(launches, 1)
     }
 
+    /// A request over its time or memory limit fails clearly without stopping
+    /// the requests after it.
+    @MainActor
+    func testARequestOverItsLimitsFailsAndTheNextStartsAFreshWorker() async throws {
+        try requireRuntime()
+        let engine = EngineService(), python = EngineService.defaultPython
+        func assertStopped(_ kind: EngineBuildFailure.Kind, _ message: String, line: UInt = #line) async {
+            do { _ = try await engine.runtimeInfo(python: python, threads: 1); XCTFail("The request must be stopped.", line: line) }
+            catch let failure as EngineBuildFailure {
+                XCTAssertEqual(failure.kind, kind, line: line)
+                XCTAssertEqual(failure.message, message, line: line)
+                XCTAssertFalse(failure.isRepairable, line: line)
+            } catch { XCTFail("Unexpected error: \(error)", line: line) }
+        }
+        // Loading the CAD runtime alone exceeds both limits.
+        let limits = engine.resourceLimits
+        engine.resourceLimits.nativeRequestTime = .milliseconds(100)
+        await assertStopped(.timeout, "The CAD engine could not inspect the CAD runtime within 0 seconds. Simplify the design and try again.")
+        engine.resourceLimits = limits
+        engine.resourceLimits.memoryBytes = 32 << 20
+        await assertStopped(.resources, "The CAD engine could not inspect the CAD runtime without using more than 32 MB of memory. Simplify the design and try again.")
+        engine.resourceLimits = limits
+        _ = try await engine.runtimeInfo(python: python, threads: 1)
+        let launches = await engine.native.launches
+        XCTAssertEqual(launches, 3)
+        XCTAssertEqual(limits.nativeRequestTime, .seconds(3_600), "Agents wait up to an hour for a motion check.")
+    }
+
+    /// Exact checks run one at a time. Those of a design nobody holds anymore
+    /// are skipped, and those nobody waits for give way to a design waiting to
+    /// be accepted.
+    @MainActor
+    func testVerificationsOfReleasedAndEarlierDesignsGiveWay() async throws {
+        try requireRuntime()
+        let engine = EngineService(), python = EngineService.defaultPython
+        func candidate(_ size: Int) async throws -> PreviewMesh {
+            try await engine.buildPreview(ModelSpec(title: "Box", summary: "A box.", units: "mm",
+                                                    script: "result = cq.Solid.makeBox(\(size), 1, 1)"),
+                                          python: python, threads: 1, verifyLater: true)
+        }
+        let first = try await candidate(1), second = try await candidate(2)
+        var released: PreviewMesh? = try await candidate(3)
+
+        // Reading its request from a pipe nobody writes keeps the verifier busy.
+        let stuck = try await engine.verifier.requestFolder()
+        XCTAssertEqual(mkfifo(stuck.folder.appendingPathComponent("request.json").path, 0o600), 0)
+        let resolved = try await CADRuntimeManager.resolvePython(python)
+        let blocking = Task { try await engine.verifier.perform(folder: stuck.folder, threads: 1, python: resolved) }
+        while await !engine.verifier.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+
+        let ended = expectation(description: "The released design's checks ended while the verifier was busy.")
+        let abandoned = try XCTUnwrap(engine.startVerification(try XCTUnwrap(released), python: python, threads: 1))
+        Task {
+            if case .failure(let error) = await abandoned.result, error is CancellationError { ended.fulfill() }
+        }
+        released = nil
+        await fulfillment(of: [ended], timeout: 20)
+
+        let earlier = try XCTUnwrap(engine.startVerification(first, python: python, threads: 1))
+        let accepting = Task { try await engine.verified(second, python: python, threads: 1) }
+        try await Task.sleep(for: .milliseconds(200))
+        blocking.cancel()
+        let accepted = try await accepting.value
+        XCTAssertEqual(accepted.validatedHash, second.pendingValidationHash)
+        if case .success = await earlier.result { XCTFail("Checks nobody waits for must not delay the accepted design.") }
+        // They start again once the earlier design is wanted after all.
+        let restored = try await engine.verified(first, python: python, threads: 1)
+        XCTAssertEqual(restored.validatedHash, first.pendingValidationHash)
+        withExtendedLifetime(stuck) {}
+    }
+
     /// Design programs write the solids this worker reads, so it runs in their
     /// sandbox: a request outside its own scratch root cannot be read, and
     /// nothing is written there.

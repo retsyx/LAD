@@ -22,6 +22,8 @@ final class EngineBuildArtifacts: @unchecked Sendable {
 
     /// The folder this one was made inside, kept until this one is released.
     private let parent: EngineBuildArtifacts?
+    private let releaseLock = NSLock()
+    private var releaseActions: [@Sendable () -> Void] = []
 
     private init(folder: URL, containsSTEP: Bool, lease: FileHandle, parent: EngineBuildArtifacts?) {
         self.folder = folder
@@ -122,7 +124,13 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         return Darwin.rmdir(item.path) == 0
     }
 
+    /// Run `action` when the last copy is released: nobody can use the build anymore.
+    func whenReleased(_ action: @escaping @Sendable () -> Void) {
+        releaseLock.withLock { releaseActions.append(action) }
+    }
+
     deinit {
+        for action in releaseActions { action() }
         let folder = folder
         STEPExportCache.shared.removeAll(ownedBy: folder)
         try? lease.close()

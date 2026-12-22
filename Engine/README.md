@@ -259,7 +259,9 @@ solids it reads were written by those programs, it runs under the same sandbox
 profile with `OUTPUT` set to its own scratch root, which holds its scratch
 folder and a folder per request. The app stages each solid there as an APFS
 clone, stops the server after two idle minutes, and stops it when a canceled
-request is still running two seconds later.
+request is still running two seconds later. A request fails, and the next one
+starts a fresh server, after one hour (the longest an agent waits for a tool) or
+when the server uses more than a build's memory limit.
 
 Preview builds usually run in a sandboxed worker started before they are
 requested. `worker.py --await-build <fifo> --output <folder>` loads CadQuery,
@@ -278,9 +280,11 @@ limits, and returns `pendingValidationHash` instead of `validatedHash`. A
 build's `model.brep` in a second serving worker, so measurements never wait
 behind it; passing earns the pending receipt. Agent candidates and replays whose
 saved receipt no longer matches display first, while committing a design,
-`lad_validate` and `lad_commit` wait for verification. A failure is a repairable
-design failure, reported with the agent's next tool result; a replayed design
-stays displayed with the reported error.
+`lad_validate` and `lad_commit` wait for verification. Verifications run one at
+a time: one nobody waits for gives way to a design being accepted, and one stops
+once nothing holds its build, because the design was superseded, abandoned or
+closed. A failure is a repairable design failure, reported with the agent's next
+tool result; a replayed design stays displayed with the reported error.
 
 A `{"operation":"remesh"}` request displays a cached build's validated
 `source.brep` without replaying its program. It carries the build request as

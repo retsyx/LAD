@@ -13,15 +13,19 @@ import Foundation
 ///
 /// Requests run one at a time. A canceled caller returns at once; if its
 /// abandoned request has not finished after a short grace period, the worker
-/// is stopped so a long stale request cannot delay the next one. The process
-/// exits when idle, when its engine is released, and when LAD exits, because
-/// it reads its requests from LAD's pipe.
+/// is stopped so a long stale request cannot delay the next one. A request
+/// over the engine's time or memory limit fails and stops the worker too; the
+/// next request starts another. The process exits when idle, when its engine is
+/// released, and when LAD exits, because it reads its requests from LAD's pipe.
 actor CADNativeWorker {
     struct Reply: Decodable, Sendable {
         var id: Int?
         var status: String
         var message: String?
     }
+
+    /// The limit a request exceeded.
+    enum Overrun: Error { case time, memory }
 
     private let temporaryDirectory: URL
     /// The scratch root, kept by the process and the request folders inside
@@ -31,7 +35,7 @@ actor CADNativeWorker {
     private let cancellationGrace: Duration
     private var server: CADNativeServer?
     private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: Int, continuation: CheckedContinuation<Void, Error>)] = []
     private var nextID = 0
     private var runningID: Int?
     private var idleTask: Task<Void, Never>?
@@ -59,23 +63,36 @@ actor CADNativeWorker {
 
     /// Perform the request staged as `request.json` in `folder`, one from
     /// `requestFolder()`. Results and any error report stay in that folder.
-    func perform(folder: URL, threads: Int, python: String) async throws -> Reply {
-        await acquire()
+    /// The time limit starts when the request's turn comes.
+    func perform(folder: URL, threads: Int, python: String, limits: EngineResourceLimits = .standard) async throws -> Reply {
+        try await acquire()
         guard !Task.isCancelled else { release(); throw CancellationError() }
         idleTask?.cancel(); idleTask = nil
         let server: CADNativeServer
         do { server = try running(python: python) } catch { release(); throw error }
-        nextID += 1
-        let id = nextID
+        let id = newID()
         runningID = id
         let request = folder.appendingPathComponent("request.json")
         let handoff = ResultHandoff<Reply>()
+        let watch = Task { [weak self] in
+            let deadline = ContinuousClock.now + limits.nativeRequestTime
+            while (try? await Task.sleep(for: .milliseconds(30))) != nil {
+                let overrun: Overrun
+                if ContinuousClock.now >= deadline { overrun = .time }
+                else if (server.usage?.memoryBytes ?? 0) > limits.memoryBytes { overrun = .memory }
+                else { continue }
+                handoff.resume(with: .failure(overrun))
+                await self?.stop(ifStillRunning: id)
+                return
+            }
+        }
         // The request runs in its own task so a canceled caller can return
         // while the worker finishes or is stopped; the next request waits.
         Task { [weak self] in
             let result: Result<Reply, Error>
             do { result = .success(try await server.send(id: id, request: request, output: folder, threads: threads)) }
             catch { result = .failure(error) }
+            watch.cancel()
             handoff.resume(with: result)
             await self?.finished(id: id, server: server)
         }
@@ -126,13 +143,29 @@ actor CADNativeWorker {
         server = nil
     }
 
-    private func acquire() async {
+    private func newID() -> Int { nextID += 1; return nextID }
+
+    /// Wait for this request's turn. A canceled caller gives up its place.
+    private func acquire() async throws {
         guard busy else { busy = true; return }
-        await withCheckedContinuation { waiters.append($0) }
+        let id = newID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                waiters.append((id, continuation))
+            }
+        } onCancel: {
+            Task { [weak self] in await self?.abandonTurn(of: id) }
+        }
+    }
+
+    private func abandonTurn(of id: Int) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 
     private func release() {
-        guard waiters.isEmpty else { waiters.removeFirst().resume(); return }
+        guard waiters.isEmpty else { waiters.removeFirst().continuation.resume(); return }
         busy = false
         guard server != nil else { return }
         let timeout = idleTimeout
@@ -223,6 +256,8 @@ private final class CADNativeServer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return !stopped && process.isRunning
     }
+
+    var usage: EngineProcessUsage? { isRunning ? EngineProcessUsage(of: process.processIdentifier) : nil }
 
     /// One line of the worker's stdin: a staged request and its output folder.
     private struct Message: Encodable {

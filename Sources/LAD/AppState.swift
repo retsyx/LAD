@@ -351,7 +351,7 @@ final class AppState {
     @ObservationIgnored private var agentPreferenceSubscription: AnyCancellable?
     /// A new design uses the agent for new designs until one is chosen for it.
     @ObservationIgnored private var agentFollowsNewDesignPreference = false
-    private let engine = EngineService()
+    let engine = EngineService()
     /// Validated copies of this Project's imported inputs, which its engines
     /// and agent tasks share.
     var inputCache: CADValidatedInputCache { engine.inputCache }
@@ -412,6 +412,10 @@ final class AppState {
     /// Receipts earned after display by replays whose saved receipt no longer
     /// matched, by native solid path. The displayed preview keeps its value.
     private var verifiedReplayReceipts: [String: String] = [:]
+    /// Waits for the displayed replay's checks.
+    private var replayVerification: Task<Void, Never>?
+    /// Displayed replays, by native solid path, whose checks have no outcome yet.
+    private var unverifiedReplays: Set<String> = []
     private var projectID = UUID()
     private var autosavedProjectURL: URL? {
         didSet { if autosavedProjectURL != oldValue { movedProjectURL = nil; monitorProjectFile() } }
@@ -877,6 +881,8 @@ final class AppState {
     func cancelForClosing(preservingAssemblyMotion: Bool = false) {
         let canceledRequest = hasRequestInProgress
         cancel(preservingAssemblyMotion: preservingAssemblyMotion)
+        // The user can still decide not to quit.
+        if !isQuitting { replayVerification?.cancel() }
         if canceledRequest {
             messages.append(ChatMessage(role: "system", content: Self.canceledRequestNote))
         }
@@ -4791,6 +4797,7 @@ final class AppState {
     /// Goes on with a design that was closing.
     func continueShowing() {
         showStoredRevisionIfNeeded()
+        if let shown = revisions.first(where: { $0.id == builtRevisionID }) { resumeReplayVerification(of: shown) }
         checkForNewerFile()
     }
 
@@ -4807,6 +4814,7 @@ final class AppState {
             mesh = preview; builtRevisionID = revision.id
             viewportCommand = ViewportCommand(.fit)
             activity = "Ready"; isWorking = false; operation = nil
+            resumeReplayVerification(of: revision)
             return true
         }
 
@@ -4868,14 +4876,18 @@ final class AppState {
 
     /// A displayed replay whose saved receipt no longer matched finishes its
     /// exact checks and STEP verification here, then records its receipt. A
-    /// failure is reported without removing the displayed design.
+    /// failure is reported without removing the displayed design. The checks of
+    /// a version displayed earlier give way to these.
     private func verifyReplay(_ preview: PreviewMesh, revisionID: UUID) {
         guard preview.pendingValidationHash != nil, let path = preview.brepPath else { return }
         let runtime = python, cores = threads, session = projectSessionID
-        Task { [weak self] in
+        replayVerification?.cancel()
+        unverifiedReplays.insert(path)
+        replayVerification = Task { [weak self] in
             guard let self else { return }
             do {
                 let verified = try await engine.verified(preview, python: runtime, threads: cores)
+                unverifiedReplays.remove(path)
                 guard projectSessionID == session, let receipt = verified.validatedHash,
                       let index = revisions.firstIndex(where: { $0.id == revisionID }),
                       revisions[index].preview?.brepPath == path else { return }
@@ -4889,11 +4901,19 @@ final class AppState {
                 autosaveDerived()
             } catch is CancellationError {
             } catch {
+                unverifiedReplays.remove(path)
                 guard projectSessionID == session, revisions.contains(where: { $0.id == revisionID && $0.preview?.brepPath == path })
                 else { return }
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    /// Checks that gave way to another version or to closing the design start
+    /// again when the design shows this version.
+    private func resumeReplayVerification(of revision: ProjectRevision) {
+        guard let preview = revision.preview, let path = preview.brepPath, unverifiedReplays.contains(path) else { return }
+        verifyReplay(preview, revisionID: revision.id)
     }
 
     /// Keep a newly built, displayed version's geometry for later sessions

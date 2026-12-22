@@ -9,9 +9,9 @@ enum EngineExportError: LocalizedError {
     }
 }
 
-/// A sandboxed CAD program run that failed: a design build or a mesh
-/// reconstruction step. `kind` records why, so callers act on the failure
-/// itself rather than on the wording of its message.
+/// A sandboxed CAD program run that failed: a design build, a mesh
+/// reconstruction step or a native request. `kind` records why, so callers act
+/// on the failure itself rather than on the wording of its message.
 struct EngineBuildFailure: LocalizedError {
     enum Kind: Sendable, Equatable {
         /// The worker ran the program and reported that the design failed: a
@@ -21,9 +21,9 @@ struct EngineBuildFailure: LocalizedError {
         case runtime
         /// The macOS sandbox could not start the program.
         case sandbox
-        /// The program exceeded the engine's time limit.
+        /// The program or request exceeded the engine's time limit.
         case timeout
-        /// The program exceeded the engine's disk or memory limit.
+        /// The program or request exceeded the engine's disk or memory limit.
         case resources
         /// The engine stopped without reporting why.
         case engine
@@ -176,11 +176,20 @@ final class EngineService {
     let verifier: CADNativeWorker
     /// Validated copies of imported inputs, shared only by one Project's engines.
     var inputCache: CADValidatedInputCache
-    /// Disk and memory ceilings for this engine's sandboxed programs.
+    /// Ceilings for this engine's sandboxed programs and native requests.
     var resourceLimits = EngineResourceLimits.standard
-    /// Each deferred verification by native solid path, retained for reuse.
-    private var verifications: [String: Task<String, Error>] = [:]
-    private var verificationOrder: [String] = []
+    /// The exact checks of one preview, which everyone who needs them shares.
+    private final class Verification {
+        let path: String
+        var task: Task<String, Error>!
+        var isFinished = false
+        /// Callers waiting for the outcome.
+        var waiting = 0
+
+        init(path: String) { self.path = path }
+    }
+    /// Deferred verifications in the order they started, retained for reuse.
+    private var verifications: [Verification] = []
 
     /// A sandboxed build worker started before this engine's next build, with
     /// the CAD runtime already loaded. It serves exactly one build.
@@ -233,12 +242,18 @@ final class EngineService {
                              verifyLater: verifyLater, validateInputs: validateInputs, checking: checking)
     }
 
-    /// Start the checks a preview deferred, unless they already started.
+    /// Start the checks a preview deferred, unless they already started. They
+    /// stop once nothing holds the preview's build: its design was superseded,
+    /// abandoned or closed.
     @discardableResult
     func startVerification(_ preview: PreviewMesh, python: String, threads: Int) -> Task<String, Error>? {
+        verification(of: preview, python: python, threads: threads)?.task
+    }
+
+    private func verification(of preview: PreviewMesh, python: String, threads: Int) -> Verification? {
         guard let receipt = preview.pendingValidationHash, let path = preview.brepPath else { return nil }
-        if let running = verifications[path] { return running }
-        let task: Task<String, Error>
+        if let started = verifications.first(where: { $0.path == path }) { return started }
+        let verification = Verification(path: path)
         do {
             let source = try nativeSource(preview)
             // The worker compares STEP with the parts the build measured.
@@ -248,26 +263,45 @@ final class EngineService {
             }
             let expected = parts.map { EngineWorkerRequest.ExpectedPart(volume: $0.volume, area: $0.area, bounds: $0.bounds,
                                                                         centroid: $0.centroid) }
-            task = Task { @MainActor [self] in
+            let url = source.url, validated = source.validated
+            let task = Task { @MainActor [self, weak artifacts = source.artifacts] in
+                defer { verification.isFinished = true }
                 _ = try await runNative(on: verifier, python: python, threads: threads, action: "verify this design",
-                                        designFailures: true) { folder in
+                                        designFailures: true) { [weak artifacts] folder in
+                    guard let artifacts else { throw CancellationError() }
+                    let source = NativeSource(url: url, validated: validated, artifacts: artifacts)
                     try EngineWorkerRequest.verify(Self.stageNative(source, into: folder), expectedParts: expected).write(to: folder)
                 }
                 return receipt
             }
+            source.artifacts.whenReleased { task.cancel() }
+            verification.task = task
         } catch {
-            task = Task { throw error }
+            verification.task = Task { throw error }
+            verification.isFinished = true
         }
-        verifications[path] = task
-        verificationOrder.append(path)
-        while verificationOrder.count > 64 { verifications[verificationOrder.removeFirst()] = nil }
-        return task
+        verifications.append(verification)
+        if verifications.count > 64 { verifications.removeFirst() }
+        return verification
+    }
+
+    /// Checks nobody waits for give way to a design that is waiting to be
+    /// accepted. They start again if they are needed after all.
+    private func yieldVerifier(to next: Verification) {
+        guard !next.isFinished else { return }
+        let earlier = verifications.prefix { $0 !== next }.filter { !$0.isFinished && $0.waiting == 0 }
+        for verification in earlier { verification.task.cancel() }
+        verifications.removeAll { verification in earlier.contains { $0 === verification } }
     }
 
     /// The preview with its validation receipt once the exact checks and STEP
     /// verification it deferred pass. A canceled caller stops waiting at once.
     func verified(_ preview: PreviewMesh, python: String, threads: Int) async throws -> PreviewMesh {
-        guard let task = startVerification(preview, python: python, threads: threads) else { return preview }
+        guard let verification = verification(of: preview, python: python, threads: threads) else { return preview }
+        yieldVerifier(to: verification)
+        verification.waiting += 1
+        defer { verification.waiting -= 1 }
+        let task = verification.task!
         let handoff = ResultHandoff<String>()
         let receipt: String
         do {
@@ -282,7 +316,7 @@ final class EngineService {
         } catch {
             // Only a rejected design is a lasting verdict; a later call retries
             // a verification the engine could not complete.
-            if !(error is CancellationError), let path = preview.brepPath, verifications[path] == task { verifications[path] = nil }
+            if !(error is CancellationError) { verifications.removeAll { $0 === verification } }
             throw error
         }
         var verified = preview
@@ -805,8 +839,15 @@ final class EngineService {
         try Task.checkCancellation()
         let python = try await CADRuntimeManager.resolvePython(python)
         let reply: CADNativeWorker.Reply
-        do { reply = try await worker.perform(folder: folder, threads: max(1, min(256, threads)), python: python) }
+        let limits = resourceLimits
+        do { reply = try await worker.perform(folder: folder, threads: max(1, min(256, threads)), python: python, limits: limits) }
         catch is CancellationError { throw CancellationError() }
+        catch let overrun as CADNativeWorker.Overrun {
+            let time = limits.nativeRequestTime.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+            let memory = ByteCountFormatter.string(fromByteCount: Int64(clamping: limits.memoryBytes), countStyle: .memory)
+            throw EngineBuildFailure(kind: overrun == .time ? .timeout : .resources,
+                message: "The CAD engine could not \(action) \(overrun == .time ? "within \(time)" : "without using more than \(memory) of memory"). Simplify the design and try again.")
+        }
         catch {
             // A worker the sandbox could not start fails as a build would.
             let failure = EngineBuildFailure(action: action, sandboxed: true, diagnostic: .init(text: error.localizedDescription))

@@ -2,15 +2,19 @@ import Darwin
 import Foundation
 
 /// Ceilings that stop a sandboxed program before it exhausts the Mac's disk or
-/// memory. The engine's time limit bounds its CPU.
+/// memory. The engine's time limits bound its CPU.
 struct EngineResourceLimits: Sendable, Equatable {
     /// Bytes a program may write in all: its native solid, STEP, preview, logs
     /// and scratch files, including those it replaces or deletes.
     var outputBytes: Int
     /// Files and folders it may add to those LAD staged in its build folder.
     var outputEntries: Int
-    /// Its process's physical memory footprint.
+    /// Its process's physical memory footprint, as for the native worker's.
     var memoryBytes: UInt64
+    /// How long one native request may take. The largest real designs export in
+    /// seconds and verify within two minutes on a busy Mac, but a motion check
+    /// measures up to 2,888 clearances, for which agents wait up to an hour.
+    var nativeRequestTime: Duration = .seconds(3_600)
 
     /// Memory stops at three quarters of the Mac's, leaving the rest of the
     /// system room to respond before a runaway program is stopped.
