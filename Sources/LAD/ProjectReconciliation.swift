@@ -66,7 +66,11 @@ enum ProjectReconciliation {
 
         let audits = taskAudits(file: file.taskAudits ?? [], open: open.taskAudits ?? [], base: base.taskAudits ?? [])
         project.taskAudits = audits.isEmpty ? nil : audits
-        if audits != file.taskAudits ?? [] { needsSave = true }
+        // The other Mac takes a task running here for interrupted. Correcting
+        // that before the task ends would have both Macs answer each other.
+        let running = Set(audits.filter { $0.status == "running" }.map(\.id))
+        let corrected = running.intersection((file.taskAudits ?? []).filter { $0.status == "interrupted" }.map(\.id))
+        if audits.filter({ !corrected.contains($0.id) }) != (file.taskAudits ?? []).filter({ !corrected.contains($0.id) }) { needsSave = true }
 
         let files = Dictionary(file.revisions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let opens = Dictionary(open.revisions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

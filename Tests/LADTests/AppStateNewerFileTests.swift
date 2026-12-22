@@ -459,6 +459,34 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertNil(here.saveConflict); XCTAssertNil(there.saveConflict)
     }
 
+    func testJointsMovedElsewhereMoveHereAndLeaveARunningRequestAlone() async throws {
+        let codex = try FakeCodex(responseJSON: Self.reply, delay: 6)
+        let fixture = try await Fixture(self, codex: codex, moving: true)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        func angle(_ state: AppState) -> Double? { state.assemblyPose?.positions["hinge"].map { ($0 * 1_000).rounded() / 1_000 } }
+        try await fixture.waitUntil("both are idle") {
+            !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking && angle(here) == 0 && angle(there) == 0
+        }
+        there.setJointPosition("hinge", to: 40)
+        try await fixture.waitUntil("the arm moves here") { angle(here) == 40 && !here.hasUnsavedChanges }
+        here.prompt = "Asked here"
+        here.submit()
+        XCTAssertTrue(here.hasRequestInProgress)
+        try await fixture.waitUntil("the request shows elsewhere") { there.messages.contains { $0.content == "Asked here" } && !there.isSolvingAssembly }
+        there.setJointPosition("hinge", to: -75)
+        try await fixture.waitUntil("the arm moves here during the request") { angle(here) == -75 }
+        XCTAssertTrue(here.hasRequestInProgress)
+        try await fixture.waitUntil("the reply shows on both") {
+            [here, there].allSatisfy { $0.messages.last?.content == "Done." && !$0.hasUnsavedChanges && !$0.hasRequestInProgress }
+        }
+        XCTAssertEqual(angle(here), -75); XCTAssertEqual(angle(there), -75)
+        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).revisions.last?.jointPositions?["hinge"] ?? 0, -75, accuracy: 1e-6)
+        XCTAssertNil(here.saveConflict); XCTAssertNil(there.saveConflict)
+        let saves = here.startedSaves + there.startedSaves
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(here.startedSaves + there.startedSaves, saves)
+    }
+
     func testAnExternalAgentsWorkGoesOnThroughViewChangesElsewhere() async throws {
         let fixture = try await Fixture(self)
         let here = fixture.state, there = try fixture.openElsewhere()
@@ -469,11 +497,30 @@ final class AppStateNewerFileTests: XCTestCase {
         let token = here.agentStateToken
         there.showGrid.toggle()
         try await fixture.waitUntil("the view change shows here") { here.showGrid == there.showGrid && !here.hasUnsavedChanges }
-        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).taskAudits?.first?.status, "running")
         XCTAssertEqual(here.agentStateToken, token)
         XCTAssertTrue(here.projectActivity.isRunningExternal(id: id))
         here.finishExternalAgentAudit(id: id, status: "completed")
         try await fixture.waitUntil("its end shows elsewhere") { there.taskAudits.first { $0.id == id }?.status == "completed" }
+    }
+
+    func testExternalAgentsOnBothMacsDoNotMakeThemSaveInTurns() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        let client = ProjectExternalAgentIdentity(clientID: UUID().uuidString, name: "Agent"), first = UUID(), second = UUID()
+        try here.beginExternalAgentAudit(id: first, client: client, request: "One")
+        try await fixture.waitUntil("the first task shows elsewhere") { there.taskAudits.contains { $0.id == first } }
+        try there.beginExternalAgentAudit(id: second, client: client, request: "Two")
+        try await fixture.waitUntil("the second task shows here") { here.taskAudits.contains { $0.id == second } }
+        try await Task.sleep(for: .seconds(1))
+        let saves = here.startedSaves + there.startedSaves
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertLessThanOrEqual(here.startedSaves + there.startedSaves - saves, 1)
+        XCTAssertTrue(here.projectActivity.isRunningExternal(id: first)); XCTAssertTrue(there.projectActivity.isRunningExternal(id: second))
+        here.finishExternalAgentAudit(id: first, status: "completed"); there.finishExternalAgentAudit(id: second, status: "completed")
+        try await fixture.waitUntil("both ends show on both") {
+            [here, there].allSatisfy { state in state.taskAudits.map(\.status) == ["completed", "completed"] && !state.hasUnsavedChanges }
+        }
     }
 
     func testLookingAtAnOlderVersionGoesOnWhileMessagesArrive() async throws {
@@ -674,6 +721,101 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertEqual(saved.projectName, "My bracket")
     }
 
+    func testAnIdleDesignSavesItsNewFileNameOnlyWhenItCloses() async throws {
+        let fixture = try await Fixture(self)
+        let here = fixture.state, there = try fixture.openElsewhere()
+        try await fixture.waitUntil("both are idle") { !here.hasUnsavedChanges && !there.hasUnsavedChanges && !there.isWorking }
+        try await Task.sleep(for: .milliseconds(500))
+        let saves = here.startedSaves + there.startedSaves
+        let renamed = fixture.directory.appendingPathComponent("My bracket.lad")
+        try FileManager.default.moveItem(at: fixture.url, to: renamed)
+        try await fixture.waitUntil("both show the name") { here.projectDisplayName == "My bracket" && there.projectDisplayName == "My bracket" }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(here.startedSaves + there.startedSaves, saves)
+        XCTAssertFalse(here.hasUnsavedChanges)
+        await here.prepareToQuit()
+        XCTAssertFalse(here.hasUnsavedChanges, here.saveStatus ?? "")
+        XCTAssertEqual(try ProjectStore.read(from: renamed, caching: false).projectName, "My bracket")
+        await there.prepareToQuit()
+        XCTAssertFalse(there.hasUnsavedChanges, there.saveStatus ?? "")
+        XCTAssertNil(there.saveConflict)
+        XCTAssertEqual(try fixture.designs(), ["My bracket.lad"])
+    }
+
+    func testTypingAfterARenameGoesOnUnderTheNewName() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        try state.renameProject(to: "Wall bracket")
+        let renamed = fixture.directory.appendingPathComponent("Wall bracket.lad")
+        // Each letter supersedes the save before it.
+        for step in 0..<20 {
+            state.prompt += "x"
+            try await Task.sleep(for: .milliseconds(100))
+            guard step == 10 else { continue }
+            var project = try ProjectStore.read(from: renamed, caching: false)
+            project.messages.append(ChatMessage(role: "user", content: "Asked elsewhere"))
+            try ProjectStore.write(project, to: renamed, thumbnail: project.thumbnailData)
+        }
+        try await fixture.waitUntil("the change elsewhere shows") { state.messages.last?.content == "Asked elsewhere" && !state.hasUnsavedChanges }
+        XCTAssertNil(state.saveConflict)
+        XCTAssertEqual(state.projectURL?.lastPathComponent, "Wall bracket.lad")
+        XCTAssertEqual(try fixture.designs(), ["Wall bracket.lad"])
+        XCTAssertEqual(try ProjectStore.read(from: renamed, caching: false).draftPrompt, String(repeating: "x", count: 20))
+        let saves = state.startedSaves
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(state.startedSaves, saves)
+    }
+
+    func testABackupIsNotTakenForTheMovedDesign() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let backup = fixture.directory.appendingPathComponent("Backup.lad")
+        // As Save Design As does. The copy is the later file.
+        try await Task.sleep(for: .milliseconds(1100))
+        try await ProjectAutosaveStore(rootDirectory: fixture.directory).writeCopy(try ProjectStore.read(from: fixture.url, caching: false), to: backup)
+        let contents = try ProjectStore.readArchive(from: backup)
+        try fixture.moveToArchive(fixture.url)
+        try await Task.sleep(for: .seconds(1))
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        try await fixture.waitUntil("the save fails") { state.saveStatus?.hasPrefix("Not saved: The design changed outside LAD.") == true }
+        XCTAssertEqual(state.projectURL?.lastPathComponent, "Design.lad")
+        XCTAssertEqual(try ProjectStore.readArchive(from: backup), contents)
+    }
+
+    func testTwoCopiesOpenInTwoWindowsStayApart() async throws {
+        let fixture = try await Fixture(self)
+        let first = fixture.state, second = fixture.newState()
+        let duplicate = fixture.directory.appendingPathComponent("Design copy.lad")
+        try FileManager.default.copyItem(at: fixture.url, to: duplicate)
+        second.loadProject(try ProjectAutosaveStore.readProject(from: duplicate), from: duplicate)
+        try await fixture.waitUntil("the copy is open") { !second.isWorking && !second.hasUnsavedChanges }
+        try await Task.sleep(for: .milliseconds(1100))
+        second.messages.append(ChatMessage(role: "user", content: "Only in the copy")); second.showGrid.toggle()
+        try await fixture.waitUntil("the copy is saved") { !second.hasUnsavedChanges }
+        try fixture.moveToArchive(fixture.url)
+        try await Task.sleep(for: .seconds(1))
+        first.checkForNewerFile()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(first.projectURL?.lastPathComponent, "Design.lad")
+        XCTAssertEqual(first.messages.map(\.content), ["Make a bracket"])
+    }
+
+    func testACopyOpenedInTheSameWindowDoesNotLeadBackToTheOriginal() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        let duplicate = fixture.directory.appendingPathComponent("Design copy.lad")
+        try FileManager.default.copyItem(at: fixture.url, to: duplicate)
+        state.showGrid.toggle()
+        try await fixture.waitUntil("the original is saved") { !state.hasUnsavedChanges }
+        let original = try fixture.bytes()
+        state.loadProject(try ProjectAutosaveStore.readProject(from: duplicate), from: duplicate)
+        try fixture.moveToArchive(duplicate)
+        state.messages.append(ChatMessage(role: "user", content: "Asked in the copy")); state.showGrid.toggle()
+        try await fixture.waitUntil("the save fails") { state.saveStatus?.hasPrefix("Not saved: The design changed outside LAD.") == true }
+        XCTAssertEqual(state.projectURL?.lastPathComponent, "Design copy.lad")
+        XCTAssertEqual(try fixture.bytes(), original)
+    }
+
     func testAnOlderCopyIsNotTakenForTheDeletedDesign() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
@@ -691,6 +833,42 @@ final class AppStateNewerFileTests: XCTestCase {
     }
 
     // MARK: - Choices in unusual places
+
+    func testEachChoiceWorksAfterTheFileWasRenamedElsewhere() async throws {
+        for choice in [ProjectSaveConflictPrompt.Choice.useNewer, .overwrite, .keepBoth] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            try fixture.changeBothSides()
+            try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+            try await state.resolveSaveConflict(.cancel)
+            let renamed = fixture.directory.appendingPathComponent("Wall bracket.lad")
+            try FileManager.default.moveItem(at: fixture.url, to: renamed)
+            try await Task.sleep(for: .milliseconds(300))
+            try await state.resolveSaveConflict(choice)
+            XCTAssertNil(state.saveConflict, "\(choice)")
+            try await fixture.waitUntil("\(choice) is saved") { !state.hasUnsavedChanges }
+            let files = try fixture.designs()
+            let contents = try files.map { try ProjectStore.read(from: fixture.directory.appendingPathComponent($0), caching: false).messages.last?.content }
+            switch choice {
+            case .keepBoth: XCTAssertEqual(Set(contents), ["Asked here", "Asked elsewhere"], "\(files)")
+            case .useNewer: XCTAssertEqual(contents, ["Asked elsewhere"], "\(files)")
+            default: XCTAssertEqual(contents, ["Asked here"], "\(files)")
+            }
+            XCTAssertEqual(state.messages.last?.content, choice == .overwrite ? "Asked here" : "Asked elsewhere")
+        }
+    }
+
+    func testOverwritingReplacesAPackageWithoutItsManifest() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        state.newerFileArrivalLimit = .milliseconds(500)
+        try FileManager.default.removeItem(at: fixture.url.appendingPathComponent("project.json"))
+        state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+        try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        try await state.resolveSaveConflict(.overwrite)
+        XCTAssertNil(state.saveConflict); XCTAssertFalse(state.hasUnsavedChanges)
+        XCTAssertEqual(try ProjectStore.read(from: fixture.url, caching: false).messages.last?.content, "Asked here")
+    }
 
     func testOverwritingReplacesAnotherDesignInTheFilesPlace() async throws {
         let fixture = try await Fixture(self)
@@ -758,7 +936,7 @@ final class AppStateNewerFileTests: XCTestCase {
         let fixture = try await Fixture(self)
         let changed = expectation(description: "Reported")
         changed.assertForOverFulfill = false
-        let monitor = ProjectFileMonitor(url: fixture.url) { changed.fulfill() }
+        let monitor = ProjectFileMonitor(url: fixture.url) { _ in changed.fulfill() }
         try await Task.sleep(for: .milliseconds(200))
         try fixture.changeElsewhere { $0.showGrid = false }
         await fulfillment(of: [changed], timeout: 5)
@@ -780,7 +958,8 @@ final class AppStateNewerFileTests: XCTestCase {
         let directory: URL
         let url: URL
         let state: AppState
-        let parts = [PartNode(id: "body", name: "Body", solidIndices: [0])]
+        let parts: [PartNode]
+        private let motion: AssemblyMotion?
         private let cache: CADGeometryCache
         private let preferences: TestPreferences
         private var states: [AppState] = []
@@ -788,7 +967,11 @@ final class AppStateNewerFileTests: XCTestCase {
         /// Requests start only with a real runtime.
         private let python: String?
 
-        init(_ test: XCTestCase, codex: FakeCodex? = nil) async throws {
+        init(_ test: XCTestCase, codex: FakeCodex? = nil, moving: Bool = false) async throws {
+            parts = [PartNode(id: "body", name: "Body", solidIndices: [0])] + (moving ? [PartNode(id: "arm", name: "Arm", solidIndices: [1])] : [])
+            motion = moving ? AssemblyMotion(grounded: ["body"], connectors: [
+                AssemblyConnector(id: "a", part: "body", origin: [0, 0, 0]), AssemblyConnector(id: "b", part: "arm", origin: [0, 0, 0])
+            ], joints: [AssemblyJoint(id: "hinge", name: "Arm angle", type: .revolute, parent: "a", child: "b", limits: [-120, 120])]) : nil
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-newer-file-\(UUID())", isDirectory: true)
             directory = root.appendingPathComponent("designs", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -842,11 +1025,15 @@ final class AppStateNewerFileTests: XCTestCase {
             let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID(), containsSTEP: false)
             let brep = artifacts.folder.appendingPathComponent("model.brep")
             try Data("DBRep_DrawableShape\n\nCASCADE Topology V3\n".utf8).write(to: brep)
-            let preview = PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [[0, 1, 2]], edges: [[0, 0, 0, 1, 0, 0]],
-                                      bounds: [0, 0, 0, 1, 1, 0], volume: 1, area: 0.5, solids: 1, faces: 1, buildSeconds: 0, threads: 1,
-                                      stepPath: artifacts.folder.appendingPathComponent("model.step").path, triangleSolids: [0], edgeSolids: [0],
+            var preview = PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: parts.map { _ in [0, 1, 2] },
+                                      edges: parts.map { _ in [0, 0, 0, 1, 0, 0] },
+                                      bounds: [0, 0, 0, 1, 1, 0], volume: 1, area: 0.5, solids: parts.count, faces: parts.count, buildSeconds: 0, threads: 1,
+                                      stepPath: artifacts.folder.appendingPathComponent("model.step").path,
+                                      triangleSolids: Array(parts.indices), edgeSolids: Array(parts.indices),
                                       parts: parts, brepPath: brep.path, normals: [[0, 0, 1], [0, 0, 1], [0, 0, 1]],
                                       validatedHash: String(repeating: "a", count: 64), buildArtifacts: artifacts)
+            preview.assemblyMotion = motion
+            preview.assemblyPose = try motion?.solve(parts: parts)
             await cache.store(preview, for: model, python: state.python).value
             return model
         }
@@ -872,6 +1059,12 @@ final class AppStateNewerFileTests: XCTestCase {
             let elsewhere = directory.appendingPathComponent(".other")
             try ProjectStore.write(other, to: elsewhere, thumbnail: other.thumbnailData)
             _ = try FileManager.default.replaceItemAt(url, withItemAt: elsewhere)
+        }
+
+        func moveToArchive(_ url: URL) throws {
+            let archive = directory.appendingPathComponent("Archive", isDirectory: true)
+            try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: url, to: archive.appendingPathComponent(url.lastPathComponent))
         }
 
         /// Leaves a manifest from a later LAD, or half of one.

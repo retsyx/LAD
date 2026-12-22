@@ -412,7 +412,7 @@ final class AppState {
     private var verifiedReplayReceipts: [String: String] = [:]
     private var projectID = UUID()
     private var autosavedProjectURL: URL? {
-        didSet { if autosavedProjectURL != oldValue { monitorProjectFile() } }
+        didSet { if autosavedProjectURL != oldValue { movedProjectURL = nil; monitorProjectFile() } }
     }
     private var projectFileOrigin: ProjectFileOrigin?
     /// The design as last loaded from its file or saved to it. Only what
@@ -420,6 +420,11 @@ final class AppState {
     @ObservationIgnored private var savedProject: LADProject?
     @ObservationIgnored private var savedSequence = 0
     @ObservationIgnored private var projectFileMonitor: ProjectFileMonitor?
+    /// Where the system saw the file go.
+    @ObservationIgnored private var movedProjectURL: URL?
+    /// The design took the name its file was given, which is saved with the
+    /// next change or when the design closes.
+    @ObservationIgnored private var savesGivenName = false
     @ObservationIgnored private var projectFileCheck: Task<Void, Never>?
     @ObservationIgnored private var projectFileCheckRepeats = false
     /// A newer file waits for the current work to end. Saves and the queue
@@ -886,7 +891,7 @@ final class AppState {
         stopCheckingProjectFile()
         // Another Mac can save again while this window brings in its version.
         for remaining in (0..<4).reversed() {
-            if holdsDerivedSaves, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
+            if holdsDerivedSaves, !savesGivenName, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
             do { return try await saveProjectNow() }
             catch where error is ProjectSaveConflict || error is ProjectFileMissing {
                 let found = remaining > 0 ? try await bringInNewerFileWhileClosing(error) : false
@@ -994,7 +999,8 @@ final class AppState {
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
         stopCheckingProjectFile()
-        savedProject = nil; holdsDerivedSaves = false; needsStoredRevision = false
+        autosaveStore.forgetObservedFiles()
+        savedProject = nil; savesGivenName = false; holdsDerivedSaves = false; needsStoredRevision = false
         projectFileOrigin = nil
         projectSessionID = UUID()
         projectID = UUID()
@@ -4197,10 +4203,15 @@ final class AppState {
                 let url = try await autosaveStore.write(project: snapshot, projectID: documentID, title: name,
                                                        sequence: sequence, preferredURL: preferredURL,
                                                        preferExactName: preferExactName)
-                if projectSessionID == sessionID { noteSaved(snapshot, sequence: sequence) }
+                if projectSessionID == sessionID {
+                    // The file has its name even when the design changed meanwhile.
+                    if sequence > savedSequence {
+                        if projectURL != url { projectURL = url }
+                        autosavedProjectURL = url
+                    }
+                    noteSaved(snapshot, sequence: sequence)
+                }
                 if projectSessionID == sessionID, autosaveSequence == sequence {
-                    if projectURL != url { projectURL = url }
-                    autosavedProjectURL = url
                     rememberAutosavedProject(url)
                     pendingProjectRename = false
                     hasUnsavedChanges = false
@@ -4248,7 +4259,7 @@ final class AppState {
     }
 
     func resolveSaveConflict(_ choice: ProjectSaveConflictPrompt.Choice, closing: Bool = false) async throws {
-        guard let conflict = saveConflict, projectReady, !preserveUnreadableSession else { return }
+        guard var conflict = saveConflict, projectReady, !preserveUnreadableSession else { return }
         if case .cancel = choice { presentedSaveConflict = conflict; return }
         // A request sent meanwhile, from another window of the design,
         // finishes on the version it is changing. Then the design asks again.
@@ -4260,6 +4271,12 @@ final class AppState {
         startedSaves += 1
         saveStatus = "Saving…"; hasUnsavedChanges = true
         do {
+            // The file can have another name since the design asked.
+            if let url = try? await autosaveStore.locateFile(projectID: projectID, at: conflict.file.url, movedTo: movedProjectURL) {
+                guard projectSessionID == session else { return }
+                followFile(to: url)
+                conflict.file.url = ProjectFileOrigin.canonicalURL(url)
+            }
             switch choice {
             case .cancel: return
             case .overwrite: try await overwriteChangedFile(conflict)
@@ -4360,6 +4377,7 @@ final class AppState {
         guard sequence > savedSequence else { return }
         savedSequence = sequence
         savedProject = Self.withoutPreviews(snapshot)
+        savesGivenName = false
     }
 
     private func hasChangesSinceSaved() -> Bool {
@@ -4368,8 +4386,12 @@ final class AppState {
 
     private func monitorProjectFile() {
         projectFileMonitor = autosavedProjectURL.map { url in
-            ProjectFileMonitor(url: url) { [weak self] in
-                Task { @MainActor in self?.checkForNewerFile() }
+            ProjectFileMonitor(url: url) { [weak self] location in
+                Task { @MainActor in
+                    guard let self, self.autosavedProjectURL == url else { return }
+                    if location != url { self.movedProjectURL = location }
+                    self.checkForNewerFile()
+                }
             }
         }
     }
@@ -4483,7 +4505,7 @@ final class AppState {
     private func bringInNewerFile(displaying: Bool) async throws -> Bool {
         guard let url = autosavedProjectURL else { return false }
         let session = projectSessionID
-        let state = try await autosaveStore.checkFile(projectID: projectID, origin: projectFileOrigin, at: url)
+        let state = try await autosaveStore.checkFile(projectID: projectID, origin: projectFileOrigin, at: url, movedTo: movedProjectURL)
         guard projectSessionID == session, !Task.isCancelled else { return false }
         guard case .newer(let newer) = state else {
             newerFileWaits = false
@@ -4515,8 +4537,11 @@ final class AppState {
             if let merge {
                 show(merge, of: file, displaying: displaying)
                 if let name = newer.givenName, projectName == file.projectName {
+                    // Every Mac with the design open sees the name, so none saves it at once.
                     projectName = name
-                    if displaying { autosave() } else { hasUnsavedChanges = true }
+                    savedProject?.projectName = name
+                    savesGivenName = true
+                    if !displaying { hasUnsavedChanges = true }
                 }
             } else if let origin = file.fileOrigin {
                 hasUnsavedChanges = true
@@ -4556,6 +4581,7 @@ final class AppState {
         // Saves already on their way started from the former file.
         autosaveSequence += 1
         projectFileOrigin = file.fileOrigin
+        savesGivenName = false
         if let id = file.projectID, id != projectID {
             projectID = id
             if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }

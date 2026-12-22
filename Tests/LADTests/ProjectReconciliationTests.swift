@@ -138,7 +138,7 @@ final class ProjectReconciliationTests: XCTestCase {
         file.taskAudits?[0].status = "interrupted"
         let running = try XCTUnwrap(ProjectReconciliation.merge(file: file, open: base, base: base))
         XCTAssertEqual(running.project.taskAudits?.first?.status, "running", "Another Mac can't end a task running here")
-        XCTAssertTrue(running.needsSave)
+        XCTAssertFalse(running.needsSave, "Its end is saved, not each correction")
     }
 
     private func project() -> LADProject {
