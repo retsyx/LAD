@@ -564,6 +564,7 @@ final class AppState {
 
     private static let recentProjectPathKey = "lastAutosavedProjectPath"
     private static let recentProjectIDKey = "lastAutosavedProjectID"
+    private static let recentProjectFileNumberKey = "lastAutosavedProjectFileNumber"
     static func recentProjectURL(defaults: UserDefaults) -> URL? {
         defaults.string(forKey: recentProjectPathKey).map { URL(fileURLWithPath: $0) }
     }
@@ -814,16 +815,19 @@ final class AppState {
         let token = UUID()
         let recentURL = Self.recentProjectURL(defaults: defaults)
         let recentID = defaults.string(forKey: Self.recentProjectIDKey).flatMap(UUID.init(uuidString:))
+        let recentNumber = recentURL.flatMap { recentFileNumber(at: $0, projectID: recentID) }
         operationID = token; isWorking = true; activity = "Restoring session…"
         operation = Task {
             do {
                 let saved: LADProject
                 let source: URL?
+                var warning: String?
                 if recentURL != nil || recentID != nil {
-                    guard let restored = try await autosaveStore.restoreRecent(preferredURL: recentURL, projectID: recentID) else {
+                    guard let restored = try await autosaveStore.restoreRecent(preferredURL: recentURL, projectID: recentID, fileNumber: recentNumber) else {
                         throw LADError.message("The last design could not be found. Open its .lad file to continue.")
                     }
                     saved = restored.project; source = restored.url
+                    warning = recentURL.flatMap { Self.warning(restoring: restored, insteadOf: $0) }
                 } else if let restored = try await autosaveStore.restoreRecent(preferredURL: nil, projectID: nil) {
                     saved = restored.project; source = restored.url
                 } else {
@@ -838,15 +842,31 @@ final class AppState {
                 if let source { rememberAutosavedProject(source) }
                 if !loadStoredRevision(), let model = current { buildExisting(model) }
                 else if current == nil { isWorking = false; activity = "Ready"; operation = nil }
+                if let warning { error = warning }
                 if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosave() }
             } catch {
                 guard operationID == token else { return }
                 preserveUnreadableSession = true
-                self.error = "The previous design could not be restored. Its file has been preserved. Open a design or start a new design.\n\n\(error.localizedDescription)"
+                self.error = error is ProjectUnavailable ? error.localizedDescription
+                    : "The previous design could not be restored. Its file has been preserved. Open a design or start a new design.\n\n\(error.localizedDescription)"
                 saveStatus = "Not saved: \(error.localizedDescription)"
                 isWorking = false; activity = "Design could not be restored"; operation = nil
             }
         }
+    }
+
+    private func recentFileNumber(at url: URL, projectID: UUID?) -> UInt64? {
+        guard defaults.string(forKey: Self.recentProjectPathKey) == url.path,
+              defaults.string(forKey: Self.recentProjectIDKey) == projectID?.uuidString else { return nil }
+        return (defaults.object(forKey: Self.recentProjectFileNumberKey) as? NSNumber)?.uint64Value
+    }
+
+    /// Work must not go on in another file of the design unnoticed.
+    private static func warning(restoring restored: ProjectAutosaveStore.RestoredProject, insteadOf url: URL) -> String? {
+        guard restored.mayBeCopy else { return nil }
+        let folder = ProjectSaveLocation.displayName(for: url.deletingLastPathComponent())
+        let shown = ProjectSaveLocation.displayName(for: restored.url.deletingLastPathComponent())
+        return "“\(url.deletingPathExtension().lastPathComponent)” could not be found in \(folder). This window shows “\(restored.url.deletingPathExtension().lastPathComponent)”\(shown == folder ? "" : " in \(shown)"), which holds the same design but may be an older copy."
     }
 
     /// The conversation's note for a request that was stopped.
@@ -3810,15 +3830,19 @@ final class AppState {
             do {
                 let project: LADProject
                 let source: URL
+                var warning: String?
                 if let restoringProjectID,
-                   let restored = try await autosaveStore.restoreRecent(preferredURL: url, projectID: restoringProjectID) {
+                   let restored = try await autosaveStore.restoreRecent(preferredURL: url, projectID: restoringProjectID,
+                                                                        fileNumber: recentFileNumber(at: url, projectID: restoringProjectID)) {
                     project = restored.project; source = restored.url
+                    warning = Self.warning(restoring: restored, insteadOf: url)
                 } else {
                     project = try await Task.detached(priority: .userInitiated) { try ProjectAutosaveStore.readProject(from: url) }.value
                     source = url
                 }
                 guard operationID == token else { return }
                 loadProject(project, from: source)
+                if let warning { error = warning }
             } catch {
                 guard operationID == token else { return }
                 projectReady = wasReady
@@ -4062,6 +4086,10 @@ final class AppState {
         }
         if defaults.string(forKey: Self.recentProjectIDKey) != projectID.uuidString {
             defaults.set(projectID.uuidString, forKey: Self.recentProjectIDKey)
+        }
+        let number = autosaveStore.fileNumber(of: projectID, at: url)
+        if (defaults.object(forKey: Self.recentProjectFileNumberKey) as? NSNumber)?.uint64Value != number {
+            defaults.set(number.map(NSNumber.init(value:)), forKey: Self.recentProjectFileNumberKey)
         }
     }
 
@@ -4608,10 +4636,8 @@ final class AppState {
         givenProjectName = takesGivenName ? givenName : nil
         let name = givenProjectName ?? project.projectName
         if projectName != name { projectName = name }
-        if let id = file.projectID, id != projectID {
-            projectID = id
-            if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }
-        }
+        if let id = file.projectID, id != projectID { projectID = id }
+        if let autosavedProjectURL { rememberAutosavedProject(autosavedProjectURL) }
         pendingProjectRename = isRenamed
         if merge.loadsContents {
             // Agents know the former contents.
@@ -4814,7 +4840,8 @@ final class AppState {
                 if operationID == token { isWorking = false; activity = "Ready"; operation = nil }
             } catch {
                 guard operationID == token else { return }
-                self.error = error.localizedDescription
+                // What was reported since it began still stands.
+                self.error = [self.error, error.localizedDescription].compactMap { $0 }.joined(separator: "\n\n")
                 activity = "Preview needs attention"; isWorking = false; operation = nil
             }
         }

@@ -145,24 +145,46 @@ actor ProjectAutosaveStore {
         throw LADError.message("Could not choose an available design filename in \(directory.path).")
     }
 
-    /// Restore the exact last project, including a renamed file after a crash.
+    struct RestoredProject: Sendable {
+        var project: LADProject
+        var url: URL
+        /// The recorded file is gone, and this can be another file of the
+        /// design, such as a copy.
+        var mayBeCopy = false
+    }
+
+    /// Restore the exact last project, including a renamed file, which
+    /// `fileNumber` tells from copies of the design.
     /// Without a prior identity, the newest project in the default folder is the initial choice.
-    func restoreRecent(preferredURL: URL?, projectID: UUID?) throws -> (project: LADProject, url: URL)? {
+    func restoreRecent(preferredURL: URL?, projectID: UUID?, fileNumber: UInt64? = nil) throws -> RestoredProject? {
         let preferredURL = preferredURL.map(ProjectFileOrigin.documentURL)
-        if let preferredURL, Self.isProjectFile(preferredURL), FileManager.default.fileExists(atPath: preferredURL.path) {
-            let snapshot = try Self.readSnapshot(from: preferredURL)
-            if projectID == nil || snapshot.project.projectID == projectID {
-                if let id = snapshot.project.projectID { saved[id] = SavedFile(url: preferredURL, sequence: -1, fingerprint: snapshot.fingerprint, origin: snapshot.project.fileOrigin!, sourceOrigin: snapshot.project.fileOrigin, managesFilename: isManaged(preferredURL, directory: managedDirectory)) }
-                return (snapshot.project, preferredURL)
-            }
+        func open(_ url: URL, mayBeCopy: Bool = false) throws -> RestoredProject? {
+            let snapshot = try Self.readSnapshot(from: url)
+            guard projectID == nil || snapshot.project.projectID == projectID else { return nil }
+            let documentURL = ProjectFileOrigin.documentURL(url)
+            if let id = snapshot.project.projectID { saved[id] = SavedFile(url: documentURL, sequence: -1, fingerprint: snapshot.fingerprint, origin: snapshot.project.fileOrigin!, sourceOrigin: snapshot.project.fileOrigin, managesFilename: isManaged(documentURL, directory: managedDirectory)) }
+            return RestoredProject(project: snapshot.project, url: documentURL, mayBeCopy: mayBeCopy)
         }
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
         var directories = [managedDirectory]
         if projectID != nil, let preferredURL {
             let parent = preferredURL.deletingLastPathComponent().standardizedFileURL
-            if parent.path != managedDirectory.standardizedFileURL.path,
-               FileManager.default.fileExists(atPath: parent.path) { directories.insert(parent, at: 0) }
+            if parent.path != managedDirectory.standardizedFileURL.path { directories.insert(parent, at: 0) }
         }
+        if let preferredURL {
+            // The file itself, before another one that took its former name.
+            if let fileNumber, Self.packageInode(preferredURL) != fileNumber,
+               let renamed = directories.lazy.compactMap({ Self.projectFile(numbered: fileNumber, in: $0) }).first,
+               (try? ProjectStore.projectID(at: renamed)) == projectID, let restored = try open(renamed) { return restored }
+            if Self.isProjectFile(preferredURL), FileManager.default.fileExists(atPath: preferredURL.path),
+               let restored = try open(preferredURL) { return restored }
+            if let unavailable = Self.unavailableFolder(of: preferredURL) { throw unavailable }
+        }
+        let missing = ProjectUnavailable(errorDescription: preferredURL.map {
+            "“\(Self.name(of: $0))” could not be found in \(ProjectSaveLocation.displayName(for: $0.deletingLastPathComponent())). Open its .lad file or start a new design."
+        } ?? "The last LAD design could not be found. Open its .lad file or start a new design.")
+        // Without its identity, any other file can be another design.
+        if preferredURL != nil, projectID == nil { throw missing }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
         for directory in directories {
             if directory == managedDirectory { try prepareDirectory(directory, creating: true) }
             let candidates = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
@@ -179,11 +201,7 @@ actor ProjectAutosaveStore {
                     // Compare identities from the manifest before loading a
                     // complete history that would only be discarded.
                     if let projectID, (try? ProjectStore.projectID(at: url)) != projectID { continue }
-                    let snapshot = try Self.readSnapshot(from: url)
-                    guard projectID == nil || snapshot.project.projectID == projectID else { continue }
-                    let documentURL = ProjectFileOrigin.documentURL(url)
-                    if let id = snapshot.project.projectID { saved[id] = SavedFile(url: documentURL, sequence: -1, fingerprint: snapshot.fingerprint, origin: snapshot.project.fileOrigin!, sourceOrigin: snapshot.project.fileOrigin, managesFilename: isManaged(documentURL, directory: managedDirectory)) }
-                    return (snapshot.project, documentURL)
+                    if let restored = try open(url, mayBeCopy: preferredURL != nil) { return restored }
                 } catch {
                     // A known identity must never be replaced by an unrelated
                     // project merely because its own file cannot be read.
@@ -191,10 +209,37 @@ actor ProjectAutosaveStore {
                 }
             }
         }
-        if projectID != nil || preferredURL != nil {
-            throw LADError.message("The last LAD design could not be found. Open its .lad file to continue.")
-        }
+        if projectID != nil { throw missing }
         return nil
+    }
+
+    private nonisolated static func name(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+
+    /// Why a file can't be looked for: its disk or folder isn't there.
+    private nonisolated static func unavailableFolder(of url: URL) -> ProjectUnavailable? {
+        let folder = url.deletingLastPathComponent(), path = folder.standardizedFileURL.pathComponents
+        if path.count > 2, path[1] == "Volumes" {
+            let disk = URL(fileURLWithPath: "/Volumes/\(path[2])", isDirectory: true).resolvingSymlinksInPath()
+            guard (try? disk.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true else {
+                return ProjectUnavailable(errorDescription: "“\(name(of: url))” is on the disk “\(path[2])”, which is not connected. Connect it and open the design again, or start a new design.")
+            }
+        }
+        var isDirectory: ObjCBool = false
+        guard !FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) || !isDirectory.boolValue else { return nil }
+        return ProjectUnavailable(errorDescription: "“\(name(of: url))” is in \(ProjectSaveLocation.displayName(for: folder)), which is not available. Open the design once it is, or start a new design.")
+    }
+
+    /// The number the file system gives a design's package, which stays with
+    /// it when it is renamed or saved. A copy has its own.
+    nonisolated func fileNumber(of projectID: UUID, at url: URL) -> UInt64? {
+        let seen = observations.withLock { $0.files[projectID] }
+        let number = seen?.url.standardizedFileURL.path == url.standardizedFileURL.path ? seen?.fingerprint.inode : Self.packageInode(url)
+        return number == 0 ? nil : number
+    }
+
+    private nonisolated static func projectFile(numbered number: UInt64, in folder: URL) -> URL? {
+        let designs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return designs.first { isProjectFile($0) && packageInode($0) == number }
     }
 
     nonisolated static func readProject(from url: URL) throws -> LADProject {
@@ -345,8 +390,7 @@ actor ProjectAutosaveStore {
               // Only the folder's path resolves while the file is gone.
               (known.url.lastPathComponent == url.lastPathComponent && isManaged(known.url, directory: folder)) ||
                 saved[projectID].map({ $0.sequence > savedSequence && $0.url == known.url }) == true else { return former }
-        let designs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        guard let renamed = designs.first(where: { Self.isProjectFile($0) && Self.packageInode($0) == known.fingerprint.inode }),
+        guard let renamed = Self.projectFile(numbered: known.fingerprint.inode, in: folder),
               !holdsAnotherDesign(renamed) else { return former }
         let place = ProjectFileOrigin.documentURL(renamed)
         observe(place, fingerprint: known.fingerprint, projectID: projectID)

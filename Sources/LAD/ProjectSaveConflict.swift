@@ -54,6 +54,11 @@ struct ProjectRenameFailure: LocalizedError {
     var errorDescription: String? { "The design’s file could not be renamed. \(reason.localizedDescription)" }
 }
 
+/// The design a window showed last can't be found, or can't be reached for now.
+struct ProjectUnavailable: LocalizedError, Sendable {
+    var errorDescription: String?
+}
+
 /// Asks what to do when a design's file and its window both have changes the
 /// other lacks.
 @MainActor
