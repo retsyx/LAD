@@ -141,10 +141,12 @@ private struct ProjectLibrarySearchField: View {
 struct ProjectLibraryResponseDocuments: View {
     let library: ProjectLibrary
     let ids: [UUID]
+    /// What the conversation's search found in their names, by document.
+    var nameHighlights: [UUID: ConversationSearchHighlights] = [:]
     let onReveal: (UUID) -> Void
 
     var body: some View {
-        let documents = ids.compactMap { id in library.item(id).flatMap { $0.isFolder ? nil : $0 } }
+        let documents = library.documents(ids)
         if !documents.isEmpty {
             VStack(spacing: 4) {
                 ForEach(documents) { document in
@@ -152,7 +154,7 @@ struct ProjectLibraryResponseDocuments: View {
                     Button { onReveal(document.id) } label: {
                         HStack(spacing: 8) {
                             Image(nsImage: ProjectLibraryIcon.image(for: document)).resizable().frame(width: 16, height: 16)
-                            Text(document.name)
+                            ConversationSearchTitle(document.name, highlights: nameHighlights[document.id])
                                 .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
                                 .lineLimit(1).truncationMode(.middle)
                                 .frame(maxWidth: .infinity, alignment: .leading)

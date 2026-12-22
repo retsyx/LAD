@@ -91,7 +91,7 @@ Drop a `.lad` file on a design window's title bar, viewer, parts tree or convers
 | Zoom toward the gesture anchor | Trackpad pinch |
 | Fit design | `F`, toolbar, or Design menu |
 | Isometric / front / top / right | `0` / `1` / `2` / `3` with viewport focused, or Design menu |
-| Search the conversation | `⌘F` (**Edit → Find**) or the magnifying-glass button in the Design pane; `Escape` hides the search |
+| Search the conversation: its text, demonstration titles, and the names of library documents and attached files | `⌘F` (**Edit → Find**) or the magnifying-glass button in the Design pane; `Escape` hides the search |
 | Next / previous search match | `⌘G` / `⇧⌘G`, or `Return` / `⇧Return` in the search field |
 | Search the library | `⌘F` with the Library pane in front; `Return` or `↓` moves to the found items, `Escape` clears the search |
 | Submit prompt | `Return` |

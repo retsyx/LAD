@@ -521,7 +521,7 @@ private struct WorkspaceMessageList: View {
 
     private var searchMatches: [ConversationSearchMatch] {
         guard search.isActive else { return [] }
-        return ConversationSearch.matches(in: state.messages, for: search.query) { texts.text(for: $0).string }
+        return ConversationSearch.matches(in: state.messages, for: search.query, library: state.library) { texts.text(for: $0).string }
     }
 
     var body: some View {
@@ -594,22 +594,40 @@ private struct WorkspaceMessageList: View {
         }
     }
 
-    /// Selects a match and scrolls its line into view.
+    /// Selects a match and scrolls its line, or the title it is in, into view.
     private func revealMatch(_ index: Int, proxy: ScrollViewProxy) {
         search.index = index
         let matches = searchMatches
         guard matches.indices.contains(index),
               let message = state.messages.first(where: { $0.id == matches[index].messageID }) else { return }
-        let width = textWidth.value - (message.role == "user" ? 2 * Self.userMessagePadding : 0)
-        let fraction = ConversationSearch.verticalFraction(of: matches[index].range, in: texts.text(for: message), width: width)
-        // Aligning the same relative point of the text and the visible area
-        // keeps the match's line on screen even in messages taller than it.
-        proxy.scrollTo(ConversationSearchTextID(messageID: message.id), anchor: UnitPoint(x: 0, y: fraction))
+        // Aligning the same relative point of the text, or of the titles
+        // stacked together, and the visible area keeps the match on screen
+        // even where they are taller than it.
+        let part: ConversationSearchPartID.Part, fraction: CGFloat
+        switch matches[index].element {
+        case .text:
+            let width = textWidth.value - (message.role == "user" ? 2 * Self.userMessagePadding : 0)
+            part = .text
+            fraction = ConversationSearch.verticalFraction(of: matches[index].range, in: texts.text(for: message), width: width)
+        case .attachment(let id):
+            part = .attachment(id)
+            fraction = 0.5
+        case .demonstration(let place):
+            part = .demonstrations
+            fraction = ConversationSearch.verticalFraction(ofRow: place, among: message.demonstrations?.count ?? 0)
+        case .document(let id):
+            let documents = state.library.documents(message.libraryDocumentIDs ?? [])
+            part = .documents
+            fraction = ConversationSearch.verticalFraction(ofRow: documents.firstIndex { $0.id == id } ?? 0, among: documents.count)
+        }
+        proxy.scrollTo(ConversationSearchPartID(messageID: message.id, part: part), anchor: UnitPoint(x: 0, y: fraction))
     }
 
     private func messageView(_ message: ChatMessage, highlights: [ConversationSearchMatch]?,
                              current: ConversationSearchMatch?) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // What search finds text in here, `ConversationSearch.titles` lists too.
+        let found = ConversationSearchHighlights.byElement(highlights, current: current?.messageID == message.id ? current : nil)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: message.role == "user" ? "person.crop.circle" : message.role == "system" ? "exclamationmark.circle" : "sparkle")
                     .foregroundStyle(message.role == "assistant" ? Palette.accent : Palette.muted)
@@ -623,9 +641,9 @@ private struct WorkspaceMessageList: View {
                     ConversationCopy(message: message, displayed: texts.text(for: message)).write(to: pasteboard)
                 })
             }
-            ConversationMessageText(text: texts.text(for: message), highlights: highlights?.map(\.range) ?? [],
-                                    current: current?.messageID == message.id ? current?.range : nil)
-                .id(ConversationSearchTextID(messageID: message.id))
+            ConversationMessageText(text: texts.text(for: message), highlights: found[.text]?.ranges ?? [],
+                                    current: found[.text]?.current)
+                .id(ConversationSearchPartID(messageID: message.id, part: .text))
             if let attachments = message.attachments, !attachments.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     let images = attachments.filter(\.isImage)
@@ -646,19 +664,29 @@ private struct WorkspaceMessageList: View {
                                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                                 }.frame(maxHeight: 170).padding(.top, 6)
                             } label: {
-                                Label(attachment.name, systemImage: "doc.text").font(.system(size: 10)).foregroundStyle(Palette.accent)
-                                    .lineLimit(1).truncationMode(.middle)
+                                Label {
+                                    ConversationSearchTitle(attachment.name, highlights: found[.attachment(attachment.id)])
+                                } icon: {
+                                    Image(systemName: "doc.text")
+                                }
+                                .font(.system(size: 10)).foregroundStyle(Palette.accent)
+                                .lineLimit(1).truncationMode(.middle)
                             }
                             CopyButton(text: attachment.content, label: "Copy \(attachment.name)")
                         }
+                        .id(ConversationSearchPartID(messageID: message.id, part: .attachment(attachment.id)))
                     }
                 }
             }
             if message.role == "assistant", let demonstrations = message.demonstrations, !demonstrations.isEmpty {
-                ProjectDemonstrationResponseControls(state: state, messageID: message.id, demonstrations: demonstrations)
+                ProjectDemonstrationResponseControls(state: state, messageID: message.id, demonstrations: demonstrations,
+                                                     titleHighlights: found.demonstrationTitles)
+                    .id(ConversationSearchPartID(messageID: message.id, part: .demonstrations))
             }
             if message.role == "assistant", let documents = message.libraryDocumentIDs, !documents.isEmpty {
-                ProjectLibraryResponseDocuments(library: state.library, ids: documents, onReveal: onRevealLibraryDocument)
+                ProjectLibraryResponseDocuments(library: state.library, ids: documents, nameHighlights: found.documentNames,
+                                                onReveal: onRevealLibraryDocument)
+                    .id(ConversationSearchPartID(messageID: message.id, part: .documents))
             }
         }
         .padding(message.role == "user" ? Self.userMessagePadding : 0)
@@ -701,8 +729,15 @@ private struct RequestRevisionButton: View {
     }
 }
 
-private struct ConversationSearchTextID: Hashable {
+/// A part of a message that search scrolls to: its text, an attached
+/// file's row, or its demonstrations or documents stacked together.
+private struct ConversationSearchPartID: Hashable {
+    enum Part: Hashable {
+        case text, attachment(UUID), demonstrations, documents
+    }
+
     let messageID: UUID
+    let part: Part
 }
 
 private final class ConversationTextWidth {

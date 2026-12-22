@@ -160,6 +160,11 @@ struct ProjectLibrary: Sendable {
 
     func item(_ id: UUID) -> ProjectLibraryItem? { positions[id].map { items[$0] } }
 
+    /// The documents among `ids` that the library holds, in their order.
+    func documents(_ ids: [UUID]) -> [ProjectLibraryItem] {
+        ids.compactMap { id in item(id).flatMap { $0.isFolder ? nil : $0 } }
+    }
+
     /// Each folder's items, nil for the top level, in name order.
     func childrenByFolder() -> [UUID?: [ProjectLibraryItem]] {
         Dictionary(grouping: items, by: \.parentID).mapValues { $0.sorted(by: Self.nameOrder) }

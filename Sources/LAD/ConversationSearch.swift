@@ -44,11 +44,59 @@ final class ConversationSearchController {
     }
 }
 
-/// One occurrence of the search text in a conversation message's
-/// displayed text.
+/// A part of a conversation message that search finds text in: its own
+/// text, or one of the titles it shows below that text.
+enum ConversationSearchElement: Hashable {
+    /// The message's displayed text.
+    case text
+    /// The name of an attached file.
+    case attachment(UUID)
+    /// The title of a response's demonstration, by its place among them.
+    case demonstration(Int)
+    /// The name of a library document a response lists.
+    case document(UUID)
+}
+
+/// One occurrence of the search text in an element of a conversation
+/// message, as the message displays it.
 struct ConversationSearchMatch: Equatable {
     let messageID: UUID
+    var element = ConversationSearchElement.text
     let range: NSRange
+}
+
+/// The search's matches in one element of a message: all of them, and the
+/// current match when it is among them.
+struct ConversationSearchHighlights: Equatable {
+    var ranges: [NSRange] = []
+    var current: NSRange?
+
+    /// A message's matches by the element they are in.
+    static func byElement(_ matches: [ConversationSearchMatch]?,
+                          current: ConversationSearchMatch?) -> [ConversationSearchElement: ConversationSearchHighlights] {
+        var highlights: [ConversationSearchElement: ConversationSearchHighlights] = [:]
+        for match in matches ?? [] {
+            highlights[match.element, default: ConversationSearchHighlights()].ranges.append(match.range)
+            if match == current { highlights[match.element]?.current = match.range }
+        }
+        return highlights
+    }
+}
+
+extension Dictionary where Key == ConversationSearchElement, Value == ConversationSearchHighlights {
+    /// A response's highlights in its demonstrations' titles, by their place.
+    var demonstrationTitles: [Int: ConversationSearchHighlights] {
+        reduce(into: [:]) { titles, entry in
+            if case .demonstration(let place) = entry.key { titles[place] = entry.value }
+        }
+    }
+
+    /// A response's highlights in its library documents' names, by document.
+    var documentNames: [UUID: ConversationSearchHighlights] {
+        reduce(into: [:]) { names, entry in
+            if case .document(let id) = entry.key { names[id] = entry.value }
+        }
+    }
 }
 
 /// Finds text in a design conversation. Search is a transient per-window view
@@ -61,30 +109,53 @@ enum ConversationSearch {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Non-overlapping matches of the text messages display, in
-    /// conversation order. Markdown syntax an agent message hides is not
-    /// part of its text.
-    static func matches(in messages: [ChatMessage], for query: String,
+    /// Non-overlapping matches of what messages display, in conversation
+    /// order: each message's text, then the titles below it as
+    /// `titles(of:in:)` lists them. Markdown syntax an agent message hides
+    /// is not part of its text.
+    static func matches(in messages: [ChatMessage], for query: String, library: ProjectLibrary = ProjectLibrary(),
                         displayedText: (ChatMessage) -> String) -> [ConversationSearchMatch] {
         guard isActive(query) else { return [] }
         var matches: [ConversationSearchMatch] = []
         for message in messages {
-            let text = displayedText(message) as NSString
-            var start = 0
-            while start < text.length {
-                let range = text.range(of: query, options: options, range: NSRange(location: start, length: text.length - start))
-                guard range.location != NSNotFound, range.length > 0 else { break }
-                matches.append(ConversationSearchMatch(messageID: message.id, range: range))
-                start = NSMaxRange(range)
+            for (element, text) in [(.text, displayedText(message))] + titles(of: message, in: library) {
+                let text = text as NSString
+                var start = 0
+                while start < text.length {
+                    let range = text.range(of: query, options: options, range: NSRange(location: start, length: text.length - start))
+                    guard range.location != NSNotFound, range.length > 0 else { break }
+                    matches.append(ConversationSearchMatch(messageID: message.id, element: element, range: range))
+                    start = NSMaxRange(range)
+                }
             }
         }
         return matches
+    }
+
+    /// The titles a message shows below its text, in the order it draws
+    /// them: the names of its attached files, except images, which show no
+    /// name; a response's demonstration titles; and the names of the library
+    /// documents a response lists, as the library names them now.
+    static func titles(of message: ChatMessage, in library: ProjectLibrary) -> [(element: ConversationSearchElement, text: String)] {
+        var titles: [(element: ConversationSearchElement, text: String)] = (message.attachments ?? []).filter { !$0.isImage }
+            .map { (.attachment($0.id), $0.name) }
+        guard message.role == "assistant" else { return titles }
+        titles += (message.demonstrations ?? []).enumerated().map { (.demonstration($0.offset), $0.element.title) }
+        titles += library.documents(message.libraryDocumentIDs ?? []).map { (.document($0.id), $0.name) }
+        return titles
     }
 
     /// The adjacent match, wrapping at either end of the conversation.
     static func step(from index: Int, count: Int, forward: Bool) -> Int {
         guard count > 0 else { return 0 }
         return ((index + (forward ? 1 : -1)) % count + count) % count
+    }
+
+    /// The vertical center of a row as a fraction of the height of a stack
+    /// of `count` rows alike, so scrolling can reveal a match in one of them.
+    static func verticalFraction(ofRow row: Int, among count: Int) -> CGFloat {
+        guard count > 0 else { return 0 }
+        return min(max((CGFloat(row) + 0.5) / CGFloat(count), 0), 1)
     }
 
     /// The vertical center of the match's wrapped line as a fraction of the

@@ -4,7 +4,8 @@ import XCTest
 @testable import LAD
 
 /// LAD's Markdown text surfaces drawn as they ship, a conversation message and
-/// a Library document's pane, checked by their pixels.
+/// a Library document's pane, and the titles below a message's text, checked
+/// by their pixels.
 @MainActor
 final class TextSurfaceRenderTests: XCTestCase {
     /// Every Markdown feature LAD formats.
@@ -193,6 +194,219 @@ final class TextSurfaceRenderTests: XCTestCase {
                     XCTAssertTrue(showsBorder(across: frame.maxY, at: frame.midX, vertical: false), "\(name) shows its bottom border.")
                 }
             }
+        }
+    }
+
+    // MARK: Found text in titles
+
+    /// A title whose found text can be told apart from everything else:
+    /// blank runs to highlight, between words.
+    private static let foundTitle: (text: String, current: NSRange, other: NSRange) =
+        ("Find      this      here", NSRange(location: 4, length: 6), NSRange(location: 14, length: 6))
+    /// The font of demonstration titles and document names in a response.
+    private static let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+
+    private static func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: titleFont]).width }
+
+    /// Found text shows where it is in a response's demonstration titles and
+    /// document names, the current match and another each in its color, and
+    /// nowhere else.
+    func testFoundTextShowsInDemonstrationTitlesAndDocumentNames() throws {
+        let title = Self.foundTitle
+        let found = ConversationSearchHighlights(ranges: [title.current, title.other], current: title.current)
+        let fixture = try TitleFixture(titles: ["Plain title", title.text])
+        defer { fixture.cleanUp() }
+        // A demonstration's title starts past the control's inset, its
+        // buttons and their spacing; a document's past its inset and icon.
+        try assertFound(in: ProjectDemonstrationResponseControls(state: fixture.state, messageID: fixture.responseID,
+                                                                 demonstrations: [fixture.demonstrations[1]], titleHighlights: [0: found]),
+                        titleX: 5 + 42 + 10, rowY: 0, rowHeight: 32, "A demonstration's title")
+        try assertFound(in: ProjectDemonstrationResponseControls(state: fixture.state, messageID: fixture.responseID,
+                                                                 demonstrations: fixture.demonstrations, titleHighlights: [1: found]),
+                        titleX: 5 + 42 + 8, rowY: 34, rowHeight: 30, "The second of two demonstrations' titles")
+        try assertFound(in: ProjectLibraryResponseDocuments(library: fixture.state.library, ids: fixture.documentIDs,
+                                                            nameHighlights: [fixture.documentIDs[1]: found], onReveal: { _ in }),
+                        titleX: 10 + 16 + 8, rowY: 34, rowHeight: 30, "The second of two documents' names")
+    }
+
+    /// The found title shows its current match and its other match in their
+    /// colors, across the blank runs they cover in a row and nowhere else.
+    private func assertFound(in view: some View, titleX: CGFloat, rowY: CGFloat, rowHeight: CGFloat, _ what: String,
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let title = Self.foundTitle
+        let host = NSHostingView(rootView: view.frame(width: 360).environment(\.colorScheme, .dark))
+        let window = Self.window(size: host.fittingSize, showing: host)
+        defer { window.close() }
+        let backdrop = try XCTUnwrap(window.contentView)
+        for scale: CGFloat in [1, 2] {
+            let image = try render(backdrop, scale: scale)
+            let name = "\(what) at \(Int(scale))x"
+            let middle = Int((rowY + rowHeight / 2) * scale)
+            let accent = try XCTUnwrap(image.components(of: NSColor(Palette.accent)))
+            let row = image.color(x: Int((titleX - 3) * scale), y: middle)
+            // Another match is the accent color at 30% over its row.
+            let dimmed = (red: row.red + (accent.red - row.red) * 3 / 10, green: row.green + (accent.green - row.green) * 3 / 10,
+                          blue: row.blue + (accent.blue - row.blue) * 3 / 10)
+            for (range, color, kind) in [(title.current, accent, "current match"), (title.other, dimmed, "other match")] {
+                let span = span(range, from: titleX)
+                func shows(x: Int, y: Int) -> Bool {
+                    let shown = image.color(x: x, y: y)
+                    return abs(shown.red - color.red) <= 4 && abs(shown.green - color.green) <= 4 && abs(shown.blue - color.blue) <= 4
+                }
+                XCTAssertTrue(shows(x: Int((span.lowerBound + span.upperBound) / 2 * scale), y: middle),
+                              "\(name) shows its \(kind).", file: file, line: line)
+                // Pixels by their centers, in points. A pixel the current
+                // match covers in part can show the other match's color.
+                let edges = self.span(title.current, from: titleX)
+                var columns: Set<Int> = [], stray: [CGPoint] = []
+                for y in 0..<image.pixelsHigh {
+                    for x in 0..<image.pixelsWide where shows(x: x, y: y) {
+                        let point = CGPoint(x: (CGFloat(x) + 0.5) / scale, y: (CGFloat(y) + 0.5) / scale)
+                        if point.x > span.lowerBound - 1.5, point.x < span.upperBound + 1.5, point.y > rowY, point.y < rowY + rowHeight {
+                            columns.insert(x)
+                        } else if range == title.current || point.x < edges.lowerBound - 1.5 || point.x > edges.upperBound + 1.5 {
+                            stray.append(point)
+                        }
+                    }
+                }
+                XCTAssertTrue(stray.isEmpty, "\(name) shows its \(kind) elsewhere too, at \(stray.prefix(3)).", file: file, line: line)
+                // A pixel at either end can be covered only in part.
+                XCTAssertGreaterThan(CGFloat(columns.count) / scale, span.upperBound - span.lowerBound - 1 - 1 / scale,
+                                     "\(name) shows its \(kind) across the text found.", file: file, line: line)
+            }
+        }
+    }
+
+    /// Where a range of the found title is across its row, in points, for
+    /// a title starting at `titleX`.
+    private func span(_ range: NSRange, from titleX: CGFloat) -> ClosedRange<CGFloat> {
+        let text = Self.foundTitle.text as NSString
+        return (titleX + Self.width(text.substring(to: range.location)))...(titleX + Self.width(text.substring(to: NSMaxRange(range))))
+    }
+
+    /// The current match shows whole in its title however little room the
+    /// title has, wherever in the title it is, and within that room.
+    func testTheCurrentMatchShowsHoweverLittleRoomItsTitleHas() throws {
+        // Blank runs to find, near the start, in the middle and at the end:
+        // of blank Braille patterns, since truncation leaves out spaces
+        // beside its ellipsis.
+        let blank = String(repeating: "\u{2800}", count: 4)
+        let title = "The\(blank)of the lid, the hinge pin and its gas strut bracket, the\(blank)that holds it shut, each fastener and the frame beside the\(blank)hasp"
+        var ranges: [NSRange] = [], from = 0
+        while case let range = (title as NSString).range(of: blank, range: NSRange(location: from, length: (title as NSString).length - from)),
+              range.location != NSNotFound {
+            ranges.append(range)
+            from = NSMaxRange(range)
+        }
+        XCTAssertEqual(ranges.count, 3)
+        let room: CGFloat = 640, found = Self.width(blank)
+        let host = NSHostingView(rootView: AnyView(EmptyView()))
+        let window = Self.window(size: NSSize(width: room, height: 24), showing: host)
+        defer { window.close() }
+        let backdrop = try XCTUnwrap(window.contentView)
+        for mode in [Text.TruncationMode.tail, .middle] {
+            for (place, range) in ranges.enumerated() {
+                // From the least room the match fits in between two ellipses.
+                for width in stride(from: (found + 2 * Self.width("…") + 2).rounded(.up), through: 600, by: 17) {
+                    host.rootView = AnyView(ConversationSearchTitle(title, highlights: ConversationSearchHighlights(ranges: ranges, current: range))
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+                        .lineLimit(1).truncationMode(mode)
+                        .frame(width: width, height: 24, alignment: .leading)
+                        .frame(width: room, alignment: .leading))
+                    for scale: CGFloat in [1, 2] {
+                        let shown = try render(backdrop, scale: scale).points(showing: NSColor(Palette.accent)).map { $0.x / scale }
+                        let name = "Match \(place) in \(width) points, truncating the \(mode) at \(Int(scale))x"
+                        guard let low = shown.min(), let high = shown.max() else { XCTFail("\(name) does not show."); continue }
+                        // Short of the match's width by less than one of its four patterns.
+                        XCTAssertGreaterThan(high - low + 1 / scale, found * 0.8, "\(name) shows only in part.")
+                        XCTAssertLessThan(high - low, found + 1.5, "\(name) is not the only current match.")
+                        XCTAssertLessThan(high, width + 0.5, "\(name) shows outside the title's room.")
+                    }
+                }
+            }
+        }
+    }
+
+    /// A title without found text draws as plain text does, and found text
+    /// changes nothing around it.
+    func testATitleDrawsAsPlainTextAroundWhatIsFound() throws {
+        let title = "The latch of the lid, the hinge pin and its gas strut bracket"
+        let range = (title as NSString).range(of: "latch")
+        let host = NSHostingView(rootView: AnyView(EmptyView()))
+        let window = Self.window(size: NSSize(width: 480, height: 24), showing: host)
+        defer { window.close() }
+        let backdrop = try XCTUnwrap(window.contentView)
+        func image(_ text: some View, mode: Text.TruncationMode, width: CGFloat, scale: CGFloat) throws -> NSBitmapImageRep {
+            host.rootView = AnyView(text.font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+                .lineLimit(1).truncationMode(mode)
+                .frame(width: width, height: 24, alignment: .leading).frame(width: 480, alignment: .leading))
+            return try render(backdrop, scale: scale)
+        }
+        for mode in [Text.TruncationMode.tail, .middle] {
+            for width: CGFloat in [90, 230, 480] {
+                for scale: CGFloat in [1, 2] {
+                    let plain = try image(Text(title), mode: mode, width: width, scale: scale)
+                    let name = "in \(width) points, truncating the \(mode) at \(Int(scale))x"
+                    XCTAssertTrue(try image(ConversationSearchTitle(title), mode: mode, width: width, scale: scale).points(differingFrom: plain).isEmpty,
+                                  "A title without found text differs from plain text \(name).")
+                    // Another match than the current one leaves the title truncated as it was.
+                    let found = try image(ConversationSearchTitle(title, highlights: ConversationSearchHighlights(ranges: [range])),
+                                          mode: mode, width: width, scale: scale)
+                    let low = Self.width((title as NSString).substring(to: range.location)) - 1.5
+                    let high = Self.width((title as NSString).substring(to: NSMaxRange(range))) + 1.5
+                    let changed = found.points(differingFrom: plain).map { $0.x / scale }
+                    XCTAssertFalse(changed.isEmpty, "Found text shows \(name).")
+                    XCTAssertTrue(changed.allSatisfy { $0 > low && $0 < high }, "Found text changes the title around it \(name).")
+                }
+            }
+        }
+    }
+
+    /// A design showing demonstrations of its displayed version, and library
+    /// documents, each with a title given.
+    @MainActor
+    private final class TitleFixture {
+        let directory: URL
+        let preferences = TestPreferences()
+        let state: AppState
+        let responseID = UUID()
+        let demonstrations: [ProjectDemonstration]
+        let documentIDs: [UUID]
+
+        init(titles: [String]) throws {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-found-titles-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: preferences.defaults)
+            let parts = [PartNode(id: "base", name: "Base", solidIndices: [0])]
+            let mesh = PreviewMesh(vertices: [[0, 0, 0], [0.2, 0, 0], [0, 0.2, 0]], triangles: [[0, 1, 2]], edges: [],
+                                   bounds: [0, 0, 0, 0.2, 0.2, 0.2], volume: 0.008, area: 0.24, solids: 1, faces: 1, buildSeconds: 0,
+                                   threads: 1, stepPath: directory.appendingPathComponent("model.step").path, triangleSolids: [0],
+                                   edgeSolids: [], parts: parts)
+            state.newProjectWithSubmittedRequest()
+            let revision = ProjectRevision(model: ModelSpec(title: "Lid", summary: "A lid", units: "mm", script: "result = None"),
+                                           preview: mesh, parts: parts)
+            state.revisions = [revision]
+            state.selectedRevisionID = revision.id
+            XCTAssertTrue(state.loadStoredRevision())
+            demonstrations = titles.map { title in
+                ProjectDemonstration(title: title, revisionID: revision.id, scriptedAspects: [],
+                                     steps: [ProjectDemonstrationStep(caption: "The lid.", transition: 0, hold: 2),
+                                             ProjectDemonstrationStep(caption: "Its latch.", transition: 0, hold: 2)])
+            }
+            var library = ProjectLibrary()
+            documentIDs = try titles.map { try library.addDocument(named: $0 + ".md", data: Data("Notes".utf8), in: nil, by: .agent) }
+            try state.libraryConnection().update(library)
+            state.messages += [ChatMessage(id: responseID, role: "assistant", content: "Done.", phase: "response",
+                                           demonstrations: demonstrations, libraryDocumentIDs: documentIDs)]
+            XCTAssertTrue(state.canStartDemonstration(responseMessageID: responseID, index: titles.count - 1),
+                          "The demonstrations' controls are enabled.")
+        }
+
+        func cleanUp() {
+            state.cancel()
+            preferences.remove()
+            try? FileManager.default.removeItem(at: directory)
         }
     }
 
@@ -442,7 +656,7 @@ private extension NSBitmapImageRep {
         return points
     }
 
-    private func components(of color: NSColor) -> (red: Int, green: Int, blue: Int)? {
+    func components(of color: NSColor) -> (red: Int, green: Int, blue: Int)? {
         color.usingColorSpace(colorSpace).map { (Int(($0.redComponent * 255).rounded()), Int(($0.greenComponent * 255).rounded()),
                                                 Int(($0.blueComponent * 255).rounded())) }
     }

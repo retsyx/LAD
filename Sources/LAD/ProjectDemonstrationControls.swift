@@ -13,15 +13,19 @@ struct ProjectDemonstrationResponseControls: View {
     let state: AppState
     let messageID: UUID
     let demonstrations: [ProjectDemonstration]
+    /// What the conversation's search found in their titles, by their place.
+    var titleHighlights: [Int: ConversationSearchHighlights] = [:]
 
     var body: some View {
         if demonstrations.count == 1 {
-            ProjectDemonstrationResponseControl(state: state, messageID: messageID, demonstration: demonstrations[0])
+            ProjectDemonstrationResponseControl(state: state, messageID: messageID, demonstration: demonstrations[0],
+                                                titleHighlights: titleHighlights[0])
         } else {
             VStack(spacing: 4) {
                 ForEach(demonstrations.indices, id: \.self) { index in
                     ProjectDemonstrationResponseControl(state: state, messageID: messageID, index: index,
-                                                        demonstration: demonstrations[index], compact: true)
+                                                        demonstration: demonstrations[index], compact: true,
+                                                        titleHighlights: titleHighlights[index])
                 }
             }
             .accessibilityElement(children: .contain)
@@ -43,6 +47,8 @@ struct ProjectDemonstrationResponseControl: View {
     let demonstration: ProjectDemonstration
     /// One of several stacked rows, with icons and titles aligned across rows.
     var compact = false
+    /// What the conversation's search found in the title.
+    var titleHighlights: ConversationSearchHighlights? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -65,7 +71,7 @@ struct ProjectDemonstrationResponseControl: View {
             controls(phase)
                 .frame(width: Self.controlsWidth, alignment: .leading)
             Button { act(phase) } label: {
-                Text(demonstration.title)
+                ConversationSearchTitle(demonstration.title, highlights: titleHighlights)
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.93))
                     .lineLimit(1).truncationMode(.tail)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
