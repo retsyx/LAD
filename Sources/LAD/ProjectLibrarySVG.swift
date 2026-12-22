@@ -18,19 +18,26 @@ enum ProjectLibrarySVG {
 
     /// What makes the bytes more than a plain drawing, or nil when nothing does.
     static func activeContent(_ data: Data) -> String? {
-        guard let text = String(data: data, encoding: .utf8) else { return "text that isn't UTF-8" }
-        guard plainDocumentTypes(text) else { return "a document type that declares more than plain text entities" }
-        // The bytes are checked as UTF-8, so a declared encoding must agree.
-        var head = String(decoding: data.prefix(1_024), as: UTF8.self)
-        if head.hasPrefix("\u{FEFF}") { head.removeFirst() }
-        if head.hasPrefix("<?xml"), let end = head.range(of: "?>") {
-            let declaration = head[..<end.lowerBound].lowercased()
-            if let match = declaration.range(of: #"encoding\s*=\s*["'][^"']*["']"#, options: .regularExpression) {
-                let value = declaration[match].split(whereSeparator: { $0 == "\"" || $0 == "'" }).dropFirst().first ?? ""
-                guard value == "utf-8" || value == "utf8" else { return "an encoding other than UTF-8" }
+        // The bytes are checked as UTF-8, so that must be how every reader
+        // reads them: a byte order mark must agree, null characters would
+        // mean UTF-16 to some, and so must a declared encoding.
+        var bytes = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
+        guard !bytes.contains(0), String(data: bytes, encoding: .utf8) != nil else { return "text that isn't UTF-8" }
+        // Browsers read a declaration by looser rules than XML's, so
+        // anything that starts like one must be exactly one.
+        if bytes.starts(with: Array("<?xml".utf8)) {
+            guard let end = bytes.range(of: Data("?>".utf8)),
+                  let encoding = declaredEncoding(String(decoding: bytes[..<end.upperBound], as: UTF8.self)) else {
+                return "XML that isn't well-formed"
             }
+            guard ["utf-8", "utf8"].contains(encoding) ||
+                    (asciiEncodings.contains(encoding) && data.allSatisfy { $0 < 0x80 }) else { return "an encoding other than UTF-8" }
+            bytes = bytes[end.upperBound...]
         }
-        let parser = XMLParser(data: data)
+        guard plainDocumentTypes(bytes) else { return "a document type that declares more than plain text entities" }
+        // Under this declaration the parser can't read the text as anything
+        // else, and refuses any further declaration.
+        let parser = XMLParser(data: Data(#"<?xml version="1.0" encoding="UTF-8"?>"#.utf8) + bytes)
         let inspector = Inspector()
         parser.delegate = inspector
         parser.shouldProcessNamespaces = true
@@ -41,30 +48,50 @@ enum ProjectLibrarySVG {
         return nil
     }
 
+    /// Encodings, by their names in lowercase, that read ASCII bytes as
+    /// UTF-8 does. Many drawing apps declare one and write only ASCII.
+    private static let asciiEncodings: Set<String> = ["us-ascii", "ascii", "iso-8859-1", "windows-1252"]
+
+    private static let declaration: NSRegularExpression = {
+        let space = #"[ \t\r\n]"#
+        return try! NSRegularExpression(pattern:
+            #"^<\?xml\#(space)++version\#(space)*+=\#(space)*+(?:"1\.[0-9]+"|'1\.[0-9]+')"# +
+            #"(?:\#(space)++encoding\#(space)*+=\#(space)*+(?:"([A-Za-z][A-Za-z0-9._-]*)"|'([A-Za-z][A-Za-z0-9._-]*)'))?"# +
+            #"(?:\#(space)++standalone\#(space)*+=\#(space)*+(?:"(?:yes|no)"|'(?:yes|no)'))?\#(space)*+\?>$"#)
+    }()
+
+    /// The encoding an XML declaration names, in lowercase, or UTF-8 when it
+    /// names none; nil when the text isn't an XML declaration.
+    private static func declaredEncoding(_ text: String) -> String? {
+        guard let match = declaration.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        let name = [1, 2].lazy.compactMap { Range(match.range(at: $0), in: text) }.first
+        return name.map { text[$0].lowercased() } ?? "utf-8"
+    }
+
     /// XMLParser does not report every declaration in a document type's
     /// internal subset, such as external entities a browser may load, so
     /// each subset may only declare entities whose values are plain text,
     /// as drawing apps write namespace URIs. Every "<!DOCTYPE" is checked,
-    /// including any inside comments.
+    /// including any inside comments. The search is by byte: a combining
+    /// mark after a delimiter makes both one character to Swift, not to XML.
     private static let plainSubset = try! NSRegularExpression(pattern:
         #"^(?:\s|<!--(?:(?!--)[\s\S])*-->|<!ENTITY\s+[A-Za-z_][A-Za-z0-9_.-]*\s+(?:"[^"<&%]*"|'[^'<&%]*')\s*>)*$"#)
 
-    private static func plainDocumentTypes(_ text: String) -> Bool {
-        var searched = text.startIndex
-        while let doctype = text.range(of: "<!DOCTYPE", range: searched..<text.endIndex) {
+    private static func plainDocumentTypes(_ bytes: Data) -> Bool {
+        var searched = bytes.startIndex
+        while let doctype = bytes.range(of: Data("<!DOCTYPE".utf8), in: searched..<bytes.endIndex) {
             searched = doctype.upperBound
-            var index = doctype.upperBound, quote: Character?, opening: String.Index?
-            scan: while index < text.endIndex {
-                let character = text[index]
-                if let open = quote { if character == open { quote = nil } }
-                else if character == "\"" || character == "'" { quote = character }
-                else if character == ">" { break scan }
-                else if character == "[" { opening = index; break scan }
-                index = text.index(after: index)
+            var quote: UInt8?, opening: Data.Index?
+            scan: for index in searched..<bytes.endIndex {
+                let byte = bytes[index]
+                if let open = quote { if byte == open { quote = nil } }
+                else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") { quote = byte }
+                else if byte == UInt8(ascii: ">") { break scan }
+                else if byte == UInt8(ascii: "[") { opening = index; break scan }
             }
             guard let opening else { continue }
-            guard let close = text.range(of: "]", range: text.index(after: opening)..<text.endIndex) else { return false }
-            let subset = String(text[text.index(after: opening)..<close.lowerBound])
+            guard let close = bytes[(opening + 1)...].firstIndex(of: UInt8(ascii: "]")) else { return false }
+            let subset = String(decoding: bytes[(opening + 1)..<close], as: UTF8.self)
             guard plainSubset.firstMatch(in: subset, range: NSRange(subset.startIndex..., in: subset)) != nil else { return false }
         }
         return true

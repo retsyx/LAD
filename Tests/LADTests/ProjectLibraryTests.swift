@@ -143,13 +143,68 @@ final class ProjectLibraryTests: XCTestCase {
             ("split script link", Data((##"<!DOCTYPE svg [<!ENTITY a "java"><!ENTITY b "script:">]>"## + root + ##"><a href="&a;&b;alert(1)"><text>x</text></a></svg>"##).utf8)),
             ("XHTML page", Data(##"<html xmlns="http://www.w3.org/1999/xhtml"><body>Hi</body></html>"##.utf8)),
             ("malformed", Data((root + "><rect>").utf8)),
-            ("Latin-1 declaration", Data((##"<?xml version="1.0" encoding="ISO-8859-1"?>"## + root + "/>").utf8)),
             ("UTF-16", (root + "/>").data(using: .utf16)!)
         ]
         for (reason, data) in active {
             XCTAssertNotNil(ProjectLibrarySVG.activeContent(data), reason)
             XCTAssertThrowsError(try ProjectLibraryPolicy.validateDocument(name: "Diagram.svg", data: data), reason)
         }
+    }
+
+    /// The check reads a drawing as UTF-8, so every other reader must too.
+    func testAnSVGMustReadTheSameToEveryReader() {
+        let root = ##"<svg xmlns="http://www.w3.org/2000/svg""##
+        let drawing = root + "><text>12 mm</text></svg>", accented = root + "><text>Pièce ½</text></svg>"
+        func declared(_ encoding: String) -> String { ##"<?xml version="1.0" encoding="\##(encoding)"?>"## }
+        let padding = String(repeating: " ", count: 2_000)
+        for text in [
+            accented, declared("UTF-8") + accented, declared("utf-8") + "\n" + accented, "\u{FEFF}" + accented, "\u{FEFF}" + declared("UTF-8") + accented,
+            "<?xml version='1.0' encoding='UTF-8' standalone='no'?>" + accented, ##"<?xml version="1.0" standalone="no"?>"## + accented,
+            "<?xml version = \"1.0\"\n\tencoding = \"utf-8\" ?>\r\n" + accented, "<?xml version=\"1.0\"" + padding + "encoding=\"UTF-8\"?>" + accented,
+            // ASCII text reads the same in each of these.
+            declared("US-ASCII") + drawing, declared("iso-8859-1") + drawing, declared("Windows-1252") + drawing
+        ] {
+            XCTAssertNil(ProjectLibrarySVG.activeContent(Data(text.utf8)), text)
+        }
+
+        // A script that a reader of UTF-7 takes for a comment, and a browser runs.
+        let hidden = root + ">+ADwAIQAtAC0-<script>alert(1)</script>+AC0ALQA+-</svg>"
+        let external = ##"<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/hosts">]>"## + root + "><text>&x;</text></svg>"
+        var refused: [(String, Data)] = [
+            ("UTF-7 script", Data((declared("UTF-7") + hidden).utf8)),
+            ("padded UTF-7 script", Data(("<?xml version=\"1.0\"" + padding + "encoding=\"UTF-7\"?>" + hidden).utf8)),
+            ("Latin-1 text", (declared("ISO-8859-1") + accented).data(using: .isoLatin1)!),
+            ("UTF-8 text declared as Latin-1", Data((declared("ISO-8859-1") + accented).utf8)),
+            ("UTF-8 text declared as ASCII", Data((declared("US-ASCII") + accented).utf8)),
+            ("byte order mark that disagrees", Data(("\u{FEFF}" + declared("ISO-8859-1") + drawing).utf8)),
+            ("declaration that never ends", Data(("<?xml version=\"1.0\" encoding=\"UTF-7\">" + drawing).utf8)),
+            ("null character", Data((drawing + "\0").utf8)),
+            // Quotes and brackets that a combining mark joins to in Swift.
+            ("external entity after a combining mark",
+             Data((##"<!DOCTYPE svg SYSTEM "\##u{301}" [<!ENTITY x SYSTEM "file:///etc/hosts">]>"## + root + "><text>&x;</text></svg>").utf8))
+        ]
+        // Declarations that are misplaced or not XML's, which browsers may
+        // read anyway, or whose encoding only some would find.
+        for declaration in [
+            declared("UTF-8") + declared("Shift_JIS"), "\n" + declared("Shift_JIS"), "<!-- x -->" + declared("Shift_JIS"),
+            "\u{FEFF}\u{FEFF}" + declared("UTF-8"), declared("UTF-8") + "\u{FEFF}", ##"<?xml encoding="Shift_JIS"?>"##, ##"<?xml encoding="UTF-8"?>"##,
+            ##"<?xml version="1.0 encoding='Shift_JIS'"?>"##, ##"<?xml version="1.0" standalone='encoding="Shift_JIS"'?>"##,
+            ##"<?xml version="1.0" encoding="UTF-8" encoding="Shift_JIS"?>"##, ##"<?xml version="1.0" ENCODING="Shift_JIS"?>"##,
+            ##"<?xml-x encoding="Shift_JIS"?>"##
+        ] {
+            refused.append((declaration, Data((declaration + drawing).utf8)))
+        }
+        for encoding in ["UTF7", "Shift_JIS", "GBK", "ISO-2022-JP", "UTF-16", "UCS-4", "IBM037", "x-user-defined"] {
+            refused.append((encoding, Data((declared(encoding) + drawing).utf8)))
+        }
+        for (encoding, mark) in [(String.Encoding.utf16LittleEndian, [0xFF, 0xFE]), (.utf16BigEndian, [0xFE, 0xFF]),
+                                 (.utf32LittleEndian, [0xFF, 0xFE, 0, 0]), (.utf32BigEndian, [0, 0, 0xFE, 0xFF])] as [(String.Encoding, [UInt8])] {
+            for text in [drawing, ##"<?xml version="1.0"?>"## + external, "<?x?>" + external] {
+                refused.append(("\(encoding) \(text)", text.data(using: encoding)!))
+                refused.append(("marked \(encoding) \(text)", Data(mark) + text.data(using: encoding)!))
+            }
+        }
+        for (reason, data) in refused { XCTAssertNotNil(ProjectLibrarySVG.activeContent(data), reason) }
     }
 
     func testACopysNameCannotInjectIntoAnAppThatPutsItsPathIntoCode() throws {
