@@ -120,7 +120,6 @@ enum CADAgentCallout {
         context.saveGState()
         defer { context.restoreGState() }
         context.setStrokeColor(agent.copy(alpha: 0.9) ?? agent)
-        context.setFillColor(agent)
         context.setLineWidth(1.2 * scale)
         func stroke(_ from: CGPoint, _ to: CGPoint) {
             context.beginPath()
@@ -130,6 +129,7 @@ enum CADAgentCallout {
         }
         func dot(_ point: CGPoint) {
             let radius = 2.2 * scale
+            context.setFillColor(agent)
             context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius))
         }
         func label(_ string: String) -> (line: CTLine, bounds: CGRect, width: CGFloat) {
@@ -144,6 +144,8 @@ enum CADAgentCallout {
             let height = bubbleHeight * scale
             let rect = CGRect(x: center.x - text.width / 2, y: center.y - height / 2, width: text.width, height: height)
             context.addPath(CGPath(roundedRect: rect, cornerWidth: height / 2, cornerHeight: height / 2, transform: nil))
+            // Drawing a line of text leaves its color as the fill color.
+            context.setFillColor(agent)
             context.fillPath()
             context.textPosition = CGPoint(x: center.x - text.bounds.width / 2 - text.bounds.minX,
                                            y: center.y - text.bounds.height / 2 - text.bounds.minY)

@@ -125,6 +125,33 @@ final class ViewportAgentHighlightTests: XCTestCase {
         XCTAssertLessThan(difference(bubble, CADAgentHighlight.color), 0.02, "Callout sizes scale with the image.")
     }
 
+    /// Every callout looks the same whatever was drawn before it.
+    @MainActor
+    func testEveryCalloutIsDrawnInTheAgentColor() async throws {
+        let blank = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 480, pixelsHigh: 160, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.cgImage)
+        let anchors = [CGPoint(x: 100, y: 40), CGPoint(x: 260, y: 40), CGPoint(x: 420, y: 40)]
+        let dimension = CADAgentCallout.DimensionPlacement(text: "8 mm", start: CGPoint(x: 40, y: 130), end: CGPoint(x: 240, y: 130))
+        let second = CADAgentCallout.DimensionPlacement(text: "9 mm", start: CGPoint(x: 260, y: 130), end: CGPoint(x: 460, y: 130))
+        let image = NSBitmapImageRep(cgImage: try XCTUnwrap(CADAgentCallout.drawing(
+            anchors.map { .init(label: "Lid", anchor: $0) }, dimensions: [dimension, second], scale: 1, over: blank)))
+        func color(_ point: CGPoint) throws -> NSColor {
+            try XCTUnwrap(image.colorAt(x: Int(point.x), y: image.pixelsHigh - 1 - Int(point.y)))
+        }
+        let edge = CADAgentCallout.bubbleHeight / 2 - 2
+        for anchor in anchors {
+            XCTAssertLessThan(difference(try color(anchor), CADAgentHighlight.color), 0.02, "The dot at \(anchor)")
+            let bubble = CGPoint(x: anchor.x + CADAgentCallout.leader.dx, y: anchor.y + CADAgentCallout.leader.dy + edge)
+            XCTAssertLessThan(difference(try color(bubble), CADAgentHighlight.color), 0.02, "The bubble at \(anchor)")
+        }
+        for dimension in [dimension, second] {
+            XCTAssertLessThan(difference(try color(dimension.start), CADAgentHighlight.color), 0.02, dimension.text)
+            XCTAssertLessThan(difference(try color(dimension.end), CADAgentHighlight.color), 0.02, dimension.text)
+            let bubble = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: dimension.start.y + edge)
+            XCTAssertLessThan(difference(try color(bubble), CADAgentHighlight.color), 0.02, dimension.text)
+        }
+    }
+
     @MainActor
     func testDimensionsDrawTheirValueBetweenTheirSolidsWherePlaced() async throws {
         let preview = twoPlates()
