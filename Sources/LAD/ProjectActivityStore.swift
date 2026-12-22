@@ -36,13 +36,13 @@ final class ProjectActivityStore: ObservableObject {
 
     func record(_ incoming: ProjectActivityEvent, taskID: UUID? = nil) {
         guard let id = taskID ?? activeTaskID, let index = tasks.firstIndex(where: { $0.id == id }) else { return }
-        var event = incoming
+        var event = ProjectStore.savable(incoming)
         event.imageData = nil
-        if incoming.category == "tool", incoming.status == "completed", let image = incoming.imageData {
-            if ProjectActivityEvent.savedImageTools.contains(incoming.title) {
+        if event.category == "tool", event.status == "completed", let image = incoming.imageData {
+            if ProjectActivityEvent.savedImageTools.contains(event.title) {
                 if ProjectActivityEvent.isSavedImage(image) { event.imageData = image }
-            } else if incoming.title == "imageView" {
-                images.store(image, for: ProjectActivityImageKey(taskID: id, eventID: incoming.id))
+            } else if event.title == "imageView" {
+                images.store(image, for: ProjectActivityImageKey(taskID: id, eventID: event.id))
             }
         }
         if let item = tasks[index].events.firstIndex(where: { $0.id == event.id }) {
@@ -99,7 +99,7 @@ final class ProjectActivityStore: ObservableObject {
         tasks[index].commitKey = key
         tasks[index].commitArtifactID = artifactID
         tasks[index].status = "completed"
-        tasks[index].finishedAt = Date()
+        tasks[index].finishedAt = Self.finishDate(of: tasks[index])
     }
 
     func restore(_ saved: [ProjectTaskAudit] = []) {
@@ -125,7 +125,7 @@ final class ProjectActivityStore: ObservableObject {
         guard task.status == "running" else { return task }
         var task = task
         task.status = "interrupted"
-        task.finishedAt = Date()
+        task.finishedAt = finishDate(of: task)
         for item in task.events.indices where task.events[item].status == "running" { task.events[item].status = "interrupted" }
         return task
     }
@@ -142,8 +142,12 @@ final class ProjectActivityStore: ObservableObject {
             tasks[index].events[item].status = status == "completed" ? "interrupted" : status
         }
         tasks[index].status = status
-        tasks[index].finishedAt = Date()
+        tasks[index].finishedAt = Self.finishDate(of: tasks[index])
     }
+
+    /// Now, but never before the task started: the clock may have stepped back
+    /// since, or another Mac's clock may be ahead of this one's.
+    private static func finishDate(of task: ProjectTaskAudit) -> Date { max(task.startedAt, Date()) }
 
     private func scheduleSave() {
         guard saveTask == nil else { return }

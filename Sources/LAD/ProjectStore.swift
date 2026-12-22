@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Portable project serialization. All methods are nonisolated so callers can
@@ -7,6 +8,8 @@ enum ProjectStore {
     static let maximumFileBytes = 1_024_000_000
     static let maximumSTEPBytes = 512_000_000
     static let maximumActivityTextBytes = 256_000_000
+    private static let maximumActivityTitleBytes = 16_384
+    private static let maximumActivityFiles = 64
     private static let coordinateLimit = 1_000_000.0
 
     /// Disk documents are directory packages only. The former single-file
@@ -404,6 +407,37 @@ enum ProjectStore {
         }
     }
 
+    /// The event as a design can save it. Its values come from agents and the
+    /// Mac's clock, which can step back, so LAD corrects them where it records
+    /// the event: one that `validateTaskAudits` refuses would stop every save.
+    static func savable(_ event: ProjectActivityEvent) -> ProjectActivityEvent {
+        var event = event
+        // Updates of an event carry the same ID and must still find it.
+        if !validPartID(event.id) { event.id = SHA256.hexDigest(Data(event.id.utf8)) }
+        if !event.date.timeIntervalSinceReferenceDate.isFinite { event.date = Date() }
+        event.title = beginning(of: event.title.replacingOccurrences(of: "\0", with: ""), bytes: maximumActivityTitleBytes)
+        if event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            event.title = event.category.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        event.durationSeconds = event.durationSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        event.input = event.input.map { beginning(of: $0, bytes: maximumActivityTextBytes) }
+        event.output = event.output.map { beginning(of: $0, bytes: maximumActivityTextBytes) }
+        if let files = event.files {
+            var paths = Set<String>()
+            let kept = files.filter { (try? validateActivityFileRecord($0)) != nil && paths.insert($0.path).inserted }
+            event.files = kept.isEmpty ? nil : Array(kept.prefix(maximumActivityFiles))
+        }
+        return event
+    }
+
+    /// As much of the text's beginning as fits in `maximum` bytes of UTF-8.
+    private static func beginning(of text: String, bytes maximum: Int) -> String {
+        guard text.utf8.count > maximum else { return text }
+        var end = text.utf8.index(text.startIndex, offsetBy: maximum)
+        while end.samePosition(in: text.unicodeScalars) == nil { end = text.utf8.index(before: end) }
+        return String(text[..<end])
+    }
+
     static func validateTaskAudits(_ audits: [ProjectTaskAudit], messages: [ChatMessage],
                                    validatedPrevious: [ProjectTaskAudit]? = nil, revisionIDs: Set<UUID> = []) throws {
         let statuses: Set<String> = ["running", "completed", "failed", "canceled", "interrupted"]
@@ -462,7 +496,7 @@ enum ProjectStore {
             for event in task.events where oldEvents[event.id] != event {
                 guard validPartID(event.id), categories.contains(event.category), statuses.contains(event.status),
                       !event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      event.title.utf8.count <= 16_384, !event.title.contains("\0"),
+                      event.title.utf8.count <= maximumActivityTitleBytes, !event.title.contains("\0"),
                       event.date.timeIntervalSinceReferenceDate.isFinite,
                       event.durationSeconds.map({ $0.isFinite && $0 >= 0 }) ?? true,
                       event.input.map({ $0.utf8.count <= maximumActivityTextBytes }) ?? true,
@@ -472,7 +506,7 @@ enum ProjectStore {
                     throw invalid("A saved tool activity event is invalid.")
                 }
                 if let files = event.files {
-                    guard files.count <= 64, Set(files.map(\.path)).count == files.count else {
+                    guard files.count <= maximumActivityFiles, Set(files.map(\.path)).count == files.count else {
                         throw invalid("A tool activity event contains too many source snapshots or duplicate paths.")
                     }
                     for file in files { try validateActivityFileRecord(file) }
