@@ -55,6 +55,9 @@ extension ModelSpec {
 }
 
 struct PartNode: Codable, Sendable, Identifiable, Equatable {
+    /// Levels of folders a part can be inside.
+    static let maximumDepth = 32
+
     var id: String
     var name: String
     var solidIndices: [Int]
@@ -68,6 +71,28 @@ struct PartNode: Codable, Sendable, Identifiable, Equatable {
     }
     var allNodeIDs: Set<String> { Set([id]).union((children ?? []).flatMap { $0.allNodeIDs }) }
     var flattened: [PartNode] { [self] + (children ?? []).flatMap(\.flattened) }
+}
+
+/// Decoding counts the levels itself: parts in a design or build result can be
+/// nested so deeply that reading them all, only to refuse them afterwards,
+/// would exhaust a background thread's stack.
+extension PartNode {
+    init(from decoder: Decoder) throws { try self.init(from: decoder, depth: 0) }
+
+    private init(from decoder: Decoder, depth: Int) throws {
+        guard depth <= Self.maximumDepth else {
+            throw LADError.message("Invalid LAD design. The parts hierarchy is nested too deeply.")
+        }
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        solidIndices = try values.decode([Int].self, forKey: .solidIndices)
+        color = try values.decodeIfPresent(PartColor.self, forKey: .color)
+        guard values.contains(.children), try !values.decodeNil(forKey: .children) else { return }
+        var items = try values.nestedUnkeyedContainer(forKey: .children), nodes = [PartNode]()
+        while !items.isAtEnd { nodes.append(try PartNode(from: items.superDecoder(), depth: depth + 1)) }
+        children = nodes
+    }
 }
 
 struct CADRuntime: Codable, Sendable, Equatable {

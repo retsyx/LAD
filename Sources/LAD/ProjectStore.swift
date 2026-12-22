@@ -332,7 +332,7 @@ enum ProjectStore {
         var pending = nodes.map { ($0, 0) }, identifiers = Set<String>(), owners = Set<Int>(), count = 0
         while let (node, depth) = pending.popLast() {
             count += 1
-            guard count <= 8_192, depth <= 32, validPartID(node.id), validPartName(node.name), node.isGroup || !node.solidIndices.isEmpty,
+            guard count <= 8_192, depth <= PartNode.maximumDepth, validPartID(node.id), validPartName(node.name), node.isGroup || !node.solidIndices.isEmpty,
                   identifiers.insert(node.id).inserted else { throw invalid("The parts hierarchy contains invalid or duplicate items.") }
             if let color = node.color, !color.isValid {
                 throw invalid("The saved parts hierarchy contains an invalid color.")
