@@ -161,6 +161,72 @@ final class ConversationMarkdownTests: XCTestCase {
         }
     }
 
+    /// No pane has room for text nested deeper, and AppKit's time to lay it
+    /// out grows with the square of the levels.
+    func testQuotesNestedPastTheLimitShowTheirMarksAsText() {
+        let levels = MarkdownReading.quoteLevels
+        for reflowing in [false, true] {
+            for (prefix, lines) in [(String(repeating: ">", count: levels), ["deep **bold**", "next"]),
+                                    (String(repeating: "> ", count: levels), ["deep **bold**"]),
+                                    ("1. - " + String(repeating: ">", count: levels), ["deep **bold**"])] {
+                let atLimit = lines.map { prefix + " " + $0 }.joined(separator: "\n>\n")
+                let past = lines.map { prefix + ">>> " + $0 }.joined(separator: "\n>\n")
+                for markdown in ["Before.\n\n\(atLimit)\n\n*After.*", "Before.\n\n\(past)\n\n*After.*"] {
+                    let text = ConversationMarkdown.format(markdown, reflowing: reflowing)
+                    XCTAssertEqual(style(text, "deep").textBlocks.count, levels, markdown)
+                    XCTAssertEqual(text.string.contains(">>> deep bold"), markdown.contains(past), text.string)
+                    XCTAssertTrue(font(text, "bold").fontDescriptor.symbolicTraits.contains(.bold))
+                    XCTAssertTrue(font(text, "After.").fontDescriptor.symbolicTraits.contains(.italic))
+                    XCTAssertFalse(text.string.unicodeScalars.contains { $0.value < 0x20 && $0 != "\n" && $0 != "\t" }, "Only marks show.")
+                    XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: text.length), in: text), markdown)
+                }
+            }
+        }
+        let code = "```\n\(String(repeating: ">", count: 40)) x\n```"
+        XCTAssertEqual(ConversationMarkdown.format(code).string, String(repeating: ">", count: 40) + " x")
+    }
+
+    func testATableWithMoreColumnsThanAnyPaneShowsIsWrittenOut() {
+        func row(_ cell: String, _ columns: Int) -> String { "|" + String(repeating: "\(cell)|", count: columns) }
+        let columns = MarkdownReading.tableColumns
+        for reflowing in [false, true] {
+            for prefix in ["", "> "] {
+                func message(_ columns: Int) -> String {
+                    "**Before.**\n\n" + ["a", ":-:", "b"].map { prefix + row($0, columns) }.joined(separator: "\n") + "\n\n**After.**"
+                }
+                let shown = ConversationMarkdown.format(message(columns), reflowing: reflowing)
+                XCTAssertTrue(style(shown, "b").textBlocks.last is ConversationTableCell)
+                let written = ConversationMarkdown.format(message(columns + 1), reflowing: reflowing)
+                let rows = ["a", ":-:", "b"].map { row($0, columns + 1) }.joined(separator: reflowing ? " " : "\n")
+                XCTAssertEqual(written.string, "Before.\n\n\(rows)\n\nAfter.")
+                XCTAssertFalse(style(written, "b").textBlocks.last is ConversationTableCell)
+                XCTAssertTrue(font(written, "After.").fontDescriptor.symbolicTraits.contains(.bold))
+                XCTAssertEqual(ConversationMarkdown.markdown(for: NSRange(location: 0, length: written.length), in: written), message(columns + 1))
+            }
+        }
+    }
+
+    /// Text that would take too long to format or lay out shows as written.
+    func testTextWithTooMuchToFormatShowsAsWritten() {
+        let row = "|" + String(repeating: "a|", count: 32), dashes = "|" + String(repeating: "-|", count: 32)
+        let links = String(repeating: "[a](b) ", count: MarkdownReading.lineRuns)
+        for (name, markdown, reflowing) in [
+            ("styled lines", String(repeating: "- *x*\n", count: MarkdownReading.messageRuns / 4 + 1), false),
+            ("one line", links, false), ("one line of a document", links, true),
+            // The parser completes rows that leave out their cells.
+            ("empty rows", "\(row)\n\(dashes)\n" + String(repeating: "|\n", count: 1_000), false),
+            ("empty rows in a document", "\(row)\n\(dashes)\n" + String(repeating: "|\n", count: 1_000), true)
+        ] {
+            XCTAssertEqual(ConversationMarkdown.format(markdown, reflowing: reflowing), ConversationText.plain(markdown), name)
+        }
+        // A long log, a long table and a dense paragraph are within the limits.
+        let log = "```\n" + (0..<10_000).map { "[\($0)] 12:00:01 worker finished `step` \($0 % 97)" }.joined(separator: "\n") + "\n```"
+        XCTAssertFalse(style(ConversationMarkdown.format(log), "worker").textBlocks.isEmpty)
+        let table = "|a|b|c|d|e|f|\n|-|-|-|-|-|-|\n" + String(repeating: "|1|2|3|4|5|6|\n", count: 1_000)
+        XCTAssertFalse(style(ConversationMarkdown.format(table), "6").textBlocks.isEmpty)
+        XCTAssertFalse(ConversationMarkdown.format(String(repeating: "**b** `c` ", count: 1_000)).string.contains("*"))
+    }
+
     func testTableFillsEveryCell() throws {
         let text = ConversationMarkdown.format("| Part | Mass |\n|:--|--:|\n| Lid | 12 g |\n| Base |  |\n\nAfter")
         XCTAssertEqual(text.string, "Part\nMass\nLid\n12 g\nBase\n\n\nAfter", "The empty cell keeps its place.")

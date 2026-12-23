@@ -40,7 +40,7 @@ struct ConversationTextLayout {
 
     init(_ text: NSAttributedString, width: CGFloat) {
         storage = NSTextStorage(attributedString: text)
-        manager = NSLayoutManager()
+        manager = ConversationLayoutManager()
         container = NSTextContainer(size: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         manager.addTextContainer(container)
@@ -254,6 +254,16 @@ class ConversationLayoutManager: NSLayoutManager {
     private var decoratingBlock = false
     /// Where the text container's origin draws in the view, past the view's inset.
     private var drawingOrigin = NSPoint.zero
+
+    /// AppKit asks to redraw each line it lays out, and to find the area of
+    /// one in a text block, such as a line of code, reads the block from its
+    /// start. The view redraws whole instead, which draws only what shows.
+    override func invalidateDisplay(forCharacterRange charRange: NSRange) {
+        guard let storage = textStorage, charRange.location < storage.length,
+              let style = storage.attribute(.paragraphStyle, at: charRange.location, effectiveRange: nil) as? NSParagraphStyle,
+              !style.textBlocks.isEmpty else { return super.invalidateDisplay(forCharacterRange: charRange) }
+        for container in textContainers { container.textView?.needsDisplay = true }
+    }
 
     func decorateBlock(_ draw: () -> Void) {
         decoratingBlock = true

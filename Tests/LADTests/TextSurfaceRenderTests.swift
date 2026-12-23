@@ -116,6 +116,34 @@ final class TextSurfaceRenderTests: XCTestCase {
         try assertBackgrounds(of: view, in: window, [(sentinel.background, .red), (sentinel.found, NSColor(Palette.accent))])
     }
 
+    /// Text nested or tabulated past what a pane has room for still shows, at
+    /// the narrowest pane.
+    func testDeeplyNestedAndWideTextShows() throws {
+        func row(_ cell: String) -> String { "|" + String(repeating: "\(cell)|", count: 60) }
+        for (name, markdown) in [("quotes", String(repeating: ">", count: 60) + " found"),
+                                 ("quotes in lists", String(repeating: "> - ", count: 3) + String(repeating: ">", count: 60) + " found"),
+                                 ("columns", [row("a"), row("-"), row("found")].joined(separator: "\n"))] {
+            let text = ConversationMarkdown.format(markdown)
+            let found = NSRange(location: (text.string as NSString).range(of: "found", options: .backwards).location, length: 5)
+            let (window, view) = try message(text, width: 300, highlights: [found], current: found)
+            defer { window.close() }
+            let backdrop = try XCTUnwrap(window.contentView)
+            let rects = try highlights(of: found, in: view, on: backdrop)
+            XCTAssertFalse(rects.isEmpty, name)
+            for scale: CGFloat in [1, 2] {
+                let image = try render(backdrop, scale: scale)
+                let shown = image.points(showing: NSColor(Palette.accent))
+                for rect in rects {
+                    XCTAssertTrue(backdrop.bounds.contains(rect) && rect.width > 6, "\(name) at \(rect)")
+                    // The rest is letters.
+                    let pixels = image.pixels(of: rect, in: backdrop)
+                    XCTAssertGreaterThan(shown.filter(pixels.contains).count, Int(0.4 * pixels.width * pixels.height),
+                                         "\(name) at \(rect), \(scale)x")
+                }
+            }
+        }
+    }
+
     /// Each range shows its color at the middle of each of its lines, and
     /// its color shows nowhere else.
     private func assertBackgrounds(of view: ConversationTextView, in window: NSWindow, _ ranges: [(NSRange, NSColor)],

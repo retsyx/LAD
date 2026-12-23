@@ -42,6 +42,30 @@ final class ConversationMessageTextTests: XCTestCase {
         XCTAssertLessThanOrEqual(narrow.width, 300, "The text is as wide as its longest line.")
     }
 
+    /// AppKit's time to lay out the lines of a text block in a view grows
+    /// with their number, not with its square.
+    @MainActor
+    func testLayoutTimeGrowsWithTheText() {
+        func time(_ markdown: String) -> Double {
+            let text = ConversationMarkdown.format(markdown)
+            let host = NSHostingView(rootView: ConversationMessageText(text: text).frame(width: 300, alignment: .leading))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
+        }
+        _ = time("```\nx\n```")
+        for (name, piece, fence) in [("code", "x\n", "```\n"), ("a quote", "> x\n", "")] {
+            func message(_ lines: Int) -> String { fence + String(repeating: piece, count: lines) + fence }
+            let short = time(message(500)), long = time(message(4_000))
+            XCTAssertLessThan(long, 2 * 8 * short, "\(name): \(short) s for 500 lines and \(long) s for 4,000")
+        }
+    }
+
     @MainActor
     func testGrowingMessageIsMeasuredAgain() {
         let host = NSHostingView(rootView: ConversationMessageText(text: ConversationText.plain("Checking the hinge."))

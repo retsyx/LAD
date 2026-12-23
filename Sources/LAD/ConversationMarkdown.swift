@@ -29,6 +29,7 @@ enum ConversationMarkdown {
         // finds the same lines only at LF.
         let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let source = MarkdownSource(markdown)
+        guard source.reading.isWithinLimits(reflowing: reflowing) else { return ConversationText.plain(markdown) }
         let pieces = reflowing ? MarkdownPieces.split(source, length: pieceLength) : [1..<(source.lines.count + 1)]
         guard pieces.count > 1 else {
             return format(source, lines: pieces[0], reflowing: reflowing, final: true)?.output ?? ConversationText.plain(markdown)
@@ -55,7 +56,7 @@ enum ConversationMarkdown {
     }
 
     /// Formats source lines, counted from 1; nil when they have no markdown
-    /// structure. `final` lines end the text; `follows` lines start with the
+    /// structure, or a line has too much of it to lay out. `final` lines end the text; `follows` lines start with the
     /// blank line that separates them from earlier ones.
     private static func format(_ source: MarkdownSource, lines: Range<Int>, reflowing: Bool, final: Bool,
                                follows: Bool = false) -> MarkdownWriter.Result? {
@@ -67,7 +68,7 @@ enum ConversationMarkdown {
         guard !units.isEmpty else { return nil }
         var writer = MarkdownWriter(source: source, reflowing: reflowing, final: final, follows: follows)
         writer.write(units)
-        return writer.result
+        return writer.lineRuns.most <= MarkdownReading.lineRuns ? writer.result : nil
     }
 }
 
@@ -178,17 +179,121 @@ extension NSAttributedString.Key {
     static let markdownOrigin = NSAttributedString.Key("LADMarkdownOrigin")
 }
 
+/// Limits that keep crafted markdown from stopping LAD, each several times
+/// what a reply uses. AppKit's time to lay out nested quotes, and the
+/// parser's to read them or a table's columns, grow with the square of their
+/// number, and past these no pane has room for the text. The marks past them
+/// are read as text, so what they would lay out shows as written.
+struct MarkdownReading {
+    static let quoteLevels = 16
+    static let tableColumns = 32
+    /// Core Text searches all of a line's runs for each of its characters.
+    /// Text with more in a line shows as written.
+    static let lineRuns = 10_000
+    /// A message with more to format shows as written.
+    static let messageRuns = 100_000
+    static let messageCells = 25_000
+
+    /// The markdown with each mark past the limits replaced by a control
+    /// character of the same length that it has nowhere else, so that places
+    /// in one are the same places in the other; nil when nothing is replaced.
+    private(set) var text: NSString?
+    private var replaced: [(mark: String, standIn: String)] = []
+    /// About how many styled runs and nested blocks, and table cells, the text shows.
+    private(set) var runs = 0
+    private(set) var cells = 0
+    private let length: Int
+
+    /// A document is formatted off the main thread and laid out as it is
+    /// scrolled, so only cells its rows leave out can make it too long.
+    func isWithinLimits(reflowing: Bool) -> Bool {
+        reflowing ? cells <= max(length, Self.messageCells) : runs <= Self.messageRuns && cells <= Self.messageCells
+    }
+
+    /// Text from the parser, as the markdown has it.
+    func restored(_ text: String) -> String {
+        replaced.reduce(text) { $0.contains($1.standIn) ? $0.replacingOccurrences(of: $1.standIn, with: $1.mark) : $0 }
+    }
+
+    init(_ markdown: String) {
+        var bytes = Array(markdown.utf8)
+        length = bytes.count
+        let quote = UInt8(ascii: ">"), dash = UInt8(ascii: "-"), pipe = UInt8(ascii: "|")
+        let blank = Set(" \t\u{0B}\u{0C}".utf8), bullets = Set("-+*".utf8), delimiters = Set("|-: \t\u{0B}\u{0C}".utf8)
+        // Each can start or end a run, besides a line break.
+        var marks = [Bool](repeating: false, count: 256), used = [Bool](repeating: false, count: 256)
+        for byte in "*_~`[<&\\:.".utf8 { marks[Int(byte)] = true }
+        var deepQuotes: [Int] = [], wideTables: [Int] = []
+        var start = 0, columns = 0
+        while start < bytes.count {
+            var end = start
+            while end < bytes.count, bytes[end] != 0x0A {
+                used[Int(bytes[end])] = true
+                if marks[Int(bytes[end])] { runs += 1 }
+                end += 1
+            }
+            runs += 2
+            // The quote marks and list markers the line starts with.
+            var index = start, levels = 0
+            while index < end {
+                if bytes[index] == quote {
+                    levels += 1
+                    runs += 1
+                    if levels > Self.quoteLevels { deepQuotes.append(index) }
+                    index += 1
+                } else if blank.contains(bytes[index]) {
+                    index += 1
+                } else {
+                    let digits = bytes[index..<end].prefix { (48...57).contains($0) }.count
+                    let marker = index + digits
+                    guard marker < end, digits == 0 ? bullets.contains(bytes[marker]) : bytes[marker] == 0x2E || bytes[marker] == 0x29,
+                          marker + 1 == end || blank.contains(bytes[marker + 1]) else { break }
+                    runs += 1
+                    index = marker + 1
+                }
+            }
+            // A table has a row of dashes below its header, then a row on
+            // each line up to a blank one.
+            let content = bytes[index..<end]
+            if content.isEmpty {
+                columns = 0
+            } else if content.allSatisfy(delimiters.contains), let last = content.lastIndex(of: dash), content.contains(where: { $0 == pipe || $0 == 0x3A }) {
+                let cells = content.split(separator: pipe).filter { !$0.allSatisfy(blank.contains) }
+                columns = cells.count <= Self.tableColumns ? cells.count : 0
+                if columns == 0 { wideTables.append(last) }
+            }
+            cells += columns
+            start = end + 1
+        }
+        guard !deepQuotes.isEmpty || !wideTables.isEmpty else { return }
+        let unused = (1...31).filter { $0 != 0x0A && $0 != 0x0D && !used[$0] && !blank.contains(UInt8($0)) }
+        guard unused.count > 1 else {
+            // No text has every control character.
+            cells = .max
+            return
+        }
+        for (places, mark, standIn) in [(deepQuotes, ">", UInt8(unused[0])), (wideTables, "-", UInt8(unused[1]))] where !places.isEmpty {
+            for place in places { bytes[place] = standIn }
+            replaced.append((mark, String(UnicodeScalar(standIn))))
+        }
+        text = String(decoding: bytes, as: UTF8.self) as NSString
+    }
+}
+
 /// An agent's markdown, with its lines located so displayed text can be
 /// traced back to it.
 final class MarkdownSource {
     let text: NSString
     let lines: [Substring]
+    /// What the parser reads of it.
+    let reading: MarkdownReading
     private let string: String
     private let lineStarts: [Int]
 
     init(_ markdown: String) {
         string = markdown
         text = markdown as NSString
+        reading = MarkdownReading(markdown)
         lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
         lineStarts = lines.map { $0.startIndex.utf16Offset(in: markdown) }
     }
@@ -201,11 +306,11 @@ final class MarkdownSource {
         return content.utf8.index(content.startIndex, offsetBy: max(0, min(column - 1, content.utf8.count))).utf16Offset(in: string)
     }
 
-    /// Lines, from 1, without the last one's line break.
+    /// Lines, from 1, without the last one's line break, as the parser reads them.
     func text(of lines: Range<Int>) -> String {
         guard !lines.isEmpty else { return "" }
         let start = line(lines.lowerBound).location
-        return text.substring(with: NSRange(location: start, length: NSMaxRange(line(lines.upperBound - 1)) - start))
+        return (reading.text ?? text).substring(with: NSRange(location: start, length: NSMaxRange(line(lines.upperBound - 1)) - start))
     }
 
     /// A line, from 1, without its line break.
@@ -397,7 +502,7 @@ private enum MarkdownUnit {
         for run in parsed.runs {
             // Innermost first.
             let components = run.presentationIntent?.components ?? []
-            var text = String(parsed[run.range].characters)
+            var text = source.reading.restored(String(parsed[run.range].characters))
             // An HTML block has no intent, and its text ends with the line
             // break the next line shows.
             if components.isEmpty {
@@ -585,6 +690,8 @@ private struct MarkdownWriter {
     private var lines: [Substring] { source.lines }
     /// The current line's paragraph attributes; its line break takes them.
     private var line: [NSAttributedString.Key: Any]?
+    /// The styled runs in the current line, and the most in any line.
+    private(set) var lineRuns = (current: 0, most: 0)
     private var quoteBlocks: [Int: NSTextBlock] = [:]
     private var markedItems: Set<Int> = []
 
@@ -945,12 +1052,15 @@ private struct MarkdownWriter {
 
     private mutating func startLine(_ style: NSParagraphStyle, font: NSFont) {
         if let line { output.append(NSAttributedString(string: "\n", attributes: line)) }
+        lineRuns.current = 0
         line = [.font: font, .foregroundColor: ConversationText.color, .paragraphStyle: style]
     }
 
     private mutating func append(_ text: String, font: NSFont, context: MarkdownContext, run: MarkdownRun? = nil,
                                  origin: MarkdownOrigin? = nil) {
         guard !text.isEmpty, var attributes = line else { return }
+        lineRuns.current += 1
+        lineRuns.most = max(lineRuns.most, lineRuns.current)
         if let origin { attributes[.markdownOrigin] = origin }
         var code = false
         var traits: NSFontDescriptor.SymbolicTraits = []
