@@ -873,10 +873,10 @@ final class AppState {
     }
 
     /// Work must not go on in another file of the design unnoticed.
-    private static func warning(restoring restored: ProjectAutosaveStore.RestoredProject, insteadOf url: URL) -> String? {
+    static func warning(restoring restored: ProjectAutosaveStore.RestoredProject, insteadOf url: URL) -> String? {
         guard restored.mayBeCopy else { return nil }
-        let folder = ProjectSaveLocation.displayName(for: url.deletingLastPathComponent())
-        let shown = ProjectSaveLocation.displayName(for: restored.url.deletingLastPathComponent())
+        let folder = ProjectSaveLocation.exactDisplayName(for: url.deletingLastPathComponent())
+        let shown = ProjectSaveLocation.exactDisplayName(for: restored.url.deletingLastPathComponent())
         return "“\(url.deletingPathExtension().lastPathComponent)” could not be found in \(folder). This window shows “\(restored.url.deletingPathExtension().lastPathComponent)”\(shown == folder ? "" : " in \(shown)"), which holds the same design but may be an older copy."
     }
 

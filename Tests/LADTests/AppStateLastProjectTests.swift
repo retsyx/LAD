@@ -61,6 +61,18 @@ final class AppStateLastProjectTests: XCTestCase {
         }
     }
 
+    func testTheWarningTellsICloudDriveFromItsLADFolder() {
+        let designs = ProjectSaveLocation.cloudDirectory(), copies = designs.deletingLastPathComponent()
+        func warning(_ missing: URL, _ shown: URL) -> String? {
+            AppState.warning(restoring: .init(project: LADProject(messages: [], revisions: []), url: shown.appendingPathComponent("Bracket.lad"), mayBeCopy: true),
+                             insteadOf: missing.appendingPathComponent("Bracket.lad"))
+        }
+        XCTAssertEqual(warning(designs, copies),
+            "“Bracket” could not be found in iCloud Drive/LAD. This window shows “Bracket” in iCloud Drive, which holds the same design but may be an older copy.")
+        XCTAssertEqual(warning(copies, designs),
+            "“Bracket” could not be found in iCloud Drive. This window shows “Bracket” in iCloud Drive/LAD, which holds the same design but may be an older copy.")
+    }
+
     func testTheWarningStaysWhenThePreviewFailsToo() async throws {
         let fixture = try Fixture(self)
         let original = try await fixture.saveLast("Bracket", in: fixture.elsewhere, versions: 1)
