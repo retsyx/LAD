@@ -159,6 +159,10 @@ struct WorkspaceView: View {
                                 Button { state.retrySaveConflict(in: viewportReference.window) } label: { Text(message).underline() }
                                     .buttonStyle(.plain)
                                     .accessibilityHint("Choose which version of the design to keep")
+                            } else if projectRenameError == nil, state.retriesSave, message.hasPrefix("Not saved:") {
+                                Button { state.retrySave() } label: { Text(message).underline() }
+                                    .buttonStyle(.plain)
+                                    .accessibilityHint("Try again to save the design")
                             } else { Text(message) }
                         }
                             .font(.system(size: 10)).foregroundStyle(Palette.accent)

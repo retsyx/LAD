@@ -124,6 +124,35 @@ final class WorkspaceHeaderTests: XCTestCase {
     }
 
     @MainActor
+    func testClickingNotSavedTriesToSaveAgain() async throws {
+        TestScreen.hold()
+        let fixture = try Fixture(name: "Header retry check")
+        defer { fixture.close() }
+        let state = fixture.state
+        state.saveRetryDelays = .seconds(3_600)...(.seconds(3_600))
+        // A test that throws here fails with an error of SwiftUI's instead of its own.
+        guard await fixture.becomes({ !state.hasUnsavedChanges && !state.isWorking }) else { return XCTFail("The design was not saved.") }
+        // A message that no attempt to save can settle.
+        state.saveStatus = "Not saved: The previous design could not be restored."
+        guard await fixture.becomes({ try fixture.statusPixels().accent > 100 }) else { return XCTFail("The message does not show.") }
+        for scale in [1.0, 2] { XCTAssertLessThan(try fixture.statusPixels(scale: scale).underline, 20, "Plain text at \(scale)x") }
+
+        try fixture.setWritable(false)
+        state.showGrid = false
+        guard await fixture.becomes({ state.retriesSave }) else { return XCTFail("The save did not fail.") }
+        _ = await fixture.becomes({ try fixture.statusPixels().underline > 100 })
+        for scale in [1.0, 2] { XCTAssertGreaterThan(try fixture.statusPixels(scale: scale).underline, 100, "A button at \(scale)x") }
+
+        let saves = state.startedSaves
+        try fixture.setWritable(true)
+        try fixture.click(NSPoint(x: fixture.host.bounds.midX, y: fixture.headerMidY + (fixture.host.isFlipped ? 18 : -18)))
+        XCTAssertEqual(state.startedSaves, saves + 1, "The click saves")
+        guard await fixture.becomes({ !state.hasUnsavedChanges }) else { return XCTFail("The design was not saved.") }
+        guard await fixture.becomes({ try fixture.statusPixels().accent == 0 }) else { return XCTFail("The message still shows.") }
+        XCTAssertEqual(try ProjectStore.read(from: try XCTUnwrap(state.projectURL), caching: false).showGrid, false)
+    }
+
+    @MainActor
     private final class Fixture {
         let directory: URL
         let state: AppState
@@ -226,6 +255,55 @@ final class WorkspaceHeaderTests: XCTestCase {
             if let release = NSApplication.shared.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
                 NSApplication.shared.sendEvent(release)
             }
+        }
+
+        /// Keeps the design's file from being replaced, or allows it again.
+        func setWritable(_ writable: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: writable ? 0o755 : 0o555],
+                                                  ofItemAtPath: try XCTUnwrap(state.projectURL).path)
+        }
+
+        /// Whether a condition holds within a while.
+        func becomes(_ condition: () throws -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now + .seconds(15)
+            while (try? condition()) != true {
+                guard ContinuousClock.now < deadline else { return false }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return true
+        }
+
+        func headerImage(scale: CGFloat) throws -> NSBitmapImageRep {
+            host.layoutSubtreeIfNeeded()
+            let area = NSRect(x: 0, y: host.isFlipped ? 0 : host.bounds.maxY - WindowHeaderChrome.height,
+                              width: host.bounds.width, height: WindowHeaderChrome.height)
+            let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: area)).colorSpace
+            let image = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(area.width * scale), pixelsHigh: Int(area.height * scale),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?
+                .retagging(with: space))
+            image.size = area.size
+            host.cacheDisplay(in: area, to: image)
+            return image
+        }
+
+        /// The accent-colored pixels below the design's name, and the longest
+        /// unbroken row of them in points.
+        func statusPixels(scale: CGFloat = 1) throws -> (accent: Int, underline: CGFloat) {
+            let image = try headerImage(scale: scale), accent = try XCTUnwrap(NSColor(Palette.accent).usingColorSpace(.sRGB))
+            let center = image.pixelsWide / 2, reach = Int(200 * scale)
+            var count = 0, longest = 0
+            for y in Int((WindowHeaderChrome.height / 2 + 11) * scale)..<image.pixelsHigh {
+                var run = 0
+                for x in (center - reach)..<(center + reach) {
+                    let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+                    // Half covered, as an underline between two rows of pixels is.
+                    let isAccent = color.map { $0.redComponent > 0.45 && $0.redComponent - $0.blueComponent > 0.5 * (accent.redComponent - accent.blueComponent) } ?? false
+                    run = isAccent ? run + 1 : 0
+                    if isAccent { count += 1 }
+                    longest = max(longest, run)
+                }
+            }
+            return (count, CGFloat(longest) / scale)
         }
 
         private static func descendants(_ view: NSView) -> [NSView] {

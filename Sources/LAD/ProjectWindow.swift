@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct ProjectWindowRequest: Hashable, Codable {
@@ -108,6 +109,7 @@ final class ProjectWindowCoordinator: ObservableObject {
     private var confirmingOpens: Set<UUID> = []
     private var quitTask: Task<Bool, Never>?
     private var isQuitting = false
+    private var mountSubscription: AnyCancellable?
     var onReopenProjectWindow: (@MainActor (ProjectWindowRequest) -> Void)?
 
     /// External tools address shared documents, independently of key-window routing.
@@ -175,6 +177,8 @@ final class ProjectWindowCoordinator: ObservableObject {
         self.defaults = defaults
         windowsWereOpen = defaults.bool(forKey: Self.openWindowsDefaultsKey)
         recordedOpenWindows = windowsWereOpen
+        mountSubscription = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.retryFailedSaves(automatically: true) } }
     }
 
     /// The first design window at launch decides whether the last design
@@ -602,6 +606,10 @@ final class ProjectWindowCoordinator: ObservableObject {
     func checkForNewerFiles() {
         guard !isQuitting else { return }
         for state in uniqueStates() { state.checkForNewerFile() }
+    }
+
+    func retryFailedSaves(automatically: Bool = false) {
+        for state in uniqueStates() { state.retrySave(automatically: automatically) }
     }
 
     fileprivate func bind(_ window: NSWindow, id: UUID) {

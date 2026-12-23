@@ -212,7 +212,9 @@ final class AppState {
     /// written share one follow-up save rather than starting their own.
     /// Regression tests compare it, like `projectThumbnailWork`.
     @ObservationIgnored private(set) var startedSaves = 0
-    private(set) var saveConflict: ProjectSaveConflict?
+    private(set) var saveConflict: ProjectSaveConflict? {
+        didSet { if saveConflict != nil { stopRetryingSave() } }
+    }
     /// A conflict to ask the user about now. Work in progress finishes
     /// first, and quitting asks by itself.
     var unpresentedSaveConflict: ProjectSaveConflict? {
@@ -220,7 +222,12 @@ final class AppState {
     }
     /// LAD is saving its designs to quit.
     private(set) var isQuitting = false
-    private(set) var hasUnsavedChanges = false
+    private(set) var hasUnsavedChanges = false {
+        didSet { if !hasUnsavedChanges { stopRetryingSave() } }
+    }
+    /// Changes could not be saved for a reason that may pass, such as a
+    /// disconnected disk, so LAD tries again.
+    private(set) var retriesSave = false
     var notice: String?
     var selectedSolids: Set<Int> = [] {
         didSet { if selectedSolids != oldValue { refreshMeasurements() } }
@@ -889,6 +896,8 @@ final class AppState {
     }
 
     func prepareToQuit() async {
+        isClosed = true
+        saveRetryTask?.cancel(); saveRetryTask = nil
         onProjectAgentInvalidated?()
         await finishAssemblyMotion(cancelActiveGrab: true)
         cancelForClosing()
@@ -899,7 +908,7 @@ final class AppState {
         await waitForPromptAttachments()
         await waitForQueuedSources()
         do { try await flushProject() }
-        catch { saveStatus = "Not saved: \(error.localizedDescription)" }
+        catch { recordSaveFailure(error) }
         await autosaveStore.releaseCachedProjects()
     }
 
@@ -4199,8 +4208,13 @@ final class AppState {
         if !holdsDerivedSaves { autosave() }
     }
 
-    private func autosave() {
+    /// `retrying` tells LAD's own further attempts at a failed save, which
+    /// the user need not notice, from every other save.
+    private func autosave(retrying: Bool = false) {
         guard canSaveProject, !isLoadingNewerFile else { return }
+        saveRetryTask?.cancel(); saveRetryTask = nil
+        saveRetryDelay = saveRetryDelays.lowerBound
+        isRetryingSave = retrying
         // This snapshot includes the latest draft, divider and audit edits.
         // Their pending timers would only request the same save again.
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
@@ -4214,7 +4228,7 @@ final class AppState {
         // meanwhile, a single follow-up then writes the latest snapshot.
         if autosaveWrite?.session == projectSessionID {
             autosaveWrite?.followUp = true
-            if saveStatus == nil { saveStatus = "Saving…" }
+            if !retrying { saveStatus = "Saving…" }
             return
         }
         let snapshot = projectSnapshot(), sequence = autosaveSequence, sessionID = projectSessionID
@@ -4222,7 +4236,7 @@ final class AppState {
         let preferExactName = pendingProjectRename
         autosaveWrite = AutosaveWrite(session: sessionID)
         startedSaves += 1
-        saveStatus = "Saving…"
+        if !retrying { saveStatus = "Saving…" }
         Task {
             do {
                 let url = try await autosaveStore.write(project: snapshot, projectID: documentID, title: name,
@@ -4254,14 +4268,57 @@ final class AppState {
     private func finishAutosaveWrite(session: UUID) {
         guard let write = autosaveWrite, write.session == session else { return }
         autosaveWrite = nil
-        if write.followUp, projectSessionID == session { autosave() }
+        if write.followUp, projectSessionID == session { autosave(retrying: isRetryingSave) }
     }
 
     private func recordSaveFailure(_ failure: Error) {
         saveStatus = "Not saved: \(failure.localizedDescription)"
-        if let conflict = failure as? ProjectSaveConflict { saveConflict = conflict }
+        if let conflict = failure as? ProjectSaveConflict {
+            // LAD's own attempt opens no dialog. The header offers the choice.
+            if isRetryingSave { presentedSaveConflict = conflict }
+            saveConflict = conflict
+            return
+        }
         // The file holds this window's version now.
-        else if failure is ProjectRenameFailure { saveConflict = nil }
+        if failure is ProjectRenameFailure { saveConflict = nil }
+        guard saveConflict == nil, hasUnsavedChanges else { return }
+        isRetryingSave = false
+        if !retriesSave { retriesSave = true }
+        scheduleSaveRetry()
+    }
+
+    /// The wait before the next attempt doubles from the first to the last of these.
+    @ObservationIgnored var saveRetryDelays = Duration.seconds(5)...Duration.seconds(300)
+    @ObservationIgnored private(set) var saveRetryDelay = Duration.seconds(5)
+    @ObservationIgnored private var saveRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var isRetryingSave = false
+    /// No window shows the design, or LAD is quitting.
+    @ObservationIgnored private var isClosed = false
+
+    private func scheduleSaveRetry() {
+        saveRetryTask?.cancel(); saveRetryTask = nil
+        guard retriesSave, !isClosed, !isQuitting else { return }
+        let delay = saveRetryDelay
+        saveRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self else { return }
+            retrySave(automatically: true)
+            // Every other attempt starts over with the shortest wait.
+            saveRetryDelay = min(delay * 2, saveRetryDelays.upperBound)
+        }
+    }
+
+    private func stopRetryingSave() {
+        saveRetryTask?.cancel(); saveRetryTask = nil
+        isRetryingSave = false
+        if retriesSave { retriesSave = false }
+    }
+
+    /// Tries again to save what could not be saved. Every attempt ends saved,
+    /// in a conflict or in `recordSaveFailure`, which plans the next one.
+    func retrySave(automatically: Bool = false) {
+        guard retriesSave, !isClosed, !isQuitting, !isFlushingProject else { return }
+        autosave(retrying: automatically)
     }
 
     /// Shared document views coalesce onto one native conflict sheet.
@@ -4520,7 +4577,7 @@ final class AppState {
         if !newerFileWaits {
             let saves = refusedSave != nil || holdsSave
             refusedSave = nil; holdsSave = false
-            if saves, hasUnsavedChanges { autosave() }
+            if saves, hasUnsavedChanges { autosave(retrying: isRetryingSave) }
             sendHeldRequest()
         }
         drainQueueIfPossible(fileChecked: true)
@@ -4795,9 +4852,11 @@ final class AppState {
 
     /// Goes on with a design that was closing.
     func continueShowing() {
+        isClosed = false
         showStoredRevisionIfNeeded()
         if let shown = revisions.first(where: { $0.id == builtRevisionID }) { resumeReplayVerification(of: shown) }
         checkForNewerFile()
+        retrySave()
     }
 
     func askAgainAboutSaveConflict() { presentedSaveConflict = nil }

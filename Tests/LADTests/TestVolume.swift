@@ -15,11 +15,25 @@ enum TestVolume {
             _ = try? hdiutil(["detach", root.path, "-force"])
             try? FileManager.default.removeItem(at: folder)
         }
-        guard try hdiutil(["create", "-size", "64m", "-fs", format, "-volname", "LADTEST", image.path]),
-              try hdiutil(["attach", image.path, "-nobrowse", "-noautoopen", "-mountpoint", root.path]) else {
+        guard try hdiutil(["create", "-size", "64m", "-fs", format, "-volname", "LADTEST", image.path]), try attach(root) else {
             throw XCTSkip("This Mac can't make a \(format) volume here.")
         }
         return root
+    }
+
+    /// Disconnects a mounted volume without notice.
+    static func disconnect(_ root: URL) throws {
+        guard try hdiutil(["detach", root.path, "-force"]) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    /// Connects it again, at the same place or for a moment at another.
+    static func reconnect(_ root: URL, at place: URL? = nil) throws {
+        guard try attach(root, at: place ?? root) else { throw CocoaError(.fileReadUnknown) }
+    }
+
+    private static func attach(_ root: URL, at place: URL? = nil) throws -> Bool {
+        let image = root.deletingLastPathComponent().appendingPathComponent("volume.dmg")
+        return try hdiutil(["attach", image.path, "-nobrowse", "-noautoopen", "-mountpoint", (place ?? root).path])
     }
 
     private static func hdiutil(_ arguments: [String]) throws -> Bool {
