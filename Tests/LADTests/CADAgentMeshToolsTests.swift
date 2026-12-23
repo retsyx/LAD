@@ -44,6 +44,51 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: ordinary), "Another recipe cannot bypass an existing body-producing reconstruction task")
     }
 
+    /// macOS reads a number below the range of a double as infinity, which it
+    /// then cannot write: trying to stops LAD.
+    @MainActor
+    func testAReconstructionResultLADCannotWriteIsRefused() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+        }
+        do {
+            _ = try await reconstruct(with: """
+            import sys
+            tools = sys.modules["mesh_tools"]
+            def forged(value, write=tools.canonical):
+                return write(value).replace(b'"payload":{', b'"payload":{"forged":-1e999,')
+            tools.canonical = forged
+            result = cq.Solid.makeBox(2, 3, 4)
+            """)
+            XCTFail("The result was accepted")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The reconstruction returned an invalid record.")
+        }
+    }
+
+    /// The outcome of a reconstruction edit that builds a box with `program`.
+    @MainActor
+    private func reconstruct(with program: String) async throws -> (tools: CADAgentTools, edit: [String: Any]) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-reconstruction-program-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: nil, currentPreview: nil,
+                                      engine: EngineService())
+        let source: [String: Any] = [
+            "vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
+            "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]]
+        let edit: [String: Any] = ["kind": "body", "operation": "program_replace", "body_ids": ["body-main"]]
+        try JSONSerialization.data(withJSONObject: source).write(to: root.appendingPathComponent("source.json"))
+        try JSONSerialization.data(withJSONObject: edit).write(to: root.appendingPathComponent("edit.json"))
+        try Data(program.utf8).write(to: root.appendingPathComponent("program.py"))
+        let opened = try object(try await tools.handle(name: "lad_mesh_open_reference",
+                                                       arguments: ["path": "source.json", "units": "mm", "maxDeviation": 0.03]))
+        let edited = try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: [
+            "contextID": XCTUnwrap(opened["contextID"] as? String), "revisionID": XCTUnwrap(opened["revisionID"] as? String),
+            "editPath": "edit.json", "programPath": "program.py"]))
+        return (tools, edited)
+    }
+
     @MainActor
     func testIterativeBranchKeepsIncompleteBodiesAndExportsOnlyAcceptedExactRevision() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {

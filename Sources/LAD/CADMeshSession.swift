@@ -197,7 +197,9 @@ final class CADMeshSession {
         let preparation = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             guard let values = try JSONSerialization.jsonObject(with: metadata) as? [String: Any],
-                  let value = try JSONSerialization.jsonObject(with: workerRecordData) as? [String: Any] else {
+                  let value = try JSONSerialization.jsonObject(with: workerRecordData) as? [String: Any],
+                  // A number out of range reads as infinity, which writing it again would trap on.
+                  JSONSerialization.isValidJSONObject(values), JSONSerialization.isValidJSONObject(value) else {
                 throw LADError.message("The reconstruction returned an invalid record.")
             }
             try Task.checkCancellation()
