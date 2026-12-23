@@ -418,6 +418,10 @@ enum ProjectPackage {
         let manager = FileManager.default
         let exists = manager.fileExists(atPath: url.path)
         if !exists { try manager.createDirectory(at: url, withIntermediateDirectories: false) }
+        // The next attempt would take an unfinished package for another design's.
+        defer {
+            if !exists, !manager.fileExists(atPath: url.appendingPathComponent("project.json").path) { try? manager.removeItem(at: url) }
+        }
         try requirePackage(url)
         var previous: Session?
         if manager.fileExists(atPath: url.appendingPathComponent("project.json").path) {

@@ -47,6 +47,28 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["Slotted bracket.lad"])
     }
 
+    func testAFirstSaveThatFailsLeavesItsNameFree() async throws {
+        let root = try folder().appendingPathComponent("LAD", isDirectory: true)
+        let store = ProjectAutosaveStore(rootDirectory: root), id = UUID()
+        var unsaved = makeProject()
+        unsaved.selectedRevisionID = UUID() // Refused as a full disk refuses any.
+        for attempt in 1...3 {
+            do {
+                _ = try await store.write(project: unsaved, projectID: id, title: "Pump", sequence: attempt)
+                XCTFail("The design is not valid")
+            } catch {}
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+        }
+        let url = try await store.write(project: makeProject(), projectID: id, title: "Pump", sequence: 4)
+        XCTAssertEqual(url.lastPathComponent, "Pump.lad")
+
+        // Also when some of its files were written.
+        struct Interrupted: Error {}
+        let other = root.appendingPathComponent("Other.lad", isDirectory: true)
+        XCTAssertThrowsError(try ProjectPackage.write(makeProject(), to: other, beforePublication: { throw Interrupted() }))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["Pump.lad"])
+    }
+
     func testSameTitlesAndForeignPreferredFilesNeverOverwriteAnotherProject() async throws {
         let root = try folder().appendingPathComponent("LAD", isDirectory: true)
         let store = ProjectAutosaveStore(rootDirectory: root)
