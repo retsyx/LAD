@@ -101,7 +101,7 @@ struct LADSettingsView: View {
                 }
                 .pickerStyle(.menu)
             }
-            ExternalAgentSettingsView()
+            ExternalAgentSettingsView(server: .shared)
             Section("CAD engine") {
                 if cadRuntime.phase == .preparing {
                     HStack { ProgressView().controlSize(.small); Text("Preparing CAD runtime…") }

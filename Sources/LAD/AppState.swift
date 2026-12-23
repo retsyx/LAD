@@ -5227,6 +5227,16 @@ final class AppState {
 extension AppState {
     var agentStateToken: String { "\(projectSessionID.uuidString):\(agentStateGeneration)" }
 
+    /// Tells this design from its open copies, which have the same projectID.
+    func hasAgentStateToken(_ token: String) -> Bool { token.hasPrefix("\(projectSessionID.uuidString):") }
+
+    var externalAgentFile: ExternalAgentProjectFile? {
+        (autosavedProjectURL ?? projectURL).map {
+            ExternalAgentProjectFile(projectID: projectID, path: ProjectFileOrigin.canonicalURL($0).path,
+                                     number: autosaveStore.fileNumber(of: projectID, at: $0))
+        }
+    }
+
     func agentSnapshot() -> ProjectAgentSnapshot {
         ProjectAgentSnapshot(projectID: projectID, editingID: projectSessionID, stateToken: agentStateToken,
             current: current, preview: builtRevisionID == selectedRevisionID ? posedPreview : nil,

@@ -3,15 +3,28 @@ import SwiftUI
 
 @MainActor
 struct ExternalAgentSettingsView: View {
-    @ObservedObject private var server = ExternalAgentServer.shared
-    @ObservedObject private var access = ExternalAgentServer.shared.access
+    @ObservedObject private var server: ExternalAgentServer
+    @ObservedObject private var access: ExternalAgentAccess
     @State private var name = ""
     @State private var port = ""
     @State private var capabilities: Set<ExternalAgentCapability> = [.read, .build, .commit, .export, .manageProjects]
     @State private var allProjects = true
-    @State private var projectIDs = Set<UUID>()
-    @State private var availableProjects: [(id: UUID, name: String)] = []
+    @State private var selectedProjects = Set<UUID>()
+    @State private var availableProjects: [AvailableProject] = []
     @State private var feedback: String?
+
+    /// An open design to grant. A copy of it has the same projectID.
+    private struct AvailableProject: Identifiable {
+        var id: UUID
+        var projectID: UUID
+        var name: String
+        var file: ExternalAgentProjectFile?
+    }
+
+    init(server: ExternalAgentServer) {
+        self.server = server
+        access = server.access
+    }
 
     var body: some View {
         Section("External agents") {
@@ -32,7 +45,7 @@ struct ExternalAgentSettingsView: View {
                             Text(client.name)
                             Text(client.capabilities.sorted { $0.rawValue < $1.rawValue }.map(\.title).joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary)
-                            Text(client.projectIDs == nil ? "All designs" : "\(client.projectIDs?.count ?? 0) authorized designs")
+                            Text(client.projectCount.map { "\($0) authorized designs" } ?? "All designs")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -50,15 +63,15 @@ struct ExternalAgentSettingsView: View {
                     Toggle("All designs", isOn: $allProjects)
                         .onChange(of: allProjects) { _, value in if !value { capabilities.remove(.manageProjects) } }
                     if !allProjects {
-                        ForEach(availableProjects, id: \.id) { project in
-                            Toggle(project.name, isOn: Binding(get: { projectIDs.contains(project.id) }, set: { selected in
-                                if selected { projectIDs.insert(project.id) } else { projectIDs.remove(project.id) }
+                        ForEach(availableProjects) { project in
+                            Toggle(project.name, isOn: Binding(get: { selectedProjects.contains(project.id) }, set: { selected in
+                                if selected { selectedProjects.insert(project.id) } else { selectedProjects.remove(project.id) }
                             }))
                         }
                         Button("Refresh designs", action: refreshProjects)
                     }
                     Button("Create Client and Copy Configuration", action: createClient)
-                        .disabled(!server.isRunning || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!allProjects && projectIDs.isEmpty))
+                        .disabled(!server.isRunning || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!allProjects && grantedProjects.isEmpty))
                 }
                 if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary).help(feedback) }
             }
@@ -73,12 +86,22 @@ struct ExternalAgentSettingsView: View {
     }
 
     private func refreshProjects() {
-        availableProjects = server.projects.map { ($0.projectDocumentID, $0.projectDisplayName) }
+        let projects = server.projects
+        availableProjects = projects.map { state in
+            var name = state.projectDisplayName
+            if projects.contains(where: { $0 !== state && $0.projectDisplayName == name }), let url = state.projectURL {
+                name += " — \(ProjectSaveLocation.exactDisplayName(for: url.deletingLastPathComponent()))"
+            }
+            return AvailableProject(id: state.projectEditingID, projectID: state.projectDocumentID, name: name, file: state.externalAgentFile)
+        }
     }
+
+    private var grantedProjects: [AvailableProject] { availableProjects.filter { selectedProjects.contains($0.id) } }
 
     private func createClient() {
         do {
-            let result = try access.create(name: name, capabilities: capabilities, projectIDs: allProjects ? nil : projectIDs)
+            let result = try access.create(name: name, capabilities: capabilities, projectIDs: allProjects ? nil : Set(grantedProjects.map(\.projectID)),
+                                           projectFiles: allProjects ? nil : grantedProjects.compactMap(\.file))
             do {
                 let config = try server.configuration(token: result.token)
                 NSPasteboard.general.clearContents()

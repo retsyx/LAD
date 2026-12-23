@@ -17,6 +17,10 @@ final class ProjectSaveLocationTests: XCTestCase {
         XCTAssertEqual(ProjectSaveLocation.directory(defaults: defaults, home: home), cloud)
         XCTAssertEqual(ProjectSaveLocation.displayName(for: URL(fileURLWithPath: cloud.path), home: home), "iCloud Drive")
         XCTAssertEqual(ProjectSaveLocation.displayName(for: ProjectSaveLocation.documentsDirectory(home: home), home: home), "Documents/LAD")
+        // Copies can be both in the LAD folder and beside it.
+        XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: URL(fileURLWithPath: cloud.path), home: home), "iCloud Drive/LAD")
+        XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: cloud.deletingLastPathComponent(), home: home), "iCloud Drive")
+        XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: ProjectSaveLocation.documentsDirectory(home: home), home: home), "Documents/LAD")
         let chosen = home.appendingPathComponent("My Special Folder", isDirectory: true)
         defaults.set(chosen.path, forKey: ProjectSaveLocation.preferenceKey)
         XCTAssertEqual(ProjectSaveLocation.directory(defaults: defaults, home: home), chosen)

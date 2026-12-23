@@ -44,6 +44,23 @@ enum ExternalAgentCapability: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// A file that a client may use a design in. Copies of the design have its
+/// identity too, so the grant goes with the file.
+struct ExternalAgentProjectFile: Codable, Hashable {
+    var projectID: UUID
+    var path: String
+    /// See `ProjectAutosaveStore.fileNumber(of:at:)`.
+    var number: UInt64?
+
+    /// Whether another package is in this file's place, as when iCloud
+    /// delivers a version, rather than the file having a new name.
+    func isReplaced(by other: Self) -> Bool {
+        guard projectID == other.projectID, path == other.path else { return false }
+        guard let number else { return true }
+        return ProjectAutosaveStore.projectFile(numbered: number, in: URL(fileURLWithPath: path).deletingLastPathComponent()) == nil
+    }
+}
+
 /// Only one-way credential digests are persisted. A token is shown to the user
 /// once when creating the client; it never enters logs, tasks or design files.
 struct ExternalAgentClient: Codable, Identifiable, Equatable {
@@ -53,6 +70,12 @@ struct ExternalAgentClient: Codable, Identifiable, Equatable {
     var capabilities: Set<ExternalAgentCapability>
     /// nil grants all open designs; a set grants only its stable identities.
     var projectIDs: Set<UUID>?
+    /// Where those designs are, once they have files.
+    var projectFiles: [ExternalAgentProjectFile]?
+
+    var projectCount: Int? {
+        projectIDs?.reduce(0) { count, id in count + max(1, projectFiles?.filter { $0.projectID == id }.count ?? 0) }
+    }
 }
 
 @MainActor
@@ -70,7 +93,8 @@ final class ExternalAgentAccess: ObservableObject {
     }
 
     @discardableResult
-    func create(name: String, capabilities: Set<ExternalAgentCapability>, projectIDs: Set<UUID>? = nil) throws -> (client: ExternalAgentClient, token: String) {
+    func create(name: String, capabilities: Set<ExternalAgentCapability>, projectIDs: Set<UUID>? = nil,
+                projectFiles: [ExternalAgentProjectFile]? = nil) throws -> (client: ExternalAgentClient, token: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 256,
               name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }), clients.count < 64 else {
@@ -78,7 +102,7 @@ final class ExternalAgentAccess: ObservableObject {
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let client = ExternalAgentClient(id: UUID(), name: name, credentialHash: SHA256.hexDigest(Data(token.utf8)),
-            capabilities: capabilities.union([.read]), projectIDs: projectIDs)
+            capabilities: capabilities.union([.read]), projectIDs: projectIDs, projectFiles: projectFiles)
         clients.append(client)
         save()
         return (client, token)
@@ -96,9 +120,20 @@ final class ExternalAgentAccess: ObservableObject {
 
     func current(_ id: UUID) -> ExternalAgentClient? { clients.first { $0.id == id } }
 
+    /// Follows a client's designs to where they are now, which changes no grant.
+    func setProjectFiles(_ files: [ExternalAgentProjectFile], for id: UUID) {
+        guard let index = clients.firstIndex(where: { $0.id == id }), clients[index].projectFiles ?? [] != files else { return }
+        clients[index].projectFiles = files
+        persist()
+    }
+
     private func save() {
-        if let bytes = try? JSONEncoder().encode(clients) { defaults.set(bytes, forKey: Self.clientsKey) }
+        persist()
         onChange?()
+    }
+
+    private func persist() {
+        if let bytes = try? JSONEncoder().encode(clients) { defaults.set(bytes, forKey: Self.clientsKey) }
     }
 
     private static func equalDigest(_ left: String, _ right: String) -> Bool {

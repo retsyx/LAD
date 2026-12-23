@@ -11,7 +11,7 @@ final class ExternalAgentServer: ObservableObject {
     static let portKey = "externalAgentServerPort"
     static let defaultPort: UInt16 = 47512
     static let protocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
-    static let instructions = "LAD is a native CAD service. List authorized designs with lad_projects, or explicitly create/open a design. Start a task against a projectID with lad_task_begin and a concise request. Upload complete CadQuery/OCP Python programs and original reference inputs to that task's uploadURL using authenticated binary HTTP uploads; keep source contents out of prompts. Programs assign their final geometry to result. Programs may read lad.print, true only while building the design's 3D printing version, for printing-only geometry that keeps the same parts, and may pin a part's printing orientation with Assembly metadata lad_print_down (the outward world direction facing the build plate); review that version with lad_build print=true and lad_render printLayout=true. All file arguments are opaque task file IDs. Use lad_runtime, lad_build, lad_inspect/lad_measure, lad_validate and lad_render to iterate. Builds and color edits are speculative. Publish only a reviewed, validated candidate with lad_commit, passing the task's expectedStateToken and a unique idempotencyKey. A conflict requires a fresh task and review against current state. Read saved versions through lad_versions/lad_version without changing the live design. Generated geometry must stay in the complete replayable program; lad_import is only for original external references or faithful conversions of user-provided inputs, never generated CAD exports. Optional downloads/installations require a fresh allowed lad_request_permission decision, remain user-managed and task-local, and cannot change LAD's bundled runtime. LAD does not execute shell commands for external clients. lad_render is independent of the viewport; lad_screenshot captures the explicitly bound design window. End tasks to release temporary files. Only committed programs, required original inputs and public activity records persist; generated images and STEP exports are temporary."
+    static let instructions = "LAD is a native CAD service. List authorized designs with lad_projects, or explicitly create/open a design. Start a task against a projectID with lad_task_begin and a concise request. Several open designs with one projectID are copies of one another: pass the stateToken lad_projects lists for the intended one too, and check the name in the reply. Upload complete CadQuery/OCP Python programs and original reference inputs to that task's uploadURL using authenticated binary HTTP uploads; keep source contents out of prompts. Programs assign their final geometry to result. Programs may read lad.print, true only while building the design's 3D printing version, for printing-only geometry that keeps the same parts, and may pin a part's printing orientation with Assembly metadata lad_print_down (the outward world direction facing the build plate); review that version with lad_build print=true and lad_render printLayout=true. All file arguments are opaque task file IDs. Use lad_runtime, lad_build, lad_inspect/lad_measure, lad_validate and lad_render to iterate. Builds and color edits are speculative. Publish only a reviewed, validated candidate with lad_commit, passing the task's expectedStateToken and a unique idempotencyKey. A conflict requires a fresh task and review against current state. Read saved versions through lad_versions/lad_version without changing the live design. Generated geometry must stay in the complete replayable program; lad_import is only for original external references or faithful conversions of user-provided inputs, never generated CAD exports. Optional downloads/installations require a fresh allowed lad_request_permission decision, remain user-managed and task-local, and cannot change LAD's bundled runtime. LAD does not execute shell commands for external clients. lad_render is independent of the viewport; lad_screenshot captures the explicitly bound design window. End tasks to release temporary files. Only committed programs, required original inputs and public activity records persist; generated images and STEP exports are temporary."
 
     @Published private(set) var isRunning = false
     @Published private(set) var endpoint: String?
@@ -168,7 +168,7 @@ final class ExternalAgentServer: ObservableObject {
             do {
                 let task = try authorizedTask(taskID, client: client)
                 if request.method == "POST" {
-                    try require(client, .build, projectID: task.snapshot.projectID)
+                    try require(client, .build)
                     try requireRunning(task)
                 }
             } catch { return Self.httpError(Self.status(error), error.localizedDescription) }
@@ -191,7 +191,7 @@ final class ExternalAgentServer: ObservableObject {
         do {
             let task = try authorizedTask(id, client: client)
             if request.method == "POST", segments.count == 3 {
-                try require(client, .build, projectID: task.snapshot.projectID)
+                try require(client, .build)
                 try requireRunning(task)
                 guard request.headers["content-type"]?.lowercased() == "application/octet-stream" else {
                     return Self.httpError(415, "Upload files with Content-Type: application/octet-stream.")
@@ -382,7 +382,14 @@ final class ExternalAgentServer: ObservableObject {
         switch name {
         case "lad_projects":
             try only(arguments, [])
-            return Self.toolResult(["projects": projects.filter { allowed(current, projectID: $0.projectDocumentID) }.map(projectInfo)])
+            let listed = authorizedProjects(current)
+            return Self.toolResult(["projects": listed.map { state in
+                var info = projectInfo(state)
+                if listed.contains(where: { $0 !== state && $0.projectDocumentID == state.projectDocumentID }), let url = state.projectURL {
+                    info["folder"] = ProjectSaveLocation.exactDisplayName(for: url.deletingLastPathComponent())
+                }
+                return info
+            }])
         case "lad_project_create":
             try only(arguments, [])
             guard current.projectIDs == nil, let coordinator else { throw ProjectAgentError.denied }
@@ -407,13 +414,11 @@ final class ExternalAgentServer: ObservableObject {
             guard accepted, let url = panel.url else { return Self.toolResult(["status": "canceled"]) }
             try coordinator.openAgentProject(at: url)
             return Self.toolResult(["status": "opening", "name": url.deletingPathExtension().lastPathComponent,
-                                    "next": "Use lad_projects to obtain the opened design's stable projectID."])
+                                    "next": "Use lad_projects to obtain the opened design's stable projectID and stateToken."])
         case "lad_task_begin":
-            try only(arguments, ["projectID", "request", "model", "reasoningEffort"])
+            try only(arguments, ["projectID", "stateToken", "request", "model", "reasoningEffort"])
             guard tasks.count + pendingTasks.count < 8 else { throw LADError.message("End an existing agent task before starting another; up to eight are supported.") }
-            let projectID = try uuid("projectID", arguments)
-            try require(current, .read, projectID: projectID)
-            guard let state = projects.first(where: { $0.projectDocumentID == projectID }) else { throw ProjectAgentError.unavailable }
+            let state = try project(try uuid("projectID", arguments), stateToken: try optionalText("stateToken", arguments, maximum: 256), client: current)
             let request = try text("request", arguments, maximum: 1_000_000)
             let model = try optionalText("model", arguments, maximum: 256)
             let effort = try optionalText("reasoningEffort", arguments, maximum: 256)
@@ -431,7 +436,7 @@ final class ExternalAgentServer: ObservableObject {
                 pendingPreparations[id] = (state, snapshot.editingID, preparation)
                 let python = try await withTaskCancellationHandler { try await preparation.value } onCancel: { preparation.cancel() }
                 try Task.checkCancellation()
-                guard generation == epoch, let refreshed = access.current(current.id), allowed(refreshed, projectID: projectID),
+                guard generation == epoch, let refreshed = access.current(current.id), isAuthorized(refreshed, for: state),
                       state.projectEditingID == snapshot.editingID, projects.contains(where: { $0 === state }) else { throw ProjectAgentError.unavailable }
                 let viewport = state.viewportView
                 let ownerWindow = viewport?.window ?? coordinator?.agentWindow(for: state)
@@ -472,23 +477,24 @@ final class ExternalAgentServer: ObservableObject {
             let artifactID = try text("artifactID", arguments, maximum: 256)
             let key = try text("idempotencyKey", arguments, maximum: 128)
             let expected = try text("expectedStateToken", arguments, maximum: 256)
-            let prior = projects.compactMap { state -> (AppState, ProjectTaskAudit)? in
-                guard allowed(current, projectID: state.projectDocumentID),
-                      let receipt = state.externalAgentReceipt(clientID: current.id.uuidString, key: key) else { return nil }
-                return (state, receipt)
-            }.first
+            let committed = authorizedProjects(current).compactMap { state in
+                state.externalAgentReceipt(clientID: current.id.uuidString, key: key).map { (state: state, receipt: $0) }
+            }
+            // A copy made since has the receipt too.
+            let prior = committed.first { $0.state === tasks[id]?.state } ?? committed.first { $0.state.hasAgentStateToken(expected) } ?? committed.first
             let state: AppState
             let revisionID: UUID
             if let (owner, receipt) = prior {
                 guard receipt.id == id, receipt.commitArtifactID == artifactID, let saved = receipt.committedRevisionID else {
                     throw ProjectAgentError.conflict("This idempotency key already identifies another commit.")
                 }
-                try require(current, .commit, projectID: owner.projectDocumentID)
+                guard committed.count == 1 || owner === tasks[id]?.state || owner.hasAgentStateToken(expected) else {
+                    throw ProjectAgentError.conflict("This commit is already in \(Self.names(of: committed.map(\.state))), which are copies of one another. Nothing was changed. Start a new task for further work.")
+                }
                 state = owner
                 revisionID = saved
             } else {
                 let task = try authorizedTask(id, client: current)
-                try require(current, .commit, projectID: task.snapshot.projectID)
                 guard let owner = task.state else { throw ProjectAgentError.unavailable }
                 state = owner
                 let started = Date(), eventID = "commit:\(key)"
@@ -515,7 +521,6 @@ final class ExternalAgentServer: ObservableObject {
         default:
             guard try AgentToolCatalog.native()[name] != nil else { throw LADError.message("Unknown LAD tool.") }
             let id = try uuid("taskID", arguments), task = try authorizedTask(id, client: current)
-            try require(current, tool.host.capability, projectID: task.snapshot.projectID)
             try requireRunning(task)
             if tool.host.requestsPermission {
                 guard let state = task.state,
@@ -544,9 +549,9 @@ final class ExternalAgentServer: ObservableObject {
 
     private func authorizedTask(_ id: UUID, client: ExternalAgentClient) throws -> AgentTask {
         guard let task = tasks[id], task.clientID == client.id else { throw ProjectAgentError.unavailable }
-        try require(client, .read, projectID: task.snapshot.projectID)
         guard let state = task.state, state.projectEditingID == task.snapshot.editingID,
               projects.contains(where: { $0 === state }), !task.session.isCancelled else { throw ProjectAgentError.unavailable }
+        guard isAuthorized(client, for: state) else { throw ProjectAgentError.denied }
         task.lastUsed = Date()
         return task
     }
@@ -557,19 +562,76 @@ final class ExternalAgentServer: ObservableObject {
         }
     }
 
-    private func allowed(_ client: ExternalAgentClient, projectID: UUID) -> Bool { client.projectIDs?.contains(projectID) ?? true }
-    private func require(_ client: ExternalAgentClient, _ capability: ExternalAgentCapability, projectID: UUID? = nil) throws {
-        guard client.capabilities.contains(capability), projectID.map({ allowed(client, projectID: $0) }) ?? true else { throw ProjectAgentError.denied }
+    /// The open designs a client may use. Copies of a granted design have its
+    /// projectID as well, but only the file the grant was given for counts.
+    private func authorizedProjects(_ client: ExternalAgentClient) -> [AppState] {
+        guard let ids = client.projectIDs else { return projects }
+        var files = access.current(client.id)?.projectFiles ?? client.projectFiles ?? []
+        var authorized: [AppState] = []
+        for (id, states) in Dictionary(grouping: projects.filter { ids.contains($0.projectDocumentID) }, by: \.projectDocumentID) {
+            let granted = files.indices.filter { files[$0].projectID == id }
+            // The design had no file yet when it was granted.
+            if granted.isEmpty, states.count == 1 {
+                authorized.append(states[0])
+                if let file = states[0].externalAgentFile { files.append(file) }
+            }
+            for index in granted {
+                let open = states.compactMap { state in state.externalAgentFile.map { (state: state, file: $0) } }
+                guard let match = open.first(where: { $0.file.number != nil && $0.file.number == files[index].number })
+                        ?? open.first(where: { files[index].isReplaced(by: $0.file) }) else { continue }
+                authorized.append(match.state)
+                files[index] = match.file
+            }
+        }
+        access.setProjectFiles(files, for: client.id)
+        return projects.filter { state in authorized.contains { $0 === state } }
+    }
+
+    private func isAuthorized(_ client: ExternalAgentClient, for state: AppState) -> Bool {
+        client.projectIDs == nil || authorizedProjects(client).contains { $0 === state }
+    }
+
+    /// The open design a new task is for. A guess between copies could change
+    /// the wrong one.
+    private func project(_ id: UUID, stateToken: String?, client: ExternalAgentClient) throws -> AppState {
+        guard client.projectIDs?.contains(id) ?? true else { throw ProjectAgentError.denied }
+        let open = projects.filter { $0.projectDocumentID == id }, authorized = authorizedProjects(client).filter { $0.projectDocumentID == id }
+        if authorized.isEmpty, open.count > 1, access.current(client.id)?.projectFiles?.contains(where: { $0.projectID == id }) != true {
+            throw ProjectAgentError.conflict("Several copies of this design are open, and this client was given access before its file was known. Ask the user to leave only the intended one open, then try again.")
+        }
+        if let stateToken {
+            guard let state = open.first(where: { $0.hasAgentStateToken(stateToken) }) else {
+                throw ProjectAgentError.conflict("No open design has this projectID and stateToken. List the open designs again with lad_projects.")
+            }
+            guard authorized.contains(where: { $0 === state }) else { throw ProjectAgentError.denied }
+            return state
+        }
+        guard authorized.count <= 1 else {
+            throw ProjectAgentError.conflict("\(Self.names(of: authorized)) have this projectID, as copies of one another. Pass the stateToken that lad_projects lists for the intended one.")
+        }
+        guard let state = authorized.first else {
+            if open.isEmpty { throw ProjectAgentError.unavailable }
+            throw ProjectAgentError.denied
+        }
+        return state
+    }
+
+    private static func names(of states: [AppState]) -> String {
+        "\(states.count) open designs (\(states.map(\.projectDisplayName).sorted().map { "“\($0)”" }.joined(separator: ", ")))"
+    }
+
+    private func require(_ client: ExternalAgentClient, _ capability: ExternalAgentCapability) throws {
+        guard client.capabilities.contains(capability) else { throw ProjectAgentError.denied }
     }
     private func cancelUnauthorizedTasks() {
         for (id, task) in tasks {
-            if let client = access.current(task.clientID), allowed(client, projectID: task.snapshot.projectID) { continue }
+            if let client = access.current(task.clientID), task.state.map({ isAuthorized(client, for: $0) }) ?? true { continue }
             endTask(id, status: "canceled")
         }
         for (id, pending) in pendingPreparations {
             guard let audit = pending.state.taskAudits.first(where: { $0.id == id }),
                   let clientID = audit.externalClient?.clientID, let uuid = UUID(uuidString: clientID) else { continue }
-            if let client = access.current(uuid), allowed(client, projectID: pending.state.projectDocumentID) { continue }
+            if let client = access.current(uuid), isAuthorized(client, for: pending.state) { continue }
             pending.task.cancel()
             pending.state.finishExternalAgentAudit(id: id, status: "canceled")
         }
@@ -602,7 +664,7 @@ final class ExternalAgentServer: ObservableObject {
             "status": task.state?.taskAudits.first(where: { $0.id == task.session.id })?.status ?? "interrupted",
             "uploadURL": baseURL + "/tasks/\(task.session.id.uuidString)/files",
             "uploadLimitBytes": ProjectAgentSession.maximumUploadBytes]
-        if let state = task.state { info["persistence"] = state.agentPersistenceStatus }
+        if let state = task.state { info["name"] = state.projectDisplayName; info["persistence"] = state.agentPersistenceStatus }
         return info
     }
     private var baseURL: String { endpoint.map { String($0.dropLast(4)) } ?? "" }
@@ -742,10 +804,10 @@ final class ExternalAgentServer: ObservableObject {
         let string: [String: Any] = ["type": "string"]
         let task = ["taskID": string]
         return [
-            tool("lad_projects", "List authorized open designs and their stable projectIDs, current state tokens and persistence status.", readOnly: true),
+            tool("lad_projects", "List authorized open designs with their names, stable projectIDs, current state tokens and persistence status. Copies of a design, such as one saved with Save Design As, keep its projectID; those open together are listed with their folders, and their stateTokens tell them apart.", readOnly: true),
             tool("lad_project_create", "Open a new independent empty design window. Connecting alone never creates a design or starts CAD.", capability: .manageProjects),
-            tool("lad_project_open", "Ask the user to choose a LAD design in a native open dialog; list designs afterward to obtain its projectID.", capability: .manageProjects),
-            tool("lad_task_begin", "Begin an isolated task against an explicitly chosen design snapshot. Provide a concise initiating request and actual model/effort when known. Returns taskID, expectedStateToken and authenticated binary uploadURL.", ["projectID": string, "request": string, "model": string, "reasoningEffort": string], ["projectID", "request"]),
+            tool("lad_project_open", "Ask the user to choose a LAD design in a native open dialog; list designs afterward to obtain its projectID and stateToken.", capability: .manageProjects),
+            tool("lad_task_begin", "Begin an isolated task against an explicitly chosen design snapshot. When several open designs have the projectID, also pass the stateToken lad_projects lists for the intended one. Provide a concise initiating request and actual model/effort when known. Returns taskID, the design's name, expectedStateToken and authenticated binary uploadURL.", ["projectID": string, "stateToken": string, "request": string, "model": string, "reasoningEffort": string], ["projectID", "request"]),
             tool("lad_task_status", "Read a task's operation and save status.", task, ["taskID"], readOnly: true),
             tool("lad_task_cancel", "Cancel only this external task and release its temporary files; committed revisions remain saved.", task, ["taskID"]),
             tool("lad_task_end", "Finish an external task and release its temporary files; committed revisions remain saved.", task, ["taskID"]),

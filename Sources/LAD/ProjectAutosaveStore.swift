@@ -237,7 +237,7 @@ actor ProjectAutosaveStore {
         return number == 0 ? nil : number
     }
 
-    private nonisolated static func projectFile(numbered number: UInt64, in folder: URL) -> URL? {
+    nonisolated static func projectFile(numbered number: UInt64, in folder: URL) -> URL? {
         let designs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         return designs.first { isProjectFile($0) && packageInode($0) == number }
     }

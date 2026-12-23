@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import LAD
 
@@ -184,6 +185,188 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(afterReopen["revisionID"] as? String, revisionID.uuidString)
         XCTAssertEqual(reopened.revisions.count, 1)
         XCTAssertEqual(reopened.taskAudits.first?.commitArtifactID, "candidate-1")
+    }
+
+    @MainActor
+    func testATaskStartsOnlyOnTheChosenOneOfSeveralOpenCopies() async throws {
+        let fixture = try makeFixture()
+        let files = try fixture.saveWithCopy()
+        let original = try fixture.open(files.original), copy = try fixture.open(files.copy)
+        let client = try fixture.server.access.create(name: "Writer", capabilities: [.commit]).client
+        let projectID = original.projectDocumentID.uuidString
+        XCTAssertEqual(copy.projectDocumentID.uuidString, projectID)
+        func begin(_ token: String? = nil) async throws -> [String: Any] {
+            var arguments = ["projectID": projectID, "request": "Inspect this design"]
+            arguments["stateToken"] = token
+            return try metadata(try await fixture.server.call(name: "lad_task_begin", arguments: arguments, client: client))
+        }
+        await assertConflict("2 open designs (“Bracket”, “Bracket copy”) have this projectID, as copies of one another. Pass the stateToken that lad_projects lists for the intended one.") {
+            _ = try await begin()
+        }
+        XCTAssertTrue(original.taskAudits.isEmpty && copy.taskAudits.isEmpty)
+
+        let listed = try await list(fixture.server, client)
+        XCTAssertEqual(Set(listed.compactMap { $0["name"] as? String }), ["Bracket", "Bracket copy"])
+        XCTAssertEqual(listed.compactMap { $0["folder"] as? String }, Array(repeating: ProjectSaveLocation.displayName(for: fixture.directory), count: 2))
+        let token = try XCTUnwrap(listed.first { $0["name"] as? String == "Bracket copy" }?["stateToken"] as? String)
+        // It still tells the copies apart once the design has changed.
+        copy.hiddenSolids = [0]
+        XCTAssertNotEqual(copy.agentStateToken, token)
+        let task = try await begin(token)
+        XCTAssertEqual(task["name"] as? String, "Bracket copy")
+        XCTAssertEqual(task["expectedStateToken"] as? String, copy.agentStateToken)
+        XCTAssertEqual(copy.taskAudits.count, 1)
+        XCTAssertTrue(original.taskAudits.isEmpty)
+        let status = try metadata(try await fixture.server.call(name: "lad_task_status", arguments: ["taskID": try XCTUnwrap(task["taskID"])], client: client))
+        XCTAssertEqual(status["name"] as? String, "Bracket copy")
+
+        // A token for a design since closed is no reason to use another.
+        fixture.close(copy)
+        await assertConflict("No open design has this projectID and stateToken. List the open designs again with lad_projects.") { _ = try await begin(token) }
+        await assertConflict("No open design has this projectID and stateToken. List the open designs again with lad_projects.") { _ = try await begin("unknown") }
+        XCTAssertTrue(original.taskAudits.isEmpty)
+        let alone = try await begin()
+        XCTAssertEqual(alone["name"] as? String, "Bracket")
+        let remaining = try await list(fixture.server, client)
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertNil(remaining.first?["folder"])
+    }
+
+    @MainActor
+    func testAccessToADesignDoesNotCoverItsCopies() async throws {
+        let fixture = try makeFixture()
+        let files = try fixture.saveWithCopy()
+        var original = try fixture.open(files.original), copy = try fixture.open(files.copy)
+        let id = original.projectDocumentID
+        let client = try fixture.server.access.create(name: "Reader", capabilities: [], projectIDs: [id],
+                                                      projectFiles: [try XCTUnwrap(original.externalAgentFile)]).client
+        func assertOnly(_ state: AppState?, _ what: String, line: UInt = #line) async throws {
+            let listed = try await list(fixture.server, client)
+            XCTAssertEqual(listed.compactMap { $0["stateToken"] as? String }, state.map { [$0.agentStateToken] } ?? [], what, line: line)
+            do {
+                let task = try await begin(fixture.server, state: state ?? copy, client: client)
+                XCTAssertEqual(task["name"] as? String, state?.projectDisplayName, what, line: line)
+                _ = try await fixture.server.call(name: "lad_task_end", arguments: ["taskID": try XCTUnwrap(task["taskID"])], client: client)
+            } catch { XCTAssertEqual(error.localizedDescription, state == nil ? ProjectAgentError.denied.localizedDescription : "", what, line: line) }
+            XCTAssertTrue(copy.taskAudits.isEmpty, what, line: line)
+        }
+        try await assertOnly(original, "Both are open.")
+        do {
+            _ = try await fixture.server.call(name: "lad_task_begin", arguments: ["projectID": id.uuidString, "stateToken": copy.agentStateToken, "request": "Inspect"], client: client)
+            XCTFail("A copy's token gives no access to it.")
+        } catch { XCTAssertEqual(error.localizedDescription, ProjectAgentError.denied.localizedDescription) }
+        await fixture.closeAndSave(original)
+        try await assertOnly(nil, "Only the copy is open.")
+
+        // The original gets another name in Finder, and the copy its former one.
+        await fixture.closeAndSave(copy)
+        let renamed = fixture.directory.appendingPathComponent("Shelf holder.lad")
+        try FileManager.default.moveItem(at: files.original, to: renamed)
+        try FileManager.default.moveItem(at: files.copy, to: files.original)
+        copy = try fixture.open(files.original)
+        try await assertOnly(nil, "Only the copy is open, in the original's place.")
+        original = try fixture.open(renamed)
+        try await assertOnly(original, "The original has another name.")
+
+        // iCloud can deliver a version as a new package.
+        await fixture.closeAndSave(original)
+        let delivered = fixture.directory.appendingPathComponent(".delivered.lad")
+        try FileManager.default.copyItem(at: renamed, to: delivered)
+        _ = try FileManager.default.replaceItemAt(renamed, withItemAt: delivered)
+        original = try fixture.open(renamed)
+        try await assertOnly(original, "Its file was replaced by a newer version.")
+        await fixture.closeAndSave(original)
+        try FileManager.default.moveItem(at: renamed, to: fixture.directory.appendingPathComponent("Shelf.lad"))
+        original = try fixture.open(fixture.directory.appendingPathComponent("Shelf.lad"))
+        let restarted = ExternalAgentAccess(defaults: fixture.defaults)
+        XCTAssertEqual(restarted.current(client.id)?.projectFiles?.map(\.path), [ProjectFileOrigin.canonicalURL(renamed).path])
+        try await assertOnly(original, "The new package was renamed.")
+        XCTAssertEqual(fixture.server.access.current(client.id)?.projectCount, 1)
+    }
+
+    @MainActor
+    func testAccessToTwoCopiesAsksWhichOneToUse() async throws {
+        let fixture = try makeFixture()
+        let files = try fixture.saveWithCopy()
+        let original = try fixture.open(files.original), copy = try fixture.open(files.copy)
+        let client = try fixture.server.access.create(name: "Reader", capabilities: [], projectIDs: [original.projectDocumentID],
+                                                      projectFiles: try [original, copy].map { try XCTUnwrap($0.externalAgentFile) }).client
+        XCTAssertEqual(client.projectCount, 2)
+        let listed = try await list(fixture.server, client)
+        XCTAssertEqual(listed.count, 2)
+        await assertConflict("2 open designs (“Bracket”, “Bracket copy”) have this projectID, as copies of one another. Pass the stateToken that lad_projects lists for the intended one.") {
+            _ = try await self.begin(fixture.server, state: original, client: client)
+        }
+        fixture.close(original)
+        let task = try await begin(fixture.server, state: copy, client: client)
+        XCTAssertEqual(task["name"] as? String, "Bracket copy")
+    }
+
+    @MainActor
+    func testAccessGivenBeforeADesignHasAFileStaysWithTheFileItGets() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        XCTAssertNil(state.externalAgentFile)
+        let client = try fixture.server.access.create(name: "Writer", capabilities: [.commit], projectIDs: [state.projectDocumentID], projectFiles: []).client
+        let another = try fixture.server.access.create(name: "Reader", capabilities: [], projectIDs: [state.projectDocumentID]).client
+        let task = try await begin(fixture.server, state: state, client: client)
+        let snapshot = state.agentSnapshot(), taskID = try XCTUnwrap(UUID(uuidString: try XCTUnwrap(task["taskID"] as? String)))
+        _ = try state.commitExternalAgent(candidate(), taskID: taskID, artifactID: "candidate", expectedStateToken: snapshot.stateToken, key: "first", snapshot: snapshot)
+        try await state.flushExternalAgentCommit()
+        let url = try XCTUnwrap(state.projectURL)
+        _ = try await fixture.server.call(name: "lad_task_status", arguments: ["taskID": taskID.uuidString], client: client)
+        XCTAssertEqual(fixture.server.access.current(client.id)?.projectFiles, [try XCTUnwrap(state.externalAgentFile)])
+
+        let copyURL = url.deletingLastPathComponent().appendingPathComponent("Copy.lad")
+        try FileManager.default.copyItem(at: url, to: copyURL)
+        let copy = try fixture.open(copyURL)
+        let listed = try await list(fixture.server, client)
+        XCTAssertEqual(listed.compactMap { $0["stateToken"] as? String }, [state.agentStateToken])
+        // Nothing tells which of them this client was meant to use.
+        let unknown = try await list(fixture.server, another)
+        XCTAssertTrue(unknown.isEmpty)
+        await assertConflict("Several copies of this design are open, and this client was given access before its file was known. Ask the user to leave only the intended one open, then try again.") {
+            _ = try await self.begin(fixture.server, state: state, client: another)
+        }
+        fixture.close(copy)
+        let begun = try await begin(fixture.server, state: state, client: another)
+        XCTAssertEqual(begun["name"] as? String, state.projectDisplayName)
+    }
+
+    @MainActor
+    func testCommitRetryIsAnsweredForTheTasksOwnDesignWhenACopyIsOpen() async throws {
+        let fixture = try makeFixture()
+        let files = try fixture.saveWithCopy()
+        let state = try fixture.open(files.original)
+        let client = try fixture.server.access.create(name: "Writer", capabilities: [.commit]).client
+        let task = try await begin(fixture.server, state: state, client: client)
+        let id = try XCTUnwrap(task["taskID"] as? String), expected = try XCTUnwrap(task["expectedStateToken"] as? String)
+        let revisionID = try state.commitExternalAgent(candidate(), taskID: try XCTUnwrap(UUID(uuidString: id)), artifactID: "candidate",
+                                                       expectedStateToken: expected, key: "retry", snapshot: state.agentSnapshot())
+        try await state.flushExternalAgentCommit()
+        // The copies hold the commit and its receipt too.
+        let copies = try (0..<4).map { index in
+            let url = fixture.directory.appendingPathComponent("Later copy \(index).lad")
+            try FileManager.default.copyItem(at: files.original, to: url)
+            return try fixture.open(url)
+        }
+        let arguments: [String: Any] = ["taskID": id, "artifactID": "candidate", "expectedStateToken": expected, "idempotencyKey": "retry"]
+        for ended in [false, true] {
+            if ended { _ = try await fixture.server.call(name: "lad_task_end", arguments: ["taskID": id], client: client) }
+            let retry = try metadata(try await fixture.server.call(name: "lad_commit", arguments: arguments, client: client))
+            XCTAssertEqual(retry["revisionID"] as? String, revisionID.uuidString)
+            XCTAssertEqual(retry["stateToken"] as? String, state.agentStateToken)
+        }
+        // Once it was closed, nothing tells which copy the task was for.
+        fixture.close(state)
+        for copy in copies.dropFirst(2) { fixture.close(copy) }
+        await assertConflict("This commit is already in 2 open designs (“Later copy 0”, “Later copy 1”), which are copies of one another. Nothing was changed. Start a new task for further work.") {
+            _ = try await fixture.server.call(name: "lad_commit", arguments: arguments, client: client)
+        }
+        fixture.close(copies[1])
+        let alone = try metadata(try await fixture.server.call(name: "lad_commit", arguments: arguments, client: client))
+        XCTAssertEqual(alone["stateToken"] as? String, copies[0].agentStateToken)
+        XCTAssertEqual(copies[0].revisions.count, 1)
     }
 
     @MainActor
@@ -420,6 +603,19 @@ final class ExternalAgentServerTests: XCTestCase {
         try metadata(try await server.call(name: "lad_task_begin", arguments: ["projectID": state.projectDocumentID.uuidString, "request": "Inspect this design"], client: client))
     }
 
+    @MainActor
+    private func list(_ server: ExternalAgentServer, _ client: ExternalAgentClient) async throws -> [[String: Any]] {
+        let listed = try metadata(try await server.call(name: "lad_projects", arguments: [:], client: client))
+        return try XCTUnwrap(listed["projects"] as? [[String: Any]])
+    }
+
+    @MainActor
+    private func assertConflict(_ message: String, line: UInt = #line, _ operation: @MainActor () async throws -> Void) async {
+        do { try await operation(); XCTFail("The request must be refused.", line: line) }
+        catch ProjectAgentError.conflict(let explanation) { XCTAssertEqual(explanation, message, line: line) }
+        catch { XCTFail("\(error)", line: line) }
+    }
+
     private func metadata(_ result: [String: Any]) throws -> [String: Any] {
         let contents = try XCTUnwrap(result["content"] as? [[String: Any]])
         let text = try XCTUnwrap(contents.first?["text"] as? String)
@@ -447,6 +643,110 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(outcome.error?.localizedDescription, "macOS could not show the Open panel.")
     }
 
+    @MainActor
+    func testSettingsListEachOpenCopyOnItsOwnAndTellItWhereNamesAreTheSame() async throws {
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to show Settings.") }
+        let fixture = try makeFixture()
+        try await fixture.start()
+        let files = try fixture.saveWithCopy()
+        let long = String(repeating: "Bracket for the long shelf in the workshop ", count: 4) + "end"
+        var urls = [files.original, files.copy]
+        for (folder, name) in [("Elsewhere", "Bracket"), ("\(long) A", long), ("\(long) B", long)] {
+            let folder = fixture.directory.appendingPathComponent(folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            urls.append(folder.appendingPathComponent("\(name).lad"))
+            try FileManager.default.copyItem(at: files.original, to: urls.last!)
+        }
+        for url in urls { _ = try fixture.open(url) }
+
+        // As in Settings, with labels in a color nothing else has.
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: Form { ExternalAgentSettingsView(server: fixture.server) }
+            .formStyle(.grouped).foregroundStyle(Color(.sRGB, red: 1, green: 0, blue: 1)).frame(width: 650, height: 620))
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 650, height: 620), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; window.close() }
+        func views<V: NSView>(_ type: V.Type, in view: NSView) -> [V] { (view as? V).map { [$0] } ?? view.subviews.flatMap { views(type, in: $0) } }
+        func frame(_ view: NSView) -> NSRect { view.convert(view.bounds, to: host) }
+        func switches() -> [NSSwitch] { views(NSSwitch.self, in: host).sorted { frame($0).minY < frame($1).minY } }
+        func waitForSwitches(_ count: Int) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while switches().count != count, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(100))
+            return switches().count == count
+        }
+        let shown = try await waitForSwitches(1)
+        XCTAssertTrue(shown)
+        let scroll = try XCTUnwrap(views(NSScrollView.self, in: host).first), document = try XCTUnwrap(scroll.documentView)
+        // Add client is the last row.
+        for y in stride(from: document.frame.height - 24, to: document.frame.height - 60, by: -6) where switches().count == 1 {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: host.convert(NSPoint(x: 34, y: y), to: nil), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+            }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+        let opened = try await waitForSwitches(7)
+        XCTAssertTrue(opened, "The form to add a client is open.")
+        switches().last?.performClick(nil)
+        let listed = try await waitForSwitches(12)
+        XCTAssertTrue(listed, "Each open copy can be chosen once \u{201c}All designs\u{201d} is off.")
+        document.scroll(NSPoint(x: 0, y: document.frame.height))
+        try await Task.sleep(for: .milliseconds(300))
+
+        let rows = Array(switches().suffix(5))
+        let name = ("Bracket copy" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13)]).width
+        // At 1x and at 2x, whichever the display is, and in both appearances.
+        for (scale, appearance) in [(1, .aqua), (1, .darkAqua), (2, .aqua), (2, .darkAqua)] as [(CGFloat, NSAppearance.Name)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            let sizes = try labelSizes(of: rows, in: host, scale: scale)
+            let what = "\(Int(scale))x \(appearance.rawValue): \(sizes)"
+            XCTAssertEqual(sizes.filter { $0.width > name * 0.7 && $0.width < name * 1.4 }.count, 1, "A name of its own stands alone, \(what)")
+            XCTAssertEqual(sizes.filter { $0.width > name * 2.5 }.count, 4, "The folder tells the others apart, \(what)")
+            XCTAssertEqual(sizes.filter { $0.height > 75 }.count, 2, "Long names and folders show in full, \(what)")
+        }
+
+        XCTAssertTrue(rows.allSatisfy { $0.state == .off })
+        for (index, row) in rows.enumerated() {
+            row.performClick(nil)
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(switches().suffix(5).map { $0.state == .on }, rows.indices.map { $0 <= index }, "Choosing a copy chooses it alone.")
+        }
+    }
+
+    /// How far the magenta labels beside these switches reach, over all their lines.
+    @MainActor
+    private func labelSizes(of rows: [NSSwitch], in host: NSView, scale: CGFloat) throws -> [NSSize] {
+        let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
+        bitmap.size = host.bounds.size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        if let folder = ProcessInfo.processInfo.environment["LAD_RENDER_DIR"] {
+            let name = "settings-\(Int(scale))x-\(host.effectiveAppearance.name.rawValue).png"
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+        }
+        let data = try XCTUnwrap(bitmap.bitmapData), first = bitmap.bitmapFormat.contains(.alphaFirst) ? 1 : 0
+        func isLabel(_ x: Int, _ y: Int) -> Bool {
+            let pixel = y * bitmap.bytesPerRow + x * bitmap.bitsPerPixel / 8 + first
+            return Int(data[pixel]) - Int(data[pixel + 1]) > 90 && Int(data[pixel + 2]) - Int(data[pixel + 1]) > 90
+        }
+        let frames = rows.map { $0.convert($0.bounds, to: host) }
+        return frames.indices.map { index in
+            // Every line of a label begins at the left, where no button is.
+            let top = Int((frames[index].minY - 2) * scale), left = Int(30 * scale)
+            let end = index + 1 < frames.count ? Int((frames[index + 1].minY - 2) * scale) : bitmap.pixelsHigh
+            let bottom = (top..<end).last { y in (left..<Int(190 * scale)).contains { isLabel($0, y) } } ?? top
+            let right = (left..<Int((frames[index].minX - 4) * scale)).last { x in (top...bottom).contains { isLabel(x, $0) } } ?? left
+            return NSSize(width: CGFloat(right - left) / scale, height: CGFloat(bottom - top) / scale)
+        }
+    }
+
     private func candidate() -> ProjectAgentCandidate {
         let model = ModelSpec(title: "External box", summary: "A box created by an external agent.", units: "mm", script: "result = cq.Solid.makeBox(2, 3, 4)\n")
         let preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0, 0, 0, 2, 3, 4], volume: 24, area: 52,
@@ -469,6 +769,7 @@ final class ExternalAgentServerTests: XCTestCase {
         let coordinator = ProjectWindowCoordinator()
         let server: ExternalAgentServer
         var states: [AppState] = []
+        private var windows: [ObjectIdentifier: UUID] = [:]
 
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-external-server-test-\(UUID())", isDirectory: true)
@@ -485,6 +786,34 @@ final class ExternalAgentServerTests: XCTestCase {
             coordinator.register(ProjectWindowSession(state: state), id: UUID(), sourceURL: nil)
             states.append(state)
             return state
+        }
+
+        /// A saved design and a copy of it, neither of them open.
+        func saveWithCopy() throws -> (original: URL, copy: URL) {
+            let original = directory.appendingPathComponent("Bracket.lad"), copy = directory.appendingPathComponent("Bracket copy.lad")
+            try ProjectStore.write(LADProject(messages: [], revisions: [], projectID: UUID(), projectName: "Bracket"), to: original)
+            try FileManager.default.copyItem(at: original, to: copy)
+            return (original, copy)
+        }
+
+        func open(_ url: URL) throws -> AppState {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("Default", isDirectory: true)),
+                                 python: "/usr/bin/true", thumbnailRenderer: { _, _ in throw CancellationError() })
+            state.loadProject(try ProjectAutosaveStore.readProject(from: url), from: url)
+            let window = UUID()
+            coordinator.register(ProjectWindowSession(state: state), id: window, sourceURL: url)
+            windows[ObjectIdentifier(state)] = window
+            states.append(state)
+            return state
+        }
+
+        func close(_ state: AppState) {
+            if let window = windows.removeValue(forKey: ObjectIdentifier(state)) { coordinator.windowClosed(window) }
+        }
+
+        func closeAndSave(_ state: AppState) async {
+            close(state)
+            await state.prepareToQuit()
         }
 
         func start() async throws {

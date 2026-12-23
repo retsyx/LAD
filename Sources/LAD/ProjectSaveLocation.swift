@@ -30,6 +30,13 @@ enum ProjectSaveLocation {
         return (directory.path as NSString).abbreviatingWithTildeInPath
     }
 
+    /// Tells copies in iCloud Drive and in its LAD folder apart, which
+    /// `displayName` gives one name.
+    static func exactDisplayName(for directory: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
+        directory.resolvingSymlinksInPath().path == cloudDirectory(home: home).resolvingSymlinksInPath().path
+            ? "iCloud Drive/LAD" : displayName(for: directory, home: home)
+    }
+
     static func directory(defaults: UserDefaults = .standard,
                           home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         if let path = defaults.string(forKey: preferenceKey), path.hasPrefix("/") {
