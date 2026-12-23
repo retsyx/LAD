@@ -4814,6 +4814,7 @@ final class AppState {
         let file = newer.project
         newerFileShows = true
         defer { newerFileShows = false }
+        autosaveStore.newerFileWasReported(projectID: projectID)
         followFile(to: newer.url)
         while projectSessionID == session, !Task.isCancelled {
             if displaying, isBusyForNewerFile, !hasRequestInProgress { waitForWorkToEnd(); return true }

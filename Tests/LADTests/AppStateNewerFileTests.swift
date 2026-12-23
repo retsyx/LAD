@@ -299,6 +299,27 @@ final class AppStateNewerFileTests: XCTestCase {
         state.cancel()
     }
 
+    func testARequestWaitsWhileANewerVersionIsOnItsWayToTheWindow() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state, id = state.projectDocumentID
+        try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        state.prompt = "Asked here"
+        state.checkForNewerFile()
+        // Stay on the main actor while the check reads the file, so that its
+        // result still has to reach the window when the request is made.
+        for _ in 0..<20 where state.messages.count == 1 {
+            await Task.yield()
+            let end = Date().addingTimeInterval(0.1)
+            while Date() < end, fixture.store.hasUncheckedFile(projectID: id) { usleep(500) }
+            if !fixture.store.hasUncheckedFile(projectID: id) { break }
+        }
+        state.submit()
+        XCTAssertFalse(state.hasRequestInProgress)
+        try await fixture.waitUntil("the newer version shows") { state.messages.last?.content == "Asked elsewhere" }
+        XCTAssertEqual(state.prompt, "Asked here")
+        XCTAssertNil(state.saveConflict)
+    }
+
     func testReopeningAnUntouchedClosedDesignShowsTheNewerFile() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
@@ -1180,6 +1201,7 @@ final class AppStateNewerFileTests: XCTestCase {
         let directory: URL
         let url: URL
         let state: AppState
+        let store: ProjectAutosaveStore
         let parts: [PartNode]
         private let motion: AssemblyMotion?
         private let cache: CADGeometryCache
@@ -1202,7 +1224,8 @@ final class AppStateNewerFileTests: XCTestCase {
             self.preferences = preferences
             python = codex == nil ? "/nonexistent/python" : nil
             url = directory.appendingPathComponent("Design.lad")
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: python,
+            store = ProjectAutosaveStore(rootDirectory: directory)
+            state = AppState(autosaveStore: store, python: python,
                              thumbnailRenderer: { _, _ in Self.thumbnail }, geometryCache: cache, defaults: preferences.defaults)
             let revision = ProjectRevision(model: try await cachedModel("first"), parts: parts)
             let project = LADProject(messages: [ChatMessage(role: "user", content: "Make a bracket")], revisions: [revision],

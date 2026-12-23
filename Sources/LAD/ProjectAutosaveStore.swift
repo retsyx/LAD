@@ -19,7 +19,12 @@ actor ProjectAutosaveStore {
     /// The files as this writer last wrote or checked them, for a quick look
     /// from the main actor.
     private struct Observations {
-        struct File { var url: URL; var fingerprint: Fingerprint }
+        struct File {
+            var url: URL
+            var fingerprint: Fingerprint
+            /// A newer version the window has not heard of yet.
+            var isUnreported = false
+        }
         var files: [UUID: File] = [:]
         var writing = false
     }
@@ -254,7 +259,13 @@ actor ProjectAutosaveStore {
     /// checks for itself.
     nonisolated func hasUncheckedFile(projectID: UUID) -> Bool {
         guard let file = observations.withLock({ $0.writing ? nil : $0.files[projectID] }) else { return false }
-        return (try? Self.fingerprint(file.url)) != file.fingerprint
+        return file.isUnreported || (try? Self.fingerprint(file.url)) != file.fingerprint
+    }
+
+    /// The window knows of the newer version `checkFile` returned, which until
+    /// then counts as unchecked.
+    nonisolated func newerFileWasReported(projectID: UUID) {
+        observations.withLock { $0.files[projectID]?.isUnreported = false }
     }
 
     /// What became of an open design's file.
@@ -317,7 +328,7 @@ actor ProjectAutosaveStore {
         }
         guard let outcome else { throw coordinationError ?? NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError) }
         let (project, current) = try outcome.get()
-        observe(located, fingerprint: current, projectID: projectID)
+        observe(located, fingerprint: current, projectID: projectID, isUnreported: project != nil)
         guard let project else { return .unchanged }
         return .newer(NewerFile(project: project, url: ProjectFileOrigin.documentURL(located),
                                 givenName: givenName(of: project, at: located), isLatest: status == nil || status == .current))
@@ -408,8 +419,8 @@ actor ProjectAutosaveStore {
     /// Whether a later version of LAD wrote the file. Waiting doesn't change that.
     nonisolated static func isUnsupported(_ url: URL) -> Bool { ProjectPackage.isUnsupported(at: url) }
 
-    private func observe(_ url: URL, fingerprint: Fingerprint, projectID: UUID) {
-        observations.withLock { $0.files[projectID] = Observations.File(url: url, fingerprint: fingerprint) }
+    private func observe(_ url: URL, fingerprint: Fingerprint, projectID: UUID, isUnreported: Bool = false) {
+        observations.withLock { $0.files[projectID] = Observations.File(url: url, fingerprint: fingerprint, isUnreported: isUnreported) }
     }
 
     /// Saves a complete design beside `url` as a design of its own, named
