@@ -259,7 +259,6 @@ final class CodexAppServerJob: @unchecked Sendable {
             "capabilities": ["experimentalApi": false]
         ])
         let prompt = String(decoding: input, as: UTF8.self)
-        var exitedAt: Date?
         while true {
             try expireRequests()
             lock.lock()
@@ -276,10 +275,12 @@ final class CodexAppServerJob: @unchecked Sendable {
                 rejectPendingSteers("The task finished before acknowledging this information.")
                 continue
             }
-            if pipes.hasExited, exitedAt == nil { exitedAt = Date() }
-            if pipes.outputClosed || exitedAt.map({ Date().timeIntervalSince($0) > 0.15 }) == true {
+            let isOver = pipes.isOver
+            if isOver || pipes.outputClosed {
                 if isCancelled { throw CancellationError() }
                 if let ending { return try terminalData(ending) }
+            }
+            if isOver {
                 let status = process.isRunning ? "" : " with status \(process.terminationStatus)"
                 let detail = String(decoding: pipes.stderrTail, as: UTF8.self)
                 throw CodexError.failed("The design task exited\(status).\n\n\(detail.isEmpty ? "The app-server connection closed before the design was complete." : String(detail.suffix(2_400)))")
@@ -289,7 +290,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             let deadline = [requestDeadline,
                             isCancelled ? cancelDate.map { $0.addingTimeInterval(0.35) } : nil,
                             ending != nil && awaitingSteer ? endingDate.map { $0.addingTimeInterval(5) } : nil,
-                            exitedAt.map { $0.addingTimeInterval(0.15) }].compactMap { $0 }.min()
+                            pipes.overDeadline].compactMap { $0 }.min()
             let inputOpen = try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
                 return outbound.isEmpty ? nil : outbound.removeFirst()

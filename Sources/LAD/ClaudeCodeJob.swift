@@ -248,7 +248,6 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         pipes.configure()
         let initial = try Self.frame(Self.userMessage(text: String(decoding: input, as: UTF8.self), id: UUID().uuidString.lowercased()))
         lock.lock(); outbound.insert(initial, at: 0); lock.unlock()
-        var exitedAt: Date?
         while true {
             expireSteers()
             lock.lock()
@@ -272,10 +271,12 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                     return try terminalData(ending)
                 }
             }
-            if pipes.hasExited, exitedAt == nil { exitedAt = Date() }
-            if pipes.outputClosed || exitedAt.map({ Date().timeIntervalSince($0) > 0.15 }) == true {
+            let isOver = pipes.isOver
+            if isOver || pipes.outputClosed {
                 if isCancelled { throw CancellationError() }
                 if let ending, !awaitsAnotherTurn() { return try terminalData(ending) }
+            }
+            if isOver {
                 let status = process.isRunning ? "" : " with status \(process.terminationStatus)"
                 let detail = String(decoding: pipes.stderrTail, as: UTF8.self)
                 throw CodexError.failed("The design task exited\(status).\n\n\(detail.isEmpty ? "The Claude Code connection closed before the design was complete." : String(detail.suffix(2_400)))")
@@ -287,7 +288,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                             isCancelled ? cancelDate.map { $0.addingTimeInterval(0.35) } : nil,
                             settling && awaitingAcknowledgement ? endingDate.map { $0.addingTimeInterval(5) } : nil,
                             settling && !awaitingAcknowledgement && !lifecycle ? endingDate.map { $0.addingTimeInterval(0.5) } : nil,
-                            exitedAt.map { $0.addingTimeInterval(0.15) }].compactMap { $0 }.min()
+                            pipes.overDeadline].compactMap { $0 }.min()
             let inputOpen = try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
                 return outbound.isEmpty ? nil : outbound.removeFirst()

@@ -28,6 +28,24 @@ final class CodexAppServerJobTests: XCTestCase {
         XCTAssertEqual(try fixture.requests().filter { $0["method"] as? String == "turn/start" }.count, 1)
     }
 
+    func testAFailureReportedAfterTheOutputClosedIsNotLost() async throws {
+        let fixture = try AppServerFixture(onTurn: """
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        time.sleep(0.2)
+        sys.stderr.write('The disk is full.\\n'); sys.stderr.flush()
+        time.sleep(0.1)
+        os._exit(3)
+        """)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job().run(input: Data("initial request".utf8))
+            XCTFail("The task has no response.")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("exited with status 3"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("The disk is full."), error.localizedDescription)
+        }
+    }
+
     func testUnsupportedProtocolOperationsExplainHowToRepairCodex() async throws {
         for (method, code) in [("initialize", -32601), ("thread/start", -32602), ("turn/start", -32602)] {
             let fixture = try AppServerFixture(onTurn: "finish({'unexpected': True})", rejectMethod: method, rejectionCode: code)

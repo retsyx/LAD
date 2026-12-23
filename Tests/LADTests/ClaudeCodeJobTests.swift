@@ -91,6 +91,40 @@ final class ClaudeCodeJobTests: XCTestCase {
         }
     }
 
+    func testAFailureReportedAfterTheOutputClosedIsNotLost() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        time.sleep(0.2)
+        sys.stderr.write('No conversation found with session ID: session-0\\n'); sys.stderr.flush()
+        time.sleep(0.1)
+        sys.exit(3)
+        """)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job(resuming: true).run(input: Data("Continue the design".utf8))
+            XCTFail("An unresumable session must not complete.")
+        } catch let error as AgentConversationUnavailable {
+            XCTAssertEqual(error.reason, .missing)
+            XCTAssertTrue(error.detail.contains("exited with status 3"), error.detail)
+        }
+    }
+
+    func testATaskWhoseOutputClosedEndsWhileItsProcessGoesOn() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        time.sleep(60)
+        """)
+        defer { fixture.remove() }
+        let start = ContinuousClock.now
+        do {
+            _ = try await fixture.job().run(input: Data("Design".utf8))
+            XCTFail("The task has no response.")
+        } catch let error as CodexError {
+            XCTAssertTrue(error.localizedDescription.contains("connection closed before the design was complete"), error.localizedDescription)
+        }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(30))
+    }
+
     func testOtherFailureBeforeResumingKeepsTheSession() async throws {
         let fixture = try ClaudeFixture(scenario: """
         send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'session-0', 'num_turns': 0,

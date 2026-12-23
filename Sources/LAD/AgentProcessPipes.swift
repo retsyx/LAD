@@ -22,6 +22,8 @@ final class AgentProcessPipes {
     private let exitLock = NSLock()
     private var exitedValue = false
     private let exitSignal = DispatchSemaphore(value: 0)
+    /// When `isOver` first saw the process exited, and its output closed.
+    private var exitedAt: Date?, outputClosedAt: Date?
 
     init(_ process: Process, readBufferSize: Int = 16_384) {
         self.process = process
@@ -54,6 +56,22 @@ final class AgentProcessPipes {
     var hasExited: Bool {
         exitLock.lock(); defer { exitLock.unlock() }
         return exitedValue
+    }
+
+    /// Whether the process is over and all it wrote was read. Its last error
+    /// message and exit status can come after its output closed, so they get a
+    /// moment. So does output that a process it started keeps open.
+    var isOver: Bool {
+        let now = Date()
+        if hasExited, exitedAt == nil { exitedAt = now }
+        if outputClosed, outputClosedAt == nil { outputClosedAt = now }
+        if exitedAt != nil, outputClosed, errorsClosed { return true }
+        return overDeadline.map { now >= $0 } ?? false
+    }
+
+    /// When `isOver` stops waiting for more.
+    var overDeadline: Date? {
+        [exitedAt?.addingTimeInterval(0.15), outputClosedAt?.addingTimeInterval(1)].compactMap { $0 }.min()
     }
 
     /// Ends the current or next wait, for example after queuing input or
