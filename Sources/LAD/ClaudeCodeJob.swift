@@ -89,11 +89,16 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private let resuming: Bool
     private var result: Terminal?
     private var resultDate: Date?
+    private var completedResponses: [AgentTaskResponse] = []
     private var outbound: [Data] = []
     /// Written messages awaiting the CLI's acknowledgement.
     private var pendingSteers: [String: PendingSteer] = [:]
     /// Acknowledged messages the CLI has not finished processing.
     private var unfinishedSteers = Set<String>()
+    /// Acknowledged messages a turn has taken in.
+    private var receivedSteers = Set<String>()
+    /// How many of them the latest result takes into account.
+    private var resultAdditions = 0
     /// Older CLIs without lifecycle events acknowledge by replaying injected input.
     private var replayedSteers = Set<String>()
     private var lifecycleSupported = false
@@ -104,6 +109,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private let onMessage: @Sendable (CodexProgressMessage) -> Void
     private let onActivity: @Sendable (ProjectActivityEvent) -> Void
     private let onSteeringAvailability: @Sendable (Bool) -> Void
+    private let onEarlierResponse: @Sendable () -> Void
     // Stream state below is touched only by the utility I/O thread.
     private var lines = AgentLineBuffer(maximumBytes: ClaudeCodeJob.maximumEventBytes)
     private var heldCommentary: CodexProgressMessage?
@@ -121,12 +127,14 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
          onSteeringAvailability: @escaping @Sendable (Bool) -> Void,
+         onEarlierResponse: @escaping @Sendable () -> Void = {},
          environment overrides: [String: String]) {
         self.resuming = resuming
         self.onProgress = onProgress
         self.onMessage = onMessage
         self.onActivity = onActivity
         self.onSteeringAvailability = onSteeringAvailability
+        self.onEarlierResponse = onEarlierResponse
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = directory
@@ -151,6 +159,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     /// Claude Code starts its session for the request it read.
     var receivedRequest: Bool { conversationID != nil }
+
+    var earlierResponses: [AgentTaskResponse] {
+        lock.lock(); defer { lock.unlock() }
+        return completedResponses
+    }
 
     /// Image references are part of the text: Claude views the staged files
     /// with its file reader, so no image bytes enter the request.
@@ -262,7 +275,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             if pipes.hasExited, exitedAt == nil { exitedAt = Date() }
             if pipes.outputClosed || exitedAt.map({ Date().timeIntervalSince($0) > 0.15 }) == true {
                 if isCancelled { throw CancellationError() }
-                if let ending { return try terminalData(ending) }
+                if let ending, !awaitsAnotherTurn() { return try terminalData(ending) }
                 let status = process.isRunning ? "" : " with status \(process.terminationStatus)"
                 let detail = String(decoding: pipes.stderrTail, as: UTF8.self)
                 throw CodexError.failed("The design task exited\(status).\n\n\(detail.isEmpty ? "The Claude Code connection closed before the design was complete." : String(detail.suffix(2_400)))")
@@ -281,10 +294,32 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             }, onOutput: { try consume($0) })
             if !inputOpen {
                 if isCancelled { throw CancellationError() }
-                if let ending { return try terminalData(ending) }
+                if let ending, !awaitsAnotherTurn() { return try terminalData(ending) }
                 throw CodexError.failed("The task’s input connection closed unexpectedly.")
             }
         }
+    }
+
+    /// Whether the connection closed on a completed response before the turn for
+    /// information acknowledged after it. The response then is an earlier one:
+    /// the task did not finish.
+    private func awaitsAnotherTurn() -> Bool {
+        lock.lock(); let waiting = !unfinishedSteers.isSubset(of: receivedSteers); lock.unlock()
+        return waiting && continueTask()
+    }
+
+    /// Claude Code takes up a message only between tool calls. One acknowledged
+    /// while it writes its final response starts another turn after that
+    /// response, which is complete and must outlast whatever that turn does.
+    @discardableResult
+    private func continueTask() -> Bool {
+        lock.lock()
+        guard case .completed(let data)? = result else { lock.unlock(); return false }
+        completedResponses.append(AgentTaskResponse(data: data, additions: resultAdditions))
+        result = nil; resultDate = nil
+        lock.unlock()
+        onEarlierResponse()
+        return true
     }
 
     private func terminalData(_ terminal: Terminal) throws -> Data {
@@ -393,7 +428,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         }
         let failed = result != nil
         lock.unlock()
-        guard first else { return }
+        guard first else {
+            // Every turn starts with this event.
+            if continueTask(), canSteer { onProgress("Creating your design…"); publishAvailability(true) }
+            return
+        }
         onActivity(ProjectActivityEvent(id: "server:session:\(session)", category: "lifecycle",
             title: resuming ? "Session resumed" : "Session started",
             status: "completed", output: "Session \(session)\((object["model"] as? String).map { " · \($0)" } ?? "")"))
@@ -477,9 +516,10 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         lock.lock(); lifecycleSupported = true; lock.unlock()
         if state == "queued" || state == "started" {
             acknowledgeSteer(id, replayed: false)
-        } else {
-            lock.lock(); unfinishedSteers.remove(id); lock.unlock()
         }
+        lock.lock(); defer { lock.unlock() }
+        if state == "started" || state == "completed", unfinishedSteers.contains(id) { receivedSteers.insert(id) }
+        if state != "queued", state != "started" { unfinishedSteers.remove(id) }
     }
 
     private func handleResult(_ object: [String: Any]) {
@@ -501,10 +541,15 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             } else { ending = .failed(message) }
         }
         structuredFallback = nil
+        continueTask() // Unless the turn's start already did.
         lock.lock()
         result = ending
         resultDate = Date()
-        if !lifecycleSupported { unfinishedSteers.subtract(replayedSteers); replayedSteers.removeAll() }
+        if !lifecycleSupported {
+            receivedSteers.formUnion(replayedSteers)
+            unfinishedSteers.subtract(replayedSteers); replayedSteers.removeAll()
+        }
+        resultAdditions = receivedSteers.count
         let wasCancelled = cancelled
         lock.unlock()
         publishAvailability(false)

@@ -1029,6 +1029,17 @@ final class AppState {
     }
 
     func stopGeneration() {
+        // A design the agent already completed is still checked and saved; only
+        // the work on information added after it stops. Another Stop cancels both.
+        if codex.stopAfterCompletedDesign() {
+            queuePaused = true; queuePauseReason = nil
+            steeringTask?.cancel(); steeringTask = nil
+            isSendingQueuedRequestID = nil
+            setSteeringAvailable(false)
+            activity = "Saving the finished design…"
+            autosave()
+            return
+        }
         cancel()
         messages.append(ChatMessage(role: "system", content: Self.canceledRequestNote))
         activity = "Canceled"; autosave()
@@ -1538,6 +1549,18 @@ final class AppState {
             func briefDiagnostic(_ failure: Error) -> String {
                 EngineFailureDiagnostic.repairText(for: failure)
             }
+            // What the agent's changes start from: an earlier answer's changes
+            // are not edits the user made while it worked.
+            var startedColors = previousColors, startedMaterials = materialContext.assignments
+            let showAnswer: @MainActor (AgentAnswer) -> Void = { [weak self] answer in
+                guard let self, self.operationID == token else { return }
+                self.drainGenerationFeedback(feedback, token: token)
+                self.applyEarlierAnswer(answer, to: sourceRevisionID, matching: previous,
+                                        colors: &startedColors, materials: &startedMaterials)
+                self.addProjectMaterials(answer.materials.definitions)
+                self.showEarlierAnswer(answer, additions: answer.additions, demonstrations: self.answerDemonstrations(
+                    answer.demonstrations, revisionID: sourceRevisionID, model: previous))
+            }
             do {
                 activity = "Reading referenced source files…"
                 runningCodexSelection = modelStatus
@@ -1566,7 +1589,7 @@ final class AppState {
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
                    permissionController: permissionController,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
-                   library: libraryConnection())
+                   library: libraryConnection(), onAnswer: showAnswer)
                 // Take the single-use validated geometry before any early exit,
                 // so the service never retains it past this request.
                 var validatedPreview: PreviewMesh?, validatedPrintPreview: PreviewMesh?
@@ -1577,13 +1600,14 @@ final class AppState {
                 drainGenerationFeedback(feedback, token: token)
                 try Task.checkCancellation()
                 var spec: ModelSpec
+                var followUp = codex.followUp
                 switch result {
                 case .ready(let project): spec = project
                 case .response(let message):
                     try applyAgentPartColorChanges(codex.partColorChanges, to: sourceRevisionID,
-                                                  matching: previous, startedWith: previousColors)
+                                                  matching: previous, startedWith: startedColors)
                     try applyAgentPartMaterialChanges(codex.partMaterialPatch.changes, to: sourceRevisionID,
-                                                      matching: previous, startedWith: materialContext.assignments)
+                                                      matching: previous, startedWith: startedMaterials)
                     addProjectMaterials(codex.partMaterialPatch.definitions)
                     finishConversationResponse(message, demonstrations: answerDemonstrations(codex.demonstrations,
                                                                                              revisionID: sourceRevisionID, model: previous),
@@ -1629,6 +1653,7 @@ final class AppState {
                     // Repair only a design the worker ran and rejected; runtime,
                     // sandbox, time-limit and engine failures stand as they are.
                     guard let failure = error as? EngineBuildFailure, failure.isRepairable else { throw error }
+                    if case .stopped = followUp?.outcome { throw CancellationError() }
                     let diagnostic = briefDiagnostic(failure)
                     recordTaskEvent(ProjectActivityEvent(id: "final:validation", category: "validation",
                         title: "Final CAD validation failed", status: "failed", output: failure.message))
@@ -1647,6 +1672,7 @@ final class AppState {
                     """ + CodexService.stagedWork(colors: stagedColors, materials: stagedMaterials, images: earlierImages,
                                                   demonstrations: codex.demonstrations)
                     earlierLibraryDocuments = codex.responseLibraryDocuments
+                    let earlierAdditions = additionalMessageIDs.count
                     let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
@@ -1661,13 +1687,21 @@ final class AppState {
                        permissionController: permissionController,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                        library: libraryConnection(), attachedImages: earlierImages,
-                       stagedColors: stagedColors, stagedMaterials: stagedMaterials)
+                       stagedColors: stagedColors, stagedMaterials: stagedMaterials, onAnswer: { [weak self] answer in
+                        guard let self, self.operationID == token else { return }
+                        self.drainGenerationFeedback(feedback, token: token)
+                        self.addProjectMaterials(answer.materials.definitions)
+                        self.showEarlierAnswer(answer, additions: earlierAdditions + answer.additions)
+                    })
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
                     }
                     guard operationID == token else { return }
                     drainGenerationFeedback(feedback, token: token)
                     try Task.checkCancellation()
+                    // The repaired design follows all that was said before the repair.
+                    followUp?.additions = .max
+                    if var later = codex.followUp { later.additions += earlierAdditions; followUp = later }
                     switch repairResult {
                     case .ready(let project): spec = project
                     case .response(let message):
@@ -1712,10 +1746,10 @@ final class AppState {
                 try commit(spec, preview: preview, previousLayout: liveLayout, previouslyHidden: hiddenIDs, userMessageID: userMessage.id,
                            previousColors: Self.completePartColors(in: liveLayout.nodes, stored: sourceRevision?.partColors ?? [:]),
                            colorChanges: codex.partColorChanges,
-                           startedColors: previousColors, materials: codex.partMaterialPatch,
-                           previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: materialContext.assignments,
+                           startedColors: startedColors, materials: codex.partMaterialPatch,
+                           previousMaterials: sourceRevision?.partMaterials ?? [:], startedMaterials: startedMaterials,
                            demonstrations: codex.demonstrations, images: codex.responseImages,
-                           libraryDocuments: responseLibraryDocuments(after: earlierLibraryDocuments))
+                           libraryDocuments: responseLibraryDocuments(after: earlierLibraryDocuments), followUp: followUp)
             } catch is CancellationError {
                 if operationID == token {
                     queuePaused = true; queueCanAdvance = false
@@ -1751,6 +1785,49 @@ final class AppState {
         return demonstrations.map { var bound = $0; bound.revisionID = revisionID; return bound }
     }
 
+    private var additionalMessageIDs: [UUID] {
+        projectActivity.activeTaskID.flatMap { projectActivity.task(id: $0) }?.additionalUserMessageIDs ?? []
+    }
+
+    /// Where a response that takes some of the running request's additions into
+    /// account belongs: before the first one it does not.
+    private func responseIndex(additions: Int) -> Int {
+        let messageIDs = additionalMessageIDs
+        guard additions < messageIDs.count else { return messages.endIndex }
+        return messages.firstIndex { $0.id == messageIDs[additions] } ?? messages.endIndex
+    }
+
+    /// Applies what an answer staged on the current design at once, so that it
+    /// stands whatever becomes of the rest of the request.
+    private func applyEarlierAnswer(_ answer: AgentAnswer, to revisionID: UUID?, matching source: ModelSpec?,
+                                    colors: inout [String: PartColor], materials: inout [String: PartMaterial]) {
+        func state() -> (colors: [String: PartColor], materials: [String: PartMaterial]) {
+            guard let revision = revisions.first(where: { $0.id == revisionID }) else { return ([:], [:]) }
+            let nodes = revision.partLayout?.nodes ?? revision.parts ?? revision.preview.map(Self.defaultParts(for:)) ?? []
+            return (Self.completePartColors(in: nodes, stored: revision.partColors ?? [:]), revision.partMaterials ?? [:])
+        }
+        let before = state()
+        try? applyAgentPartColorChanges(answer.colorChanges, to: revisionID, matching: source, startedWith: colors)
+        try? applyAgentPartMaterialChanges(answer.materials.changes, to: revisionID, matching: source, startedWith: materials)
+        let after = state()
+        for id in answer.colorChanges.map(\.partID) where before.colors[id] == colors[id] { colors[id] = after.colors[id] }
+        for id in answer.materials.changes.map(\.partID) where before.materials[id] == materials[id] { materials[id] = after.materials[id] }
+    }
+
+    /// Shows a response the agent completed before going on with the request.
+    private func showEarlierAnswer(_ answer: AgentAnswer, additions: Int, demonstrations: [ProjectDemonstration] = []) {
+        messages.insert(Self.answerMessage(answer.message, demonstrations: demonstrations, images: answer.images,
+                                           libraryDocuments: answer.libraryDocuments), at: responseIndex(additions: additions))
+        autosave()
+    }
+
+    private static func answerMessage(_ text: String, demonstrations: [ProjectDemonstration], images: [SourceAttachment],
+                                      libraryDocuments: [UUID]) -> ChatMessage {
+        ChatMessage(role: "assistant", content: text, attachments: images.isEmpty ? nil : images,
+                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations,
+                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
+    }
+
     private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = [],
                                             images: [SourceAttachment] = [], libraryDocuments: [UUID] = []) {
         // A question or explanation completes the turn without replacing the
@@ -1760,9 +1837,7 @@ final class AppState {
         setSteeringAvailable(false)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
-        messages.append(ChatMessage(role: "assistant", content: response, attachments: images.isEmpty ? nil : images,
-                                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations,
-                                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments))
+        messages.append(Self.answerMessage(response, demonstrations: demonstrations, images: images, libraryDocuments: libraryDocuments))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
@@ -1770,7 +1845,7 @@ final class AppState {
     private func commit(_ spec: ModelSpec, preview: PreviewMesh, previousLayout: PartLayout? = nil, previouslyHidden: Set<String> = [], userMessageID: UUID, previousColors: [String: PartColor] = [:], colorChanges: [CADPartColorChange] = [], startedColors: [String: PartColor] = [:],
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
                         startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = [],
-                        images: [SourceAttachment] = [], libraryDocuments: [UUID] = []) throws {
+                        images: [SourceAttachment] = [], libraryDocuments: [UUID] = [], followUp: AgentFollowUp? = nil) throws {
         var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.",
                                    attachments: images.isEmpty ? nil : images, phase: "final_answer",
                                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
@@ -1784,13 +1859,32 @@ final class AppState {
         }
         addProjectMaterials(materials.definitions)
         finishGenerationFeedback()
-        finishTaskAudit(status: "completed")
-        messages.append(response)
+        messages.insert(response, at: responseIndex(additions: followUp?.additions ?? .max))
         activity = "Ready"; isWorking = false; operation = nil; error = nil
         setSteeringAvailable(false)
-        queueCanAdvance = true
+        queueCanAdvance = followUp == nil
+        if let followUp { finishFollowUp(followUp.outcome) }
+        finishTaskAudit(status: "completed")
         autosave()
         drainQueueIfPossible()
+    }
+
+    /// After a design whose agent went on to added information, pending work
+    /// waits: a later answer can need a reply, and unprocessed information can
+    /// need to be sent again.
+    private func finishFollowUp(_ outcome: AgentFollowUp.Outcome) {
+        queuePaused = true; queuePauseReason = nil
+        switch outcome {
+        case .answered: break
+        case .stopped:
+            messages.append(ChatMessage(role: "system", content: "Generation canceled. The finished design was saved; the information added after it was not processed."))
+        case .failed(let reason):
+            let note = "The finished design was saved, but the information added after it could not be processed: \(reason)"
+            queuePauseReason = note; error = note; activity = "Design needs attention"
+            recordTaskEvent(ProjectActivityEvent(id: "task:failure", category: "diagnostic",
+                title: "Added information not processed", status: "failed", output: reason))
+            messages.append(ChatMessage(role: "system", content: note))
+        }
     }
 
     /// Both agent entry points publish through the same revision transaction.

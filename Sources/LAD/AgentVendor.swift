@@ -112,6 +112,14 @@ enum AgentVendorChoicePrompt {
     }
 }
 
+/// A final response the agent completed before it went on to information added
+/// to its task.
+struct AgentTaskResponse: Sendable, Equatable {
+    var data: Data
+    /// How many of the task's additions the agent had taken in by then.
+    var additions: Int
+}
+
 /// One private agent process and one task per LAD generation. Additional user
 /// input joins that same task only after the agent acknowledges it.
 protocol AgentTaskJob: AnyObject, Sendable {
@@ -123,6 +131,9 @@ protocol AgentTaskJob: AnyObject, Sendable {
     var conversationID: String? { get }
     /// Whether the agent took this task's request into its conversation.
     var receivedRequest: Bool { get }
+    /// The responses completed before the one `run` returns, oldest first.
+    /// They stand even if the task then fails or stops.
+    var earlierResponses: [AgentTaskResponse] { get }
     func run(input: Data, imagePaths: [String]) async throws -> Data
     func steer(text: String, imagePaths: [String]) async throws -> String
     func cancel()

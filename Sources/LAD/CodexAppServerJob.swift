@@ -59,6 +59,9 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var networkOperation = ""
     private var terminal: Terminal?
     private var completedAt: Date?
+    private var completedResponses: [AgentTaskResponse] = []
+    /// The IDs LAD gave the information it added to the turn.
+    private var additionIDs = Set<String>()
     private var nextRequestID = 1
     private var pending: [Int: PendingRPC] = [:]
     private var outbound: [Data] = []
@@ -74,6 +77,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private let onMessage: @Sendable (CodexProgressMessage) -> Void
     private let onActivity: @Sendable (ProjectActivityEvent) -> Void
     private let onSteeringAvailability: @Sendable (Bool) -> Void
+    private let onEarlierResponse: @Sendable () -> Void
     // Stream state below is touched only by the utility I/O thread.
     private var lines = AgentLineBuffer(maximumBytes: CodexAppServerJob.maximumEventBytes)
     private var messages: [String: Message] = [:]
@@ -85,6 +89,10 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var incompleteCommands = Set<String>()
     private var lastCommandUpdate: [String: Date] = [:]
     private var finalResponse: String?
+    private var finalResponseID: String?
+    /// Final messages that already are earlier responses.
+    private var earlierResponseIDs = Set<String>()
+    private var receivedAdditions = Set<String>()
     private static let maximumEventBytes = 32_000_000
     private static let maximumFinalBytes = 4_000_000
 
@@ -94,6 +102,7 @@ final class CodexAppServerJob: @unchecked Sendable {
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
          onSteeringAvailability: @escaping @Sendable (Bool) -> Void,
+         onEarlierResponse: @escaping @Sendable () -> Void = {},
          environment overrides: [String: String]) {
         self.directory = directory
         activityWorkspace = try? CADAgentWorkspace(directory: directory)
@@ -106,6 +115,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         self.onMessage = onMessage
         self.onActivity = onActivity
         self.onSteeringAvailability = onSteeringAvailability
+        self.onEarlierResponse = onEarlierResponse
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = directory
@@ -134,6 +144,10 @@ final class CodexAppServerJob: @unchecked Sendable {
     var receivedRequest: Bool {
         lock.lock(); defer { lock.unlock() }
         return startedTurn
+    }
+    var earlierResponses: [AgentTaskResponse] {
+        lock.lock(); defer { lock.unlock() }
+        return completedResponses
     }
 
     /// The app-server resolves each image file directly. Media bytes never
@@ -170,12 +184,14 @@ final class CodexAppServerJob: @unchecked Sendable {
             }
             do {
                 let id = nextRequestID; nextRequestID += 1
+                let additionID = UUID().uuidString
                 let params: [String: Any] = ["threadId": threadID, "expectedTurnId": turnID,
-                    "clientUserMessageId": UUID().uuidString,
+                    "clientUserMessageId": additionID,
                     "input": Self.userInput(text: text, imagePaths: imagePaths)]
                 let data = try Self.frame(["id": id, "method": "turn/steer", "params": params])
                 pending[id] = PendingRPC(purpose: .steer, deadline: Date().addingTimeInterval(30),
                                           expectedTurnID: turnID, continuation: continuation)
+                additionIDs.insert(additionID)
                 outbound.append(data)
                 lock.unlock()
                 pipes.wake()
@@ -500,13 +516,14 @@ final class CodexAppServerJob: @unchecked Sendable {
     }
     private func handleItem(_ item: [String: Any], completed: Bool, root: Bool, thread: String) {
         guard let id = item["id"] as? String, let kind = item["type"] as? String else { return }
+        if kind == "userMessage", root, let addition = item["clientId"] as? String { receiveAddition(addition) }
         if kind == "agentMessage", root {
             var message = messages[id] ?? Message(text: "", phase: nil)
             if let phase = item["phase"] as? String { message.phase = phase }
             if let text = item["text"] as? String, !text.isEmpty { message.text = text }
             messages[id] = message
             if completed, message.phase == "final_answer" || (message.phase == nil && message.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")) {
-                finalResponse = message.text
+                if !earlierResponseIDs.contains(id) { finalResponse = message.text; finalResponseID = id }
             }
             emitCommentary(id, message: message)
             return
@@ -525,6 +542,23 @@ final class CodexAppServerJob: @unchecked Sendable {
             return
         }
         emitActivity(item, completed: completed, thread: thread)
+    }
+    /// Codex takes in information accepted after its final message, but before
+    /// the turn ends, by continuing the same turn. That message is a completed
+    /// response and must outlast whatever the rest of the turn does.
+    private func receiveAddition(_ id: String) {
+        lock.lock(); let added = additionIDs.contains(id); lock.unlock()
+        guard added, !receivedAdditions.contains(id) else { return }
+        if let response = finalResponse, let messageID = finalResponseID, !response.isEmpty,
+           response.utf8.count <= Self.maximumFinalBytes {
+            earlierResponseIDs.insert(messageID)
+            finalResponse = nil; finalResponseID = nil
+            lock.lock()
+            completedResponses.append(AgentTaskResponse(data: Data(response.utf8), additions: receivedAdditions.count))
+            lock.unlock()
+            onEarlierResponse()
+        }
+        receivedAdditions.insert(id)
     }
     private func emitActivity(_ source: [String: Any], completed: Bool, thread: String) {
         guard let originalKind = source["type"] as? String, let id = source["id"] as? String else { return }

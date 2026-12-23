@@ -218,6 +218,139 @@ final class ClaudeCodeJobTests: XCTestCase {
         let data = try await task.value
         let response = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(response["message"] as? String, "second")
+        XCTAssertEqual(try job.earlierResponses.map(message), ["first"])
+    }
+
+    /// Claude Code takes up a message between tool calls, or else in another
+    /// turn after the response it was writing.
+    func testAResponseCompletedBeforeTheTurnForAddedInformationIsKept() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        init()
+        early = read()
+        lifecycle(early['uuid'], 'queued')
+        replay(early)
+        lifecycle(early['uuid'], 'started')
+        lifecycle(early['uuid'], 'completed')
+        late, later = read(), read()
+        lifecycle(late['uuid'], 'queued')
+        lifecycle(later['uuid'], 'queued')
+        result({'status': 'message', 'message': 'first', 'model': None})
+        lifecycle(FIRST['uuid'], 'completed')
+        for steer in (late, later): lifecycle(steer['uuid'], 'started')
+        init()
+        for steer in (late, later): replay(steer)
+        during = read()
+        lifecycle(during['uuid'], 'queued')
+        result({'status': 'message', 'message': 'second', 'model': None})
+        for steer in (late, later): lifecycle(steer['uuid'], 'completed')
+        lifecycle(during['uuid'], 'started')
+        init()
+        replay(during)
+        result({'status': 'message', 'message': 'third', 'model': None})
+        lifecycle(during['uuid'], 'completed')
+        """)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        let job = fixture.job(capture: capture)
+        defer { job.cancel() }
+        let task = Task { try await job.run(input: Data("initial request".utf8)) }
+        try await waitUntil { job.canSteer }
+        _ = try await job.steer(text: "Taken in at once")
+        async let late = job.steer(text: "Taken in after the first response")
+        async let later = job.steer(text: "Taken in with it")
+        _ = try await (late, later)
+        try await waitUntil { capture.earlierResponses == 1 && job.canSteer }
+        XCTAssertEqual(job.earlierResponses.count, 1, "A completed response is there while the task goes on.")
+        _ = try await job.steer(text: "Taken in after the second response")
+        let last = try await message(AgentTaskResponse(data: task.value, additions: 0))
+        XCTAssertEqual(last, "third")
+        XCTAssertEqual(try job.earlierResponses.map(message), ["first", "second"])
+        XCTAssertEqual(job.earlierResponses.map(\.additions), [1, 3])
+        XCTAssertEqual(capture.earlierResponses, 2)
+        XCTAssertEqual(capture.availability, [true, false, true, false, true, false])
+    }
+
+    func testACompletedResponseOutlastsWhateverEndsTheTurnAfterIt() async throws {
+        let turn = "lifecycle(steer['uuid'], 'started'); init(); replay(steer); "
+        let endings = [
+            turn + "send({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Usage limit reached.'}); lifecycle(steer['uuid'], 'cancelled')",
+            turn + "send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True}); lifecycle(steer['uuid'], 'cancelled')",
+            turn + "sys.exit(3)",
+            "sys.exit(3)",
+            turn + "json.loads('')",
+        ]
+        for ending in endings {
+            let fixture = try ClaudeFixture(scenario: """
+            init()
+            steer = read()
+            lifecycle(steer['uuid'], 'queued')
+            result({'status': 'message', 'message': 'first', 'model': None})
+            lifecycle(FIRST['uuid'], 'completed')
+            \(ending)
+            """)
+            defer { fixture.remove() }
+            let job = fixture.job()
+            defer { job.cancel() }
+            let task = Task { try await job.run(input: Data("initial request".utf8)) }
+            try await waitUntil { job.canSteer }
+            _ = try await job.steer(text: "One more change")
+            do { _ = try await task.value; XCTFail("The task did not take in the information: \(ending)") }
+            catch { XCTAssertTrue(error is CodexError, "\(error)") }
+            XCTAssertEqual(try job.earlierResponses.map(message), ["first"], ending)
+        }
+    }
+
+    func testTheResponseToEveryAdditionIsTheLastOneEvenIfTheProcessEndsRightAfterIt() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        init()
+        steer = read()
+        lifecycle(steer['uuid'], 'queued')
+        replay(steer)
+        lifecycle(steer['uuid'], 'started')
+        result({'status': 'message', 'message': 'only', 'model': None})
+        sys.exit(0)
+        """)
+        defer { fixture.remove() }
+        let job = fixture.job()
+        defer { job.cancel() }
+        let task = Task { try await job.run(input: Data("initial request".utf8)) }
+        try await waitUntil { job.canSteer }
+        _ = try await job.steer(text: "One more change")
+        let last = try await message(AgentTaskResponse(data: task.value, additions: 0))
+        XCTAssertEqual(last, "only")
+        XCTAssertEqual(job.earlierResponses, [])
+    }
+
+    func testStoppingTheTurnForAddedInformationKeepsTheResponseBeforeIt() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        init()
+        steer = read()
+        lifecycle(steer['uuid'], 'queued')
+        result({'status': 'message', 'message': 'first', 'model': None})
+        lifecycle(FIRST['uuid'], 'completed')
+        lifecycle(steer['uuid'], 'started')
+        init()
+        while read().get('request', {}).get('subtype') != 'interrupt': pass
+        send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True})
+        lifecycle(steer['uuid'], 'cancelled')
+        """)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        let job = fixture.job(capture: capture)
+        let task = Task { try await job.run(input: Data("initial request".utf8)) }
+        try await waitUntil { job.canSteer }
+        _ = try await job.steer(text: "One more change")
+        try await waitUntil { capture.earlierResponses == 1 }
+        job.cancel()
+        do { _ = try await task.value; XCTFail("A stopped task has no result") }
+        catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try job.earlierResponses.map(message), ["first"])
+        XCTAssertFalse(job.canSteer)
+    }
+
+    private func message(_ response: AgentTaskResponse) throws -> String {
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response.data) as? [String: Any])
+        return try XCTUnwrap(object["message"] as? String)
     }
 
     func testNetworkRequestsAreDeniedUntilAPermissionIsAllowed() async throws {
@@ -407,9 +540,12 @@ private final class ClaudeCapture: @unchecked Sendable {
     private var storedMessages: [CodexProgressMessage] = []
     private var storedEvents: [ProjectActivityEvent] = []
     private var storedAvailability: [Bool] = []
+    private var storedEarlierResponses = 0
     var messages: [CodexProgressMessage] { lock.lock(); defer { lock.unlock() }; return storedMessages }
     var events: [ProjectActivityEvent] { lock.lock(); defer { lock.unlock() }; return storedEvents }
     var availability: [Bool] { lock.lock(); defer { lock.unlock() }; return storedAvailability }
+    var earlierResponses: Int { lock.lock(); defer { lock.unlock() }; return storedEarlierResponses }
+    func countEarlierResponse() { lock.lock(); storedEarlierResponses += 1; lock.unlock() }
     func append(_ message: CodexProgressMessage) { lock.lock(); storedMessages.append(message); lock.unlock() }
     func append(_ event: ProjectActivityEvent) { lock.lock(); storedEvents.append(event); lock.unlock() }
     func setAvailability(_ value: Bool) { lock.lock(); storedAvailability.append(value); lock.unlock() }
@@ -442,6 +578,7 @@ private struct ClaudeFixture {
             send({'type': 'system', 'subtype': 'init', 'session_id': 'session-1', 'model': 'claude-test',
                   'mcp_servers': [{'name': 'lad', 'status': status}]})
         def lifecycle(identity, state): send({'type': 'command_lifecycle', 'command_uuid': identity, 'state': state})
+        def replay(steer): send({'type': 'user', 'isReplay': True, 'uuid': steer['uuid'], 'message': steer['message']})
         def assistant(block, parent=None):
             send({'type': 'assistant', 'uuid': str(uuid.uuid4()), 'parent_tool_use_id': parent, 'message': {'content': [block]}})
         def text(value): assistant({'type': 'text', 'text': value})
@@ -473,6 +610,7 @@ private struct ClaudeFixture {
     func job(capture: ClaudeCapture = ClaudeCapture(), environment: [String: String] = [:], resuming: Bool = false) -> ClaudeCodeJob {
         ClaudeCodeJob(executable: executable, arguments: ClaudeCodeJob.controlArguments + ["--replay-user-messages"], directory: directory,
             resuming: resuming, onProgress: { _ in }, onMessage: { capture.append($0) }, onActivity: { capture.append($0) },
-            onSteeringAvailability: { capture.setAvailability($0) }, environment: environment)
+            onSteeringAvailability: { capture.setAvailability($0) }, onEarlierResponse: { capture.countEarlierResponse() },
+            environment: environment)
     }
 }

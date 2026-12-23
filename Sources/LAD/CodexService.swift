@@ -34,6 +34,28 @@ enum CodexError: LocalizedError {
     }
 }
 
+/// A response the agent completed before the one that ends its request: it went
+/// on to information the user added while it was responding.
+struct AgentAnswer: Sendable {
+    var message: String
+    /// How many of the request's additions the agent had taken in by then.
+    var additions: Int
+    var colorChanges: [CADPartColorChange]
+    var materials: CADPartMaterialPatch
+    var demonstrations: [ProjectDemonstration]
+    var images: [SourceAttachment]
+    var libraryDocuments: [UUID]
+}
+
+/// How a request ended after the design it delivers, when the agent went on to
+/// information added after that design and delivered no other.
+struct AgentFollowUp: Sendable {
+    enum Outcome: Sendable { case answered, failed(String), stopped }
+    /// How many of the request's additions the design takes into account.
+    var additions: Int
+    var outcome: Outcome
+}
+
 /// Runs design requests with the user's authenticated Codex or Claude Code
 /// installation; LAD does not handle API keys or tokens. Both agents share the
 /// task workspace, LAD tool bridge, file context and response validation.
@@ -70,17 +92,49 @@ final class CodexService {
     var canSteer: Bool { activeJob?.canSteer ?? false }
     var currentTurnID: String? { activeJob?.currentTurnID }
     private var activeBridge: CADAgentBridge?
-    private var validatedModel: ModelSpec?
-    private var validatedMesh: PreviewMesh?
-    private var validatedPrintMesh: PreviewMesh?
-    private(set) var partColorChanges: [CADPartColorChange] = []
-    private(set) var partMaterialPatch = CADPartMaterialPatch()
+    /// What a successful response saves besides its text.
+    private struct Delivery {
+        var model: ModelSpec?
+        /// The build that made the model.
+        var artifactID = ""
+        var mesh: PreviewMesh?
+        var printMesh: PreviewMesh?
+        var colorChanges: [CADPartColorChange] = []
+        var materials = CADPartMaterialPatch()
+        var demonstrations: [ProjectDemonstration] = []
+        var images: [SourceAttachment] = []
+        var libraryDocuments: [UUID] = []
+    }
+    private var delivery = Delivery()
+    var partColorChanges: [CADPartColorChange] { delivery.colorChanges }
+    var partMaterialPatch: CADPartMaterialPatch { delivery.materials }
     /// The demonstrations a successful response saves, staged like part colors.
-    private(set) var demonstrations: [ProjectDemonstration] = []
+    var demonstrations: [ProjectDemonstration] { delivery.demonstrations }
     /// The images a successful response saves, staged like demonstrations.
-    private(set) var responseImages: [SourceAttachment] = []
+    var responseImages: [SourceAttachment] { delivery.images }
     /// The library documents the agent added, which a successful response shows.
-    private(set) var responseLibraryDocuments: [UUID] = []
+    var responseLibraryDocuments: [UUID] { delivery.libraryDocuments }
+    /// A design the agent completed before it went on to added information. It
+    /// is the request's result unless a later response delivers another.
+    private struct CompletedDesign {
+        var model: ModelSpec
+        var delivery: Delivery
+        /// How many of the request's additions it takes into account.
+        var additions: Int
+        /// What was staged on the current design by then.
+        var currentColors: [CADPartColorChange]
+        var currentMaterials: [CADPartMaterialChange]
+    }
+    private var completedDesign: CompletedDesign?
+    private var stopsAfterDelivery = false
+    /// What followed the design the last request delivered.
+    private(set) var followUp: AgentFollowUp?
+    /// The images and documents this request's responses have shown so far, and
+    /// its answers' demonstrations. Each belongs to the first one after it.
+    private var shown = Set<UUID>()
+    private var shownDemonstrations: [ProjectDemonstration] = []
+    /// Takes in what the active job completed so far.
+    private var takeEarlierResponses: (@MainActor () -> Void)?
 
     /// Hands the final request's validated geometry to its caller once. The
     /// service keeps no geometry after that handoff; callers take it as soon
@@ -92,10 +146,10 @@ final class CodexService {
     /// The same single-use handoff, with any matching 3D printing version
     /// the agent built during the request.
     func validatedPreviews(for model: ModelSpec) -> (design: PreviewMesh?, print: PreviewMesh?) {
-        defer { validatedModel = nil; validatedMesh = nil; validatedPrintMesh = nil }
-        guard let built = validatedModel, built.script == model.script, built.units == model.units,
+        defer { delivery.model = nil; delivery.mesh = nil; delivery.printMesh = nil }
+        guard let built = delivery.model, built.script == model.script, built.units == model.units,
               built.sourceSTEP == model.sourceSTEP, built.inputAssets == model.inputAssets else { return (nil, nil) }
-        return (validatedMesh, validatedPrintMesh)
+        return (delivery.mesh, delivery.printMesh)
     }
 
     func generate(
@@ -124,11 +178,12 @@ final class CodexService {
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
         library: ProjectLibraryConnection? = nil,
         attachedImages: [SourceAttachment] = [],
-        stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()
+        stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch(),
+        onAnswer: @escaping @MainActor (AgentAnswer) -> Void = { _ in }
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
-        validatedModel = nil; validatedMesh = nil; partColorChanges = []; partMaterialPatch = CADPartMaterialPatch()
-        demonstrations = []; responseImages = []; responseLibraryDocuments = []; addedInformation = []
+        delivery = Delivery(); completedDesign = nil; stopsAfterDelivery = false; followUp = nil
+        shown = []; shownDemonstrations = []; addedInformation = []
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -236,6 +291,17 @@ final class CodexService {
                                    "XDG_CACHE_HOME": cache.path, "PIP_CACHE_DIR": cache.appendingPathComponent("pip").path,
                                    "MPLCONFIGDIR": cache.appendingPathComponent("matplotlib").path, "PYTHONDONTWRITEBYTECODE": "1"]
 
+            func answer(_ message: String, additions: Int, _ content: Delivery) {
+                onAnswer(AgentAnswer(message: message, additions: additions, colorChanges: content.colorChanges,
+                                     materials: content.materials, demonstrations: content.demonstrations,
+                                     images: content.images, libraryDocuments: content.libraryDocuments))
+            }
+
+            func showImagesAndDocuments() {
+                delivery.images = bridge.tools.responseImages().filter { shown.insert($0.id).inserted }
+                delivery.libraryDocuments = bridge.tools.responseLibraryDocuments().filter { shown.insert($0).inserted }
+            }
+
             /// What LAD makes of the agent's final response: a design or an
             /// answer, or `CodexError.invalidModel` with what the agent must correct.
             func accept(_ data: Data) throws -> CodexProjectResult {
@@ -252,17 +318,26 @@ final class CodexService {
                         guard !message.isEmpty, message.utf8.count <= 1_000_000 else {
                             throw CodexError.invalidModel("A conversational response must include a message of at most 1 MB.")
                         }
+                        delivery = Delivery()
                         if response.status == "message" {
-                            partColorChanges = bridge.tools.partColorChanges()
-                            partMaterialPatch = bridge.tools.partMaterialPatch()
-                            demonstrations = bridge.tools.demonstrations()
-                            responseImages = bridge.tools.responseImages()
-                            responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
+                            if var design = completedDesign {
+                                let id = design.delivery.artifactID
+                                (design.delivery.colorChanges, design.delivery.materials) =
+                                    bridge.tools.stagedWork(onCompleted: id, since: design.currentColors, design.currentMaterials)
+                                design.delivery.demonstrations = bridge.tools.demonstrations(on: id)
+                                completedDesign = design
+                            } else {
+                                delivery.colorChanges = bridge.tools.partColorChanges()
+                                delivery.materials = bridge.tools.partMaterialPatch()
+                            }
+                            delivery.demonstrations = bridge.tools.demonstrations().filter { !shownDemonstrations.contains($0) }
+                            shownDemonstrations += delivery.demonstrations
+                            showImagesAndDocuments()
                         }
                         return .response(message)
                     }
-                    guard let delivery = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
-                    let reorganizePartIDs = delivery.reorganizePartIDs?.isEmpty == true ? nil : delivery.reorganizePartIDs
+                    guard let design = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
+                    let reorganizePartIDs = design.reorganizePartIDs?.isEmpty == true ? nil : design.reorganizePartIDs
                     if let ids = reorganizePartIDs {
                         guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
                             throw CodexError.invalidModel("The requested parts layout changes are invalid.")
@@ -270,21 +345,24 @@ final class CodexService {
                     }
                     // The response names the build it delivers; LAD saves that
                     // build's exact program and inputs, which the agent need not repeat.
-                    let candidate = try bridge.tools.deliveredCandidate(artifactID: delivery.artifactID, title: delivery.title,
-                                                                        summary: delivery.summary, reorganizePartIDs: reorganizePartIDs)
+                    let candidate = try bridge.tools.deliveredCandidate(artifactID: design.artifactID, title: design.title,
+                                                                        summary: design.summary, reorganizePartIDs: reorganizePartIDs)
                     let specification = candidate.model
                     if attachments.contains(where: { !$0.isImage }), let current,
                        specification.script == current.script {
                         throw CodexError.unsupported("Source file references were provided, but the existing design was returned without importing their geometry. The current design has been preserved. Try describing the features you want translated, or request an approximation explicitly.")
                     }
-                    validatedModel = specification
-                    validatedMesh = candidate.preview
-                    validatedPrintMesh = bridge.tools.validatedPrintPreview(for: specification)
-                    partColorChanges = candidate.colorChanges
-                    partMaterialPatch = candidate.materials
-                    demonstrations = bridge.tools.demonstrations(on: delivery.artifactID)
-                    responseImages = bridge.tools.responseImages()
-                    responseLibraryDocuments = bridge.tools.responseLibraryDocuments()
+                    delivery = Delivery(model: specification, artifactID: design.artifactID, mesh: candidate.preview,
+                                        printMesh: bridge.tools.validatedPrintPreview(for: specification),
+                                        colorChanges: candidate.colorChanges, materials: candidate.materials,
+                                        demonstrations: bridge.tools.demonstrations(on: design.artifactID))
+                    showImagesAndDocuments()
+                    // It replaces a design completed earlier, whose summary stays in the conversation.
+                    if let replaced = completedDesign {
+                        completedDesign = nil
+                        answer(replaced.model.summary, additions: replaced.additions,
+                               Delivery(images: replaced.delivery.images, libraryDocuments: replaced.delivery.libraryDocuments))
+                    }
                     return .ready(specification)
                 } catch let error as CodexError {
                     throw error
@@ -302,21 +380,29 @@ final class CodexService {
             // A response LAD cannot accept gets one correction in the same
             // session, with this turn's tools, so its builds stay valid.
             var rejection: String?
+            // Why LAD could not accept an earlier response, until a later one
+            // delivers a design.
+            var earlierFailure: (any Error)?
             while true {
                 let correcting = rejection != nil
                 let sessionID = correcting ? conversation.sessionID : resumeID
+                let onEarlierResponse: @Sendable () -> Void = { [weak self] in
+                    Task { @MainActor in self?.takeEarlierResponses?() }
+                }
                 let job: AgentTaskJob
                 switch vendor {
                 case .codex:
                     job = CodexAppServerJob(executable: executableURL, arguments: firstArguments, directory: directory,
                         model: selectedModel, effort: effort, schema: schema, instructions: instructions, resumeThreadID: sessionID,
                         onProgress: onProgress, onMessage: onMessage,
-                        onActivity: onActivity, onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
+                        onActivity: onActivity, onSteeringAvailability: onSteeringAvailability,
+                        onEarlierResponse: onEarlierResponse, environment: taskEnvironment)
                 case .claude:
                     job = ClaudeCodeJob(executable: executableURL, arguments: correcting ? try arguments(resuming: sessionID) : firstArguments,
                         directory: directory, resuming: sessionID != nil,
                         onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
-                        onSteeringAvailability: onSteeringAvailability, environment: taskEnvironment)
+                        onSteeringAvailability: onSteeringAvailability, onEarlierResponse: onEarlierResponse,
+                        environment: taskEnvironment)
                 }
                 // Network access in the task sandbox follows allowed permission decisions.
                 bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
@@ -324,8 +410,27 @@ final class CodexService {
                 activeWorkspace = directory
                 defer { if activeJob === job { activeJob = nil; activeWorkspace = nil } }
                 try Task.checkCancellation()
+                let earlierAdditions = addedInformation.count
+                var taken = 0
+                takeEarlierResponses = { [self] in
+                    for response in job.earlierResponses.dropFirst(taken) {
+                        taken += 1
+                        let additions = earlierAdditions + response.additions
+                        do {
+                            switch try accept(response.data) {
+                            case .response(let message): answer(message, additions: additions, delivery)
+                            case .ready(let model):
+                                earlierFailure = nil
+                                completedDesign = CompletedDesign(model: model, delivery: delivery, additions: additions,
+                                    currentColors: bridge.tools.partColorChanges(),
+                                    currentMaterials: bridge.tools.partMaterialPatch().changes)
+                            }
+                        } catch { earlierFailure = error }
+                    }
+                }
                 let data: Data
                 do {
+                    defer { if activeJob === job { takeEarlierResponses?(); takeEarlierResponses = nil } }
                     data = try await withTaskCancellationHandler {
                         try await job.run(input: Data(input.text.utf8), imagePaths: input.images)
                     } onCancel: { job.cancel() }
@@ -353,8 +458,14 @@ final class CodexService {
                 }
                 try Task.checkCancellation()
                 do {
-                    return try accept(data)
-                } catch CodexError.invalidModel(let reason) where !correcting {
+                    let result = try accept(data)
+                    if case .response(let message) = result, completedDesign != nil || earlierFailure != nil {
+                        answer(message, additions: addedInformation.count, delivery)
+                        if let failure = earlierFailure { earlierFailure = nil; throw failure }
+                        return deliverCompletedDesign(.answered) ?? result
+                    }
+                    return result
+                } catch CodexError.invalidModel(let reason) where !correcting && !stopsAfterDelivery {
                     onActivity(ProjectActivityEvent(id: "server:response:\(UUID().uuidString)", category: "lifecycle",
                         title: "Response not accepted", status: "failed",
                         output: String(reason.suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
@@ -364,8 +475,21 @@ final class CodexService {
             }
         }
 
+        /// A design the agent completed stands, whatever becomes of the
+        /// information added after it.
+        func runTask(in conversation: AgentConversation, adding added: [AddedInformation] = []) async throws -> CodexProjectResult {
+            do {
+                return try await runTurn(in: conversation, adding: added)
+            } catch {
+                try Task.checkCancellation()
+                let outcome: AgentFollowUp.Outcome = stopsAfterDelivery ? .stopped : .failed(error.localizedDescription)
+                guard let result = deliverCompletedDesign(outcome) else { throw error }
+                return result
+            }
+        }
+
         do {
-            return try await runTurn(in: continuing)
+            return try await runTask(in: continuing)
         } catch let unavailable as AgentConversationUnavailable where continuing.sessionID != nil {
             // A resumed session that is gone, full or refused cannot take this
             // request; a new one can. A new session would fail the same way.
@@ -381,7 +505,7 @@ final class CodexService {
                 output: String(unavailable.detail.suffix(2_400)) + "\n\nThe request continues in a new session."))
             let fresh = try newConversation(vendor)
             conversation = fresh
-            return try await runTurn(in: fresh, adding: addedInformation)
+            return try await runTask(in: fresh, adding: addedInformation)
         } catch let failure where agentOutcome == .failed && continuing.failedRequests >= 2 {
             // The session keeps failing requests it takes in. A new session
             // that completes this one replaces it; otherwise it continues.
@@ -393,7 +517,7 @@ final class CodexService {
             let fresh = try newConversation(vendor)
             let carried = addedInformation
             do {
-                let result = try await runTurn(in: fresh, adding: carried)
+                let result = try await runTask(in: fresh, adding: carried)
                 adopt(fresh, replacing: continuing, project: project)
                 return result
             } catch {
@@ -412,6 +536,24 @@ final class CodexService {
         }
     }
 
+    private func deliverCompletedDesign(_ outcome: AgentFollowUp.Outcome) -> CodexProjectResult? {
+        guard let design = completedDesign else { return nil }
+        completedDesign = nil
+        delivery = design.delivery
+        followUp = AgentFollowUp(additions: design.additions, outcome: outcome)
+        return .ready(design.model)
+    }
+
+    /// Stops the work on information added after a design the agent completed,
+    /// so that the request ends with that design. False when there is none, or
+    /// when its task is already stopping.
+    func stopAfterCompletedDesign() -> Bool {
+        guard completedDesign != nil, !stopsAfterDelivery, let activeJob else { return false }
+        stopsAfterDelivery = true
+        activeJob.cancel()
+        return true
+    }
+
     /// Notes how the task left the agent's thread or session. The design's
     /// conversation keeps it for the next request, and on this Mac for the
     /// design's next opening.
@@ -420,6 +562,8 @@ final class CodexService {
         if let id = job.conversationID { conversation.sessionID = id }
         if job.receivedRequest {
             conversation.unreceivedAfter = nil
+            // The session works: it completed a response in this task.
+            if !job.earlierResponses.isEmpty { conversation.failedRequests = 0 }
             switch outcome {
             case .completed: conversation.failedRequests = 0
             case .failed: conversation.failedRequests += 1
@@ -683,11 +827,9 @@ final class CodexService {
     }
 
     func cancel() {
-        partColorChanges = []
-        partMaterialPatch = CADPartMaterialPatch()
-        demonstrations = []
-        responseImages = []
-        responseLibraryDocuments = []
+        delivery = Delivery()
+        completedDesign = nil
+        takeEarlierResponses = nil
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

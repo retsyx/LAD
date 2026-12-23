@@ -385,6 +385,20 @@ final class CADAgentTools {
         return artifact.demonstrations.map(\.demonstration)
     }
 
+    /// What a design the agent completed earlier in this task saves, once an
+    /// answer to information added after it also succeeds: all that is staged
+    /// on it, and what the agent staged on the current design since then. The
+    /// answer speaks of that design, which LAD saves instead of the current one.
+    func stagedWork(onCompleted artifactID: String, since colors: [CADPartColorChange], _ materials: [CADPartMaterialChange])
+        -> (colors: [CADPartColorChange], materials: CADPartMaterialPatch) {
+        let parts = Self.physicalIDs(in: artifacts[artifactID]?.parts ?? [])
+        let laterColors = partColorChanges().filter { parts.contains($0.partID) && !colors.contains($0) }
+        let laterMaterials = partMaterialPatch().changes.filter { parts.contains($0.partID) && !materials.contains($0) }
+        var patch = partMaterialPatch(on: artifactID)
+        patch.changes = patch.changes.filter { change in !laterMaterials.contains { $0.partID == change.partID } } + laterMaterials
+        return (partColorChanges(on: artifactID).filter { change in !laterColors.contains { $0.partID == change.partID } } + laterColors, patch)
+    }
+
     /// The images a successful response saves, in the order first attached.
     func responseImages() -> [SourceAttachment] {
         cancelled ? [] : attachedImages.map(\.image)

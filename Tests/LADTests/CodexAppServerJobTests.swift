@@ -146,6 +146,49 @@ final class CodexAppServerJobTests: XCTestCase {
         XCTAssertEqual(try fixture.requests().filter { $0["method"] as? String == "turn/start" }.count, 1)
     }
 
+    /// Codex takes in information accepted between its final message and the
+    /// end of the turn by continuing the turn, with a second final message.
+    func testAFinalMessageCompletedBeforeAddedInformationIsKept() async throws {
+        let ends = [
+            "answer('final-2', 'second'); note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': [message('final-1', 'first'), message('final-2', 'second')]}})",
+            "note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': [message('final-1', 'first')]}})",
+            "note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'failed', 'items': [], 'error': {'message': 'Usage limit reached.'}}})",
+            "note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'interrupted', 'items': []}})",
+            "sys.exit(3)",
+        ]
+        for (index, end) in ends.enumerated() {
+            let fixture = try AppServerFixture(onTurn: """
+            user('item-1', None)
+            """, onSteer: """
+            reply(rpc, {'turnId': 'turn-1'})
+            user(rpc['id'], params['clientUserMessageId'])
+            if params['input'][0]['text'] == 'early':
+                answer('final-1', 'first')
+            else:
+                \(end)
+            """)
+            defer { fixture.remove() }
+            let capture = AppServerCapture()
+            let job = fixture.job(capture: capture)
+            defer { job.cancel() }
+            let task = Task { try await job.run(input: Data("initial".utf8)) }
+            try await waitUntil { job.canSteer }
+            _ = try await job.steer(text: "early")
+            XCTAssertEqual(job.earlierResponses, [], "Information taken in before the final message is part of its response.")
+            _ = try await job.steer(text: "late")
+            do {
+                let last = try await task.value
+                XCTAssertEqual(index, 0, "Only the first case answers the late information: \(end)")
+                XCTAssertEqual(String(decoding: last, as: UTF8.self), #"{"message": "second"}"#)
+            } catch {
+                XCTAssertGreaterThan(index, 0, "\(error)")
+                XCTAssertTrue(error is CodexError, "\(error)")
+            }
+            XCTAssertEqual(job.earlierResponses, [AgentTaskResponse(data: Data(#"{"message": "first"}"#.utf8), additions: 1)], end)
+            XCTAssertEqual(capture.earlierResponses, 1)
+        }
+    }
+
     func testExplicitRejectionDiffersFromLostAcknowledgement() async throws {
         for losesAcknowledgement in [false, true] {
             let fixture = try AppServerFixture(onSteer: losesAcknowledgement ? """
@@ -406,9 +449,12 @@ private final class AppServerCapture: @unchecked Sendable {
     private var storedMessages: [CodexProgressMessage] = []
     private var storedEvents: [ProjectActivityEvent] = []
     private var storedAvailability: [Bool] = []
+    private var storedEarlierResponses = 0
     var messages: [CodexProgressMessage] { lock.lock(); defer { lock.unlock() }; return storedMessages }
     var events: [ProjectActivityEvent] { lock.lock(); defer { lock.unlock() }; return storedEvents }
     var availability: [Bool] { lock.lock(); defer { lock.unlock() }; return storedAvailability }
+    var earlierResponses: Int { lock.lock(); defer { lock.unlock() }; return storedEarlierResponses }
+    func countEarlierResponse() { lock.lock(); storedEarlierResponses += 1; lock.unlock() }
     func append(_ message: CodexProgressMessage) { lock.lock(); storedMessages.append(message); lock.unlock() }
     func append(_ event: ProjectActivityEvent) { lock.lock(); storedEvents.append(event); lock.unlock() }
     func setAvailability(_ value: Bool) { lock.lock(); storedAvailability.append(value); lock.unlock() }
@@ -438,6 +484,12 @@ private struct AppServerFixture {
             send({'id': rpc['id'], 'result': result})
         def note(method, values):
             send({'method': method, 'params': dict({'threadId': 'thread-1', 'turnId': 'turn-1'}, **values)})
+        def message(identity, text):
+            return {'id': identity, 'type': 'agentMessage', 'phase': 'final_answer', 'text': json.dumps({'message': text})}
+        def answer(identity, text): note('item/completed', {'item': message(identity, text)})
+        def user(identity, client):
+            item = {'id': str(identity), 'type': 'userMessage', 'clientId': client, 'content': []}
+            note('item/started', {'item': item}); note('item/completed', {'item': item})
         def finish(result):
             note('item/completed', {'item': {'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer', 'text': json.dumps(result)}})
             note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': []}})
@@ -475,6 +527,7 @@ private struct AppServerFixture {
         CodexAppServerJob(executable: executable, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
             model: "captured-model", effort: "ultra", schema: Data("{\"type\":\"object\"}".utf8),
             onProgress: { _ in }, onMessage: { capture.append($0) }, onActivity: { capture.append($0) },
-            onSteeringAvailability: { capture.setAvailability($0) }, environment: [:])
+            onSteeringAvailability: { capture.setAvailability($0) }, onEarlierResponse: { capture.countEarlierResponse() },
+            environment: [:])
     }
 }
