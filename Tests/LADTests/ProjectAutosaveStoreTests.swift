@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import LAD
 
@@ -165,6 +166,41 @@ final class ProjectAutosaveStoreTests: XCTestCase {
             XCTFail("An unmerged remote edit must not be overwritten")
         } catch { XCTAssertTrue(error is ProjectSaveConflict) }
         XCTAssertEqual(try ProjectStore.readArchive(from: url), remoteBytes)
+    }
+
+    /// Not every program waits for its turn to write a file. One that writes
+    /// in the middle of a save here must not go unnoticed.
+    func testAChangeMadeInTheMiddleOfASaveIsFoundAndNeverOverwritten() async throws {
+        for step in [ProjectAutosaveStore.SaveStep.checked, .published] {
+            let root = try folder().appendingPathComponent("LAD", isDirectory: true), id = UUID()
+            let change = OSAllocatedUnfairLock<LADProject?>(initialState: nil)
+            let store = ProjectAutosaveStore(rootDirectory: root, didReach: { reached, url in
+                guard reached == step, let changed = change.withLock({ project in defer { project = nil }; return project }) else { return }
+                do { try ProjectStore.write(changed, to: url) } catch { XCTFail("\(error)") }
+            })
+            var project = makeProject()
+            let url = try await store.write(project: project, projectID: id, title: "Case", sequence: 1)
+            var remote = try ProjectStore.read(from: url)
+            remote.messages.append(ChatMessage(role: "user", content: "Asked elsewhere"))
+            change.withLock { [remote] in $0 = remote }
+            project.draftPrompt = "Typed here"
+
+            do {
+                _ = try await store.write(project: project, projectID: id, title: "Case", sequence: 2)
+                XCTAssertEqual(step, .published, "The change came before this save")
+            } catch { XCTAssertTrue(error is ProjectSaveConflict && step == .checked, "\(step): \(error)") }
+            XCTAssertEqual(try ProjectStore.read(from: url).messages.last?.content, "Asked elsewhere", "\(step)")
+
+            XCTAssertTrue(store.hasUncheckedFile(projectID: id), "\(step)")
+            do {
+                _ = try await store.write(project: project, projectID: id, title: "Case", sequence: 3)
+                XCTFail("\(step): The change must not be overwritten")
+            } catch { XCTAssertTrue(error is ProjectSaveConflict, "\(step): \(error)") }
+            guard case .newer(let newer) = try await store.checkFile(projectID: id, origin: nil, at: url, savedSequence: 2) else {
+                XCTFail("\(step): The change was not found"); continue
+            }
+            XCTAssertEqual(newer.project.messages.last?.content, "Asked elsewhere")
+        }
     }
 
     func testRestoreFindsRenamedProjectByIdentityAndDoesNotSelectAnotherProject() async throws {

@@ -417,8 +417,8 @@ enum ProjectPackage {
     // MARK: - Writing
 
     /// Refuses, before publishing it, a save that reading would refuse.
-    /// beforePublication is a fault-injection point: throwing must leave the
-    /// previously committed root and all its dependencies readable.
+    /// beforePublication has the last word on publishing: throwing must leave
+    /// the previously committed root and all its dependencies readable.
     @discardableResult
     static func write(_ project: LADProject, to url: URL, thumbnail: Data? = nil,
                       metadataLimit: Int = maximumMetadataBytes, beforePublication: (() throws -> Void)? = nil,

@@ -31,7 +31,8 @@ actor ProjectAutosaveStore {
 
     private struct Fingerprint: Equatable {
         var size: UInt64
-        var modified: Date
+        /// Missing when the manifest isn't the one saved, so that no file matches.
+        var modified: Date?
         var inode: UInt64
         var manifestInode: UInt64
     }
@@ -53,9 +54,16 @@ actor ProjectAutosaveStore {
         var origin: ProjectFileOrigin
     }
 
+    /// Where a program that doesn't coordinate its writes can meet a save.
+    enum SaveStep { case checked, published }
+    private nonisolated let didReach: (@Sendable (SaveStep, URL) -> Void)?
+
+    /// `didReach` lets tests change the file in the middle of a save.
     init(rootDirectory: URL? = nil,
          defaultDirectoryProvider: @escaping @Sendable () -> URL = { ProjectSaveLocation.directory() },
-         conflictVersions: ProjectConflictVersions = .iCloud) {
+         conflictVersions: ProjectConflictVersions = .iCloud,
+         didReach: (@Sendable (SaveStep, URL) -> Void)? = nil) {
+        self.didReach = didReach
         self.rootDirectory = rootDirectory?.standardizedFileURL
         self.defaultDirectoryProvider = defaultDirectoryProvider
         self.conflictVersions = conflictVersions
@@ -601,12 +609,19 @@ actor ProjectAutosaveStore {
                 if let old {
                     // Ownership is checked here, under the write coordinator.
                     // A removed/replaced source cannot become a new destination.
-                    guard manager.fileExists(atPath: old.path),
-                          try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
-                        throw ProjectFileMissing()
+                    func checkOwnership() throws {
+                        guard manager.fileExists(atPath: old.path),
+                              try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
+                            throw ProjectFileMissing()
+                        }
                     }
+                    try checkOwnership()
+                    self.didReach?(.checked, old)
+                    // Preparing the save takes time, in which a program that
+                    // doesn't coordinate can write. Its version isn't replaced.
                     let manifest = replaces ? try Self.publish(project, to: old)
-                        : try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData)
+                        : try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData, beforePublication: checkOwnership)
+                    self.didReach?(.published, old)
                     let saved = try Self.receipt(at: old, manifest: manifest)
                     // Known before the file is renamed: one that keeps its
                     // former name must not look changed by someone else.
@@ -718,8 +733,9 @@ actor ProjectAutosaveStore {
         var outcome: Result<(project: LADProject, fingerprint: Fingerprint), Error>?
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
             outcome = Result {
-                let project = try ProjectStore.read(from: readable)
-                return (project, try fingerprint(readable))
+                // Taken first, it never stands for a version written after this one was read.
+                let current = try fingerprint(readable)
+                return (try ProjectStore.read(from: readable), current)
             }
         }
         if let outcome { return try outcome.get() }
@@ -727,9 +743,12 @@ actor ProjectAutosaveStore {
     }
 
     private nonisolated static func receipt(at url: URL, manifest: Data) throws -> WriteReceipt {
-        // The coordinated writer already owns the exact published bytes. Reuse
-        // them for the conflict baseline instead of reopening the same manifest.
-        WriteReceipt(url: ProjectFileOrigin.documentURL(url), fingerprint: try fingerprint(url), origin: ProjectFileOrigin(url: url, data: manifest))
+        var fingerprint = try fingerprint(url)
+        // A program that doesn't coordinate can have written since. Its version
+        // must not pass for the one saved here, or LAD never shows it and the
+        // next save replaces it.
+        if (try? ProjectStore.readArchive(from: url)) != manifest { fingerprint.modified = nil }
+        return WriteReceipt(url: ProjectFileOrigin.documentURL(url), fingerprint: fingerprint, origin: ProjectFileOrigin(url: url, data: manifest))
     }
 
     private nonisolated static func fingerprint(_ url: URL) throws -> Fingerprint {

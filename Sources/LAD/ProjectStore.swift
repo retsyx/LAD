@@ -43,8 +43,8 @@ enum ProjectStore {
     }
 
     @discardableResult
-    static func write(_ project: LADProject, to url: URL, thumbnail: Data? = nil) throws -> Data {
-        try ProjectPackage.write(project, to: url, thumbnail: thumbnail)
+    static func write(_ project: LADProject, to url: URL, thumbnail: Data? = nil, beforePublication: (() throws -> Void)? = nil) throws -> Data {
+        try ProjectPackage.write(project, to: url, thumbnail: thumbnail, beforePublication: beforePublication)
     }
 
     /// Checks a design's structure: counts, identities, names, sizes and

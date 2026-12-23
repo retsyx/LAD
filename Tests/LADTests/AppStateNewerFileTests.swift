@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import os
 import SwiftUI
 import XCTest
 @testable import LAD
@@ -54,6 +55,31 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertFalse(state.hasUnsavedChanges)
         XCTAssertEqual(try ProjectStore.read(from: fixture.url).draftPrompt, "A change made here")
         XCTAssertEqual(try ProjectStore.read(from: fixture.url).messages.last?.content, "Asked elsewhere")
+    }
+
+    func testAChangeMadeInTheMiddleOfASaveHereShows() async throws {
+        for step in [ProjectAutosaveStore.SaveStep.checked, .published] {
+            let changes = OSAllocatedUnfairLock(initialState: false)
+            let fixture = try await Fixture(self, didReach: { reached, url in
+                guard reached == step, changes.withLock({ now in defer { now = false }; return now }) else { return }
+                do {
+                    var project = try ProjectStore.read(from: url, caching: false)
+                    project.messages.append(ChatMessage(role: "user", content: "Asked elsewhere"))
+                    try ProjectStore.write(project, to: url, thumbnail: project.thumbnailData)
+                } catch { XCTFail("\(error)") }
+            })
+            let state = fixture.state
+            changes.withLock { $0 = true }
+            state.prompt = "Typed here"
+            try await fixture.waitUntil("the change shows, and the text typed here is saved with it") {
+                state.messages.last?.content == "Asked elsewhere" && !state.hasUnsavedChanges
+            }
+            XCTAssertNil(state.saveConflict)
+            XCTAssertEqual(state.prompt, "Typed here")
+            let saved = try ProjectStore.read(from: fixture.url)
+            XCTAssertEqual(saved.messages.last?.content, "Asked elsewhere", "\(step)")
+            XCTAssertEqual(saved.draftPrompt, "Typed here", "\(step)")
+        }
     }
 
     func testUnsentTextAndViewSettingsStayWithTheNewerVersion() async throws {
@@ -1211,7 +1237,8 @@ final class AppStateNewerFileTests: XCTestCase {
         /// Requests start only with a real runtime.
         private let python: String?
 
-        init(_ test: XCTestCase, codex: FakeCodex? = nil, moving: Bool = false) async throws {
+        init(_ test: XCTestCase, codex: FakeCodex? = nil, moving: Bool = false,
+             didReach: (@Sendable (ProjectAutosaveStore.SaveStep, URL) -> Void)? = nil) async throws {
             parts = [PartNode(id: "body", name: "Body", solidIndices: [0])] + (moving ? [PartNode(id: "arm", name: "Arm", solidIndices: [1])] : [])
             motion = moving ? AssemblyMotion(grounded: ["body"], connectors: [
                 AssemblyConnector(id: "a", part: "body", origin: [0, 0, 0]), AssemblyConnector(id: "b", part: "arm", origin: [0, 0, 0])
@@ -1224,7 +1251,7 @@ final class AppStateNewerFileTests: XCTestCase {
             self.preferences = preferences
             python = codex == nil ? "/nonexistent/python" : nil
             url = directory.appendingPathComponent("Design.lad")
-            store = ProjectAutosaveStore(rootDirectory: directory)
+            store = ProjectAutosaveStore(rootDirectory: directory, didReach: didReach)
             state = AppState(autosaveStore: store, python: python,
                              thumbnailRenderer: { _, _ in Self.thumbnail }, geometryCache: cache, defaults: preferences.defaults)
             let revision = ProjectRevision(model: try await cachedModel("first"), parts: parts)
