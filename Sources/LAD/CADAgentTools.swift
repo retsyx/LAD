@@ -584,13 +584,21 @@ final class CADAgentTools {
                 throw LADError.message("Import STEP, BREP, STL or OBJ geometry from the task workspace.")
             }
             let data = try workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes)
-            let id = "asset-" + SHA256.hexDigest(data)
+            let hash = SHA256.hexDigest(data), id = "asset-" + hash
             let asset = CADInputAsset(id: id, name: try boundedText("name", arguments, fallback: url.lastPathComponent, maximum: 255), format: format, data: data)
             let model = ModelSpec(title: "Imported geometry", summary: "Validated \(format.uppercased()) input geometry.", units: "mm",
                                   script: "result = imported_assets[\(String(data: try JSONEncoder().encode(id), encoding: .utf8)!)]\n",
                                   inputAssets: [asset])
+            // The version the task commits will bring the input into the design.
+            let isNew = inputs[id] == nil
+            if isNew { try library?.reserveFiles([hash: data.count], []) }
+            let artifact: Artifact
             // The only validation an input receives: designs' saved inputs are trusted.
-            let artifact = try await build(model, validateInputs: true)
+            do { artifact = try await build(model, validateInputs: true) }
+            catch {
+                if isNew { try? library?.reserveFiles([:], [hash]) }
+                throw error
+            }
             inputs[id] = asset
             var info = verificationStatus(summary(artifact), artifact)
             info["assetID"] = id
@@ -2121,7 +2129,10 @@ final class CADAgentTools {
         func attached() -> Int? { attachedImages.firstIndex { ProjectDemonstration.titlesMatch($0.title, title) } }
         guard let path else {
             let index = attached()
-            if let index { attachedImages.remove(at: index) }
+            if let index {
+                let removed = attachedImages.remove(at: index).image
+                try? library?.reserveFiles([:], [removed.sha256])
+            }
             return try result(["title": title, "attached": false, "removed": index != nil,
                                "images": attachedImages.map(\.title)])
         }
@@ -2148,6 +2159,7 @@ final class CADAgentTools {
         guard image.byteCount <= SourceImport.maximumImageTotalBytes - others.reduce(0, { $0 + $1.image.byteCount }) else {
             throw LADError.message("A response's images total at most \(SourceImport.maximumImageTotalBytes / 1_048_576) MiB; attach a smaller image or remove one.")
         }
+        try library?.reserveFiles([image.sha256: image.byteCount], index.map { [attachedImages[$0].image.sha256] } ?? [])
         if let index { attachedImages[index] = (title, image) } else { attachedImages.append((title, image)) }
         return try result(["title": title, "attached": true, "replaced": index != nil, "byteCount": image.byteCount,
                            "images": attachedImages.map(\.title),

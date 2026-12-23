@@ -465,7 +465,7 @@ struct ProjectLibrary: Sendable {
 
     private static func totalMessage(_ capacity: Int) -> String {
         capacity < maximumTotalBytes
-            ? "The design has room for \(max(0, capacity) / 1_000_000) MB of library documents beside its other files, which share its 1,024 MB limit."
+            ? "The design has room for \(max(0, capacity) / 1_000_000) MB of library documents beside its other files, which share its 1,024 MB limit. Save New continues from the current version in a new design."
             : "The library holds at most \(maximumTotalBytes / 1_000_000) MB of documents."
     }
 

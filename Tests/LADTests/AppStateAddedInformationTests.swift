@@ -278,6 +278,77 @@ final class AppStateAddedInformationTests: XCTestCase {
         XCTAssertEqual(try fixture.launches(), 2)
     }
 
+    /// Each answer's images count once, both while the request goes on and after.
+    @MainActor
+    func testAnswersKeepTheirImagesInADesignWithJustRoomForThem() async throws {
+        let fixture = try AddedInformationFixture(tasks: ["""
+        import struct, zlib
+        def picture(name):
+            side=600
+            rows=b''.join(b'\\0'+os.urandom(side*3) for _ in range(side))
+            def chunk(kind, data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+            header=struct.pack('>IIBBBBB',side,side,8,2,0,0,0)
+            pathlib.Path(name).write_bytes(b'\\x89PNG\\r\\n\\x1a\\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(rows,0))+chunk(b'IEND',b''))
+            return name
+        steer=added()
+        wait('nearly-full')
+        call('lad_attach_image', {'path':picture('first.png'),'title':'First view'})
+        answer('First answer.')
+        go_on(steer)
+        wait('continue')
+        call('lad_attach_image', {'path':picture('second.png'),'title':'Second view'})
+        answer('Second answer.')
+        finished(steer)
+        """])
+        defer { fixture.remove() }
+        let state = fixture.state()
+        defer { await state.prepareToQuit() }
+        state.prompt = "What does it look like?"; state.submit()
+        try await fixture.sendNow("And from behind?", in: state)
+        let image = 600 * (600 * 3 + 1)
+        state.maximumFileBytes = ProjectRoom.resultFileBytes + 2 * image + image / 2
+        try Data().write(to: fixture.directory.appendingPathComponent("nearly-full"))
+        try await fixture.goOn(state, after: "First answer.")
+        try await fixture.settle(state)
+
+        XCTAssertNil(state.error)
+        XCTAssertEqual(fixture.conversation(of: state),
+                       ["user: What does it look like?", "response: First answer.", "user: And from behind?", "response: Second answer."])
+        XCTAssertEqual(state.messages.filter { $0.phase == "response" }.map { $0.attachments?.map(\.name) ?? [] },
+                       [["First view.png"], ["Second view.png"]])
+        try await fixture.assertSaved(state)
+    }
+
+    /// The agent answers instead, whether it turned to the information after a
+    /// design the full design can't take with an answer or with another design.
+    @MainActor
+    func testADesignWithTheMostVersionsIsAnsweredAfterADesignItCannotTake() async throws {
+        for (response, shown) in [("answer('It is 4 mm wide.')", ["response: It is 4 mm wide."]), ("ready(design, 'A wider base.')", [])] {
+            let fixture = try AddedInformationFixture(tasks: ["""
+            design=build(['base'])
+            steer=added()
+            ready(design, 'A base.')
+            go_on(steer)
+            \(response)
+            finished(steer)
+            """, "answer('Save New continues in a new design.')"])
+            defer { fixture.remove() }
+            let state = fixture.state()
+            defer { await state.prepareToQuit() }
+            state.revisions = (0..<ProjectStore.maximumRevisions).map { _ in ProjectRevision(model: .bracket) }
+            state.prompt = "Make a base."; state.submit()
+            try await fixture.sendNow("How wide is it?", in: state)
+            try await fixture.settle(state)
+
+            XCTAssertNil(state.error, response)
+            XCTAssertEqual(fixture.conversation(of: state), ["user: Make a base.", "user: How wide is it?"] + shown
+                           + ["response: Save New continues in a new design."])
+            XCTAssertEqual(state.revisions.count, ProjectStore.maximumRevisions)
+            XCTAssertEqual(try fixture.launches(), 2)
+            try await fixture.assertSaved(state)
+        }
+    }
+
     @MainActor
     func testADesignThatNeedsARepairKeepsTheAnswerThatFollowedIt() async throws {
         let fixture = try AddedInformationFixture(tasks: ["""

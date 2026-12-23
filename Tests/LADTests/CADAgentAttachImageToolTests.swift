@@ -105,6 +105,54 @@ final class CADAgentAttachImageToolTests: XCTestCase {
     }
 
     @MainActor
+    func testAttachingAsksTheDesignForRoomAndGivesItBack() async throws {
+        let fixture = try AttachImageFixture()
+        defer { fixture.remove() }
+        let design = DesignRoom()
+        let tools = try fixture.tools(library: design.connection)
+        let red = try fixture.write(try image(red: 220), "red.png")
+        let large = try fixture.write(try image(red: 20) + Data(count: 1_000), "large.png")
+        let redBytes = try Data(contentsOf: red).count, largeBytes = try Data(contentsOf: large).count
+        design.free = redBytes
+        _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": red.path, "title": "Front"])
+        XCTAssertEqual(design.free, 0)
+        for title in ["Side", "Front"] {
+            do {
+                _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": large.path, "title": title])
+                XCTFail("The design has no room for this image.")
+            } catch { XCTAssertEqual(error.localizedDescription, "The design is full.") }
+        }
+        XCTAssertEqual(tools.responseImages().map(\.imageData), [try Data(contentsOf: red)])
+
+        design.free = largeBytes - redBytes
+        _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": large.path, "title": "Front"])
+        XCTAssertEqual(design.free, 0, "A replaced image gives its room to the one that replaces it.")
+        _ = try await tools.handle(name: "lad_attach_image", arguments: ["title": "Front"])
+        XCTAssertEqual(design.free, largeBytes)
+    }
+
+    @MainActor
+    func testImportingGeometryAsksTheDesignForRoom() async throws {
+        let fixture = try AttachImageFixture()
+        defer { fixture.remove() }
+        let design = DesignRoom()
+        let tools = try fixture.tools(library: design.connection)
+        let input = try fixture.write(Data("ISO-10303-21;\n".utf8), "input.step")
+        design.free = 13
+        do {
+            _ = try await tools.handle(name: "lad_import", arguments: ["path": input.path])
+            XCTFail("The design has no room for this input.")
+        } catch { XCTAssertEqual(error.localizedDescription, "The design is full.") }
+        design.free = 14
+        do {
+            _ = try await tools.handle(name: "lad_import", arguments: ["path": input.path])
+            XCTFail("Nothing can build the input here.")
+        } catch { XCTAssertNotEqual(error.localizedDescription, "The design is full.") }
+        XCTAssertEqual(design.asked, [14, -14])
+        XCTAssertEqual(design.free, 14, "An input that doesn't build takes no room.")
+    }
+
+    @MainActor
     func testATitleIsAnyOneLineTextThatNamesASavableImage() async throws {
         let fixture = try AttachImageFixture()
         defer { fixture.remove() }
@@ -266,6 +314,25 @@ final class CADAgentAttachImageToolTests: XCTestCase {
     }
 }
 
+/// A design with room for `free` more bytes of files.
+@MainActor
+private final class DesignRoom {
+    var free = 0
+    private(set) var asked: [Int] = []
+    private var reserved: [String: Int] = [:]
+
+    var connection: ProjectLibraryConnection {
+        ProjectLibraryConnection(library: { ProjectLibrary() }, update: { _ in }, reserveFiles: { added, removed in
+            let bytes = added.values.reduce(0, +) - removed.reduce(0) { $0 + (self.reserved[$1] ?? 0) }
+            guard bytes <= self.free else { throw LADError.message("The design is full.") }
+            for hash in removed { self.reserved[hash] = nil }
+            self.reserved.merge(added) { $1 }
+            self.asked.append(bytes)
+            self.free -= bytes
+        })
+    }
+}
+
 private struct AttachImageFixture {
     let directory: URL
     let workspace: CADAgentWorkspace
@@ -277,9 +344,9 @@ private struct AttachImageFixture {
     }
 
     @MainActor
-    func tools() throws -> CADAgentTools {
+    func tools(library: ProjectLibraryConnection? = nil) throws -> CADAgentTools {
         try CADAgentTools(directory: directory, python: "/missing/python", threads: 1, current: nil,
-                          currentPreview: nil, engine: EngineService())
+                          currentPreview: nil, engine: EngineService(), library: library)
     }
 
     func write(_ data: Data, _ path: String) throws -> URL { try workspace.write(data, path: path) }

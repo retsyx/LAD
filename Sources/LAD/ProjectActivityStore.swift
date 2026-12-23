@@ -12,6 +12,15 @@ final class ProjectActivityStore: ObservableObject {
 
     var onChange: (() -> Void)?
     var onSaveRequested: (() -> Void)?
+    /// The file bytes that activity may still add to the design, below zero
+    /// when it has added too many.
+    var fileRoom: () -> Int = { .max }
+    /// Whether the design's history takes more activity.
+    var hasHistoryRoom: () -> Bool = { true }
+    /// File bytes to record before measuring the room again. It is at most
+    /// what the rest of the design leaves free when it grows; what doesn't,
+    /// a request's result, has the next event measure.
+    private var uncountedRoom = 0
     private var saveTask: Task<Void, Never>?
 
     deinit { saveTask?.cancel() }
@@ -24,7 +33,7 @@ final class ProjectActivityStore: ObservableObject {
 
     func beginExternal(id: UUID, client: ProjectExternalAgentIdentity, request: String,
                        model: String?, effort: String?) throws {
-        guard tasks.count < 10_000 else {
+        guard tasks.count < ProjectStore.maximumTasks else {
             throw LADError.message("The design is unavailable for another agent task.")
         }
         let task = ProjectTaskAudit(id: id, model: model, reasoningEffort: effort, externalClient: client, request: request)
@@ -55,9 +64,53 @@ final class ProjectActivityStore: ObservableObject {
                ProjectActivityEvent.savedImageTools.contains(event.title) { event.imageData = previous.imageData }
             guard previous != event else { return }
             tasks[index].events[item] = event
-        } else { tasks[index].events.append(event) }
+            keepWithinRoom(item, ofTask: index)
+        } else {
+            guard takesEvents(index) else { return }
+            tasks[index].events.append(event)
+            keepWithinRoom(tasks[index].events.count - 1, ofTask: index)
+        }
         onChange?()
         scheduleSave()
+    }
+
+    /// Has the next event measure the room the design's files leave.
+    func measureRoom() { uncountedRoom = 0 }
+
+    /// Drops what an event brings in files when the design has no room for
+    /// it, first its image and source files, then its text.
+    private func keepWithinRoom(_ item: Int, ofTask index: Int) {
+        var files = ProjectStoredFiles()
+        files.add(tasks[index].events[item])
+        guard files.bytes > uncountedRoom else { uncountedRoom -= files.bytes; return }
+        var room = fileRoom()
+        if room < 0, tasks[index].events[item].imageData != nil || tasks[index].events[item].files != nil {
+            tasks[index].events[item].imageData = nil
+            tasks[index].events[item].files = nil
+            let note = "The design is full, so LAD did not keep this step’s image or files."
+            tasks[index].events[item].output = tasks[index].events[item].output.map { $0 + "\n\n" + note } ?? note
+            room = fileRoom()
+        }
+        if room < 0 {
+            tasks[index].events[item].input = nil
+            tasks[index].events[item].output = "The design is full, so LAD did not keep this step’s details."
+            room = fileRoom()
+        }
+        uncountedRoom = min(max(0, room), ProjectRoom.resultFileBytes)
+    }
+
+    /// Whether the design records another step of a task. Once it can't, the
+    /// task's last step says so.
+    private func takesEvents(_ index: Int) -> Bool {
+        let count = tasks.reduce(0) { $0 + $1.events.count }
+        if count < ProjectStore.maximumEvents - ProjectRoom.resultEvents, hasHistoryRoom() { return true }
+        let full = "activity:full"
+        guard count < ProjectStore.maximumEvents, !tasks[index].events.contains(where: { $0.id == full }) else { return false }
+        tasks[index].events.append(ProjectActivityEvent(id: full, category: "diagnostic",
+            title: "The design is full, so later steps are not listed", status: "failed"))
+        onChange?()
+        scheduleSave()
+        return false
     }
 
     /// Steering may be acknowledged just after the initiating task completes.
@@ -65,6 +118,7 @@ final class ProjectActivityStore: ObservableObject {
     func acknowledgeSteering(taskID: UUID, requestID: UUID, messageID: UUID, content: String, turn: String) {
         guard let index = tasks.firstIndex(where: { $0.id == taskID }) else { return }
         tasks[index].additionalUserMessageIDs = (tasks[index].additionalUserMessageIDs ?? []) + [messageID]
+        guard takesEvents(index) else { return }
         tasks[index].events.append(ProjectActivityEvent(id: "steer:\(requestID.uuidString)", category: "steering",
             title: "Additional design information sent", status: "completed", input: content,
             output: "Accepted by task turn \(turn)."))
@@ -112,13 +166,14 @@ final class ProjectActivityStore: ObservableObject {
         cancelPendingSave()
         activeTaskID = nil
         tasks = saved.map(Self.stopped)
+        measureRoom()
     }
 
     /// Takes in the tasks another Mac ran, while those running here go on.
     func updateTasks(from saved: [ProjectTaskAudit]) {
         let running = Dictionary(tasks.filter { $0.status == "running" }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let updated = saved.map { running[$0.id] ?? Self.stopped($0) }
-        if tasks != updated { tasks = updated }
+        if tasks != updated { tasks = updated; measureRoom() }
     }
 
     private static func stopped(_ task: ProjectTaskAudit) -> ProjectTaskAudit {

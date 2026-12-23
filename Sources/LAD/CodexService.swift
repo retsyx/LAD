@@ -337,6 +337,7 @@ final class CodexService {
                         return .response(message)
                     }
                     guard let design = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
+                    try ProjectRoom(revisions: versions.versions.count).requireVersion()
                     let reorganizePartIDs = design.reorganizePartIDs?.isEmpty == true ? nil : design.reorganizePartIDs
                     if let ids = reorganizePartIDs {
                         guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
@@ -471,6 +472,7 @@ final class CodexService {
                         output: String(reason.suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
                     input = (Self.correctionRequest(reason), [])
                     rejection = reason
+                    earlierFailure = nil // An answer can be all that corrects both.
                 }
             }
         }
@@ -633,6 +635,9 @@ final class CodexService {
         let count = versions.versions.count
         request += "VERSION HISTORY: " + (count == 1 ? "1 saved version." : "\(count) saved versions.")
         if let id = versions.selectedRevisionID { request += " The selected design version ID is \(id.uuidString)." }
+        if count >= ProjectStore.maximumRevisions {
+            request += " The design holds no more, so respond with a message, which can still apply staged part colors and materials. If the request needs a changed design, tell the user that Save New continues from the current version in a new design."
+        }
         request += "\n\n"
         if let library {
             let documents = library.documents == 1 ? "1 document" : "\(library.documents) documents"

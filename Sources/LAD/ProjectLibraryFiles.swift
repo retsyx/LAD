@@ -11,6 +11,10 @@ struct ProjectLibraryConnection {
     let library: @MainActor () throws -> ProjectLibrary
     /// Publishes an edited copy of `library()`'s value.
     let update: @MainActor (ProjectLibrary) throws -> Void
+    /// Sets aside room in the design for files the task's result will bring,
+    /// their sizes by the hashes of their content, and gives back that of
+    /// others. Changes nothing when the design has no such room.
+    var reserveFiles: @MainActor (_ added: [String: Int], _ removed: [String]) throws -> Void = { _, _ in }
 }
 
 /// The user's files, and folders with the files in them, read to add to a

@@ -8,6 +8,10 @@ enum ProjectStore {
     static let maximumFileBytes = 1_024_000_000
     static let maximumSTEPBytes = 512_000_000
     static let maximumActivityTextBytes = 256_000_000
+    static let maximumRevisions = 1_000
+    static let maximumMessages = 10_000
+    static let maximumTasks = 10_000
+    static let maximumEvents = 100_000
     private static let maximumActivityTitleBytes = 16_384
     private static let maximumActivityFiles = 64
     private static let coordinateLimit = 1_000_000.0
@@ -109,7 +113,7 @@ enum ProjectStore {
                 throw invalid("The library's open folders are invalid.")
             }
         }
-        guard project.revisions.count <= 1_000, project.messages.count <= 10_000 else {
+        guard project.revisions.count <= maximumRevisions, project.messages.count <= maximumMessages else {
             throw invalid("Design contains too many revisions or messages.")
         }
         guard Set(project.revisions.map(\.id)).count == project.revisions.count,
@@ -435,7 +439,7 @@ enum ProjectStore {
         let statuses: Set<String> = ["running", "completed", "failed", "canceled", "interrupted"]
         let categories: Set<String> = ["tool", "command", "file_change", "web_search", "plan", "lifecycle", "validation", "diagnostic", "steering"]
         let userIDs = Set(messages.filter { $0.role == "user" }.map(\.id))
-        guard audits.count <= 10_000, Set(audits.map(\.id)).count == audits.count else {
+        guard audits.count <= maximumTasks, Set(audits.map(\.id)).count == audits.count else {
             throw invalid("Tool activity contains too many tasks or duplicate task IDs.")
         }
         let oldTasks = Dictionary(uniqueKeysWithValues: (validatedPrevious ?? []).map { ($0.id, $0) })
@@ -472,7 +476,7 @@ enum ProjectStore {
                   task.finishedAt.map({ $0.timeIntervalSinceReferenceDate.isFinite && $0 >= task.startedAt }) ?? true,
                   [task.model, task.reasoningEffort].compactMap({ $0 }).allSatisfy(validMetadata),
                   task.agent.map({ AgentVendor(rawValue: $0) != nil && task.externalClient == nil }) ?? true,
-                  task.events.count <= 100_000 - totalEvents,
+                  task.events.count <= maximumEvents - totalEvents,
                   Set(task.events.map(\.id)).count == task.events.count else {
                 throw invalid("The saved tool task metadata is invalid.")
             }

@@ -31,6 +31,8 @@ enum ProjectPackage {
     private static let cacheLock = NSLock()
     private static var sessions: [String: Session] = [:]
     private static var sessionOrder: [String] = []
+    /// The size of each open design's metadata files, kept when its session makes way.
+    private static var metadataSizes: [String: Int] = [:]
     private static var packageLocks: [String: PackageLock] = [:]
 
     private final class PackageLock {
@@ -385,10 +387,19 @@ enum ProjectPackage {
         cacheLock.lock()
         let moved = sessions.removeValue(forKey: sourceKey)
         sessionOrder.removeAll { $0 == sourceKey }
+        metadataSizes[destinationKey] = metadataSizes.removeValue(forKey: sourceKey)
         cacheLock.unlock()
         guard var session = moved else { return }
         session.project.fileOrigin = ProjectFileOrigin(url: destination, data: session.rootData)
         remember(session, key: destinationKey)
+    }
+
+    /// The size of an open design's metadata files as last opened or saved
+    /// here, however many other designs are open.
+    static func metadataBytes(at url: URL) -> Int? {
+        let key = sessionKey(url)
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        return metadataSizes[key]
     }
 
     /// Releases a design's parsed history once no open window or writer needs
@@ -398,6 +409,7 @@ enum ProjectPackage {
         cacheLock.lock()
         let discarded = sessions.removeValue(forKey: key)
         sessionOrder.removeAll { $0 == key }
+        metadataSizes[key] = nil
         cacheLock.unlock()
         withExtendedLifetime(discarded) {}
     }
@@ -873,6 +885,7 @@ enum ProjectPackage {
         let discarded = sessions
         sessions = [:]
         sessionOrder = []
+        metadataSizes = [:]
         cacheLock.unlock()
         // Releasing a large parsed history is not shared-cache bookkeeping.
         withExtendedLifetime(discarded) {}
@@ -1163,7 +1176,9 @@ enum ProjectPackage {
 
     private static func remember(_ session: Session, key: String) {
         var evicted = [Session]()
+        let metadataSize = session.recordBytes.values.reduce(session.rootData.count, +)
         cacheLock.lock()
+        metadataSizes[key] = metadataSize
         let replaced = sessions.updateValue(session, forKey: key)
         sessionOrder.removeAll { $0 == key }
         sessionOrder.append(key)

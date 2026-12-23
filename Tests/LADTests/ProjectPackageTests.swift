@@ -431,8 +431,25 @@ final class ProjectPackageTests: XCTestCase {
                 if cold { ProjectPackage.clearSessionCache() }
                 XCTAssertThrowsError(try ProjectPackage.write(value, to: url, metadataLimit: limit - 1))
                 try ProjectPackage.write(value, to: url, metadataLimit: limit)
+                XCTAssertEqual(ProjectPackage.metadataBytes(at: url), limit)
             }
         }
+    }
+
+    /// An open design's room is known while many other designs are open too.
+    func testMetadataSizeOutlivesItsParsedSession() throws {
+        let url = try temporaryPackage(), renamed = try temporaryPackage()
+        try ProjectPackage.write(project(), to: url)
+        let size = try XCTUnwrap(ProjectPackage.metadataBytes(at: url))
+        for _ in 0...ProjectPackage.maximumCachedSessions { try ProjectPackage.write(project(), to: temporaryPackage()) }
+        XCTAssertEqual(ProjectPackage.metadataBytes(at: url), size)
+        try ProjectPackage.rename(url, to: renamed)
+        XCTAssertNil(ProjectPackage.metadataBytes(at: url))
+        XCTAssertEqual(ProjectPackage.metadataBytes(at: renamed), size)
+        ProjectPackage.discardSession(at: renamed)
+        XCTAssertNil(ProjectPackage.metadataBytes(at: renamed))
+        _ = try ProjectPackage.read(from: renamed)
+        XCTAssertEqual(ProjectPackage.metadataBytes(at: renamed), size)
     }
 
     func testDamagedUncommittedHashFileIsNotAdopted() throws {

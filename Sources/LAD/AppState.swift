@@ -386,6 +386,11 @@ final class AppState {
     private var queueSourceTasks: [UUID: Task<Void, Never>] = [:]
     private var queueSourceTokens: [UUID: UUID] = [:]
     private var queueCanAdvance = false
+    /// The files the running request's result will bring, by their content;
+    /// see `reserveFiles`.
+    private var reservedFiles: [String: Int] = [:]
+    /// The most the design's files may total; tests lower it.
+    var maximumFileBytes = ProjectStore.maximumFileBytes
     private var steeringAvailable = false
     private struct QueuedRequestComposerDraft {
         var prompt: String
@@ -550,6 +555,12 @@ final class AppState {
             if !self.hasUnsavedChanges { self.hasUnsavedChanges = true }
         }
         projectActivity.onSaveRequested = { [weak self] in self?.autosave() }
+        projectActivity.fileRoom = { [weak self] in
+            self.map { $0.maximumFileBytes - ProjectRoom.resultFileBytes - $0.room().fileBytes } ?? 0
+        }
+        projectActivity.hasHistoryRoom = { [weak self] in
+            (self?.metadataBytes ?? 0) <= ProjectPackage.maximumMetadataBytes - ProjectRoom.resultMetadataBytes
+        }
         agentPreferenceSubscription = NotificationCenter.default.publisher(for: AgentVendorPreference.changed)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.adoptPreferredAgentIfUnused() } }
         startInputCache()
@@ -1125,11 +1136,14 @@ final class AppState {
         var settings = codexSettings
         settings.reasoningEffort = reasoningEffort.rawValue
         let view = capturedRequestView()
-        do { try view?.validate() }
-        catch { self.error = error.localizedDescription; return }
         let request = ProjectQueuedRequest(content: enteredText, attachments: pendingAttachments.isEmpty ? nil : pendingAttachments,
                                            codexSettings: settings, requestView: view,
                                            originRevisionID: view?.revisionID ?? selectedRevisionID)
+        do {
+            try view?.validate()
+            try room().requireRequest()
+            try ProjectRoom.requireQueue(enqueue ? queuedRequests + [request] : [request])
+        } catch { self.error = error.localizedDescription; return }
         // A submitted request starts persistence, even if it is later canceled
         // or fails. Drafts and settings alone must not create an empty file.
         projectSavingEnabled = true
@@ -1231,9 +1245,13 @@ final class AppState {
         catch { self.error = error.localizedDescription; return false }
         var settings = codexSettings
         settings.reasoningEffort = reasoningEffort.rawValue
-        queuedRequests[index].content = prompt
-        queuedRequests[index].attachments = attachments.isEmpty ? nil : attachments
-        queuedRequests[index].codexSettings = settings
+        var queue = queuedRequests
+        queue[index].content = prompt
+        queue[index].attachments = attachments.isEmpty ? nil : attachments
+        queue[index].codexSettings = settings
+        do { try ProjectRoom.requireQueue(queue) }
+        catch { self.error = error.localizedDescription; return false }
+        queuedRequests = queue
         prepareQueuedSources(for: id)
         restoreQueuedRequestComposerDraft()
         refreshSteeringAvailability()
@@ -1298,6 +1316,9 @@ final class AppState {
     func sendQueuedRequestNow(id: UUID) {
         guard canSteerQueuedRequests, codex.canSteer, !preparingQueuedRequestIDs.contains(id),
               let request = queuedRequests.first(where: { $0.id == id }), let auditID = projectActivity.activeTaskID else { return }
+        // The agent can still answer each earlier addition by itself.
+        do { try room().requireRequest(answers: additionalMessageIDs.count) }
+        catch { self.error = error.localizedDescription; return }
         let token = operationID, session = projectSessionID
         sentRequestCount &+= 1
         isSendingQueuedRequestID = id
@@ -1380,7 +1401,9 @@ final class AppState {
                 }.value
                 guard let self, self.projectSessionID == session, self.queueSourceTokens[id] == token,
                       let index = self.queuedRequests.firstIndex(where: { $0.id == id }) else { return }
-                self.queuedRequests[index].attachments = try Self.mergedSources(captured, read)
+                let merged = try Self.mergedSources(captured, read)
+                try self.room(adding: merged).requireFiles(for: "this request's source files")
+                self.queuedRequests[index].attachments = merged
                 self.queuedRequests[index].capturedSources = files.merging(self.queuedRequests[index].capturedSources ?? [:]) { $1 }
                 self.finishQueuedSourcePreparation(id: id)
                 self.queuedRequestErrors.removeValue(forKey: id)
@@ -1410,6 +1433,14 @@ final class AppState {
               editingQueuedRequestID == nil, let first = queuedRequests.first,
               !preparingQueuedRequestIDs.contains(first.id), !awaitsNewerFile, fileChecked || !mustCheckFile() else { return }
         if !unpreparedSources(for: first).isEmpty { prepareQueuedSources(for: first.id); return }
+        do { try room().requireRequest() }
+        catch {
+            queuePaused = true
+            queuePauseReason = error.localizedDescription
+            self.error = error.localizedDescription
+            autosave()
+            return
+        }
         queuedRequests.removeFirst()
         queuedRequestErrors.removeValue(forKey: first.id)
         // startRequest saves the queue removal together with the sent user
@@ -1489,6 +1520,7 @@ final class AppState {
         guard !isWorking else { return }
         queueCanAdvance = false
         setSteeringAvailable(false)
+        reservedFiles = [:]
         let hasImages = (request.attachments ?? []).contains(where: \.isImage)
         let fallback = hasImages
             ? "Create or refine the design using the attached image references and any attached source files. Explain any dimensional assumptions."
@@ -1815,16 +1847,17 @@ final class AppState {
 
     /// Shows a response the agent completed before going on with the request.
     private func showEarlierAnswer(_ answer: AgentAnswer, additions: Int, demonstrations: [ProjectDemonstration] = []) {
-        messages.insert(Self.answerMessage(answer.message, demonstrations: demonstrations, images: answer.images,
-                                           libraryDocuments: answer.libraryDocuments), at: responseIndex(additions: additions))
+        messages.insert(answerMessage(answer.message, demonstrations: demonstrations, images: answer.images,
+                                      libraryDocuments: answer.libraryDocuments), at: responseIndex(additions: additions))
         autosave()
     }
 
-    private static func answerMessage(_ text: String, demonstrations: [ProjectDemonstration], images: [SourceAttachment],
-                                      libraryDocuments: [UUID]) -> ChatMessage {
-        ChatMessage(role: "assistant", content: text, attachments: images.isEmpty ? nil : images,
-                    phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations,
-                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
+    private func answerMessage(_ text: String, demonstrations: [ProjectDemonstration], images: [SourceAttachment],
+                               libraryDocuments: [UUID]) -> ChatMessage {
+        let (content, attachments) = keepingImages(images, of: text)
+        return ChatMessage(role: "assistant", content: content, attachments: attachments,
+                           phase: "response", demonstrations: demonstrations.isEmpty ? nil : demonstrations,
+                           libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
     }
 
     private func finishConversationResponse(_ response: String, demonstrations: [ProjectDemonstration] = [],
@@ -1836,7 +1869,7 @@ final class AppState {
         setSteeringAvailable(false)
         finishGenerationFeedback()
         finishTaskAudit(status: "completed")
-        messages.append(Self.answerMessage(response, demonstrations: demonstrations, images: images, libraryDocuments: libraryDocuments))
+        messages.append(answerMessage(response, demonstrations: demonstrations, images: images, libraryDocuments: libraryDocuments))
         error = nil; activity = "Ready"; isWorking = false; operation = nil
         autosave()
     }
@@ -1845,8 +1878,7 @@ final class AppState {
                         materials: CADPartMaterialPatch = CADPartMaterialPatch(), previousMaterials: [String: PartMaterial] = [:],
                         startedMaterials: [String: PartMaterial] = [:], demonstrations: [ProjectDemonstration] = [],
                         images: [SourceAttachment] = [], libraryDocuments: [UUID] = [], followUp: AgentFollowUp? = nil) throws {
-        var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.",
-                                   attachments: images.isEmpty ? nil : images, phase: "final_answer",
+        var response = ChatMessage(role: "assistant", content: spec.summary + "\n\nDesign ready.", phase: "final_answer",
                                    libraryDocumentIDs: libraryDocuments.isEmpty ? nil : libraryDocuments)
         let revisionID = try appendValidatedRevision(spec, preview: preview, previousLayout: previousLayout,
             previouslyHidden: previouslyHidden, previousColors: previousColors, colorChanges: colorChanges,
@@ -1858,6 +1890,7 @@ final class AppState {
         }
         addProjectMaterials(materials.definitions)
         finishGenerationFeedback()
+        (response.content, response.attachments) = keepingImages(images, of: response.content)
         messages.insert(response, at: responseIndex(additions: followUp?.additions ?? .max))
         activity = "Ready"; isWorking = false; operation = nil; error = nil
         setSteeringAvailable(false)
@@ -1907,7 +1940,9 @@ final class AppState {
                                       partColors: colors.isEmpty ? nil : colors, validatedHash: preview.validatedHash,
                                       jointPositions: preview.assemblyPose?.positions)
         revision.partMaterials = materials.isEmpty ? nil : materials
+        try room(adding: spec).requireVersion()
         revisions.append(revision)
+        projectActivity.measureRoom()
         selectedRevisionID = revision.id; builtRevisionID = revision.id
         mesh = preview; selectedSolids = []; selectedPartNodeIDs = []; hiddenSolids = hidden
         viewportCommand = ViewportCommand(.fit)
@@ -1936,6 +1971,7 @@ final class AppState {
 
     private func finishGenerationFeedback() {
         runningCodexSelection = nil
+        defer { reservedFiles = [:] }
         guard let feedback = generationFeedback else { return }
         var conversation = messages
         let update = feedback.apply(to: &conversation)
@@ -2014,7 +2050,9 @@ final class AppState {
                     let read = try await Task.detached(priority: .userInitiated) { try next.attachments() }.value
                     guard self.projectSessionID == session, self.queuedAttachmentToken == token,
                           self.editingQueuedRequestID == editID, !Task.isCancelled else { return }
-                    self.pendingAttachments = try Self.mergedSources(self.pendingAttachments, read)
+                    let merged = try Self.mergedSources(self.pendingAttachments, read)
+                    try self.room(adding: merged).requireFiles(for: "these attachments")
+                    self.pendingAttachments = merged
                 } catch {
                     guard self.projectSessionID == session, self.queuedAttachmentToken == token,
                           self.editingQueuedRequestID == editID, !Task.isCancelled else { return }
@@ -3389,32 +3427,85 @@ final class AppState {
     }
 
     /// The room the design's overall file limit leaves its library documents,
-    /// after the files its versions, conversation, queue, draft and activity
-    /// store, each counted once as the design stores it.
+    /// after its other files and those of the next request.
     private func libraryCapacity() -> Int {
-        var attachments = Set<String>(), scripts = Set<String>(), inputs = Set<String>(), steps = Set<String>(), total = 0
-        for attachment in messages.flatMap({ $0.attachments ?? [] }) + queuedRequests.flatMap({ $0.attachments ?? [] }) + pendingAttachments
-        where attachments.insert(attachment.sha256).inserted {
-            total += attachment.byteCount
+        var files = storedFiles(withLibrary: false)
+        files.add(reservedFiles)
+        return min(ProjectLibrary.maximumTotalBytes, maximumFileBytes - ProjectRoom.requestFileBytes - files.bytes)
+    }
+
+    /// Every file the design saves.
+    private func storedFiles(withLibrary: Bool = true) -> ProjectStoredFiles {
+        var files = ProjectStoredFiles()
+        for message in messages { files.add(message.attachments) }
+        for request in queuedRequests { files.add(request.attachments) }
+        files.add(pendingAttachments)
+        files.add(queuedRequestComposerDraft?.attachments)
+        for revision in revisions { files.add(revision.model) }
+        for task in taskAudits { files.add(task) }
+        if withLibrary { for item in library.items { files.add(item) } }
+        return files
+    }
+
+    private var metadataBytes: Int { projectURL.flatMap(ProjectPackage.metadataBytes) ?? 0 }
+
+    /// What the design holds now, what the running request's result will
+    /// bring, and `attachments`.
+    private func room(adding attachments: [SourceAttachment] = []) -> ProjectRoom {
+        var files = storedFiles()
+        files.add(reservedFiles)
+        files.add(attachments)
+        return room(files: files)
+    }
+
+    /// What the design holds with a new version, whose files may be among
+    /// those reserved.
+    private func room(adding version: ModelSpec) -> ProjectRoom {
+        var files = storedFiles()
+        files.add(version)
+        return room(files: files)
+    }
+
+    private func room(files: ProjectStoredFiles) -> ProjectRoom {
+        ProjectRoom(revisions: revisions.count, messages: messages.count, tasks: taskAudits.count,
+                    events: taskAudits.reduce(0) { $0 + $1.events.count }, fileBytes: files.bytes,
+                    metadataBytes: metadataBytes, libraryBytes: library.totalBytes, maximumFileBytes: maximumFileBytes)
+    }
+
+    /// Sets aside room for files the running request's result will bring, and
+    /// gives back that of others. One the design holds by then counts once.
+    private func reserveFiles(_ added: [String: Int], insteadOf removed: [String]) throws {
+        let kept = reservedFiles.filter { !removed.contains($0.key) }
+        if !added.isEmpty {
+            var files = storedFiles()
+            files.add(kept)
+            let before = room(files: files)
+            files.add(added)
+            try before.requireReserve(files.bytes - before.fileBytes)
         }
-        for revision in revisions {
-            if scripts.insert(revision.model.script).inserted { total += revision.model.script.utf8.count }
-            if let step = revision.model.sourceSTEP,
-               steps.insert("\(step.count):\(step.prefix(64).base64EncodedString()):\(step.suffix(64).base64EncodedString())").inserted {
-                total += step.count
-            }
-            for input in revision.model.inputAssets ?? [] where inputs.insert("\(input.id):\(input.data.count)").inserted {
-                total += input.data.count
-            }
+        reservedFiles = kept.merging(added) { $1 }
+    }
+
+    /// A response with the images the design has room for. The agent learns
+    /// of a full design when it attaches one, so all of them nearly always fit.
+    func keepingImages(_ images: [SourceAttachment], of content: String) -> (String, [SourceAttachment]?) {
+        guard !images.isEmpty else { return (content, nil) }
+        // The conversation holds them from here on, also when the request goes on.
+        for image in images { reservedFiles[image.sha256] = nil }
+        var files = storedFiles()
+        files.add(reservedFiles)
+        let kept = images.filter { image in
+            var with = files
+            with.add([image])
+            guard with.bytes == files.bytes || room(files: with).freeFileBytes >= 0 else { return false }
+            files = with
+            return true
         }
-        for task in taskAudits {
-            total += task.request?.utf8.count ?? 0
-            for event in task.events {
-                total += (event.input?.utf8.count ?? 0) + (event.output?.utf8.count ?? 0) + (event.imageData?.count ?? 0)
-                total += (event.files ?? []).reduce(0) { $0 + $1.data.count }
-            }
-        }
-        return min(ProjectLibrary.maximumTotalBytes, ProjectStore.maximumFileBytes - total)
+        projectActivity.measureRoom()
+        guard kept.count < images.count else { return (content, kept) }
+        let noted = content + "\n\nThe design is full, so LAD did not keep \(images.count - kept.count == 1 ? "an image" : "\(images.count - kept.count) images") of this response."
+        // The longest response a design saves goes without the note.
+        return (noted.utf8.count <= 1_000_000 ? noted : content, kept.isEmpty ? nil : kept)
     }
 
     @discardableResult
@@ -3482,7 +3573,8 @@ final class AppState {
                     guard edited.totalBytes <= capacity else { throw ProjectLibrary.capacityFailure(capacity) }
                 }
                 state.setLibrary(edited, addsDocuments: edited.documentCount > state.library.documentCount)
-            })
+            },
+            reserveFiles: { [weak self] added, removed in try open(self).reserveFiles(added, insteadOf: removed) })
     }
 
     /// A document added to the library is worth keeping even before the
@@ -5420,6 +5512,9 @@ extension AppState {
         guard projectReady, !preserveUnreadableSession else {
             throw LADError.message("The design is unavailable for another agent task.")
         }
+        let room = self.room()
+        try room.requireTask()
+        try room.requireFiles(for: "another agent task", leaving: ProjectRoom.resultFileBytes)
         try projectActivity.beginExternal(id: id, client: client, request: request, model: model, effort: effort)
         projectSavingEnabled = true
         autosave()
@@ -5443,7 +5538,6 @@ extension AppState {
         }
         guard projectActivity.isRunningExternal(id: taskID) else { throw ProjectAgentError.unavailable }
         try ProjectStore.validateModel(candidate.model)
-        guard revisions.count < 1_000 else { throw LADError.message("The design already has the maximum number of versions.") }
         let revisionID: UUID
         if artifactID == "current", let selectedRevisionID, current == candidate.model {
             try applyAgentPartColorChanges(candidate.colorChanges, to: selectedRevisionID,
