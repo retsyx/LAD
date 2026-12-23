@@ -270,8 +270,7 @@ then reads one build's options (`threads`, `deferStep`, `verifyLater`,
 after the app has staged `request.json` there. Each process still runs exactly
 one program under the same sandbox profile, launched and reaped by its own
 thread. The app prepares the next worker when a build finishes or the agent
-calls `lad_runtime`, and stops an unused one after five minutes; the worker
-exits when LAD does.
+calls `lad_runtime`, and stops an unused one after five minutes.
 
 A preview build with `--defer-step --verify-later` skips the exact BRep/shell
 checks and STEP roundtrip, still checking closed solids, positive volumes and
@@ -579,6 +578,11 @@ sandbox denies reserving space without writing it. Real designs write up to abou
 120 MB, twice what they leave. The app deletes the directory whatever the program
 did to its contents: the sandbox keeps the program from changing the directory's
 mode, its lease file and access control lists.
+
+No engine process outlives LAD, whether LAD quits, crashes or is force-quit, and
+whatever the program does. `EngineProcessGuard` launches each one through a shell
+that forks a watcher outside the sandbox and then becomes the process itself. The
+watcher waits on a pipe only LAD holds open and kills the process once it closes.
 
 Python model files, including stderr logs, have a hard 512 MB (512,000,000-byte)
 per-file limit. Geometry inputs, STEP verification, exports and native BREP

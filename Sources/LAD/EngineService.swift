@@ -1266,6 +1266,7 @@ enum EngineArtifact {
 /// and deadline and resource enforcement.
 private final class EngineProcessJob: @unchecked Sendable {
     private let process = Process()
+    private let processGuard: EngineProcessGuard
     private let lock = NSLock()
     private var cancelled = false
     private var finished = false
@@ -1278,14 +1279,13 @@ private final class EngineProcessJob: @unchecked Sendable {
     private let directory: URL
     private let artifacts: EngineBuildArtifacts
     private let workerInput: FileHandle
-    private var stderr: FileHandle?
 
     init(executable: URL, arguments: [String], artifacts: EngineBuildArtifacts, environment: [String: String]) throws {
         self.artifacts = artifacts
         directory = artifacts.folder
         workerInput = try artifacts.workerInput()
-        process.executableURL = executable
-        process.arguments = arguments
+        processGuard = EngineProcessGuard(process, executable: executable, arguments: arguments,
+                                          log: artifacts.folder.appendingPathComponent("stderr.log"))
         process.currentDirectoryURL = artifacts.folder
         process.environment = environment
         process.standardInput = workerInput
@@ -1297,17 +1297,13 @@ private final class EngineProcessJob: @unchecked Sendable {
     /// run loop, so one thread launches the process and reaps it, however
     /// long a prepared worker waits for its build.
     func start() throws {
-        let log = directory.appendingPathComponent("stderr.log")
-        FileManager.default.createFile(atPath: log.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: log)
         lock.lock()
         defer { lock.unlock() }
-        guard !cancelled else { finished = true; try? handle.close(); throw CancellationError() }
-        stderr = handle
-        process.standardError = handle
+        guard !cancelled else { finished = true; throw CancellationError() }
         let started = DispatchSemaphore(value: 0)
         var failure: Error?
-        let reaper = Thread { [process] in
+        let reaper = Thread { [process, processGuard] in
+            defer { processGuard.end() }
             do { try process.run() } catch { failure = error; started.signal(); return }
             started.signal()
             process.waitUntilExit()
@@ -1315,7 +1311,7 @@ private final class EngineProcessJob: @unchecked Sendable {
         reaper.name = "LAD CAD worker"
         reaper.start()
         started.wait()
-        if let failure { finished = true; try? handle.close(); throw failure }
+        if let failure { finished = true; throw failure }
         launched = true
     }
 
@@ -1328,7 +1324,7 @@ private final class EngineProcessJob: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { [self] in
             while lock.withLock({ launched && process.isRunning }) { Thread.sleep(forTimeInterval: 0.03) }
             lock.withLock { finished = true }
-            try? workerInput.close(); try? stderr?.close()
+            try? workerInput.close()
         }
     }
 
@@ -1361,7 +1357,7 @@ private final class EngineProcessJob: @unchecked Sendable {
     func run() async throws -> Int32 {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                defer { try? workerInput.close(); try? stderr?.close() }
+                defer { try? workerInput.close() }
                 do {
                     if !lock.withLock({ launched }) { try start() }
                     let deadline = Date().addingTimeInterval(600)

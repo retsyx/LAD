@@ -15,8 +15,8 @@ import Foundation
 /// abandoned request has not finished after a short grace period, the worker
 /// is stopped so a long stale request cannot delay the next one. A request
 /// over the engine's time or memory limit fails and stops the worker too; the
-/// next request starts another. The process exits when idle, when its engine is
-/// released, and when LAD exits, because it reads its requests from LAD's pipe.
+/// next request starts another. The process ends when idle, when its engine is
+/// released, and with LAD.
 actor CADNativeWorker {
     struct Reply: Decodable, Sendable {
         var id: Int?
@@ -230,15 +230,12 @@ private final class CADNativeServer: @unchecked Sendable {
         let requests = Pipe(), replies = Pipe()
         input = requests.fileHandleForWriting
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
-        process.executableURL = command.executable
-        process.arguments = command.arguments
+        let processGuard = EngineProcessGuard(process, executable: command.executable, arguments: command.arguments,
+                                              log: scratch.folder.appendingPathComponent("stderr.log"))
         process.currentDirectoryURL = scratch.folder
         process.environment = environment
         process.standardInput = requests
         process.standardOutput = replies
-        let log = scratch.folder.appendingPathComponent("stderr.log")
-        FileManager.default.createFile(atPath: log.path, contents: nil)
-        process.standardError = try FileHandle(forWritingTo: log)
         replies.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard let self, !data.isEmpty else {
@@ -248,7 +245,11 @@ private final class CADNativeServer: @unchecked Sendable {
             }
             self.receive(data)
         }
-        process.terminationHandler = { [weak self] _ in self?.markStopped() }
+        // The scratch folder stays until the process has exited.
+        process.terminationHandler = { [weak self, scratch] _ in
+            withExtendedLifetime(scratch) { processGuard.end() }
+            self?.markStopped()
+        }
         try process.run()
     }
 
@@ -284,15 +285,10 @@ private final class CADNativeServer: @unchecked Sendable {
         }
     }
 
+    /// SIGKILL at once, as for a build: the worker has nothing to finish.
     func terminate() {
         try? input.close()
-        let pid = process.isRunning ? process.processIdentifier : 0
-        if pid > 0 {
-            process.terminate()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [process] in
-                if process.isRunning { Darwin.kill(pid, SIGKILL) }
-            }
-        }
+        if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         markStopped()
     }
 

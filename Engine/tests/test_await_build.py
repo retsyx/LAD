@@ -53,21 +53,6 @@ class AwaitBuildTests(unittest.TestCase):
         self.assertIn("options are invalid", json.loads((self.folder / "error.json").read_text())["message"])
         self.assertFalse((self.folder / "result.json").exists())
 
-    def test_waiting_worker_exits_once_its_parent_has(self):
-        launcher = subprocess.run(["/bin/sh", "-c", f'"{sys.executable}" "{WORKER}" --await-build "{self.start}" '
-                                   f'--output "{self.folder}" >/dev/null 2>&1 & echo $!'],
-                                  capture_output=True, text=True, check=True)
-        pid = int(launcher.stdout.strip())
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.2)
-        os.kill(pid, 9)
-        self.fail("A waiting worker must not outlive LAD.")
-
 
 if __name__ == "__main__":
     unittest.main()

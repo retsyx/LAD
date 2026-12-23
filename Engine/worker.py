@@ -9855,18 +9855,8 @@ def await_build(start):
     The app starts a sandboxed worker before its next build is requested, so
     Python, CadQuery and NumPy are already imported when it is. The app stages
     the request in the output directory and writes the options to this private
-    FIFO. The worker runs exactly one program and exits once LAD does.
+    FIFO. The worker runs exactly one program.
     """
-    import threading
-    parent = os.getppid()
-
-    def watch():
-        # An orphan is reparented to launchd, possibly before this started.
-        while os.getppid() == parent != 1:
-            time.sleep(1)
-        os._exit(1)
-
-    threading.Thread(target=watch, daemon=True).start()
     import cadquery  # noqa: F401 -- the import this worker loads ahead of its build
     import numpy  # noqa: F401
     with open(start, "rb") as stream:
