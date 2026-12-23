@@ -605,7 +605,7 @@ final class ProjectWindowCoordinator: ObservableObject {
     /// while LAD was in the background.
     func checkForNewerFiles() {
         guard !isQuitting else { return }
-        for state in uniqueStates() { state.checkForNewerFile() }
+        for state in uniqueStates() { state.checkForNewerFile(); state.checkForConflictVersions() }
     }
 
     func retryFailedSaves(automatically: Bool = false) {

@@ -119,6 +119,7 @@ struct WorkspaceView: View {
         .background(ProjectActivityWindowAnchor {
             viewportReference.window = $0
             state.presentSaveConflict(in: $0)
+            state.presentConflictVersion(in: $0)
         })
         .focusedSceneValue(\.conversationSearch, conversationSearch)
         .focusedSceneObject(sectionControl)
@@ -142,6 +143,9 @@ struct WorkspaceView: View {
         }
         .onChange(of: state.unpresentedSaveConflict) { _, conflict in
             if conflict != nil { state.presentSaveConflict(in: viewportReference.window) }
+        }
+        .onChange(of: state.unpresentedConflictVersion) { _, version in
+            if version != nil { state.presentConflictVersion(in: viewportReference.window) }
         }
         .sheet(item: $previewImageAttachment) { attachment in PromptImagePreview(attachment: attachment) }
     }

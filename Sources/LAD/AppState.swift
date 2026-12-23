@@ -425,7 +425,7 @@ final class AppState {
     private var unverifiedReplays: Set<String> = []
     private var projectID = UUID()
     private var autosavedProjectURL: URL? {
-        didSet { if autosavedProjectURL != oldValue { movedProjectURL = nil; monitorProjectFile() } }
+        didSet { if autosavedProjectURL != oldValue { movedProjectURL = nil; monitorProjectFile(); checkForConflictVersions() } }
     }
     private var projectFileOrigin: ProjectFileOrigin?
     /// The design as last loaded from its file or saved to it. Only what
@@ -1053,6 +1053,7 @@ final class AppState {
         saveConflict = nil
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        conflictVersionPromptTask?.cancel(); conflictVersionPromptTask = nil
         stopCheckingProjectFile()
         savedSequence = autosaveSequence
         savedProject = nil; fileNameIsNew = false; givenProjectName = nil; holdsDerivedSaves = false; needsStoredRevision = false
@@ -4221,6 +4222,7 @@ final class AppState {
         guard active, let url = autosavedProjectURL else { return }
         rememberAutosavedProject(url)
         checkForNewerFile()
+        checkForConflictVersions()
     }
 
     private func restore(_ project: LADProject, from source: URL?) {
@@ -4233,6 +4235,7 @@ final class AppState {
         saveConflict = nil
         presentedSaveConflict = nil
         saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        conflictVersionPromptTask?.cancel(); conflictVersionPromptTask = nil
         stopCheckingProjectFile()
         holdsDerivedSaves = false; needsStoredRevision = false
         projectFileOrigin = project.fileOrigin
@@ -4578,7 +4581,9 @@ final class AppState {
 
     private func monitorProjectFile() {
         projectFileMonitor = autosavedProjectURL.map { url in
-            ProjectFileMonitor(url: url) { [weak self] location in
+            ProjectFileMonitor(url: url, onConflictVersions: { [weak self] in
+                Task { @MainActor in self?.checkForConflictVersions() }
+            }) { [weak self] location in
                 Task { @MainActor in
                     guard let self, self.autosavedProjectURL == url else { return }
                     if location != url { self.movedProjectURL = location }
@@ -4934,6 +4939,77 @@ final class AppState {
             revision.preview = preview
             return revision
         }
+    }
+
+    // MARK: - Conflict versions
+
+    /// Versions of the design iCloud set aside, except those already answered.
+    private var conflictVersions: [ProjectConflictVersion] = []
+    private var conflictVersionPromptTask: Task<Void, Never>?
+    @ObservationIgnored private var conflictVersionCheck: Task<Void, Never>?
+    /// LAD asks about a version once. One that was put off, or could not be
+    /// kept, is still in iCloud when LAD starts again.
+    private static var answeredConflictVersions: Set<ProjectConflictVersion.ID> = []
+
+    /// A version to ask the user about now. A changed file is settled first.
+    /// Without a version, the window observes nothing else here.
+    var unpresentedConflictVersion: ProjectConflictVersion? {
+        guard let version = conflictVersions.first, conflictVersionPromptTask == nil, saveConflictPromptTask == nil,
+              unpresentedSaveConflict == nil, projectReady, !isBusyForNewerFile, !isQuitting else { return nil }
+        return version
+    }
+
+    func checkForConflictVersions() {
+        conflictVersionCheck?.cancel(); conflictVersionCheck = nil
+        guard let url = autosavedProjectURL else {
+            if !conflictVersions.isEmpty { conflictVersions = [] }
+            return
+        }
+        conflictVersionCheck = Task { [weak self, autosaveStore] in
+            let found = await autosaveStore.unresolvedConflictVersions(of: url)
+            guard let self, !Task.isCancelled else { return }
+            let versions = found.filter { !Self.answeredConflictVersions.contains($0.id) }
+            if conflictVersions != versions { conflictVersions = versions }
+        }
+    }
+
+    func presentConflictVersion(in window: NSWindow?,
+        choose: @escaping @MainActor (ProjectConflictVersion, String, NSWindow) async -> ProjectConflictVersionPrompt.Choice
+            = { await ProjectConflictVersionPrompt.choose($0, ofProjectNamed: $1, in: $2) }) {
+        guard let window, let version = unpresentedConflictVersion, let url = autosavedProjectURL else { return }
+        let session = projectSessionID
+        conflictVersionPromptTask = Task { [weak self] in
+            let choice = await choose(version, url.deletingPathExtension().lastPathComponent, window)
+            guard let self, projectSessionID == session else { return }
+            await settleConflictVersion(version, choice)
+            if projectSessionID == session { conflictVersionPromptTask = nil }
+        }
+    }
+
+    private func settleConflictVersion(_ version: ProjectConflictVersion, _ choice: ProjectConflictVersionPrompt.Choice) async {
+        guard let url = autosavedProjectURL else { return }
+        let session = projectSessionID
+        Self.answeredConflictVersions.insert(version.id)
+        // It may have to be downloaded first.
+        let saving = "Saving the other version…"
+        do {
+            switch choice {
+            case .cancel: Self.answeredConflictVersions.formUnion(conflictVersions.map(\.id))
+            case .discard: try await autosaveStore.discardConflictVersion(version, of: url)
+            case .keepBoth:
+                notice = saving
+                let copy = try await autosaveStore.keepConflictVersion(version, of: url)
+                onRecentProjectChanged?(ProjectFileOrigin.canonicalURL(copy), nil)
+                guard projectSessionID == session else { return }
+                if let autosavedProjectURL { noteRecentProject(at: autosavedProjectURL) }
+                notice = "The other version was saved as “\(copy.deletingPathExtension().lastPathComponent)”"
+            }
+        } catch {
+            guard projectSessionID == session else { return }
+            if notice == saving { notice = nil }
+            self.error = "The other version could not be \(choice == .discard ? "discarded" : "saved as a copy"). LAD asks about it again the next time it starts.\n\n\(error.localizedDescription)"
+        }
+        conflictVersions.removeAll { Self.answeredConflictVersions.contains($0.id) }
     }
 
     /// Quitting saves every design, then asks about those it could not save.

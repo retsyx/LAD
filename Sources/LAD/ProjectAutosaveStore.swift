@@ -13,6 +13,7 @@ actor ProjectAutosaveStore {
     private nonisolated let rootDirectory: URL?
     private nonisolated let defaultDirectoryProvider: @Sendable () -> URL
     private var saved: [UUID: SavedFile] = [:]
+    private nonisolated let conflictVersions: ProjectConflictVersions
     private nonisolated let observations = OSAllocatedUnfairLock(initialState: Observations())
 
     /// The files as this writer last wrote or checked them, for a quick look
@@ -48,9 +49,11 @@ actor ProjectAutosaveStore {
     }
 
     init(rootDirectory: URL? = nil,
-         defaultDirectoryProvider: @escaping @Sendable () -> URL = { ProjectSaveLocation.directory() }) {
+         defaultDirectoryProvider: @escaping @Sendable () -> URL = { ProjectSaveLocation.directory() },
+         conflictVersions: ProjectConflictVersions = .iCloud) {
         self.rootDirectory = rootDirectory?.standardizedFileURL
         self.defaultDirectoryProvider = defaultDirectoryProvider
+        self.conflictVersions = conflictVersions
     }
 
     func write(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL? = nil,
@@ -426,6 +429,30 @@ actor ProjectAutosaveStore {
         copy.projectName = Self.projectName(ofFileAt: destination!)
         copy.fileOrigin = nil
         return (destination!, try writeCopy(copy, to: destination!, preserving: url))
+    }
+
+    // Conflict versions are looked up, downloaded and settled beside the
+    // writer, which goes on saving the open design meanwhile.
+
+    nonisolated func unresolvedConflictVersions(of url: URL) async -> [ProjectConflictVersion] {
+        await Task.detached { [conflictVersions] in conflictVersions.unresolved(url) }.value
+    }
+
+    /// Saves a version iCloud set aside beside the open design, as a design of
+    /// its own. Only then may iCloud delete it.
+    nonisolated func keepConflictVersion(_ version: ProjectConflictVersion, of url: URL) async throws -> URL {
+        let project = try await Task.detached(priority: .userInitiated) {
+            defer { ProjectStore.releaseCache(for: version.url) }
+            return try Self.readProject(from: version.url)
+        }.value
+        let copy = try await saveCopy(project, identity: UUID(), beside: url)
+        // One that stays is offered again another time.
+        try? await discardConflictVersion(version, of: url)
+        return copy.url
+    }
+
+    nonisolated func discardConflictVersion(_ version: ProjectConflictVersion, of url: URL) async throws {
+        try await Task.detached { [conflictVersions] in try conflictVersions.resolve(version, url) }.value
     }
 
     /// Explicit Save As uses the same writer so it cannot race an autosave to
