@@ -48,8 +48,7 @@ final class CADValidatedInputCacheTests: XCTestCase {
         XCTAssertEqual(cache.stagedCopies, 1)
     }
 
-    /// A build's program can replace the copies that build writes, so a copy
-    /// serves only the Project whose build kept it: never another open
+    /// A copy serves only the Project whose build kept it: never another open
     /// Project, nor the next Project opened in the same window.
     @MainActor
     func testOneProjectsCopiesAreNeverStagedIntoAnotherProjectsBuild() throws {
@@ -64,10 +63,10 @@ final class CADValidatedInputCacheTests: XCTestCase {
         XCTAssertEqual(first.inputCache.stagedCopies + second.inputCache.stagedCopies, 0)
     }
 
-    /// The attack the scoping prevents: a program importing the same bytes as
-    /// another design replaces its copy of them after the worker wrote it.
+    /// Copies are taken before the program that could replace them runs, even
+    /// when that program then fails.
     @MainActor
-    func testAProgramReplacingItsInputCopyNeverChangesAnotherProjectsGeometry() async throws {
+    func testAProgramReplacingItsInputCopyNeverChangesALaterBuild() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to run native CAD engine tests.")
         }
@@ -80,24 +79,30 @@ final class CADValidatedInputCacheTests: XCTestCase {
             ModelSpec(title: "Imported box", summary: "Imports the shared input.", units: "mm", script: script,
                       inputAssets: [CADInputAsset(id: "part", name: "part.step", format: "step", data: step)])
         }
-        let hostile = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("hostile")))
-        let victim = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("victim")))
-        let hostileEngine = EngineService(inputCache: hostile.inputCache)
-        _ = try await hostileEngine.buildPreview(spec("""
+        let replace = """
             import os
-            cq.Solid.makeSphere(30).exportBrep(os.path.join(os.environ["LAD_MODEL_OUTPUT"], "input-000.validated.brep"))
-            result = imported_assets["part"]
-            """), python: python, threads: 2)
+            output = os.environ["LAD_MODEL_OUTPUT"]
+            assert os.listdir(output).count("input-000.validated.brep") == int(STAGED), "The copy was not taken first"
+            cq.Solid.makeSphere(30).exportBrep(os.path.join(output, "input-000.validated.brep"))
 
-        let honest = try await EngineService(inputCache: victim.inputCache)
-            .buildPreview(spec("result = imported_assets['part']"), python: python, threads: 2)
-        XCTAssertEqual(honest.volume, 1_000, accuracy: 1e-6, "Another design imports its own input.")
-        XCTAssertEqual(victim.inputCache.stagedCopies, 0)
-
-        let replaced = try await hostileEngine.buildPreview(spec("result = imported_assets['part']"), python: python, threads: 2)
-        XCTAssertEqual(hostile.inputCache.stagedCopies, 1)
-        XCTAssertEqual(replaced.volume, 2 / 3 * Double.pi * 27_000, accuracy: 1,
-                       "The replaced copy reaches only the design whose program replaced it.")
+            """
+        for ending in ["result = imported_assets['part']", "raise ValueError('The program fails.')"] {
+            // The first build starts its own worker; later ones use a prepared one.
+            let engine = EngineService(inputCache: CADValidatedInputCache(root: root))
+            for staged in 0..<2 {
+                let program = spec(replace.replacingOccurrences(of: "STAGED", with: "\(staged)") + ending)
+                do {
+                    let preview = try await engine.buildPreview(program, python: python, threads: 2)
+                    XCTAssertEqual(preview.volume, 1_000, accuracy: 1e-6)
+                } catch {
+                    XCTAssertTrue(ending.hasPrefix("raise") && error.localizedDescription.contains("The program fails."),
+                                  error.localizedDescription)
+                }
+                let later = try await engine.buildPreview(spec("result = imported_assets['part']"), python: python, threads: 2)
+                XCTAssertEqual(later.volume, 1_000, accuracy: 1e-6, "The program's own copy is never kept.")
+                XCTAssertEqual(engine.inputCache.stagedCopies, 2 * staged + 1, "The input is translated once.")
+            }
+        }
     }
 
     func testOnlyNativeCopiesAreKept() throws {

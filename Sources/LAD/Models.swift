@@ -124,6 +124,8 @@ struct PreviewMesh: Codable, Sendable {
     /// Solid index per edge segment.
     var edgeSolids: [Int]? = nil
     var parts: [PartNode]? = nil
+    /// Session-only: `parts` are the saved Project's rather than its program's.
+    var hasSavedParts = false
     /// Private session artifact used to export STEP without replaying a program.
     /// Never stored in a project archive.
     var brepPath: String? = nil

@@ -357,10 +357,13 @@ copy of every input it imported (`source` for `sourceAsset`, `input-000` and so
 on). The app keeps these for the session, keyed by the input's exact bytes,
 format and runtime, and stages a copy beside the unchanged original
 (`validatedBREP` per input, `sourceValidatedBREP`) so later builds do not
-translate that input again. The program can replace the copies its build
-wrote, so each open design keeps its own: one design's copies never reach
-another design's builds. A validating build ignores staged copies. An
-unreadable copy falls back to the original. Copies are never saved.
+translate that input again. The program could write anything in their place, and
+the app's geometry cache shares what later builds make of them between designs,
+so the app takes the copies before the program runs. It stages a FIFO, `inputs`,
+when it awaits any; the worker opens it once every copy is written, then waits
+until the app has moved them away and removed it. A validating build ignores
+staged copies. An unreadable copy falls back to the original. Copies are never
+saved.
 
 ## Agent tool interface
 

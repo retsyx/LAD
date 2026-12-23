@@ -4,10 +4,10 @@ import Foundation
 /// Session copies of one Project's validated geometry inputs that a build
 /// worker already imported, keyed by the input's exact bytes, its format and
 /// the CAD runtime. A later build stages the copy beside the unchanged
-/// original, so the worker does not translate that input again. The program a
-/// build runs can replace the copies that build writes, so a cache serves only
-/// the Project whose builds filled it. Copies are temporary, never saved, and
-/// their leased scratch directory is removed once the cache is released.
+/// original, so the worker does not translate that input again. Copies are
+/// taken before a build runs its program, and kept where no program can write.
+/// They are temporary, never saved, and their leased scratch directory is
+/// removed once the cache is released.
 final class CADValidatedInputCache: @unchecked Sendable {
     struct Key: Hashable, Sendable {
         var digest: String
@@ -65,7 +65,8 @@ final class CADValidatedInputCache: @unchecked Sendable {
         return true
     }
 
-    /// Keep the copy a worker wrote for a newly imported input in `folder`.
+    /// Keep the copy a worker wrote for a newly imported input in `folder`,
+    /// where no program may have run yet.
     func store(_ key: Key, from produced: URL, in folder: URL) {
         guard let file = try? EngineArtifact.boundaries(produced, in: folder, headerBytes: Self.marker.count),
               file.header == Self.marker, file.size <= maximumBytes else { return }

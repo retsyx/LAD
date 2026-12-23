@@ -949,6 +949,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
             raise
         except Exception as error:
             raise ModelError(f"Could not read the imported STEP geometry: {error}") from error
+    validated_inputs.hand_over()
     try:
         compiled = compile(script, "<LAD model>", "exec")
         exec(compiled, namespace, namespace)
@@ -1036,10 +1037,10 @@ class ValidatedInputs:
     Translating an unchanged STEP or mesh input again in every build of a task
     repeats the same work. The app stages a native copy of each input that an
     earlier build of this worker and runtime imported, beside its unchanged
-    original bytes, and keeps each new copy written here.
-    Copies are written before the program runs, so they hold the shapes a
-    program receives rather than anything it changes afterwards. A copy that
-    cannot be read falls back to importing the original.
+    original bytes, and takes each new copy written here.
+    Copies are written and taken before the program runs, so they hold the
+    shapes a program receives rather than anything it makes of them. A copy
+    that cannot be read falls back to importing the original.
     """
 
     def __init__(self, staged=None, directory=None):
@@ -1061,6 +1062,23 @@ class ValidatedInputs:
                 # A copy only saves later work; never fail this build for it.
                 path.unlink(missing_ok=True)
         return shape
+
+    def hand_over(self):
+        """Wait until the app has taken the new copies, where it awaits any.
+
+        The app stages the FIFO `inputs` when it does. Opening it tells the
+        app that every copy is written; the app moves them out of the
+        program's reach, then removes the FIFO.
+        """
+        fifo = None if self.directory is None else self.directory / "inputs"
+        if fifo is None or not fifo.is_fifo():
+            return
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            while fifo.exists():
+                time.sleep(0.001)
+        finally:
+            os.close(reader)
 
 
 def read_validated_copy(path, cq):

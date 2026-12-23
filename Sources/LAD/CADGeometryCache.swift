@@ -32,12 +32,14 @@ final class CADGeometryCache: @unchecked Sendable {
     }
 
     /// Changes whenever the entry layout or the app's reading of it changes.
-    private static let formatVersion = 2
+    /// Before version 3, a design's program could change the imported inputs
+    /// that other entries were built from.
+    private static let formatVersion = 3
     private static let resultName = "result.json"
     private static let brepName = "model.brep"
     /// The fingerprint of the engine that displayed the entry; an entry
-    /// without it has an earlier layout.
-    private static let engineName = "engine"
+    /// without it has an earlier version.
+    private static let engineName = "engine-\(formatVersion)"
     private static let entryFiles = [resultName, PreviewMeshBuffers.fileName, brepName]
     private static let stagingPrefix = ".incoming-"
 
@@ -115,11 +117,13 @@ final class CADGeometryCache: @unchecked Sendable {
 
     /// Keep a newly built and validated version's geometry, replacing any
     /// entry for the same build, so an explicit rebuild refreshes it. Writing
-    /// happens in the background; the returned task finishes with it.
+    /// happens in the background; the returned task finishes with it. Every
+    /// design with the same program loads it, so nothing of the storing
+    /// Project beyond that program may enter.
     @discardableResult
     func store(_ preview: PreviewMesh, for spec: ModelSpec, print: Bool = false, python: String) -> Task<Void, Never> {
         Task.detached(priority: .utility) { [self] in
-            guard preview.validatedHash != nil, preview.pendingValidationHash == nil,
+            guard preview.validatedHash != nil, preview.pendingValidationHash == nil, !preview.hasSavedParts,
                   let artifacts = preview.buildArtifacts, let source = preview.brepPath,
                   source == artifacts.folder.appendingPathComponent(Self.brepName).path else { return }
             let key = Self.key(for: spec, print: print, python: python)

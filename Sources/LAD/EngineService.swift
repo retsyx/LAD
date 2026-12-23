@@ -121,6 +121,10 @@ enum EngineFailureDiagnostic {
 
 /// One build's inputs staged without a validated copy, whose new copies it keeps.
 private final class ValidatedInputCopies: @unchecked Sendable {
+    /// The worker opens this FIFO once it has written its copies, and runs the
+    /// design's program only after it is removed.
+    private static let handOver = "inputs"
+
     private let lock = NSLock()
     private let cache: CADValidatedInputCache
     private let runtime: String
@@ -140,10 +144,33 @@ private final class ValidatedInputCopies: @unchecked Sendable {
         return nil
     }
 
-    func keep(from folder: URL) {
-        for (key, name) in lock.withLock({ pending }) {
-            let produced = folder.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: produced.path) { cache.store(key, from: produced, in: folder) }
+    /// Have the worker hand over the copies not kept yet.
+    func awaitHandOver(in folder: URL) {
+        lock.withLock {
+            guard !pending.isEmpty, mkfifo(folder.appendingPathComponent(Self.handOver).path, 0o600) != 0 else { return }
+            pending = []
+        }
+    }
+
+    /// Keep the copies of a running build as soon as the worker has written
+    /// them. Its program can put anything in their place, and what is built
+    /// from a copy is kept for other designs, so nothing is taken later.
+    func keep(from folder: URL) async {
+        let pending = lock.withLock { self.pending }
+        guard !pending.isEmpty else { return }
+        let handOver = folder.appendingPathComponent(Self.handOver).path
+        // The worker goes on even when its copies could not be taken.
+        defer { unlink(handOver) }
+        while !Task.isCancelled {
+            // Fails until the worker has the FIFO open.
+            let descriptor = Darwin.open(handOver, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor >= 0 {
+                close(descriptor)
+                for (key, name) in pending { cache.store(key, from: folder.appendingPathComponent(name), in: folder) }
+                return
+            }
+            guard errno == ENXIO || errno == EINTR else { return }
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 }
@@ -332,10 +359,11 @@ final class EngineService {
         let inputs = [spec.sourceSTEP?.count].compactMap { $0 } + (spec.inputAssets ?? []).map(\.data.count)
         let output = try await run(python: python, threads: threads, scriptMode: true, deferSTEP: deferSTEP, validatedHash: validatedHash,
                                    verifyLater: verifyLater, inputCopyBytes: EngineResourceLimits.inputCopyBytes(forInputs: inputs),
-                                   afterExit: { copies.keep(from: $0) }) { folder in
+                                   whileRunning: { await copies.keep(from: $0) }) { folder in
             try Self.stageProgram(spec, print: print, validateInputs: validateInputs, checking: checking, into: folder) { data, format, stem in
                 copies.stage(data, format: format, stem: stem, in: folder)
             }.write(to: folder)
+            copies.awaitHandOver(in: folder)
         }
         return try await readPreview(output, deferSTEP: deferSTEP)
     }
@@ -484,7 +512,11 @@ final class EngineService {
             }
             return (metadata, record, native, step, object["native_preview"] as? Bool == true, reference)
         }.value
-        let preview = values.4 ? try await readPreview(output, deferSTEP: true) : nil
+        var preview = values.4 ? try await readPreview(output, deferSTEP: true) : nil
+        // The process that ran the program also reports which program that
+        // was, so its geometry is never proof of what a program builds.
+        preview?.validatedHash = nil
+        preview?.pendingValidationHash = nil
         try Task.checkCancellation()
         return MeshOutput(metadata: values.0, record: values.1, preview: preview, native: values.2, step: values.3,
                           reference: values.5, artifacts: output.artifacts)
@@ -892,10 +924,11 @@ final class EngineService {
     }
 
     /// A sandboxed program is stopped once it exceeds `resourceLimits`;
-    /// `inputCopyBytes` adds room for the copies of imported inputs it keeps.
+    /// `inputCopyBytes` adds room for the copies of imported inputs it writes.
+    /// `whileRunning` runs beside it, canceled once it ends.
     func run(python: String, threads: Int, scriptMode: Bool, deferSTEP: Bool = false, validatedHash: String? = nil,
                      verifyLater: Bool = false, action: String = "build this design", inputCopyBytes: Int = 0,
-                     afterExit: (@Sendable (URL) -> Void)? = nil,
+                     whileRunning: (@Sendable (URL) async -> Void)? = nil,
                      prepare: @escaping @Sendable (URL) throws -> Void) async throws -> RunResult {
         try Task.checkCancellation()
         cancel()
@@ -957,13 +990,13 @@ final class EngineService {
         }
         job = running
         defer { if job === running { job = nil } }
+        let beside = whileRunning.map { action in Task.detached(priority: .userInitiated) { await action(folder) } }
+        defer { beside?.cancel() }
         let status = try await withTaskCancellationHandler {
             try await running.run()
         } onCancel: {
             running.cancel()
         }
-        // A failed program can still have imported and validated its inputs.
-        if let afterExit { await Task.detached(priority: .userInitiated) { afterExit(folder) }.value }
         if scriptMode, deferSTEP { prepareBuildWorker(python: python) }
         guard token == generation, !Task.isCancelled else { throw CancellationError() }
         job = nil

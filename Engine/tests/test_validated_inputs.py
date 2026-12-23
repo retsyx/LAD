@@ -1,10 +1,14 @@
 """Validated input copies skip repeated imports without changing what programs receive."""
+import errno
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -45,6 +49,36 @@ class ValidatedInputCopyTests(unittest.TestCase):
                                msg="A copy holds the validated input, never the program's changes.")
         self.assertAlmostEqual(copy.Volume(), 24, places=6)
         self.assertAlmostEqual(worker.read_validated_copy(self.copy("source"), cq).Volume(), 2 * math.pi, places=6)
+
+    def test_the_app_takes_every_copy_before_the_program_runs(self):
+        fifo = self.folder / "inputs"
+        os.mkfifo(fifo)
+        taken = {}
+
+        def take():
+            while True:
+                try:
+                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO:
+                        raise
+                    time.sleep(0.001)
+            time.sleep(0.2)
+            for name in ("source", "input-000"):
+                taken[name] = self.copy(name).read_bytes()
+                self.copy(name).unlink()
+            fifo.unlink()
+
+        app = threading.Thread(target=take, daemon=True)
+        app.start()
+        program = (f"import os\nassert sorted(os.listdir({str(self.folder)!r})) == ['input-000.step', 'source.step']\n"
+                   + COMBINED)
+        worker.build_shape(spec(program), 1, self.folder, validated_copies=self.folder)
+        app.join()
+        for name, content in taken.items():
+            self.copy(name).write_bytes(content)
+            self.assertTrue(worker.read_validated_copy(self.copy(name), cq).Solids())
 
     def test_staged_copies_replace_import_and_validation(self):
         original = worker.build_shape(spec(COMBINED), 1, self.folder, validated_copies=self.folder)

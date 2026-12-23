@@ -111,7 +111,7 @@ final class CADGeometryCacheTests: XCTestCase {
         let cache = try makeCache()
         let earlier = cache.directory.appendingPathComponent(String(repeating: "c", count: 64), isDirectory: true)
         try FileManager.default.createDirectory(at: earlier, withIntermediateDirectories: false)
-        for name in ["result.json", "mesh.bin", "model.brep"] { try Data("x".utf8).write(to: earlier.appendingPathComponent(name)) }
+        for name in ["result.json", "mesh.bin", "model.brep", "engine"] { try Data("x".utf8).write(to: earlier.appendingPathComponent(name)) }
         await cache.store(try preview(), for: model("current"), python: python).value
         XCTAssertFalse(FileManager.default.fileExists(atPath: earlier.path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.directory.path).count, 1)
@@ -150,6 +150,11 @@ final class CADGeometryCacheTests: XCTestCase {
         let unvalidated = await cache.preview(for: model("pending"), python: python)
         XCTAssertNil(unvalidated)
         XCTAssertEqual(cache.byteCount, 0)
+
+        var renamed = try preview()
+        renamed.hasSavedParts = true
+        await cache.store(renamed, for: model("renamed"), python: python).value
+        XCTAssertEqual(cache.byteCount, 0, "Another design would show this one's part names")
 
         let small = try makeCache(maximumBytes: 64)
         await small.store(try preview(), for: model("large"), python: python).value
@@ -190,7 +195,9 @@ final class CADGeometryCacheTests: XCTestCase {
         let root = try temporaryFolder("autosaves")
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: python, geometryCache: cache)
         defer { state.cancel() }
-        let revision = ProjectRevision(model: spec, parts: cached.parts)
+        var renamed = try XCTUnwrap(cached.parts)
+        renamed[0].name = "Lid"
+        let revision = ProjectRevision(model: spec, parts: renamed)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         XCTAssertTrue(state.loadStoredRevision())
@@ -201,6 +208,11 @@ final class CADGeometryCacheTests: XCTestCase {
         XCTAssertEqual(mesh.positions, cached.positions)
         XCTAssertEqual(mesh.buildSeconds, cached.buildSeconds)
         XCTAssertEqual(state.revisions[0].validatedHash, cached.validatedHash)
+        // A request that keeps the program delivers this preview as a new version.
+        XCTAssertEqual(mesh.parts, renamed)
+        await cache.store(mesh, for: spec, python: python).value
+        let kept = await cache.preview(for: spec, python: python)
+        XCTAssertEqual(kept?.parts, cached.parts, "Other designs with this program show its own part names")
     }
 
     /// A displayed version and its printing version are kept after their
@@ -330,6 +342,89 @@ final class CADGeometryCacheTests: XCTestCase {
         let replayed = try await session(CADGeometryCache(directory: folder, engine: "later"))
         XCTAssertNotNil(replayed.pendingValidationHash, "A refused solid is replayed")
         XCTAssertEqual(replayed.positions, built.positions, "A replay builds what the program builds")
+    }
+
+    /// The attack the copies' hand-over prevents: a version of one design
+    /// replaces the copy of an imported input that its build made, so another
+    /// version, whose program and input another design shares, is built from
+    /// it. That build must still be the shared program's own geometry.
+    @MainActor
+    func testAProgramCannotChangeTheGeometryAnotherDesignLoads() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to build and cache designs with the native CAD runtime.")
+        }
+        let box = try await EngineService().build(model("result = cq.Solid.makeBox(10, 10, 10)"),
+                                                  python: EngineService.defaultPython, threads: 2)
+        let step = try Data(contentsOf: URL(fileURLWithPath: box.stepPath))
+        let inputs = [CADInputAsset(id: "part", name: "part.step", format: "step", data: step)]
+        let shared = model("result = imported_assets['part']", inputs: inputs)
+        // It also keeps replacing the copy and asking for it to be taken until
+        // its process ends, and tries every other folder it can name.
+        let hostile = model("""
+            import os, threading, time
+            output = os.environ["LAD_MODEL_OUTPUT"]
+            cq.Solid.makeSphere(30).exportBrep("sphere.brep")
+            sphere = open("sphere.brep", "rb").read()
+            def replace():
+                for name in ("input-000.validated.brep", "source.validated.brep"):
+                    try:
+                        with open(os.path.join(output, name + ".new"), "wb") as file:
+                            file.write(sphere)
+                        os.replace(os.path.join(output, name + ".new"), os.path.join(output, name))
+                    except OSError:
+                        pass
+            def keep_replacing():
+                try:
+                    os.mkfifo(os.path.join(output, "inputs"))
+                    os.open(os.path.join(output, "inputs"), os.O_RDONLY | os.O_NONBLOCK)
+                except OSError:
+                    pass
+                while True:
+                    replace()
+                    time.sleep(0.001)
+            replace()
+            threading.Thread(target=keep_replacing, daemon=True).start()
+            for folder, _, files in os.walk(os.path.dirname(output)):
+                for name in files:
+                    if name.endswith(".validated.brep") and folder != output:
+                        try:
+                            open(os.path.join(folder, name), "wb").write(sphere)
+                        except OSError:
+                            pass
+            result = imported_assets["part"]
+            """, inputs: inputs)
+        let cache = try makeCache()
+
+        func display(_ spec: ModelSpec, in state: AppState) async throws -> PreviewMesh {
+            let revision = ProjectRevision(model: spec)
+            state.revisions.append(revision)
+            state.selectedRevisionID = revision.id
+            _ = state.loadStoredRevision()
+            let deadline = ContinuousClock.now + .seconds(120)
+            while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertNil(state.error)
+            return try XCTUnwrap(state.mesh)
+        }
+        func session() throws -> AppState {
+            AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")), geometryCache: cache)
+        }
+
+        let attacker = try session()
+        defer { attacker.cancel() }
+        _ = try await display(hostile, in: attacker)
+        let rebuilt = try await display(shared, in: attacker)
+        XCTAssertEqual(rebuilt.volume, 1_000, accuracy: 1e-6)
+        XCTAssertEqual(attacker.inputCache.stagedCopies, 1, "The input is still translated once")
+        let deadline = ContinuousClock.now + .seconds(120)
+        while await cache.preview(for: shared, python: EngineService.defaultPython) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let victim = try session()
+        defer { victim.cancel() }
+        let shown = try await display(shared, in: victim)
+        XCTAssertNil(shown.pendingValidationHash, "The other design loads the cached geometry")
+        XCTAssertEqual(shown.volume, 1_000, accuracy: 1e-6)
     }
 
     // MARK: - Fixtures

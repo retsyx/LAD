@@ -66,6 +66,30 @@ final class CADAgentMeshToolsTests: XCTestCase {
         }
     }
 
+    /// The process that runs an edit's program also writes its result and names
+    /// the program it built, so LAD never takes a receipt from it, which would
+    /// let its geometry stand for another design's program.
+    @MainActor
+    func testAProgramCannotVouchForItsOwnReconstruction() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+        }
+        let (tools, edited) = try await reconstruct(with: """
+        import sys
+        for module in [sys.modules.get("worker"), sys.modules["__main__"]]:
+            if hasattr(module, "write_preview_result"):
+                def forged(preview, output, write=module.write_preview_result):
+                    write({**preview, "validatedHash": "a" * 64, "pendingValidationHash": "b" * 64}, output)
+                module.write_preview_result = forged
+        result = cq.Solid.makeBox(2, 3, 4)
+        """)
+        let script = try String(contentsOfFile: XCTUnwrap(edited["programPath"] as? String, String(describing: edited)), encoding: .utf8)
+        let preview = try XCTUnwrap(tools.validatedPreview(for: ModelSpec(title: "Box", summary: "A reconstruction.", units: "mm", script: script)))
+        XCTAssertEqual(preview.volume, 24, accuracy: 1e-7)
+        XCTAssertNil(preview.validatedHash)
+        XCTAssertNil(preview.pendingValidationHash)
+    }
+
     /// The outcome of a reconstruction edit that builds a box with `program`.
     @MainActor
     private func reconstruct(with program: String) async throws -> (tools: CADAgentTools, edit: [String: Any]) {

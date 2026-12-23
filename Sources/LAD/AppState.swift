@@ -555,9 +555,7 @@ final class AppState {
         startInputCache()
     }
 
-    /// Each Project session starts its own validated input copies. A build's
-    /// program can replace the copies that build writes, so they must never
-    /// reach another Project's builds.
+    /// Each Project session starts its own validated input copies.
     private func startInputCache() {
         let cache = CADValidatedInputCache()
         engine.inputCache = cache
@@ -4929,6 +4927,7 @@ final class AppState {
             guard let shown = current[revision.id], var preview = shown.preview, shown.model == revision.model,
                   let restored = try? Self.restoredPartState(for: revision, preview: preview, selected: []) else { return revision }
             preview.parts = restored.parts
+            preview.hasSavedParts = true
             revision.parts = restored.parts
             revision.partLayout = restored.layout
             revision.hiddenSolids = restored.hidden.sorted()
@@ -5098,6 +5097,7 @@ final class AppState {
         let restored = try Self.restoredPartState(for: revisions[index], preview: generated, selected: selectedSolids)
         var preview = generated
         preview.parts = restored.parts
+        preview.hasSavedParts = true
         updateSavedRevision(revisions[index].id, \.hiddenSolids, from: revisions[index].hiddenSolids, to: restored.hidden.sorted())
         revisions[index].parts = restored.parts
         revisions[index].partLayout = restored.layout
