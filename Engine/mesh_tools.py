@@ -14,12 +14,11 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import stat
-import struct
 import time
 import uuid
 
+from mesh_files import read_stl
 from mesh_reference import canonical, canonical_digest, geometry_digest
 
 VERSION = "iterative-mesh-1"
@@ -72,26 +71,17 @@ def envelope(context,payload,status="ok",diagnostics=(),dependencies=()):
 def _mesh(path,data):
     import numpy as np
     if path.suffix.lower()==".json":
-        data=json.loads(data.decode("utf-8"))
+        try:data=json.loads(data.decode("utf-8"))
+        except json.JSONDecodeError as error:raise ValueError(f"The mesh JSON cannot be read at line {error.lineno}, column {error.colno}") from None
+        except UnicodeDecodeError as error:raise ValueError(f"The mesh JSON is not UTF-8 text at byte {error.start}") from None
         if not isinstance(data,dict) or set(data)!={"vertices","triangles"}:
             raise ValueError("Mesh JSON requires vertices and zero-based triangles")
-        vertices=np.asarray(data["vertices"],dtype=float)
-        raw=np.asarray(data["triangles"])
+        try:vertices,raw=np.asarray(data["vertices"],dtype=float),np.asarray(data["triangles"])
+        except (TypeError,ValueError):raise ValueError("Mesh JSON requires three numbers for each vertex and three indices for each triangle") from None
         if raw.dtype.kind not in "iu":raise ValueError("Triangle indices must be integers")
         triangles=raw.astype(np.int64)
     elif path.suffix.lower()==".stl":
-        count=struct.unpack_from("<I",data,80)[0] if len(data)>=84 else 0
-        if count and 84+50*count==len(data):
-            if count>MAX_SOURCE_TRIANGLES:raise ValueError("Source triangle budget exceeded")
-            facets=np.frombuffer(data,dtype=np.dtype([("normal","<f4",3),("corners","<f4",(3,3)),("attribute","<u2")]),
-                                 count=count,offset=84)
-            vertices=facets["corners"].reshape(-1,3).astype(float)
-        else:
-            text=data.decode("utf-8")
-            values=re.findall(r"(?im)^\s*vertex\s+(\S+)\s+(\S+)\s+(\S+)\s*$",text)
-            if len(values)>3*MAX_SOURCE_TRIANGLES or len(values)%3:
-                raise ValueError("Invalid or over-budget STL triangles")
-            vertices=np.asarray(values,dtype=float)
+        vertices=read_stl(data,maximum=MAX_SOURCE_TRIANGLES).reshape(-1,3)
         triangles=np.arange(len(vertices),dtype=np.int64).reshape(-1,3)
     else:raise ValueError("Open an STL or indexed triangle JSON reference")
     if vertices.ndim!=2 or vertices.shape[1]!=3 or not 0<len(vertices)<=3*MAX_SOURCE_TRIANGLES or not np.isfinite(vertices).all():

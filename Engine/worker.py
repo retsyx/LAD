@@ -8852,66 +8852,14 @@ def _read_brep_file(path, cq, label):
 
 
 def read_mesh(path, format):
-    """Read triangle/polygon geometry without viewer or extra mesh packages."""
-    import struct
-    if format == "stl":
-        data = path.read_bytes()
-        count = struct.unpack_from("<I", data, 80)[0] if len(data) >= 84 else 0
-        if count and 84 + count * 50 == len(data):
-            triangles = [[list(values[index:index + 3]) for index in (3, 6, 9)]
-                         for values in (struct.unpack_from("<12fH", data, 84 + index * 50) for index in range(count))]
-        else:
-            try:
-                text = data.decode("utf-8")
-                vertices = []
-                for match in re.finditer(r"(?im)^\s*vertex\s+(\S+)\s+(\S+)\s+(\S+)\s*$", text):
-                    vertices.append([float(value) for value in match.groups()])
-            except (UnicodeError, ValueError) as error:
-                raise ModelError("The imported STL is not a valid binary or ASCII triangle mesh.") from error
-            if len(vertices) % 3:
-                raise ModelError("The imported STL contains incomplete triangles.")
-            triangles = [vertices[index:index + 3] for index in range(0, len(vertices), 3)]
-    else:
-        vertices, triangles = [], []
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                fields = line.split("#", 1)[0].split()
-                if not fields:
-                    continue
-                if fields[0] == "v":
-                    if len(fields) not in {4, 5}:
-                        raise ModelError("OBJ vertices require three Cartesian coordinates.")
-                    point = [float(value) for value in fields[1:4]]
-                    if len(fields) == 5:
-                        weight = float(fields[4])
-                        if not weight:
-                            raise ModelError("OBJ vertices cannot have a zero homogeneous weight.")
-                        point = [value / weight for value in point]
-                    vertices.append(point)
-                    if len(vertices) > 1_000_000:
-                        raise ModelError("The imported mesh contains too many vertices.")
-                elif fields[0] == "f":
-                    if len(fields) < 4:
-                        raise ModelError("OBJ faces require at least three vertices.")
-                    indices = [int(field.split("/", 1)[0]) for field in fields[1:]]
-                    indices = [index - 1 if index > 0 else len(vertices) + index if index < 0 else -1 for index in indices]
-                    if any(index < 0 or index >= len(vertices) for index in indices):
-                        raise ModelError("The imported OBJ contains an invalid vertex index.")
-                    points = [vertices[index] for index in indices]
-                    # OBJ allows non-triangular planar faces. Construct these as
-                    # native polygons rather than a fan that could cross a
-                    # concave boundary. STEP keeps their original faceted form.
-                    triangles.append(points)
-        except (UnicodeError, ValueError) as error:
-            if isinstance(error, ModelError):
-                raise
-            raise ModelError("The imported OBJ is not a valid polygon mesh.") from error
-    if not triangles:
-        raise ModelError("Import a nonempty closed mesh.")
-    for triangle in triangles:
-        if any(len(point) != 3 or any(not math.isfinite(value) or abs(value) > LIMIT * 10 for value in point) for point in triangle):
-            raise ModelError("The imported mesh has invalid or out-of-range coordinates.")
-    return triangles
+    """An STL's or OBJ's polygons, each a list of its corners."""
+    from mesh_files import MeshFileError, read_obj, read_stl
+    try:
+        if format == "stl":
+            return read_stl(path.read_bytes(), LIMIT * 10).tolist()
+        return read_obj(path.read_bytes(), LIMIT * 10)
+    except MeshFileError as error:
+        raise ModelError(str(error)) from None
 
 
 def _has_width(polygon, tolerance):
