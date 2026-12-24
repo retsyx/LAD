@@ -483,90 +483,25 @@ def _native_euler(shape):
 
 
 def _protected_checks(source,shape,context,deadline=None):
-    """Observed high-dihedral chains are a separate mandatory feature baseline."""
-    import cadquery as cq
-    from OCP.TopExp import TopExp
-    from OCP.TopAbs import TopAbs_EDGE,TopAbs_FACE
-    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
-    from OCP.TopoDS import TopoDS
-    from OCP.BRep import BRep_Tool
-    policy=_settings(context);angle=math.radians(float(policy.get("sharp_feature_degrees",30)))
-    if not 0<angle<math.pi:raise ValueError("Sharp feature threshold must be between 0 and 180 degrees")
-    protected=[]
-    for edge,uses in source.edges.items():
-        if len(uses)!=2:continue
-        ids=[u[0] for u in uses];normals=source.normals[ids]
-        if math.acos(float(np.clip(normals[0]@normals[1],-1,1)))>=angle:protected.append((edge,ids,normals))
-    native=[];mapping=TopTools_IndexedDataMapOfShapeListOfShape()
-    TopExp.MapShapesAndAncestors_s(shape.wrapped,TopAbs_EDGE,TopAbs_FACE,mapping)
-    for index in range(1,mapping.Extent()+1):
-        edge=cq.Edge(TopoDS.Edge(mapping.FindKey(index)))
-        if BRep_Tool.Degenerated_s(edge.wrapped):continue
-        faces=[]
-        for native_face in mapping.FindFromIndex(index):
-            face=cq.Face(TopoDS.Face(native_face))
-            if not any(face.isSame(other) for other in faces):faces.append(face)
-        if len(faces)!=2:continue
-        point=edge.positionAt(.5);normals=[np.asarray(f.normalAt(point).toTuple()) for f in faces]
-        if math.acos(float(np.clip(normals[0]@normals[1],-1,1)))>=angle:native.append((edge,faces))
-    max_pairs=int(policy.get("feature_pair_budget",1_000_000))
-    if len(protected)*max(len(native),1)>max_pairs:return {"kind":"observed_sharp_features","status":"inconclusive","reason":"Protected-feature matching budget exhausted","source_edge_count":len(protected),"native_edge_count":len(native)}
+    """Sharp edges are a separate mandatory feature baseline (see mesh_edges)."""
+    from mesh_edges import OutOfPairs,match_edges
+    policy=_settings(context);degrees=float(policy.get("sharp_feature_degrees",30))
+    if not 0<degrees<180:raise ValueError("Sharp feature threshold must be between 0 and 180 degrees")
+    check={"kind":"observed_sharp_features","threshold_degrees":degrees,
+           "scope":"reference edges folded by at least the threshold (sharp_feature_degrees)",
+           "method":"facing CAD faces and distance along mesh and CAD edges, in both directions; facets that are chords of smooth CAD faces are left to the continuous comparison"}
     signs=np.ones(len(source.triangles))
     for group in source.components:
         values=source.faces[group];shifted=values-values.mean(axis=(0,1))
         terms=np.einsum("ij,ij->i",shifted[:,0],np.cross(shifted[:,1],shifted[:,2]));v=math.fsum(float(t) for t in terms)
         uncertainty=64*np.finfo(float).eps*float(np.sum(np.abs(terms)))
-        if abs(v)<=uncertainty:return {"kind":"observed_sharp_features","status":"inconclusive","reason":"Outward source orientation is numerically unresolved"}
+        if abs(v)<=uncertainty:return {**check,"status":"inconclusive","reason":"Outward source orientation is numerically unresolved"}
         signs[group]=1 if v>=0 else -1
-    failed=[];source_segments=[];matches=[];native_segments=[]
-    for edge,faces in native:
-        nodes=[tuple(v.toTuple()) for v in edge.Vertices()]
-        native_segments.append(nodes or [tuple(edge.startPoint().toTuple()),tuple(edge.endPoint().toTuple())])
-    for vertices,triangle_ids,normals in protected:
-        if _late(deadline):return _unfinished("observed_sharp_features",source_edge_count=len(protected),native_edge_count=len(native))
-        points=source.unique[list(vertices)];source_segments.append([tuple(p) for p in points]);midpoint=points.mean(axis=0)
-        tolerance=max(source.span*1e-8,min(float(context["max_deviation"]),.05*float(np.linalg.norm(points[1]-points[0]))))
-        acceptable=set()
-        for index,(edge,faces) in enumerate(native):
-            if max(edge.distance(cq.Vertex.makeVertex(*p)) for p in points)>tolerance:continue
-            actual=[np.asarray(f.normalAt(cq.Vector(*midpoint)).toTuple()) for f in faces];expected=normals*signs[triangle_ids,None]
-            if max(min(float(expected[0]@actual[0]),float(expected[1]@actual[1])),min(float(expected[0]@actual[1]),float(expected[1]@actual[0])))<math.cos(math.pi/8):continue
-            acceptable.add(index)
-        matches.append(acceptable)
-        if not acceptable:failed.append({"source_edge_vertices":list(vertices),"triangle_ids":triangle_ids,"location":midpoint.tolist()})
-    def components(segments):
-        adjacency=[set() for _ in segments];locations={}
-        for index,points in enumerate(segments):
-            for point in points:locations.setdefault(point,[]).append(index)
-        for uses in locations.values():
-            for index in uses:adjacency[index].update(uses)
-        return connected_components(set(range(len(segments))),adjacency)
-    source_groups=components(source_segments);native_groups=components(native_segments)
-    choices=[{i for i,g in enumerate(native_groups) if all(matches[e].intersection(g) for e in group)} for group in source_groups]
-    owners={};matched=True
-    for current in range(len(choices)):
-        queue=[current];parents={current:None};visited=set();found=None
-        while queue and found is None:
-            node=queue.pop(0)
-            for target in sorted(choices[node]-visited):
-                visited.add(target)
-                if target not in owners:found=(node,target);break
-                other=owners[target]
-                if other not in parents:parents[other]=(node,target);queue.append(other)
-        if found is None:matched=False;break
-        node,target=found
-        while True:
-            owners[target]=node
-            if parents[node] is None:break
-            node,target=parents[node]
-    passed=not failed and matched and len(source_groups)==len(native_groups)
-    return {
-        "kind":"observed_sharp_features","status":"pass" if passed else "fail",
-        "source_edge_count":len(protected),"native_edge_count":len(native),
-        "source_chain_components":len(source_groups),"native_chain_components":len(native_groups),
-        "unmatched_features":failed,"threshold_degrees":math.degrees(angle),
-        "scope":"observed high-dihedral source features; source tessellation intent is not inferred",
-        "method":"source endpoints, oriented incident normals and one-to-one sharp-chain correspondence"}
+    def clock():
+        if _late(deadline):raise TimeoutError
+    try:return {**check,**match_edges(source,signs,shape,allowance=float(context["max_deviation"]),angle=math.radians(degrees),budget=int(policy.get("feature_pair_budget",1_000_000)),clock=clock)}
+    except TimeoutError:return _unfinished("observed_sharp_features")
+    except OutOfPairs:return {**check,"status":"inconclusive","reason":"More mesh and CAD edges lie near each other than feature_pair_budget allows"}
 
 
 def _representation(context,target):

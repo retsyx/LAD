@@ -356,6 +356,15 @@ checks. Unsupported enclosures, stale dependencies, exhausted budgets or a step
 that runs out of time yield `inconclusive`, with what was established until then.
 Preview and local reports never issue a final pass.
 
+Sharp edges are compared separately, since distances hardly show a small missing
+chamfer, an extra groove or a rounded edge. Every mesh edge folded by
+`sharp_feature_degrees` (default 30) or more needs a CAD edge within the allowance
+whose faces point the same way, and every such CAD edge needs mesh edges. An edge
+between two chords of a round CAD surface needs none, so the CAD of a coarsely
+drawn hole, ball or cone is simply round. The check names the place and the reason
+of each difference. An edge that is off by more than its faces are is
+`inconclusive`. `feature_pair_budget` bounds the pairs of nearby mesh and CAD edges.
+
 `lad_mesh_export_step(contextID, revisionID, comparisonID, path?)` requires a
 matching full accepted report. It validates solid STEP readback and compares the
 readback against the original source under the same allowance. A refused export
