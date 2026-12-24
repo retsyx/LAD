@@ -26,7 +26,7 @@ import sys
 import time
 import types
 
-from assembly_motion import AssemblyMotionError, transformed_solids, validate_motion
+from assembly_motion import AssemblyMotionError, assembly_numbers, transformed_solids, validate_motion
 
 MAX_TRIANGLES = 1_000_000
 MAX_VERTICES = 1_000_000
@@ -1052,14 +1052,16 @@ def assembly_part_color(color):
 def print_down_direction(value):
     """Validate a pinned 3D printing direction: the world-space outward
     direction that faces the build plate."""
-    if (not isinstance(value, (list, tuple)) or len(value) != 3
-            or any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
-                   for item in value)):
-        raise ModelError("Assembly metadata lad_print_down must be three finite numbers.")
-    length = math.sqrt(sum(float(item) * float(item) for item in value))
+    try:
+        direction = assembly_numbers(value, 3, "metadata lad_print_down")
+    except AssemblyMotionError as error:
+        raise ModelError(str(error)) from error
+    length = math.hypot(*direction)
     if length < 1e-9:
         raise ModelError("Assembly metadata lad_print_down must be a nonzero direction.")
-    return [float(item) / length for item in value]
+    if math.isinf(length):
+        raise ModelError("Assembly metadata lad_print_down is too large.")
+    return [item / length for item in direction]
 
 
 def assembly_parts(assembly, shape, print_down=None):

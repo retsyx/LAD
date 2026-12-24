@@ -1,4 +1,5 @@
 """Programs define their 3D printing version through `lad.print`."""
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -54,6 +55,28 @@ class PrintVersionTests(unittest.TestCase):
         self.assertNotIn("printVersion", preview)
         self.assertNotIn("printDown", preview)
         self.assertFalse(shape._lad_print_version)
+
+    def test_pins_accept_numbers_of_any_kind_and_length(self):
+        import numpy as np
+        from decimal import Decimal
+        from fractions import Fraction
+        three_four_five = [0.0, -0.6, 0.8]
+        for value in ((0, np.int64(-3), np.int64(4)), (np.float32(0), -3, 4), np.array([0, -3, 4]), (0, np.array(-3), Decimal(4)),
+                      (0, Fraction(-3, 7), Fraction(4, 7)), (0, -3e200, 4e200), (0, -3e-6, 4e-6)):
+            with self.subTest(value=repr(value)):
+                direction = worker.print_down_direction(value)
+                self.assertEqual([type(item) for item in direction], [float] * 3)
+                for actual, expected in zip(direction, three_four_five):
+                    self.assertAlmostEqual(actual, expected, places=15)
+        for value, message in (((0, 0, math.nan), "lad_print_down[2] must be a number, not NaN."),
+                               ((0, 10**400, 0), "lad_print_down[1] is infinite or too large."),
+                               ((1.7e308, 1.7e308, 0), "lad_print_down is too large."),
+                               ((True, 0, 0), "lad_print_down[0] must be a number, not bool."),
+                               ((0, 0), "lad_print_down must be a list of 3 numbers, not 2."),
+                               ("down", "lad_print_down must be a list of 3 numbers, not str.")):
+            with self.subTest(value=repr(value)[:20]), self.assertRaises(worker.ModelError) as raised:
+                worker.print_down_direction(value)
+            self.assertTrue(str(raised.exception).endswith(message), str(raised.exception))
 
     def test_invalid_pins_and_options_fail_before_acceptance(self):
         for value in ("(0, 0, 0)", "(0, 0)", "'down'", "(0, 0, float('nan'))", "(True, 0, 0)"):

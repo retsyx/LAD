@@ -1,5 +1,7 @@
 """Moving assembly definitions and exact posed native geometry operations."""
 import copy
+from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -156,6 +158,62 @@ result.add(cq.Solid.makeBox(2,3,4), name='Arm', loc=cq.Location((20,0,0)), metad
                     motion["joints"][1]["limits"] = [end + 1e-5, 0]
                     with self.assertRaisesRegex(ModelError, "limits must contain the initial position"):
                         validate_assembly_motion(motion, physical_parts())
+
+    def test_real_numbers_of_any_kind_become_plain_numbers(self):
+        import numpy as np
+        for five in (5, np.int64(5), np.int16(5), np.float32(5), np.float16(5), np.longdouble(5), np.array(5), np.array(5.0),
+                     Decimal(5), Fraction(10, 2)):
+            with self.subTest(five=repr(five)):
+                motion = coupled_definition({"type": "linear", "ratio": five, "offset": five})
+                motion["connectors"][0].update(origin=[five, 0, 0], xAxis=[five / 5, 0, 0])
+                motion["joints"][0].update(position=five, limits=[-five, five])
+                actual = validate_assembly_motion(motion, physical_parts())
+                self.assertEqual(actual["connectors"][0]["origin"], [5, 0, 0])
+                self.assertEqual(actual["joints"][0]["limits"], [-5, 5])
+                self.assertEqual([joint["position"] for joint in actual["joints"]], [5, 30])
+                numbers = [*actual["connectors"][0]["origin"], *actual["connectors"][0]["xAxis"], *actual["joints"][0]["limits"],
+                           actual["couplings"][0]["ratio"], actual["couplings"][0]["offset"]]
+                self.assertEqual({type(number) for number in numbers}, {float})
+                json.dumps(actual, allow_nan=False)
+
+    def test_numpy_arrays_stand_for_lists_of_numbers(self):
+        import numpy as np
+        drive = np.arange(0, 91, dtype=np.int32)
+        for samples in (np.column_stack([drive, drive / 8]), [np.array([angle, angle / 8]) for angle in drive]):
+            motion = coupled_definition({"type": "table", "samples": samples})
+            motion["connectors"][0].update(origin=np.array([5, 0, 0]), zAxis=np.array([0, 0, 1], dtype=np.float32))
+            motion["joints"][0].update(position=np.int64(16), limits=np.array([0, 90]))
+            actual = validate_assembly_motion(motion, physical_parts())
+            self.assertEqual(actual["connectors"][0]["zAxis"], [0, 0, 1])
+            self.assertEqual(actual["couplings"][0]["samples"], [[angle, angle / 8] for angle in range(91)])
+            self.assertEqual(actual["joints"][1]["position"], 2)
+            json.dumps(actual, allow_nan=False)
+
+    def test_refused_numbers_name_the_value_and_what_is_wrong(self):
+        import numpy as np
+        huge = "is infinite or too large"
+        for value, reason in ((True, "must be a number, not bool"), (np.bool_(True), "must be a number, not bool"),
+                              ("5", "must be a number, not str"), (None, "must be a number, not NoneType"),
+                              (np.complex128(5), "must be a number, not complex"),
+                              (np.array([5]), "must be a number, not an array of shape (1,)"),
+                              (math.nan, "must be a number, not NaN"), (np.float32("nan"), "must be a number, not NaN"),
+                              (Decimal("sNaN"), "must be a number, not NaN"),
+                              (math.inf, huge), (np.float32("-inf"), huge), (10**400, huge), (Decimal("1e400"), huge)):
+            for field, change in (("joint position", {"position": value}), ("joint limits[1]", {"limits": [0, value]})):
+                motion = definition()
+                motion["joints"][0].update(change)
+                with self.subTest(value=repr(value)[:20], field=field), self.assertRaises(ModelError) as raised:
+                    validate_assembly_motion(motion, physical_parts())
+                self.assertEqual(str(raised.exception), f"The assembly {field} {reason}.")
+        for origin, reason in ((5, "not int"), ([1, 2], "not 2"), (np.zeros((2, 3)), "not 2"), (zip([1, 2, 3]), "not zip")):
+            motion = definition()
+            motion["connectors"][0]["origin"] = origin
+            with self.subTest(origin=str(origin)[:20]), self.assertRaises(ModelError) as raised:
+                validate_assembly_motion(motion, physical_parts())
+            self.assertEqual(str(raised.exception), f"The assembly connector origin must be a list of 3 numbers, {reason}.")
+        motion = coupled_definition({"type": "table", "samples": zip([0, 90], [0, 5])})
+        with self.assertRaisesRegex(ModelError, "coupling samples must be a list, not zip"):
+            validate_assembly_motion(motion, physical_parts())
 
     def test_bad_construction_metadata_rejects_candidate(self):
         script = "result=cq.Assembly(cq.Solid.makeBox(1,2,3), metadata={'lad_motion':{}})"

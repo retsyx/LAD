@@ -4,7 +4,9 @@ The construction program owns the definition. Pose solving and playback belong
 to the native app; this module never reconstructs or approximates CAD geometry.
 """
 import bisect
+from decimal import Decimal
 import math
+import numbers
 
 
 MAX_CONNECTORS = 1024
@@ -36,26 +38,54 @@ def _identifier(value, label):
     return value
 
 
-def _number(value, label):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        _fail(f"The assembly {label} must be finite.")
+def _kind(value):
+    """What a value is, for a message about it."""
+    shape = getattr(value, "shape", None)
+    return f"an array of shape {shape}" if isinstance(shape, tuple) and shape else type(value).__name__
+
+
+def assembly_number(value, label):
+    """A number of any kind that a program computes, as a float.
+
+    NumPy's numbers, Decimal and Fraction are as good as Python's own, and so
+    is an array that is one number (np.array(5)), but not a list or array of one.
+    """
+    if getattr(value, "shape", None) == ():
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, (numbers.Real, Decimal)):
+        _fail(f"The assembly {label} must be a number, not {_kind(value)}.")
     try:
         result = float(value)
-    except (OverflowError, ValueError):
-        _fail(f"The assembly {label} must be finite.")
-    if not math.isfinite(result):
-        _fail(f"The assembly {label} must be finite.")
+    except OverflowError:
+        result = math.inf
+    except ValueError:  # Decimal's signaling NaN
+        result = math.nan
+    if math.isnan(result):
+        _fail(f"The assembly {label} must be a number, not NaN.")
+    if math.isinf(result):
+        _fail(f"The assembly {label} is infinite or too large.")
     return result
 
 
-def _vector(value, label):
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        _fail(f"The assembly {label} must contain three finite numbers.")
-    return [_number(component, label) for component in value]
+def _list(value, label, expected="a list"):
+    """The items of a list, tuple or NumPy array."""
+    shape = getattr(value, "shape", None)
+    items = value.tolist() if isinstance(shape, tuple) and shape else value
+    if not isinstance(items, (list, tuple)):
+        _fail(f"The assembly {label} must be {expected}, not {_kind(value)}.")
+    return items
+
+
+def assembly_numbers(value, count, label):
+    expected = f"a list of {count} numbers"
+    items = _list(value, label, expected)
+    if len(items) != count:
+        _fail(f"The assembly {label} must be {expected}, not {len(items)}.")
+    return [assembly_number(item, f"{label}[{index}]") for index, item in enumerate(items)]
 
 
 def _unit(value, label):
-    vector = _vector(value, label)
+    vector = assembly_numbers(value, 3, label)
     length = math.hypot(*vector)
     if not math.isfinite(length) or abs(length - 1) > AXIS_TOLERANCE:
         _fail(f"The assembly {label} must be a unit vector.")
@@ -124,7 +154,7 @@ def validate_motion(definition, parts):
         part = _identifier(connector["part"], "connector part")
         if identity in frames or part not in physical:
             _fail("Assembly connector IDs must be unique and reference physical parts.")
-        origin = _vector(connector["origin"], "connector origin")
+        origin = assembly_numbers(connector["origin"], 3, "connector origin")
         if any(abs(value) > 1e9 for value in origin):
             _fail("Assembly connector origins exceed the supported coordinate range.")
         x = _unit(connector.get("xAxis", [1, 0, 0]), "connector X axis")
@@ -169,18 +199,15 @@ def validate_motion(definition, parts):
             _fail("An assembly joint must connect two different physical parts.")
         adjacency.setdefault(a, set()).add(b)
         adjacency.setdefault(b, set()).add(a)
-        position = _number(joint.get("position", 0), "joint position")
+        position = assembly_number(joint.get("position", 0), "joint position")
         if abs(position) > 1e9:
             _fail("The assembly joint position exceeds the supported range.")
         normalized = {"id": identity, "name": name, "type": kind,
                       "parent": parent, "child": child, "position": position}
         if "limits" in joint:
-            limits = joint["limits"]
-            if not isinstance(limits, (list, tuple)) or len(limits) != 2:
-                _fail("Assembly joint limits require a lower and upper value.")
-            lower, upper = [_number(value, "joint limit") for value in limits]
+            lower, upper = assembly_numbers(joint["limits"], 2, "joint limits")
             if max(abs(lower), abs(upper)) > 1e9 or lower > upper:
-                _fail("Assembly joint limits must be finite and ordered.")
+                _fail("Assembly joint limits must be a lower and an upper value within ±1e9.")
             normalized["limits"] = [lower, upper]
             normalized["position"] = _settled(position, normalized["limits"])
         if kind == "fixed" and (position != 0 or "limits" in joint):
@@ -271,24 +298,21 @@ def _validate_couplings(couplings, authored_joints, joints):
         if kind == "linear":
             if "ratio" not in coupling:
                 _fail("A linear assembly coupling requires a nonzero ratio.")
-            ratio = _number(coupling["ratio"], "coupling ratio")
-            offset = _number(coupling.get("offset", 0), "coupling offset")
+            ratio = assembly_number(coupling["ratio"], "coupling ratio")
+            offset = assembly_number(coupling.get("offset", 0), "coupling offset")
             if ratio == 0 or abs(ratio) > 1e9 or abs(offset) > 1e9:
                 _fail("A linear assembly coupling requires a nonzero ratio and offset within range.")
             normalized.update(ratio=ratio, offset=offset)
         else:
-            samples = coupling.get("samples")
-            if (not isinstance(samples, (list, tuple))
-                    or not 2 <= len(samples) <= MAX_COUPLING_SAMPLES):
+            samples = _list(coupling.get("samples", ()), "coupling samples")
+            if not 2 <= len(samples) <= MAX_COUPLING_SAMPLES:
                 _fail("A table assembly coupling requires between 2 and 4,096 samples.")
             total_samples += len(samples)
             if total_samples > MAX_TOTAL_COUPLING_SAMPLES:
                 _fail("The assembly couplings exceed 65,536 samples in total.")
             points = []
-            for sample in samples:
-                if not isinstance(sample, (list, tuple)) or len(sample) != 2:
-                    _fail("Each coupling sample requires a driver and follower position.")
-                point = [_number(value, "coupling sample") for value in sample]
+            for index, sample in enumerate(samples):
+                point = assembly_numbers(sample, 2, f"coupling samples[{index}]")
                 if any(abs(value) > 1e9 for value in point):
                     _fail("A coupling sample exceeds the supported range.")
                 points.append(point)
@@ -297,8 +321,8 @@ def _validate_couplings(couplings, authored_joints, joints):
             normalized["samples"] = points
             span = points[-1][0] - points[0][0]
             if "period" in coupling:
-                period = _number(coupling["period"], "coupling period")
-                advance = _number(coupling.get("advance", 0), "coupling advance")
+                period = assembly_number(coupling["period"], "coupling period")
+                advance = assembly_number(coupling.get("advance", 0), "coupling advance")
                 tolerance = 1e-9 * max(1.0, period)
                 if not 0 < period <= 1e9 or abs(advance) > 1e9 or span > period + tolerance:
                     _fail("A periodic coupling's samples must lie within one positive period.")
@@ -368,7 +392,7 @@ def transformed_solids(solids, records, cq):
         matrix = record["matrix"]
         if not isinstance(matrix, list) or len(matrix) != 16:
             _fail("Assembly pose matrices require 16 row-major values.")
-        matrix = [_number(value, "pose matrix") for value in matrix]
+        matrix = [assembly_number(value, "pose matrix") for value in matrix]
         if any(abs(value) > 1e9 for value in matrix):
             _fail("The assembly pose exceeds the supported coordinate range.")
         if any(abs(a - b) > 1e-9 for a, b in zip(matrix[12:], [0, 0, 0, 1])):
