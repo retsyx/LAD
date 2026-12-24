@@ -9,7 +9,8 @@ enum TestScreen {
     static func hold() { _ = held }
 
     private static let held: Int32 = {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("LADTests-screen.lock").path
+        // The user's folder: the file manager's is this process's own.
+        let path = NSTemporaryDirectory() + "LADTests-screen.lock"
         let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         precondition(descriptor >= 0, "Cannot open \(path): \(String(cString: strerror(errno)))")
         while flock(descriptor, LOCK_EX) != 0 {

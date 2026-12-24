@@ -17,7 +17,8 @@ let package = Package(
             swiftSettings: [.unsafeFlags(["-parse-as-library", "-application-extension"])],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_NSExtensionMain"])]
         ),
-        .testTarget(name: "LADTests", dependencies: ["LAD"]),
-        .testTarget(name: "LADThumbnailSupportTests", dependencies: ["LADThumbnailSupport"])
+        .target(name: "LADTestProcess", path: "Tests/LADTestProcess"),
+        .testTarget(name: "LADTests", dependencies: ["LAD", "LADTestProcess"]),
+        .testTarget(name: "LADThumbnailSupportTests", dependencies: ["LADThumbnailSupport", "LADTestProcess"])
     ]
 )
