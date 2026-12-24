@@ -4,6 +4,7 @@ import SwiftUI
 /// Marks the complete composer without replacing its native TextEditor.
 struct PromptFilePathDropRegion: NSViewRepresentable {
     @Binding var text: String
+    var isEnabled = true
     var onFocus: @MainActor () -> Void
     var onAttachFiles: (@MainActor ([URL]) -> Void)? = nil
     var onAttachImages: (@MainActor ([PromptImagePayload]) -> Void)? = nil
@@ -21,6 +22,7 @@ struct PromptFilePathDropRegion: NSViewRepresentable {
     private func configure(_ view: PromptFilePathDropView) {
         view.readText = { text }
         view.writeText = { text = $0 }
+        view.isEnabled = isEnabled
         view.onFocus = onFocus
         view.onAttachFiles = onAttachFiles
         view.onAttachImages = onAttachImages
@@ -58,6 +60,8 @@ final class PromptFilePathDropView: NSView {
     private static let regions = NSHashTable<PromptFilePathDropView>.weakObjects()
     var readText: (() -> String)?
     var writeText: ((String) -> Void)?
+    /// While it is off, the composer refuses what is dropped on it.
+    var isEnabled = true
     var onFocus: (() -> Void)?
     var onAttachFiles: (([URL]) -> Void)?
     var onAttachImages: (([PromptImagePayload]) -> Void)?
@@ -136,7 +140,7 @@ final class PromptFilePathDropView: NSView {
     override func draggingEnded(_ sender: any NSDraggingInfo) { dragSequence = nil }
 
     private func accepts(_ sender: any NSDraggingInfo) -> Bool {
-        guard sender.draggingSourceOperationMask.contains(.copy), writeText != nil else { return false }
+        guard isEnabled, sender.draggingSourceOperationMask.contains(.copy), writeText != nil else { return false }
         if PromptFilePaths.urls(from: sender.draggingPasteboard) != nil { return true }
         return onAttachImages != nil && PromptAttachmentPasteboard.canRead(sender.draggingPasteboard)
     }

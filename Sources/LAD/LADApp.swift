@@ -210,17 +210,17 @@ private struct ProjectCommands: Commands {
                 .keyboardShortcut("3").disabled(state == nil)
             Divider()
             Toggle("Show Grid", isOn: Binding(get: { state?.showGrid ?? true }, set: { state?.showGrid = $0 }))
-                .disabled(state == nil)
+                .disabled(state?.acceptsInput != true)
             Toggle("Section View", isOn: Binding(get: { sectionControl?.isEnabled ?? false },
                                                   set: { sectionControl?.isEnabled = $0 }))
                 .disabled(sectionControl == nil || state?.displayedMesh == nil || state?.printLayoutView == true
                           || state?.demonstrationScriptedAspects.contains(.section) == true)
             Toggle("3D Printing Version", isOn: Binding(get: { state?.printVersionView ?? false },
                                                         set: { state?.printVersionView = $0 }))
-                .disabled(state == nil)
+                .disabled(state?.acceptsInput != true)
             Toggle("3D Printing Layout", isOn: Binding(get: { state?.printLayoutView ?? false },
                                                        set: { state?.printLayoutView = $0 }))
-                .disabled(state == nil)
+                .disabled(state?.acceptsInput != true)
             Button("Rebuild Design") { state?.rebuild() }.disabled(state?.isWorking != false)
         }
     }

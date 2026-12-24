@@ -79,6 +79,27 @@ private struct ViewportOrientationCubeControl: NSViewRepresentable {
     }
 }
 
+extension EnvironmentValues {
+    /// Whether the controls that wait for a design to open look off. Most
+    /// designs open at once, so they do only when one takes long.
+    @Entry fileprivate(set) var looksOff = false
+}
+
+private extension View {
+    /// Turns a control off while the window opens a design, which brings its
+    /// own value for it.
+    func offWhileOpening(_ state: AppState) -> some View { modifier(OffWhileOpening(state: state)) }
+}
+
+private struct OffWhileOpening: ViewModifier {
+    let state: AppState
+    @Environment(\.looksOff) private var looksOff
+
+    func body(content: Content) -> some View {
+        content.allowsHitTesting(state.acceptsInput).disabled(looksOff)
+    }
+}
+
 /// Each pane is its own view, so Observation re-renders only the pane whose
 /// state changed: typing updates the composer, streamed messages the
 /// conversation, and selection the viewer.
@@ -98,6 +119,7 @@ struct WorkspaceView: View {
     @StateObject private var sectionControl = ViewportSectionControl()
     @State private var conversationSearch: ConversationSearchController
     @State private var demonstrationFilter: ConversationDemonstrationFilter
+    @State private var opensSlowly = false
 
     init(state: AppState, conversationSearch: ConversationSearchController? = nil,
          demonstrationFilter: ConversationDemonstrationFilter? = nil) {
@@ -130,6 +152,12 @@ struct WorkspaceView: View {
             state.presentSaveConflict(in: $0)
             state.presentConflictVersion(in: $0)
         })
+        .environment(\.looksOff, opensSlowly && !state.acceptsInput)
+        .task(id: state.acceptsInput) {
+            opensSlowly = false
+            guard !state.acceptsInput, (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            opensSlowly = true
+        }
         .focusedSceneValue(\.conversationSearch, conversationSearch)
         .focusedSceneObject(sectionControl)
         .onChange(of: state.projectEditingID) { _, _ in
@@ -393,12 +421,14 @@ private struct WorkspaceViewer: View {
                                     .accessibilityIdentifier("gridSquareSize")
                             }
                         }
+                        .offWhileOpening(state)
                         HStack(spacing: 8) {
                             viewportToggle($state.printVersionView, label: "3D Printing Version",
                                            help: "3D printing version", icon: PrinterIcon().frame(width: 19, height: 19))
                             viewportToggle($state.printLayoutView, label: "3D Printing Layout",
                                            help: "3D printing orientation and layout", icon: PrintLayoutIcon().frame(width: 19, height: 19))
                         }
+                        .offWhileOpening(state)
                         if !viewportReference.marksSectionOverlaps {
                             Text("Overlapping parts not marked")
                                 .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize()
@@ -429,6 +459,7 @@ private struct WorkspaceViewer: View {
                         Text("Wire").tag(ViewportDisplayMode.wireframe)
                     }.pickerStyle(.segmented).labelsHidden().frame(width: 270)
                 }
+                .offWhileOpening(state)
                 .font(.system(size: 10)).foregroundStyle(Palette.muted)
                 .padding(.horizontal, 22).padding(.vertical, 12).background(Palette.panel.opacity(0.7))
             }
@@ -493,6 +524,7 @@ private struct WorkspaceConversation: View {
                 }
                 .buttonStyle(.plain).help(libraryPanel.isVisible ? "Hide library" : "Show library")
                 .accessibilityLabel("Library").accessibilityValue(libraryPanel.isVisible ? "Shown" : "Hidden")
+                .offWhileOpening(state)
                 Button { activityPanel.toggle(state: state, owner: viewportReference.window ?? viewportReference.view?.window) } label: {
                     Image(systemName: "list.bullet.rectangle")
                         .foregroundStyle(activityPanel.isVisible ? Palette.accent : Palette.muted)
@@ -954,12 +986,13 @@ private struct WorkspaceComposer: View {
     @Binding var previewImageAttachment: SourceAttachment?
     /// Work such as an export ends with the same reply still to be answered.
     @State private var focusedReplyID: UUID?
+    @Environment(\.looksOff) private var looksOff
 
     var body: some View {
         let editingRequestID = state.editingQueuedRequestID
         let submissionLabel = editingRequestID != nil ? "Save queued request" :
             state.submissionWillQueue ? "Queue request" : state.awaitingResponse ? "Send reply" : "Generate design"
-        let canSubmit = !state.isReadingPromptAttachments && (editingRequestID != nil ? state.canCommitQueuedRequest :
+        let canSubmit = state.acceptsInput && !state.isReadingPromptAttachments && (editingRequestID != nil ? state.canCommitQueuedRequest :
             !state.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.pendingAttachments.isEmpty)
         let submitRequest = {
             // A removed or replaced queued edit must not turn a stale action
@@ -1012,8 +1045,9 @@ private struct WorkspaceComposer: View {
                     if state.prompt.isEmpty {
                         Text(state.awaitingResponse && editingRequestID == nil ? "Reply…" : "Describe your next design…")
                             .font(.system(size: 12)).foregroundStyle(Palette.muted).padding(.horizontal, 5).allowsHitTesting(false)
+                            .opacity(looksOff ? 0.5 : 1)
                     }
-                    PromptTextEditor(text: $state.prompt, isFocused: promptFocused,
+                    PromptTextEditor(text: $state.prompt, isFocused: promptFocused, takesText: state.acceptsInput,
                         onFocus: { promptFocused = true }, onBlur: { promptFocused = false },
                         onAttachFiles: { state.attachSourceFiles(urls: $0) }, onAttachImages: { state.attachPromptImages($0) },
                         onSubmit: submitRequest, onDispatchNextQueuedRequest: {
@@ -1034,6 +1068,7 @@ private struct WorkspaceComposer: View {
                         .disabled(state.isReadingPromptAttachments)
                         .help("Attach images or CAD source")
                         .accessibilityLabel("Attach files or images")
+                        .offWhileOpening(state)
                     if #available(macOS 14.4, *) {
                         Button {
                             guard let window = viewportReference.window ?? viewportReference.view?.window else { return }
@@ -1044,9 +1079,10 @@ private struct WorkspaceComposer: View {
                             .buttonStyle(.plain).foregroundStyle(Palette.muted)
                             .help("Attach a screenshot")
                             .accessibilityLabel("Attach screenshot")
+                            .offWhileOpening(state)
                     }
                     // The menus take the room that the buttons leave.
-                    reasoningSelector.frame(maxWidth: .infinity, alignment: .trailing)
+                    reasoningSelector.frame(maxWidth: .infinity, alignment: .trailing).offWhileOpening(state)
                     if state.isWorking {
                         Button { state.stopGeneration() } label: {
                             Image(systemName: "stop.fill").font(.system(size: 11)).frame(width: 20, height: 22)
@@ -1063,7 +1099,7 @@ private struct WorkspaceComposer: View {
                         .accessibilityIdentifier("projectSubmitRequest")
                 }
             }.padding(12).background(Palette.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
-                .background(PromptFilePathDropRegion(text: $state.prompt, onFocus: { promptFocused = true },
+                .background(PromptFilePathDropRegion(text: $state.prompt, isEnabled: state.acceptsInput, onFocus: { promptFocused = true },
                     onAttachFiles: { state.attachSourceFiles(urls: $0) }, onAttachImages: { state.attachPromptImages($0) }))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.line, lineWidth: 1))
         }.padding(16)

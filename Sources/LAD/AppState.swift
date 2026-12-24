@@ -432,6 +432,9 @@ final class AppState {
     /// What the window opens or restores. Until that is loaded the window
     /// holds a new design, and goes on with it if that fails or is stopped.
     private var opening: Opening?
+    /// Whether the window takes text, requests and choices. While a design
+    /// opens it doesn't, because the design brings its own in their place.
+    var acceptsInput: Bool { opening == nil }
     private var projectSavingEnabled = false
     private var pendingProjectRename = false
     private var builtRevisionID: UUID? {
@@ -784,6 +787,7 @@ final class AppState {
     }
 
     func selectCodexModel(_ id: String) {
+        guard acceptsInput else { return }
         let selected = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard selected.utf8.count <= 256,
               selected.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return }
@@ -802,6 +806,7 @@ final class AppState {
     /// this design; an agent chosen for the first time starts from its own
     /// installed configuration.
     func selectAgentVendor(_ vendor: AgentVendor) {
+        guard acceptsInput else { return }
         agentFollowsNewDesignPreference = false
         switchAgentVendor(to: vendor)
     }
@@ -814,7 +819,7 @@ final class AppState {
     }
 
     func selectCodexReasoningEffort(_ value: String) {
-        guard CodexReasoningEffort(rawValue: value) != nil else { return }
+        guard acceptsInput, CodexReasoningEffort(rawValue: value) != nil else { return }
         var settings = codexSettings
         settings.reasoningEffort = value
         settings = normalizedCodexSettings(settings)
@@ -884,8 +889,7 @@ final class AppState {
         }
     }
 
-    /// Goes on with the window's new design instead of the one it was opening,
-    /// and with what the user entered meanwhile.
+    /// Goes on with the window's new design instead of the one it was opening.
     private func continueWithNewProject(activity: String, error: String? = nil) {
         opening = nil
         projectReady = true
@@ -1175,7 +1179,7 @@ final class AppState {
     func submit() { submit(fileChecked: false) }
 
     private func submit(fileChecked: Bool) {
-        guard !isReadingPromptAttachments else { return }
+        guard acceptsInput, !isReadingPromptAttachments else { return }
         if editingQueuedRequestID != nil {
             commitEditingQueuedRequest()
             return
@@ -2061,7 +2065,7 @@ final class AppState {
     var isReadingPromptAttachments: Bool { isReadingDraftAttachments || isReadingQueuedAttachments }
 
     func attachSourceFiles() {
-        guard !isReadingPromptAttachments else { return }
+        guard acceptsInput, !isReadingPromptAttachments else { return }
         let editID = editingQueuedRequestID, session = projectSessionID
         let panel = NSOpenPanel()
         panel.title = "Attach images or CAD source"
@@ -2084,6 +2088,7 @@ final class AppState {
 
     @available(macOS 14.4, *)
     func attachScreenshot(in window: NSWindow) {
+        guard acceptsInput else { return }
         let editID = editingQueuedRequestID, session = projectSessionID
         Task { [weak self] in
             do {
@@ -2098,6 +2103,7 @@ final class AppState {
     }
 
     private func readPromptAttachments(_ input: PromptAttachmentInput) {
+        guard acceptsInput else { return }
         guard promptAttachmentReads.count < SourceImport.maximumAttachmentCount else {
             error = "Too many attachments are being added. Wait for them to finish, then try again."
             return

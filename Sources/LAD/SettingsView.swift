@@ -154,7 +154,7 @@ struct AgentPermissionMenu: View {
         Menu {
             Section("Agent permissions") {
                 Picker("Agent permissions", selection: Binding(get: { choice },
-                                                               set: { permissions.choose($0, for: state.permissionDesign) })) {
+                                                               set: { if state.acceptsInput { permissions.choose($0, for: state.permissionDesign) } })) {
                     ForEach(AgentPermissionPolicy.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.pickerStyle(.inline).labelsHidden()
             }

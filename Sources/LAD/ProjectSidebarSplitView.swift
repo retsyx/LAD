@@ -138,7 +138,7 @@ final class ProjectSidebarNativeSplitView: NSSplitView, NSSplitViewDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard event.clickCount < 2 else { return }
+        guard state.acceptsInput, event.clickCount < 2 else { return }
         super.mouseDown(with: event)
     }
 }

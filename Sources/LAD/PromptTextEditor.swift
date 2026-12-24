@@ -99,12 +99,14 @@ enum PromptAttachmentPasteboard {
 struct PromptTextEditor: NSViewRepresentable {
     @Binding var text: String
     var isFocused: Bool
+    var takesText = true
     var onFocus: @MainActor () -> Void
     var onBlur: @MainActor () -> Void
     var onAttachFiles: @MainActor ([URL]) -> Void
     var onAttachImages: @MainActor ([PromptImagePayload]) -> Void
     var onSubmit: (@MainActor () -> Void)? = nil
     var onDispatchNextQueuedRequest: (@MainActor () -> Void)? = nil
+    @Environment(\.looksOff) private var looksOff
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -161,6 +163,9 @@ struct PromptTextEditor: NSViewRepresentable {
         editor.onCompose = { [weak coordinator] in coordinator?.readText() }
         editor.onAttachFiles = onAttachFiles; editor.onAttachImages = onAttachImages
         editor.onSubmit = onSubmit; editor.onDispatchNextQueuedRequest = onDispatchNextQueuedRequest
+        editor.takesText = takesText
+        // Without the insertion point it looks off too.
+        if looksOff == editor.isEditable { editor.isEditable = !looksOff }
         if editor.enteredText != text { coordinator.replaceText(of: editor, with: text) }
         coordinator.wantsFocus = isFocused
         coordinator.focusIfRequested()
@@ -232,6 +237,9 @@ final class PromptTextView: NSTextView {
     var onAttachImages: (([PromptImagePayload]) -> Void)?
     var onSubmit: (() -> Void)?
     var onDispatchNextQueuedRequest: (() -> Void)?
+    /// While it takes none it can still have the keyboard, so that what is
+    /// typed goes nowhere else.
+    var takesText = true
 
     /// Marked text is what an input method composes, or a completion macOS
     /// proposes behind the typed text.
@@ -242,6 +250,10 @@ final class PromptTextView: NSTextView {
     var enteredText: String {
         guard hasMarkedText(), marksCompletion else { return string }
         return (string as NSString).replacingCharacters(in: markedRange(), with: "")
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        takesText && super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
     }
 
     /// AppKit reports a change of the text only once it is committed.
