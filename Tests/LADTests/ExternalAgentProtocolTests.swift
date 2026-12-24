@@ -175,6 +175,75 @@ final class ExternalAgentProtocolTests: XCTestCase {
         XCTAssertEqual(parentResponse.status, 204)
     }
 
+    /// Claude Code 2.1.354 leaves a call after 60 seconds without the head of a
+    /// response, and after 300 without a progress notification for its token.
+    @MainActor
+    func testALongCallReportsProgressUntilItsAnswer() async throws {
+        let rig = try Rig()
+        defer { rig.close() }
+        rig.server.progressInterval = .milliseconds(20)
+        let answer = LoopbackHTTPResponse(status: 200, headers: ["Content-Type": "application/json"], body: Data(#"{"id":1,"result":{}}"#.utf8))
+        for token in ["token", 5, nil] as [Any?] {
+            var finish: CheckedContinuation<Void, Never>?
+            let response = await rig.server.reportingProgress(token: token) {
+                await withCheckedContinuation { finish = $0 }
+                return answer
+            }
+            XCTAssertEqual(response.status, 200)
+            XCTAssertEqual(response.headers, ["Content-Type": "text/event-stream"])
+            let next = try XCTUnwrap(response.parts)
+            for count in 2...4 {
+                let data = await next()
+                let part = String(decoding: try XCTUnwrap(data), as: UTF8.self)
+                guard let token else { XCTAssertEqual(part, ":\n\n"); continue }
+                let message = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(part.dropFirst("event: message\ndata: ".count).utf8)) as? NSDictionary)
+                XCTAssertTrue(part.hasPrefix("event: message\ndata: {") && part.hasSuffix("}\n\n"), part)
+                XCTAssertEqual(message, ["jsonrpc": "2.0", "method": "notifications/progress",
+                                         "params": ["progressToken": token, "progress": count] as [String: Any]])
+            }
+            finish?.resume()
+            var last = "", part = await next()
+            while let data = part { last = String(decoding: data, as: UTF8.self); part = await next() }
+            XCTAssertEqual(last, "event: message\ndata: {\"id\":1,\"result\":{}}\n\n")
+        }
+    }
+
+    @MainActor
+    func testOnlyALongCallIsAnsweredWithAnEventStream() async throws {
+        let rig = try Rig()
+        defer { rig.close() }
+        rig.server.progressInterval = .milliseconds(100)
+        let quick = await rig.server.reportingProgress(token: 1) { LoopbackHTTPResponse(status: 429) }
+        XCTAssertEqual(quick.status, 429)
+        XCTAssertNil(quick.parts)
+        // Ended by the client's notification: there is no answer to send.
+        let long = await rig.server.reportingProgress(token: 1) {
+            await rig.server.runMCPRequest(clientID: rig.client.id, id: 9, method: "tools/call") {
+                do { try await Task.sleep(for: .seconds(60)) } catch {}
+                return LoopbackHTTPResponse(status: 200, body: Data("{}".utf8))
+            }
+        }
+        let next = try XCTUnwrap(long.parts)
+        let cancel = await rig.server.handleMCP(try request("notifications/cancelled", params: ["requestId": 9], id: nil, version: "2025-11-25"),
+                                                client: rig.client)
+        XCTAssertEqual(cancel.status, 202)
+        while let part = await next() { XCTAssertTrue(String(decoding: part, as: UTF8.self).contains("notifications/progress")) }
+        // The client left, before and after the event stream began.
+        for delay in [Duration.milliseconds(20), .milliseconds(200)] {
+            let cancelled = expectation(description: "Cancelled")
+            let left = Task { @MainActor in
+                let response = await rig.server.reportingProgress(token: 1) {
+                    do { try await Task.sleep(for: .seconds(60)) } catch { cancelled.fulfill() }
+                    return LoopbackHTTPResponse(status: 200)
+                }
+                while await response.parts?() != nil {}
+            }
+            try await Task.sleep(for: delay)
+            left.cancel()
+            await fulfillment(of: [cancelled], timeout: 5)
+        }
+    }
+
     private func request(_ method: String, params: [String: Any] = [:], id: Any? = 1, version: String = "2026-07-28",
                          replacingHeaders: [String: String?] = [:]) throws -> LoopbackHTTPRequest {
         var params = params

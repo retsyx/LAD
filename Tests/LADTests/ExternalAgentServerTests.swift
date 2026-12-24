@@ -668,11 +668,199 @@ final class ExternalAgentServerTests: XCTestCase {
     }
 
     @MainActor
+    func testACallMayTakeLongAndLeavingItEndsOnlyThatCall() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for builds over the external endpoint.")
+        }
+        let fixture = try makeFixture()
+        let state = try fixture.addProject(python: try await CADRuntimeManager.resolvePython(EngineService.defaultPython))
+        let issued = try fixture.server.access.create(name: "Long calls", capabilities: [.build, .commit])
+        fixture.server.progressInterval = .milliseconds(100)
+        try await fixture.start()
+        let task = try await begin(fixture.server, state: state, client: issued.client)
+        let taskID = try XCTUnwrap(task["taskID"] as? String)
+        func build(taking seconds: Double) async throws -> [String: Any] {
+            let source = "import time\ntime.sleep(\(seconds))\nresult = cq.Solid.makeBox(2, 3, 4)\n"
+            let program = try await uploadProgram(source, task: task, token: issued.token)
+            return ["taskID": taskID, "programID": program, "title": "Box", "summary": "A box."]
+        }
+        let agent = try ImpatientAgent(endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token)
+        let quick = try await build(taking: 0), long = try await build(taking: 3), endless = try await build(taking: 600)
+
+        let started = Date()
+        let answered = try metadata(try await agent.call("lad_build", long, patience: .seconds(1)))
+        XCTAssertNotNil(answered["artifactID"])
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 3)
+        XCTAssertGreaterThan(agent.progress, 10)
+        fixture.server.expireTasks(at: started.addingTimeInterval(30 * 60 + 2))
+        XCTAssertEqual(state.taskAudits.first?.status, "running", "A task is unused from the end of its last call.")
+
+        let plain = try metadata(try await httpTool(URLSession(configuration: .ephemeral), endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token, name: "lad_build",
+                                                    arguments: try await build(taking: 1)))
+        XCTAssertNotNil(plain["artifactID"])
+
+        let left = Task { try await agent.call("lad_build", endless, patience: .seconds(60)) }
+        try await waitUntil { try state.taskAudits.first?.events.last?.status == "running" && !self.programProcesses().isEmpty }
+        try await Task.sleep(for: .milliseconds(500))
+        let working = try programProcesses()
+        fixture.server.expireTasks(at: Date().addingTimeInterval(24 * 60 * 60))
+        XCTAssertEqual(state.taskAudits.first?.status, "running", "A task in use never expires.")
+        left.cancel()
+        try await waitUntil { try !working.isSubset(of: self.programProcesses()) }
+        try await waitUntil { state.taskAudits.first?.events.last?.status == "canceled" }
+
+        let status = try metadata(try await agent.call("lad_task_status", ["taskID": taskID], patience: .seconds(1)))
+        XCTAssertEqual(status["status"] as? String, "running")
+        XCTAssertEqual(status["busy"] as? Bool, false)
+        let built = try metadata(try await agent.call("lad_build", quick, patience: .seconds(1)))
+        let committed = try metadata(try await agent.call("lad_commit", ["taskID": taskID, "artifactID": try XCTUnwrap(built["artifactID"]),
+            "expectedStateToken": try XCTUnwrap(task["expectedStateToken"]), "idempotencyKey": "after"], patience: .seconds(1)))
+        XCTAssertEqual(committed["committed"] as? Bool, true)
+        XCTAssertEqual(state.revisions.count, 1)
+
+        // The agent is gone for good.
+        let abandoned = try await begin(fixture.server, state: state, client: issued.client)
+        fixture.server.expireTasks(at: Date().addingTimeInterval(29 * 60))
+        XCTAssertEqual(state.taskAudits.last?.status, "running")
+        fixture.server.expireTasks(at: Date().addingTimeInterval(31 * 60))
+        XCTAssertEqual(state.taskAudits.last?.id.uuidString, abandoned["taskID"] as? String)
+        XCTAssertEqual(state.taskAudits.last?.status, "interrupted")
+    }
+
+    @MainActor
+    func testAPermissionRequestWaitsForTheUserAndIsWithdrawnWhenItsCallEnds() async throws {
+        TestScreen.hold()
+        _ = NSApplication.shared
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for native permission dialogs.") }
+        let fixture = try makeFixture()
+        let state = try fixture.addProject(), windowID = UUID()
+        fixture.coordinator.register(ProjectWindowSession(state: state), id: windowID, sourceURL: nil)
+        let window = NSWindow(contentRect: NSRect(x: 160, y: 160, width: 520, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectWindowAnchor()
+        window.contentView = anchor
+        anchor.configure(id: windowID, state: state, coordinator: fixture.coordinator)
+        window.orderFront(nil)
+        defer { anchor.disconnect(); window.close() }
+        let issued = try fixture.server.access.create(name: "Asking", capabilities: [.build])
+        fixture.server.progressInterval = .milliseconds(100)
+        try await fixture.start()
+        var arguments: [[String: Any]] = []
+        for _ in 0..<2 {
+            let task = try await begin(fixture.server, state: state, client: issued.client)
+            arguments.append(["taskID": try XCTUnwrap(task["taskID"]), "operation": "Use a helper", "reason": "Analyze this design"])
+        }
+        let agent = try ImpatientAgent(endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token)
+
+        let left = arguments.map { arguments in Task { try await agent.call("lad_request_permission", arguments, patience: .seconds(60)) } }
+        try await waitUntil { window.attachedSheet != nil && state.taskAudits.allSatisfy { $0.events.last?.status == "running" } }
+        let working = try await begin(fixture.server, state: state, client: issued.client)
+        _ = try await agent.call("lad_versions", ["taskID": try XCTUnwrap(working["taskID"])], patience: .seconds(1))
+        left.forEach { $0.cancel() }
+        try await waitUntil { window.attachedSheet == nil }
+        XCTAssertEqual(state.taskAudits.map(\.status), ["running", "running", "running"])
+
+        let asked = Task { try await agent.call("lad_request_permission", arguments[0], patience: .seconds(1)) }
+        try await waitUntil { window.attachedSheet != nil }
+        try await Task.sleep(for: .seconds(2))
+        func buttons(in view: NSView) -> [NSButton] { [view as? NSButton].compactMap { $0 } + view.subviews.flatMap(buttons) }
+        try XCTUnwrap(buttons(in: try XCTUnwrap(window.attachedSheet?.contentView)).first { $0.title == "Allow" }).performClick(nil)
+        let decision = try metadata(try await asked.value)
+        XCTAssertEqual(decision["allowed"] as? Bool, true)
+    }
+
+    /// The processes that run a design's program, or wait to run the next one.
+    private func programProcesses() throws -> Set<String> {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "worker.py --(await-build|request)"]
+        process.standardOutput = output
+        try process.run()
+        let list = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return Set(String(decoding: list, as: UTF8.self).split(separator: "\n").map(String.init))
+    }
+
+    @MainActor
+    private func waitUntil(line: UInt = #line, _ condition: () throws -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while try !condition() {
+            guard ContinuousClock.now < deadline else { XCTFail("Timed out.", line: line); throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    @MainActor
+    private func uploadProgram(_ source: String, task: [String: Any], token: String) async throws -> String {
+        var upload = URLRequest(url: try XCTUnwrap(URL(string: "\(try XCTUnwrap(task["uploadURL"] as? String))?name=program.py")))
+        upload.httpMethod = "POST"; upload.httpBody = Data(source.utf8); upload.timeoutInterval = 10
+        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        upload.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (uploaded, _) = try await URLSession(configuration: .ephemeral).data(for: upload)
+        return try XCTUnwrap((JSONSerialization.jsonObject(with: uploaded) as? [String: Any])?["fileID"] as? String)
+    }
+
+    /// Behaves as Claude Code 2.1.354 was seen to do: it leaves a call without
+    /// a word when the head of the response, or progress reported for its own
+    /// token, doesn't come in time (60 and 300 seconds there).
+    @MainActor
+    private final class ImpatientAgent {
+        private let session = URLSession(configuration: .ephemeral)
+        private let endpoint: URL, token: String
+        private var lastID = 0
+        private(set) var progress = 0
+
+        init(endpoint: String, token: String) throws {
+            self.endpoint = try XCTUnwrap(URL(string: endpoint)); self.token = token
+        }
+        deinit { session.invalidateAndCancel() }
+
+        func call(_ name: String, _ arguments: [String: Any], patience: Duration) async throws -> [String: Any] {
+            lastID += 1; progress = 0
+            let id = lastID
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"; request.timeoutInterval = 120
+            for (name, value) in ["Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer \(token)",
+                                  "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": name] {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": "tools/call", "params": [
+                "name": name, "arguments": arguments, "_meta": ["progressToken": id, "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                                                "io.modelcontextprotocol/clientCapabilities": [:]] as [String: Any]]])
+            var heard = ContinuousClock.now
+            let work = Task { [session, request] in
+                let (bytes, response) = try await session.bytes(for: request)
+                heard = .now
+                let isStream = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") == "text/event-stream"
+                for try await line in bytes.lines where !isStream || line.hasPrefix("data: ") {
+                    let message = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.dropFirst(isStream ? 6 : 0).utf8)) as? [String: Any])
+                    if message["id"] as? Int == id {
+                        let result = try XCTUnwrap(message["result"] as? [String: Any], line)
+                        guard result["isError"] as? Bool != true else { throw LADError.message(line) }
+                        return result
+                    }
+                    guard message["method"] as? String == "notifications/progress",
+                          (message["params"] as? [String: Any])?["progressToken"] as? Int == id else { continue }
+                    heard = .now; self.progress += 1
+                }
+                throw LADError.message("The response ended without an answer.")
+            }
+            let watch = Task {
+                while ContinuousClock.now - heard < patience { try await Task.sleep(for: .milliseconds(20)) }
+                work.cancel()
+            }
+            defer { watch.cancel() }
+            return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        }
+    }
+
+    @MainActor
+    /// Accepts anything but doesn't ask for event streams, so even a long call is answered with plain JSON.
     private func httpTool(_ client: URLSession, endpoint: String, token: String, name: String, arguments: [String: Any]) async throws -> [String: Any] {
         var request = URLRequest(url: try XCTUnwrap(URL(string: endpoint)))
         request.httpMethod = "POST"; request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue("2025-11-25", forHTTPHeaderField: "MCP-Protocol-Version")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": UUID().uuidString, "method": "tools/call", "params": ["name": name, "arguments": arguments]])

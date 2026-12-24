@@ -233,6 +233,61 @@ final class LoopbackHTTPServerTests: XCTestCase {
     }
 
     @MainActor
+    func testAResponseInPartsSendsEachPartAsSoonAsItIsMade() async throws {
+        let large = Data(repeating: 97, count: 24 * 1024 * 1024)
+        var received: CheckedContinuation<Void, Never>?
+        var parts = [Data("first\n".utf8), Data("second\n".utf8), large]
+        let server = LoopbackHTTPServer { _ in
+            var response = LoopbackHTTPResponse(status: 200, headers: ["Content-Type": "text/event-stream"])
+            response.parts = {
+                // The client has the first part before the second is made.
+                if parts.count == 2 { await withCheckedContinuation { received = $0 } }
+                return parts.isEmpty ? nil : parts.removeFirst()
+            }
+            return response
+        }
+        let port = try await server.start()
+        defer { server.stop() }
+        let raw = RawClient(port: port)
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n" +
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+        try await raw.send(Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n".utf8), awaiting: head + "6\r\nfirst\n\r\n")
+        received?.resume()
+        let rest = try await raw.rest()
+        XCTAssertEqual(rest, Data("7\r\nsecond\n\r\n1800000\r\n".utf8) + large + Data("\r\n0\r\n\r\n".utf8))
+        parts = [large]
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(from: URL(string: "http://127.0.0.1:\(port)/")!)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, large)
+    }
+
+    @MainActor
+    func testClientsThatLeaveOrStopReadingEndAResponseInParts() async throws {
+        let ended = [expectation(description: "Left"), expectation(description: "Stopped reading")]
+        let server = LoopbackHTTPServer(transferTime: .milliseconds(300)) { request in
+            var response = LoopbackHTTPResponse(status: 200), sent = false
+            let stalled = request.target == "/stalled"
+            response.parts = {
+                guard sent else { sent = true; return Data(repeating: 97, count: stalled ? 24 * 1024 * 1024 : 1) }
+                do { try await Task.sleep(for: .seconds(60)) } catch { ended[stalled ? 1 : 0].fulfill() }
+                return nil
+            }
+            return response
+        }
+        let port = try await server.start()
+        defer { server.stop() }
+        let leaving = URLSession(configuration: .ephemeral).dataTask(with: URL(string: "http://127.0.0.1:\(port)/left")!)
+        leaving.resume()
+        try await Task.sleep(for: .milliseconds(200))
+        leaving.cancel()
+        let stalled = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        stalled.start(queue: .main)
+        stalled.send(content: Data("GET /stalled HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+        await fulfillment(of: ended, timeout: 5)
+        stalled.cancel()
+    }
+
+    @MainActor
     func testInvalidResponseHeadersCannotInjectAnotherResponse() async throws {
         let server = LoopbackHTTPServer { _ in
             LoopbackHTTPResponse(status: 200, headers: ["X-Test": "value\r\nInjected: yes"])
@@ -288,6 +343,15 @@ final class LoopbackHTTPServerTests: XCTestCase {
         func send(_ request: Data, awaiting response: String) async throws {
             awaited = Data(response.utf8)
             _ = try await exchange(request)
+        }
+
+        /// What arrives after `send` until the server closes the connection.
+        func rest() async throws -> Data {
+            awaited = nil; response = Data()
+            return try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                receive()
+            }
         }
 
         func close() { connection.cancel() }

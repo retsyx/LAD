@@ -50,6 +50,8 @@ final class ExternalAgentServer: ObservableObject {
         let task: Task<LoopbackHTTPResponse, Never>
     }
     private var mcpRequests: [MCPRequestKey: MCPRequestOperation] = [:]
+    /// How often a client hears that its tool call is still running.
+    var progressInterval: Duration = .seconds(15)
 
     private final class AgentTask {
         let session: ProjectAgentSession
@@ -294,11 +296,58 @@ final class ExternalAgentServer: ObservableObject {
             }
             return Self.httpError(400, "This MCP method requires a request ID.")
         }
-        return await runMCPRequest(clientID: client.id, id: id!, method: method) { [weak self] in
+        let answer: @MainActor () async -> LoopbackHTTPResponse = { [weak self] in
             guard let self else { return Self.httpError(503, "The LAD server is unavailable.") }
-            return await self.performMCP(method: method, params: params, id: id!, modern: modern, version: version, client: client)
+            return await self.runMCPRequest(clientID: client.id, id: id!, method: method) { [weak self] in
+                guard let self else { return Self.httpError(503, "The LAD server is unavailable.") }
+                return await self.performMCP(method: method, params: params, id: id!, modern: modern, version: version, client: client)
+            }
         }
+        guard method == "tools/call", accepted.contains("text/event-stream") else { return await answer() }
+        let token = (params["_meta"] as? [String: Any])?["progressToken"].flatMap { Self.validRequestID($0) ? $0 : nil }
+        return await reportingProgress(token: token, of: answer)
     }
+
+    /// A tool may take as long as it needs, but clients give up on a call they
+    /// hear nothing of: Claude Code after a minute without a response's head or
+    /// five without progress. A call that is not answered soon therefore gets
+    /// an event stream, which reports progress until it carries the answer.
+    func reportingProgress(token: Any?, of answer: @escaping @MainActor () async -> LoopbackHTTPResponse) async -> LoopbackHTTPResponse {
+        enum Event { case progress(Int), answer(LoopbackHTTPResponse) }
+        let (events, continuation) = AsyncStream.makeStream(of: Event.self)
+        let call = Task {
+            continuation.yield(.answer(await answer()))
+            continuation.finish()
+        }
+        let clock = Task { [progressInterval] in
+            for count in 1... {
+                do { try await Task.sleep(for: progressInterval) } catch { return }
+                continuation.yield(.progress(count))
+            }
+        }
+        // Ends with the answer, or when the client is gone.
+        continuation.onTermination = { _ in call.cancel(); clock.cancel() }
+        switch await events.first(where: { _ in true }) {
+        case .answer(let response): return response
+        case nil: return LoopbackHTTPResponse(status: 204)
+        case .progress: break
+        }
+        var response = LoopbackHTTPResponse(status: 200, headers: ["Content-Type": "text/event-stream"])
+        response.parts = {
+            switch await events.first(where: { _ in true }) {
+            case .answer(let response):
+                // A cancelled call has no answer.
+                return response.body.isEmpty ? nil : Self.event(response.body)
+            case .progress(let count):
+                guard let token else { return Data(":\n\n".utf8) }
+                return Self.event(Self.json(200, ["jsonrpc": "2.0", "method": "notifications/progress",
+                                                  "params": ["progressToken": token, "progress": count]]).body)
+            case nil: return nil
+            }
+        }
+        return response
+    }
+    private static func event(_ message: Data) -> Data { Data("event: message\ndata: ".utf8) + message + Data("\n\n".utf8) }
 
     /// Request identity belongs to an authenticated client, independently of
     /// application task IDs and of the short-lived HTTP connection.
@@ -536,14 +585,14 @@ final class ExternalAgentServer: ObservableObject {
                         }
                 }
             }
-            guard runningCalls < 2 else { throw LADError.message("LAD is running two external CAD operations. Retry when one finishes.") }
-            runningCalls += 1
-            defer { runningCalls -= 1 }
+            // A question waits for the user and takes no processing.
+            let slots = tool.host.requestsPermission ? 0 : 1
+            guard runningCalls + slots <= 2 else { throw LADError.message("LAD is running two external CAD operations. Retry when one finishes.") }
+            runningCalls += slots
+            defer { runningCalls -= slots; task.lastUsed = Date() }
             var nativeArguments = arguments
             nativeArguments.removeValue(forKey: "taskID")
-            return try await withTaskCancellationHandler {
-                mcpResult(try await task.session.call(name: name, arguments: nativeArguments), taskID: id)
-            } onCancel: { Task { @MainActor [weak self] in self?.endTask(id, status: "canceled") } }
+            return mcpResult(try await task.session.call(name: name, arguments: nativeArguments), taskID: id)
         }
     }
 
@@ -643,8 +692,8 @@ final class ExternalAgentServer: ObservableObject {
             pending.state.finishExternalAgentAudit(id: id, status: "canceled")
         }
     }
-    private func expireTasks() {
-        for (id, task) in tasks where !task.session.isBusy && Date().timeIntervalSince(task.lastUsed) > 30 * 60 { endTask(id, status: "interrupted") }
+    func expireTasks(at now: Date = Date()) {
+        for (id, task) in tasks where !task.session.isBusy && now.timeIntervalSince(task.lastUsed) > 30 * 60 { endTask(id, status: "interrupted") }
     }
     private func endTask(_ id: UUID, status: String) {
         guard let task = tasks.removeValue(forKey: id) else { return }

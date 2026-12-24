@@ -13,6 +13,9 @@ struct LoopbackHTTPResponse {
     let status: Int
     var headers: [String: String]
     let body: Data
+    /// Sent in place of `body`, each part as soon as it is made, until nil.
+    /// When the client is gone, the task that waits for a part is cancelled.
+    var parts: (@MainActor @Sendable () async -> Data?)?
 
     init(status: Int, headers: [String: String] = [:], body: Data = Data()) {
         self.status = status
@@ -34,8 +37,9 @@ struct LoopbackHTTPResponse {
         guard valid else {
             return Self(status: 500, body: Data("The local server returned an invalid response.".utf8)).encoded()
         }
-        let payload = status == 204 ? Data() : body
-        var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\nConnection: close\r\nContent-Length: \(payload.count)\r\n"
+        let payload = status == 204 || parts != nil ? Data() : body
+        let framing = parts == nil ? "Content-Length: \(payload.count)" : "Transfer-Encoding: chunked"
+        var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\nConnection: close\r\n\(framing)\r\n"
         var suppliedContentType = false
         for (name, value) in headers.sorted(by: { $0.key.lowercased() < $1.key.lowercased() }) {
             let lower = name.lowercased()
@@ -48,6 +52,11 @@ struct LoopbackHTTPResponse {
         var result = Data(head.utf8)
         if !omitBody { result.append(payload) }
         return result
+    }
+
+    /// One part of a body whose length is not known in advance; an empty one ends it.
+    fileprivate static func chunk(_ part: Data) -> Data {
+        Data("\(String(part.count, radix: 16))\r\n".utf8) + part + Data("\r\n".utf8)
     }
 
     private static func reason(_ status: Int) -> String {
@@ -78,7 +87,7 @@ struct LoopbackHTTPResponse {
 }
 
 /// A deliberately small HTTP/1.1 boundary: one length-delimited request per
-/// connection, no proxies, transfer codings, pipelining, or HTTP upgrades.
+/// connection, no proxies, request transfer codings, pipelining, or HTTP upgrades.
 struct LoopbackHTTPParser {
     struct Failure: Error {
         let status: Int
@@ -352,7 +361,8 @@ final class LoopbackHTTPServer {
                     task = Task { [weak self] in
                         let response = await owner.handler(request)
                         guard !Task.isCancelled else { return }
-                        self?.respond(response, omitBody: request.method == "HEAD")
+                        if let parts = response.parts { await self?.send(response, in: parts) }
+                        else { self?.respond(response, omitBody: request.method == "HEAD") }
                     }
                     // Once the request is complete, any further data is an
                     // unsupported pipelined request. EOF cancels ongoing work.
@@ -368,16 +378,37 @@ final class LoopbackHTTPServer {
 
         private func respond(_ response: LoopbackHTTPResponse, omitBody: Bool = false) {
             guard !closed else { return }
+            limitSending()
+            connection.send(content: response.encoded(omitBody: omitBody), completion: .contentProcessed { [weak self] _ in
+                Task { @MainActor in self?.close() }
+            })
+        }
+
+        private func send(_ response: LoopbackHTTPResponse, in parts: @MainActor @Sendable () async -> Data?) async {
+            await send(response.encoded())
+            while let part = await parts() { await send(LoopbackHTTPResponse.chunk(part)) }
+            await send(LoopbackHTTPResponse.chunk(Data()))
+            close()
+        }
+
+        private func send(_ data: Data) async {
+            guard !closed else { return }
+            limitSending()
+            let error = await withCheckedContinuation { continuation in
+                connection.send(content: data, completion: .contentProcessed { continuation.resume(returning: $0) })
+            }
+            readDeadline?.cancel(); readDeadline = nil
+            if error != nil { close() }
+        }
+
+        /// CAD execution has no elapsed-time limit. Once it finishes, a client
+        /// that stops reading must not retain a connection forever.
+        private func limitSending() {
             readDeadline?.cancel()
-            // CAD execution has no elapsed-time limit. Once it finishes, a
-            // client that stops reading must not retain a connection forever.
             readDeadline = Task { [weak self, transferTime] in
                 do { try await Task.sleep(for: transferTime) } catch { return }
                 self?.close()
             }
-            connection.send(content: response.encoded(omitBody: omitBody), completion: .contentProcessed { [weak self] _ in
-                Task { @MainActor in self?.close() }
-            })
         }
     }
 }
