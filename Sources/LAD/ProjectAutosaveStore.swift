@@ -105,17 +105,18 @@ actor ProjectAutosaveStore {
             return directory
         }
         let preferred = preferredURL.flatMap { url -> URL? in
-            guard Self.isProjectFile(url), previous?.url.path == url.standardizedFileURL.path ||
+            guard Self.isProjectFile(url), previous?.url.path == url.standardizedFileURL.path || conflict?.file.matches(url) == true ||
                     portable.fileOrigin?.matches(url) == true || isManaged(url, directory: managedLocation()) else { return nil }
             return ProjectFileOrigin.documentURL(url)
         }
         let reopened = preferred.map { portable.fileOrigin != previous?.sourceOrigin && portable.fileOrigin?.matches($0) == true } ?? false
         // Once another file of the design is open, the former one isn't its.
-        let candidates = reopened ? [preferred] : [previous?.url, preferred]
-        var source = candidates.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) }
-        if let proposed = source,
+        // Overwriting concerns the file asked about, even when that is gone.
+        let candidates = reopened || conflict != nil ? [preferred] : [previous?.url, preferred]
+        var source = candidates.compactMap { $0 }.first { conflict != nil || FileManager.default.fileExists(atPath: $0.path) }
+        if conflict == nil, let proposed = source,
            previous?.url.standardizedFileURL.path != proposed.standardizedFileURL.path || reopened {
-            source = try ownedSource(proposed, project: portable, projectID: projectID, previous: previous, resolving: conflict)
+            source = try ownedSource(proposed, project: portable, projectID: projectID, previous: previous)
         }
         if source == nil, previous != nil || preferred.map({ portable.fileOrigin?.matches($0) == true }) == true {
             throw ProjectFileMissing()
@@ -431,9 +432,25 @@ actor ProjectAutosaveStore {
         return place
     }
 
-    /// The file as a conflict names it, even when it can't be read as a design.
-    func fileConflict(at url: URL) -> ProjectSaveConflict {
-        ProjectSaveConflict(file: ProjectFileOrigin(url: url, data: (try? ProjectStore.readArchive(from: url)) ?? Data()))
+    /// The question to ask about what is in the design's place, whatever it is.
+    func fileConflict(at url: URL, projectID: UUID) -> ProjectSaveConflict {
+        let content: ProjectSaveConflict.Content
+        do { content = try ProjectStore.read(from: url, caching: false).projectID == projectID ? .newerVersion : .anotherDesign }
+        catch { content = Self.isUnsupported(url) ? .laterLAD : .unreadable }
+        return ProjectSaveConflict(file: Self.observed(url), content: content)
+    }
+
+    /// What tells the item at a design's place from any other: its manifest,
+    /// or the item itself while it has none that can be read.
+    private nonisolated static func observed(_ url: URL) -> ProjectFileOrigin {
+        if let manifest = try? ProjectStore.readArchive(from: url) { return ProjectFileOrigin(url: url, data: manifest) }
+        let items = [url, url.appendingPathComponent("project.json")].map { item in
+            var information = stat()
+            guard lstat(item.path, &information) == 0 else { return "none" }
+            let modified = information.st_mtimespec
+            return "\(information.st_ino) \(information.st_mode & S_IFMT) \(information.st_size) \(modified.tv_sec).\(modified.tv_nsec)"
+        }
+        return ProjectFileOrigin(url: url, data: Data(items.joined(separator: "\n").utf8))
     }
 
     /// Whether a name is taken, also by a link that leads nowhere.
@@ -537,8 +554,11 @@ actor ProjectAutosaveStore {
         return written.origin
     }
 
-    /// Puts a complete new package in place of whatever is there.
-    static func publish(_ project: LADProject, to url: URL, preparedIn directory: (URL) -> URL? = replacementDirectory) throws -> Data {
+    /// Puts a complete new package in place of whatever is there, which stays
+    /// whole when that fails. `overwriting` also replaces a folder that is
+    /// closed to its owner, and `beforePublication` can still refuse it.
+    static func publish(_ project: LADProject, to url: URL, preparedIn directory: (URL) -> URL? = replacementDirectory,
+                        overwriting: Bool = false, beforePublication: (() throws -> Void)? = nil) throws -> Data {
         let manager = FileManager.default, folder = url.deletingLastPathComponent(), container = directory(folder)
         let staging = container?.appendingPathComponent(url.lastPathComponent, isDirectory: true)
             ?? folder.appendingPathComponent(".LAD-copy-\(UUID().uuidString).lad", isDirectory: true)
@@ -547,12 +567,26 @@ actor ProjectAutosaveStore {
             try? manager.removeItem(at: container ?? staging)
         }
         let manifest = try ProjectStore.write(project, to: staging, thumbnail: project.thumbnailData)
-        if manager.fileExists(atPath: url.path) {
-            _ = try manager.replaceItemAt(url, withItemAt: staging, options: .usingNewMetadataOnly)
-        } else {
-            try ExclusiveRename.move(staging, to: url)
-        }
+        try beforePublication?()
         var information = stat()
+        if lstat(url.path, &information) != 0 {
+            try ExclusiveRename.move(staging, to: url)
+        } else if information.st_mode & S_IFMT == S_IFLNK {
+            // The link goes, never the item it leads to.
+            let target = try manager.destinationOfSymbolicLink(atPath: url.path)
+            try manager.removeItem(at: url)
+            do { try ExclusiveRename.move(staging, to: url) }
+            catch { try? manager.createSymbolicLink(atPath: url.path, withDestinationPath: target); throw error }
+        } else {
+            // Such a folder can't be moved aside.
+            let mode = information.st_mode & ~S_IFMT, isClosed = overwriting && information.st_mode & S_IFMT == S_IFDIR && mode & S_IRWXU != S_IRWXU
+            if isClosed { chmod(url.path, mode | S_IRWXU) }
+            do { _ = try manager.replaceItemAt(url, withItemAt: staging, options: .usingNewMetadataOnly) }
+            catch where (try? ProjectStore.readArchive(from: url)) != manifest {
+                if isClosed { chmod(url.path, mode) }
+                throw error
+            } catch {} // Only removing the former item failed.
+        }
         if lstat(url.path, &information) == 0, information.st_flags & UInt32(UF_HIDDEN) != 0 {
             _ = chflags(url.path, information.st_flags & ~UInt32(UF_HIDDEN))
         }
@@ -633,8 +667,7 @@ actor ProjectAutosaveStore {
                     // Ownership is checked here, under the write coordinator.
                     // A removed/replaced source cannot become a new destination.
                     func checkOwnership() throws {
-                        guard Self.isOccupied(old),
-                              try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
+                        guard try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
                             throw ProjectFileMissing()
                         }
                     }
@@ -642,7 +675,7 @@ actor ProjectAutosaveStore {
                     self.didReach?(.checked, old)
                     // Preparing the save takes time, in which a program that
                     // doesn't coordinate can write. Its version isn't replaced.
-                    let manifest = replaces ? try Self.publish(project, to: old)
+                    let manifest = replaces ? try Self.publish(project, to: old, overwriting: true, beforePublication: checkOwnership)
                         : try ProjectStore.write(project, to: old, thumbnail: project.thumbnailData, beforePublication: checkOwnership)
                     self.didReach?(.published, old)
                     let saved = try Self.receipt(at: old, manifest: manifest)
@@ -679,27 +712,23 @@ actor ProjectAutosaveStore {
 
     private func canUpdate(_ url: URL, project: LADProject, projectID: UUID, previous: SavedFile?,
                            resolving conflict: ProjectSaveConflict?) throws -> Bool {
-        let authorization = conflict?.file.matches(url) == true ? conflict?.file : nil
-        guard let current = try? Self.fingerprint(url) else {
-            // Overwriting also replaces a package without its manifest.
-            return authorization != nil && authorization?.sha256 == fileConflict(at: url).file.sha256
-        }
+        let isAnswered = conflict?.file.matches(url) == true
+        // The answer was about this item, or nothing is in the way any more.
+        if isAnswered, !Self.isOccupied(url) || Self.observed(url).sha256 == conflict?.file.sha256 { return true }
         let supplied = project.fileOrigin.flatMap { $0.matches(url) ? $0 : nil }
         let prior = previous.flatMap { $0.origin.matches(url) ? $0 : nil }
         let (baseline, fingerprint) = Self.baseline(supplied: supplied, prior: prior)
-        if authorization == nil, fingerprint == current { return true }
-        let bytes: Data
-        do { bytes = try ProjectStore.readArchive(from: url) }
-        catch {
-            // An item that can't be read is never taken for the design's file.
-            if authorization == nil { return false }
-            throw error
+        let current = try? Self.fingerprint(url)
+        if let current, fingerprint == current { return true }
+        // An item that can't be read is never taken for the design's file.
+        guard current != nil, let manifest = try? ProjectStore.readArchive(from: url) else {
+            if isAnswered { throw fileConflict(at: url, projectID: projectID) }
+            return false
         }
-        let observed = ProjectFileOrigin(url: url, data: bytes)
-        if let expected = authorization ?? baseline {
-            guard observed.sha256 == expected.sha256 else { throw ProjectSaveConflict(file: observed) }
-            return true
-        }
+        let observed = ProjectFileOrigin(url: url, data: manifest)
+        if observed.sha256 == baseline?.sha256 { return true }
+        if isAnswered { throw fileConflict(at: url, projectID: projectID) }
+        if baseline != nil { throw ProjectSaveConflict(file: observed) }
         // A caller without an opening baseline may adopt an identical complete
         // document, but may never infer ownership from matching geometry alone.
         guard (try? ProjectStore.projectID(at: url)) == projectID,
@@ -722,13 +751,13 @@ actor ProjectAutosaveStore {
         return (prior?.origin ?? supplied, prior?.fingerprint)
     }
 
-    private func ownedSource(_ url: URL, project: LADProject, projectID: UUID, previous: SavedFile?, resolving conflict: ProjectSaveConflict?) throws -> URL? {
+    private func ownedSource(_ url: URL, project: LADProject, projectID: UUID, previous: SavedFile?) throws -> URL? {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var outcome: Result<URL?, Error>?
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
             outcome = Result {
-                guard Self.isProjectFile(readable), try self.canUpdate(readable, project: project, projectID: projectID, previous: previous, resolving: conflict) else { return nil }
+                guard Self.isProjectFile(readable), try self.canUpdate(readable, project: project, projectID: projectID, previous: previous, resolving: nil) else { return nil }
                 return readable
             }
         }

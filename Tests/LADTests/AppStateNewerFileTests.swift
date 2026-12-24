@@ -1131,6 +1131,7 @@ final class AppStateNewerFileTests: XCTestCase {
         state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
         // Without waiting for more of the file, which is complete.
         try await fixture.waitUntil("the design asks") { state.saveConflict != nil }
+        XCTAssertEqual(state.saveConflict?.content, .laterLAD)
         try await state.resolveSaveConflict(.overwrite)
         XCTAssertNil(state.saveConflict); XCTAssertFalse(state.hasUnsavedChanges)
         let files = try fixture.designs()

@@ -1028,7 +1028,7 @@ final class AppState {
             if holdsDerivedSaves, givenProjectName == nil, !hasChangesSinceSaved() { hasUnsavedChanges = false; return }
             do { return try await saveProjectNow() }
             catch where error is ProjectSaveConflict || error is ProjectFileMissing {
-                let found = remaining > 0 ? try await bringInNewerFileWhileClosing(error) : false
+                let found = remaining > 0 ? try await bringInNewerFileWhileClosing() : false
                 if found, !hasUnsavedChanges { return }
                 guard found || (remaining > 0 && error is ProjectSaveConflict) else { recordSaveFailure(error); throw error }
             }
@@ -1070,7 +1070,7 @@ final class AppState {
 
     /// Whether the file that refused a save was a newer one. Nothing changed
     /// here leaves nothing to save, even while only part of it has arrived.
-    private func bringInNewerFileWhileClosing(_ refusal: any Error) async throws -> Bool {
+    private func bringInNewerFileWhileClosing() async throws -> Bool {
         for delay in [100, 200, 400, 800, nil] {
             do {
                 let found = try await bringInNewerFile(displaying: false)
@@ -1084,7 +1084,7 @@ final class AppState {
             }
         }
         guard hasChangesSinceSaved() else { hasUnsavedChanges = false; saveStatus = nil; return true }
-        let conflict = await unreadableFileConflict(refusal)
+        let conflict = await unreadableFileConflict()
         recordSaveFailure(conflict)
         throw conflict
     }
@@ -4712,17 +4712,20 @@ final class AppState {
         startedSaves += 1
         saveStatus = "Saving…"; hasUnsavedChanges = true
         do {
-            // The file can have another name since the design asked.
-            if let url = await autosaveStore.locateFile(projectID: projectID, at: conflict.file.url, movedTo: movedProjectURL, savedSequence: savedSequence) {
+            // The file can have another name since the design asked. A link in
+            // its place is what the choice is about, not the item it leads to.
+            var file = autosavedProjectURL ?? conflict.file.url
+            if let url = await autosaveStore.locateFile(projectID: projectID, at: file, movedTo: movedProjectURL, savedSequence: savedSequence) {
                 guard projectSessionID == session else { return }
                 followFile(to: url)
-                conflict.file.url = ProjectFileOrigin.canonicalURL(url)
+                file = url
             }
+            conflict.file.url = ProjectFileOrigin.canonicalURL(file)
             switch choice {
             case .cancel: return
-            case .overwrite: try await overwriteChangedFile(conflict)
-            case .keepBoth: try await loadNewerFile(conflict, keepingCopy: true, displaying: !closing)
-            case .useNewer: try await loadNewerFile(conflict, keepingCopy: false, displaying: !closing)
+            case .overwrite: try await overwriteChangedFile(conflict, at: file)
+            case .keepBoth: try await loadNewerFile(at: file, keepingCopy: true, displaying: !closing)
+            case .useNewer: try await loadNewerFile(at: file, keepingCopy: false, displaying: !closing)
             }
         } catch {
             if projectSessionID == session { recordSaveFailure(error) }
@@ -4731,8 +4734,8 @@ final class AppState {
         if closing { try await flushProject() }
     }
 
-    private func overwriteChangedFile(_ conflict: ProjectSaveConflict) async throws {
-        let session = projectSessionID, file = conflict.file.url
+    private func overwriteChangedFile(_ conflict: ProjectSaveConflict, at file: URL) async throws {
+        let session = projectSessionID
         // The file can have been given a name since the design asked.
         if fileNameIsNew, !pendingProjectRename,
            let changed = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: file) }).value,
@@ -4758,8 +4761,8 @@ final class AppState {
 
     /// Shows the newer file in this window. The version shown until now is
     /// first saved beside it as a design of its own, or given up.
-    private func loadNewerFile(_ conflict: ProjectSaveConflict, keepingCopy: Bool, displaying: Bool) async throws {
-        let session = projectSessionID, url = conflict.file.url, identity = UUID()
+    private func loadNewerFile(at url: URL, keepingCopy: Bool, displaying: Bool) async throws {
+        let session = projectSessionID, identity = UUID()
         var copy: (url: URL, origin: ProjectFileOrigin)?
         while projectSessionID == session {
             let open = projectSnapshot(), sequence = autosaveSequence
@@ -4771,8 +4774,9 @@ final class AppState {
             do { file = try await Self.readWholeProject(at: url) }
             catch {
                 guard projectSessionID == session else { return }
+                let reason = "“\(url.deletingPathExtension().lastPathComponent)” could not be opened."
                 let failure = ProjectSaveFailure.describing(error, reading: url)
-                guard let copy else { throw failure }
+                guard let copy else { throw LADError.message("\(reason) \(failure.localizedDescription)") }
                 // The copy holds everything here, so the window goes on in it.
                 projectID = identity
                 projectName = ProjectAutosaveStore.projectName(ofFileAt: copy.url)
@@ -4785,7 +4789,7 @@ final class AppState {
                 savedProject = Self.withoutPreviews(projectSnapshot())
                 saveConflict = nil; saveStatus = nil; hasUnsavedChanges = false
                 if autosaveSequence != sequence { autosave() }
-                self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(failure.localizedDescription)"
+                self.error = "\(reason) This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(failure.localizedDescription)"
                 return
             }
             let givenName = autosaveStore.givenName(of: file, at: url)
@@ -4948,7 +4952,7 @@ final class AppState {
     /// chooses, as when both versions changed.
     private func giveUpOnNewerFile() async {
         let session = projectSessionID
-        let conflict = await unreadableFileConflict(refusedSave)
+        let conflict = await unreadableFileConflict()
         guard projectSessionID == session, !Task.isCancelled else { return }
         newerFileWaits = false
         let queueWaits = queueCanAdvance && !queuePaused && !queuedRequests.isEmpty
@@ -4956,9 +4960,8 @@ final class AppState {
         recordSaveFailure(conflict)
     }
 
-    private func unreadableFileConflict(_ refusal: (any Error)?) async -> ProjectSaveConflict {
-        if let conflict = refusal as? ProjectSaveConflict { return conflict }
-        return await autosaveStore.fileConflict(at: autosavedProjectURL ?? ProjectAutosaveStore.defaultDirectory)
+    private func unreadableFileConflict() async -> ProjectSaveConflict {
+        await autosaveStore.fileConflict(at: autosavedProjectURL ?? ProjectAutosaveStore.defaultDirectory, projectID: projectID)
     }
 
     /// Whether there was a newer file. Throws while only part of it has arrived.
@@ -5015,7 +5018,7 @@ final class AppState {
                 else { show(merge, of: file, givenName: nil, displaying: displaying); fileNameIsNew = true }
             } else if let origin = file.fileOrigin {
                 hasUnsavedChanges = true
-                recordSaveFailure(ProjectSaveConflict(file: origin))
+                recordSaveFailure(ProjectSaveConflict(file: origin, content: file.projectID == projectID ? .newerVersion : .anotherDesign))
             }
             return true
         }

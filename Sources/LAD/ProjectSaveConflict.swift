@@ -30,9 +30,17 @@ struct ProjectFileOrigin: Sendable, Equatable {
 }
 
 struct ProjectSaveConflict: LocalizedError, Sendable, Equatable {
+    /// What a save would replace.
+    enum Content { case newerVersion, laterLAD, anotherDesign, unreadable }
+
     var file: ProjectFileOrigin
+    var content = Content.newerVersion
     var errorDescription: String? {
-        "The design was also changed elsewhere. Choose which version to keep."
+        switch content {
+        case .newerVersion, .laterLAD: "The design was also changed elsewhere. Choose which version to keep."
+        case .anotherDesign: "Another design is in this one’s place. Choose which to keep."
+        case .unreadable: "The design’s file can’t be read. Choose what to keep."
+        }
     }
 
     /// Reading the same file again finds the same conflict.
@@ -94,12 +102,24 @@ enum ProjectSaveConflictPrompt {
     }
 
     static func alert(_ conflict: ProjectSaveConflict) -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = "“\(conflict.file.url.deletingPathExtension().lastPathComponent)” was also changed elsewhere."
-        alert.informativeText = "Keep Both saves your version as a copy and opens the newer version. Overwrite replaces the newer version with yours."
+        let alert = NSAlert(), name = "“\(conflict.file.url.deletingPathExtension().lastPathComponent)”"
+        switch conflict.content {
+        case .newerVersion:
+            alert.messageText = "\(name) was also changed elsewhere."
+            alert.informativeText = "Keep Both saves your version as a copy and opens the newer version. Overwrite replaces the newer version with yours."
+        case .laterLAD:
+            alert.messageText = "\(name) was also changed in a later version of LAD."
+            alert.informativeText = "Keep Both saves your version as a copy and leaves the newer version as it is. Overwrite replaces the newer version with yours."
+        case .anotherDesign:
+            alert.messageText = "Another design is in the place of \(name)."
+            alert.informativeText = "Keep Both saves your design as a copy and opens the other one. Overwrite deletes the other design."
+        case .unreadable:
+            alert.messageText = "\(name) can’t be read."
+            alert.informativeText = "Keep Both saves your version as a copy and leaves the file as it is. Overwrite replaces the file with your version."
+        }
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Keep Both")
-        alert.addButton(withTitle: "Use Newer Version")
+        alert.addButton(withTitle: conflict.content == .anotherDesign ? "Use Other Design" : "Use Newer Version")
         alert.addButton(withTitle: "Overwrite").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         return alert
