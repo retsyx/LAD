@@ -390,49 +390,64 @@ final class ClaudeCodeJobTests: XCTestCase {
     func testNetworkRequestsAreDeniedUntilAPermissionIsAllowed() async throws {
         let fixture = try ClaudeFixture(scenario: """
         init()
-        def ask(identity, tool, values):
-            send({'type': 'control_request', 'request_id': identity, 'request': {'subtype': 'can_use_tool', 'tool_name': tool, 'input': values}})
-            return read()['response']['response']['behavior']
-        first = ask('net-1', 'SandboxNetworkAccess', {'host': 'pypi.org'})
+        answers = [ask('SandboxNetworkAccess', {'host': 'pypi.org'}),
+                   ask('WebFetch', {'url': 'https://example.com/early', 'prompt': 'summarize'})]
         steer = read()
         lifecycle(steer['uuid'], 'queued')
-        second = ask('net-2', 'SandboxNetworkAccess', {'host': 'files.pythonhosted.org'})
-        fetch = ask('net-3', 'WebFetch', {'url': 'https://example.com/doc', 'prompt': 'summarize'})
-        other = ask('net-4', 'Write', {'file_path': '/etc/hosts'})
+        answers += [ask('SandboxNetworkAccess', {'host': 'files.pythonhosted.org'}),
+                    ask('WebFetch', {'url': 'https://example.com/doc', 'prompt': 'summarize'}),
+                    ask('Write', {'file_path': '/etc/hosts'})]
         lifecycle(steer['uuid'], 'completed')
-        result({'status': 'message', 'message': ','.join([first, second, fetch, other]), 'model': None, 'assetIDs': []})
+        result({'status': 'message', 'message': json.dumps(answers), 'model': None, 'assetIDs': []})
         """)
         defer { fixture.remove() }
         let capture = ClaudeCapture()
         let job = fixture.job(capture: capture)
         defer { job.cancel() }
         let task = Task { try await job.run(input: Data("initial".utf8)) }
-        try await waitUntil { capture.events.contains { $0.title == "Network access denied" } }
+        try await waitUntil { capture.events.filter { $0.title == "Network access denied" }.count == 2 }
         job.grantNetworkAccess(for: "Install an optional mesh helper")
         _ = try await job.steer(text: "Continue with the approved installation")
-        let data = try await task.value
-        let response = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(response["message"] as? String, "deny,allow,allow,deny",
+        let answers = try await answers(AgentTaskResponse(data: task.value, additions: 0))
+        XCTAssertEqual(answers.map { $0["behavior"] as? String }, ["deny", "deny", "allow", "allow", "deny"],
                        "Hosts and fetches need an allowed decision; other prompts stay declined")
+        for refused in answers.prefix(2) {
+            XCTAssertTrue((refused["message"] as? String ?? "").contains("Call lad_request_permission"), "The agent is told how to ask.")
+        }
+        XCTAssertEqual((answers[3]["updatedInput"] as? [String: String])?["url"], "https://example.com/doc")
         let allowed = capture.events.filter { $0.title == "Network access" && $0.status == "completed" }.compactMap(\.input)
-        XCTAssertEqual(Set(allowed), ["files.pythonhosted.org", "https://example.com/doc"])
-        XCTAssertEqual(capture.events.first { $0.title == "Network access denied" }?.input, "pypi.org")
+        XCTAssertEqual(allowed, ["files.pythonhosted.org", "https://example.com/doc"])
+        XCTAssertEqual(capture.events.filter { $0.title == "Network access denied" }.map(\.input), ["pypi.org", "https://example.com/early"])
     }
 
     func testPermissionPromptsAreDeclinedInsteadOfWaitingForAPerson() async throws {
         let fixture = try ClaudeFixture(scenario: """
         init()
-        send({'type': 'control_request', 'request_id': 'perm-1', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Write', 'input': {'file_path': '/etc/hosts'}}})
-        reply = read()
-        decision = reply['response']['response']['behavior'] if reply['response']['request_id'] == 'perm-1' else 'unexpected'
-        result({'status': 'message', 'message': decision, 'model': None, 'assetIDs': []})
+        answers = [ask('Write', {'file_path': '/etc/hosts'})]
+        command = {'command': 'for i in 1 2; do echo $i; done'}
+        tool('t1', 'Bash', command)
+        answers.append(ask('Bash', command, reason="A variable in this command can't be checked before it runs", use='t1'))
+        tool_result('t1', answers[-1]['message'], error=True)
+        send({'type': 'control_request', 'request_id': 'question', 'request': {'subtype': 'elicitation', 'mcp_server_name': 'other', 'message': 'Name?'}})
+        answers.append(read()['response'])
+        result({'status': 'message', 'message': json.dumps(answers), 'model': None, 'assetIDs': []})
         """)
         defer { fixture.remove() }
         let capture = ClaudeCapture()
-        let data = try await fixture.job(capture: capture).run(input: Data("initial".utf8))
-        let response = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(response["message"] as? String, "deny")
-        XCTAssertTrue(capture.events.contains { $0.title == "Interactive request declined" && $0.input == "Write" })
+        let answers = try await answers(AgentTaskResponse(data: fixture.job(capture: capture).run(input: Data("initial".utf8)), additions: 0))
+        XCTAssertEqual(answers.prefix(2).map { $0["behavior"] as? String }, ["deny", "deny"])
+        XCTAssertEqual(answers.prefix(2).map { $0["message"] as? String }, [
+            "LAD does not allow this operation in design tasks. Work inside the task workspace with the available tools.",
+            "LAD does not allow this operation in design tasks: A variable in this command can't be checked before it runs. Work inside the task workspace with the available tools."
+        ], "The agent can only change its command if it knows what was wrong with it.")
+        XCTAssertEqual(answers[2]["subtype"] as? String, "error", "Claude Code cancels an MCP server's question on an error.")
+        XCTAssertEqual(capture.events.filter { $0.title == "Interactive request declined" }.map(\.input), ["Write"],
+                       "A declined call that the record already shows is not recorded twice.")
+        XCTAssertEqual(capture.events.last { $0.id == "claude:t1" }?.status, "failed")
+    }
+
+    private func answers(_ response: AgentTaskResponse) throws -> [[String: Any]] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(message(response).utf8)) as? [[String: Any]])
     }
 
     func testUnavailableLADToolsFailTheTaskPromptly() async throws {
@@ -521,6 +536,10 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertEqual(sandbox["allowUnsandboxedCommands"] as? Bool, false)
         let allowed = try XCTUnwrap((settings["permissions"] as? [String: Any])?["allow"] as? [String])
         XCTAssertFalse(allowed.contains { ["Bash", "Edit", "Write", "WebFetch"].contains($0) }, "Edits, commands and fetches are limited by the workspace, sandbox and network grant")
+        XCTAssertEqual(value(after: "--permission-prompt-tool"), "stdio", "Without it Claude Code refuses web fetches instead of asking LAD.")
+        let denied = try XCTUnwrap((settings["permissions"] as? [String: Any])?["deny"] as? [String])
+        XCTAssertEqual(Set(denied), ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"],
+                       "Claude Code offers these only because LAD answers its prompts, and plan mode would end all file changes.")
         XCTAssertEqual((sandbox["network"] as? [String: Any])?["allowedDomains"] as? [String], [], "No host is reachable before an allowed permission decision")
         let mcp = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(value(after: "--mcp-config")).utf8)) as? [String: Any])
         let lad = try XCTUnwrap((mcp["mcpServers"] as? [String: Any])?["lad"] as? [String: Any])
@@ -589,11 +608,14 @@ private final class ClaudeCapture: @unchecked Sendable {
 private struct ClaudeFixture {
     let directory: URL
     let executable: URL
+    private let arguments: [String]
 
     init(scenario: String) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Claude-Job-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         executable = directory.appendingPathComponent("claude")
+        arguments = try ClaudeCodeJob.arguments(model: "", effort: nil, schema: Data("{}".utf8), workspace: directory,
+                                                python: "/usr/bin/python3", server: directory.appendingPathComponent("agent_server.py"))
         let body = scenario.split(separator: "\n", omittingEmptySubsequences: false).map { "    " + $0 }.joined(separator: "\n")
         let script = """
         #!/usr/bin/python3
@@ -621,6 +643,20 @@ private struct ClaudeFixture {
             send({'type': 'user', 'parent_tool_use_id': None, 'message': {'content': [{'type': 'tool_result', 'tool_use_id': identity, 'content': content, 'is_error': error}]}})
         def result(output):
             send({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(output), 'structured_output': output, 'num_turns': 2})
+        # Claude Code 2.1.357 always asks about the connections of its sandboxed
+        # commands. It asks about tools only when started with this option, and
+        # otherwise refuses them itself.
+        PROMPTS = 'stdio' in [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == '--permission-prompt-tool']
+        def ask(tool, values, reason=None, use=None):
+            if tool != 'SandboxNetworkAccess' and not PROMPTS:
+                return {'behavior': 'refused', 'message': f"Claude requested permissions to use {tool}, but you haven't granted it yet."}
+            request = {'subtype': 'can_use_tool', 'tool_name': tool, 'display_name': tool, 'input': values, 'tool_use_id': use or str(uuid.uuid4())}
+            if reason: request['decision_reason'] = reason
+            identity = str(uuid.uuid4())
+            send({'type': 'control_request', 'request_id': identity, 'request': request})
+            reply = read()['response']
+            assert reply['request_id'] == identity, reply
+            return reply['response']
         def scenario():
         \(body)
         FIRST = read()
@@ -642,7 +678,7 @@ private struct ClaudeFixture {
     }
 
     func job(capture: ClaudeCapture = ClaudeCapture(), environment: [String: String] = [:], resuming: Bool = false) -> ClaudeCodeJob {
-        ClaudeCodeJob(executable: executable, arguments: ClaudeCodeJob.controlArguments + ["--replay-user-messages"], directory: directory,
+        ClaudeCodeJob(executable: executable, arguments: arguments + (resuming ? ["--resume", "session-0"] : []), directory: directory,
             resuming: resuming, onProgress: { _ in }, onMessage: { capture.append($0) }, onActivity: { capture.append($0) },
             onSteeringAvailability: { capture.setAvailability($0) }, onEarlierResponse: { capture.countEarlierResponse() },
             environment: environment)

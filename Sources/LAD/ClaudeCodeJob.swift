@@ -14,10 +14,15 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     static let controlArguments = streamArguments + ["--no-session-persistence"]
 
     /// File edits are accepted only inside the task workspace, and Bash runs in
-    /// the CLI's OS sandbox with writes limited to that workspace. No host is
-    /// pre-allowed: each network connection and web fetch asks LAD, which allows
-    /// it only after an allowed permission decision in this task. Anything else
-    /// that would prompt is declined.
+    /// the CLI's OS sandbox with writes limited to that workspace. LAD
+    /// pre-allows no host: each network connection and web fetch asks LAD, which
+    /// allows it only after an allowed permission decision in this task. The CLI
+    /// itself lets through hosts that the user's Claude Code settings allow and
+    /// fetches from the documentation sites it lists. LAD declines anything else
+    /// that would prompt.
+    /// Without `--permission-prompt-tool` the CLI refuses fetches instead of
+    /// asking. With it, the CLI also offers questions and plan mode, which LAD
+    /// cannot answer: a task that entered plan mode could not write files again.
     /// Design tasks save their session so the design's next request can resume
     /// it; the CLI finds it again from the same task workspace. LAD's design
     /// instructions extend the system prompt on every launch, so they survive
@@ -33,9 +38,10 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         let settings: [String: Any] = [
             "sandbox": ["enabled": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false,
                         "network": ["allowedDomains": [String]()]],
-            "permissions": ["allow": ["Read", "Glob", "Grep", "WebSearch", "mcp__lad"]]
+            "permissions": ["allow": ["Read", "Glob", "Grep", "WebSearch", "mcp__lad"],
+                            "deny": ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]]
         ]
-        var arguments = streamArguments + ["--replay-user-messages", "--mcp-config", try json(mcp),
+        var arguments = streamArguments + ["--replay-user-messages", "--permission-prompt-tool", "stdio", "--mcp-config", try json(mcp),
                                             "--permission-mode", "acceptEdits", "--settings", try json(settings),
                                             "--json-schema", try json(try JSONSerialization.jsonObject(with: schema))]
         // `default` is Claude Code's recommended model, not its configured one.
@@ -650,12 +656,18 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                     status: "failed", input: target, output: "No permission decision in this task has allowed network access."))
             }
         } else if subtype == "can_use_tool" {
+            // The CLI's own reason can tell the agent what to change, for example
+            // in a command that it cannot check before running it.
+            let reason = (request["decision_reason"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: ". \n"))
             response = ["subtype": "success", "request_id": id, "response": [
                 "behavior": "deny",
-                "message": "LAD does not allow this operation in design tasks. Work inside the task workspace with the available tools."]]
-            onActivity(ProjectActivityEvent(id: "server:request:\(id)", category: "diagnostic", title: "Interactive request declined",
-                status: "failed", input: tool,
-                output: "The task’s permission settings do not allow this request. \(CodexActivity.json(CodexActivity.sanitize(request)))"))
+                "message": "LAD does not allow this operation in design tasks\(reason.isEmpty ? "" : ": \(reason)"). Work inside the task workspace with the available tools."]]
+            // A tool call already in the activity record fails there with this message.
+            if toolUses["claude:\(request["tool_use_id"] as? String ?? "")"] == nil {
+                onActivity(ProjectActivityEvent(id: "server:request:\(id)", category: "diagnostic", title: "Interactive request declined",
+                    status: "failed", input: tool,
+                    output: "The task’s permission settings do not allow this request. \(CodexActivity.json(CodexActivity.sanitize(request)))"))
+            }
         } else {
             response = ["subtype": "error", "request_id": id, "error": "LAD does not support this interactive request."]
         }
