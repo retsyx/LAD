@@ -977,6 +977,9 @@ final class AppState {
     func cancelForClosing(preservingAssemblyMotion: Bool = false) {
         let canceledRequest = hasRequestInProgress
         cancel(preservingAssemblyMotion: preservingAssemblyMotion)
+        // Nobody sees the 3D printing views until the design is shown again.
+        isClosed = true
+        stopPreparingPrintView()
         // The user can still decide not to quit.
         if !isQuitting { replayVerification?.cancel() }
         if canceledRequest {
@@ -3117,6 +3120,7 @@ final class AppState {
         }
         printViewGeometry = nil
         isPreparingPrintView = true
+        guard !isClosed else { return }
         printViewTask = Task { [weak self] in
             var preparingVersion = key.version
             do {
@@ -3230,10 +3234,14 @@ final class AppState {
         printOrientationCache = printOrientationCache.filter { geometries.contains($0.key) }
     }
 
-    private func resetPrintGeometry() {
+    private func stopPreparingPrintView() {
         printViewTask?.cancel(); printViewTask = nil; printViewToken = UUID()
         printPreviewTasks.values.forEach { $0.cancel() }
         printPreviewTasks = [:]
+    }
+
+    private func resetPrintGeometry() {
+        stopPreparingPrintView()
         printVersions = [:]
         printOrientationCache = [:]
         printViewGeometry = nil
@@ -4633,7 +4641,7 @@ final class AppState {
     @ObservationIgnored private(set) var saveRetryDelay = Duration.seconds(5)
     @ObservationIgnored private var saveRetryTask: Task<Void, Never>?
     @ObservationIgnored private var isRetryingSave = false
-    /// No window shows the design, or LAD is quitting.
+    /// The design is leaving its last window, or LAD is quitting.
     @ObservationIgnored private var isClosed = false
 
     private func scheduleSaveRetry() {
@@ -5281,6 +5289,7 @@ final class AppState {
         // Closing stopped the design's first read.
         if let opening, !isWorking { open(opening) }
         showStoredRevisionIfNeeded()
+        if isPreparingPrintView, printViewTask == nil { preparePrintView() }
         if let shown = revisions.first(where: { $0.id == builtRevisionID }) { resumeReplayVerification(of: shown) }
         checkForNewerFile()
         retrySave()

@@ -590,7 +590,8 @@ final class ProjectWindowCoordinator: ObservableObject {
         if !shouldQuit {
             quitTask = nil
             isQuitting = false
-            for state in asked { state.setQuitting(false) }
+            // A design that was closed and is saved stays closed.
+            for state in asked where hasWindow(for: state) || state.hasUnsavedChanges { state.setQuitting(false) }
             updateActiveStates()
             reopenUnsavedClosedProjects()
         }
