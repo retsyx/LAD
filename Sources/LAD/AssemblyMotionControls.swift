@@ -5,6 +5,8 @@ struct AssemblyMotionControls: View {
     let motion: AssemblyMotion
     /// Each continuous revolute slider's current window center.
     @State private var revolutionCenters: [String: Double] = [:]
+    @FocusState private var focusedJoint: String?
+    @Environment(\.locale) private var locale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -44,17 +46,26 @@ struct AssemblyMotionControls: View {
         // not by joint pose.
         // A demonstration scripting the pose shows its own, read-only.
         .disabled(state.isWorking || state.showsPrintView || state.demonstrationScriptedAspects.contains(.pose))
+        .onChange(of: focusedJoint) { _, _ in state.applyJointPositionEdit() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Assembly motion")
     }
 
     private func control(_ joint: AssemblyJoint) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let isEdited = state.jointPositionEdit?.joint == joint.id
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text(joint.name).lineLimit(2)
                 Spacer(minLength: 4)
-                TextField(joint.name, value: position(joint), format: .number.precision(.fractionLength(0...2)))
+                TextField(joint.name, text: text(joint))
                     .textFieldStyle(.roundedBorder).frame(width: 64)
+                    .focused($focusedJoint, equals: joint.id)
+                    .onSubmit { state.applyJointPositionEdit() }
+                    .onExitCommand(perform: isEdited ? { state.jointPositionEdit = nil } : nil)
+                    .background {
+                        if isEdited { ProjectRenameOutsideClickRegion(onCancel: state.applyJointPositionEdit) }
+                        if focusedJoint == joint.id { FieldUndoObserver { text(joint).wrappedValue = $0 } }
+                    }
                     .accessibilityLabel("\(joint.name) position")
                 Text(joint.unit).foregroundStyle(Palette.muted)
             }.font(.system(size: 10))
@@ -74,6 +85,29 @@ struct AssemblyMotionControls: View {
 
     private func position(_ joint: AssemblyJoint) -> Binding<Double> {
         Binding(get: { state.jointPosition(joint) }, set: { state.setJointPosition(joint.id, to: $0) })
+    }
+
+    /// What the joint's field shows: the text being typed, or the position to
+    /// two decimals. The joint keeps its exact position until that text changes.
+    private func text(_ joint: AssemblyJoint) -> Binding<String> {
+        let shown = state.jointPosition(joint).formatted(.number.precision(.fractionLength(0...2)).locale(locale))
+        func edited() -> String? { state.jointPositionEdit.flatMap { $0.joint == joint.id ? $0.text : nil } }
+        return Binding(get: { edited() ?? shown }, set: { text in
+            guard text != edited() ?? shown else { return }
+            if edited() == nil { state.applyJointPositionEdit() }
+            state.jointPositionEdit = .init(joint: joint.id, text: text, position: text == shown ? nil
+                : Self.position(from: text, unit: joint.unit, locale: locale))
+        })
+    }
+
+    /// A typed number in the user's notation or plain decimal notation, with or without the unit.
+    static func position(from text: String, unit: String, locale: Locale) -> Double? {
+        var number = text.trimmingCharacters(in: .whitespaces)
+        if number.hasSuffix(unit) { number = String(number.dropLast(unit.count)).trimmingCharacters(in: .whitespaces) }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = locale
+        return formatter.number(from: number)?.doubleValue ?? Double(number)
     }
 
     /// The nearest whole-turn angle to a revolute coordinate.
@@ -100,5 +134,35 @@ struct AssemblyMotionControls: View {
         let extent = 100.0
         let center = (joint.position / extent).rounded(.towardZero) * extent
         return min(center - extent, current)...max(center + extent, current)
+    }
+}
+
+/// Reports the text of the field in front of it after typing is undone or
+/// redone, which SwiftUI does not.
+private struct FieldUndoObserver: NSViewRepresentable {
+    let onChange: (String) -> Void
+
+    func makeNSView(context: Context) -> ObserverView { ObserverView(frame: .zero) }
+    func updateNSView(_ view: ObserverView, context: Context) { view.onChange = onChange }
+
+    final class ObserverView: NSView {
+        var onChange: ((String) -> Void)?
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                NotificationCenter.default.addObserver(self, selector: #selector(readText), name: name, object: nil)
+            }
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        @objc private func readText(_ notification: Notification) {
+            guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
+                  let manager = notification.object as? UndoManager, editor.undoManager === manager else { return }
+            onChange?(editor.string)
+        }
     }
 }

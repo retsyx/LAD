@@ -294,6 +294,14 @@ final class AppState {
     private(set) var isSolvingAssembly = false
     private(set) var assemblyMotionError: String?
     private(set) var isGrabbingAssembly = false
+    /// What is being typed into a joint's field. It applies when that ends.
+    struct JointPositionEdit: Equatable {
+        var joint: String
+        var text: String
+        /// Nil while the text is not a number or is the position shown before.
+        var position: Double?
+    }
+    var jointPositionEdit: JointPositionEdit?
     private var assemblyMotionTask: Task<Void, Never>?
     private var assemblyMotionToken = UUID()
     private var requestedJointPositions: [String: Double] = [:]
@@ -908,7 +916,7 @@ final class AppState {
         isClosed = true
         saveRetryTask?.cancel(); saveRetryTask = nil
         onProjectAgentInvalidated?()
-        await finishAssemblyMotion(cancelActiveGrab: true)
+        await finishAssemblyMotion(leaving: true)
         cancelForClosing()
         codex.endConversation()
         cancelProjectThumbnail(clearImage: false)
@@ -923,7 +931,7 @@ final class AppState {
 
     func flushForReplacement() async throws {
         onProjectAgentInvalidated?()
-        await finishAssemblyMotion(cancelActiveGrab: true)
+        await finishAssemblyMotion(leaving: true)
         cancelForClosing()
         cancelProjectThumbnail(clearImage: false)
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
@@ -1008,7 +1016,7 @@ final class AppState {
     /// A quit-time recovery copy preserves the complete design. Unlike the
     /// ordinary Save As action, it is awaited and does not retry cloud autosave.
     func saveProjectForQuit(to url: URL) async throws {
-        await finishAssemblyMotion(cancelActiveGrab: true)
+        await finishAssemblyMotion(leaving: true)
         guard canSaveProject else { return }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
@@ -2229,15 +2237,19 @@ final class AppState {
         isMeasuring = false
     }
 
-    private func finishAssemblyMotion(cancelActiveGrab: Bool = false) async {
-        if cancelActiveGrab && isGrabbingAssembly { cancelAssemblyGrab() }
+    /// `leaving` the design ends what is being typed and dragged.
+    private func finishAssemblyMotion(leaving: Bool = false) async {
+        if leaving {
+            applyJointPositionEdit()
+            if isGrabbingAssembly { cancelAssemblyGrab() }
+        }
         await assemblyMotionTask?.value
         // One worker drains the latest queued pointer target through mouse-up.
         await assemblyGrabTask?.value
     }
 
     func beginAssemblyGrab(ownerID: UUID, solidIndex: Int, point: [Double], projection: AssemblyGrabProjection) -> Bool {
-        guard canManipulateAssembly, !isSolvingAssembly, assemblyGrabSession == nil,
+        guard canManipulateAssembly, assemblyGrabSession == nil,
               !hiddenSolids.contains(solidIndex), let preview = mesh, (0..<preview.solids).contains(solidIndex),
               let motion = preview.assemblyMotion, let pose = assemblyPose, let revisionID = selectedRevisionID else { return false }
         do {
@@ -2287,6 +2299,10 @@ final class AppState {
     private func startAssemblyGrabWorker(_ session: AssemblyGrabSession) {
         isSolvingAssembly = true
         assemblyGrabTask = Task { [weak self] in
+            // The grab goes on from a position set just before it.
+            let solving = self?.assemblyMotionTask
+            await solving?.value
+            if let self, self.isCurrentAssemblyGrab(session) { self.isSolvingAssembly = true }
             while let self, self.isCurrentAssemblyGrab(session), !Task.isCancelled {
                 guard let target = session.pendingTarget else {
                     self.assemblyGrabTask = nil
@@ -2359,7 +2375,7 @@ final class AppState {
         cancelAssemblyGrab()
         assemblyMotionTask?.cancel(); assemblyMotionTask = nil
         assemblyMotionToken = UUID()
-        isSolvingAssembly = false; assemblyMotionError = nil; restoringJointPositions = nil
+        isSolvingAssembly = false; assemblyMotionError = nil; restoringJointPositions = nil; jointPositionEdit = nil
         assemblyPose = mesh?.assemblyPose
         requestedJointPositions = assemblyPose?.positions ?? [:]
         guard let motion = mesh?.assemblyMotion else { return }
@@ -2384,14 +2400,22 @@ final class AppState {
         guard !isWorking, !demonstrationScriptedAspects.contains(.pose), value.isFinite, let motion = mesh?.assemblyMotion,
               motion.joints.contains(where: { $0.id == id && $0.type != .fixed }), motion.driver(of: id) == nil else { return }
         cancelAssemblyGrab()
+        if jointPositionEdit?.joint == id { jointPositionEdit = nil }
         var positions = requestedJointPositions
         positions[id] = value
         requestAssemblyPose(positions: positions, moving: id)
     }
 
+    /// Moves the joint to the position typed into its field, if there is one.
+    func applyJointPositionEdit() {
+        guard let edit = jointPositionEdit else { return }
+        jointPositionEdit = nil
+        if let position = edit.position { setJointPosition(edit.joint, to: position) }
+    }
+
     func resetAssemblyMotion() {
         guard !isWorking, !demonstrationScriptedAspects.contains(.pose), let motion = mesh?.assemblyMotion else { return }
-        cancelAssemblyGrab()
+        cancelAssemblyGrab(); jointPositionEdit = nil
         requestAssemblyPose(positions: Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) }))
     }
 

@@ -42,6 +42,23 @@ final class AssemblyMotionControlsTests: XCTestCase {
         XCTAssertEqual(range(slide, 250), -100...250)
     }
 
+    func testTypedPositions() {
+        func position(_ text: String, _ locale: String = "en_US", unit: String = "°") -> Double? {
+            AssemblyMotionControls.position(from: text, unit: unit, locale: Locale(identifier: locale))
+        }
+        for (text, value) in [("50", 50), (" -12.5 ", -12.5), ("+3", 3), (".5", 0.5), ("1,234.5", 1_234.5), ("41.23456789012", 41.23456789012),
+                              ("1e3", 1_000), ("90°", 90), ("90 °", 90)] {
+            XCTAssertEqual(position(text), value, text)
+        }
+        XCTAssertEqual(position("-4.5 mm", unit: "mm"), -4.5)
+        for text in ["", " ", "-", "°", "abc", "5o", "1.2.3", "1,5", "90 mm"] { XCTAssertNil(position(text), text) }
+        XCTAssertEqual(position("52,25", "de_DE"), 52.25)
+        XCTAssertEqual(position("52.25", "de_DE"), 52.25)
+        XCTAssertEqual(position("1.234,5", "de_DE"), 1_234.5)
+        XCTAssertEqual(position("\u{2212}52,25", "sv_SE"), -52.25)
+        XCTAssertEqual(position("-52,25", "sv_SE"), -52.25)
+    }
+
     private func range(_ joint: AssemblyJoint, _ current: Double, center: Double? = nil) -> ClosedRange<Double> {
         AssemblyMotionControls.sliderRange(joint, current: current, center: center)
     }

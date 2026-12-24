@@ -315,6 +315,31 @@ final class AppStateAssemblyGrabTests: XCTestCase {
     }
 
     @MainActor
+    func testAGrabGoesOnFromAPositionSetJustBeforeIt() async throws {
+        // A position within the limits, and one that is refused.
+        for (set, start) in [(2.5, 2.5), (6, 0)] {
+            let gate = GrabSolveGate()
+            let fixture = try Fixture(gate: gate)
+            defer { fixture.cleanUp() }
+            let state = fixture.state, owner = UUID()
+            state.setJointPosition("slide", to: set)
+            XCTAssertTrue(state.isSolvingAssembly)
+            XCTAssertTrue(fixture.begin(owner))
+            state.moveAssemblyGrab(ownerID: owner, screenPoint: [230, 200])
+            try await waitForCalls(gate, 1)
+            let calls = await gate.calls()
+            XCTAssertEqual(calls[0].positions, ["slide": start])
+            XCTAssertEqual(state.assemblyPose?.positions, ["slide": start])
+            XCTAssertTrue(state.isSolvingAssembly)
+            state.endAssemblyGrab(ownerID: owner)
+            await gate.release(0)
+            try await waitForIdle(state)
+            XCTAssertEqual(state.revisions[0].jointPositions, ["slide": 1])
+            XCTAssertNil(state.assemblyMotionError)
+        }
+    }
+
+    @MainActor
     func testGrabMotionAutosavesOnceWhenTheGrabEnds() async throws {
         let gate = GrabSolveGate()
         let fixture = try Fixture(gate: gate)
