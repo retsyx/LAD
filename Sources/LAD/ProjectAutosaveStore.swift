@@ -374,7 +374,7 @@ actor ProjectAutosaveStore {
 
     /// Whether LAD names a file so for a design of that name, also with a
     /// number that tells it from another.
-    private nonisolated static func isNamed(_ url: URL, after name: String) -> Bool {
+    nonisolated static func isNamed(_ url: URL, after name: String) -> Bool {
         matchingStem(url, stem: name) == url.deletingPathExtension().lastPathComponent
     }
 

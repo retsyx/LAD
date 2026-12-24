@@ -30,9 +30,9 @@ final class STEPIndividualExportTests: XCTestCase {
         let parts = STEPIndividualExport.parts(in: nodes, solidCount: names.count)
         XCTAssertEqual(parts.map(\.name), names)
         XCTAssertEqual(parts.map(\.fileName), ["Base.step", "base (3).step", "Base (2).step", "Báse.step", "Báse (2).step", "Bräckét Ø20 + grip.step"])
-        XCTAssertEqual(STEPIndividualExport.folderName(for: " Tentacle PCB Case.LAD "), "Tentacle PCB Case")
-        XCTAssertEqual(STEPIndividualExport.folderName(for: "Design.v2"), "Design.v2")
-        XCTAssertEqual(STEPIndividualExport.folderName(for: ".lad"), "Design")
+        XCTAssertEqual(SuggestedFilename.stem(" Tentacle PCB Case.LAD "), "Tentacle PCB Case")
+        XCTAssertEqual(SuggestedFilename.stem("Design.v2"), "Design.v2")
+        XCTAssertEqual(SuggestedFilename.stem(".lad"), "Design")
     }
 
     func testUnsafeAndLongNamesStayInsideTheExportFolder() throws {
@@ -42,7 +42,7 @@ final class STEPIndividualExportTests: XCTestCase {
         let parts = STEPIndividualExport.parts(in: names.enumerated().map {
             PartNode(id: "\($0.offset)", name: $0.element, solidIndices: [$0.offset])
         }, solidCount: names.count)
-        let folder = root.appendingPathComponent(STEPIndividualExport.folderName(for: "Case.lad"))
+        let folder = root.appendingPathComponent(SuggestedFilename.stem("Case.lad"))
         let bytes = parts.indices.map { Data("part-\($0)".utf8) }
         try STEPIndividualExport.write(bytes, parts: parts, to: folder)
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), Set(parts.map(\.fileName)))

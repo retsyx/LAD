@@ -27,6 +27,19 @@ final class AppStateProjectFileNameTests: XCTestCase {
             XCTAssertEqual(saved.projectName, expected)
             XCTAssertNotEqual(saved.projectID, state.projectDocumentID)
         }
+        // The new design goes by the suggested name, however long the first one's is.
+        for (name, expected) in [("Bracket 2.5mm", "Bracket 2.5mm copy"), (String(repeating: "é", count: 110), String(repeating: "é", count: 107) + " copy")] {
+            let state = try await fixture.savedState(titled: "Bracket")
+            try state.renameProject(to: name)
+            await state.prepareToQuit()
+            state.runSaveNewPanel = { fixture.elsewhere.appendingPathComponent($0.nameFieldStringValue, isDirectory: true) }
+            var opened: URL?
+            state.onOpenProject = { opened = $0 }
+            state.saveNewProject()
+            try await fixture.waitUntil("“\(expected)” is saved") { opened != nil || state.error != nil }
+            XCTAssertNil(state.error, expected)
+            XCTAssertEqual(try ProjectStore.read(from: XCTUnwrap(opened, expected)).projectName, expected)
+        }
     }
 
     func testANameChosenInSaveDesignAsStaysWithTheCopy() async throws {
@@ -61,6 +74,17 @@ final class AppStateProjectFileNameTests: XCTestCase {
             try await fixture.assertFollowsTitle(at: moved)
             try fixture.empty()
         }
+        // So does one whose file has a number from LAD, as the header shows it.
+        _ = try await fixture.savedState(titled: "Bracket")
+        let second = try await fixture.savedState(titled: "Bracket")
+        let numbered = try await fixture.saveAs("Elsewhere/", from: second)
+        XCTAssertEqual(numbered.lastPathComponent, "Bracket (2).lad")
+        XCTAssertNil(try ProjectStore.read(from: numbered, caching: false).projectName)
+        try fixture.empty(except: numbered)
+        let moved = fixture.designs.appendingPathComponent(numbered.lastPathComponent)
+        try FileManager.default.moveItem(at: numbered, to: moved)
+        try await fixture.assertFollowsTitle(at: moved)
+        try fixture.empty()
         // The user's own name is suggested as it is.
         let state = try await fixture.savedState(titled: "Bracket")
         try state.renameProject(to: "Case v2.1 [USB-C]")

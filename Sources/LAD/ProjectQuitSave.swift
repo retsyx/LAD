@@ -62,7 +62,7 @@ enum ProjectQuitSave {
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveUnsavedProject")
         panel.title = "Save Unsaved Design"
         panel.allowedContentTypes = [ProjectPackage.contentType]
-        panel.nameFieldStringValue = "\(state.filenameStem).lad"
+        panel.nameFieldStringValue = "\(state.suggestedFilename()).lad"
         panel.directoryURL = state.projectURL?.deletingLastPathComponent()
         return state.chooseSaveTarget(in: panel) { SavePanelPresentation.runModal($0) == .OK ? $0.url : nil }
     }

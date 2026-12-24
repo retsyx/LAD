@@ -9,7 +9,7 @@ enum STEPIndividualExport {
 
         init(name: String, solidIndices: [Int]) {
             self.init(name: name, solidIndices: solidIndices,
-                      fileName: "\(STEPIndividualExport.filenameStem(name, fallback: "Part")).step")
+                      fileName: "\(SuggestedFilename.stem(name, fallback: "Part")).step")
         }
 
         fileprivate init(name: String, solidIndices: [Int], fileName: String) {
@@ -36,7 +36,7 @@ enum STEPIndividualExport {
             entries.append(("Part \(index + 1)", [index]))
         }
 
-        let stems = entries.map { filenameStem($0.name, fallback: "Part") }
+        let stems = entries.map { SuggestedFilename.stem($0.name, fallback: "Part") }
         let reserved = Set(stems.map(collisionKey))
         var used = Set<String>()
         return zip(entries, stems).map { entry, stem in
@@ -51,12 +51,6 @@ enum STEPIndividualExport {
             used.insert(collisionKey(candidate))
             return Part(name: entry.name, solidIndices: entry.indices, fileName: "\(candidate).step")
         }
-    }
-
-    static func folderName(for projectTitle: String) -> String {
-        var title = projectTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if title.lowercased().hasSuffix(".lad") { title.removeLast(4) }
-        return filenameStem(title, fallback: "Design")
     }
 
     /// Publish only complete exports. Approved replacements atomically exchange
@@ -121,20 +115,6 @@ enum STEPIndividualExport {
         }
     }
 
-    static func filenameStem(_ name: String, fallback: String) -> String {
-        let unsafe = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:"))
-        var stem = name.precomposedStringWithCanonicalMapping.unicodeScalars
-            .map { unsafe.contains($0) ? " " : String($0) }.joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        // Leading dots hide files in Finder; all-dot names must not become paths.
-        let hiddenPrefix = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
-        while let first = stem.unicodeScalars.first, hiddenPrefix.contains(first) { stem.removeFirst() }
-        // Leave room for a collision suffix and extension within APFS's limit.
-        while stem.utf8.count > 220 { stem.removeLast() }
-        stem = stem.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stem.isEmpty ? fallback : stem
-    }
-
     private static func collisionKey(_ name: String) -> String {
         name.precomposedStringWithCanonicalMapping
             .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
@@ -142,9 +122,7 @@ enum STEPIndividualExport {
 
     private static func validFileName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 255 && name.hasSuffix(".step") &&
-        !name.unicodeScalars.contains(where: {
-            CharacterSet.controlCharacters.contains($0) || $0 == "/" || $0 == ":"
-        }) && !name.hasPrefix(".")
+        !name.unicodeScalars.contains(where: SuggestedFilename.unsafe.contains) && !name.hasPrefix(".")
     }
 
     private static func destinationExists(_ url: URL) -> LADError {

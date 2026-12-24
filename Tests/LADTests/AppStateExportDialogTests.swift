@@ -92,6 +92,59 @@ final class AppStateExportDialogTests: XCTestCase {
         }
     }
 
+    func testEveryDialogSuggestsTheNameInTheHeader() throws {
+        let fixture = try Fixture(self), state = try fixture.state(), e = { String(repeating: "é", count: $0) }
+        for (header, design, export) in [
+            ("Bracket 2.5mm", "Bracket 2.5mm", "Bracket 2.5mm"), ("2.5", "2.5", "2.5"), ("Bracket (2)", "Bracket (2)", "Bracket (2)"),
+            // Finder shows the colon as a slash.
+            ("3:4\" pipe & cap", "3 4\" pipe & cap", "3 4\" pipe & cap"), ("Bracket.step", "Bracket.step", "Bracket"), ("Case.lad", "Case", "Case"),
+            (".5 mm shim", "0.5 mm shim", "0.5 mm shim"), ("!!!", "!!!", "!!!"), ("Geha\u{308}use", "Gehäuse", "Gehäuse"), ("👩‍🔧 jig", "👩‍🔧 jig", "👩‍🔧 jig"),
+            (e(110), e(110), e(110)),
+        ] {
+            state.projectURL = fixture.target.deletingLastPathComponent().appendingPathComponent("\(header).lad")
+            XCTAssertNotEqual(state.title, state.projectDisplayName)
+            func check(_ panel: NSSavePanel?, _ expected: String, line: UInt = #line) {
+                XCTAssertEqual(panel.map { Array($0.nameFieldStringValue.utf8) }, Array(expected.utf8), "\(panel?.nameFieldStringValue ?? "No panel") for \(expected)", line: line)
+            }
+            var panel: NSSavePanel?
+            state.runExportPanel = { panel = $0; return nil }
+            state.runSaveNewPanel = { panel = $0; return nil }
+            state.runSaveAsPanel = { panel = $0; return nil }
+            let isLong = header == e(110)
+            state.saveNewProject()
+            check(panel, isLong ? "\(e(107)) copy.lad" : "\(design) copy.lad")
+            state.saveProject(as: true)
+            check(panel, "\(design).lad")
+            XCTAssertEqual(state.suggestedFilename(), design, "Suggested when LAD quits and can't save.")
+            state.selectParts([0, 1])
+            state.exportSelectedPartsSTEP()
+            check(panel, isLong ? "\(e(102)) selected parts.step" : "\(export) selected parts.step")
+            state.exportFaceDXF(face)
+            check(panel, isLong ? "\(e(107)) - Lid.dxf" : "\(export) - Lid.dxf")
+            state.exportSTEP()
+            check(panel, "\(export).step")
+            let box = try XCTUnwrap(panel?.accessoryView?.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }.first { $0.title == "Export individual parts" })
+            box.performClick(nil)
+            check(panel, export)
+            box.performClick(nil)
+            check(panel, "\(export).step")
+        }
+    }
+
+    func testAPartsDialogSuggestsThePartsName() throws {
+        let fixture = try Fixture(self), state = try fixture.state()
+        for (name, expected) in [("Lid 2.5mm (left)", "Lid 2.5mm (left).step"), ("Lid.step", "Lid.step"), ("1/2 rail", "1 2 rail.step"), ("...", "Part.step")] {
+            let lid = PartNode(id: "lid", name: name, solidIndices: [1])
+            for node in [lid, PartNode(id: "folder", name: name, solidIndices: [], children: [PartNode(id: "base", name: "Base", solidIndices: [0]), lid])] {
+                state.revisions[0].partLayout = PartLayout(nodes: [node])
+                var suggested: String?
+                state.runExportPanel = { suggested = $0.nameFieldStringValue; return nil }
+                state.exportPartsSTEP(in: node)
+                XCTAssertEqual(suggested, expected)
+            }
+        }
+    }
+
     /// Runs the main loop as an open dialog does.
     private static func runDialog(until condition: () -> Bool) {
         let deadline = Date(timeIntervalSinceNow: 15)

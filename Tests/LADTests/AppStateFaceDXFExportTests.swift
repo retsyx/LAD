@@ -15,6 +15,9 @@ final class AppStateFaceDXFExportTests: XCTestCase {
         XCTAssertEqual(FaceDXFExport.fileName(design: "Étagère", part: "Shelf (left)"), "Étagère - Shelf (left).dxf")
         XCTAssertEqual(FaceDXFExport.fileName(design: ".Rack", part: "Rail 2/3: top"), "Rack - Rail 2 3  top.dxf",
                        "Path separators and hidden-file prefixes never reach the save dialog.")
+        XCTAssertEqual(FaceDXFExport.fileName(design: String(repeating: "n", count: 220), part: "Lid.step"),
+                       String(repeating: "n", count: 214) + " - Lid.dxf", "A long design name leaves room for the part's.")
+        XCTAssertEqual(FaceDXFExport.fileName(design: "Rack", part: String(repeating: "n", count: 300)), "Design - " + String(repeating: "n", count: 220) + ".dxf")
     }
 
     func testDXFValidationRequiresACompleteDrawing() throws {

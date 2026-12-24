@@ -4050,7 +4050,7 @@ final class AppState {
         panel.prompt = "Save New"
         panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.directoryURL = projectURL?.deletingLastPathComponent() ?? ProjectAutosaveStore.defaultDirectory
-        panel.nameFieldStringValue = "\(safeName(title)) copy.lad"
+        panel.nameFieldStringValue = "\(suggestedFilename(suffix: " copy")).lad"
         let options = SaveNewOptionsView(copiesLibrary: saveNewCopiesLibrary)
         panel.accessoryView = options
         let chosen = chooseSaveTarget(in: panel, running: runSaveNewPanel)
@@ -4097,7 +4097,7 @@ final class AppState {
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveProject")
         panel.title = "Save LAD design"
         panel.allowedContentTypes = [ProjectPackage.contentType]
-        panel.nameFieldStringValue = "\(filenameStem).lad"
+        panel.nameFieldStringValue = "\(suggestedFilename()).lad"
         guard let target = chooseSaveTarget(in: panel, running: runSaveAsPanel) else { return }
         do { try checkSaveTarget(target) } catch { self.error = error.localizedDescription; return }
         let snapshot = projectSnapshot(savedTo: target), sessionID = projectSessionID
@@ -4217,8 +4217,8 @@ final class AppState {
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSTEP")
         panel.title = "Export design"
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
-        panel.nameFieldStringValue = "\(safeName(title)).step"
-        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
+        panel.nameFieldStringValue = "\(SuggestedFilename.stem(projectDisplayName)).step"
+        let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
         guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
         exportSTEP(to: url, for3DPrinting: options.for3DPrinting,
@@ -4226,12 +4226,12 @@ final class AppState {
     }
 
     func exportSelectedPartsSTEP() {
-        exportPartsSTEP(selectedPartSolids, title: "Export selected parts", name: "\(safeName(title)) selected parts")
+        exportPartsSTEP(selectedPartSolids, title: "Export selected parts", name: SuggestedFilename.stem(projectDisplayName, suffix: " selected parts"))
     }
 
     /// Export a part or folder by itself, whatever is selected.
     func exportPartsSTEP(in node: PartNode) {
-        exportPartsSTEP(node.allSolidIndices, title: "Export parts", name: safeName(node.name))
+        exportPartsSTEP(node.allSolidIndices, title: "Export parts", name: SuggestedFilename.stem(node.name, fallback: "Part"))
     }
 
     private func exportPartsSTEP(_ solids: Set<Int>, title panelTitle: String, name: String) {
@@ -4244,7 +4244,7 @@ final class AppState {
         panel.title = panelTitle
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(name).step"
-        let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
+        let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
         guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
         exportSTEP(to: url, solidIndices: solids, for3DPrinting: options.for3DPrinting,
@@ -4384,13 +4384,14 @@ final class AppState {
         }
     }
 
-    private func safeName(_ name: String) -> String {
-        let safe = name.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_")).inverted).joined()
-        return safe.isEmpty ? "Design" : String(safe.prefix(100))
-    }
     private var autosaveTitle: String { title }
     /// The filename the design's name gives it.
-    var filenameStem: String { projectName ?? ProjectAutosaveStore.filenameStem(title) }
+    private var filenameStem: String { projectName ?? ProjectAutosaveStore.filenameStem(title) }
+
+    /// The filename to save the design under, after the name in the header.
+    func suggestedFilename(suffix: String = "") -> String {
+        SuggestedFilename.stem(projectDisplayName, dropping: [".lad"], suffix: suffix)
+    }
 
     /// Identifies this design's agent conversation on this Mac once it has a file.
     private var agentConversationKey: AgentConversationKey? {
@@ -5493,7 +5494,9 @@ final class AppState {
         var project = projectSnapshot()
         let name = ProjectAutosaveStore.projectName(ofFileAt: url)
         let replacesOwnFile = autosavedProjectURL.map(ProjectFileOrigin.canonicalURL) == ProjectFileOrigin.canonicalURL(url)
-        if name != filenameStem, !replacesOwnFile { project.projectName = name }
+        // Accepting the header's name keeps a number LAD gave the file from naming the design.
+        let isOwnNumber = name == projectDisplayName && projectURL.map { ProjectAutosaveStore.isNamed($0, after: filenameStem) } == true
+        if name != filenameStem, !isOwnNumber, !replacesOwnFile { project.projectName = name }
         return project
     }
 

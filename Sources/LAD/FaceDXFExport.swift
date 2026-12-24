@@ -4,7 +4,7 @@ import Foundation
 enum FaceDXFExport {
     /// "<design> - <part>.dxf", without path separators or hidden-file prefixes.
     static func fileName(design: String, part: String) -> String {
-        "\(STEPIndividualExport.filenameStem("\(design) - \(part)", fallback: "Design")).dxf"
+        "\(SuggestedFilename.stem(design, suffix: " - \(SuggestedFilename.stem(part, fallback: "Part"))")).dxf"
     }
 
     /// The tree name of the part that owns a solid, as in request selection
