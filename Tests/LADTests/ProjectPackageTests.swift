@@ -211,6 +211,46 @@ final class ProjectPackageTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathComponent("cache").path))
     }
 
+    /// Decoding text can leave out the mark it begins with, and then its hash
+    /// no longer fits.
+    func testTextKeepsItsByteOrderMarksThroughSavingReadingAndCopies() async throws {
+        let mark = "\u{FEFF}"
+        for text in [mark + "width = 23\n", mark + mark + "width = 23\n", "width" + mark + " = 23\n"] {
+            let url = try temporaryPackage(), folder = url.deletingLastPathComponent(), file = folder.appendingPathComponent("part.py")
+            try Data(text.utf8).write(to: file)
+            var value = project()
+            value.messages[0].attachments = try SourceImport.load(urls: [file])
+            value.draftAttachments = try SourceImport.load(urls: [file])
+            value.queuedRequests = [ProjectQueuedRequest(content: "Import this", attachments: try SourceImport.load(urls: [file]))]
+            value.revisions[0].model.script = text
+            value.taskAudits = [ProjectTaskAudit(userMessageID: value.messages[0].id, model: "test", reasoningEffort: "high", events: [
+                ProjectActivityEvent(id: "event", category: "command", title: "Print the file", status: "completed", input: mark, output: text)
+            ])]
+            try ProjectStore.write(value, to: url)
+            let store = ProjectAutosaveStore(rootDirectory: folder)
+            var place = url
+            for number in 1...3 {
+                ProjectPackage.clearSessionCache()
+                let read = try ProjectStore.read(from: place)
+                let attachments = (read.messages[0].attachments ?? []) + (read.draftAttachments ?? []) + (read.queuedRequests?[0].attachments ?? [])
+                XCTAssertEqual(attachments.count, 3)
+                for attachment in attachments {
+                    XCTAssertEqual(Array(attachment.content.utf8), Array(text.utf8))
+                    XCTAssertEqual(attachment.sha256, SHA256.hexDigest(Data(text.utf8)))
+                }
+                XCTAssertEqual(Array(read.revisions[0].model.script.utf8), Array(text.utf8))
+                XCTAssertEqual(read.taskAudits?[0].events[0].input.map { Array($0.utf8) }, Array(mark.utf8))
+                XCTAssertEqual(read.taskAudits?[0].events[0].output.map { Array($0.utf8) }, Array(text.utf8))
+                let agent = folder.appendingPathComponent("Agent \(number)", isDirectory: true)
+                try FileManager.default.createDirectory(at: agent, withIntermediateDirectories: false)
+                let staged = try CodexFileContext.prepare(current: nil, history: [], attachments: read.draftAttachments ?? [], directory: agent)
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(staged.sources.first).readPath)), Data(text.utf8))
+                place = folder.appendingPathComponent("Copy \(number).lad")
+                _ = try await store.writeCopy(read, to: place)
+            }
+        }
+    }
+
     func testRootOnlyChangeLeavesEveryDependencyUntouched() throws {
         let url = try temporaryPackage()
         var value = project()

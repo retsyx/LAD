@@ -754,7 +754,7 @@ enum ProjectArchive {
             // Validate each reference's role, but decode shared text once.
             // Data and String then retain copy-on-write storage across history.
             if let cached = decodedText[key] { return cached }
-            guard let text = String(data: bytes, encoding: .utf8) else {
+            guard let text = String(exactUTF8: bytes) else {
                 throw invalid("A saved source file is not valid UTF-8 text.")
             }
             decodedText[key] = text

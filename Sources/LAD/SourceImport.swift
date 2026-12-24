@@ -323,7 +323,7 @@ enum SourceImport {
                 throw failure("Choose a .fs, .scad, .py, .json, .txt or .kicad_pcb source file.", path: url.path)
             }
             let data = try readRegularFile(url, maximumBytes: maximumFileBytes, kind: "source")
-            guard let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+            guard let text = String(exactUTF8: data), !text.contains("\0") else {
                 throw failure("The source must be UTF-8 text, not a binary file.", path: url.path)
             }
             let whitespace = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
@@ -376,5 +376,13 @@ enum SourceImport {
 
     private static func failure(_ message: String, path: String) -> LADError {
         .message("\(message)\n\n\(path)")
+    }
+}
+
+extension String {
+    /// Text whose UTF-8 is exactly these bytes. Foundation's decoding leaves out a leading byte order mark.
+    init?(exactUTF8 bytes: Data) {
+        guard let text = String(data: bytes, encoding: .utf8) else { return nil }
+        self = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? String(decoding: bytes, as: UTF8.self) : text
     }
 }

@@ -114,6 +114,28 @@ final class SourceImportTests: XCTestCase {
         XCTAssertEqual(result[0].content, content)
     }
 
+    /// The bytes EF BB BF, which some editors begin a file with.
+    func testKeepsByteOrderMarksWhereverTheyAre() throws {
+        let directory = try temporaryDirectory(), mark = Data([0xEF, 0xBB, 0xBF]), text = Data("width = 23\r\n".utf8)
+        for (index, bytes) in [mark + text, mark + mark + text, mark + mark + mark + text, text + mark + text, text + mark].enumerated() {
+            let file = directory.appendingPathComponent("part \(index).py")
+            try bytes.write(to: file)
+            let attachment = try XCTUnwrap(SourceImport.load(urls: [file]).first)
+            XCTAssertEqual(Array(attachment.content.utf8), Array(bytes))
+            XCTAssertEqual(attachment.data, bytes)
+            XCTAssertEqual(attachment.byteCount, bytes.count)
+            XCTAssertEqual(attachment.sha256, SHA256.hexDigest(bytes))
+        }
+        let utf16 = "width = 23\n".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
+        for (name, bytes) in [("mark.py", mark), ("marks.py", mark + mark + Data("\n".utf8)), ("utf16.py", Data([0xFF, 0xFE] + utf16)),
+                              ("utf16-big.py", Data([0xFE, 0xFF] + "width".utf16.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] })),
+                              ("utf16-unmarked.py", Data(utf16))] {
+            let file = directory.appendingPathComponent(name)
+            try bytes.write(to: file)
+            XCTAssertThrowsError(try SourceImport.load(urls: [file]), name)
+        }
+    }
+
     func testMissingInvalidEmptyAndUnsupportedFilesFailWithPaths() throws {
         let directory = try temporaryDirectory()
         let missing = directory.appendingPathComponent("missing.fs")
