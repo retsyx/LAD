@@ -420,6 +420,10 @@ final class AppState {
     private var promptAttachmentReads: [PromptAttachmentInput] = []
     private var loaded = false
     private var projectReady = false
+    private enum Opening { case recent, file(URL, projectID: UUID?) }
+    /// What the window opens or restores. Until that is loaded the window
+    /// holds a new design, and goes on with it if that fails or is stopped.
+    private var opening: Opening?
     private var projectSavingEnabled = false
     private var pendingProjectRename = false
     private var builtRevisionID: UUID? {
@@ -528,7 +532,6 @@ final class AppState {
         var followUp = false
     }
     private var autosaveWrite: AutosaveWrite?
-    private var preserveUnreadableSession = false
     private let autosaveStore: ProjectAutosaveStore
     /// The app preferences this design reads and writes.
     private let defaults: UserDefaults
@@ -639,7 +642,7 @@ final class AppState {
         if !pendingProjectRename, let projectURL { return projectURL.deletingPathExtension().lastPathComponent }
         return title
     }
-    var canRenameProject: Bool { projectReady && !preserveUnreadableSession }
+    var canRenameProject: Bool { projectReady }
     var projectEditingID: UUID { projectSessionID }
     var hasStartedProjectSession: Bool { loaded }
     var projectDocumentID: UUID { projectID }
@@ -706,7 +709,7 @@ final class AppState {
     var selectedPartSolids: Set<Int> { selectedSolids.union(featureSelectedSolids) }
     var canExportSelectedParts: Bool { canExport && !selectedPartSolids.isEmpty }
     var hasMeasurementSelection: Bool { !selectedSolids.isEmpty || !selectedFeatures.isEmpty }
-    var canSaveProject: Bool { projectReady && projectSavingEnabled && !preserveUnreadableSession }
+    var canSaveProject: Bool { projectReady && projectSavingEnabled }
     var canSaveNew: Bool { canSaveProject && !revisions.isEmpty && !isWorking }
     var python: String { runtimeOverride ?? EngineService.defaultPython }
     var agentVendor: AgentVendor { codexSettings.vendor }
@@ -846,8 +849,38 @@ final class AppState {
 
     func start(restoringRecent: Bool = true, opening url: URL? = nil, restoringProjectID: UUID? = nil) {
         guard !loaded else { return }; loaded = true
-        if let url { openProject(url, restoringProjectID: restoringProjectID); return }
-        if !restoringRecent { newProject(); return }
+        newProject()
+        if let url { open(.file(url, projectID: restoringProjectID)) }
+        else if restoringRecent { open(.recent) }
+    }
+
+    private func open(_ opening: Opening) {
+        cancel()
+        self.opening = opening
+        projectReady = false
+        switch opening {
+        case .recent: restoreRecentProject()
+        case .file(let url, let projectID): openProject(url, restoringProjectID: projectID)
+        }
+    }
+
+    /// Goes on with the window's new design instead of the one it was opening,
+    /// and with what the user entered meanwhile.
+    private func continueWithNewProject(activity: String, error: String? = nil) {
+        opening = nil
+        projectReady = true
+        if let error { self.error = error }
+        self.activity = activity; isWorking = false; operation = nil
+        autosave()
+    }
+
+    func stopOpening(activity: String = "Ready") {
+        guard opening != nil else { return }
+        cancel()
+        continueWithNewProject(activity: activity)
+    }
+
+    private func restoreRecentProject() {
         let token = UUID()
         let recentURL = Self.recentProjectURL(defaults: defaults)
         let recentID = defaults.string(forKey: Self.recentProjectIDKey).flatMap(UUID.init(uuidString:))
@@ -868,7 +901,7 @@ final class AppState {
                     saved = restored.project; source = restored.url
                 } else {
                     guard operationID == token else { return }
-                    newProject()
+                    continueWithNewProject(activity: "Ready")
                     return
                 }
                 guard operationID == token else { return }
@@ -882,11 +915,9 @@ final class AppState {
                 if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosave() }
             } catch {
                 guard operationID == token else { return }
-                preserveUnreadableSession = true
-                self.error = error is ProjectUnavailable ? error.localizedDescription
-                    : "The previous design could not be restored. Its file has been preserved. Open a design or start a new design.\n\n\(error.localizedDescription)"
-                saveStatus = "Not saved: \(error.localizedDescription)"
-                isWorking = false; activity = "Design could not be restored"; operation = nil
+                continueWithNewProject(activity: "Design could not be restored", error: error is ProjectUnavailable
+                    ? error.localizedDescription
+                    : "The previous design could not be restored. Its file has been preserved. Open a design or start a new design.\n\n\(error.localizedDescription)")
             }
         }
     }
@@ -1025,7 +1056,7 @@ final class AppState {
     /// ordinary Save As action, it is awaited and does not retry cloud autosave.
     func saveProjectForQuit(to url: URL) async throws {
         await finishAssemblyMotion(leaving: true)
-        guard canSaveProject else { return }
+        guard canSaveProject else { throw ProjectNotSavable() }
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
         let snapshot = projectSnapshot(savedTo: url)
@@ -1054,6 +1085,7 @@ final class AppState {
     }
 
     func stopGeneration() {
+        guard opening == nil else { stopOpening(activity: "Canceled"); return }
         // A design the agent already completed is still checked and saved; only
         // the work on information added after it stops. Another Stop cancels both.
         if codex.stopAfterCompletedDesign() {
@@ -1075,6 +1107,7 @@ final class AppState {
         cancel()
         codex.endConversation()
         cancelProjectThumbnail()
+        opening = nil
         projectReady = false
         projectSavingEnabled = false
         saveConflict = nil
@@ -1091,7 +1124,6 @@ final class AppState {
         lastNotedRecentURL = nil
         lastRememberedProjectURL = nil
         measurementCache = [:]
-        preserveUnreadableSession = false
         projectURL = nil
         saveStatus = nil
         hasUnsavedChanges = false
@@ -3592,7 +3624,7 @@ final class AppState {
     func libraryConnection() -> ProjectLibraryConnection {
         let session = projectSessionID
         func open(_ state: AppState?) throws -> AppState {
-            guard let state, state.projectSessionID == session, state.projectReady, !state.preserveUnreadableSession else {
+            guard let state, state.projectSessionID == session, state.projectReady else {
                 throw LADError.message("The design this task belongs to is no longer open.")
             }
             return state
@@ -3618,8 +3650,8 @@ final class AppState {
         library = edited
         let expanded = libraryExpandedFolderIDs.filter { edited.item($0)?.isFolder == true }
         if expanded.count != libraryExpandedFolderIDs.count { libraryExpandedFolderIDs = expanded }
-        guard projectReady, !preserveUnreadableSession else { return }
         if addsDocuments { projectSavingEnabled = true }
+        guard projectReady else { return }
         autosave()
     }
 
@@ -4054,10 +4086,8 @@ final class AppState {
         }
     }
 
-    func openProject(_ url: URL, restoringProjectID: UUID? = nil) {
-        cancel(); isWorking = true; activity = "Opening design…"
-        let wasReady = projectReady
-        projectReady = false
+    private func openProject(_ url: URL, restoringProjectID: UUID?) {
+        isWorking = true; activity = "Opening design…"
         let token = UUID(); operationID = token
         operation = Task {
             do {
@@ -4078,8 +4108,7 @@ final class AppState {
                 if let warning { error = warning }
             } catch {
                 guard operationID == token else { return }
-                projectReady = wasReady
-                self.error = "Unable to open design. \(error.localizedDescription)"; isWorking = false; activity = "Ready"
+                continueWithNewProject(activity: "Ready", error: "Unable to open design. \(error.localizedDescription)")
             }
         }
     }
@@ -4327,8 +4356,7 @@ final class AppState {
     }
 
     func noteProjectOpened(fallbackURL: URL? = nil) {
-        guard projectReady, !preserveUnreadableSession,
-              let url = autosavedProjectURL ?? projectURL ?? fallbackURL else { return }
+        guard projectReady, let url = autosavedProjectURL ?? projectURL ?? fallbackURL else { return }
         noteRecentProject(at: url)
         checkForNewerFile()
     }
@@ -4355,6 +4383,7 @@ final class AppState {
         onProjectAgentInvalidated?()
         codex.endConversation()
         cancelProjectThumbnail()
+        opening = nil
         projectReady = false
         // Existing files retain normal autosaving, including empty archives.
         projectSavingEnabled = true
@@ -4373,7 +4402,6 @@ final class AppState {
         lastNotedRecentURL = nil
         lastRememberedProjectURL = nil
         measurementCache = [:]
-        preserveUnreadableSession = false
         pendingProjectRename = false
         projectName = project.projectName
         recentPartColors = project.recentPartColors ?? []
@@ -4564,7 +4592,7 @@ final class AppState {
     }
 
     func resolveSaveConflict(_ choice: ProjectSaveConflictPrompt.Choice, closing: Bool = false) async throws {
-        guard var conflict = saveConflict, projectReady, !preserveUnreadableSession else { return }
+        guard var conflict = saveConflict, projectReady else { return }
         if case .cancel = choice { presentedSaveConflict = conflict; return }
         // A request sent meanwhile, from another window of the design,
         // finishes on the version it is changing. Then the design asks again.
@@ -5150,6 +5178,8 @@ final class AppState {
     /// Goes on with a design that was closing.
     func continueShowing() {
         isClosed = false
+        // Closing stopped the design's first read.
+        if let opening, !isWorking { open(opening) }
         showStoredRevisionIfNeeded()
         if let shown = revisions.first(where: { $0.id == builtRevisionID }) { resumeReplayVerification(of: shown) }
         checkForNewerFile()
@@ -5545,7 +5575,7 @@ extension AppState {
 
     func beginExternalAgentAudit(id: UUID, client: ProjectExternalAgentIdentity, request: String,
                                  model: String? = nil, effort: String? = nil) throws {
-        guard projectReady, !preserveUnreadableSession else {
+        guard projectReady else {
             throw LADError.message("The design is unavailable for another agent task.")
         }
         let room = self.room()
@@ -5576,7 +5606,7 @@ extension AppState {
 
     func commitExternalAgent(_ candidate: ProjectAgentCandidate, taskID: UUID, artifactID: String,
                              expectedStateToken: String, key: String, snapshot: ProjectAgentSnapshot) throws -> UUID {
-        guard projectReady, !preserveUnreadableSession, projectID == snapshot.projectID,
+        guard projectReady, projectID == snapshot.projectID,
               projectSessionID == snapshot.editingID, agentStateToken == expectedStateToken,
               expectedStateToken == snapshot.stateToken, !isWorking, !isResolvingSaveConflict else {
             throw ProjectAgentError.conflict("The design changed or is busy. Start a new task against its current state before committing.")

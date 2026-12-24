@@ -155,6 +155,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         defer { fixture.cleanUp() }
         let state = fixture.state()
         let source = fixture.directory.appendingPathComponent("Original.lad")
+        state.projectURL = source
         let closed = expectation(description: "Failed closing save completed")
         var prompts = 0, saves = 0
         let coordinator = ProjectWindowCoordinator(closeSession: {

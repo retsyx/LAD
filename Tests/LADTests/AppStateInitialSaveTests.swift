@@ -26,7 +26,10 @@ final class AppStateInitialSaveTests: XCTestCase {
         try state.renameProject(to: "Future enclosure")
         state.saveProject()
         state.saveProject(as: true) // Must return without presenting a save panel.
-        try await state.saveProjectForQuit(to: fixture.directory.appendingPathComponent("Recovery.lad"))
+        do {
+            try await state.saveProjectForQuit(to: fixture.directory.appendingPathComponent("Recovery.lad"))
+            XCTFail("Nothing was saved.")
+        } catch { XCTAssertTrue(error is ProjectNotSavable, "\(error)") }
         try await Task.sleep(for: .milliseconds(750))
         try await state.flushForReplacement()
         await state.prepareToQuit()

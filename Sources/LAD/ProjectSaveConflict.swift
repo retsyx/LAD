@@ -54,6 +54,11 @@ struct ProjectRenameFailure: LocalizedError {
     var errorDescription: String? { "The design’s file could not be renamed. \(reason.localizedDescription)" }
 }
 
+/// The window holds nothing that a file could keep.
+struct ProjectNotSavable: LocalizedError {
+    var errorDescription: String? { "This window has no design to save yet." }
+}
+
 /// The design a window showed last can't be found, or can't be reached for now.
 struct ProjectUnavailable: LocalizedError, Sendable {
     var errorDescription: String?

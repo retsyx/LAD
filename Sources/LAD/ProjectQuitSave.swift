@@ -31,7 +31,11 @@ enum ProjectQuitSave {
             }
             guard let url = chooseURL(state) else { return false }
             do { try await state.saveProjectForQuit(to: url) }
-            catch { onFailure(error) }
+            catch {
+                onFailure(error)
+                // Another place would not help.
+                if error is ProjectNotSavable { return false }
+            }
         }
         return true
     }

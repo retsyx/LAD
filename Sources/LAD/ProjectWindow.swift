@@ -312,7 +312,9 @@ final class ProjectWindowCoordinator: ObservableObject {
         implicitInitialWindows.remove(id)
         let canonical = Self.canonicalURL(url)
         let request = ProjectWindowRequest(id: id, fileURL: canonical)
-        if entries[id] != nil {
+        if let entry = entries[id] {
+            // Restoring the last design would end by hiding why this one can't be opened.
+            entry.state.stopOpening()
             replaceProject(at: canonical, in: id)
         } else {
             // onOpenURL can precede the root's task/registration. The scene's
@@ -359,6 +361,8 @@ final class ProjectWindowCoordinator: ObservableObject {
     @discardableResult
     func startInitialExternalProject(in id: UUID) -> Bool {
         guard let url = initialExternalURLs.removeValue(forKey: id) else { return false }
+        // The window goes on with a new design if the file can't be opened.
+        entries[id]?.state.start(restoringRecent: false)
         replaceProject(at: url, in: id, sharingInitialRead: true)
         return true
     }
@@ -522,7 +526,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         if let url = entry.state.projectURL { aliases.insert(Self.canonicalURL(url)) }
         else {
             aliases = entry.inheritedAliases
-            if let source = entry.sourceURL { aliases.insert(source) }
+            if let source = entry.sourceURL, !entry.state.canRenameProject { aliases.insert(source) }
         }
         for alias in aliases { closingURLs[alias] = token }
         let replacing = replacementTasks.values.filter { $0.state === entry.state }.map(\.task)
@@ -745,8 +749,9 @@ final class ProjectWindowCoordinator: ObservableObject {
         if let current = entry.state.projectURL { return Self.canonicalURL(current) == url }
         if entry.inheritedAliases.contains(url) { return true }
         guard entry.sourceURL == url else { return false }
-        // A former path must be released after a rename.
-        return entry.state.projectURL == nil && entry.state.isWorking
+        // A former path must be released after a rename, and a file that
+        // did not open when its window goes on with a new design.
+        return entry.state.projectURL == nil && entry.state.isWorking && !entry.state.canRenameProject
     }
 
     private static func canonicalURL(_ url: URL) -> URL {
