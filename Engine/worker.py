@@ -2610,9 +2610,10 @@ def _preview_face_normals(face, poly, location, triangulation=None, placement=No
 
 
 class _PreviewMeshError(ValueError):
-    def __init__(self, message, *, refine_surface=False):
+    def __init__(self, message, *, refine_surface=False, folded=False):
         super().__init__(message)
         self.refine_surface = refine_surface
+        self.folded = folded  # Surface refinement might repair the face.
 
 
 def _preview_patch_triangles(loop, points, normals, face, tolerance):
@@ -3059,7 +3060,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
         suspects = np.flatnonzero((lengths > 1e-12) & (dots < threshold))
         if len(suspects) > MAX_PREVIEW_EXACT_ORIENTATION_CELLS:
             raise _PreviewMeshError("inward surface triangles exceed the bounded orientation repair budget",
-                                    refine_surface=True)
+                                    refine_surface=True, folded=True)
         if len(suspects) and (poly.HasUVNodes() or uv is not None):
             from OCP.BRepGProp import BRepGProp_Face
             from OCP.gp import gp_Pnt, gp_Vec
@@ -3133,7 +3134,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
             return triangles
     if BRepAdaptor_Surface(face, False).GetType() not in (GeomAbs_SurfaceType.GeomAbs_BSplineSurface,
                                                           GeomAbs_SurfaceType.GeomAbs_BezierSurface):
-        raise _PreviewMeshError("the triangulation contains inward surface triangles")
+        raise _PreviewMeshError("the triangulation contains inward surface triangles", folded=True)
     if not poly.HasUVNodes() and uv is None:
         raise _PreviewMeshError("inward surface triangles have no native UV coordinates")
     if uv is None:
@@ -3149,7 +3150,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     indices = _preview_metric_triangles(xyz, exact, uv, indices, boundary(), sign)
     dots, lengths = audit(indices)
     if np.any((lengths > 1e-12) & (dots < threshold)):
-        raise _PreviewMeshError("inward surface triangles remain after bounded metric triangulation")
+        raise _PreviewMeshError("inward surface triangles remain after bounded metric triangulation", folded=True)
     return indices.tolist()
 
 
@@ -3188,7 +3189,7 @@ def _preview_boundary_edges(edges, poly, location):
     return result
 
 
-def _preview_refine_face(face, poly, location, points, normals, triangles, boundary, tolerance):
+def _preview_refine_face(face, poly, location, points, normals, triangles, boundary, tolerance, repair=False):
     """Refine a coarse native mesh on its exact surface, preserving trim nodes.
 
     Surface-control meshing can oversample a severely sheared parameter chart.
@@ -3196,6 +3197,8 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     independent surface check. Split shared interior edges conformingly; never
     move an existing node or change a native boundary segment. All work stays
     private until both orientation and surface fidelity have been established.
+    To `repair` a mesh that the native mesher already fitted to the surface,
+    only its inward cells and those with new nodes need that check.
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
@@ -3347,6 +3350,14 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
         quality_cache[key] = valid
         return valid
 
+    def misfits(bad, lengths):
+        """Which cells miss the surface, of all or those a repair must check."""
+        result = np.zeros(len(indices), dtype=bool)
+        checked = bad | (indices >= original_count).any(axis=1) if repair else ~result
+        for index in np.flatnonzero(checked).tolist():
+            result[index] = not matches_surface(indices[index], lengths[index])
+        return result
+
     def midpoint(a, b):
         center = (uv[a] + uv[b]) / 2
         point, normal = gp_Pnt(), gp_Vec()
@@ -3375,7 +3386,7 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
         orientation = signed(indices)
         if np.any((lengths > 1e-12) & (orientation <= 0)):
             raise _PreviewMeshError("surface refinement contains reversed native UV winding")
-        quality_bad = np.asarray([not matches_surface(cell, length) for cell, length in zip(indices, lengths)])
+        quality_bad = misfits(bad, lengths)
         targets = np.flatnonzero(bad | quality_bad)
         if not len(targets):
             complete = True
@@ -3392,8 +3403,7 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
                 pass
             else:
                 indices = np.asarray(checked, dtype=np.int64)
-                _, lengths = raw_audit(indices)
-                quality_bad = np.asarray([not matches_surface(cell, length) for cell, length in zip(indices, lengths)])
+                quality_bad = misfits(*raw_audit(indices))
                 if not np.any(quality_bad):
                     complete = True
                     break
@@ -3477,9 +3487,11 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
     """Audit native coverage and complete small gaps at curved trim corners.
 
     Returns the face's points, normals and triangles as arrays; surface
-    refinement can add nodes. `native` and `uv` hold the triangulation's
-    own 0-based outward triangles and UV nodes where already read, and
-    `projector` the face's `_SurfaceProjector` from earlier audits.
+    refinement can add nodes. It refines any mesh, a coarse seed, where
+    `refine_surface` is "every face", and one that stays folded where it is
+    "folded faces". `native` and `uv` hold the triangulation's own 0-based
+    outward triangles and UV nodes where already read, and `projector` the
+    face's `_SurfaceProjector` from earlier audits.
     """
     import numpy as np
     from OCP.Poly import Poly_Triangle
@@ -3496,14 +3508,21 @@ def _preview_face_triangles(face, poly, location, points, normals, edges, tolera
     def boundary():
         return _preview_boundary_edges(edges, poly, location)
     xyz, exact = np.asarray(points, dtype=float), np.asarray(normals, dtype=float)
-    if refine_surface:
+    refined = refine_surface == "every face"
+    if not refined:
+        try:
+            triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance,
+                                                    native_uv=uv, projector=projector)
+        except _PreviewMeshError as error:
+            if not (refine_surface and error.folded):
+                raise
+            refined = True
+    if refined:
         # Refinement extends node lists in place once it succeeds.
         points, normals = xyz.tolist(), exact.tolist()
-        triangles = _preview_refine_face(face, poly, location, points, normals, triangles, boundary(), tolerance)
+        triangles = _preview_refine_face(face, poly, location, points, normals, triangles, boundary(), tolerance,
+                                         refine_surface == "folded faces")
         xyz, exact = np.asarray(points), np.asarray(normals)
-    else:
-        triangles = _preview_retriangulate_face(face, poly, xyz, exact, triangles, boundary, tolerance,
-                                                native_uv=uv, projector=projector)
     cells = native if triangles is listed else np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     if len(xyz) == 3 and len(cells) == 1:
         return xyz, exact, cells  # Common faceted imports need no boundary graph.
@@ -6528,7 +6547,7 @@ def _preview_mesh(shape, solids, tolerance):
         parameters = IMeshTools_Parameters()
         parameters.Deflection, parameters.Angle = linear_deflection, angle
         parameters.Relative, parameters.InParallel = False, True
-        parameters.ControlSurfaceDeflection = not refine_surface
+        parameters.ControlSurfaceDeflection = refine_surface != "every face"
         if algorithm == mixed:
             return _PreviewNativeMesh(target, parameters)
         parameters.MeshAlgo = algorithm
@@ -6657,11 +6676,16 @@ def _preview_mesh(shape, solids, tolerance):
                 # manufacture hundreds of thousands of folded cells. Try one
                 # coarse seed instead, with LAD's independent, bounded exact-
                 # surface refinement and complete trim audit on every face.
-                group["attempts"].insert(0, (algorithm, angle, linear_deflection, True))
+                group["attempts"].insert(0, (algorithm, angle, linear_deflection, "every face"))
                 group["refinement_queued"] = True
             elif group["tried"].get(key, group["base"]) != attempt:
                 # The face kept a mesh from an earlier attempt; give it this one.
                 group["attempts"].insert(0, attempt)
+            if error.folded and not group["repair_queued"]:
+                # Some faces fold at every native setting. Once the others are
+                # spent, mesh the group as at first and refine what still folds.
+                group["attempts"].append((*attempts[0][:3], "folded faces"))
+                group["repair_queued"] = True
             return False
         for solid_index, chunks in meshes.items():
             result[solid_index] = chunks
@@ -6673,7 +6697,7 @@ def _preview_mesh(shape, solids, tolerance):
         diagnostic = {"stage": "preview_meshing", "geometryScope": "native_candidate",
                       "openCascadeMeshingStatus": group["status"],
                       "linearDeflectionMM": linear_deflection, "angularDeflectionRadians": angle,
-                      "independentSurfaceRefinement": refine_surface,
+                      "independentSurfaceRefinement": bool(refine_surface),
                       "meshingAlgorithm": "Watson" if algorithm == watson else
                       "Delabella" if algorithm == delabella else algorithm}
         if group["feature"] is not None:
@@ -6686,7 +6710,7 @@ def _preview_mesh(shape, solids, tolerance):
     # failed last, `kept` holds faces that passed with their current meshes
     # and `patches` the group's faces by native face once one fails.
     groups = [{"solids": solids_in_group, "attempts": list(attempts), "failed": {}, "refinement_queued": False,
-               "last": None, "kept": {}, "base": attempts[0], "tried": {}, "patches": None}
+               "repair_queued": False, "last": None, "kept": {}, "base": attempts[0], "tried": {}, "patches": None}
               for solids_in_group in _preview_solid_groups(solids, faces)]
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.

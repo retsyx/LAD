@@ -1,6 +1,7 @@
 """Trimmed curved faces retain complete, outward display coverage."""
 from collections import Counter
 import copy
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -235,6 +236,46 @@ class PreviewTrimmedSurfaceTests(unittest.TestCase):
         shape = ball.cut(cq.Workplane('YZ').center(-4, 10).ellipse(4, 2).extrude(40).val())
         self.assertIn('EXTRUSION', [face.geomType() for face in shape.Faces()])
         self.assert_complete_native_coverage(shape, worker.make_preview(shape))
+
+    def assert_encloses(self, preview, volume, tolerance):
+        """The triangles close, and enclose `volume` as nearly as facets within `tolerance` of its surface can."""
+        points, triangles = np.asarray(preview['vertices']), np.asarray(preview['triangles'])
+        _, nodes = np.unique(points, axis=0, return_inverse=True)
+        cells = nodes.reshape(-1)[triangles]
+        cells = cells[(cells != np.roll(cells, 1, axis=1)).all(axis=1)]
+        directed = Counter(map(tuple, np.stack((cells, np.roll(cells, -1, axis=1)), axis=-1).reshape(-1, 2).tolist()))
+        self.assertTrue(all(count == directed[b, a] for (a, b), count in directed.items()), 'The preview has a crack.')
+        corners = points[triangles]
+        planes = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        self.assertAlmostEqual((corners[:, 0] * planes).sum() / 6, volume,
+                               delta=tolerance * np.linalg.norm(planes, axis=1).sum() / 2)
+
+    def test_ball_and_cone_cut_beside_their_pole_are_complete(self):
+        # At every native setting a few facets beside the pole face inward.
+        def half(solid, cut):
+            return solid.cut(cq.Solid.makeBox(100, 100, 100, cq.Vector(cut, -50, -50)))
+
+        radius, cut = 20, .1
+        ball = half(cq.Solid.makeSphere(radius, angleDegrees1=-90, angleDegrees2=90), cut)
+        preview = worker.make_preview(ball)
+        self.assert_complete_native_coverage(ball, preview)
+        # A cap of height h of a ball of radius r holds pi h^2 (3r - h) / 3.
+        height = radius + cut
+        self.assert_encloses(preview, math.pi * height ** 2 * (3 * radius - height) / 3, .06)
+        points = np.asarray(preview['vertices'])
+        self.assertLess(np.abs(np.linalg.norm(points[points[:, 0] < cut - 1e-9], axis=1) - radius).max(), 1e-9)
+
+        base, height, cut = 10, 20, .02
+        cone = half(cq.Solid.makeCone(base, 0, height), cut)
+        preview = worker.make_preview(cone)
+        self.assert_complete_native_coverage(cone, preview)
+        points = np.asarray(preview['vertices'])
+        side = points[(points[:, 0] < cut - 1e-9) & (points[:, 2] > 1e-9)]
+        self.assertLess(np.abs(np.hypot(side[:, 0], side[:, 1]) - base * (1 - side[:, 2] / height)).max(), 1e-9)
+
+    def test_text_engraved_over_the_pole_of_a_ball_is_complete(self):
+        ball = cq.Workplane('XY').sphere(20).cut(cq.Workplane('XY', origin=(0, 0, 18)).text('LAD', 8, 10)).val()
+        self.assert_encloses(worker.make_preview(ball), ball.Volume(), .06)
 
     def test_inward_native_candidates_fail_with_a_scoped_face_diagnostic(self):
         shape = cq.Solid.makeBox(2, 3, 4)

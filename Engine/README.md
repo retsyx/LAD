@@ -534,6 +534,11 @@ the whole group, but a finer angle only once the failed face passes it alone, wi
 the edges its patch would give it. A face whose first mesh used Delabella then
 tries Watson alone at the original angle.
 
+Some faces fold at every one of these settings: spheres and cones trimmed close
+to their pole or apex, and strongly twisted or waved splines. As a last attempt
+the group is meshed as at first, and only the faces that still fold are refined on
+their exact surface, by splitting the inward facets' interior edges.
+
 ## CAD programs
 
 A design's `script` contains at most 200,000 UTF-8 bytes. The script is ordinary

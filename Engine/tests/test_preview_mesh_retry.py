@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 import cadquery as cq
+import numpy as np
 import OCP.BRepMesh as BRepMesh
 from OCP.BRep import BRep_Tool
 from OCP.GeomAbs import GeomAbs_SurfaceType
@@ -499,6 +500,37 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assertTrue(all(count == 1 for key, count in audited.items() if key[0] > 5))
         self.assert_one_discretization_per_edge(cq.Compound.makeCompound([box]))
         self.assertEqual(sorted(set(preview["triangleSolids"])), [0, 1, 2])
+
+    def test_a_face_that_folds_at_every_setting_is_refined_last_and_alone(self):
+        # Beside the pole that the cut passes, a few facets fold at every setting.
+        ball = cq.Solid.makeSphere(20, angleDegrees1=-90, angleDegrees2=90).cut(
+            cq.Solid.makeBox(50, 50, 50, cq.Vector(.1, -25, -25)))
+        shape = cq.Compound.makeCompound([ball, ball.moved(cq.Location((50, 0, 0), (0, 0, 1), 30)),
+                                          cq.Solid.makeBox(1, 1, 1, cq.Vector(0, 40, 0))])
+        refine, refined = worker._preview_refine_face, []
+
+        def record(face, poly, location, points, *arguments):
+            before = len(points)
+            triangles = refine(face, poly, location, points, *arguments)
+            refined.append((cq.Face(face).geomType(), before, len(points)))
+            return triangles
+
+        with mock.patch.object(worker, "_preview_refine_face", side_effect=record):
+            preview, audited, meshed = self.preview_failing(shape, lambda face, number: False)
+        attempts = [attempt[:4] for attempt in meshed]
+        self.assertEqual(attempts[-1], (2, FIRST, *attempts[0][2:]), "Both balls are meshed as at first.")
+        self.assertEqual([attempt[1] for attempt in attempts].count(FIRST), 2, "Every other setting comes first.")
+        self.assertGreater(len(attempts), 6)
+        # The second ball shares the first one's repaired mesh.
+        (kind, before, after), = refined
+        self.assertEqual(kind, "SPHERE")
+        self.assertLess(before, after)
+        self.assertLess(after, before + 100, "Only the folded facets are refined.")
+        solids, faces = np.asarray(preview["triangleSolids"]), np.asarray(preview["triangles"])
+        first, second = (faces[solids == index] for index in (0, 1))
+        np.testing.assert_array_equal(first - first.min(), second - second.min())
+        self.assertEqual(sorted(set(solids.tolist())), [0, 1, 2])
+        self.assertTrue(all(count == 1 for key, count in audited.items() if key[1] > 39), "The box keeps its first mesh.")
 
 
 if __name__ == "__main__":
