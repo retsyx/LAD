@@ -169,7 +169,8 @@ final class MarkdownPiecesTests: XCTestCase {
                                  + "\(style.tabStops.map { "\($0.alignment.rawValue)@\($0.location)" }) \(style.defaultTabInterval) "
                                  + style.textBlocks.map(block).joined(separator: " | "))
                 case let origin as MarkdownOrigin:
-                    parts.append("origin \(origin.range) \(origin.exact) \(origin.source.text.length) "
+                    let places = origin.places.map { "\($0.shown) \($0.source) \($0.exact)" }.joined(separator: ", ")
+                    parts.append("origin \(places) \(origin.start) \(origin.block) \(origin.source.text.length) "
                                  + origin.wrappers.map { "\($0.open)\($0.content)\($0.close)\($0.literal)" }.joined()
                                  + (origin.cell.map { " cell \($0.row.line) \($0.row.header ?? "") \($0.column)" } ?? ""))
                 default:

@@ -105,6 +105,86 @@ final class ConversationCopyTests: XCTestCase {
         XCTAssertEqual(markdown("12.5mm pitch", "pitch"), "12.5mm **pitch**")
     }
 
+    /// The parser's places are wrong around all of this text, or missing.
+    func testPartsBesideAddressesEscapesAndEntitiesCopyThemselves() {
+        let reply = #"Open https://example.com/a?x=1&y=2 then press \*Start\* &amp; wait for R&amp;D. See <https://example.com/z> or **<c@d.co> now**, \[x\] in *one \_name\_ here*."#
+        XCTAssertEqual(markdown("then press", in: reply), "then press")
+        XCTAssertEqual(markdown("https://example.com/a?x=1&y=2", in: reply), "https://example.com/a?x=1&y=2")
+        XCTAssertEqual(markdown("n https://example.com/a?x=1&y=2 t", in: reply), "n https://example.com/a?x=1&y=2 t")
+        XCTAssertEqual(markdown("example.com/a", in: reply), "example.com/a")
+        XCTAssertEqual(markdown("*Start*", in: reply), #"\*Start\*"#)
+        XCTAssertEqual(markdown("Start", in: reply), "Start")
+        XCTAssertEqual(markdown("& wait for R", in: reply), "&amp; wait for R")
+        XCTAssertEqual(markdown("D. See", in: reply), "D. See")
+        XCTAssertEqual(markdown("https://example.com/z or", in: reply), "<https://example.com/z> or")
+        XCTAssertEqual(markdown("or c@d.co", in: reply), "or **<c@d.co>**")
+        XCTAssertEqual(markdown("ow, [x] in on", in: reply), #"**ow**, \[x\] in *on*"#)
+        XCTAssertEqual(markdown("_name_", in: reply), #"*\_name\_*"#)
+    }
+
+    func testPartsAfterLineBreaksCopyThemselves() {
+        let reply = "First line\\\nsecond **bold** line  \nthird `code` line\n   with *more* text\n\n- Item\\\n    has **detail** here\n  - Nested `x`\\\n    end"
+        XCTAssertEqual(markdown("bold", in: reply), "**bold**")
+        XCTAssertEqual(markdown("ond bold li", in: reply), "ond **bold** li")
+        XCTAssertEqual(markdown("ird code li", in: reply), "ird `code` li")
+        XCTAssertEqual(markdown("line\nsecond bo", in: reply), "line\\\nsecond **bo**")
+        XCTAssertEqual(markdown("with more te", in: reply), "   with *more* te")
+        XCTAssertEqual(markdown("re text", in: reply), "*re* text")
+        XCTAssertEqual(markdown("tail", in: reply), "**tail**")
+        XCTAssertEqual(markdown("nd", after: "Nested", in: reply), "nd")
+    }
+
+    func testNamedLinksCopyWithTheirAddress() {
+        let reply = "See [the guide][g] and **[one][g]** more.\n\n[g]: https://example.com/g"
+        XCTAssertEqual(markdown("guide and", in: reply), "[guide](https://example.com/g) and")
+        XCTAssertEqual(markdown("the guide and one mo", in: reply), "[the guide](https://example.com/g) and **[one](https://example.com/g)** mo")
+    }
+
+    func testTextTheSourceDoesNotShowCopiesAsShown() {
+        // The parser misreads the emphasis, so the marks don't lead to the text.
+        let reply = "Before **it**.\n\n**`X` *~ a:b* Y** and **more**\n\nNext **one**."
+        let shown = ConversationMarkdown.format(reply).string
+        XCTAssertEqual(shown, "Before it.\n\nX *~ a:b Y* and more\n\nNext one.")
+        XCTAssertEqual(markdown("a:b Y* and mo", in: reply), "a:b Y* and mo")
+        XCTAssertEqual(markdown(shown, in: reply), "Before **it**.\n\nX *~ a:b Y* and more\n\nNext **one**.")
+    }
+
+    func testMarksAreBesideTheTextTheyFormat() {
+        let reply = "Some **bold text** and *a \\*starred\\* word*."
+        XCTAssertEqual(markdown("me bold ", in: reply), "me **bold** ")
+        XCTAssertEqual(markdown(" text and", in: reply), " **text** and")
+        XCTAssertEqual(markdown(" ", after: "bold", in: reply), " ")
+    }
+
+    func testPartsOfDeepListsDoNotCopyAsCode() {
+        let reply = "- a\n  - b\n    - c **d**\n\n      more\n    - e"
+        XCTAssertEqual(markdown("c d", in: reply), "- c **d**")
+        XCTAssertEqual(markdown("d\n\nmore\n\t▪\te", in: reply), "**d**\n\nmore\n- e")
+        XCTAssertEqual(markdown("b\n\t▪\tc", in: reply), "  - b\n    - c", "Less indentation is no code.")
+    }
+
+    /// Any part of any message, copied and shown again, is the text selected.
+    func testCopiedPartsShowWhatWasSelected() {
+        var random = SeededRandom(state: 80)
+        for number in 0..<150 {
+            let message = CopiedMessage.make(using: &random)
+            let shown = ConversationMarkdown.format(message), text = shown.string as NSString
+            shown.enumerateAttribute(.markdownOrigin, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                guard let origin = value as? MarkdownOrigin, origin.places.isEmpty else { return }
+                XCTFail("\(text.substring(with: range).debugDescription) wasn't found in \(message.debugDescription)")
+            }
+            for _ in 0..<12 {
+                let first = Int.random(in: 0..<text.length, using: &random), length = Int.random(in: 1...60, using: &random)
+                let range = text.rangeOfComposedCharacterSequences(for: NSRange(location: first, length: min(length, text.length - first)))
+                let selected = text.substring(with: range), copy = ConversationMarkdown.markdown(for: range, in: shown) ?? ""
+                // Code copies as shown.
+                guard copy != selected else { continue }
+                XCTAssertEqual(CopiedMessage.words(ConversationMarkdown.format(copy).string), CopiedMessage.words(selected),
+                               "Message \(number): \(selected.debugDescription) copied as \(copy.debugDescription) from \(message.debugDescription)")
+            }
+        }
+    }
+
     func testRequestsCopyAsPlainText() throws {
         let request = ChatMessage(role: "user", content: "Make the **bracket** thicker.")
         let shown = ConversationText.attributedText(for: request)
@@ -193,7 +273,70 @@ final class ConversationCopyTests: XCTestCase {
         return ConversationMarkdown.markdown(for: NSRange(location: first.location, length: NSMaxRange(last) - first.location), in: shown)
     }
 
+    /// The markdown for displayed text of a reply, after `after` when given.
+    private func markdown(_ part: String, after: String? = nil, in reply: String) -> String? {
+        let shown = ConversationMarkdown.format(reply), text = shown.string as NSString
+        let start = after.map { NSMaxRange(text.range(of: $0)) } ?? 0
+        let range = text.range(of: part, range: NSRange(location: start, length: text.length - start))
+        guard range.location != NSNotFound else { XCTFail("\(part) isn't shown in \(text)"); return nil }
+        return ConversationMarkdown.markdown(for: range, in: shown)
+    }
+
     private func privatePasteboard() -> NSPasteboard {
         NSPasteboard(name: NSPasteboard.Name("LAD-conversation-copy-\(UUID().uuidString)"))
+    }
+}
+
+private struct SeededRandom: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var mixed = state
+        mixed = (mixed ^ (mixed >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        mixed = (mixed ^ (mixed >> 27)) &* 0x94D0_49BB_1331_11EB
+        return mixed ^ (mixed >> 31)
+    }
+}
+
+/// Messages of the markdown whose places the parser gets wrong.
+private enum CopiedMessage {
+    private static let parts = [
+        "the", "hinge pin", "2 mm", "éclair", "e\u{308}x", "🙂", "👩‍🔧", "𝒳", "中文", "שלום", "مرحبا", "½", "\\*", "\\_raw\\_", "&amp;", "&lt;b&gt;", "&copy;",
+        "&#x1F600;", "\\[x\\]", "a\\*b", "R&amp;D", "https://example.com/a?x=1&y=2", "www.example.com", "a.b@example.com", "M3@12.5mm", "&foo;", "`a\\*b`",
+        "`&amp;`", "`` a`b ``", "![alt text](http://i.co/a.png)", "[a **b** c](http://u.co/a_b \"T\")", "**bold**", "*even so*", "***both** of these*",
+        "**a *b* \\* c**", "~~gone~~", "[the guide](https://example.com/b)", "<https://example.com/z>"
+    ]
+
+    private static func line(using random: inout SeededRandom) -> String {
+        (0..<Int.random(in: 1...6, using: &random)).map { _ in parts.randomElement(using: &random)! }.joined(separator: " ")
+    }
+
+    private static func lines(first: String, rest: String, using random: inout SeededRandom) -> String {
+        var text = first + line(using: &random)
+        for _ in 0..<Int.random(in: 0...2, using: &random) {
+            // An address takes a backslash after it.
+            text += " end" + ["\n", "  \n", "\\\n"].randomElement(using: &random)! + rest + ["", "", " "].randomElement(using: &random)! + line(using: &random)
+        }
+        return text
+    }
+
+    static func make(using random: inout SeededRandom) -> String {
+        (0..<Int.random(in: 1...4, using: &random)).map { _ in
+            switch Int.random(in: 0..<5, using: &random) {
+            case 0: return "- " + lines(first: "", rest: "  ", using: &random) + "\n  - " + lines(first: "", rest: "    ", using: &random)
+            case 1: return "1. " + lines(first: "", rest: "   ", using: &random) + "\n2. " + line(using: &random)
+            case 2: return lines(first: "> ", rest: "> ", using: &random)
+            case 3: return "## " + line(using: &random)
+            default: return lines(first: "", rest: "", using: &random)
+            }
+        }.joined(separator: "\n\n")
+    }
+
+    /// Displayed words, without the list markers a whole line copies with it.
+    static func words(_ text: String) -> [Substring] {
+        text.replacingOccurrences(of: #"\n\t([•◦▪☑]|\d\.?)$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(^|\n)\t*([•◦▪☑]|\d?\.)?[\t ]"#, with: "\n", options: .regularExpression)
+            .split { $0 == " " || $0 == "\n" || $0 == "\t" }
     }
 }

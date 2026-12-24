@@ -64,7 +64,7 @@ enum ConversationMarkdown {
             allowsExtendedAttributes: false, interpretedSyntax: .full, failurePolicy: .returnPartiallyParsedIfPossible,
             languageCode: nil, appliesSourcePositionAttributes: true)
         guard let parsed = try? AttributedString(markdown: source.text(of: lines), options: options) else { return nil }
-        let units = MarkdownUnit.units(in: parsed, source: source, after: lines.lowerBound - 1)
+        let units = MarkdownUnit.units(in: parsed, source: source, lines: lines)
         guard !units.isEmpty else { return nil }
         var writer = MarkdownWriter(source: source, reflowing: reflowing, final: final, follows: follows)
         writer.write(units)
@@ -284,26 +284,19 @@ struct MarkdownReading {
 /// traced back to it.
 final class MarkdownSource {
     let text: NSString
+    /// The text's UTF-16 units, which offsets count.
+    let units: [UInt16]
     let lines: [Substring]
     /// What the parser reads of it.
     let reading: MarkdownReading
-    private let string: String
     private let lineStarts: [Int]
 
     init(_ markdown: String) {
-        string = markdown
         text = markdown as NSString
+        units = Array(markdown.utf16)
         reading = MarkdownReading(markdown)
         lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
         lineStarts = lines.map { $0.startIndex.utf16Offset(in: markdown) }
-    }
-
-    /// The offset of a parser position: a line and a UTF-8 column, from 1.
-    func offset(line: Int, column: Int) -> Int {
-        guard line >= 1 else { return 0 }
-        guard line <= lines.count else { return text.length }
-        let content = lines[line - 1]
-        return content.utf8.index(content.startIndex, offsetBy: max(0, min(column - 1, content.utf8.count))).utf16Offset(in: string)
     }
 
     /// Lines, from 1, without the last one's line break, as the parser reads them.
@@ -332,6 +325,30 @@ final class MarkdownSource {
     static func isBlank(_ line: Substring) -> Bool {
         line.allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == ">" }
     }
+
+    /// The row of dashes below a table's header, also in a block quote.
+    static func isDelimiterRow(_ line: Substring) -> Bool { line.contains("-") && line.allSatisfy { " \t|:->".contains($0) } }
+
+    /// The list markers at the start of a line, as their delimiters: "."
+    /// or ")" for an ordered item, "" for a bullet; and the rest of the line
+    /// after them and any block quote markers.
+    func containers(ofLine number: Int) -> (delimiters: [String], rest: Substring) {
+        guard number >= 1, number <= lines.count else { return ([], "") }
+        var rest = lines[number - 1][...]
+        var delimiters: [String] = []
+        while true {
+            rest = rest.drop { $0 == " " || $0 == "\t" || $0 == ">" }
+            let digits = rest.prefix { $0.isASCII && $0.isNumber }
+            let marker = rest.dropFirst(digits.count)
+            guard let delimiter = marker.first, digits.isEmpty ? "-+*".contains(delimiter) : ".)".contains(delimiter),
+                  marker.dropFirst().first.map({ $0 == " " || $0 == "\t" }) ?? true else { return (delimiters, rest) }
+            delimiters.append(digits.isEmpty ? "" : String(delimiter))
+            rest = marker.dropFirst()
+        }
+    }
+
+    /// A line's indentation, list markers and block quote markers.
+    func marks(ofLine number: Int) -> String { String(lines[number - 1].dropLast(containers(ofLine: number).rest.count)) }
 }
 
 /// Markdown syntax around displayed text, such as `**` or a code fence,
@@ -343,12 +360,23 @@ final class MarkdownWrapper {
     let content: NSRange
     /// Code, whose text copies as shown when a selection stays inside it.
     let literal: Bool
+    /// Marks that must be beside text, not a space, such as `**`.
+    let delimits: Bool
+    /// The brackets of an address in `<>`, which mean nothing apart.
+    let brackets: (open: NSRange, close: NSRange)?
+    /// The end of a link whose address is elsewhere in the source.
+    let reference: NSRange?
+    var isImage: Bool { open == "![" }
 
-    init(open: String, close: String, content: NSRange, literal: Bool = false) {
+    init(open: String, close: String, content: NSRange, literal: Bool = false, delimits: Bool = false,
+         brackets: (open: NSRange, close: NSRange)? = nil, reference: NSRange? = nil) {
         self.open = open
         self.close = close
         self.content = content
         self.literal = literal
+        self.delimits = delimits
+        self.brackets = brackets
+        self.reference = reference
     }
 }
 
@@ -367,20 +395,27 @@ final class MarkdownTableRow {
 /// Where a piece of displayed text came from in its agent's markdown.
 final class MarkdownOrigin: NSObject {
     let source: MarkdownSource
-    let range: NSRange
-    /// The displayed text is the source text, character for character.
-    let exact: Bool
+    /// Where the text is, in order; empty when it wasn't found.
+    let places: [MarkdownPlace]
+    /// Where the piece starts in the text its places count from.
+    let start: Int
+    /// The first line of the block the text is in.
+    let block: Int
     /// Outermost first.
     let wrappers: [MarkdownWrapper]
     let cell: (row: MarkdownTableRow, column: Int)?
+    /// List markers on a line of their own, above a code block or table.
+    let isMarker: Bool
 
-    init(source: MarkdownSource, range: NSRange, exact: Bool, wrappers: [MarkdownWrapper] = [],
-         cell: (row: MarkdownTableRow, column: Int)? = nil) {
+    init(source: MarkdownSource, places: [MarkdownPlace], start: Int = 0, block: Int, wrappers: [MarkdownWrapper] = [],
+         cell: (row: MarkdownTableRow, column: Int)? = nil, isMarker: Bool = false) {
         self.source = source
-        self.range = range
-        self.exact = exact
+        self.places = places
+        self.start = start
+        self.block = block
         self.wrappers = wrappers
         self.cell = cell
+        self.isMarker = isMarker
     }
 }
 
@@ -391,19 +426,60 @@ private struct MarkdownNode {
 }
 
 /// Inline text and its markdown styling.
-private struct MarkdownRun {
+struct MarkdownRun {
     var text: String
     var inline: InlinePresentationIntent
     var link: URL?
-    /// The text's place in the source, without the syntax around it.
-    var source: NSRange?
-    var exact = false
-    /// The parser gave the text a wrong place, or a link none (`MarkdownUnit.place`).
-    var misplaced = false
+    var image: URL?
+    /// Where the text is in the source, without the syntax around it
+    /// (`MarkdownTracer`); empty when it wasn't found.
+    var places: [MarkdownPlace] = []
+    /// The marks that start the bold, emphasized and struck text starting here.
+    var marks = ""
+    /// The backticks around inline code, with the spaces that aren't shown.
+    var code: (open: String, close: String)?
+    /// How the link is written, and the marks around it.
+    var linkStyle = LinkStyle.address
+    var linkOpen: NSRange?
+    var linkClose: NSRange?
+
+    enum LinkStyle {
+        /// The address itself, with or without `<>`.
+        case address, bracketedAddress
+        /// Text and its address, or the name of an address elsewhere.
+        case text, reference
+    }
 
     var isBreak: Bool { !inline.isDisjoint(with: [.softBreak, .lineBreak]) }
-    /// A mail address the parser linked, which has no link syntax.
-    var isAddress: Bool { misplaced && link?.absoluteString == "mailto:" + text }
+
+    /// The mark the source has for a style that starts here.
+    func mark(of style: InlinePresentationIntent) -> String {
+        let underscores = marks.count { $0 == "_" }
+        switch style {
+        case .stronglyEmphasized: return underscores >= 2 ? "__" : "**"
+        case .emphasized: return underscores % 2 == 1 ? "_" : "*"
+        default: return marks.count { $0 == "~" } == 1 ? "~" : "~~"
+        }
+    }
+
+    /// Where a style that starts here is among those that do, outermost first.
+    func order(of style: InlinePresentationIntent) -> Int {
+        marks.firstIndex(of: mark(of: style).first!).map { marks.distance(from: marks.startIndex, to: $0) } ?? 0
+    }
+
+    /// The run without the text it starts with.
+    func dropping(_ length: Int) -> MarkdownRun {
+        var run = self
+        run.text = String(text.dropFirst(length))
+        run.places = places.compactMap { place in
+            let start = max(place.shown.location, length)
+            let shown = NSRange(location: start - length, length: NSMaxRange(place.shown) - start)
+            guard shown.length > 0 else { return nil }
+            let cut = place.exact ? place.source.length - shown.length : 0
+            return MarkdownPlace(shown: shown, source: NSRange(location: place.source.location + cut, length: place.source.length - cut), exact: place.exact)
+        }
+        return run
+    }
 }
 
 /// A paragraph, heading, code block, table cell or thematic break.
@@ -411,6 +487,8 @@ private struct MarkdownBlock {
     var path: [MarkdownNode]
     var runs: [MarkdownRun] = []
     var lines: ClosedRange<Int>?
+    /// The line the parser gives the first text; it can be wrong.
+    var firstLine: Int?
 
     var leaf: MarkdownNode { path[path.count - 1] }
 }
@@ -422,6 +500,8 @@ private struct MarkdownTable {
     /// Row 0 is the header. The parser leaves out empty cells.
     var cells: [Int: [Int: [MarkdownRun]]] = [:]
     var lines: ClosedRange<Int>?
+    /// The line the parser's places give the header; it can be wrong.
+    var firstLine: Int?
 }
 
 private enum MarkdownUnit {
@@ -450,10 +530,10 @@ private enum MarkdownUnit {
         }
     }
 
-    /// The units of source parsed from its lines after line `skipped`.
-    static func units(in parsed: AttributedString, source: MarkdownSource, after skipped: Int = 0) -> [MarkdownUnit] {
+    /// The units of source parsed from some of its lines.
+    static func units(in parsed: AttributedString, source: MarkdownSource, lines span: Range<Int>) -> [MarkdownUnit] {
         var units: [MarkdownUnit] = []
-        for block in blocks(in: parsed, source: source, after: skipped) {
+        for block in blocks(in: parsed, source: source, after: span.lowerBound - 1) {
             guard let index = block.path.firstIndex(where: { if case .table = $0.kind { return true }; return false }),
                   case .table(let columns) = block.path[index].kind else {
                 units.append(.block(block))
@@ -477,18 +557,20 @@ private enum MarkdownUnit {
             }
             table.cells[row, default: [:]][column] = block.runs
             table.lines = merge(table.lines, block.lines)
+            // The delimiter row follows the header.
+            if let line = block.firstLine { table.firstLine = row == 0 ? line : line - row - 1 }
             units.append(.table(table))
         }
         // A thematic break carries no source position: it is the first
         // nonblank line after the preceding block.
         let lines = source.lines
-        var next = skipped + 1, reading = readingToPlace
+        var next = span.lowerBound, tracer = MarkdownTracer(source: source, lines: span)
         for index in units.indices {
             if units[index].lines == nil,
                let line = (next...max(next, lines.count)).first(where: { $0 <= lines.count && !MarkdownSource.isBlank(lines[$0 - 1]) }) {
                 units[index].lines = line...line
             }
-            units[index].place(in: source, below: index > 0 ? units[index - 1] : nil, reading: &reading)
+            units[index].trace(in: source, from: next, with: &tracer)
             if let lines = units[index].lines { next = lines.upperBound + 1 }
         }
         return units
@@ -496,9 +578,7 @@ private enum MarkdownUnit {
 
     private static func blocks(in parsed: AttributedString, source: MarkdownSource, after skipped: Int) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
-        var html = 0
-        // Whether the first run with a place in the last block has a wrong one.
-        var misplaced: Bool?
+        var html = 0, breaks = 0
         for run in parsed.runs {
             // Innermost first.
             let components = run.presentationIntent?.components ?? []
@@ -516,124 +596,60 @@ private enum MarkdownUnit {
                 let path = components.isEmpty ? [MarkdownNode(kind: .paragraph, identity: html)]
                     : components.reversed().map { MarkdownNode(kind: $0.kind, identity: $0.identity) }
                 blocks.append(MarkdownBlock(path: path))
-                misplaced = nil
+                breaks = 0
             }
             let last = blocks.count - 1
-            var piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link)
-            var position = run.markdownSourcePosition
-            if position.map({ $0.startLine < 1 }) ?? (run.link != nil) || (position != nil && misplaced == true) {
-                piece.misplaced = true
-                position = nil
-            }
-            if let position {
+            let piece = MarkdownRun(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link, image: run.imageURL)
+            if piece.isBreak { breaks += 1 }
+            if let position = run.markdownSourcePosition, position.startLine > 0 {
                 let startLine = position.startLine + skipped, endLine = position.endLine + skipped
-                let start = source.offset(line: startLine, column: position.startColumn)
-                // Columns end with the run's last byte; column 0 is the line break before.
-                let end = position.endColumn == 0 ? source.offset(line: endLine, column: 1) :
-                    source.offset(line: endLine, column: position.endColumn + 1)
-                let range = NSRange(location: start, length: max(0, end - start))
-                piece.source = range
-                piece.exact = source.text.substring(with: range) == piece.text
+                if blocks[last].firstLine == nil { blocks[last].firstLine = startLine - breaks }
                 // A position ending at column 0 ends with the previous line's break.
                 blocks[last].lines = merge(blocks[last].lines, startLine...max(startLine, position.endColumn == 0 ? endLine - 1 : endLine))
             }
-            if misplaced == nil, piece.misplaced || piece.source != nil { misplaced = piece.misplaced }
             blocks[last].runs.append(piece)
         }
         return blocks
     }
 
-    /// Finds the text the parser misplaces. It counts lines from 1, but gives
-    /// a mail address it links no place and puts the text after one on line
-    /// 0. It counts a paragraph directly above a table from line 0, giving
-    /// links there no place, and puts the table's header on the paragraph's
-    /// first line.
-    private mutating func place(in source: MarkdownSource, below previous: MarkdownUnit?, reading: inout Int) {
-        guard let lines else { return }
+    /// Finds the unit's text and lines in the source, from the first line it
+    /// can start on. The parser gives an address that starts a block no
+    /// place, counts a paragraph directly above a table from line 0, and puts
+    /// the table's header on the paragraph's first line.
+    private mutating func trace(in source: MarkdownSource, from next: Int, with tracer: inout MarkdownTracer) {
+        let context = MarkdownContext(path)
+        let quotes = context.quotes.count, items = context.items.count
         switch self {
         case .block(var block):
-            guard block.runs.contains(where: \.misplaced) else { return }
-            let last = min(lines.lowerBound + block.runs.filter(\.isBreak).count, source.lines.count)
-            let placed = lines.lowerBound...max(lines.upperBound, last)
-            block.lines = placed
-            block.runs = Self.place(block.runs, in: placed, of: source, reading: &reading)
+            var heading: Int?
+            switch block.leaf.kind {
+            case .codeBlock, .thematicBreak: return
+            case .header(let level): heading = level
+            default: break
+            }
+            tracer.find(from: next, parsed: block.firstLine) { tracer, line in
+                guard let end = tracer.trace(&block.runs, line: line, quotes: quotes, items: items, heading: heading) else { return false }
+                block.lines = line...end
+                return true
+            }
             self = .block(block)
         case .table(var table):
-            var header = lines.lowerBound
-            if case .block(let paragraph)? = previous, let above = paragraph.lines, above.lowerBound == header {
-                header = above.upperBound + 1
-                table.cells[0] = table.cells[0]?.mapValues { runs in
-                    runs.map { run in
-                        var run = run
-                        if run.source != nil { run.misplaced = true; run.source = nil }
-                        return run
-                    }
+            tracer.find(from: next, parsed: table.firstLine) { tracer, header in
+                guard header < source.lines.count, MarkdownSource.isDelimiterRow(source.lines[header]) else { return false }
+                var cells = table.cells
+                for (row, columns) in table.cells {
+                    // The delimiter row follows the header, which is row 0.
+                    let line = row == 0 ? header : header + row + 1
+                    let traced = tracer.trace(columns, line: line, quotes: quotes, items: row == 0 ? items : 0)
+                    if row == 0, traced == nil { return false }
+                    cells[row] = traced ?? columns
                 }
-            }
-            // The delimiter row, which no text is on, follows the header.
-            table.lines = header...max(header + 1, lines.upperBound)
-            for (row, cells) in table.cells where cells.values.contains(where: { $0.contains(where: \.misplaced) }) {
-                let line = row == 0 ? header : header + row + 1
-                let columns = cells.keys.sorted()
-                var runs = Self.place(columns.flatMap { cells[$0] ?? [] }, in: line...line, of: source, reading: &reading)[...]
-                for column in columns {
-                    let count = cells[column]?.count ?? 0
-                    table.cells[row]?[column] = Array(runs.prefix(count))
-                    runs = runs.dropFirst(count)
-                }
+                table.cells = cells
+                table.lines = header...min(header + 1 + (cells.keys.max() ?? 0), source.lines.count)
+                return true
             }
             self = .table(table)
         }
-    }
-
-    /// The most character comparisons spent looking for misplaced text. Text
-    /// written with escapes isn't found as shown, which reads all the text
-    /// after it, so a crafted paragraph could take hours. Text left unplaced
-    /// copies with the text around it.
-    private static let readingToPlace = 1_000_000_000
-
-    /// Finds runs' text, in order, in the lines that hold it.
-    private static func place(_ runs: [MarkdownRun], in lines: ClosedRange<Int>, of source: MarkdownSource,
-                              reading: inout Int) -> [MarkdownRun] {
-        var next = source.line(lines.lowerBound).location
-        let end = NSMaxRange(source.line(lines.upperBound))
-        func find(_ text: String, _ options: NSString.CompareOptions, cost: Int) -> NSRange {
-            guard reading > 0 else { return NSRange(location: NSNotFound, length: 0) }
-            let found = source.text.range(of: text, options: options, range: NSRange(location: next, length: end - next))
-            reading -= ((found.location == NSNotFound ? end : found.location) - next) * cost
-            return found
-        }
-        return runs.map { run in
-            guard !run.isBreak else { return run }
-            var run = run
-            next = min(max(next, run.source?.location ?? 0), end)
-            let rest = NSRange(location: next, length: end - next)
-            let length = run.text.utf16.count
-            var found = find(run.text, .literal, cost: length)
-            // A pattern takes several times as long to match as text.
-            if found.location == NSNotFound { found = find(writtenPattern(run.text), .regularExpression, cost: 8 * length) }
-            if found.location != NSNotFound {
-                next = NSMaxRange(found)
-                run.source = found
-                run.exact = source.text.substring(with: found) == run.text
-                // A link's address may hold the text after it.
-                if run.link != nil,
-                   source.text.range(of: "](", options: [.anchored, .literal], range: NSRange(location: next, length: end - next)).length > 0 {
-                    next = NSMaxRange(source.text.range(of: ")", range: NSRange(location: next, length: end - next)))
-                }
-            } else if run.misplaced {
-                run.source = rest
-            }
-            return run
-        }
-    }
-
-    /// Matches text whose punctuation may be escaped, or written as entities.
-    private static func writtenPattern(_ text: String) -> String {
-        text.map { character in
-            let pattern = NSRegularExpression.escapedPattern(for: String(character))
-            return character.isASCII && (character.isLetter || character.isNumber) ? pattern : "(?:\\\\?\(pattern)|&#?\\w+;)"
-        }.joined()
     }
 
     private static func merge(_ first: ClosedRange<Int>?, _ second: ClosedRange<Int>?) -> ClosedRange<Int>? {
@@ -782,59 +798,72 @@ private struct MarkdownWriter {
         if var items = start, context.items.last?.ordered == false, let check = Self.taskMarker(runs.first?.text) {
             items.markers[items.markers.count - 1] = check.marker
             start = items
-            runs[0].text.removeFirst(check.length)
-            runs[0].source = runs[0].source.map { NSRange(location: $0.location + check.length, length: max(0, $0.length - check.length)) }
+            runs[0] = runs[0].dropping(check.length)
         }
         startLine(paragraph(context, markerLevel: start?.level), font: font)
         if let start { append(start.markers.map { "\t\($0)\t" }.joined(), font: font, context: context) }
         let wrappers = Self.wrappers(of: runs)
         for (index, run) in runs.enumerated() {
-            if !run.inline.isDisjoint(with: [.softBreak, .lineBreak]) {
+            if run.isBreak {
                 // A reflowed line break that isn't hard shows as the space the parser gives it.
                 if reflowing, !run.inline.contains(.lineBreak) { append(run.text, font: font, context: context, run: run) }
                 else { startLine(paragraph(context), font: font) }
                 continue
             }
-            let origin = origin(of: run, wrappers: wrappers[index])
-            for (index, piece) in run.text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-                if index > 0 { startLine(paragraph(context), font: font) }
-                append(String(piece), font: font, context: context, run: run, origin: origin)
+            var start = 0
+            for (line, piece) in run.text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                if line > 0 { startLine(paragraph(context), font: font) }
+                append(String(piece), font: font, context: context, run: run,
+                       origin: MarkdownOrigin(source: source, places: run.places, start: start, block: block.lines?.lowerBound ?? 0,
+                                              wrappers: wrappers[index]))
+                start += piece.utf16.count + 1
             }
-        }
-    }
-
-    private func origin(of run: MarkdownRun, wrappers: [MarkdownWrapper],
-                        cell: (row: MarkdownTableRow, column: Int)? = nil) -> MarkdownOrigin? {
-        run.source.map {
-            MarkdownOrigin(source: source, range: $0, exact: run.exact && !run.text.contains("\n"), wrappers: wrappers, cell: cell)
         }
     }
 
     /// The inline syntax around each run: bold, emphasis, strikethrough,
     /// code and links, each spanning the consecutive runs it styles.
     private static func wrappers(of runs: [MarkdownRun]) -> [[MarkdownWrapper]] {
-        var wrappers = Array(repeating: [MarkdownWrapper](), count: runs.count)
-        func wrap(_ key: (MarkdownRun) -> String?, _ make: (String, NSRange) -> MarkdownWrapper) {
+        var wrappers = Array(repeating: [(order: Int, wrapper: MarkdownWrapper)](), count: runs.count)
+        func wrap(_ order: (MarkdownRun) -> Int, _ key: (MarkdownRun) -> String?, _ make: (String, MarkdownRun, NSRange) -> MarkdownWrapper) {
             var index = 0
             while index < runs.count {
                 guard let value = key(runs[index]) else { index += 1; continue }
                 var last = index
                 while last + 1 < runs.count, key(runs[last + 1]) == value { last += 1 }
-                let sources = runs[index...last].compactMap(\.source)
-                if let first = sources.first, let end = sources.last.map(NSMaxRange) {
-                    let wrapper = make(value, NSRange(location: first.location, length: end - first.location))
-                    for styled in index...last { wrappers[styled].append(wrapper) }
+                let places = runs[index...last].lazy.flatMap(\.places)
+                if let first = places.first, let end = runs[index...last].last(where: { !$0.places.isEmpty })?.places.last {
+                    let wrapper = make(value, runs[index], NSRange(location: first.source.location, length: NSMaxRange(end.source) - first.source.location))
+                    for styled in index...last { wrappers[styled].append((order(runs[index]), wrapper)) }
                 }
                 index = last + 1
             }
         }
-        wrap({ $0.isAddress ? nil : $0.link?.absoluteString }) { MarkdownWrapper(open: "[", close: "](\($0))", content: $1) }
-        for (style, marker) in [(InlinePresentationIntent.stronglyEmphasized, "**"), (.emphasized, "*"), (.strikethrough, "~~")] {
-            wrap({ $0.inline.contains(style) ? marker : nil }) { MarkdownWrapper(open: $0, close: $0, content: $1) }
+        // The parser leaves out the styles inside a link.
+        wrap({ _ in 10 }, { $0.linkStyle == .address ? nil : $0.link?.absoluteString }) { address, run, content in
+            if run.linkStyle == .bracketedAddress {
+                return MarkdownWrapper(open: "", close: "", content: content,
+                                       brackets: run.linkOpen.flatMap { open in run.linkClose.map { (open, $0) } })
+            }
+            return MarkdownWrapper(open: "[", close: "](\(address))", content: content,
+                                   reference: run.linkStyle == .reference ? run.linkClose : nil)
         }
-        wrap({ $0.inline.contains(.code) ? "`" : nil }) { MarkdownWrapper(open: $0, close: $0, content: $1, literal: true) }
+        wrap({ _ in 11 }, { $0.image?.absoluteString }) { MarkdownWrapper(open: "![", close: "](\($0))", content: $2) }
+        for style in [InlinePresentationIntent.stronglyEmphasized, .emphasized, .strikethrough] {
+            wrap({ $0.order(of: style) }, { $0.inline.contains(style) ? "" : nil }) {
+                MarkdownWrapper(open: $1.mark(of: style), close: $1.mark(of: style), content: $2, delimits: true)
+            }
+        }
+        // HTML shows as written, as code does.
+        wrap({ _ in 0 }, { $0.inline.contains(.blockHTML) ? "" : nil }) { MarkdownWrapper(open: $0, close: $0, content: $2, literal: true) }
+        wrap({ _ in 12 }, { $0.code?.open }) { MarkdownWrapper(open: $0, close: $1.code?.close ?? $0, content: $2, literal: true) }
         // Wider syntax encloses narrower syntax that starts with it.
-        return wrappers.map { $0.sorted { ($0.content.location, -$0.content.length) < ($1.content.location, -$1.content.length) } }
+        return wrappers.map { wrappers in
+            wrappers.sorted {
+                let (first, second) = ($0.wrapper.content, $1.wrapper.content)
+                return (first.location, -first.length, $0.order) < (second.location, -second.length, $1.order)
+            }.map(\.wrapper)
+        }
     }
 
     /// The markers of the list items a block starts, outermost first, and
@@ -845,7 +874,7 @@ private struct MarkdownWriter {
         guard let first = items.first else { return nil }
         markedItems.formUnion(items.map(\.identity))
         // The markers written on the line end with the starting items'.
-        let delimiters = number.map { containers(ofLine: $0).delimiters } ?? []
+        let delimiters = number.map { source.containers(ofLine: $0).delimiters } ?? []
         let markers = items.enumerated().map { index, item in
             guard item.ordered else { return ["•", "◦", "▪"][min(item.level, 3) - 1] }
             let written = delimiters.count - items.count + index
@@ -860,25 +889,11 @@ private struct MarkdownWriter {
         guard let start = startItems(context, line: number) else { return }
         startLine(paragraph(context, markerLevel: start.level), font: ConversationText.font)
         append(start.markers.map { "\t\($0)\t" }.joined(), font: ConversationText.font, context: context,
-               origin: number.map { MarkdownOrigin(source: source, range: source.line($0), exact: false) })
-    }
-
-    /// The list markers at the start of a line, as their delimiters: "."
-    /// or ")" for an ordered item, "" for a bullet; and the rest of the line
-    /// after them and any block quote markers.
-    private func containers(ofLine number: Int) -> (delimiters: [String], rest: Substring) {
-        guard number >= 1, number <= lines.count else { return ([], "") }
-        var rest = lines[number - 1][...]
-        var delimiters: [String] = []
-        while true {
-            rest = rest.drop { $0 == " " || $0 == "\t" || $0 == ">" }
-            let digits = rest.prefix { $0.isASCII && $0.isNumber }
-            let marker = rest.dropFirst(digits.count)
-            guard let delimiter = marker.first, digits.isEmpty ? "-+*".contains(delimiter) : ".)".contains(delimiter),
-                  marker.dropFirst().first.map({ $0 == " " || $0 == "\t" }) ?? true else { return (delimiters, rest) }
-            delimiters.append(digits.isEmpty ? "" : String(delimiter))
-            rest = marker.dropFirst()
-        }
+               origin: number.map { number in
+                   let marks = NSRange(location: 0, length: start.markers.reduce(0) { $0 + $1.utf16.count + 2 })
+                   return MarkdownOrigin(source: source, places: [MarkdownPlace(shown: marks, source: source.line(number), exact: false)],
+                                         block: number, isMarker: true)
+               })
     }
 
     private static func taskMarker(_ text: String?) -> (marker: String, length: Int)? {
@@ -904,24 +919,30 @@ private struct MarkdownWriter {
         let style = paragraph(MarkdownContext(quotesOf: context), spacing: ConversationText.codeLineSpacing, blocks: [box])
         let font = ConversationText.codeFont
         let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
-        let sourceLines = codeLines(block, count: lines.count)
+        let sourceLines = codeLines(block, shown: lines)
         for (index, line) in lines.enumerated() {
             startLine(style, font: font)
             append(String(line), font: font, context: context, origin: sourceLines.flatMap { lines in
-                index < lines.numbers.count ? codeOrigin(String(line), line: lines.numbers[index], wrapper: lines.wrapper) : nil
+                guard index < lines.numbers.count else { return nil }
+                return codeOrigin(line, line: lines.numbers[index], block: block.lines?.lowerBound ?? 0, wrapper: lines.wrapper)
             })
         }
     }
 
     /// The source lines of a code block's text, and its fences.
-    private func codeLines(_ block: MarkdownBlock, count: Int) -> (numbers: [Int], wrapper: MarkdownWrapper)? {
+    private func codeLines(_ block: MarkdownBlock, shown: [Substring]) -> (numbers: [Int], wrapper: MarkdownWrapper)? {
         guard let span = block.lines else { return nil }
         // A fence may follow the markers of the list items and quotes it is in.
-        func fence(_ number: Int) -> String? {
-            let line = containers(ofLine: number).rest.trimmingCharacters(in: .whitespaces)
-            return line.hasPrefix("```") || line.hasPrefix("~~~") ? line : nil
+        func fence(_ number: Int) -> (marks: String, line: String)? {
+            let (_, rest) = source.containers(ofLine: number)
+            guard rest.hasPrefix("```") || rest.hasPrefix("~~~") else { return nil }
+            // Later lines have their quote marks, and no list marker.
+            let markers = lines[number - 1].dropLast(rest.count).map { $0 == ">" || $0 == "\t" ? $0 : " " }
+            return (String(rest.prefix { $0 == "`" || $0 == "~" }), String(markers) + rest)
         }
-        let opening = fence(span.lowerBound)
+        // Indented code may show a fence's marks.
+        let isIndented = span.count == shown.count && lines[span.lowerBound - 1].hasSuffix(shown[0])
+        let opening = isIndented ? nil : fence(span.lowerBound)
         // The closing fence copies with the markers of its containers.
         let closing = opening != nil && span.upperBound > span.lowerBound && fence(span.upperBound) != nil ?
             String(lines[span.upperBound - 1]) : nil
@@ -930,19 +951,24 @@ private struct MarkdownWriter {
         let numbers = first <= last ? Array(first...last) : []
         let content = numbers.isEmpty ? NSRange(location: source.line(first).location, length: 0) :
             NSRange(location: source.line(first).location, length: NSMaxRange(source.line(last)) - source.line(first).location)
-        let wrapper = MarkdownWrapper(open: opening.map { $0 + "\n" } ?? "",
-                                      close: opening == nil ? "" : "\n" + (closing ?? String(opening!.prefix { $0 == "`" || $0 == "~" })),
+        let wrapper = MarkdownWrapper(open: opening.map { $0.line + "\n" } ?? "", close: opening.map { "\n" + (closing ?? $0.marks) } ?? "",
                                       content: content, literal: true)
-        return (Array(numbers.prefix(count)), wrapper)
+        return (Array(numbers.prefix(shown.count)), wrapper)
     }
 
     /// A code line shown without the indentation it has in the source.
-    private func codeOrigin(_ shown: String, line number: Int, wrapper: MarkdownWrapper) -> MarkdownOrigin {
-        let line = source.line(number)
-        let length = (shown as NSString).length
-        let exact = source.text.substring(with: line).hasSuffix(shown)
-        return MarkdownOrigin(source: source, range: exact ? NSRange(location: NSMaxRange(line) - length, length: length) : line,
-                              exact: exact, wrappers: [wrapper])
+    private func codeOrigin(_ shown: Substring, line number: Int, block: Int, wrapper: MarkdownWrapper) -> MarkdownOrigin {
+        let line = source.line(number), written = lines[number - 1]
+        let all = NSRange(location: 0, length: shown.utf16.count)
+        func content(_ text: Substring) -> Substring { text.drop { $0 == " " || $0 == "\t" } }
+        var places: [MarkdownPlace] = []
+        if written.hasSuffix(shown) {
+            places = [MarkdownPlace(shown: all, source: NSRange(location: NSMaxRange(line) - all.length, length: all.length), exact: true)]
+        } else if source.containers(ofLine: number).rest.hasSuffix(content(shown)) {
+            // A tab the parser shows as spaces.
+            places = [MarkdownPlace(shown: all, source: line, exact: false)]
+        }
+        return MarkdownOrigin(source: source, places: places, block: block, wrappers: [wrapper])
     }
 
     private mutating func writeRule(_ context: MarkdownContext) {
@@ -978,7 +1004,8 @@ private struct MarkdownWriter {
                 parts.append(part)
             }
             let part = parts[parts.count - 1]
-            let rowLine = table.cells[row]?.values.lazy.flatMap { $0 }.compactMap(\.source).first.map { source.line(source.lineNumber(at: $0.location)) }
+            let rowLine = table.cells[row]?.values.lazy.flatMap { $0 }.compactMap(\.places.first).first
+                .map { source.line(source.lineNumber(at: $0.source.location)) }
             let sourceRow = rowLine.map { MarkdownTableRow(line: $0, header: row == 0 ? nil : header) }
             for (column, format) in table.columns.enumerated() {
                 let cell = ConversationTableCell(table: part, startingRow: row - part.firstRow, rowSpan: 1, startingColumn: column,
@@ -1003,7 +1030,8 @@ private struct MarkdownWriter {
                 let wrappers = Self.wrappers(of: runs)
                 for (index, run) in runs.enumerated() {
                     append(run.text, font: font, context: context, run: run,
-                           origin: origin(of: run, wrappers: wrappers[index], cell: sourceRow.map { ($0, column) }))
+                           origin: MarkdownOrigin(source: source, places: run.places, block: table.lines?.lowerBound ?? 0, wrappers: wrappers[index],
+                                                  cell: sourceRow.map { ($0, column) }))
                 }
                 cellText[column].append(NSRange(location: start, length: output.length - start))
             }

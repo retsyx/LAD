@@ -140,7 +140,9 @@ final class ConversationMarkdownTests: XCTestCase {
             ("M3@12.5mm pitch\n\nDesign ready.", "M3@12.5mm pitch\n\nDesign ready."),
             ("| M3@12.5mm pitch | B |\n|---|---|\n| 1 | 2 |", "M3@12.5mm pitch\nB\n1\n2"),
             ("First.\n\nOne\n[two](https://example.com)\n| A | B |\n|---|---|\n\n\nOne\n| A | B |\n|---|---|\n| 1 | 2 |",
-             "First.\n\nOne\ntwo\nA\nB\n\n\nOne\nA\nB\n1\n2")
+             "First.\n\nOne\ntwo\nA\nB\n\n\nOne\nA\nB\n1\n2"),
+            ("One\\\ntwo\n\nMasses:\n| Part | Mass |\n|---|---|\n| Lid | 12 g |", "One\ntwo\n\nMasses:\nPart\nMass\nLid\n12 g"),
+            ("- Item\n\nhttps://example.com is\n**here**", "\t•\tItem\n\nhttps://example.com is\nhere")
         ] {
             XCTAssertEqual(ConversationMarkdown.format(markdown).string, shown)
         }
