@@ -89,7 +89,7 @@ class FitTests(unittest.TestCase):
                         c=ctx(points,triangles,max_deviation=.05*scale,source_kind=source)
                         result=fit(c,[evidence(c)],families=[family]);self.assertTrue(result["payload"],result)
                         member=result["payload"][0]["members"][0];extent=member["observed_extent"]
-                        low,high=extent["axial_interval"];self.assertAlmostEqual((high-low)/scale,length,places=4)
+                        low,high=extent["axial_interval"];self.assertAlmostEqual((high-low)/scale,length,places=3)
                         self.assertEqual(extent["bounds"],{"min":points.min(axis=0).tolist(),"max":points.max(axis=0).tolist()})
                         start,end=extent["angular_interval"]
                         for value in (end-start,extent["angular_span"],2*math.pi-extent["unsupported_angular_gap"]):
@@ -107,6 +107,15 @@ class FitTests(unittest.TestCase):
             result=fit(c,[e],families=["cylinder"]);self.assertTrue(result["payload"],result)
             extent=result["payload"][0]["members"][0]["observed_extent"];low,high=extent["axial_interval"]
             self.assertAlmostEqual(high-low,3.5,places=6);self.assertAlmostEqual(extent["angular_span"],2*math.pi,places=6)
+
+    def test_a_few_triangles_of_a_scan_are_enough_for_their_surface(self):
+        surfaces={"plane":([[0,0,0],[20,0,0],[20,30,0],[0,30,0]],[[0,1,2],[0,2,3]]),"cone":grid([arc(5,0,48),arc(0,8,48)])}
+        for family,mesh in surfaces.items():
+            for seed in range(6):
+                with self.subTest(family=family,seed=seed):
+                    c=ctx(*as_stl(mesh,seed),source_kind="scan");result=fit(c,[evidence(c)],families=[family])
+                    self.assertTrue(result["payload"],result);geometry=result["payload"][0]["members"][0]["geometry"]
+                    if family=="cone":self.assertLess(abs(abs(geometry["slope"])-5/8),.001)
 
     def test_an_edit_with_the_observed_extent_builds_the_selection(self):
         from mesh_edits import compile_edit

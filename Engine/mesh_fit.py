@@ -56,7 +56,9 @@ def _samples(context,evidence,maximum):
                 b=bary[[0,i,i+1]];face=vertices[[0,i,i+1]];area=float(np.linalg.norm(np.cross(face[1]-face[0],face[2]-face[0]))/2)
                 verification.extend(face);verification_ids.extend([tid]*3)
                 if context.get("source_kind") in ("scan",):
-                    points.append(face.mean(axis=0));weights.append(max(area,1e-20));provenance.append({"triangle_id":tid,"barycentric":b.mean(axis=0).tolist(),"category":"triangle_interior"});normals.append(analysis["normals"][tid])
+                    # One point of each would not tell the plane of a face of two triangles, or the cone of a single fan.
+                    for inner in (b+b.mean(axis=0))/2:
+                        points.append(inner@analysis["faces"][tid]);weights.append(max(area/3,1e-20));provenance.append({"triangle_id":tid,"barycentric":inner.tolist(),"category":"triangle_interior"});normals.append(analysis["normals"][tid])
                 else:
                     for p,barypoint in zip(face,b):
                         points.append(p);weights.append(max(area/3,1e-20));provenance.append({"triangle_id":tid,"barycentric":barypoint.tolist(),"category":"original_or_clipped_vertex"});normals.append(analysis["normals"][tid])
