@@ -14,7 +14,10 @@ final class AppState {
     var activityImages: ProjectActivityImages { projectActivity.images }
     @ObservationIgnored weak var viewportView: CADSceneView?
     var revisions: [ProjectRevision] = [] {
-        didSet { agentStateGeneration &+= 1; projectThumbnailRevisionsChanged(from: oldValue) }
+        didSet {
+            if !ProjectReconciliation.sameDesign(oldValue, revisions) { agentStateGeneration &+= 1 }
+            projectThumbnailRevisionsChanged(from: oldValue)
+        }
     }
     var selectedRevisionID: UUID? {
         didSet {
@@ -355,6 +358,7 @@ final class AppState {
     var onOpenProject: ((URL) -> Void)?
     var onRecentProjectChanged: ((URL, URL?) -> Void)?
     var onProjectAgentInvalidated: (() -> Void)?
+    /// Advances with every change of the design that an agent's commit could undo or miss.
     private var agentStateGeneration: UInt64 = 0
     var awaitingResponse: Bool {
         !isWorking && messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" })?.phase == "response"
@@ -2441,7 +2445,9 @@ final class AppState {
                 guard let self, self.assemblyMotionToken == token, self.selectedRevisionID == revisionID,
                       self.mesh?.stepPath == preview.stepPath, !Task.isCancelled else { return }
                 self.isSolvingAssembly = false; self.assemblyMotionTask = nil
+                let generation = self.agentStateGeneration
                 self.acceptAssemblyPose(pose, revisionID: revisionID, fit: fit, restoring: restoring)
+                if restoring { self.agentStateGeneration = generation }
             } catch is CancellationError {
             } catch {
                 guard let self, self.assemblyMotionToken == token else { return }
@@ -5553,6 +5559,15 @@ extension AppState {
 
     func externalAgentReceipt(clientID: String, key: String) -> ProjectTaskAudit? {
         projectActivity.externalReceipt(clientID: clientID, key: key)
+    }
+
+    /// Work of LAD's own, such as preparing a preview, would refuse a commit.
+    func finishOwnWork() async {
+        var finished: UUID?
+        while isWorking, !hasRequestInProgress, let operation, finished != operationID {
+            finished = operationID
+            await operation.value
+        }
     }
 
     func commitExternalAgent(_ candidate: ProjectAgentCandidate, taskID: UUID, artifactID: String,

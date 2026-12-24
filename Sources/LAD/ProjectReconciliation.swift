@@ -128,6 +128,14 @@ enum ProjectReconciliation {
             lhs.revisions.count == rhs.revisions.count && zip(lhs.revisions, rhs.revisions).allSatisfy(sameContents)
     }
 
+    /// Whether the versions differ at most in what LAD works out again, such
+    /// as previews, and in which folders are open.
+    static func sameDesign(_ lhs: [ProjectRevision], _ rhs: [ProjectRevision]) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
+            sameContents($0, $1) && ($0.hiddenSolids ?? []) == ($1.hiddenSolids ?? []) && ($0.jointPositions ?? [:]) == ($1.jointPositions ?? [:])
+        }
+    }
+
     /// Validation receipts, runtimes and the solids each part has in a build
     /// are worked out again on every Mac.
     private static func sameContents(_ lhs: ProjectRevision, _ rhs: ProjectRevision) -> Bool {
@@ -138,7 +146,7 @@ enum ProjectReconciliation {
     }
 
     private static func sameOrganization(_ lhs: ProjectRevision, _ rhs: ProjectRevision) -> Bool {
-        if lhs.partLayout == nil && rhs.partLayout == nil { return true }
+        if lhs.partLayout == rhs.partLayout { return true }
         guard let first = lhs.partLayout?.nodes ?? lhs.parts, let second = rhs.partLayout?.nodes ?? rhs.parts else { return false }
         return (lhs.partLayout?.movedNodeIDs ?? []) == (rhs.partLayout?.movedNodeIDs ?? []) &&
             (lhs.partLayout?.userFolderIDs ?? []) == (rhs.partLayout?.userFolderIDs ?? []) &&

@@ -727,6 +727,48 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(state.taskAudits.last?.status, "interrupted")
     }
 
+    /// A commit waits while LAD prepares the preview of a design just opened.
+    @MainActor
+    func testACommitWaitsForThePreviewUnlessItsClientLeaves() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for builds over the external endpoint.")
+        }
+        let fixture = try makeFixture()
+        let state = try fixture.addProject(python: try await CADRuntimeManager.resolvePython(EngineService.defaultPython))
+        let opened = ProjectRevision(model: ModelSpec(title: "Slow box", summary: "A box.", units: "mm",
+                                                      script: "import time\ntime.sleep(600)\nresult = cq.Solid.makeBox(1, 1, 1)\n"))
+        state.revisions = [opened]; state.selectedRevisionID = opened.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let issued = try fixture.server.access.create(name: "Committer", capabilities: [.build, .commit])
+        try await fixture.start()
+        let task = try await begin(fixture.server, state: state, client: issued.client)
+        let taskID = try XCTUnwrap(task["taskID"] as? String)
+        let program = try await uploadProgram("result = cq.Solid.makeBox(2, 3, 4)\n", task: task, token: issued.token)
+        let built = try metadata(try await fixture.server.call(name: "lad_build", arguments: ["taskID": taskID, "programID": program, "title": "Box", "summary": "A box."],
+                                                               client: issued.client))
+        /// Returns once only the preview is left to wait for.
+        func commit(_ key: String) async throws -> Task<[String: Any], Error> {
+            let arguments = ["taskID": taskID, "artifactID": try XCTUnwrap(built["artifactID"]), "idempotencyKey": key,
+                             "expectedStateToken": try XCTUnwrap(task["expectedStateToken"])]
+            let commit = Task { try await fixture.server.call(name: "lad_commit", arguments: arguments, client: issued.client) }
+            var status: [String: Any]
+            repeat {
+                try await Task.sleep(for: .milliseconds(100))
+                status = try metadata(try await fixture.server.call(name: "lad_task_status", arguments: ["taskID": taskID], client: issued.client))
+            } while status["busy"] as? Bool == true
+            return commit
+        }
+        let left = try await commit("left")
+        left.cancel()
+        let waiting = try await commit("waiting")
+        XCTAssertTrue(state.isWorking)
+        XCTAssertEqual(state.revisions.map(\.id), [opened.id])
+        state.cancel()
+        let committed = try metadata(try await waiting.value)
+        XCTAssertEqual(state.revisions.map(\.id.uuidString), [opened.id.uuidString, committed["revisionID"] as? String])
+        do { _ = try await left.value; XCTFail("Nobody waits for this commit.") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+    }
+
     @MainActor
     func testAPermissionRequestWaitsForTheUserAndIsWithdrawnWhenItsCallEnds() async throws {
         TestScreen.hold()
