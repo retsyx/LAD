@@ -50,13 +50,39 @@ enum PromptAttachmentPasteboard {
         return pasteboard.pasteboardItems?.contains { item in imageTypes.contains { item.types.contains($0) } } ?? false
     }
 
+    static func containsText(_ pasteboard: NSPasteboard) -> Bool {
+        pasteboard.pasteboardItems?.contains { text(of: $0) != nil } ?? false
+    }
+
+    /// Text goes before a picture of it, which spreadsheets and word
+    /// processors copy along. Files and web images only name themselves.
+    static func prefersText(_ pasteboard: NSPasteboard) -> Bool {
+        PromptFilePaths.urls(from: pasteboard) == nil && pasteboard.pasteboardItems?.contains(where: isText) ?? false
+    }
+
+    private static func isText(_ item: NSPasteboardItem) -> Bool {
+        text(of: item).map { !isAddress($0) } ?? false
+    }
+
+    /// An image in rich text leaves only an attachment character in the text.
+    private static func text(of item: NSPasteboardItem) -> String? {
+        let blank = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FFFC}"))
+        guard let text = item.string(forType: .string)?.trimmingCharacters(in: blank), !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// An image copied from a web page has its address as text.
+    private static func isAddress(_ text: String) -> Bool {
+        text.range(of: "^(data:image/|(blob:)?[a-z][a-z0-9+.-]*://\\S+$)", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static func images(from pasteboard: NSPasteboard) -> [PromptImagePayload]? {
         // Finder often provides a TIFF icon alongside its URL. Its actual
         // file wins over that decorative representation.
         guard PromptFilePaths.urls(from: pasteboard) == nil,
               let items = pasteboard.pasteboardItems else { return nil }
         var images: [PromptImagePayload] = []
-        for item in items {
+        for item in items where !isText(item) {
             guard let type = imageTypes.first(where: { item.types.contains($0) }),
                   let bytes = item.data(forType: type) else { continue }
             images.append(PromptImagePayload(data: bytes))
@@ -242,13 +268,8 @@ final class PromptTextView: NSTextView {
         return result
     }
 
-    override func paste(_ sender: Any?) {
-        if attachImages(from: .general) { return }
-        super.paste(sender)
-    }
-
     override func pasteAsPlainText(_ sender: Any?) {
-        if attachImages(from: .general) { return }
+        if !PromptAttachmentPasteboard.containsText(.general), attachImages(from: .general) { return }
         super.pasteAsPlainText(sender)
     }
 
@@ -261,8 +282,11 @@ final class PromptTextView: NSTextView {
     }
 
     override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-        if attachImages(from: pboard) { return true }
-        return super.readSelection(from: pboard, type: type)
+        // Pasting as plain text asks for the text itself.
+        guard PromptAttachmentPasteboard.draggedTypes.contains(type) else { return super.readSelection(from: pboard, type: type) }
+        let attached = attachImages(from: pboard)
+        if PromptAttachmentPasteboard.prefersText(pboard) { return super.readSelection(from: pboard, type: .string) || attached }
+        return attached || super.readSelection(from: pboard, type: type)
     }
 
     @discardableResult

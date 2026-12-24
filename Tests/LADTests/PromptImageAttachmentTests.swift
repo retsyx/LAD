@@ -132,6 +132,128 @@ final class PromptImageAttachmentTests: XCTestCase {
         XCTAssertEqual(fixture.editor.selectedRange(), range)
     }
 
+    /// What a program puts on the clipboard, and what pasting it into the prompt does.
+    private struct Copied {
+        let name: String
+        let items: [[(NSPasteboard.PasteboardType, Any)]]
+        var pasted = ""
+        var images = 0
+        var files = 0
+        var plain: String?
+
+        func write(to board: NSPasteboard) {
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects(items.map { types in
+                let item = NSPasteboardItem()
+                for (type, value) in types {
+                    if let text = value as? String { item.setString(text, forType: type) }
+                    else { item.setData(value as! Data, forType: type) }
+                }
+                return item
+            }), name)
+        }
+    }
+
+    @MainActor
+    private func copied(image: URL, source: URL) throws -> [Copied] {
+        let png = try png(.systemRed)
+        let tiff = try XCTUnwrap(NSBitmapImageRep(data: png)?.tiffRepresentation)
+        let table = "M3\t3.2\nM4\t4.3\n", address = "https://example.com/images/bracket%20top.png"
+        let rich = try NSAttributedString(string: table).data(from: NSRange(location: 0, length: (table as NSString).length),
+                                                              documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        let url = NSPasteboard.PasteboardType("public.url"), title = NSPasteboard.PasteboardType("public.url-name")
+        let markup = "<img src=\"\(address)\">"
+        return [
+            Copied(name: "Spreadsheet cells", items: [[(.string, table), (.rtf, rich), (.html, "<table></table>"), (.png, png), (.tiff, tiff)]], pasted: table),
+            Copied(name: "Picture before the text", items: [[(.tiff, tiff), (.string, "Ø 3.2 mm")]], pasted: "Ø 3.2 mm"),
+            Copied(name: "Text that starts with an address", items: [[(.png, png), (.string, address + " shows it")]], pasted: address + " shows it"),
+            Copied(name: "Text alone", items: [[(.string, address)]], pasted: address),
+            Copied(name: "Picture and text apart", items: [[(.png, png)], [(.string, "M3")]], pasted: "M3", images: 1),
+            Copied(name: "Safari image", items: [[(.tiff, tiff), (url, address), (title, "bracket"), (.string, address)]], images: 1, plain: address),
+            Copied(name: "Firefox image", items: [[(.string, address), (.html, markup), (.tiff, tiff), (.png, png)]], images: 1, plain: address),
+            Copied(name: "Chrome image", items: [[(.html, markup), (.png, png)]], images: 1),
+            Copied(name: "Inline web image", items: [[(.string, "data:image/svg+xml;utf8,<svg width='1'></svg>"), (.png, png)]],
+                   images: 1, plain: "data:image/svg+xml;utf8,<svg width='1'></svg>"),
+            Copied(name: "Image in rich text", items: [[(.string, "\u{FFFC}\n"), (.tiff, tiff)]], images: 1),
+            Copied(name: "Screenshot", items: [[(.png, png)]], images: 1),
+            Copied(name: "Finder image", items: [[(.fileURL, image.absoluteString), (.string, image.lastPathComponent), (.tiff, tiff)]],
+                   files: 1, plain: image.lastPathComponent),
+            Copied(name: "Finder file", items: [[(.fileURL, source.absoluteString), (.string, source.lastPathComponent), (.tiff, tiff)]],
+                   pasted: source.lastPathComponent)
+        ]
+    }
+
+    /// Runs `body` with a private clipboard in place of the user's.
+    @MainActor
+    private func withClipboard(_ body: (NSPasteboard) throws -> Void) throws {
+        let board = NSPasteboard.withUniqueName()
+        let general = try XCTUnwrap(class_getClassMethod(NSPasteboard.self, #selector(getter: NSPasteboard.general)))
+        let replacement: @convention(block) (AnyObject) -> NSPasteboard = { _ in board }
+        let original = method_setImplementation(general, imp_implementationWithBlock(replacement))
+        defer { method_setImplementation(general, original); board.releaseGlobally() }
+        try XCTSkipUnless(NSPasteboard.general === board, "The user's clipboard must stay untouched.")
+        try body(board)
+    }
+
+    @MainActor
+    func testPasteInsertsTextRatherThanAPictureOfItAndAttachesOtherPictures() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = directory.appendingPathComponent("Case view.png"), source = directory.appendingPathComponent("case.py")
+        try png(.systemRed).write(to: image)
+        try Data("result = None".utf8).write(to: source)
+        try withClipboard { board in
+            for copied in try copied(image: image, source: source) {
+                for plain in [false, true] {
+                    copied.write(to: board)
+                    let fixture = NativeEditorFixture()
+                    defer { fixture.close() }
+                    fixture.editor.string = "Use this input"
+                    fixture.editor.setSelectedRange((fixture.editor.string as NSString).range(of: "this"))
+                    fixture.window.makeFirstResponder(fixture.editor)
+                    var images = 0, files: [URL] = []
+                    fixture.editor.onAttachImages = { images += $0.count }
+                    fixture.editor.onAttachFiles = { files += $0 }
+                    let action = plain ? #selector(NSTextView.pasteAsPlainText(_:)) : #selector(NSText.paste(_:))
+                    XCTAssertTrue(fixture.editor.validateUserInterfaceItem(NSMenuItem(title: "", action: action, keyEquivalent: "")))
+                    XCTAssertTrue(fixture.window.firstResponder?.tryToPerform(action, with: nil) ?? false)
+
+                    let name = "\(copied.name), \(plain ? "Paste as Plain Text" : "Paste")"
+                    let text = plain ? copied.plain ?? copied.pasted : copied.pasted
+                    XCTAssertEqual(fixture.editor.string, text.isEmpty ? "Use this input" : "Use \(text) input", name)
+                    XCTAssertEqual(images, plain && !text.isEmpty ? 0 : copied.images, name)
+                    XCTAssertEqual(files, plain || copied.files == 0 ? [] : [image], name)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testDropInsertsTextRatherThanAPictureOfItAndAttachesOtherPictures() throws {
+        let image = URL(fileURLWithPath: "/tmp/Case view.png"), source = URL(fileURLWithPath: "/tmp/case.py")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for copied in try copied(image: image, source: source) where copied.name != "Text alone" && copied.name != "Finder file" {
+            copied.write(to: board)
+            let fixture = NativeEditorFixture()
+            defer { fixture.close() }
+            fixture.editor.string = "Use this input"
+            fixture.editor.setSelectedRange((fixture.editor.string as NSString).range(of: "this"))
+            var bound = fixture.editor.string, images = 0, files: [URL] = []
+            fixture.region.readText = { bound }
+            fixture.region.writeText = { bound = $0 }
+            fixture.region.onAttachImages = { images += $0.count }
+            fixture.region.onAttachFiles = { files += $0 }
+            let drag = PromptImageDraggingInfo(pasteboard: board, window: fixture.window)
+            XCTAssertEqual(fixture.region.draggingEntered(drag), .copy, copied.name)
+            XCTAssertTrue(fixture.region.performDragOperation(drag), copied.name)
+            XCTAssertEqual(bound, copied.pasted.isEmpty ? "Use this input" : "Use \(copied.pasted) input", copied.name)
+            XCTAssertEqual(images, copied.images, copied.name)
+            XCTAssertEqual(files, copied.files == 0 ? [] : [image], copied.name)
+            XCTAssertTrue(fixture.window.firstResponder === fixture.editor, copied.name)
+        }
+    }
+
     @MainActor
     func testReplacingTheComposerScopeCannotAttachLateImageReadsToAnotherDesign() async throws {
         let directory = try temporaryDirectory()

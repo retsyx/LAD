@@ -118,14 +118,17 @@ final class PromptFilePathDropView: NSView {
             let imageURLs = onAttachFiles == nil ? [] : urls.filter { SourceImport.isImageURL($0) }
             if !imageURLs.isEmpty { onAttachFiles?(imageURLs) }
             let paths = urls.filter { !imageURLs.contains($0) }
-            if !paths.isEmpty { insert(paths) }
+            if !paths.isEmpty { insert { PromptFilePaths.insertion(for: paths, in: $0, replacing: $1) } }
             else { focusEditor() }
             return true
         }
-        guard let images = PromptAttachmentPasteboard.images(from: sender.draggingPasteboard), let onAttachImages else { return false }
+        let images = onAttachImages == nil ? nil : PromptAttachmentPasteboard.images(from: sender.draggingPasteboard)
+        let text = PromptAttachmentPasteboard.prefersText(sender.draggingPasteboard) ? sender.draggingPasteboard.string(forType: .string) : nil
+        guard images != nil || text != nil else { return false }
         performedDrop = true
-        onAttachImages(images)
-        focusEditor()
+        if let images { onAttachImages?(images) }
+        if let text { insert { (range: $1, text: text) } }
+        else { focusEditor() }
         return true
     }
 
@@ -138,17 +141,17 @@ final class PromptFilePathDropView: NSView {
         return onAttachImages != nil && PromptAttachmentPasteboard.canRead(sender.draggingPasteboard)
     }
 
-    private func insert(_ urls: [URL]) {
+    /// `insertion` gives what to insert into a text and its selection.
+    private func insert(_ insertion: (String, NSRange) -> (range: NSRange, text: String)) {
         if let editor = promptEditor() {
-            let insertion = PromptFilePaths.insertion(for: urls, in: editor.string, replacing: editor.selectedRange())
+            let insertion = insertion(editor.string, editor.selectedRange())
             if window?.isVisible == true { window?.makeKeyAndOrderFront(nil) }
             window?.makeFirstResponder(editor)
             editor.insertText(insertion.text, replacementRange: insertion.range)
             writeText?(editor.string)
         } else {
             let current = readText?() ?? ""
-            let insertion = PromptFilePaths.insertion(for: urls, in: current,
-                                                      replacing: NSRange(location: (current as NSString).length, length: 0))
+            let insertion = insertion(current, NSRange(location: (current as NSString).length, length: 0))
             writeText?((current as NSString).replacingCharacters(in: insertion.range, with: insertion.text))
             if window?.isVisible == true { window?.makeKeyAndOrderFront(nil) }
         }
