@@ -174,6 +174,8 @@ final class CADMeshSession {
             case "lad_mesh_compare":
                 try allowed(arguments, ["contextID", "targetID", "scope", "quality"])
                 options = ["scope": arguments["scope"] ?? "all", "quality": arguments["quality"] ?? "preview"]
+                let records = try referencedRecords(arguments["scope"] ?? "all", pool: evidence, context: context)
+                assets["evidence.json"] = try await encodedRecords(records); request["evidenceAsset"] = "evidence.json"
             case "lad_mesh_export_step":
                 try allowed(arguments, ["contextID", "revisionID", "comparisonID", "path"])
                 let reportData = try recordData(try text("comparisonID", arguments), pool: comparisons, context: context)

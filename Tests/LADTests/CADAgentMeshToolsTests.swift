@@ -249,6 +249,15 @@ final class CADAgentMeshToolsTests: XCTestCase {
         let r2 = try XCTUnwrap(second["revisionID"] as? String)
         _ = try await tools.handle(name: "lad_mesh_compare", arguments: ["contextID": context, "targetID": r2, "scope": "all", "quality": "preview"])
         let localReport = try object(try await tools.handle(name: "lad_mesh_compare", arguments: ["contextID": context, "targetID": r2, "scope": ["triangle_ids": [0, 1]], "quality": "final"]))
+        // Evidence names a region as well, by its ID or in a selector.
+        let selected = try XCTUnwrap(evidence["evidenceID"] as? String)
+        for scope: Any in [selected, ["evidence_ref": selected]] {
+            let region = try object(try await tools.handle(name: "lad_mesh_compare", arguments: ["contextID": context, "targetID": r2, "scope": scope, "quality": "final"]))
+            let record = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(region["recordPath"] as? String)))) as? [String: Any]
+            let payload = try XCTUnwrap(record?["payload"] as? [String: Any])
+            let deviation = (payload["geometry"] as? [String: Any])?["mesh_to_cad"] as? [String: Any]
+            XCTAssertEqual((deviation?["coverage"] as? [String: Any])?["processed_triangle_count"] as? Int, triangles.count, String(describing: region))
+        }
         XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: refinedModel), "Local final and full preview reports cannot authorize final delivery")
         try Data("{\"payload\":{\"acceptance\":\"pass\",\"scope_requested\":\"all\"}}".utf8).write(to: URL(fileURLWithPath: XCTUnwrap(localReport["recordPath"] as? String)))
         XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: refinedModel), "Editable report files cannot grant trusted acceptance")
