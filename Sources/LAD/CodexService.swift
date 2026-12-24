@@ -250,7 +250,7 @@ final class CodexService {
                 switch vendor {
                 case .codex:
                     return ["app-server", "--listen", "stdio://"]
-                        + (try CADAgentBridge.codexArguments(workspace: directory, python: taskRuntime, server: server))
+                        + (try CADAgentBridge.codexArguments(workspace: directory))
                 case .claude:
                     return try ClaudeCodeJob.arguments(model: selectedModel, effort: effort, schema: schema,
                                                        workspace: directory, python: taskRuntime, server: server,
@@ -397,7 +397,9 @@ final class CodexService {
                 switch vendor {
                 case .codex:
                     job = CodexAppServerJob(executable: executableURL, arguments: firstArguments, directory: directory,
-                        model: selectedModel, effort: effort, schema: schema, instructions: instructions, resumeThreadID: sessionID,
+                        model: selectedModel, effort: effort, schema: schema,
+                        server: CADAgentBridge.codexServer(workspace: directory, python: taskRuntime, server: server),
+                        instructions: instructions, resumeThreadID: sessionID,
                         instructionsUpdate: conversation.guidance == guidance.digest ? nil : guidance.sessionUpdate,
                         onProgress: onProgress, onMessage: onMessage,
                         onActivity: onActivity, onSteeringAvailability: onSteeringAvailability,

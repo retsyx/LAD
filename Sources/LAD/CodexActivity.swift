@@ -5,7 +5,7 @@ import Foundation
 enum CodexActivity {
     /// `id` is unique within the task; `completed` marks the item's final
     /// update. Updates keep the item's original start time.
-    static func event(item: [String: Any], id rawID: String, completed: Bool,
+    static func event(item: [String: Any], id rawID: String, completed: Bool, ownServer: String = "lad",
                       starts: inout [String: Date]) -> ProjectActivityEvent? {
         guard let kind = item["type"] as? String, !rawID.isEmpty, rawID.utf8.count <= 900,
               rawID.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
@@ -23,7 +23,7 @@ enum CodexActivity {
             let server = item["server"] as? String ?? "MCP"
             // Native LAD calls are logged by the trusted host with exact
             // results and timing; the agent's copy can contain PNG base64.
-            guard server != "lad" else { return nil }
+            guard server != ownServer else { return nil }
             category = "tool"
             title = "\(server) · \(item["tool"] as? String ?? "Tool")"
             input = item["arguments"].map { json(sanitize($0)) }

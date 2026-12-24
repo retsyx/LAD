@@ -10,7 +10,7 @@ final class CADAgentBridgeTests: XCTestCase {
         let workspace = URL(fileURLWithPath: "/tmp/LAD workspace \"quoted\" \\ ü")
         let python = "/runtime with spaces/\"quoted\"\\python"
         let server = URL(fileURLWithPath: "/engine with spaces/agent_server.py")
-        let args = try CADAgentBridge.codexArguments(workspace: workspace, python: python, server: server)
+        let args = try CADAgentBridge.codexArguments(workspace: workspace)
         XCTAssertEqual(args.count % 2, 0)
         var values = [String: String]()
         for index in stride(from: 0, to: args.count, by: 2) {
@@ -19,11 +19,12 @@ final class CADAgentBridgeTests: XCTestCase {
             let split = try XCTUnwrap(assignment.firstIndex(of: "="))
             values[String(assignment[..<split])] = String(assignment[assignment.index(after: split)...])
         }
-        let command = try JSONDecoder().decode(String.self, from: Data(try XCTUnwrap(values["mcp_servers.lad.command"]).utf8))
-        let serverArgs = try JSONDecoder().decode([String].self, from: Data(try XCTUnwrap(values["mcp_servers.lad.args"]).utf8))
-        XCTAssertEqual(command, python)
-        XCTAssertEqual(serverArgs, [server.path, "--workspace", workspace.path])
-        XCTAssertEqual(values["mcp_servers.lad.required"], "true")
+        XCTAssertEqual(values["projects"], #"{"/tmp/LAD workspace \"quoted\" \\ ü"={trust_level="untrusted"}}"#,
+                       "Codex neither notes the workspace in the user's configuration nor follows one inside it.")
+        let tools = CADAgentBridge.codexServer(workspace: workspace, python: python, server: server)
+        XCTAssertEqual(tools["command"] as? String, python)
+        XCTAssertEqual(tools["args"] as? [String], [server.path, "--workspace", workspace.path])
+        XCTAssertEqual(tools["required"] as? Bool, true)
         XCTAssertEqual(values["sandbox_workspace_write.network_access"], "false", "Network access follows allowed permission decisions.")
         XCTAssertEqual(values["sandbox_workspace_write.writable_roots"], "[]")
         XCTAssertFalse(args.contains("--dangerously-bypass-approvals-and-sandbox"))

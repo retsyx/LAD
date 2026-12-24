@@ -268,8 +268,10 @@ final class CodexServiceTests: XCTestCase {
         defer { fixture.remove() }
         _ = try await CodexService().generate(prompt: "Create a bracket", current: nil, history: [], executable: fixture.executable.path, model: "", onProgress: { _ in })
         let arguments = try fixture.arguments()
-        XCTAssertTrue(configurations(arguments).contains("mcp_servers.lad.required=true"))
-        XCTAssertEqual(try fixture.threadRequest()["sandbox"] as? String, "workspace-write")
+        let thread = try fixture.threadRequest()
+        let servers = try XCTUnwrap((thread["config"] as? [String: Any])?["mcp_servers"] as? [String: [String: Any]])
+        XCTAssertEqual(servers["lad"]?["required"] as? Bool, true)
+        XCTAssertEqual(thread["sandbox"] as? String, "workspace-write")
         let turn = try fixture.turnRequest()
         XCTAssertNil(turn["effort"])
         XCTAssertNil(turn["model"])

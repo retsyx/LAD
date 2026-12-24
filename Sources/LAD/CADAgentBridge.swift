@@ -79,27 +79,27 @@ final class CADAgentBridge {
         Darwin.close(responseDescriptor)
     }
 
-    static func codexArguments(workspace: URL, python: String, server: URL) throws -> [String] {
-        func toml(_ value: String) throws -> String {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.withoutEscapingSlashes]
-            let data = try encoder.encode(value)
-            return String(decoding: data, as: UTF8.self)
-        }
-        let args = try [server.path, "--workspace", workspace.path].map(toml).joined(separator: ",")
-        return ["--config", "mcp_servers.lad.command=\(try toml(python))",
-                "--config", "mcp_servers.lad.args=[\(args)]",
-                "--config", "mcp_servers.lad.required=true",
-                "--config", "mcp_servers.lad.enabled=true",
-                "--config", "mcp_servers.lad.default_tools_approval_mode=\"auto\"",
-                "--config", "mcp_servers.lad.startup_timeout_sec=30",
-                "--config", "mcp_servers.lad.tool_timeout_sec=3600",
+    static func codexArguments(workspace: URL) throws -> [String] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        // Codex would otherwise mark a workspace that holds a configuration as
+        // trusted in the user's own configuration, and start the servers and
+        // hooks it names outside the sandbox.
+        let untrusted = try Set([workspace.path, workspace.resolvingSymlinksInPath().path]).sorted()
+            .map { String(decoding: try encoder.encode($0), as: UTF8.self) + "={trust_level=\"untrusted\"}" }
+        return ["--config", "projects={\(untrusted.joined(separator: ","))}",
                 "--config", "approval_policy=\"never\"",
                 // Network access follows allowed permission decisions per task.
                 "--config", "sandbox_workspace_write.network_access=false",
                 "--config", "sandbox_workspace_write.writable_roots=[]",
                 "--config", "sandbox_workspace_write.exclude_slash_tmp=true",
                 "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]
+    }
+
+    /// LAD's tools as a server in a Codex thread's configuration.
+    static func codexServer(workspace: URL, python: String, server: URL) -> [String: Any] {
+        ["command": python, "args": [server.path, "--workspace", workspace.path], "required": true, "enabled": true,
+         "default_tools_approval_mode": "auto", "startup_timeout_sec": 30, "tool_timeout_sec": 3600]
     }
 
     func start() {

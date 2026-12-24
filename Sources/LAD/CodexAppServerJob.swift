@@ -25,7 +25,7 @@ enum CodexSteeringError: LocalizedError {
 /// thread, or resumes it so the agent keeps its earlier context, and runs one
 /// turn. The input pipe stays open so additional information can steer it.
 final class CodexAppServerJob: @unchecked Sendable {
-    private enum Purpose: Equatable { case initialize, threadStart, instructionsUpdate, turnStart, steer, interrupt }
+    private enum Purpose: Equatable { case initialize, configuration, threadStart, instructionsUpdate, turnStart, steer, interrupt }
     private struct PendingRPC {
         var purpose: Purpose
         var deadline: Date?
@@ -71,6 +71,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private let model: String
     private let effort: String?
     private let schema: Data
+    /// LAD's tools, as `CADAgentBridge.codexServer` describes them.
+    private let server: [String: Any]
     private let instructions: String
     private let resumeThreadID: String?
     /// The instructions to add to a resumed thread that holds other ones.
@@ -81,6 +83,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private let onSteeringAvailability: @Sendable (Bool) -> Void
     private let onEarlierResponse: @Sendable () -> Void
     // Stream state below is touched only by the utility I/O thread.
+    private var serverName = "lad"
     private var lines = AgentLineBuffer(maximumBytes: CodexAppServerJob.maximumEventBytes)
     private var messages: [String: Message] = [:]
     private var emittedCommentary: [String: String] = [:]
@@ -95,11 +98,15 @@ final class CodexAppServerJob: @unchecked Sendable {
     /// Final messages that already are earlier responses.
     private var earlierResponseIDs = Set<String>()
     private var receivedAdditions = Set<String>()
+    /// Codex features that offer tools outside the task's sandbox, or that
+    /// would add servers to the user's configuration.
+    private static let featuresOutsideTheSandbox = ["apps", "plugins", "browser_use", "browser_use_external",
+                                                    "computer_use", "in_app_browser", "skill_mcp_dependency_install"]
     private static let maximumEventBytes = 32_000_000
     private static let maximumFinalBytes = 4_000_000
 
     init(executable: URL, arguments: [String], directory: URL, model: String, effort: String?, schema: Data,
-         instructions: String = "", resumeThreadID: String? = nil, instructionsUpdate: String? = nil,
+         server: [String: Any], instructions: String = "", resumeThreadID: String? = nil, instructionsUpdate: String? = nil,
          onProgress: @escaping @Sendable (String) -> Void,
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
@@ -111,6 +118,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         self.model = model
         self.effort = effort
         self.schema = schema
+        self.server = server
         self.instructions = instructions
         self.resumeThreadID = resumeThreadID
         self.instructionsUpdate = instructionsUpdate
@@ -414,11 +422,17 @@ final class CodexAppServerJob: @unchecked Sendable {
         switch request.purpose {
         case .initialize:
             try notification("initialized")
+            try enqueue("config/read", purpose: .configuration, params: ["cwd": directory.path, "includeLayers": false])
+        case .configuration:
+            guard let configuration = result["config"] as? [String: Any] else {
+                throw CodexError.failed("The task returned an unreadable configuration.")
+            }
             // The thread is saved by the app-server so a later request can
             // resume it. LAD's design instructions are developer instructions.
             // A resumed thread keeps those it started with, and takes these
             // when the agent compacts its context.
-            var params: [String: Any] = ["cwd": directory.path, "sandbox": "workspace-write", "approvalPolicy": "never"]
+            var params: [String: Any] = ["cwd": directory.path, "sandbox": "workspace-write", "approvalPolicy": "never",
+                                         "config": threadConfiguration(user: configuration)]
             if !instructions.isEmpty { params["developerInstructions"] = instructions }
             if let resumeThreadID {
                 // The agent already holds its history; LAD needs only the thread.
@@ -467,6 +481,21 @@ final class CodexAppServerJob: @unchecked Sendable {
             request.continuation?.resume(returning: accepted)
         case .interrupt: break
         }
+    }
+
+    /// What a design task changes in the user's Codex configuration, for its
+    /// own thread only. The user's servers, plugins and connected apps act
+    /// outside the task's sandbox, so the thread and the agents it starts get
+    /// LAD's tools alone. Live web search would open any page the agent names;
+    /// the cached one stays, unless the user turned web search off.
+    private func threadConfiguration(user: [String: Any]) -> [String: Any] {
+        var servers = (user["mcp_servers"] as? [String: Any] ?? [:]).mapValues { _ in ["enabled": false] as [String: Any] }
+        // Codex would merge a server of the user's that has the same name into LAD's.
+        while servers[serverName] != nil { serverName += "_design" }
+        servers[serverName] = server
+        return ["mcp_servers": servers,
+                "features": Dictionary(uniqueKeysWithValues: Self.featuresOutsideTheSandbox.map { ($0, false) }),
+                "web_search": user["web_search"] as? String == "disabled" ? "disabled" : "cached"]
     }
 
     private func startTurn(threadID: String, input: [[String: Any]]) throws {
@@ -590,7 +619,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             return
         default:
             if let event = CodexActivity.event(item: source, id: thread + ":" + id, completed: completed,
-                                               starts: &activityStarts) { onActivity(event) }
+                                               ownServer: serverName, starts: &activityStarts) { onActivity(event) }
         }
     }
     private func activityImageData(_ path: String?) -> Data? {

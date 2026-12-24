@@ -140,6 +140,51 @@ final class CodexAppServerJobTests: XCTestCase {
                        "Continuing with network access is not a canceled task")
     }
 
+    /// The stand-in applies a thread's configuration as Codex 0.179.0 does.
+    func testATaskLoadsNoServerAppOrLiveSearchOfTheUsersOwn() async throws {
+        let servers: [String: Any] = ["plain": ["command": "a"], "my.server": ["url": "https://example.com/mcp"],
+                                      "with space": ["command": "b"], "quo\"te": ["command": "c", "enabled": true]]
+        for resuming in [false, true] {
+            let fixture = try AppServerFixture(onTurn: "finish(LOADED)", configuration: ["mcp_servers": servers, "web_search": "live"])
+            defer { fixture.remove() }
+            let data = try await fixture.job(resuming: resuming ? "thread-1" : nil).run(input: Data("initial request".utf8))
+            let loaded = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(loaded["servers"] as? [String: String], ["lad": "/runtime/python"], "resuming: \(resuming)")
+            XCTAssertEqual(loaded["features"] as? [String], [], "resuming: \(resuming)")
+            XCTAssertEqual(loaded["web_search"] as? String, "cached", "resuming: \(resuming)")
+            let methods = try fixture.requests().compactMap { $0["method"] as? String }
+            XCTAssertEqual(methods, ["initialize", "initialized", "config/read", resuming ? "thread/resume" : "thread/start", "turn/start"])
+            let read = try XCTUnwrap(fixture.requests().first { $0["method"] as? String == "config/read" }?["params"] as? [String: Any])
+            XCTAssertEqual(read["cwd"] as? String, fixture.directory.path)
+        }
+    }
+
+    func testAServerOfTheUsersThatSharesLADsNameIsNotMixedIntoIt() async throws {
+        let fixture = try AppServerFixture(onTurn: """
+        for server in ('lad_design', 'lad'):
+            note('item/completed', {'item': {'id': server, 'type': 'mcpToolCall', 'server': server, 'tool': 'lad_build', 'status': 'completed'}})
+        finish(LOADED)
+        """, configuration: ["mcp_servers": ["lad": ["url": "http://127.0.0.1:1/mcp"]], "web_search": "disabled"])
+        defer { fixture.remove() }
+        let capture = AppServerCapture()
+        let data = try await fixture.job(capture: capture).run(input: Data("initial request".utf8))
+        let loaded = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(loaded["servers"] as? [String: String], ["lad_design": "/runtime/python"])
+        XCTAssertEqual(loaded["web_search"] as? String, "disabled", "A user who turned web search off keeps it off.")
+        XCTAssertEqual(capture.events.filter { $0.category == "tool" }.map(\.title), ["lad · lad_build"],
+                       "LAD already records the calls to its own tools.")
+    }
+
+    func testATaskDoesNotStartWhenItsConfigurationCannotBeRead() async throws {
+        let fixture = try AppServerFixture(rejectMethod: "config/read", rejectionCode: -32603)
+        defer { fixture.remove() }
+        do {
+            _ = try await fixture.job().run(input: Data("initial request".utf8))
+            XCTFail("The user's servers are unknown.")
+        } catch { XCTAssertEqual(error.localizedDescription, "Unsupported config/read") }
+        XCTAssertFalse(try fixture.requests().contains { $0["method"] as? String == "thread/start" })
+    }
+
     func testCompletionBeforeSteeringAcknowledgementStillAcceptsTheSameTurn() async throws {
         let fixture = try AppServerFixture(onSteer: """
         finish({'complete': True})
@@ -484,12 +529,13 @@ private struct AppServerFixture {
     let directory: URL
     let executable: URL
     init(onTurn: String = "pass", onSteer: String = "reply(rpc, {'turnId': 'turn-1'})", onInterrupt: String = "reply(rpc, {})",
-         rejectMethod: String = "", rejectionCode: Int = -32601) throws {
+         rejectMethod: String = "", rejectionCode: Int = -32601, configuration: [String: Any] = [:]) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppServer-Test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         executable = directory.appendingPathComponent("codex")
         let methodEncoder = JSONEncoder()
         methodEncoder.outputFormatting = .withoutEscapingSlashes
+        try JSONSerialization.data(withJSONObject: configuration).write(to: directory.appendingPathComponent("configuration.json"))
         let rejectedMethod = String(decoding: try methodEncoder.encode(rejectMethod), as: UTF8.self)
         func indent(_ code: String) -> String { code.split(separator: "\n", omittingEmptySubsequences: false).map { "    " + $0 }.joined(separator: "\n") }
         let script = """
@@ -511,6 +557,26 @@ private struct AppServerFixture {
         def finish(result):
             note('item/completed', {'item': {'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer', 'text': json.dumps(result)}})
             note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': []}})
+        with open(os.path.join(ROOT, 'configuration.json')) as file: USER = json.load(file)
+        FEATURES = ['apps', 'plugins', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
+                    'skill_mcp_dependency_install']
+        LOADED = {}
+        def load(rpc):
+            # Codex reads a dotted key as a path, so it cannot name every server.
+            given = rpc['params'].get('config', {})
+            if any('.' in key for key in given):
+                send({'id': rpc['id'], 'error': {'code': -32600, 'message': 'failed to load configuration: invalid transport'}})
+                return
+            servers = {name: dict(value) for name, value in USER.get('mcp_servers', {}).items()}
+            for name, value in given.get('mcp_servers', {}).items(): servers.setdefault(name, {}).update(value)
+            for value in servers.values():
+                if ('url' in value) == ('command' in value):
+                    send({'id': rpc['id'], 'error': {'code': -32600, 'message': 'failed to load configuration: url is not supported for stdio'}})
+                    return
+            LOADED['servers'] = {name: value.get('command', '') for name, value in servers.items() if value.get('enabled', True)}
+            LOADED['features'] = [name for name in FEATURES if given.get('features', {}).get(name, True)]
+            LOADED['web_search'] = given.get('web_search', USER.get('web_search', 'cached'))
+            reply(rpc, {'thread': {'id': 'thread-1'}})
         def on_turn(params, rpc):
         \(indent(onTurn))
         def on_steer(params, rpc):
@@ -526,7 +592,8 @@ private struct AppServerFixture {
                 send({'id': rpc['id'], 'error': {'code': \(rejectionCode), 'message': 'Unsupported ' + method}})
                 continue
             if method == 'initialize': reply(rpc, {})
-            elif method == 'thread/start': reply(rpc, {'thread': {'id': 'thread-1'}})
+            elif method == 'config/read': reply(rpc, {'config': USER})
+            elif method in ('thread/start', 'thread/resume'): load(rpc)
             elif method == 'turn/start':
                 reply(rpc, {'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': []}})
                 on_turn(params, rpc)
@@ -541,9 +608,10 @@ private struct AppServerFixture {
         try String(contentsOf: directory.appendingPathComponent("requests.jsonl"), encoding: .utf8)
             .split(separator: "\n").map { try XCTUnwrap(try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
     }
-    func job(capture: AppServerCapture = AppServerCapture()) -> CodexAppServerJob {
+    func job(capture: AppServerCapture = AppServerCapture(), resuming threadID: String? = nil) -> CodexAppServerJob {
         CodexAppServerJob(executable: executable, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
             model: "captured-model", effort: "ultra", schema: Data("{\"type\":\"object\"}".utf8),
+            server: ["command": "/runtime/python", "enabled": true], resumeThreadID: threadID,
             onProgress: { _ in }, onMessage: { capture.append($0) }, onActivity: { capture.append($0) },
             onSteeringAvailability: { capture.setAvailability($0) }, onEarlierResponse: { capture.countEarlierResponse() },
             environment: [:])

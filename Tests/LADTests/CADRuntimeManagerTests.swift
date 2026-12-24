@@ -169,9 +169,9 @@ final class CADRuntimeManagerTests: XCTestCase {
         let tools = try CADAgentTools(directory: workspace, python: python, threads: 2, current: nil, currentPreview: nil, engine: engine)
         let metadata = try await tools.handle(name: "lad_runtime", arguments: [:]).metadata
         XCTAssertEqual(metadata["pythonExecutable"] as? String, python)
-        let arguments = try CADAgentBridge.codexArguments(workspace: workspace, python: python,
-                                                         server: ResourcePaths.root.appendingPathComponent("Engine/agent_server.py"))
-        XCTAssertTrue(arguments.contains { $0.hasPrefix("mcp_servers.lad.command=") && $0.contains("venv/bin/python") })
+        let server = CADAgentBridge.codexServer(workspace: workspace, python: python,
+                                                server: ResourcePaths.root.appendingPathComponent("Engine/agent_server.py"))
+        XCTAssertTrue((server["command"] as? String)?.contains("venv/bin/python") == true)
     }
 
     func testSupersededRuntimesAreReclaimedExceptCurrentPreviousAndInUse() throws {

@@ -348,6 +348,7 @@ try:
         if 'id' not in request:continue
         identity=request['id'];method=request.get('method');params=request.get('params',{})
         if method=='initialize':reply(identity,{})
+        elif method=='config/read':reply(identity,{'config':{}})
         elif method=='thread/start':
             record(CONFIG['threadPath'],params)
             thread_instructions=params.get('developerInstructions','')
