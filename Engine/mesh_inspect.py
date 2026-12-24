@@ -15,6 +15,9 @@ from mesh_reference import canonical_digest, connected_components, expand_ranges
 
 VERSION = "iterative-inspect-1"
 _FULL = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]
+# The most that rounding moves the corners of clipped triangles, in barycentric
+# coordinates. One clip adds a few units in the last place; this allows for many.
+_ROUNDING = 64*np.finfo(float).eps
 
 
 class EvidenceError(ValueError):
@@ -150,25 +153,48 @@ def _clip(polygon,distance,inside=True):
     return cleaned if len(cleaned)>=3 else []
 
 
-def _polygon_intersection(subject,clipper):
-    polygon=subject
-    xy=np.asarray(clipper)[:,1:];area=float(np.sum(xy[:,0]*np.roll(xy[:,1],-1)-xy[:,1]*np.roll(xy[:,0],-1)))
-    sign=1 if area>=0 else -1
-    for a,b in zip(xy,np.roll(xy,-1,axis=0)):
-        polygon=_clip(polygon,lambda p:sign*((b[0]-a[0])*(p[2]-a[1])-(b[1]-a[1])*(p[1]-a[0]))) if polygon else []
-    return polygon
+def _offsets(offsets):
+    """The corners' distances from a plane, to clip a triangle by. Corners within rounding are on the plane.
+
+    Subtracting the plane before weighting the corners keeps the accuracy of
+    parts far from the origin: every clip by a plane then has the same line.
+    """
+    return np.where(np.abs(offsets)>_ROUNDING*np.ptp(offsets),offsets,0.)
 
 
-def _polygon_difference(subject,clipper):
-    remaining=subject;result=[];xy=np.asarray(clipper)[:,1:]
-    sign=1 if np.sum(xy[:,0]*np.roll(xy[:,1],-1)-xy[:,1]*np.roll(xy[:,0],-1))>=0 else -1
-    for a,b in zip(xy,np.roll(xy,-1,axis=0)):
-        if not remaining:break
-        distance=lambda p:sign*((b[0]-a[0])*(p[2]-a[1])-(b[1]-a[1])*(p[1]-a[0]))
-        outside=_clip(remaining,distance,False)
-        if outside:result.append(outside)
-        remaining=_clip(remaining,distance)
-    return result
+def _double_area(polygon):
+    """Twice a barycentric polygon's area; a whole triangle has 1. Negative when it runs backward."""
+    return sum(a[1]*b[2]-a[2]*b[1] for a,b in zip(polygon,polygon[1:]+polygon[:1]))
+
+
+def _divide(polygon,clipper):
+    """The part of a polygon within a clipping polygon, and its parts beyond.
+
+    Two selections cut by the same plane repeat its line with corners a few
+    units in the last place apart. A corner no farther from a side than rounding
+    explains is on it: otherwise a strip without area remains there, and adds
+    the whole length of the side to the bounds of the result. The parts always
+    make up the whole polygon, so no area is lost however often it is divided.
+    """
+    if clipper==_FULL:return polygon,[]
+    size=_double_area(clipper);sign=1 if size>=0 else -1;beyond=[]
+    for (_,x,y),(_,to_x,to_y) in zip(clipper,clipper[1:]+clipper[:1]):
+        dx,dy=to_x-x,to_y-y;length=math.hypot(dx,dy)
+        def distance(point):
+            # Twice the triangle of the side and the point, and the most that
+            # _ROUNDING in the coordinates of all three corners changes it.
+            u,v=point[1]-x,point[2]-y;value=sign*(dx*v-dy*u)
+            return value if abs(value)>2*_ROUNDING*(length+math.hypot(u,v)) else 0.
+        values=[distance(point) for point in polygon]
+        inside=_clip(polygon,distance) if max(values)>0 else []
+        outside=_clip(polygon,distance,False) if min(values)<0 else []
+        if not outside:continue
+        if not inside:return [],beyond+[polygon]
+        beyond.append(outside);polygon=inside
+    # Where a selection only touches a triangle, rounding can leave a clipper too
+    # small for its sides to have a direction. It holds no more than its own area.
+    if abs(_double_area(polygon))>abs(size)+8*len(clipper)*_ROUNDING:return [],beyond+[polygon]
+    return polygon,beyond
 
 
 def _set_operation(first,second,operation):
@@ -177,9 +203,9 @@ def _set_operation(first,second,operation):
         a,b=first.get(tid,[]),second.get(tid,[])
         def difference(parts,cutters):
             parts=copy.deepcopy(parts)
-            for cutter in cutters:parts=[fragment for part in parts for fragment in _polygon_difference(part,cutter)]
+            for cutter in cutters:parts=[fragment for part in parts for fragment in _divide(part,cutter)[1]]
             return parts
-        if operation=="intersection":parts=[p for x in a for y in b if (p:=_polygon_intersection(x,y))]
+        if operation=="intersection":parts=[p for x in a for y in b if (p:=_divide(x,y)[0])]
         elif operation=="difference":parts=difference(a,b)
         elif operation=="union":parts=copy.deepcopy(a)+difference(b,a)
         elif operation=="symmetric_difference":parts=difference(a,b)+difference(b,a)
@@ -245,7 +271,8 @@ def _resolve_select(context,analysis,query,resolve):
                 continue
             for axis in range(3):
                 for bound,sign in ((low[axis],1),(high[axis],-1)):
-                    if polygon:polygon=_clip(polygon,lambda bary:sign*(np.asarray(bary)@face[:,axis]-bound))
+                    offsets=_offsets(sign*(face[:,axis]-bound))
+                    if polygon:polygon=_clip(polygon,lambda bary:float(np.dot(bary,offsets)))
             if polygon:result[tid]=[polygon if mode=="clip" else copy.deepcopy(_FULL)]
         return result,hit
     if "normal" in query:
@@ -464,10 +491,10 @@ def inspect(context,revision,query,resolve_evidence=None):
                     origin=_vector(separator["origin"],"partition plane origin");normal=_vector(separator["normal"],"partition plane normal",True)
                     sides=[{},{}]
                     for tid,parts in selection.items():
+                        offsets=_offsets((analysis["faces"][tid]-origin)@normal)
                         for part in parts:
-                            distance=lambda bary:(np.asarray(bary)@analysis["faces"][tid]-origin)@normal
-                            for i,sign in enumerate((1,-1)):
-                                polygon=_clip(part,lambda bary:sign*distance(bary))
+                            for i in range(2):
+                                polygon=_clip(part,lambda bary:float(np.dot(bary,offsets)),i==0)
                                 if polygon:sides[i].setdefault(tid,[]).append(polygon)
                     partition_groups=[part for part in sides if part]
                 else:partition_groups=[{i:selection[i] for i in group} for group in connected_components(selection,analysis["adjacency"])]
