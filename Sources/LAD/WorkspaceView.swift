@@ -1124,6 +1124,7 @@ private struct WorkspaceStatusBar: View {
     let state: AppState
 
     private var statusText: String? {
+        if let name = state.incomingProjectName { return "Opening “\(name)”…" }
         if let notice = state.notice, !notice.isEmpty, notice != "Design saved" { return notice }
         return state.activity.isEmpty || state.activity == "Ready" ? nil : state.activityStatus
     }

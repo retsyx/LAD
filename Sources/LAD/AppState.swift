@@ -238,6 +238,8 @@ final class AppState {
     /// disconnected disk, so LAD tries again.
     private(set) var retriesSave = false
     var notice: String?
+    /// The design about to take this one's place, once that takes long.
+    var incomingProjectName: String?
     var selectedSolids: Set<Int> = [] {
         didSet { if selectedSolids != oldValue { refreshMeasurements() } }
     }

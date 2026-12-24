@@ -432,7 +432,7 @@ final class ProjectWindowCoordinator: ObservableObject {
             focus(id)
             return
         }
-        let token = UUID()
+        let token = UUID(), name = url.deletingPathExtension().lastPathComponent
         reserve(canonical, for: id, token: token)
         let session = entry.session, outgoing = session.state
         let task = Task { [self] in
@@ -446,7 +446,6 @@ final class ProjectWindowCoordinator: ObservableObject {
                 if hasWindow(for: outgoing) { outgoing.continueShowing() }
             }
             guard replacementIsCurrent(token, in: id, session: session) else { return }
-            let name = url.deletingPathExtension().lastPathComponent
             var target: ReplacementTarget
             do { target = try await replacementTarget(at: canonical, in: id, token: token) }
             catch {
@@ -519,6 +518,11 @@ final class ProjectWindowCoordinator: ObservableObject {
         let replacement = Replacement(token: token, state: outgoing, task: task)
         replacements[id] = replacement
         replacementTasks[token] = replacement
+        Task { [self] in
+            // A design in iCloud may have to be downloaded first.
+            try? await Task.sleep(for: .seconds(1))
+            if replacements[id]?.token == token { outgoing.incomingProjectName = name }
+        }
     }
 
     func markActive(_ id: UUID) {
@@ -735,12 +739,13 @@ final class ProjectWindowCoordinator: ObservableObject {
     private func cancelReplacement(in id: UUID) -> Replacement? {
         let replacement = replacements.removeValue(forKey: id)
         replacement?.task.cancel()
+        replacement?.state.incomingProjectName = nil
         if let replacement { clearReservations(token: replacement.token) }
         return replacement
     }
 
     private func finishReplacement(_ token: UUID, in id: UUID) {
-        if replacements[id]?.token == token { replacements.removeValue(forKey: id) }
+        if replacements[id]?.token == token { replacements.removeValue(forKey: id)?.state.incomingProjectName = nil }
         replacementTasks.removeValue(forKey: token)
         clearReservations(token: token)
     }

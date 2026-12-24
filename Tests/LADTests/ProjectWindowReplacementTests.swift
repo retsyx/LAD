@@ -1,6 +1,7 @@
+import AppKit
 import CryptoKit
-import Foundation
 import os
+import SwiftUI
 import XCTest
 @testable import LAD
 
@@ -516,6 +517,68 @@ final class ProjectWindowReplacementTests: XCTestCase {
         }
     }
 
+    // MARK: A design that takes long to read
+
+    func testAWindowSaysWhichDesignItIsOpeningOnceThatTakesLong() async throws {
+        enum Ending: CaseIterable { case opens, fails, anotherDrop, shownDrop, closes }
+        for ending in Ending.allCases {
+            let fixture = try Fixture(self), label = "\(ending)"
+            let source = try fixture.design("Bracket"), lid = try fixture.design("Lid"), shelf = try fixture.design("Shelf")
+            let state = try fixture.loaded(source), window = fixture.open(state)
+            if ending == .fails { try Data("damaged".utf8).write(to: lid.appendingPathComponent("project.json")) }
+            let arrives = fixture.hold(lid), dropped = ContinuousClock.now
+            fixture.coordinator.replaceProject(at: lid, in: window.id)
+            try await fixture.settle()
+            let name = state.incomingProjectName
+            if ContinuousClock.now - dropped < .seconds(1) { XCTAssertNil(name, "Most designs open at once. \(label)") }
+            try await fixture.waitUntil("the window says so: \(label)") { state.incomingProjectName == "Lid" }
+
+            switch ending {
+            case .opens:
+                arrives.signal()
+                try await fixture.waitUntil("the design shows") { window.session.state !== state }
+                XCTAssertNil(window.session.state.incomingProjectName)
+            case .fails:
+                arrives.signal()
+                try await fixture.waitUntil("the window says why") { state.error != nil }
+                try await fixture.settle()
+            case .anotherDrop:
+                let arrivesToo = fixture.hold(shelf)
+                fixture.coordinator.replaceProject(at: shelf, in: window.id)
+                XCTAssertNil(state.incomingProjectName)
+                try await fixture.waitUntil("the window names the other") { state.incomingProjectName == "Shelf" }
+                arrives.signal()
+                try await fixture.settle()
+                XCTAssertEqual(state.incomingProjectName, "Shelf")
+                arrivesToo.signal()
+                try await fixture.waitUntil("the other shows") { window.session.state !== state }
+            case .shownDrop: fixture.coordinator.replaceProject(at: source, in: window.id)
+            case .closes: fixture.coordinator.windowClosed(window.id)
+            }
+            XCTAssertNil(state.incomingProjectName, label)
+        }
+    }
+
+    func testAnOpeningDesignIsNamedInTheStatusBar() async throws {
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to show the design.") }
+        TestScreen.hold()
+        let fixture = try Fixture(self), state = fixture.state()
+        state.start(restoringRecent: false)
+        let window = fixture.show(state)
+        defer { window.close() }
+        try await fixture.settle()
+        let before = try fixture.drawing(of: window)
+        state.notice = "Opening “Lid”…"
+        try await fixture.waitUntil("a status bar shows") { try fixture.drawing(of: window) != before }
+        let expected = try fixture.drawing(of: window)
+        state.notice = "STEP exported · Bracket.step"
+        try await fixture.waitUntil("its text changes") { try fixture.drawing(of: window) != expected }
+        state.incomingProjectName = "Lid"
+        try await fixture.waitUntil("it names the design") { try fixture.drawing(of: window) == expected }
+        state.incomingProjectName = nil; state.notice = nil
+        try await fixture.waitUntil("it is gone") { try fixture.drawing(of: window) == before }
+    }
+
     // MARK: Fixture
 
     /// What the user can enter in a new design that never sent a request.
@@ -662,6 +725,35 @@ final class ProjectWindowReplacementTests: XCTestCase {
             ready.wait()
             held.append(release)
             return release
+        }
+
+        /// The design's window as it ships.
+        func show(_ state: AppState, size: NSSize = NSSize(width: 1280, height: 780)) -> NSWindow {
+            _ = NSApplication.shared
+            let host = NSHostingView(rootView: WorkspaceView(state: state).frame(minWidth: 1080, minHeight: 700)
+                .preferredColorScheme(.dark).tint(Palette.accent))
+            host.sizingOptions = []
+            let window = FixedSizeWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
+                                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderFront(nil)
+            return window
+        }
+
+        /// The left end of the window's lowest 40 points.
+        func drawing(of window: NSWindow) throws -> Data {
+            let host = try XCTUnwrap(window.contentView)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let scale = bitmap.pixelsWide / Int(host.bounds.width), width = 300 * scale * bitmap.bitsPerPixel / 8
+            return (bitmap.pixelsHigh - 40 * scale..<bitmap.pixelsHigh).reduce(into: Data()) { data, y in
+                data.append(bitmap.bitmapData! + y * bitmap.bytesPerRow, count: width)
+            }
         }
 
         func holdReading() { reading.hold() }
