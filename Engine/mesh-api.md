@@ -168,13 +168,19 @@ Constraints JSON is an array. A fixed constraint uses `kind:"fixed"`,
 one-member fits). Relationships use `kind:"coaxial" | "parallel" |
 "perpendicular" | "equal_radius" | "concentric"` with `members:[id,id]`.
 `strength:"hard"` is the default; `"soft"` may specify `weight`. Targets can be
-candidate member IDs or the corresponding evidence IDs. Unsupported datum
+candidate member IDs or the corresponding evidence IDs; a member ID also keeps
+that member's family. Families to which a constraint does not apply are passed
+over. A malformed constraint is an error; if no fit satisfies the constraints, the
+diagnostic names the one that cannot hold and why. Unsupported datum
 references and general tangency are diagnosed explicitly. Fixed/equality
 relationships use shared or eliminated parameters and independent checks.
+Profiles, extrusions and revolutions come from sections: a constraint can check
+them, or move another member to them, but never moves them.
 Recognized regional alternatives currently support checking existing fixed
-parameter values only. Constraints that would move/refit specialized geometry,
-or introduce relationships between those alternatives, return explicit
-diagnostics; they never silently change a measured thread or profile.
+parameter values only; the features that have the value are returned. Constraints
+that would move/refit specialized geometry, or introduce relationships between
+those alternatives, return explicit diagnostics; they never silently change a
+measured thread or profile.
 Fit recognized records separately from ordinary selections or sections. Mixed
 joint regional refinement is diagnosed as unsupported; the separate fitted tools
 can still be combined in an atomic edit group.

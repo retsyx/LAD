@@ -51,6 +51,20 @@ def globe(radius,count,first=-90,last=90):
 POSES=((None,1),(1,.05),(2,40))
 
 
+def side_by_side(*meshes,seed=None):
+    """One part of several surfaces, turned as a whole, with the evidence of each and its turn."""
+    points=[];triangles=[];groups=[]
+    for vertices,faces in meshes:
+        groups.append(list(range(len(triangles),len(triangles)+len(faces))));triangles+=[[k+len(points) for k in face] for face in faces];points+=[list(p) for p in vertices]
+    turn=np.eye(3) if seed is None else np.linalg.qr(np.random.default_rng(seed).normal(size=(3,3)))[0]
+    turn=turn*np.linalg.det(turn);c=ctx((np.asarray(points)@turn.T).astype(np.float32).astype(float),triangles)
+    return c,[evidence(c,{"kind":"select","triangle_ids":ids}) for ids in groups],turn
+
+
+def moved(mesh,offset):
+    return (np.asarray(mesh[0],float)+offset).tolist(),mesh[1]
+
+
 def as_stl(mesh,seed=None,scale=1,offset=20):
     """Separate triangles in single precision, as an STL has them, turned and moved unless seed is None."""
     points=np.asarray(mesh[0],float)[np.asarray(mesh[1])]*scale
@@ -315,6 +329,92 @@ class FitTests(unittest.TestCase):
         self.assertEqual(result["status"],"no_result");self.assertEqual(result["diagnostics"][0]["code"],"CONSTRAINT_CONFLICT")
         unsupported=fit(c,[e],families=["cylinder"],constraints=[{"kind":"tangent"}])
         self.assertEqual(unsupported["status"],"error");self.assertEqual(unsupported["diagnostics"][0]["code"],"UNSUPPORTED_CONSTRAINT")
+
+    def families_of(self,result):
+        return [[member["family"] for member in candidate["members"]] for candidate in result["payload"]]
+
+    def test_constraints_hold_with_the_default_families(self):
+        # A countersink is as good a sphere, which has no axis.
+        parts={"cylinder":[grid([arc(radius,z,32) for z in (0,10)]) for radius in (3,5)],"cone":[grid([arc(radius,0,24),arc(radius-.7,.8,24)]) for radius in (4,6)]}
+        for family,(first,second) in parts.items():
+            for seed in (None,1,2):
+                c,(a,b),turn=side_by_side(first,moved(second,(20,0,0)),seed=seed);axis=turn[:,2]
+                members=[fit(c,[e])["payload"][0]["members"][0] for e in (a,b)];ids=[member["id"] for member in members];parallel={"kind":"parallel","members":[a["id"],b["id"]]}
+                pairs={"parallel":[parallel],"by member":[{"kind":"parallel","members":ids}],"mixed":[{"kind":"parallel","members":[a["id"],ids[1]]}],"soft":[{**parallel,"strength":"soft","weight":2}],
+                       "chained":[parallel,{"kind":"fixed","parameter":"axis","value":(-axis).tolist(),"evidence_ref":b["id"]}]}
+                for name,constraints in pairs.items():
+                    with self.subTest(constraint=name,family=family,seed=seed):
+                        result=fit(c,[a,b],constraints=constraints);self.assertEqual((result["status"],self.families_of(result)[:1]),("ok",[[family]*2]),result["diagnostics"])
+                        one,other=(member["geometry"] for member in result["payload"][0]["members"]);self.assertAlmostEqual(abs(np.dot(one["axis"],axis)),1,places=9)
+                        if name!="soft":self.assertTrue(np.array_equal(one["axis"],other["axis"]))
+                radius=members[0]["geometry"]["radius"]+.01
+                for name,constraint in {"axis":{"parameter":"axis","value":axis.tolist()},"origin":{"parameter":"origin","value":(axis*.4).tolist()},"member":{"parameter":"radius","value":radius,"member":ids[0]}}.items():
+                    with self.subTest(fixed=name,family=family,seed=seed):
+                        result=fit(c,[a],constraints=[{"kind":"fixed",**constraint}]);self.assertEqual((result["status"],self.families_of(result)[0]),("ok",[family]),result["diagnostics"])
+                        self.assertTrue(np.allclose(result["payload"][0]["members"][0]["geometry"][constraint["parameter"]],constraint["value"],atol=1e-9))
+        c,_,_=side_by_side(prism([(0,0),(20,0),(20,30),(0,30)],5));sides=[evidence(c,{"kind":"select","triangle_ids":ids}) for ids in ([8,9],[10,11])]
+        self.assertEqual(self.families_of(fit(c,sides,constraints=[{"kind":"parallel","members":[e["id"] for e in sides]}])),[["plane","plane"]])
+
+    def test_the_slope_of_a_cone_turns_with_a_constrained_axis(self):
+        # These axes have two equal coordinates, so rounding decides which way each fitted one points.
+        cones=[grid([arc(5,0,48),arc(3,4,48)]),moved(grid([arc(2,0,40),arc(6,4,40)]),(0,0,10))];axis=np.array([1,-1,0])/2**.5;frame=np.column_stack(([0,0,1],np.cross(axis,[0,0,1]),axis))
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                noise=np.random.default_rng(seed);meshes=[((np.asarray(points)@frame.T+noise.normal(size=(len(points),3))*1e-6).tolist(),faces) for points,faces in cones]
+                c,(a,b),_=side_by_side(*meshes);shared={"kind":"coaxial","members":[a["id"],b["id"]]};angle={"kind":"fixed","parameter":"half_angle","value":math.pi/4,"evidence_ref":b["id"]}
+                for sign in (1,-1):
+                    result=fit(c,[a,b],constraints=[shared,angle,{"kind":"fixed","parameter":"axis","value":(sign*axis).tolist(),"evidence_ref":a["id"]}])
+                    self.assertTrue(result["payload"],result["diagnostics"]);first,second=(member["geometry"] for member in result["payload"][0]["members"])
+                    self.assertAlmostEqual(first["slope"],-sign/2,places=5);self.assertAlmostEqual(second["slope"],sign,places=9)
+
+    def test_a_constraint_no_fit_can_satisfy_is_named_with_the_reason(self):
+        bore=grid([arc(3,z,32) for z in (0,10)]);c,(a,b),_=side_by_side(bore,moved(bore,(20,0,0)),seed=3);parallel={"kind":"parallel","members":[a["id"],b["id"]]}
+        def refused(constraints,*texts,records=(a,b)):
+            result=fit(c,list(records),constraints=constraints);self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"]]),("no_result",["CONSTRAINT_CONFLICT"]))
+            for text in texts:self.assertIn(text,result["diagnostics"][0]["message"])
+        refused([parallel,{"kind":"fixed","parameter":"radius","value":3.5,"evidence_ref":b["id"]}],"Constraint 2 (fixed radius)","0.5 mm")
+        refused([{"kind":"concentric","members":[a["id"],b["id"]]}],"Constraint 1 (concentric)","a center","cylinder")
+        refused([{"kind":"fixed","parameter":"normal","value":[0,0,1]}],"Constraint 1 (fixed)","normal","cylinder",records=(a,))
+        refused([{"kind":"fixed","parameter":"radius","value":3,"evidence_ref":a["id"]},{"kind":"fixed","parameter":"radius","value":3.01,"evidence_ref":b["id"]},{"kind":"equal_radius","members":[a["id"],b["id"]]}],"not all together")
+        # A fit of this evidence that the requested families leave out.
+        c,(band,),_=side_by_side(globe(5,24,30,45));cone=fit(c,[band],families=["cone"])["payload"][0]["members"][0]["id"]
+        result=fit(c,[band],families=["sphere"],constraints=[{"kind":"fixed","parameter":"radius","value":5,"member":cone}])
+        self.assertEqual(result["status"],"no_result");self.assertIn("names a cone",result["diagnostics"][0]["message"])
+
+    def test_malformed_constraints_end_the_call(self):
+        bore=grid([arc(3,z,32) for z in (0,10)]);c,(a,b),_=side_by_side(bore,moved(bore,(20,0,0)));pair=[a["id"],b["id"]];fixed={"kind":"fixed","evidence_ref":a["id"]}
+        malformed=["parallel",{},{"kind":"tangent","members":pair},{"kind":"parallel"},{"kind":"parallel","members":pair[:1]},{"kind":"parallel","members":[pair[0]]*2},{"kind":"parallel","members":[pair[0],"evidence-other"]},{"kind":"parallel","members":pair,"strength":"firm"},
+                   {"kind":"parallel","members":pair,"strength":"soft","weight":-1},{**fixed,"parameter":"colour","value":1},{**fixed,"parameter":"radius"},{**fixed,"parameter":"radius","value":"wide"},{**fixed,"parameter":"axis","value":[0,1]},{**fixed,"parameter":"axis","value":[0,0,0]},
+                   {**fixed,"parameter":"radius","value":math.inf},{"kind":"fixed","parameter":"radius","value":3}]
+        for constraint in malformed:
+            with self.subTest(constraint=constraint):
+                result=fit(c,[a,b],constraints=[{"kind":"parallel","members":pair},constraint]);self.assertEqual((result["status"],result["payload"]),("error",None));self.assertIn("Constraint 2",result["diagnostics"][0]["message"])
+
+    def test_the_likeliest_of_many_combinations_is_tried_first(self):
+        # Each band is as good a cone as a sphere, so there are 256 combinations.
+        band=globe(5,24,30,45);c,records,turn=side_by_side(*[moved(band,(15*i,0,0)) for i in range(8)],seed=1)
+        result=fit(c,records);self.assertEqual(self.families_of(result)[0],["cone"]*8);self.assertIn("BUDGET_EXHAUSTED",[d["code"] for d in result["diagnostics"]])
+        result=fit(c,records,constraints=[{"kind":"parallel","members":[records[0]["id"],record["id"]]} for record in records[1:]])
+        self.assertEqual((result["status"],self.families_of(result)),("ok",[["cone"]*8]))
+        result=fit(c,records,constraints=[{"kind":"fixed","parameter":"center","value":(turn@[105,0,0]).tolist(),"evidence_ref":records[7]["id"]}])
+        self.assertEqual(self.families_of(result)[0],["cone"]*7+["sphere"])
+
+    def test_a_fixed_value_picks_the_recognized_features_that_have_it(self):
+        import cadquery as cq
+        plate=cq.Workplane().box(60,40,8).faces(">Z").workplane().pushPoints([(-20,0),(0,0)]).hole(6).faces(">Z").workplane().pushPoints([(20,0)]).hole(8)
+        points,triangles=plate.val().tessellate(.05,.2);c=ctx([p.toTuple() for p in points],triangles);e=evidence(c,{"kind":"recognize","scope":"all"})
+        bore=max((m for item in fit(c,[e],families=["cylinder"])["payload"] for m in item["members"]),key=lambda m:m["geometry"]["radius"]);radius=bore["geometry"]["radius"]
+        fixed=lambda **changes:fit(c,[e],constraints=[{"kind":"fixed","parameter":"radius","value":radius,**changes}])
+        for changes in ({},{"evidence_ref":e["id"]},{"member":bore["id"]},{"member":bore["recognition_record_id"]}):
+            found=fixed(**changes);self.assertEqual([item["members"][0]["id"] for item in found["payload"]],[bore["id"]],found["diagnostics"])
+        self.assertEqual([d["code"] for d in fixed(value=radius+1)["diagnostics"]],["RECOGNITION_REFIT_UNSUPPORTED"])
+        self.assertEqual(fixed(parameter="pitch")["status"],"error");self.assertEqual(fixed(parameter="slope")["status"],"no_result")
+
+    def test_a_constraint_does_not_move_a_section_away_from_its_mesh(self):
+        c=ctx(*cylinder_wall());e=evidence(c,{"kind":"section","planes":[{"origin":[0,0,z],"normal":[0,0,1]} for z in (2,8)]})
+        for family,parameter,same,other in (("extrusion","direction",[0,0,1],[1,0,1]),("profile","origin",[0,0,2],[5,0,2])):
+            fixed=lambda value:fit(c,[e],families=[family],constraints=[{"kind":"fixed","parameter":parameter,"value":value}])
+            self.assertEqual(fixed(same)["status"],"ok");self.assertEqual(fixed(other)["status"],"no_result")
 
     def test_profiles_and_extrusions_require_observed_sections_and_preserve_open_traces(self):
         c=ctx(*cylinder_wall());e=evidence(c,{"kind":"section","planes":[{"origin":[0,0,z],"normal":[0,0,1]} for z in (2,8)]})

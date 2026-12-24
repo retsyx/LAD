@@ -6,6 +6,7 @@ continuations and sampled diagnostics are kept separate throughout.
 from __future__ import annotations
 
 import copy
+import heapq
 import itertools
 import math
 
@@ -20,6 +21,12 @@ VERSION="iterative-fit-1"
 FAMILIES=("plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution")
 SUPPORTED=set(FAMILIES)
 RECOGNIZED={"torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"}
+# These come from sections. A constraint can check them, but not move them.
+GENERATED={"profile","extrusion","revolution"}
+DIRECTIONS={"axis","normal","direction","x_direction"}
+# What a constraint can fix, and the shape of its value.
+FIXABLE={"origin":(3,),"center":(3,),**{key:(3,) for key in ("axis","normal","direction","x_direction")},"radius":(),"slope":(),"half_angle":()}
+RELATIONS={"coaxial":"an axis and an origin","parallel":"an axis, or both a normal","perpendicular":"an axis, or both a normal","equal_radius":"a radius","concentric":"a center"}
 # The slope of a cone .06 degrees from a plane, the flattest one tried.
 FLATTEST_CONE=1000.
 # A round surface takes at least six facets a turn, which are up to this far across on a sphere.
@@ -573,73 +580,150 @@ def _generated_candidate(family,evidence,tolerance,context=None,data=None):
     return None
 
 
-def _binding(constraint,members):
-    ref=constraint.get("member",constraint.get("target",constraint.get("evidence_ref")))
-    if ref is None and len(members)==1:return members[0]["id"]
-    matches=[member["id"] for member in members if ref in (member["id"],member.get("role"),member.get("evidence_id"))]
-    if len(matches)!=1:raise EvidenceError("CONSTRAINT_CONFLICT","Constraint target must identify exactly one fitted member")
-    return matches[0]
+def _references(constraint):
+    """The members or evidence records a constraint names; None is the only one there is."""
+    if constraint["kind"]=="fixed":return [constraint.get("member",constraint.get("target",constraint.get("evidence_ref")))]
+    return constraint.get("members",constraint.get("evidence_refs",constraint.get("entities")))
 
 
-def _compile_constraints(constraints,members):
-    result=[];byid={m["id"]:m for m in members}
-    for raw in constraints:
-        if not isinstance(raw,dict) or raw.get("strength","hard") not in ("hard","soft"):raise EvidenceError("INVALID_CONSTRAINT","Constraint records require hard or soft strength")
-        item=copy.deepcopy(raw);kind=item.get("kind")
+def _check_constraints(constraints,several,fixable):
+    """Refuse the records that make no sense for any fit."""
+    for index,raw in enumerate(constraints,1):
+        def refuse(problem,code="INVALID_CONSTRAINT"):raise EvidenceError(code,f"Constraint {index}: {problem}")
+        if not isinstance(raw,dict) or raw.get("strength","hard") not in ("hard","soft"):refuse("the record needs a kind, and hard or soft strength")
+        weight=raw.get("weight",1);kind=raw.get("kind")
+        if not isinstance(weight,(int,float)) or not math.isfinite(weight) or weight<0:refuse("a weight must be finite and not negative")
         if kind=="fixed":
-            identity=_binding(item,members);parameter=item.get("parameter");geometry=byid[identity]["geometry"]
-            if parameter not in geometry or parameter=="kind":raise EvidenceError("INVALID_CONSTRAINT","Fixed parameter is not available on the selected family")
-            value=item.get("value");array=np.asarray(value,float)
-            if not np.isfinite(array).all() or array.shape!=np.asarray(geometry[parameter]).shape:raise EvidenceError("INVALID_CONSTRAINT","Fixed value has invalid dimensions or nonfinite coordinates")
-            item.update(member=identity)
-            if parameter in {"axis","normal","direction","x_direction"}:item["value"]=_unit(value).tolist()
-            if parameter=="radius" and float(value)<=0:raise EvidenceError("CONSTRAINT_CONFLICT","A radius must remain positive")
-            if parameter=="half_angle" and geometry["kind"]=="cone":
-                if not 0<=float(value)<math.pi/2:raise EvidenceError("CONSTRAINT_CONFLICT","A cone half-angle must be in [0, pi/2)")
-                item.update(parameter="slope",value=math.tan(float(value))*(-1 if geometry["slope"]<0 else 1),derived_parameter="half_angle")
-        elif kind in ("coaxial","parallel","perpendicular","equal_radius","concentric"):
-            refs=item.get("members",item.get("evidence_refs",item.get("entities")))
-            if not isinstance(refs,list) or len(refs)!=2:raise EvidenceError("INVALID_CONSTRAINT","A shared relationship requires two explicit member/evidence references")
-            item["members"]=[_binding({"target":ref},members) for ref in refs]
-            if len(set(item["members"]))!=2:raise EvidenceError("INVALID_CONSTRAINT","A relationship needs distinct members")
-            a,b=[byid[identity]["geometry"] for identity in item["members"]]
-            if kind=="coaxial" and not all("axis" in g and "origin" in g for g in (a,b)):raise EvidenceError("INCOMPATIBLE_FAMILY","Coaxiality requires two axis-bearing surface members")
-        else:raise EvidenceError("UNSUPPORTED_CONSTRAINT",f"Constraint {kind} has no constraint-preserving implementation")
+            parameter=raw.get("parameter")
+            if not isinstance(parameter,str) or parameter not in fixable:refuse(f"parameter {parameter!r} is none of {', '.join(fixable)}")
+            try:value=np.asarray(raw.get("value"),float)
+            except (TypeError,ValueError):value=np.asarray(math.nan)
+            if value.shape!=fixable[parameter] or not np.isfinite(value).all():refuse(f"{parameter} needs {'a finite number' if fixable[parameter]==() else 'finite coordinates, as many as the fit has'}")
+            if parameter in DIRECTIONS and np.linalg.norm(value)<1e-12:refuse(f"{parameter} needs a length")
+            if parameter=="radius" and value<=0:refuse("a radius must remain positive","CONSTRAINT_CONFLICT")
+            if parameter=="half_angle" and not 0<=value<math.pi/2:refuse("a cone half-angle must be in [0, pi/2)","CONSTRAINT_CONFLICT")
+            name=_references(raw)[0]
+            if name is None and several or name is not None and not isinstance(name,str):refuse("it must name the member or evidence record it fixes")
+        elif isinstance(kind,str) and kind in RELATIONS:
+            names=_references(raw)
+            if not isinstance(names,list) or len(names)!=2 or not all(isinstance(name,str) for name in names) or names[0]==names[1]:refuse(f"{kind} needs two different members or evidence records")
+        else:refuse(f"kind {kind!r} is not implemented","UNSUPPORTED_CONSTRAINT")
+
+
+def _applies(constraint,geometries):
+    """Whether these fits have what the constraint is about."""
+    has=lambda key:all(key in geometry for geometry in geometries);kind=constraint["kind"]
+    if kind=="fixed":return has(constraint["parameter"])
+    if kind in ("parallel","perpendicular"):return has("axis") or has("normal")
+    return has("axis") and has("origin") if kind=="coaxial" else has("radius" if kind=="equal_radius" else "center")
+
+
+def _bind_constraints(constraints,options):
+    """The constraints, each with the places of the records it names, and the fits of every record to which they can apply."""
+    left=[list(choices) for choices in options];rules=[];names=lambda choices:" or ".join(dict.fromkeys(member["family"] for member in choices))
+    for index,raw in enumerate(constraints,1):
+        places=[]
+        for name in _references(raw):
+            named=[(place,member["id"]) for place,choices in enumerate(options) for member in choices if name is None or name in (member["id"],member["role"],member["evidence_id"],member.get("recognition_record_id"))]
+            if len({place for place,_ in named})>1:raise EvidenceError("INVALID_CONSTRAINT",f"Constraint {index}: {name} names more than one evidence record")
+            if not named:
+                for choices in options:
+                    family=next((family for family in FAMILIES if name=="member-"+canonical_digest([choices[0]["evidence_id"],family])[:20]),None)
+                    if family:raise EvidenceError("CONSTRAINT_CONFLICT",f"Constraint {index} names a {family}, but this evidence was fitted only as {names(choices)}")
+                raise EvidenceError("INVALID_CONSTRAINT",f"Constraint {index}: {name} is neither one of these evidence records nor a member fitted to one")
+            place=named[0][0];places.append(place);left[place]=[member for member in left[place] if (place,member["id"]) in named]
+            if not left[place]:raise EvidenceError("CONSTRAINT_CONFLICT",f"Constraint {index} names another member of the same evidence than one before it")
+        if len(places)>len(set(places)):raise EvidenceError("INVALID_CONSTRAINT",f"Constraint {index}: {raw['kind']} needs two different evidence records")
+        rules.append((raw,places))
+    settled=False
+    while not settled:
+        settled=True
+        for index,(raw,places) in enumerate(rules,1):
+            for place,other in zip(places,places[::-1]):
+                fit=[member for member in left[place] if any(_applies(raw,[member["geometry"]] if place==other else [member["geometry"],partner["geometry"]]) for partner in left[other])]
+                if not fit:
+                    need=f"a fit with {raw['parameter']}" if place==other else f"two fits that both have {RELATIONS[raw['kind']]}"
+                    raise EvidenceError("CONSTRAINT_CONFLICT",f"Constraint {index} ({raw['kind']}) needs {need}, but the evidence fits only as "+" and as ".join(names(left[i]) for i in places))
+                settled&=len(fit)==len(left[place]);left[place]=fit
+    return rules,left
+
+
+def _combinations(options,rules):
+    """Each choice of one fit for every record to which the constraints apply, the likeliest first."""
+    heap=[(0,0,())]
+    while heap:
+        rank,_,chosen=heapq.heappop(heap);place=len(chosen);members=[options[i][k] for i,k in enumerate(chosen)]
+        if place==len(options):yield members;continue
+        checks=[(raw,places) for raw,places in rules if max(places)==place]
+        for k,member in enumerate(options[place]):
+            if all(_applies(raw,[(*members,member)[i]["geometry"] for i in places]) for raw,places in checks):heapq.heappush(heap,(rank+k,-place,(*chosen,k)))
+
+
+def _compile_constraints(rules,members):
+    result=[];fixed={}
+    for raw,places in rules:
+        item=copy.deepcopy(raw);chosen=[members[place] for place in places]
+        if item["kind"]=="fixed":
+            geometry=chosen[0]["geometry"];parameter,value=item["parameter"],item["value"];item["member"]=chosen[0]["id"]
+            if parameter in DIRECTIONS:item["value"]=_unit(value).tolist()
+            if parameter=="half_angle":item.update(parameter="slope",value=math.tan(float(value))*(-1 if geometry["slope"]<0 else 1),derived_parameter="half_angle")
+            if item.get("strength","hard")=="hard" and fixed.setdefault((item["member"],item["parameter"]),item["value"])!=item["value"]:raise EvidenceError("CONSTRAINT_CONFLICT","One parameter has contradictory fixed values")
+        else:item["members"]=[member["id"] for member in chosen]
         result.append(item)
-    fixed={}
-    for item in result:
-        if item["kind"]=="fixed" and item.get("strength","hard")=="hard":
-            key=(item["member"],item["parameter"])
-            if key in fixed and fixed[key]!=item["value"]:raise EvidenceError("CONSTRAINT_CONFLICT","One parameter has contradictory fixed values")
-            fixed[key]=item["value"]
     return result
 
 
+def _held(members,constraints):
+    """The parameters that must stay as they are."""
+    return {(c["member"],c["parameter"]) for c in constraints if c["kind"]=="fixed" and c.get("strength","hard")=="hard"}|{(m["id"],key) for m in members if m["family"] in GENERATED for key in m["geometry"]}
+
+
+def _shared(kind,a,b):
+    return {"equal_radius":"radius","concentric":"center"}.get(kind,"axis" if "axis" in a and "axis" in b else "normal")
+
+
+def _aligned(members,constraints):
+    """Members whose axes point the way that a constraint gives them. The slope of a cone turns with its axis."""
+    members=copy.deepcopy(members);items={member["id"]:member["geometry"] for member in members};fixed=[c for c in constraints if c["kind"]=="fixed"]
+    firm={member["id"] for member in members if member["family"] in GENERATED}|{c["member"] for c in fixed if c["parameter"] in ("axis","normal") or c["parameter"]=="slope" and "derived_parameter" not in c}
+    def turn(identity,key):
+        geometry=items[identity];geometry[key]=[-value for value in geometry[key]]
+        if "slope" in geometry:geometry["slope"]*=-1
+    for c in fixed:
+        if c["parameter"] in ("axis","normal") and np.dot(items[c["member"]][c["parameter"]],c["value"])<0:turn(c["member"],c["parameter"])
+    for c in constraints*len(constraints):
+        if c["kind"] not in ("parallel","coaxial"):continue
+        a,b=c["members"];key=_shared(c["kind"],items[a],items[b])
+        if np.dot(items[a][key],items[b][key])<0 and not {a,b}<=firm:turn(a if b in firm else b,key)
+    for c in fixed:
+        if "derived_parameter" in c:c["value"]=math.copysign(c["value"],items[c["member"]]["slope"])
+    return members
+
+
 def _constrain(members,constraints):
-    members=copy.deepcopy(members);items={member["id"]:member["geometry"] for member in members}
-    fixed={(c["member"],c["parameter"]) for c in constraints if c["kind"]=="fixed" and c.get("strength","hard")=="hard"}
+    members=copy.deepcopy(members);items={member["id"]:member["geometry"] for member in members};held=_held(members,constraints)
     for c in constraints:
         if c["kind"]=="fixed" and c.get("strength","hard")=="hard":items[c["member"]][c["parameter"]]=copy.deepcopy(c["value"])
-    for _ in range(max(1,len(constraints))):
+    for _ in constraints:
         for c in constraints:
             if c.get("strength","hard")!="hard" or c["kind"]=="fixed":continue
-            a_id,b_id=c["members"];a,b=items[a_id],items[b_id];kind=c["kind"]
-            if kind=="equal_radius":key="radius"
-            elif kind=="concentric":key="center"
-            else:key="axis" if "axis" in a and "axis" in b else "normal" if "normal" in a and "normal" in b else None
-            if key is None or key not in a or key not in b:raise EvidenceError("UNSUPPORTED_CONSTRAINT",f"{kind} is not available on the selected member families")
-            if (b_id,key) in fixed and (a_id,key) not in fixed:a,b=b,a;a_id,b_id=b_id,a_id
-            if kind in ("equal_radius","concentric","parallel","coaxial"):b[key]=copy.deepcopy(a[key])
-            elif kind=="perpendicular":
+            kind=c["kind"];key=_shared(kind,*(items[identity] for identity in c["members"]))
+            def pair(key):
+                """The member that leads and the one that follows it, unless both must stay."""
+                first,second=c["members"]
+                if (second,key) in held:first,second=second,first
+                return items[first],None if (second,key) in held else items[second]
+            a,b=pair(key)
+            if b and kind=="perpendicular":
                 aa=_unit(a[key]);bb=np.asarray(b[key])-aa*float(np.asarray(b[key])@aa)
                 if np.linalg.norm(bb)<1e-12:bb=_frame(aa)[0]
                 b[key]=_unit(bb).tolist()
+            elif b:b[key]=copy.deepcopy(a[key])
             if kind=="coaxial":
-                if "origin" not in a or "origin" not in b:raise EvidenceError("UNSUPPORTED_CONSTRAINT","Coaxial members require axis origins")
-                axis=_unit(a[key]);delta=np.asarray(b["origin"])-a["origin"]
-                b["origin"]=(np.asarray(a["origin"])+axis*float(delta@axis)).tolist()
-    for c in constraints:
-        if c["kind"]=="fixed" and c.get("strength","hard")=="hard":items[c["member"]][c["parameter"]]=copy.deepcopy(c["value"])
+                a,b=pair("origin")
+                if b:
+                    axis=_unit(a[key]);delta=np.asarray(b["origin"])-a["origin"]
+                    b["origin"]=(np.asarray(a["origin"])+axis*float(delta@axis)).tolist()
     for geometry in items.values():
         if geometry.get("kind")=="cone":geometry["half_angle"]=abs(math.atan(geometry["slope"]))
         if "radius" in geometry and (not math.isfinite(geometry["radius"]) or geometry["radius"]<=0):raise EvidenceError("CONSTRAINT_CONFLICT","Fitted geometry requires a positive finite radius")
@@ -670,12 +754,13 @@ def _constraint_reports(members,constraints,scale):
 
 def _joint_refine(members,data_byid,constraints,scale):
     if not constraints:return members
-    fixed={(c["member"],c["parameter"]) for c in constraints if c["kind"]=="fixed" and c.get("strength","hard")=="hard"}
+    members=_aligned(members,constraints);held=_held(members,constraints)
+    named={identity for c in constraints for identity in ([c["member"]] if c["kind"]=="fixed" else c["members"])}
     variables=[];start=[];lower=[];upper=[]
     for member in members:
         identity=member["id"];geometry=member["geometry"]
         for key in ("origin","center","radius","slope","axis","normal","direction"):
-            if key not in geometry or (identity,key) in fixed:continue
+            if identity not in named or key not in geometry or (identity,key) in held:continue
             values=geometry[key] if isinstance(geometry[key],list) else [geometry[key]]
             for i,value in enumerate(values):
                 directional=key in {"slope","axis","normal","direction"}
@@ -695,17 +780,57 @@ def _joint_refine(members,data_byid,constraints,scale):
     def residual(values):
         current=unpack(values);result=[]
         for member in current:
+            if member["id"] not in named:continue
             data=data_byid[member["id"]];r=_residual(member["geometry"],data["points"])
             if r is not None:result.extend(r*np.sqrt(data["weights"])/scale)
         _,soft=_constraint_reports(current,constraints,scale)
         for record in soft:
             c=record["constraint"];weight=float(c.get("weight",1))
-            if not math.isfinite(weight) or weight<0:raise EvidenceError("INVALID_CONSTRAINT","Soft weights must be finite nonnegative")
             physical=c["kind"] in {"equal_radius","concentric"} or c["kind"]=="fixed" and c.get("parameter") not in {"axis","normal","direction","slope","half_angle"}
             result.append(math.sqrt(weight)*record["residual"]/(scale if physical else 1.))
         return np.asarray(result)
     answer=least_squares(residual,start,bounds=(lower,upper),max_nfev=80,loss="soft_l1",f_scale=1e-4)
     return unpack(answer.x)
+
+
+def _joint(chosen,rules,all_data,supports,tolerance,partial,scale):
+    """One combination of fits, moved together as the constraints ask, if they still explain their evidence."""
+    members=copy.deepcopy(chosen);compiled=_compile_constraints(rules,members)
+    if compiled:members=_joint_refine(members,{member["id"]:data for member,data in zip(members,all_data)},compiled,scale)
+    hard,soft=_constraint_reports(members,compiled,scale);unresolved=[]
+    if any(not record["satisfied"] for record in hard):raise EvidenceError("CONSTRAINT_CONFLICT","the values they give contradict each other")
+    for member,data in zip(members,all_data):
+        geometry=member["geometry"]
+        if member["family"] in GENERATED:
+            before=next(item["geometry"] for item in chosen if item["id"]==member["id"]);reach=float(np.ptp(data["verification_points"],axis=0).max())
+            if any(np.linalg.norm(np.subtract(geometry[key],before[key]))*(reach if key in DIRECTIONS else 1)>data["resolution"] for key in FIXABLE if key in before):
+                raise EvidenceError("CONSTRAINT_CONFLICT",f"the {member['family']} comes from sections and is not moved")
+            continue
+        support=supports[member["id"]]
+        if compiled:
+            support=_support(geometry,data,tolerance);report=_stats(geometry,data);away=report["source_vertex_or_fit_sample_maximum"]
+            if away>tolerance and not partial:raise EvidenceError("CONSTRAINT_CONFLICT",f"the fitted {member['family']} is then {away:.3g} mm from the mesh, more than the {tolerance:.3g} mm allowed")
+            if not _explains(support,partial):raise EvidenceError("CONSTRAINT_CONFLICT",f"only the corners of the mesh faces are then on the {member['family']}")
+            member["fit_report"],member["observed_extent"]=report,_extent(geometry,data)
+            member["conditioning_report"]["ambiguous_parameters"]=_doubts(geometry,member["observed_extent"],member["conditioning_report"]["solver"],support)
+        if partial:
+            values=np.abs(_residual(geometry,data["verification_points"]));tids=data["verification_triangle_ids"]
+            unresolved.extend({"triangle_id":tid,"distance":float(values[i]),"category":"original_vertex_check"} for i,tid in enumerate(tids) if values[i]>tolerance)
+            unresolved.extend({"triangle_id":tids[3*i],"distance":float(support[1][i]),"category":"between_corners_check"} for i in np.flatnonzero(~support[0]) if tids)
+    return members,compiled,hard,soft,unresolved
+
+
+def _refusal(rules,options,joint,reason):
+    """Which constraints cannot hold, and why."""
+    def alone(rule):
+        if len(rules)==1:return reason
+        reasons=[]
+        for chosen in itertools.islice(_combinations(options,[rule]),4):
+            try:joint(chosen,[rule]);return None
+            except (ValueError,np.linalg.LinAlgError) as error:reasons.append(str(error))
+        return reasons[0]
+    refused=[f"Constraint {index} ({' '.join(filter(None,(rule[0]['kind'],rule[0].get('parameter'))))}) cannot hold: {why}." for index,rule in enumerate(rules[:16],1) if (why:=alone(rule))]
+    return " ".join(refused) or f"Each constraint can hold alone, but not all together: {reason}."
 
 
 def _recognized_candidates(context,records,requested,constraints,limit,tolerance,provenance):
@@ -730,23 +855,22 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
         if not supported:
             return {"status":"no_result","payload":[],"diagnostics":[diagnostic("NO_ACCEPTABLE_FIT","No recognized region matches the requested families and local fitting policy",evidence_refs=[evidence["id"]])],"provenance":provenance}
         choices.append(supported)
-    count=math.prod(len(items) for items in choices);most=64 if len(choices)>1 else count
-    if count>most:diagnostics.append(diagnostic("BUDGET_EXHAUSTED",f"Regional joint alternatives evaluate {most} of {count} combinations"))
+    number=lambda value:isinstance(value,(int,float)) or isinstance(value,list) and all(isinstance(item,(int,float)) for item in value)
+    _check_constraints(constraints,len(records)>1,{**FIXABLE,**{key:np.shape(value) for supported in choices for member in supported for key,value in member["geometry"].items() if number(value)}})
+    # Regional recognition has already fitted finite source support. Do not move a specialized fit under a
+    # constraint without a new source-residual implementation. Exact existing fixed values are useful and
+    # can be checked independently without changing it.
+    if any(constraint["kind"]!="fixed" for constraint in constraints):
+        return {"status":"no_result","payload":[],"diagnostics":[diagnostic("UNSUPPORTED_RECOGNITION_CONSTRAINT","Regional recognition alternatives currently support checking existing fixed values only; use a targeted primitive fit for relational refinement")],"provenance":provenance}
+    rules,choices=_bind_constraints(constraints,choices);combinations=[[member] for member in choices[0]]
+    if len(choices)>1:
+        combinations=list(itertools.islice(_combinations(choices,rules),65))
+        if len(combinations)>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED","Regional joint alternatives evaluate the 64 combinations of the largest features"));del combinations[64:]
     candidates=[]
-    for chosen in itertools.islice(itertools.product(*choices),most):
-        members=copy.deepcopy(list(chosen));compiled=[];hard=[];soft=[]
-        if constraints:
-            # Regional recognition has already fitted finite source support.
-            # Do not move a specialized fit under a constraint without a new
-            # source-residual implementation. Exact existing fixed values are
-            # useful and can be checked independently without changing it.
-            compiled=_compile_constraints(constraints,members)
-            if any(c["kind"]!="fixed" for c in compiled):
-                diagnostics.append(diagnostic("UNSUPPORTED_RECOGNITION_CONSTRAINT","Regional recognition alternatives currently support checking existing fixed values only; use a targeted primitive fit for relational refinement"));continue
-            hard,soft=_constraint_reports(members,compiled,_analysis(context)["scale"])
-            if any(not item["satisfied"] for item in hard):
-                diagnostics.append(diagnostic("RECOGNITION_REFIT_UNSUPPORTED","A changed fixed value requires refitting the recognized surface, which is not implemented; use a targeted ordinary primitive fit or an explicit authored construction"))
-                continue
+    for chosen in combinations:
+        members=copy.deepcopy(chosen);compiled=_compile_constraints(rules,members)
+        hard,soft=_constraint_reports(members,compiled,_analysis(context)["scale"])
+        if any(not item["satisfied"] for item in hard):continue
         support={tid for member in members for tid in member["supporting_triangle_ids"]}
         observed={tid for record in records for tid in record["source_selection"]["triangle_ids"]}
         # One feature leaves nearly all of a part, so the rest is counted: it is what the members' own triangles leave of the evidence.
@@ -761,8 +885,9 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
                    "conditioning_report":{m["id"]:m["conditioning_report"] for m in members},"complexity":{"members":len(members),"representation":"analytic_or_compact_line_arc_profile"},
                    "dependencies":dependencies,"dependency_fingerprint":canonical_digest(dependencies),"units":"mm","provenance":provenance}
         candidate["id"]="fit-"+canonical_digest(candidate)[:24];candidates.append(candidate)
+    if not candidates:
+        return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("RECOGNITION_REFIT_UNSUPPORTED","No recognized feature has these fixed values. A changed value requires refitting the recognized surface, which is not implemented; use a targeted ordinary primitive fit or an explicit authored construction")],"provenance":provenance}
     candidates.sort(key=lambda c:(-sum(m["recognition_area"] for m in c["members"]),c["id"]))
-    if not candidates:return {"status":"no_result","payload":[],"diagnostics":diagnostics or [diagnostic("CONSTRAINT_CONFLICT","No recognized alternative satisfies the requested checked constraints")],"provenance":provenance}
     status="partial" if diagnostics or any(c["unresolved_evidence"] for c in candidates) else "ok"
     if len(choices)>1:
         if len(candidates)>limit:diagnostics.append(_omitted(candidates,limit))
@@ -815,6 +940,7 @@ def fit(context,evidence_records,families="auto",constraints=()):
             result["diagnostics"]=diagnostics+result["diagnostics"]
             if diagnostics and result["status"]=="ok":result["status"]="partial"
             return result
+        _check_constraints(constraints,len(records)>1,FIXABLE)
         if any("recognition_records" in record for record in records):
             return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("UNSUPPORTED_MIXED_EVIDENCE","Fit recognized regional evidence separately from ordinary selections or sections. Use the resulting explicit tools in an atomic edit group; mixed joint regional refinement is not implemented.")],"provenance":provenance}
         if requested&RECOGNIZED and families!="auto":diagnostics.append(diagnostic("RECOGNITION_EVIDENCE_REQUIRED","Specialized regional families require evidence from inspect kind=recognize; ordinary fitting never starts expensive recognition implicitly"))
@@ -866,32 +992,13 @@ def fit(context,evidence_records,families="auto",constraints=()):
             best=options[-1][0]
             if best["family"] in ("cylinder","cone","sphere") and "arcs_or_straight_sides" in best["conditioning_report"]["ambiguous_parameters"]:
                 diagnostics.append(diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The selection's flat sides are up to {float(supports[best['id']][1].max()):.3g} mm from the returned {best['family']}, with few of them to a turn. A coarsely meshed round shape and one with straight sides look the same. Use the {best['family']} only where the design is known to be round.",evidence_refs=[identity]))
-        candidates=[]
-        combination_count=math.prod(len(choices) for choices in options)
-        if combination_count>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED",f"Joint search evaluates 64 of {combination_count} family combinations; unattempted alternatives remain unknown"))
-        for chosen in itertools.islice(itertools.product(*options),64):
-            members=copy.deepcopy(list(chosen))
-            try:compiled=_compile_constraints(constraints,members)
-            except EvidenceError as error:
-                if error.code=="INCOMPATIBLE_FAMILY":continue
-                raise
-            data_byid={member["id"]:data for member,data in zip(members,all_data)}
-            if compiled:members=_joint_refine(members,data_byid,compiled,analysis["scale"])
-            hard,soft=_constraint_reports(members,compiled,analysis["scale"])
-            if any(not record["satisfied"] for record in hard):continue
-            acceptable=True;unresolved=[]
-            for member,data in zip(members,all_data):
-                if member["family"] in {"profile","extrusion","revolution"}:continue
-                geometry,support=member["geometry"],supports[member["id"]]
-                if compiled:
-                    support=_support(geometry,data,tolerance);member["fit_report"]=_stats(geometry,data);member["observed_extent"]=_extent(geometry,data)
-                    if not _explains(support,partial) or member["fit_report"]["source_vertex_or_fit_sample_maximum"]>tolerance and not partial:acceptable=False;break
-                    member["conditioning_report"]["ambiguous_parameters"]=_doubts(geometry,member["observed_extent"],member["conditioning_report"]["solver"],support)
-                if partial:
-                    values=np.abs(_residual(geometry,data["verification_points"]));tids=data["verification_triangle_ids"]
-                    unresolved.extend({"triangle_id":tid,"distance":float(values[i]),"category":"original_vertex_check"} for i,tid in enumerate(tids) if values[i]>tolerance)
-                    unresolved.extend({"triangle_id":tids[3*i],"distance":float(support[1][i]),"category":"between_corners_check"} for i in np.flatnonzero(~support[0]) if tids)
-            if not acceptable:continue
+        rules,options=_bind_constraints(constraints,options);candidates=[];reason=None
+        joint=lambda chosen,rules:_joint(chosen,rules,all_data,supports,tolerance,partial,analysis["scale"])
+        combinations=list(itertools.islice(_combinations(options,rules),65))
+        if len(combinations)>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED","Joint search evaluates the 64 likeliest family combinations; unattempted alternatives remain unknown"))
+        for chosen in combinations[:64]:
+            try:members,compiled,hard,soft,unresolved=joint(chosen,rules)
+            except (ValueError,np.linalg.LinAlgError) as error:reason=reason or str(error);continue
             candidate={"context_revision":context["id"],"context_ref":context["id"],"source_hash":context["source_hash"],"source_revision":context["id"],
                        "based_on_revision":next((record.get("cad_revision") for record in records if record.get("cad_revision")),None),"evidence_ids":[record.get("id",record.get("evidence_id")) for record in records],
                        "family":members[0]["family"] if len(members)==1 else "joint","members":members,"parameter_values":{m["id"]:m["geometry"] for m in members},
@@ -902,7 +1009,7 @@ def fit(context,evidence_records,families="auto",constraints=()):
                        "conditioning_report":{m["id"]:m.get("conditioning_report",{}) for m in members},"complexity":{"members":len(members),"representation":"analytic_or_compact_line_arc_profile"},
                        "dependencies":{"source_hash":context["source_hash"],"evidence_dependencies":dependencies},"units":context.get("units","mm"),"provenance":provenance}
             candidate["dependency_fingerprint"]=canonical_digest(candidate["dependencies"]);candidate["id"]="fit-"+canonical_digest(candidate)[:24];candidates.append(candidate)
-        if not candidates:return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("CONSTRAINT_CONFLICT" if constraints else "NO_ACCEPTABLE_FIT","No joint alternative satisfies hard constraints and local evidence obligations")],"provenance":provenance}
+        if not candidates:return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("CONSTRAINT_CONFLICT",_refusal(rules,options,joint,reason)) if constraints else diagnostic("NO_ACCEPTABLE_FIT",f"No joint alternative explains the evidence: {reason}")],"provenance":provenance}
         ranked=_ranked(candidates,lambda candidate:max(map(_misfit,candidate["members"])),lambda candidate:sum(FAMILIES.index(member["family"]) for member in candidate["members"]),
                        max(data["resolution"] for data in all_data),lambda candidate:len(candidate["unresolved_evidence"]))
         status="partial" if diagnostics or ranked[0]["unresolved_evidence"] else "ok"
