@@ -294,6 +294,8 @@ final class CADSceneView: NSView {
     var onEndDemonstration: (() -> Void)?
     /// The user's camera while a demonstration's camera is shown.
     private var heldCameraRig: CameraRig?
+    /// The user's camera while the view moves back to it from a demonstration's.
+    private var returningCameraRig: CameraRig?
     /// The scripted camera shown; nil while the user's is.
     private var shownDemonstrationCamera: ProjectDemonstrationCamera?
     /// Whether a demonstration's section is shown, and the user's cut meanwhile.
@@ -726,15 +728,23 @@ final class CADSceneView: NSView {
         let modeChanged = self.mode != mode
         let sectionStyleChanged = (self.mode == .wireframe) != (mode == .wireframe)
         self.sectionEnabled = canSection && sectionEnabled
+        let userMovedCamera = self.demonstrationView?.leftScriptedCamera == true
         self.demonstrationView = demonstrationView
         if meshChanged { retainedSectionPlane = nil }
         updateDemonstrationSection(meshChanged: meshChanged)
         if meshChanged || projectionChanged {
             cancelAssemblyGrab()
-            cancelCameraTransition()
+            endCameraTransition()
         }
         if let grab = assemblyGrab, shownHidden.contains(grab.solid) { cancelAssemblyGrab() }
         rig.usesOrthographicProjection = orthographic
+        // Other geometry, or a command, that ends a demonstration starts from
+        // the user's camera: the one held, unless they moved the shown one.
+        if demonstrationView?.camera == nil, meshChanged || (command != nil && command?.id != lastCommand),
+           let held = takeHeldCamera() {
+            if !userMovedCamera { rig = held }
+            applyCamera()
+        }
         // Selection and visibility belong to the project state, including when
         // a sidebar selection arrives before a newly installed mesh.
         self.mode = mode
@@ -899,13 +909,12 @@ final class CADSceneView: NSView {
         if meshChanged { shownDemonstrationCamera = nil }
         guard let camera = demonstrationView?.camera else {
             shownDemonstrationCamera = nil
-            guard var held = heldCameraRig else { return }
-            heldCameraRig = nil
-            // Another mesh frames its own camera when it is installed.
-            guard !meshChanged else { return }
-            held.usesOrthographicProjection = rig.usesOrthographicProjection
-            held.adoptBounds(fittingBounds)
-            if pendingMesh != nil { rig = held } else { transitionCamera(to: held) }
+            if case .demonstration = pendingCamera { pendingCamera = nil }
+            guard let held = takeHeldCamera() else { return }
+            if pendingMesh != nil { rig = held } else {
+                transitionCamera(to: held)
+                if isAnimatingCamera { returningCameraRig = held }
+            }
             return
         }
         guard demonstrationView?.leftScriptedCamera != true else {
@@ -914,10 +923,22 @@ final class CADSceneView: NSView {
         }
         // An unchanged scripted camera leaves the user's camera input in place.
         guard camera != shownDemonstrationCamera else { return }
-        if heldCameraRig == nil { heldCameraRig = rig }
+        if heldCameraRig == nil {
+            endCameraTransition()
+            heldCameraRig = rig
+        }
         shownDemonstrationCamera = camera
         if pendingMesh != nil { pendingCamera = .demonstration(camera); return }
         showDemonstrationCamera(camera)
+    }
+
+    /// The user's camera a demonstration held, about the geometry shown now.
+    private func takeHeldCamera() -> CameraRig? {
+        guard var held = heldCameraRig else { return nil }
+        heldCameraRig = nil
+        held.usesOrthographicProjection = rig.usesOrthographicProjection
+        held.adoptBounds(fittingBounds)
+        return held
     }
 
     private func showDemonstrationCamera(_ camera: ProjectDemonstrationCamera) {
@@ -1094,8 +1115,7 @@ final class CADSceneView: NSView {
         meshBounds = bounds(for: pose)
         updateCallouts()
         if reinstalling, !pose.transforms.isEmpty {
-            if installKeepsCamera { rig.adoptBounds(meshBounds) }
-            else { rig.fit(bounds: meshBounds, width: bounds.width, height: bounds.height) }
+            frameInstalledGeometry()
             rebuildGrid()
             applyCamera()
         }
@@ -1154,19 +1174,32 @@ final class CADSceneView: NSView {
         let first = !hasModel
         hasModel = true
         installedCameraKey = installingCameraKey
-        if installKeepsCamera {
-            rig.adoptBounds(meshBounds)
-        } else {
-            needsInitialFit = bounds.width < 10 || bounds.height < 10
-            rig.fit(bounds: meshBounds, width: bounds.width, height: bounds.height)
-            if first {
-                rig.yaw = -.pi / 4
-                rig.elevation = 0.6154797087
-                rig.roll = 0
-            }
-        }
+        if !installKeepsCamera { needsInitialFit = bounds.width < 10 || bounds.height < 10 }
+        frameInstalledGeometry(first: first)
         rebuildGrid()
         applyCamera()
+    }
+
+    /// Shows new geometry with the user's camera, which a demonstration that
+    /// shows its own gives back when it ends.
+    private func frameInstalledGeometry(first: Bool = false) {
+        var camera = userCameraRig
+        if installKeepsCamera {
+            camera.adoptBounds(meshBounds)
+        } else {
+            camera.fit(bounds: meshBounds, width: bounds.width, height: bounds.height)
+            if first {
+                camera.yaw = -.pi / 4
+                camera.elevation = 0.6154797087
+                camera.roll = 0
+            }
+        }
+        if heldCameraRig == nil {
+            rig = camera
+        } else {
+            heldCameraRig = camera
+            rig.adoptBounds(meshBounds)
+        }
     }
 
     private func clearModel() {
@@ -1966,7 +1999,7 @@ final class CADSceneView: NSView {
 
     private func perform(_ action: ViewportCommand.Action) {
         if pendingMesh != nil { pendingCamera = .command(action); return }
-        cancelCameraTransition()
+        endCameraTransition()
         if case .view(let camera, let section) = action {
             zoomAnchor = nil
             needsInitialFit = false
@@ -2076,6 +2109,7 @@ final class CADSceneView: NSView {
         if progress >= 1 {
             cameraTransitionID = nil
             cameraTransitionTask = nil
+            returningCameraRig = nil
             return false
         }
         return true
@@ -2086,6 +2120,17 @@ final class CADSceneView: NSView {
         cameraTransitionID = nil
         cameraTransitionTask?.cancel()
         cameraTransitionTask = nil
+        returningCameraRig = nil
+    }
+
+    /// Ends a transition for a change other than the user's own camera input,
+    /// with their camera back in place if it was on its way.
+    private func endCameraTransition() {
+        let returning = returningCameraRig
+        cancelCameraTransition()
+        guard let returning else { return }
+        rig = returning
+        applyCamera()
     }
 
     /// Used only by an independent offscreen tool view. The live viewport's
@@ -2170,7 +2215,7 @@ final class CADSceneView: NSView {
         let sizeChanged = projectionSize != bounds.size
         if sizeChanged {
             cancelAssemblyGrab()
-            cancelCameraTransition()
+            endCameraTransition()
             projectionSize = bounds.size
             projectedFeatures = nil
             clearHover()
@@ -2297,7 +2342,7 @@ final class CADSceneView: NSView {
         windowVisibilityObservation = nil
         clearHover()
         resetNavigationGesture()
-        cancelCameraTransition()
+        endCameraTransition()
         if newWindow == nil {
             renderLoop?.cancelPending()
             if pendingMesh != nil {
@@ -2357,7 +2402,7 @@ final class CADSceneView: NSView {
         sectionManipulator?.cancelInteraction()
         clearPointerFeedback()
         cancelAssemblyGrab()
-        cancelCameraTransition()
+        endCameraTransition()
         clearHover()
         resetNavigationGesture()
     }
@@ -2373,7 +2418,7 @@ final class CADSceneView: NSView {
         } else {
             sectionManipulator?.cancelInteraction()
             cancelAssemblyGrab()
-            cancelCameraTransition()
+            endCameraTransition()
         }
     }
 
@@ -3123,7 +3168,7 @@ final class CADSceneView: NSView {
             NSCursor.setHiddenUntilMouseMoves(true)
             return
         }
-        cancelCameraTransition()
+        endCameraTransition()
         let action: ViewportCommand.Action? = switch event.charactersIgnoringModifiers?.lowercased() {
         case "f": .fit
         case "0": .isometric
