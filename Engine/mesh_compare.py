@@ -13,6 +13,7 @@ import math
 import time
 
 import numpy as np
+from mesh_inspect import _FULL,_analysis,_region
 from mesh_reference import (ReferenceMesh, canonical_digest, connected_components, reference,
                             triangle_distances, triangle_ranges)
 
@@ -106,41 +107,40 @@ def _unfinished(kind,**details):
     return {"kind":kind,"status":"inconclusive","reason":"Time ran out before this check finished",**details}
 
 
-def _scope(context,source,scope):
-    if scope=="all":return np.arange(len(source.triangles)),True,{"source":"all","cad":"all"}
-    if not isinstance(scope,dict):raise ValueError("Comparison scope is all or an explicit selection object")
-    if "triangle_ids" in scope:ids=scope["triangle_ids"]
-    elif "cad_face_refs" in scope and "region_ids" not in scope and "bounds" not in scope:ids=[]
-    elif "region_ids" in scope:
-        regions={r["id"]:r["triangle_ids"] for r in context.get("regions",[])}
-        if any(r not in regions for r in scope["region_ids"]):raise ValueError("Unknown comparison region")
-        ids=sorted({t for r in scope["region_ids"] for t in regions[r]})
-    elif "bounds" in scope:
-        bounds=scope["bounds"];low=_numbers(bounds["min"]);high=_numbers(bounds["max"])
-        if np.any(high<low):raise ValueError("Comparison bounds must increase")
-        ids=np.flatnonzero(np.all(source.faces.max(axis=1)>=low,axis=1)&np.all(source.faces.min(axis=1)<=high,axis=1)).tolist()
-    else:raise ValueError("Unsupported comparison scope; supply triangle_ids, region_ids or bounds")
-    if not isinstance(ids,(list,tuple,np.ndarray)) or any(isinstance(i,bool) or not isinstance(i,(int,np.integer)) or not 0<=i<len(source.triangles) for i in ids):raise ValueError("Comparison triangle IDs are invalid")
-    return np.asarray(sorted(set(ids)),int),False,{"source_triangle_ids":sorted(set(ids)),"cad_face_refs":scope.get("cad_face_refs"),"source_selection_rule":"whole original triangles; a bounds predicate selects intersecting triangles without clipping","target_rule":"source points search the complete exposed CAD boundary; reverse CAD scope remains explicit"}
+def _scope(context,source,scope,resolve):
+    """The source triangles to compare, the selected polygons of clipped ones, and whether it is everything."""
+    if scope=="all":return np.arange(len(source.triangles)),{},True,{"source":"all","cad":"all"}
+    refs=None
+    if isinstance(scope,dict) and "cad_face_refs" in scope:refs=scope["cad_face_refs"];scope={key:value for key,value in scope.items() if key!="cad_face_refs"}
+    selection=_region(scope,context,_analysis(context),resolve,[]) if refs is None or scope else {}
+    ids=sorted(selection);clipped={tid:parts for tid,parts in selection.items() if parts!=[_FULL]}
+    return np.asarray(ids,int),clipped,False,{"source_triangle_ids":ids,"cad_face_refs":refs,"source_selection_rule":"samples lie in the selected region, also within clipped triangles","target_rule":"source points search the complete exposed CAD boundary; reverse CAD scope remains explicit"}
 
 
-def _source_samples(source,ids,budget):
+def _source_samples(source,ids,budget,clipped):
     if not len(ids):return []
-    areas=source.areas[ids];total=float(areas.sum());count=min(budget,len(ids)*3)
-    picks=ids[np.searchsorted(np.cumsum(areas),(np.arange(count)+.5)*total/count)] if total>0 else ids[np.linspace(0,len(ids)-1,count,dtype=int)]
-    rows=[]
-    for index,tid in enumerate(picks):
-        # Interior barycentrics change deterministically within each triangle,
-        # including centroids. They never substitute vertices for area evidence.
-        bary=[1/3,1/3,1/3] if index%3==0 else [.6,.2,.2] if index%3==1 else [.2,.6,.2]
-        rows.append({"triangle_id":int(tid),"barycentric":bary,"position":(np.asarray(bary)@source.faces[tid]).tolist(),"stratum":"area","area_weight":total/count})
-    selected=set(int(t) for t in ids)
+    # Whole triangles, or for a clipped one the triangles of its selected parts.
+    cells=ids;corners=None;areas=source.areas[ids]
+    if clipped:
+        parts=[(tid,polygon,i) for tid in ids.tolist() for polygon in clipped.get(tid,[_FULL]) for i in range(1,len(polygon)-1)]
+        cells=np.asarray([tid for tid,_,_ in parts]);corners=np.asarray([[polygon[0],polygon[i],polygon[i+1]] for _,polygon,i in parts])
+        areas=source.areas[cells]*np.abs(np.linalg.det(corners))
+    def sample(cell,bary,stratum,weight):
+        if corners is not None:bary=(np.asarray(bary)@corners[cell]).tolist()
+        tid=int(cells[cell]);return {"triangle_id":tid,"barycentric":bary,"position":(np.asarray(bary)@source.faces[tid]).tolist(),"stratum":stratum,"area_weight":weight}
+    total=float(areas.sum());count=min(budget,len(cells)*3)
+    picks=np.searchsorted(np.cumsum(areas),(np.arange(count)+.5)*total/count) if total>0 else np.linspace(0,len(cells)-1,count,dtype=int)
+    # Interior barycentrics change deterministically within each triangle,
+    # including centroids. They never substitute vertices for area evidence.
+    rows=[sample(cell,[1/3,1/3,1/3] if index%3==0 else [.6,.2,.2] if index%3==1 else [.2,.6,.2],"area",total/count) for index,cell in enumerate(picks)]
+    largest={}
+    for cell,tid in enumerate(cells.tolist()):
+        if tid not in largest or areas[cell]>areas[largest[tid]]:largest[tid]=cell
     for component in source.components[:max(1,budget//4)]:
-        candidates=[t for t in component if t in selected]
-        if candidates:
-            tid=max(candidates,key=lambda t:source.areas[t]);rows.append({"triangle_id":tid,"barycentric":[1/3]*3,"position":source.centroids[tid].tolist(),"stratum":"component_guard","area_weight":0.})
-    for tid in ids[source.areas[ids]==0][:budget//8]:
-        for bary in ([1,0,0],[0,1,0],[0,0,1]):rows.append({"triangle_id":int(tid),"barycentric":bary,"position":(np.asarray(bary)@source.faces[tid]).tolist(),"stratum":"lower_dimensional","area_weight":0.})
+        candidates=[largest[t] for t in component if t in largest]
+        if candidates:rows.append(sample(max(candidates,key=lambda cell:areas[cell]),[1/3]*3,"component_guard",0.))
+    for cell in np.flatnonzero(source.areas[cells]==0)[:budget//8]:
+        for bary in ([1,0,0],[0,1,0],[0,0,1]):rows.append(sample(cell,bary,"lower_dimensional",0.))
     for row in rows:row["id"]="mesh-sample-"+canonical_digest([source.digest,row["triangle_id"],row["barycentric"],row["stratum"]])[:20]
     return rows
 
@@ -654,8 +654,8 @@ def _identified(report):
     return report
 
 
-def compare(context,target,scope="all",quality="preview",*,deadline=None,interim=lambda report:None):
-    """Compare a reference with a CAD target.
+def compare(context,target,scope="all",quality="preview",*,resolve_evidence=None,deadline=None,interim=lambda report:None):
+    """Compare a reference with a CAD target. The scope names a region like an inspection query does.
 
     A final comparison stops at `deadline`, a time.time(), with what it has
     established. Native checks cannot be stopped: before one, `interim`
@@ -666,10 +666,10 @@ def compare(context,target,scope="all",quality="preview",*,deadline=None,interim
     shape=_shape(target.get("shape"));model_ref=target.get("id",target.get("model_ref","unidentified-native-result"));native_digest=geometry_digest(shape)
     if target.get("units",context["units"])!=context["units"]:raise ValueError("CAD target and reference coordinate units differ")
     geometry_hash=target.get("geometry_hash",native_digest);context_revision=context.get("context_revision",context.get("revision",context.get("id")))
-    ids,whole,domains=_scope(context,source,scope);units=context["units"];policy=context.get("policy",{})
+    ids,clipped,whole,domains=_scope(context,source,scope,resolve_evidence);units=context["units"];policy=context.get("policy",{})
     budget=settings.get("preview_samples",256)
     if type(budget) is not int or not 16<=budget<=2048:raise ValueError("preview_samples must be between 16 and 2048")
-    source_rows=_source_samples(source,ids,budget);cad_rows=[];limitations=[];methods=["deterministic original-triangle interior sampling","native bounded-boundary minimum-distance estimates","original-triangle BVH closest-point estimates"]
+    source_rows=_source_samples(source,ids,budget,clipped);cad_rows=[];limitations=[] if len(ids) or domains["cad_face_refs"] else ["The scope contains no triangle of the reference, so nothing was compared"];methods=["deterministic original-triangle interior sampling","native bounded-boundary minimum-distance estimates","original-triangle BVH closest-point estimates"]
     faces=shape.Faces() if shape is not None and not shape.isNull() else []
     refs=target.get("cad_face_refs") or [f"{model_ref}/face/{i+1}" for i in range(len(faces))]
     if len(refs)!=len(faces):raise ValueError("CAD face reference count does not match exact target faces")
@@ -700,7 +700,7 @@ def compare(context,target,scope="all",quality="preview",*,deadline=None,interim
         "processed_triangle_count":len(sampled),"processed_triangle_ranges":triangle_ranges(sampled),
         "unprocessed_triangle_count":len(unprocessed),"unprocessed_triangle_ranges":triangle_ranges(unprocessed),
         "source_samples_reusable":True,
-        "sampling_fingerprint":canonical_digest([source.digest,ids.tolist(),budget]),
+        "sampling_fingerprint":canonical_digest([source.digest,ids.tolist(),budget,*([clipped] if clipped else [])]),
         "surface_interiors_sampled":True,"component_count":len(source.components),
         "component_guard_budget":max(1,budget//4),"guarantee":"sampled; no whole-cell acceptance claim"}
     m2c=_stats(source_rows,{"source_hash":context["source_hash"],**domains},{"geometry_hash":geometry_hash,"native_geometry_digest":native_digest,"boundary":"all exposed target faces"},units,source_coverage)

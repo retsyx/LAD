@@ -53,6 +53,29 @@ class IterativeComparisonTests(unittest.TestCase):
         self.assertTrue(reverse["geometry"]["cad_to_mesh"]["samples"])
         with self.assertRaises(ValueError):compare(context,item,scope={"cad_face_refs":["stale/face/1"]})
 
+    def test_a_scope_names_its_region_like_a_query_and_is_compared_only_there(self):
+        shape=cq.Solid.makeBox(2,3,4);context=context_for(shape);item=target(shape,context);faces=np.asarray(context['vertices'])[np.asarray(context['triangles'])]
+        top=[i for i,face in enumerate(faces) if (face[:,2]==4).all()];bounds={'min':[-1,-1,4],'max':[3,4,5],'mode':'inside'}
+        record={'id':'evidence-top','source_hash':context['source_hash'],'context_ref':context['id'],'selection':{'source_members':[{'triangle_id':i} for i in top]}}
+        samples=lambda scope:compare(context,item,scope=scope,resolve_evidence={'evidence-top':record}.get)['source_samples'];expected=samples({'triangle_ids':top})
+        self.assertEqual({row['triangle_id'] for row in expected},set(top))
+        for scope in ('evidence-top',{'evidence_ref':'evidence-top'},{'box':bounds},{'bounds':bounds},{'normal':{'direction':[0,0,1],'oriented':True}},{'box':{**bounds,'mode':'clip'}}):
+            with self.subTest(scope=scope):self.assertEqual(samples(scope),expected)
+        # A clipped part has all of the samples, by area.
+        clipped=[row for row in samples({'box':{'min':[0,0,1],'max':[.5,3,4],'mode':'clip'}}) if row['area_weight']]
+        positions=np.asarray([row['position'] for row in clipped]);self.assertLessEqual(positions[:,0].max(),.5);self.assertGreaterEqual(positions[:,2].min(),1)
+        self.assertAlmostEqual(sum(row['area_weight'] for row in clipped),.5*3+2*.5*3+3*3)
+        wall=[row for row,position in zip(clipped,positions) if position[0]==0];self.assertAlmostEqual(len(wall)/len(clipped),9/13.5,delta=.05)
+
+    def test_a_scope_that_names_nothing_or_is_not_understood_says_so(self):
+        shape=cq.Solid.makeBox(2,3,4);context=context_for(shape);item=target(shape,context)
+        empty=compare(context,item,scope={'box':{'min':[8,8,8],'max':[9,9,9]}})
+        self.assertFalse(empty['source_samples']);self.assertIn('nothing was compared',empty['limitations'][0])
+        self.assertFalse(compare(context,item,scope={'triangle_ids':[0]})['limitations'])
+        for scope,word in (({'region_ids':['a']},'region_ids'),({'faces':[1]},'faces'),({},'triangle_ids'),(None,'triangle_ids'),('evidence-gone','evidence-gone'),({'triangle_ids':[0],'cad_faces':['x']},'cad_faces')):
+            with self.subTest(scope=scope),self.assertRaisesRegex(ValueError,word):compare(context,item,scope=scope,resolve_evidence={}.get)
+        with self.assertRaisesRegex(ValueError,'cannot be looked up'):compare(context,item,scope='evidence-gone')
+
     def test_empty_cad_has_unavailable_distances_and_final_body_failure(self):
         context=context_for(cq.Solid.makeBox(2,3,4))
         preview=compare(context,{'shape':None,'id':'r0'})

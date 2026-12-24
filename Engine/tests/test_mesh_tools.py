@@ -24,6 +24,20 @@ def box_mesh():
             "triangles":[[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]}
 
 
+def dimpled_plate():
+    """A 100 x 60 x 10 plate, and on its top a spherical dimple of 695 triangles, 4 in radius and 1 deep at (62, 37)."""
+    sphere=8.5;angle=2*np.pi/139
+    def point(ring,k):
+        radius=4*ring/3;return [62+radius*np.cos(k*angle),37+radius*np.sin(k*angle),10+np.sqrt(sphere**2-16)-np.sqrt(sphere**2-radius**2)]
+    dimple=[]
+    for ring in range(3):
+        for k in range(139):
+            dimple.append([point(ring,k),point(ring+1,k),point(ring+1,k+1)])
+            if ring:dimple.append([point(ring,k),point(ring+1,k+1),point(ring,k+1)])
+    box=box_mesh();sides=np.asarray(box["vertices"],float)[box["triangles"]]*[50,20,2.5]
+    return np.concatenate((dimple,sides)),len(dimple)
+
+
 class WorkerCalls:
     """Stage each call like the app: a context travels with the binary
     reference geometry its open_reference call published."""
@@ -131,6 +145,53 @@ class IterativeMeshToolTests(unittest.TestCase):
                     _,refused,_=calls.call("inspect",contextAsset=opened["payload"]["context"],revisionAsset=opened["payload"]["revision"],queryAsset=query,evidenceAsset=[])
                     problem,=refused["diagnostics"];self.assertEqual((refused["status"],problem["code"]),("error","UNKNOWN_EVIDENCE"))
                     self.assertIn('This task has no evidence "evidence-missing"',problem["message"]);self.assertIn("lad_mesh_inspect",problem["message"])
+
+    def reconstruction(self,calls,faces,shape,directory):
+        """The assets of a query on a mesh and a CAD revision of it."""
+        _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},
+                              sourceAsset={"vertices":np.reshape(faces,(-1,3)).tolist(),"triangles":np.arange(3*len(faces)).reshape(-1,3).tolist()})
+        path=Path(directory)/"cad.brep";shape.exportBrep(str(path));brep=path.read_bytes()
+        revision={**opened["payload"]["revision"],"id":"r1","body_ids":["body-main"],"geometry_hash":hashlib.sha256(brep).hexdigest()}
+        return {"contextAsset":opened["payload"]["context"],"revisionAsset":revision,"brepAsset":brep}
+
+    def test_discrepancies_of_a_region_are_measured_there_however_it_is_named(self):
+        import cadquery as cq
+        faces,count=dimpled_plate();self.assertEqual(count,695)
+        turn=np.array([[2,-1,2],[2,2,-1],[-1,2,2]])/3;shift=np.array([310.5,-95.25,40])
+        location=cq.Location(cq.Plane(origin=tuple(shift),xDir=tuple(turn[:,0]),normal=tuple(turn[:,2])))
+        plate=cq.Workplane().box(100,60,10,centered=False).val();bounds={"min":[57.9,32.9,8.9],"max":[66.1,41.1,9.9999]}
+        for mesh,shape,turned in ((faces,plate,False),((faces@turn.T+shift).astype(np.float32).astype(float),plate.located(location),True)):
+            with tempfile.TemporaryDirectory() as directory:
+                calls=WorkerCalls(directory);assets=self.reconstruction(calls,mesh,shape,directory)
+                def ask(query,*evidence):return calls.call("inspect",**assets,queryAsset=query,evidenceAsset=list(evidence))[1]
+                dimple=ask({"kind":"select","triangle_ids":list(range(count))})["payload"]
+                regions=[{"selection":{"evidence_ref":dimple["id"]}},{"scope":dimple["id"]},{"evidence_ref":dimple["id"]},{"scope":{"triangle_ids":list(range(count))}}]
+                if not turned:regions+=[{"scope":{"bounds":bounds}},{"box":bounds},{"box":bounds,"normal":{"direction":[0,0,1],"angle":1}}]
+                for region in regions:
+                    with self.subTest(turned=turned,region=list(region)):
+                        found=ask({"kind":"discrepancies",**region},dimple)["payload"]
+                        # The preview takes 256 samples, and all of the dimple is more than 0.03 deep but its rim.
+                        self.assertEqual(len(found["source_selection"]["triangle_ids"]),256);self.assertLess(max(found["source_selection"]["triangle_ids"]),count)
+                        self.assertEqual(found["completeness"]["unprocessed_triangle_count"],count-256)
+                _,compared,_=calls.call("compare",options={"scope":{"evidence_ref":dimple["id"]}},**assets,evidenceAsset=[dimple]);samples=compared["payload"]["source_samples"]
+                self.assertGreaterEqual(len(samples),256)
+                for row in samples:
+                    # The nearest CAD is the top of the plate, so the distance is the depth.
+                    position=np.asarray(row["position"]);depth=10-(position-shift)@turn[:,2] if turned else 10-position[2]
+                    self.assertLess(row["triangle_id"],count);self.assertAlmostEqual(row["distance"],depth,places=4)
+
+    def test_discrepancies_of_a_clipped_region_leave_out_the_rest_of_its_triangles(self):
+        import cadquery as cq
+        # The CAD misses the top 2 mm where x > 5. The two triangles on top reach over both halves.
+        box=box_mesh();faces=np.asarray(box["vertices"],float)[box["triangles"]]*[5,10/3,2.5]
+        step=cq.Workplane().box(10,10,10,centered=False).cut(cq.Workplane().box(5,10,2,centered=False).translate((5,0,8))).val()
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory);assets=self.reconstruction(calls,faces,step,directory)
+            def ask(low,high):return calls.call("inspect",**assets,queryAsset={"kind":"discrepancies","box":{"min":[low,1,9.5],"max":[high,9,10.5],"mode":"clip"}})[1]
+            self.assertFalse(ask(1,4.9)["payload"]["selection"]["source_members"])
+            missing=ask(7.5,9)["payload"]
+            self.assertEqual(missing["source_selection"]["triangle_ids"],[2,3]);self.assertAlmostEqual(missing["measurements"]["area"],1.5*8)
+            nothing=ask(20,30);self.assertEqual((nothing["status"],nothing["diagnostics"][0]["code"]),("ok","EMPTY_SELECTION"))
 
     def test_reference_geometry_travels_once_as_binary_arrays(self):
         import struct

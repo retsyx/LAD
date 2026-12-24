@@ -536,7 +536,8 @@ def _cad_section(shape,plane):
     return {"source":"cad","plane":copy.deepcopy(plane),"curves":result,"points":[],"coplanar_regions":[],"closed_sketch_inferred":False}
 
 
-def inspect(context,revision,query,resolve_evidence=None):
+def inspect(context,revision,query,resolve_evidence=None,compare=None):
+    """Answer a query. `compare` measures a region against the CAD revision, for discrepancies."""
     provenance={"context_ref":context.get("id") if isinstance(context,dict) else None,"source_hash":context.get("source_hash") if isinstance(context,dict) else None,
                 "dependency_revisions":[],"parameters":copy.deepcopy(query),"algorithm_versions":{"inspect":VERSION},"numerical_policy":"binary64 measurements; no final acceptance claim","seed":0}
     try:
@@ -595,8 +596,13 @@ def inspect(context,revision,query,resolve_evidence=None):
                         else:sections.append(_cad_section(revision["_shape"],plane))
             elif kind=="discrepancies":
                 cad_used=True;comparison=revision.get("comparison")
+                empty=revision.get("_shape") is None
+                if selection and not empty and compare and query.get("freshness","refresh_or_partial")!="no_refresh":
+                    # Compare in the region only, or its samples are spread over the whole part.
+                    entire=len(selection)==len(analysis["triangles"]) and all(parts==[_FULL] for parts in selection.values())
+                    comparison=compare("all" if entire else {"source_members":[_member(tid,parts) for tid,parts in sorted(selection.items())]})
                 if not selection:pass  # Nothing to compare.
-                elif revision.get("_shape") is None:
+                elif empty:
                     diagnostics.append(diagnostic("CAD_UNAVAILABLE","Source remains unexplained; distance to an empty CAD boundary is unavailable"))
                 elif not comparison:
                     diagnostics.append(diagnostic("COMPARISON_UNAVAILABLE","No current comparison covers this selection; refresh it through compare"))

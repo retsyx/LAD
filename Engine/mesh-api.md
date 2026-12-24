@@ -73,7 +73,7 @@ A query covers the whole part, or the region it names at its top level or as
 `origin` and `direction`, or `point` with `radius`. Several select what they have
 in common. `combine` takes a list of regions: `union`, `intersection`,
 `difference` or `symmetric_difference`. CAD measurements and sections always
-cover the whole CAD.
+cover the whole CAD. The `scope` of `lad_mesh_compare` takes the same forms.
 
 Recognition is optional. It searches the selected source for bounded regional
 explanations rather than constructing or unioning a proposed solid. Each result

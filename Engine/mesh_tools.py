@@ -382,14 +382,13 @@ def _perform(spec,directory,output,threads,worker,results):
         if revision and (revision.get("context_ref")!=context["id"] or revision.get("source_hash")!=context["source_hash"]):
             raise ValueError("Revision belongs to another reference context")
         target=_target(revision,directory,spec) if revision else None
+        def evidence_finder():
+            """Finds the evidence records staged for a query or a comparison by their ID."""
+            return {item["id"]:item for item in read_json(directory,spec["evidenceAsset"])}.get if spec.get("evidenceAsset") else None
         if operation=="mesh_inspect":
-            evidence=read_json(directory,spec["evidenceAsset"]) if spec.get("evidenceAsset") else []
-            records={item.get("id",item.get("evidence_id")):item for item in evidence}
             query=read_json(directory,spec["queryAsset"],2_000_000)
-            if query.get("kind")=="discrepancies" and query.get("freshness","refresh_or_partial")!="no_refresh":
-                target["comparison"]=compare(context,target,scope=query.get("scope","all"),quality="preview")
-            inspected={**revision,"_shape":target["shape"],"comparison":target.get("comparison")}
-            result=inspect(context,inspected,query,resolve_evidence=lambda ref:records[ref])
+            result=inspect(context,{**revision,"_shape":target["shape"]},query,resolve_evidence=evidence_finder(),
+                           compare=lambda scope:compare(context,target,scope=scope,quality="preview"))
         elif operation=="mesh_fit":
             evidence=read_json(directory,spec["evidenceAsset"])
             for record in evidence:_dependencies(record,context,revision)
@@ -397,7 +396,7 @@ def _perform(spec,directory,output,threads,worker,results):
             result=fit(context,evidence,constraints=constraints,**options)
         elif operation=="mesh_compare":
             finished=lambda report:envelope(context,report,dependencies=[revision["id"]])
-            result=finished(compare(context,target,**options,deadline=results.stop,interim=lambda report:results.interim(finished(report))))
+            result=finished(compare(context,target,**options,resolve_evidence=evidence_finder(),deadline=results.stop,interim=lambda report:results.interim(finished(report))))
         elif operation=="mesh_try_edit":
             edit=read_json(directory,spec["editAsset"],2_000_000)
             if spec.get("programAsset"):edit["program"]=read_asset(directory,spec["programAsset"],worker.MAX_SCRIPT_BYTES).read_text()

@@ -2185,12 +2185,10 @@
           "type": "string"
         },
         "scope": {
+          "description": "\"all\", or a region named as in a lad_mesh_inspect query.",
           "oneOf": [
             {
-              "type": "string",
-              "enum": [
-                "all"
-              ]
+              "type": "string"
             },
             {
               "type": "object",
