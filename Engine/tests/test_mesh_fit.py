@@ -34,6 +34,22 @@ def arc(radius,z,count,first=0,degrees=360):
     return [[radius*math.cos(math.radians(first+degrees*i/count)),radius*math.sin(math.radians(first+degrees*i/count)),z] for i in range(count+(degrees<360))]
 
 
+def prism(outline,height,caps=True):
+    """A bar with a convex outline, or only its sides."""
+    points,triangles=grid([[[x,y,z] for x,y in outline] for z in (0,height)]);n=len(outline)
+    return points,triangles+[[k,k+i,k+i+1] for k in (0,n) for i in range(1,n-1)]*caps
+
+
+def globe(radius,count,first=-90,last=90):
+    """Bands of a sphere between two latitudes, as wide as their facets."""
+    steps=round((last-first)*count/360);latitudes=[math.radians(first+(last-first)*i/steps) for i in range(steps+1)]
+    return grid([arc(radius*math.cos(a)*(abs(a)<1.57),radius*math.sin(a),count) for a in latitudes])
+
+
+# Turn and scale of a part as designed, and of two STL files.
+POSES=((None,1),(1,.05),(2,40))
+
+
 def as_stl(mesh,seed=None,scale=1,offset=20):
     """Separate triangles in single precision, as an STL has them, turned and moved unless seed is None."""
     points=np.asarray(mesh[0],float)[np.asarray(mesh[1])]*scale
@@ -156,6 +172,78 @@ class FitTests(unittest.TestCase):
                 with self.subTest(half_angle=angle,part=name):
                     c=ctx(*as_stl(mesh,3));result=fit(c,[evidence(c)],families=["cone"]);self.assertTrue(result["payload"],result)
                     self.assertAlmostEqual(math.degrees(result["payload"][0]["members"][0]["geometry"]["half_angle"]),angle,places=2)
+
+    def families(self,mesh,seed,scale,**options):
+        c=ctx(*as_stl(mesh,seed,scale),max_deviation=.03*scale,**options);result=fit(c,[evidence(c)]);self.assertNotEqual(result["status"],"error",result)
+        return [candidate["family"] for candidate in result["payload"]],result
+
+    def test_a_flat_face_is_a_plane_first_and_no_curved_surface(self):
+        flat=lambda outline:[[x,y,0] for x,y in outline]
+        faces={"two triangles":(flat([[0,0],[20,0],[20,30],[0,30]]),[[0,1,2],[0,2,3]]),"narrow":(flat([[0,0],[100,0],[100,2],[0,2]]),[[0,1,2],[0,2,3]]),
+               "one triangle":(flat([[0,0],[20,0],[7,13]]),[[0,1,2]]),"divided":grid([flat([[x,y] for x in range(0,25,6)]) for y in range(0,25,6)],False),
+               "L":(flat([[0,0],[30,0],[30,6],[6,6],[6,25],[0,25]]),[[0,1,2],[0,2,3],[0,3,4],[0,4,5]]),"disc":(arc(8,0,40),[[0,i,i+1] for i in range(1,39)])}
+        for name,mesh in faces.items():
+            for source in ("unknown","scan"):
+                for seed,scale in (*POSES,*((seed,1) for seed in range(10,20))):
+                    with self.subTest(face=name,source=source,seed=seed,scale=scale):
+                        found,_=self.families(mesh,seed,scale,source_kind=source);self.assertEqual(found[0],"plane");self.assertFalse({"cylinder","cone","sphere"}&set(found),found)
+
+    def test_faces_between_corners_on_a_curved_surface_do_not_make_it_one(self):
+        square=[(0,0),(10,0),(10,10),(0,10)];polygon=lambda n:[point[:2] for point in arc(10,0,n)]
+        wall=lambda *outline:grid([[[x,y,z] for x,y in outline] for z in (0,20)],False)
+        block=[[x,y,z] for z,a in ((1,1),(0,0)) for x,y in ((a,a),(20-a,a),(20-a,10-a),(a,10-a))]
+        parts={"box":prism([(0,0),(20,0),(20,30),(0,30)],10),"cube":prism(square,10),"long bar":prism([(0,0),(2,0),(2,2),(0,2)],60),"square tube":prism(square,30,False),
+               "triangular bar":prism(polygon(3),20),"pentagonal sides":prism(polygon(5),20,False),"nut":prism(polygon(6),5),"octagonal bar":prism(polygon(8),20),"pin":prism(polygon(24),20),
+               "right angle":wall((10,0),(0,0),(0,10)),"slight bend":wall((-10,0),(0,0),(9.85,1.74)),"channel":wall((0,10),(0,0),(20,0),(20,10)),"groove":wall((-7,7),(0,0),(10,0),(17,7)),
+               "corner of a cube":([[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[0,10,10]],[[0,1,2],[0,2,3],[0,1,5],[0,5,4],[0,3,6],[0,6,4]]),
+               "chamfered face":(block,[[0,1,2],[0,2,3]]+[t for i in range(4) for t in ([4+i,4+(i+1)%4,(i+1)%4],[4+i,(i+1)%4,i])]),
+               "pyramid":([[0,0,10],[10,10,0],[-10,10,0],[-10,-10,0],[10,-10,0]],[[0,1,2],[0,2,3],[0,3,4],[0,4,1]])}
+        for name,mesh in parts.items():
+            for source,poses in (("unknown",POSES),("scan",POSES[1:2])):
+                for seed,scale in poses:
+                    with self.subTest(part=name,source=source,seed=seed,scale=scale):
+                        found,_=self.families(mesh,seed,scale,source_kind=source);self.assertFalse({"cylinder","cone","sphere"}&set(found),found)
+        c=ctx(*parts["box"]);result=fit(c,[evidence(c)],families=["cylinder","sphere"])
+        self.assertEqual(result["status"],"no_result");self.assertIn("CORNERS_ONLY",[d["code"] for d in result["diagnostics"]])
+
+    def test_the_true_surface_comes_first_however_coarse_its_mesh(self):
+        # The radius of a cone is measured halfway.
+        surfaces={"cylinder":lambda n:grid([arc(5,z,n) for z in (0,10)]),"thin cylinder":lambda n:grid([arc(5,z,n) for z in (0,.4)]),"cone":lambda n:grid([arc(6,0,n),arc(4,3,n)]),
+                  "chamfer cone":lambda n:grid([arc(5.2,0,n),arc(4.8,.4,n)]),"pointed cone":lambda n:grid([arc(5,0,n),arc(0,8,n)]),"sphere":lambda n:globe(5,n),
+                  "half cylinder":lambda n:grid([arc(5,z,n//2,0,180) for z in (0,10)],False),"quarter cone":lambda n:grid([arc(6,0,n//4,0,90),arc(4,3,n//4,0,90)],False),"dome sphere":lambda n:globe(5,n,30)}
+        for name,surface in surfaces.items():
+            family=name.split()[-1]
+            for count in (6,7,8,12,24,60) if name in ("cylinder","cone","sphere") else (6,16,60):
+                if count<12 and name.split()[0] in ("half","quarter","dome"):continue
+                for seed,scale in POSES:
+                    with self.subTest(surface=name,segments=count,seed=seed,scale=scale):
+                        found,result=self.families(surface(count),seed,scale);self.assertEqual(found[:1],[family],result["diagnostics"])
+                        member=result["payload"][0]["members"][0];geometry,doubts=member["geometry"],member["conditioning_report"]["ambiguous_parameters"]
+                        if family=="cone":self.assertAlmostEqual(abs(geometry["slope"]),{"cone":2/3,"chamfer":1,"pointed":5/8,"quarter":2/3}[name.split()[0]],places=3)
+                        else:self.assertAlmostEqual(geometry["radius"]/scale,5,places=3)
+                        # A few sides a turn may be straight ones by design.
+                        self.assertEqual("arcs_or_straight_sides" in doubts,count<9);self.assertEqual(["ARCS_OR_STRAIGHT_SIDES"]*(count<9),[d["code"] for d in result["diagnostics"]])
+                        self.assertEqual("facets_stray_beyond_tolerance" in doubts,count<30)
+
+    def test_the_order_of_alternatives_does_not_depend_on_the_pose(self):
+        surfaces={"band of a sphere":(globe(5,24,30,45),["cone","sphere"]),"slight draft":(grid([arc(5,0,48),arc(4.9,10,48)]),["cone"]),"bore":(grid([arc(5,z,32) for z in (0,3,10)]),["cylinder"])}
+        for name,(mesh,families) in surfaces.items():
+            for seed in range(12):
+                with self.subTest(surface=name,seed=seed):self.assertEqual(self.families(mesh,seed,(1,.05,40)[seed%3])[0],families)
+
+    def test_omitted_alternatives_are_counted(self):
+        c=ctx(*globe(5,24,30,45),fit_policy={"max_candidates":1});result=fit(c,[evidence(c)])
+        self.assertEqual((result["status"],[candidate["family"] for candidate in result["payload"]]),("ok",["cone"]))
+        note,=result["diagnostics"];self.assertEqual((note["code"],note["omitted_count"]),("ALTERNATIVES_OMITTED",1));self.assertIn("sphere",note["message"])
+
+    def test_a_partial_fit_names_the_faces_that_stray_between_their_corners(self):
+        # A shaft with a flat, whose last two triangles have all their corners on the round.
+        c=ctx(*as_stl(prism([point[:2] for point in arc(8,0,48,45,270)],20,False)))
+        self.assertEqual(fit(c,[evidence(c)],families=["cylinder"])["status"],"no_result")
+        c["fit_policy"]={"allow_partial":True};result=fit(c,[evidence(c)]);candidate=result["payload"][0]
+        self.assertEqual((result["status"],candidate["family"]),("partial","cylinder"));self.assertAlmostEqual(candidate["members"][0]["geometry"]["radius"],8,places=6)
+        self.assertEqual({item["triangle_id"] for item in candidate["unresolved_evidence"]},{96,97})
+        self.assertAlmostEqual(max(item["distance"] for item in candidate["unresolved_evidence"]),8-8*math.cos(math.radians(45)),places=6)
 
     def test_a_failure_of_one_family_is_reported_and_leaves_the_others(self):
         import mesh_fit

@@ -131,6 +131,16 @@ more than one member is present. Geometry, finite observed support, inferred
 extension, independent residuals, constraints and conditioning are separate.
 Observed extents end where the selection ends; `angular_interval` turns from
 `angular_zero_direction` about the axis.
+
+Alternatives come best first; of those that fit about equally well, the simplest
+is first. `ALTERNATIVES_OMITTED` counts those beyond `max_candidates`. The corners
+of designed flat faces often lie on a cylinder, cone or sphere, as those of any box
+do. Such a surface is returned only if the faces between them can be its facets;
+otherwise `CORNERS_ONLY` says so. `ambiguous_parameters` contains
+`facets_stray_beyond_tolerance` where the facets of a coarse mesh leave the surface
+by more than the tolerance, and `arcs_or_straight_sides` where fewer than nine to a
+turn could as well be straight sides.
+
 Fitting a cylinder does not establish whether it is a boss, bore or hollow wall.
 That material decision belongs to the edit. Mesh-only fits survive unrelated
 CAD edits; CAD-dependent evidence and datums retain their exact dependencies.

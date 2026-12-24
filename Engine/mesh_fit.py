@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import itertools
-import json
 import math
 
 import numpy as np
@@ -17,10 +16,16 @@ from mesh_inspect import EvidenceError,_analysis,_selection,_frame,diagnostic
 from mesh_reference import canonical_digest
 
 VERSION="iterative-fit-1"
-SUPPORTED={"plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution"}
+# The supported families, the simplest explanation of a surface first.
+FAMILIES=("plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution")
+SUPPORTED=set(FAMILIES)
 RECOGNIZED={"torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"}
 # The slope of a cone .06 degrees from a plane, the flattest one tried.
 FLATTEST_CONE=1000.
+# A round surface takes at least six facets a turn, which are up to this far across on a sphere.
+WIDEST_STEP,WIDEST_FACET=math.radians(61),math.radians(88)
+# Fewer than nine sides a turn can as well be designed ones.
+AMBIGUOUS_STEP,AMBIGUOUS_FACET=math.radians(41),math.radians(63)
 
 
 def _unit(vector):
@@ -183,18 +188,18 @@ def _azimuths(geometry,points,resolution):
 
 
 def _angular_interval(azimuths):
-    """The least interval containing the arc of every face, given its corners' azimuths.
+    """The least interval containing the arc of every face, given its corners' azimuths, and how much of it they cover.
 
     The corners alone would leave a gap of one face in a full circle.
     """
     turn=2*math.pi;azimuths=azimuths[np.isfinite(azimuths).any(axis=1)]
-    if not len(azimuths):return 0.,0.
+    if not len(azimuths):return 0.,0.,0.
     middle=np.arctan2(np.nansum(np.sin(azimuths),axis=1),np.nansum(np.cos(azimuths),axis=1))
     offsets=(azimuths-middle[:,None]+math.pi)%turn-math.pi;low,high=np.nanmin(offsets,axis=1),np.nanmax(offsets,axis=1)
     first=(middle+low+math.pi)%turn-math.pi;order=np.argsort(first,kind="stable")
     first,last=first[order],(first+high-low)[order]
-    reached=np.maximum.accumulate(np.r_[last.max()-turn,last[:-1]]);cut=int(np.argmax(first-reached));gap=float(first[cut]-reached[cut])
-    return (0.,turn) if gap<1e-7 else (float(first[cut]),float(first[cut])+turn-gap)
+    gaps=np.maximum(first-np.maximum.accumulate(np.r_[last.max()-turn,last[:-1]]),0);cut=int(np.argmax(gaps));gap=float(gaps[cut])
+    return (0.,turn,turn) if gap<1e-7 else (float(first[cut]),float(first[cut])+turn-gap,turn-float(gaps.sum()))
 
 
 def _extent(geometry,data):
@@ -207,7 +212,7 @@ def _extent(geometry,data):
             # An observed tip is the apex. Rounding puts it on either side, and past it there is no cone.
             apex=-geometry["radius"]/geometry["slope"]
             low,high=(apex if geometry["radius"]+geometry["slope"]*z<=data["resolution"] else z for z in (low,high))
-        start,end=_angular_interval(_azimuths(geometry,data["faces"],data["resolution"]))
+        start,end,_=_angular_interval(_azimuths(geometry,data["faces"],data["resolution"]))
         result.update(axial_interval=[low,high],angular_interval=[start,end],angular_zero_direction=_frame(axis)[0].tolist(),angular_span=end-start,
                       terminal_faces_observed=False,unsupported_angular_gap=2*math.pi-(end-start),seam_convention="largest unsupported gap; no convex filling of footprint")
     elif kind=="line":
@@ -228,25 +233,177 @@ def _stats(geometry,data):
             "residual_samples":[{**p,"distance":float(r)} for p,r in zip(data["provenance"],residual)]}
 
 
-def _fit_primitive(family,data,center,scale,tolerance,policy):
-    best=failure=None
+def _flat_faces(analysis,triangle_ids,resolution):
+    """A number for each selected triangle, which neighbors in one plane share."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    triangles,place=np.unique(triangle_ids,return_inverse=True)
+    corners=analysis["welded_triangles"][triangles];points=analysis["welded_vertices"]
+    edges=np.sort(corners[:,[[0,1],[1,2],[2,0]]].reshape(-1,2),axis=1);opposite=corners[:,[2,0,1]].ravel()
+    order=np.lexsort(edges.T);shared=np.flatnonzero((edges[order[1:]]==edges[order[:-1]]).all(axis=1))
+    first,second=order[shared],order[shared+1]
+    a,b,c,d=(points[i] for i in (edges[first,0],edges[first,1],opposite[first],opposite[second]))
+    # The four corners of two neighbors in one plane are a solid without thickness.
+    area=lambda p,q,r:np.linalg.norm(np.cross(q-p,r-p),axis=1)
+    volume=np.abs(np.einsum("ij,ij->i",np.cross(b-a,c-a),d-a))
+    level=volume<=resolution*np.max([area(a,b,c),area(a,b,d),area(a,c,d),area(b,c,d)],axis=0)
+    count,number=connected_components(coo_matrix((np.ones(level.sum()),(first[level]//3,second[level]//3)),shape=(len(triangles),)*2),directed=False)
+    # Many small steps can add up to a bend. Its triangles stand for themselves.
+    owner=np.repeat(number,3);q=analysis["faces"][triangles].reshape(-1,3)
+    q=q-(np.column_stack([np.bincount(owner,axis,count) for axis in q.T])/np.bincount(owner,minlength=count)[:,None])[owner]
+    spread=np.stack([np.bincount(owner,q[:,i]*q[:,j],count) for i in range(3) for j in range(3)],axis=1).reshape(-1,3,3)
+    height=np.zeros(count);np.maximum.at(height,owner,np.abs(np.einsum("ij,ij->i",q,np.linalg.eigh(spread)[1][owner,:,0])))
+    bent=np.flatnonzero(height[number]>2*resolution);number[bent]=count+bent
+    return np.unique(number,return_inverse=True)[1][place]
+
+
+def _measure_faces(analysis,data):
+    faces=data["faces"];cross=np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0]);length=np.linalg.norm(cross,axis=1)
+    data["face_normals"]=cross/np.maximum(length,1e-300)[:,None]
+    if data["triangle_ids"]:data["face_area"],data["flat"]=np.maximum(length/2,1e-20),_flat_faces(analysis,data["verification_triangle_ids"][::3],data["resolution"])
+    else:data["face_area"],data["flat"]=np.maximum(np.linalg.norm(faces[:,1]-faces[:,0],axis=1),1e-20),np.arange(len(faces))
+    data["flat_area"]=np.bincount(data["flat"],data["face_area"])
+
+
+def _surface_normals(geometry,points):
+    if geometry["kind"]=="sphere":direction=points-geometry["center"]
+    else:
+        axis=_unit(geometry["axis"]);q=points-geometry["origin"];radial=q-(q@axis)[:,None]*axis
+        direction=radial/np.maximum(np.linalg.norm(radial,axis=1),1e-300)[:,None]-geometry.get("slope",0)*axis
+    return direction/np.maximum(np.linalg.norm(direction,axis=1),1e-300)[:,None]
+
+
+def _median(values,weights):
+    order=np.argsort(values);total=np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(total,total[-1]/2)])
+
+
+def _turns(geometry,data):
+    """How far each flat face turns about an axis."""
+    azimuths=_azimuths(geometry,data["faces"],data["resolution"]);flat=data["flat"];count=len(data["flat_area"])
+    middle=np.arctan2(np.bincount(flat,np.nansum(np.sin(azimuths),axis=1),count),np.bincount(flat,np.nansum(np.cos(azimuths),axis=1),count))
+    offset=np.nan_to_num((azimuths-middle[flat][:,None]+math.pi)%(2*math.pi)-math.pi);low,high=np.zeros(count),np.zeros(count)
+    np.minimum.at(low,flat,offset.min(axis=1));np.maximum.at(high,flat,offset.max(axis=1))
+    return np.where(high-low>math.pi,2*math.pi,high-low),azimuths
+
+
+def _steps(azimuths,least):
+    """The angles between successive corners all around, leaving out those between copies of one corner."""
+    around=np.sort(azimuths[np.isfinite(azimuths)]);steps=np.sort(np.diff(np.r_[around,around[0]+2*math.pi]));return steps[steps>least]
+
+
+def _two_circles(points,resolution):
+    """Whether two planes hold all these points of a sphere: "crossing", or the common axis of parallel ones.
+
+    Two circles with a common axis always lie on a sphere, and so do two that share two points.
+    """
+    points=points[np.linspace(0,len(points)-1,min(len(points),3000),dtype=int)];chosen=[0];apart=np.linalg.norm(points-points[0],axis=1)
+    for _ in range(4):chosen.append(int(np.argmax(apart)));apart=np.minimum(apart,np.linalg.norm(points-points[chosen[-1]],axis=1))
+    result=None
+    # Three of any five points share a plane.
+    for a,b,c in itertools.combinations(points[chosen],3):
+        normal=np.cross(b-a,c-a);length=np.linalg.norm(normal)
+        if length<=1e-12*apart.max()**2:continue
+        height=(points-a)@(normal/length);off=np.abs(height)>4*resolution;rest=points[off]
+        if not len(rest) or np.ptp(height[off])<=8*resolution:return normal/length
+        q=rest-rest.mean(axis=0)
+        if np.abs(q@np.linalg.eigh(q.T@q)[1][:,0]).max()<=4*resolution:result="crossing"
+    return result
+
+
+def _support(geometry,data,tolerance):
+    """Which selected faces lie on a fitted shape, their distances from it, and the doubts they leave.
+
+    Corners prove little: those of any box lie on a sphere, those of two faces that meet on a cylinder.
+    Between its corners a face may be further off than the tolerance only as a facet of a round surface is:
+    it looks the way the surface does, and is about as wide as the others. The doubts are None if the faces
+    that do lie on the shape don't show that it is round.
+    """
+    kind=geometry["kind"];faces,flat,area,resolution=(data[key] for key in ("faces","flat","flat_area","resolution"));count=len(area)
+    inside=np.concatenate((faces.mean(axis=1)[:,None],(faces+np.roll(faces,-1,axis=1))/2),axis=1)
+    distance=np.abs(_residual(geometry,inside.reshape(-1,3))).reshape(-1,4).max(axis=1)
+    if kind in ("plane","line"):return distance<=tolerance,distance,[]
+    if kind=="circle":
+        steps=_steps(_azimuths({"origin":geometry["center"],"axis":geometry["normal"]},faces,resolution),4*resolution/geometry["radius"])
+        if len(steps)>3 and steps[-1]>2.2*np.median(steps[:-1]):steps=steps[:-1]
+        even=len(steps)>2 and steps[-1]<=min(WIDEST_STEP,2.2*np.median(steps))
+        return np.ones(len(faces),bool),distance,(["arcs_or_straight_sides"]*bool(np.median(steps)>AMBIGUOUS_STEP) if even else None)
+    stray=np.zeros(count);np.maximum.at(stray,flat,distance);near=stray<=tolerance
+    middle=np.column_stack([np.bincount(flat,data["face_area"]*axis,count) for axis in faces.mean(axis=1).T])/area[:,None]
+    facing=np.bincount(flat,data["face_area"]*np.abs(np.einsum("ij,ij->i",data["face_normals"],_surface_normals(geometry,middle)[flat])),count)/area
+    if kind=="sphere":
+        direction=_surface_normals(geometry,faces.reshape(-1,3));owner=np.repeat(flat,3)
+        middle=np.column_stack([np.bincount(owner,axis,count) for axis in direction.T]);middle/=np.maximum(np.linalg.norm(middle,axis=1),1e-300)[:,None]
+        turn=np.zeros(count);np.maximum.at(turn,owner,4*np.arcsin(np.minimum(np.linalg.norm(direction-middle[owner],axis=1)/2,1)))
+    else:turn,azimuths=_turns(geometry,data)
+    # Meshers leave slivers that look any way.
+    away=~near&(facing<math.sqrt(.5));away&=bool(data["triangle_ids"]) and area[away].sum()>.02*area.sum()
+    good=near|(turn<=(WIDEST_FACET if kind=="sphere" else WIDEST_STEP))&~away
+    if not good.any():return good[flat],distance,None
+    # One surface's facets turn evenly or stray evenly, whichever its mesher kept.
+    good&=near|(turn<=2.2*_median(turn[good],area[good]))|(stray<=5*_median(stray[good],area[good]))
+    step=_median(turn[good],area[good]);on=good[flat];coarse=not near[good].all();doubts=[]
+    corners=faces[on].reshape(-1,3)
+    if len(corners)<6000:corners=corners[np.unique(np.round(corners/resolution),axis=0,return_index=True)[1]]
+    if kind=="sphere":
+        # The corner where three designed faces meet can be as regular as a few facets.
+        circles=_two_circles(corners,resolution) if len(corners)>5 and not (coarse and good.sum()<6) else "crossing"
+        if isinstance(circles,str):return on,distance,None
+        if circles is not None:
+            # One band is as good a cone. It is the sphere's only if it is no wider than its facets.
+            around,azimuths=_turns({"origin":geometry["center"],"axis":circles},data);around=around[good];pace=_median(around,area[good])
+            width=np.ptp(np.arcsin(np.clip((corners-geometry["center"])@circles/geometry["radius"],-1,1)))
+            if _angular_interval(azimuths[on])[2]<2.9*pace or coarse and (width>2.2*pace or around.max()>min(WIDEST_STEP,2.2*pace)):return on,distance,None
+            doubts.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
+    else:
+        if _angular_interval(azimuths[on])[2]<2.9*step or len(corners)<(7 if kind=="cone" else 6):return on,distance,None
+        # Sides this wide are a designed shape's unless they go all around.
+        if coarse and step>AMBIGUOUS_STEP and _angular_interval(azimuths[on])[2]<2*math.pi-1e-3:return on,distance,None
+        # Chamfering a regular polygon leaves its corners on one circle, but wide and narrow sides alternate.
+        narrow=_steps(azimuths[on],.05*step)<.8*step
+        if coarse and step>math.radians(30) and min(narrow.sum(),(~narrow).sum())>2 and narrow.mean()>1/3:return on,distance,None
+    if coarse:doubts.extend(["facets_stray_beyond_tolerance"]+["arcs_or_straight_sides"]*(step>(AMBIGUOUS_FACET if kind=="sphere" else AMBIGUOUS_STEP)))
+    return on,distance,doubts
+
+
+def _doubts(geometry,extent,solver,support):
+    result=list(support[2])
+    if solver.get("condition_ratio",1)<1e-5:result.append("poor_parameter_identifiability")
+    if geometry["kind"]=="cylinder" and extent["angular_span"]<math.pi/3:result.append("radius_and_axis_weakly_determined_on_short_arc")
+    if geometry["kind"]=="sphere":
+        span=extent["direction_span_singular_values"]
+        if span[-1]<max(span[0],1e-30)*.05:result.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
+    return list(dict.fromkeys(result))
+
+
+def _fit_primitive(family,data,center,scale,tolerance,partial):
+    """The best fit of a family as (geometry, solver, report, support), acceptable if _explains agrees."""
+    # Any two flat faces that meet have a common cylinder, cone and sphere.
+    if family in ("cylinder","cone","sphere") and len(data["flat_area"])<3:return None
+    found=[];failure=None
     for geometry in _primitive_starts(family,data,center,scale):
         try:geometry,solver=_optimize_primitive(geometry,data,scale)
         except (ValueError,np.linalg.LinAlgError) as error:failure=error;continue
-        report=_stats(geometry,data);score=report["area_weighted_rms"]
-        if best is None or score<best[0]:best=(score,geometry,solver,report)
-    if best is None:
-        if failure:raise failure
-        return None
-    score,geometry,solver,report=best
-    if report["source_vertex_or_fit_sample_maximum"]>tolerance and not policy.get("allow_partial",False):return None
-    ambiguity=[];extent=_extent(geometry,data)
-    if solver.get("condition_ratio",1)<1e-5:ambiguity.append("poor_parameter_identifiability")
-    if family=="cylinder" and extent.get("angular_span",0)<math.pi/3:ambiguity.append("radius_and_axis_weakly_determined_on_short_arc")
-    if family=="sphere":
-        span=extent.get("direction_span_singular_values",[0,0,0])
-        if len(span)<3 or span[-1]<max(span[0],1e-30)*.05:ambiguity.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
-    return geometry,extent,report,solver,ambiguity
+        report=_stats(geometry,data)
+        if partial or report["source_vertex_or_fit_sample_maximum"]<=tolerance:found.append((geometry,solver,report))
+    if not found and failure:raise failure
+    # Rounding decides which of the surfaces through the same corners passes closest. The faces between them tell more.
+    level=1.5*max(min((item[2]["area_weighted_rms"] for item in found),default=0),data["resolution"]);missed=None
+    found.sort(key=lambda item:max(item[2]["area_weighted_rms"]-level,0) or -1/(1+(item[2]["triangle_interior_sampled_maximum"] or 0)))
+    for item in found:
+        item=(*item,_support(item[0],data,tolerance))
+        if _explains(item[3],partial):return item
+        missed=missed or item
+    return missed
+
+
+def _corners_only(missed,identity):
+    names=" or ".join(family for family,_ in missed);away=max(float(support[1].max()) for _,support in missed)
+    return diagnostic("CORNERS_ONLY",f"No {names} explains this selection: only the corners of its faces lie on one, by chance. Between them the faces are up to {away:.3g} mm off, or are too few to show a round surface. Select the faces of one surface and fit them again.",evidence_refs=[identity])
+
+
+def _explains(support,partial):
+    return support[2] is not None and (partial or bool(support[0].all()))
 
 
 def _profile_from_sections(evidence,tolerance):
@@ -606,6 +763,19 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
     return {"status":"partial" if diagnostics or any(c["unresolved_evidence"] for c in candidates) else "ok","payload":candidates[:limit],"diagnostics":diagnostics,"provenance":provenance}
 
 
+def _misfit(member):
+    report=member["fit_report"];return report.get("area_weighted_rms",report.get("sampled_maximum",0))
+
+
+def _ranked(items,misfit,complexity,resolution,unresolved=lambda item:0):
+    """The best explanation first, and the simplest of those that explain about as much about equally well."""
+    items=sorted(items,key=complexity);result=[]
+    while items:
+        most=1.1*min(map(unresolved,items));level=1.5*max(min(misfit(item) for item in items if unresolved(item)<=most),resolution)
+        result.append(items.pop(next(i for i,item in enumerate(items) if unresolved(item)<=most and misfit(item)<=level)))
+    return result
+
+
 def fit(context,evidence_records,families="auto",constraints=()):
     provenance={"context_ref":context.get("id") if isinstance(context,dict) else None,"source_hash":context.get("source_hash") if isinstance(context,dict) else None,
                 "dependency_revisions":[],"parameters":{"families":families,"constraints":constraints},"algorithm_versions":{"fit":VERSION},"seed":context.get("seed",0) if isinstance(context,dict) else 0}
@@ -622,7 +792,7 @@ def fit(context,evidence_records,families="auto",constraints=()):
         diagnostics=[diagnostic("UNSUPPORTED_FAMILY",f"No implemented fitter for {name}") for name in requested-(SUPPORTED|RECOGNIZED)]
         requested &= SUPPORTED|RECOGNIZED
         if not isinstance(constraints,(list,tuple)) or len(constraints)>128:raise EvidenceError("INVALID_CONSTRAINT","Constraints must be a bounded list")
-        dependencies=[];options=[];all_data=[]
+        dependencies=[];options=[];all_data=[];supports={};partial=policy.get("allow_partial",False)
         tolerance=float(policy.get("distance_tolerance",max(float(context.get("max_deviation",0)),analysis["scale"]*1e-6)))
         if not math.isfinite(tolerance) or tolerance<=0:raise EvidenceError("INVALID_POLICY","Local fitting tolerance must be finite positive")
         if all("recognition_records" in record for record in records):
@@ -640,14 +810,15 @@ def fit(context,evidence_records,families="auto",constraints=()):
             dependencies.append(record.get("dependencies",{}));data=_samples(context,record,maximum);all_data.append(data)
             # Distances below this say nothing: they are far within the tolerance, or the rounding of a 32-bit STL.
             data["resolution"]=max(tolerance/100,float(np.abs(data["verification_points"]).max())*2**-21)
+            _measure_faces(analysis,data)
             center=np.average(data["points"],axis=0,weights=data["weights"]);scale=max(float(np.linalg.norm(np.ptp(data["points"],axis=0))),analysis["scale"]*1e-6)
-            fits=[]
+            fits=[];missed=[]
             def attempt(nothing,function,family,*arguments):
                 """One family's fit. The others can still explain the evidence if its arithmetic fails."""
                 try:return function(family,*arguments)
                 except (ValueError,np.linalg.LinAlgError) as error:
                     diagnostics.append(diagnostic("NUMERICAL_FAILURE",f"The {family} fit failed, so it was not ruled out: {error}",evidence_refs=[identity]));return nothing
-            family_order=[name for name in ("plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution") if name in requested]
+            family_order=[name for name in FAMILIES if name in requested]
             for family in family_order:
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
@@ -659,16 +830,27 @@ def fit(context,evidence_records,families="auto",constraints=()):
                                      "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":["unobserved_extents"]}})
                     elif family=="revolution":diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
-                fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,policy)
+                fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,partial)
                 if fitted is None:continue
-                geometry,extent,report,solver,ambiguity=fitted
+                geometry,solver,report,support=fitted
+                if not _explains(support,partial):missed.append((family,support));continue
+                extent=_extent(geometry,data)
                 fits.append({"id":"member-"+canonical_digest([identity,family])[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
                              "observed_extent":extent,"inferred_extent":{"support_surface":"unbounded_continuation","terminal_faces":"unresolved","material_role":"unknown"},
-                             "fit_report":report,"conditioning_report":{"solver":solver,"ambiguous_parameters":ambiguity}})
+                             "fit_report":report,"conditioning_report":{"solver":solver,"ambiguous_parameters":_doubts(geometry,extent,solver,support)}})
+                supports[fits[-1]["id"]]=support
+            cone=next((member for member in fits if member["family"]=="cone"),None)
+            if cone and any(member["family"]=="cylinder" for member in fits):
+                low,high=cone["observed_extent"]["axial_interval"]
+                # Rounding gives a cylinder a slope too. Such a cone is no other explanation.
+                if abs(cone["geometry"]["slope"])*(high-low)<=data["resolution"]:fits.remove(cone)
+            if missed and (not fits or families!="auto"):diagnostics.append(_corners_only(missed,identity))
             if not fits:
                 return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("NO_ACCEPTABLE_FIT","No attempted permitted family meets the selected evidence's local fitting policy",evidence_refs=[identity])],"provenance":provenance}
-            fits.sort(key=lambda member:(member["fit_report"].get("area_weighted_rms",member["fit_report"].get("sampled_maximum",0)),len(json.dumps(member["geometry"]))))
-            options.append(fits[:min(4,len(fits))])
+            options.append(_ranked(fits,_misfit,lambda member:FAMILIES.index(member["family"]),data["resolution"]))
+            best=options[-1][0]
+            if best["family"] in ("cylinder","cone","sphere") and "arcs_or_straight_sides" in best["conditioning_report"]["ambiguous_parameters"]:
+                diagnostics.append(diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The selection's flat sides are up to {float(supports[best['id']][1].max()):.3g} mm from the returned {best['family']}, with few of them to a turn. A coarsely meshed round shape and one with straight sides look the same. Use the {best['family']} only where the design is known to be round.",evidence_refs=[identity]))
         candidates=[]
         combination_count=math.prod(len(choices) for choices in options)
         if combination_count>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED",f"Joint search evaluates 64 of {combination_count} family combinations; unattempted alternatives remain unknown"))
@@ -682,17 +864,19 @@ def fit(context,evidence_records,families="auto",constraints=()):
             if compiled:members=_joint_refine(members,data_byid,compiled,analysis["scale"])
             hard,soft=_constraint_reports(members,compiled,analysis["scale"])
             if any(not record["satisfied"] for record in hard):continue
-            acceptable=True
+            acceptable=True;unresolved=[]
             for member,data in zip(members,all_data):
                 if member["family"] in {"profile","extrusion","revolution"}:continue
-                member["fit_report"]=_stats(member["geometry"],data);member["observed_extent"]=_extent(member["geometry"],data)
-                if member["fit_report"]["source_vertex_or_fit_sample_maximum"]>tolerance and not policy.get("allow_partial",False):acceptable=False
+                geometry,support=member["geometry"],supports[member["id"]]
+                if compiled:
+                    support=_support(geometry,data,tolerance);member["fit_report"]=_stats(geometry,data);member["observed_extent"]=_extent(geometry,data)
+                    if not _explains(support,partial) or member["fit_report"]["source_vertex_or_fit_sample_maximum"]>tolerance and not partial:acceptable=False;break
+                    member["conditioning_report"]["ambiguous_parameters"]=_doubts(geometry,member["observed_extent"],member["conditioning_report"]["solver"],support)
+                if partial:
+                    values=np.abs(_residual(geometry,data["verification_points"]));tids=data["verification_triangle_ids"]
+                    unresolved.extend({"triangle_id":tid,"distance":float(values[i]),"category":"original_vertex_check"} for i,tid in enumerate(tids) if values[i]>tolerance)
+                    unresolved.extend({"triangle_id":tids[3*i],"distance":float(support[1][i]),"category":"between_corners_check"} for i in np.flatnonzero(~support[0]) if tids)
             if not acceptable:continue
-            unresolved=[]
-            for member,data in zip(members,all_data):
-                if member["family"] not in {"profile","extrusion","revolution"}:
-                    values=np.abs(_residual(member["geometry"],data["verification_points"]))
-                    unresolved.extend({"triangle_id":tid,"distance":float(values[i]),"category":"original_vertex_check"} for i,tid in enumerate(data["verification_triangle_ids"]) if values[i]>tolerance)
             candidate={"context_revision":context["id"],"context_ref":context["id"],"source_hash":context["source_hash"],"source_revision":context["id"],
                        "based_on_revision":next((record.get("cad_revision") for record in records if record.get("cad_revision")),None),"evidence_ids":[record.get("id",record.get("evidence_id")) for record in records],
                        "family":members[0]["family"] if len(members)==1 else "joint","members":members,"parameter_values":{m["id"]:m["geometry"] for m in members},
@@ -704,8 +888,11 @@ def fit(context,evidence_records,families="auto",constraints=()):
                        "dependencies":{"source_hash":context["source_hash"],"evidence_dependencies":dependencies},"units":context.get("units","mm"),"provenance":provenance}
             candidate["dependency_fingerprint"]=canonical_digest(candidate["dependencies"]);candidate["id"]="fit-"+canonical_digest(candidate)[:24];candidates.append(candidate)
         if not candidates:return {"status":"no_result","payload":[],"diagnostics":diagnostics+[diagnostic("CONSTRAINT_CONFLICT" if constraints else "NO_ACCEPTABLE_FIT","No joint alternative satisfies hard constraints and local evidence obligations")],"provenance":provenance}
-        candidates.sort(key=lambda candidate:(len(candidate["unresolved_evidence"]),sum(m["fit_report"].get("area_weighted_rms",m["fit_report"].get("sampled_maximum",0)) for m in candidate["members"]),candidate["id"]))
-        return {"status":"partial" if diagnostics or any(c["unresolved_evidence"] for c in candidates) else "ok","payload":candidates[:limit],"diagnostics":diagnostics,"provenance":provenance}
+        ranked=_ranked(candidates,lambda candidate:max(map(_misfit,candidate["members"])),lambda candidate:sum(FAMILIES.index(member["family"]) for member in candidate["members"]),
+                       max(data["resolution"] for data in all_data),lambda candidate:len(candidate["unresolved_evidence"]))
+        status="partial" if diagnostics or ranked[0]["unresolved_evidence"] else "ok"
+        if len(ranked)>limit:diagnostics.append(diagnostic("ALTERNATIVES_OMITTED",f"{len(ranked)-limit} further alternatives fit too, but are less simple or less close: {', '.join(' + '.join(member['family'] for member in candidate['members']) for candidate in ranked[limit:limit+8])}. Name their families to get them.",severity="info",omitted_count=len(ranked)-limit))
+        return {"status":status,"payload":ranked[:limit],"diagnostics":diagnostics,"provenance":provenance}
     except (EvidenceError,ValueError,TypeError,KeyError,IndexError,np.linalg.LinAlgError) as error:
         conflict=getattr(error,"code",None)=="CONSTRAINT_CONFLICT"
         return {"status":"no_result" if conflict else "error","payload":[] if conflict else None,"diagnostics":[diagnostic(getattr(error,"code","NUMERICAL_FAILURE"),str(error),severity="warning" if conflict else "error")],"provenance":provenance}
