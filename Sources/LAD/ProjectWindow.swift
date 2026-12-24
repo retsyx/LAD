@@ -79,6 +79,8 @@ final class ProjectWindowCoordinator: ObservableObject {
     private var entries: [UUID: Entry] = [:]
     private var windows: [UUID: WindowReference] = [:]
     private var pendingURLs: [URL: PendingRequest] = [:]
+    private var hasLaunched = false
+    private var startsAfterLaunch: [@MainActor () -> Void] = []
     private var initialExternalURLs: [UUID: URL] = [:]
     private var receivedExternalProject = false
     private var unusedInitialWindows: Set<UUID> = []
@@ -198,6 +200,19 @@ final class ProjectWindowCoordinator: ObservableObject {
         guard open != recordedOpenWindows else { return }
         recordedOpenWindows = open
         defaults.set(open, forKey: Self.openWindowsDefaultsKey)
+    }
+
+    /// Starts a window's design, once LAD has launched: only then does a
+    /// restored window know what it showed.
+    func whenLaunched(_ start: @escaping @MainActor () -> Void) {
+        if hasLaunched { start() } else { startsAfterLaunch.append(start) }
+    }
+
+    func finishLaunching() {
+        hasLaunched = true
+        let starts = startsAfterLaunch
+        startsAfterLaunch = []
+        for start in starts { start() }
     }
 
     /// Claim a document before starting its initial read. Restored windows can

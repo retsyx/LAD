@@ -4,6 +4,33 @@ import XCTest
 @testable import LAD
 
 final class ProjectWindowRestorationTests: XCTestCase {
+    /// macOS gives a restored window its design only while LAD finishes launching.
+    @MainActor
+    func testEveryRestoredWindowShowsItsOwnDesignAgain() async {
+        let defaults = TestPreferences().defaults
+        defaults.set(true, forKey: ProjectWindowCoordinator.openWindowsDefaultsKey)
+        let coordinator = ProjectWindowCoordinator(defaults: defaults, closeSession: { _ in })
+        let designs = ["First", "Second"].map { URL(fileURLWithPath: "/tmp/LAD-restoration/\($0) design.lad") }
+        var requests: [ProjectWindowRequest?] = [nil, nil]
+        let sessions = [ProjectWindowSession(), ProjectWindowSession()]
+        var restoringLastDesign: [Bool] = []
+        func start(_ index: Int) {
+            restoringLastDesign.append(coordinator.claimInitialRestore(forDefaultWindow: requests[index] == nil))
+            coordinator.register(sessions[index], id: requests[index]?.id ?? UUID(), sourceURL: requests[index]?.fileURL)
+        }
+        for index in requests.indices { coordinator.whenLaunched { start(index) } }
+        XCTAssertTrue(restoringLastDesign.isEmpty)
+        requests = designs.map { ProjectWindowRequest(fileURL: $0) }
+        coordinator.finishLaunching()
+        XCTAssertEqual(sessions.map(\.sourceURL), designs)
+        XCTAssertEqual(restoringLastDesign, [false, false])
+
+        var started = false
+        coordinator.whenLaunched { started = true }
+        XCTAssertTrue(started, "Later windows start at once.")
+        await coordinator.prepareToQuit()
+    }
+
     @MainActor
     func testRestoredCanonicalFileRegistrationsShareStateBeforeStarting() async {
         let closed = expectation(description: "Shared document closed once")

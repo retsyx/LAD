@@ -72,27 +72,7 @@ private struct ProjectWindowRoot: View {
             .focusedSceneValue(\.projectState, state)
             .background(ProjectWindowBridge(id: windowID, state: state, coordinator: coordinator))
             .overlay(ProjectFileDropTarget { url in coordinator.replaceProject(at: url, in: windowID) })
-            .task {
-                guard !started else { return }
-                started = true
-                let restoredWindow = storedWindowStarted
-                storedWindowStarted = true
-                let initial = ProjectWindowRequest.initialSource(request: request, storedPath: storedFilePath,
-                                                                 storedProjectID: storedDocumentID)
-                let source = initial.url
-                if coordinator.discardUnusedInitialWindow(session, id: windowID,
-                    isImplicitWindow: request == nil && storedFilePath.isEmpty) { return }
-                let restoreRecent = coordinator.claimInitialRestore(
-                    forDefaultWindow: source == nil && request == nil && !restoredWindow)
-                let shouldStart = coordinator.register(session, id: windowID,
-                    sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL(defaults: .standard) : nil),
-                    isImplicitWindow: request == nil && storedFilePath.isEmpty)
-                configureOpenHandler()
-                let openedExternal = coordinator.startInitialExternalProject(in: windowID)
-                if shouldStart && !openedExternal {
-                    state.start(restoringRecent: restoreRecent, opening: source, restoringProjectID: initial.projectID)
-                }
-            }
+            .task { coordinator.whenLaunched { start() } }
             .onChange(of: state.projectURL) { _, _ in
                 persistWindowProject()
             }
@@ -111,6 +91,28 @@ private struct ProjectWindowRoot: View {
                     request = adopted
                 }
             }
+    }
+
+    private func start() {
+        guard !started else { return }
+        started = true
+        let restoredWindow = storedWindowStarted
+        storedWindowStarted = true
+        let initial = ProjectWindowRequest.initialSource(request: request, storedPath: storedFilePath,
+                                                         storedProjectID: storedDocumentID)
+        let source = initial.url
+        if coordinator.discardUnusedInitialWindow(session, id: windowID,
+            isImplicitWindow: request == nil && storedFilePath.isEmpty) { return }
+        let restoreRecent = coordinator.claimInitialRestore(
+            forDefaultWindow: source == nil && request == nil && !restoredWindow)
+        let shouldStart = coordinator.register(session, id: windowID,
+            sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL(defaults: .standard) : nil),
+            isImplicitWindow: request == nil && storedFilePath.isEmpty)
+        configureOpenHandler()
+        let openedExternal = coordinator.startInitialExternalProject(in: windowID)
+        if shouldStart && !openedExternal {
+            state.start(restoringRecent: restoreRecent, opening: source, restoringProjectID: initial.projectID)
+        }
     }
 
     private func configureOpenHandler() {
@@ -251,6 +253,7 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = false
         ExternalAgentServer.shared.configure(coordinator: projectWindows)
+        projectWindows.finishLaunching()
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { AgentVendorChoicePrompt.presentIfNeeded() }
     }
