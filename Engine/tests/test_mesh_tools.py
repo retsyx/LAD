@@ -385,7 +385,7 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
         import cadquery as cq
         import mesh_bounds
         import worker
-        def another_part(shape,path,cadquery,stats,colors=None):
+        def another_part(shape,path,cadquery,stats,colors=None,names=None):
             worker.write_step([cq.Solid.makeBox(2,3,4.4)],path,cadquery)
         with tempfile.TemporaryDirectory() as directory:
             calls=WorkerCalls(directory)

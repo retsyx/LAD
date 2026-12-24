@@ -269,6 +269,7 @@ final class EngineService {
         var colors: [STEPExportColor]
         var parts: [[Int]]? = nil
         var transforms: [AssemblySolidTransform] = []
+        var names: STEPItem?
     }
 
     /// Measurements, clearance checks, exports and runtime inspection share
@@ -600,9 +601,9 @@ final class EngineService {
 
     /// Export an already built native solid, with no program replay or meshing.
     /// Alpha below 1 is written as STEP surface transparency. Repeated exports
-    /// reuse bytes only for the same geometry, subset, colors and placement.
+    /// reuse bytes only for the same geometry, subset, colors, placement and names.
     func exportSTEP(_ preview: PreviewMesh, solidIndices: Set<Int>? = nil, solidColors: [Int: PartColor] = [:],
-                    solidTransforms: [Int: [Double]]? = nil,
+                    solidTransforms: [Int: [Double]]? = nil, names: STEPItem? = nil,
                     python: String, threads: Int) async throws -> Data {
         defer { withExtendedLifetime(preview.buildArtifacts) {} }
         try Task.checkCancellation()
@@ -618,9 +619,9 @@ final class EngineService {
         }
         let selection: [Int]? = solidIndices.flatMap { $0.count == preview.solids ? nil : $0.sorted() }
         let colors = solidColors.keys.sorted().map { STEPExportColor(solidIndex: $0, color: solidColors[$0]!) }
-        // Raw bytes retain their original coordinates and carry no requested display colors.
-        // Placement and current colors must be written from native geometry.
-        if transforms.isEmpty, selection == nil, colors.isEmpty, let artifacts = preview.buildArtifacts, artifacts.containsSTEP,
+        // Raw bytes retain their original coordinates and carry no requested display colors or names.
+        // Placement, current colors and names must be written from native geometry.
+        if transforms.isEmpty, selection == nil, colors.isEmpty, names == nil, let artifacts = preview.buildArtifacts, artifacts.containsSTEP,
            preview.stepPath == artifacts.folder.appendingPathComponent("model.step").path {
             let source = URL(fileURLWithPath: preview.stepPath)
             return try await Task.detached(priority: .userInitiated) {
@@ -631,13 +632,13 @@ final class EngineService {
         }
         if let path = preview.brepPath, let artifacts = preview.buildArtifacts,
            path == artifacts.folder.appendingPathComponent("model.brep").path {
-            let cacheKey = STEPExportKey(nativePath: path, selection: selection, colors: colors, transforms: transforms)
+            let cacheKey = STEPExportKey(nativePath: path, selection: selection, colors: colors, transforms: transforms, names: names)
             if let cached = cachedSTEP(for: cacheKey) { return cached[0] }
             let source = try nativeSource(preview)
             let output = try await runNative(python: python, threads: threads, action: "export this design") { folder in
                 try EngineWorkerRequest.export(Self.stageNative(source, into: folder), .init(
                     solidIndices: selection, solidTransforms: transforms,
-                    solidColors: colors.map { .init(solidIndex: $0.solidIndex, color: $0.color) })).write(to: folder)
+                    solidColors: colors.map { .init(solidIndex: $0.solidIndex, color: $0.color) }, names: names)).write(to: folder)
             }
             let data = try await Task.detached(priority: .userInitiated) {
                 let data = try EngineArtifact.read(output.folder.appendingPathComponent("model.step"), in: output.folder,
@@ -656,7 +657,7 @@ final class EngineService {
     /// Placement is shared across files, so importing them together
     /// reconstructs the same layout as a combined export.
     func exportSTEPParts(_ preview: PreviewMesh, parts: [[Int]], solidColors: [Int: PartColor] = [:],
-                         solidTransforms: [Int: [Double]]? = nil,
+                         solidTransforms: [Int: [Double]]? = nil, names: STEPItem? = nil,
                          python: String, threads: Int) async throws -> [Data] {
         defer { withExtendedLifetime(preview.buildArtifacts) {} }
         try Task.checkCancellation()
@@ -678,14 +679,14 @@ final class EngineService {
               path == artifacts.folder.appendingPathComponent("model.brep").path else {
             throw EngineExportError.nativeArtifactUnavailable
         }
-        let cacheKey = STEPExportKey(nativePath: path, selection: selection, colors: colors, parts: parts, transforms: transforms)
+        let cacheKey = STEPExportKey(nativePath: path, selection: selection, colors: colors, parts: parts, transforms: transforms, names: names)
         if let cached = cachedSTEP(for: cacheKey) { return cached }
         let source = try nativeSource(preview)
         let output = try await runNative(python: python, threads: threads, action: "export these design parts") { folder in
             try EngineWorkerRequest.export(Self.stageNative(source, into: folder), .init(
                 solidIndices: selection, solidTransforms: transforms,
                 solidColors: colors.map { .init(solidIndex: $0.solidIndex, color: $0.color) },
-                individualParts: parts)).write(to: folder)
+                individualParts: parts, names: names)).write(to: folder)
         }
         struct ExportedPart: Decodable { var path: String; var solidIndices: [Int] }
         struct ExportedParts: Decodable { var partFiles: [ExportedPart] }

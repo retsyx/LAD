@@ -358,7 +358,7 @@ class CandidateSTEPRoundtripTests(unittest.TestCase):
             }))
             original_export = worker.write_step
 
-            def corrupted_export(solids, filename, runtime, colors=None, indices=None):
+            def corrupted_export(solids, filename, runtime, colors=None, indices=None, names=None):
                 moved = [solid.translate((5, 0, 0)) for solid in solids]
                 return original_export(moved, filename, runtime, colors=colors, indices=indices)
 

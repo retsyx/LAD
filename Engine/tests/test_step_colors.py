@@ -41,6 +41,13 @@ def read_xde_parts(path):
                 return rgba(color)
         return None
 
+    def color_of(shape):
+        for kind in (XCAFDoc_ColorType.XCAFDoc_ColorSurf, XCAFDoc_ColorType.XCAFDoc_ColorGen):
+            color = Quantity_ColorRGBA()
+            if colors.GetColor(shape, kind, color):
+                return rgba(color)
+        return None
+
     def visit(label, parent_location, inherited=None):
         actual = label
         location = parent_location
@@ -58,15 +65,10 @@ def read_xde_parts(path):
         else:
             native = XCAFDoc_ShapeTool.GetShape_s(actual)
             placed = cq.Shape.cast(native.Moved(location))
-            rgb = color or color_at(actual)
-            if rgb is None:
-                for kind in (XCAFDoc_ColorType.XCAFDoc_ColorSurf, XCAFDoc_ColorType.XCAFDoc_ColorGen):
-                    value = Quantity_ColorRGBA()
-                    if colors.GetColor(native, kind, value):
-                        rgb = rgba(value)
-                        break
-            for solid in placed.Solids():
-                result.append({'shape': solid, 'color': rgb})
+            rgb = color or color_at(actual) or color_of(native)
+            # The bodies of one part have their colors each.
+            for solid, body in zip(placed.Solids(), cq.Shape.cast(native).Solids()):
+                result.append({'shape': solid, 'color': rgb or color_of(body.wrapped)})
 
     roots = TDF_LabelSequence()
     shapes.GetFreeShapes(roots)
@@ -179,7 +181,7 @@ class STEPColorTests(unittest.TestCase):
             with self.subTest(records=records), tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)
                 with (mock.patch('cadquery.exporters.export', side_effect=AssertionError('No export on invalid metadata')),
-                      mock.patch('cadquery.occ_impl.exporters.assembly.exportAssembly', side_effect=AssertionError('No export on invalid metadata')),
+                      mock.patch('worker._export_assembly', side_effect=AssertionError('No export on invalid metadata')),
                       self.assertRaises(ModelError)):
                     self.export(folder, shape, solidColors=records)
                 self.assertFalse((folder / 'model.step').exists())

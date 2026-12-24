@@ -474,7 +474,8 @@ def _perform(spec,directory,output,threads,worker,results):
                                 "ok" if accepted else "partial",[] if accepted else [_refused_export(context,verified)])
             shape=target["shape"];stats={};worker.validate_shape(shape,preview_stats=stats)
             colors=worker.export_solid_colors(read_json(directory,spec["colorsAsset"]) if spec.get("colorsAsset") else [],len(shape.Solids()))
-            worker.write_verified_step(shape,output/"export.step",cq,stats,colors=colors)
+            names=worker.export_names(read_json(directory,spec["namesAsset"]),len(shape.Solids())) if spec.get("namesAsset") else None
+            worker.write_verified_step(shape,output/"export.step",cq,stats,colors=colors,names=names)
             # Every body of the file, with the edge tolerances STEP does not keep.
             restored=worker.import_step(output/"export.step",cq,validate=False)
             worker.apply_geometry_tolerance(restored,worker._greatest_tolerance(shape)+worker.GEOMETRY_TOLERANCE_MM)

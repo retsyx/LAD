@@ -80,6 +80,55 @@ final class AppStateSTEPColorExportTests: XCTestCase {
     }
 
     @MainActor
+    func testExportsHaveTheNamesAndFoldersThePartsListShows() async throws {
+        try requireRuntime()
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts)
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview,
+                                       partLayout: PartLayout(nodes: parts), parts: parts)
+        state.newProject()
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        try state.renameProject(to: "Größe 2")
+        let name = state.projectDisplayName
+        XCTAssertEqual(name, "Größe 2")
+        func exported(_ file: String, solidIndices: Set<Int>? = nil, for3DPrinting: Bool = false,
+                      during change: () -> Void = {}) async throws -> String {
+            let url = fixture.directory.appendingPathComponent(file)
+            state.exportSTEP(to: url, solidIndices: solidIndices, for3DPrinting: for3DPrinting)
+            change()
+            try await finish(state, expecting: url)
+            return try await stepTree(Data(contentsOf: url))
+        }
+        let asBuilt = try await exported("as-built.step")
+        XCTAssertEqual(asBuilt, "Größe 2{Parts{First, Second}}")
+
+        state.createPartFolder(named: "Arm/1")
+        let folder = try XCTUnwrap(state.partTree.flatMap(\.flattened).first { $0.name == "Arm/1" })
+        state.movePartNodes(["first"], toParent: folder.id)
+        state.renamePartNode("first", to: "Bob's \\lid")
+        XCTAssertNil(state.error)
+        let whole = try await exported("whole.step") { state.renamePartNode("second", to: "Later") }
+        XCTAssertEqual(whole, "Größe 2{Parts{Second}, Arm/1{Bob's \\lid}}", "An export has the names of the moment it was chosen.")
+        let renamed = try await exported("renamed.step", for3DPrinting: true)
+        XCTAssertEqual(renamed, "Größe 2{Parts{Later}, Arm/1{Bob's \\lid}}")
+        let first = try XCTUnwrap(state.partTree.flatMap(\.flattened).first { $0.id == "first" })
+        let selected = try await exported("selected.step", solidIndices: Set(first.solidIndices))
+        XCTAssertEqual(selected, "Größe 2{Arm/1{Bob's \\lid}}")
+
+        let individual = fixture.directory.appendingPathComponent("Individual names", isDirectory: true)
+        state.exportSTEP(to: individual, exportIndividualParts: true)
+        try await finish(state, expecting: individual)
+        let later = try await stepTree(Data(contentsOf: individual.appendingPathComponent("Later.step")))
+        XCTAssertEqual(later, "Größe 2{Parts{Later}}")
+
+        // The agents working on the design export it under the same names.
+        XCTAssertEqual(state.agentSnapshot().versions.designName, name)
+    }
+
+    @MainActor
     func testIndividualSubsetReplayRetainsRenamedPartAndCapturedColor() async throws {
         try requireRuntime()
         let fixture = try await Fixture()
@@ -114,6 +163,8 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         let exported = try await readParts(folder.appendingPathComponent("Renamed lid.step"))
         XCTAssertEqual(exported.count, 1)
         try assertPart(at: [22.5, 8, 10.5], volume: 30, bounds: [20, 7, 9, 25, 9, 12], color: blue, in: exported)
+        let tree = try await stepTree(Data(contentsOf: folder.appendingPathComponent("Renamed lid.step")))
+        XCTAssertEqual(tree, "\(fixture.state.projectDisplayName){Parts{Renamed lid}}", "Names follow the parts of a rebuilt design.")
         XCTAssertEqual(fixture.state.revisions[0].partColors?["second"], green)
         XCTAssertEqual(fixture.state.revisions.map(\.id), [revision.id])
     }
@@ -454,9 +505,11 @@ final class AppStateSTEPColorExportTests: XCTestCase {
                 return value
             }
         }
+        var layout = PartLayout(nodes: reversedOwnership(generated))
+        try layout.rename("first", to: "Cover")
         let tools = try CADAgentTools(directory: fixture.directory, python: EngineService.defaultPython, threads: 2,
             current: fixture.model, currentPreview: nil, engine: fixture.engine,
-            partLayout: PartLayout(nodes: reversedOwnership(generated)), partColors: ["first": red, "second": blue])
+            partLayout: layout, partColors: ["first": red, "second": blue])
         defer { tools.cancel() }
         func exported(_ artifactID: String, path: String, indices: [Int]? = nil) async throws -> URL {
             var arguments: [String: Any] = ["artifactID": artifactID, "path": path]
@@ -473,6 +526,8 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         XCTAssertEqual(coldParts.count, 1)
         try assertPart(at: [1, 1.5, 2], volume: 24, bounds: [0, 0, 0, 2, 3, 4], color: red, in: coldParts)
         let whole = try await exported("current", path: "exports/agent-current.step")
+        let tree = try await stepTree(Data(contentsOf: whole))
+        XCTAssertEqual(tree, "\(fixture.model.title){Parts{Cover, Second}}")
         var parts = try await readParts(whole)
         XCTAssertEqual(parts.count, 2)
         try assertPart(at: [1, 1.5, 2], volume: 24, bounds: [0, 0, 0, 2, 3, 4], color: red, in: parts)

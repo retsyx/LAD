@@ -134,7 +134,8 @@ final class CADMeshSession {
     }
 
     func handle(name: String, arguments: [String: Any], engine: EngineService,
-                python: String, threads: Int, solidColors: [Int: PartColor] = [:]) async throws -> Output {
+                python: String, threads: Int, solidColors: [Int: PartColor] = [:],
+                names: STEPItem? = nil) async throws -> Output {
         if ["lad_mesh_commit", "lad_mesh_undo", "lad_mesh_redo", "lad_mesh_branch", "lad_mesh_set_delivery"].contains(name) {
             return try transaction(name, arguments)
         }
@@ -227,6 +228,7 @@ final class CADMeshSession {
                     return ["solidIndex": index, "color": value]
                 }
                 assets["colors.json"] = try json(colors); request["colorsAsset"] = "colors.json"
+                if let names { assets["names.json"] = try JSONEncoder().encode(names); request["namesAsset"] = "names.json" }
             default: throw LADError.message("The reconstruction command is unavailable.")
             }
         }

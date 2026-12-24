@@ -1617,7 +1617,7 @@ final class AppState {
         let previousPreview = posedPreview
         let previousSolidColors = PartColorState.solidColors(in: previousLayout.nodes, overrides: previousColors)
         let previousHiddenSolids = hiddenSolids
-        let versions = ProjectVersionContext(revisions: revisions, selectedRevisionID: selectedRevisionID)
+        let versions = versionContext
         let revisionModels = Dictionary(uniqueKeysWithValues: revisions.map { ($0.id, $0.model) })
         let requestViewModel = request.requestView.flatMap { revisionModels[$0.revisionID] }
         let history = messages
@@ -4273,8 +4273,8 @@ final class AppState {
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
 
-    /// Export the captured geometry and current colors. The engine caches
-    /// session bytes by geometry, selected solids, color assignments and placement.
+    /// Export the captured geometry with the current colors, names and folders.
+    /// The engine caches session bytes by all of these, selected solids and placement.
     /// For 3D printing, export the printing version with the 3D printing
     /// view's orientations, packing only the exported parts.
     func exportSTEP(to url: URL, solidIndices: Set<Int>? = nil, for3DPrinting: Bool = false,
@@ -4285,11 +4285,11 @@ final class AppState {
         let nodes = revision.partLayout?.nodes ?? revision.parts ?? Self.defaultParts(for: preview)
         let colors = Self.completePartColors(in: nodes, stored: revision.partColors ?? [:])
         let exportColors = PartColorState.solidColors(in: nodes, overrides: colors)
-        let runtime = python, cores = threads
+        let runtime = python, cores = threads, name = projectDisplayName
         export("STEP", to: url, asFolder: exportIndividualParts) { [self] in
             let output: (files: [Data], parts: [STEPIndividualExport.Part])
             do {
-                output = try await stepExportOutput(preview, model: revision.model, solidIndices: solidIndices, nodes: nodes,
+                output = try await stepExportOutput(preview, model: revision.model, solidIndices: solidIndices, name: name, nodes: nodes,
                                                     colors: exportColors, for3DPrinting: for3DPrinting,
                                                     individualParts: exportIndividualParts, python: runtime, threads: cores)
             } catch EngineExportError.nativeArtifactUnavailable {
@@ -4308,7 +4308,7 @@ final class AppState {
                 }
                 output = try await stepExportOutput(rebuilt, model: revision.model,
                                                     solidIndices: solidIndices == nil ? nil : restored.selected,
-                                                    nodes: rebuiltNodes, colors: rebuiltColors,
+                                                    name: name, nodes: rebuiltNodes, colors: rebuiltColors,
                                                     for3DPrinting: for3DPrinting,
                                                     individualParts: exportIndividualParts, python: runtime, threads: cores)
             }
@@ -4357,11 +4357,12 @@ final class AppState {
         }
     }
 
-    private func stepExportOutput(_ preview: PreviewMesh, model: ModelSpec, solidIndices: Set<Int>?, nodes: [PartNode],
+    private func stepExportOutput(_ preview: PreviewMesh, model: ModelSpec, solidIndices: Set<Int>?, name: String, nodes: [PartNode],
                                   colors: [Int: PartColor], for3DPrinting: Bool, individualParts: Bool,
                                   python: String, threads: Int) async throws -> (files: [Data], parts: [STEPIndividualExport.Part]) {
         var source = preview
         var transforms: [Int: [Double]]?
+        let names = STEPItem(design: name, parts: nodes)
         // Exports for 3D printing always use both the printing version and its
         // plate layout, as the two 3D printing views together show them.
         if for3DPrinting {
@@ -4373,11 +4374,11 @@ final class AppState {
         if individualParts {
             let parts = STEPIndividualExport.parts(in: nodes, selected: solidIndices, solidCount: source.solids)
             let files = try await engine.exportSTEPParts(source, parts: parts.map(\.solidIndices), solidColors: colors,
-                                                         solidTransforms: transforms, python: python, threads: threads)
+                                                         solidTransforms: transforms, names: names, python: python, threads: threads)
             return (files, parts)
         }
         let data = try await engine.exportSTEP(source, solidIndices: solidIndices, solidColors: colors,
-                                               solidTransforms: transforms, python: python, threads: threads)
+                                               solidTransforms: transforms, names: names, python: python, threads: threads)
         return ([data], [])
     }
 
@@ -5679,10 +5680,16 @@ extension AppState {
         }
     }
 
+    private var versionContext: ProjectVersionContext {
+        // A design without versions gets its name from the first one.
+        ProjectVersionContext(revisions: revisions, selectedRevisionID: selectedRevisionID,
+                              designName: revisions.isEmpty ? projectName : projectDisplayName)
+    }
+
     func agentSnapshot() -> ProjectAgentSnapshot {
         ProjectAgentSnapshot(projectID: projectID, editingID: projectSessionID, stateToken: agentStateToken,
             current: current, preview: builtRevisionID == selectedRevisionID ? posedPreview : nil,
-            versions: ProjectVersionContext(revisions: revisions, selectedRevisionID: selectedRevisionID),
+            versions: versionContext,
             partLayout: selectedPartLayout, partColors: revisions.first(where: { $0.id == selectedRevisionID })?.partColors ?? [:],
             materials: agentMaterialContext, hiddenSolids: hiddenSolids, solidColors: solidColors)
     }

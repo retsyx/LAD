@@ -101,14 +101,13 @@ class GeometryToleranceTests(unittest.TestCase):
             body = cq.Solid.makeBox(2, 3, 4)
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'candidate.step'
-                from cadquery.occ_impl.exporters import assembly as assembly_export
-                native_export = assembly_export.exportAssembly
+                native_export = worker._export_assembly
 
                 def export_with_policy(*args, **kwargs):
                     self.assertEqual(self.precision_values()['write'], (1, .0001))
                     return native_export(*args, **kwargs)
 
-                with mock.patch.object(assembly_export, 'exportAssembly', side_effect=export_with_policy):
+                with mock.patch.object(worker, '_export_assembly', side_effect=export_with_policy):
                     worker.write_step([body], path, cq)
                 self.assertEqual(self.precision_values(), inherited)
                 native_import = cq.importers.importStep
@@ -125,7 +124,7 @@ class GeometryToleranceTests(unittest.TestCase):
                     self.assertEqual(self.precision_values()['write'], (1, .0001))
                     raise ValueError('Controlled STEP writer failure')
 
-                with mock.patch.object(assembly_export, 'exportAssembly', side_effect=failing_export):
+                with mock.patch.object(worker, '_export_assembly', side_effect=failing_export):
                     with self.assertRaisesRegex(worker.ModelError, 'Controlled STEP writer failure'):
                         worker.write_step([body], path, cq)
                 self.assertEqual(self.precision_values(), inherited)

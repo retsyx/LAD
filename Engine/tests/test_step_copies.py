@@ -231,7 +231,7 @@ result = ball.cut(cq.Workplane().center(9 + {gap}, 0).ellipse(3, 4).extrude(100,
     def test_a_lossy_file_is_still_refused(self):
         original = worker.write_step
 
-        def moved(solids, path, cq, colors=None, indices=None):
+        def moved(solids, path, cq, colors=None, indices=None, names=None):
             return original([solid.translate((5, 0, 0)) for solid in solids], path, cq, colors=colors, indices=indices)
 
         for name in ("wide cup", "60° bend"):

@@ -288,6 +288,8 @@ final class CADAgentMeshToolsTests: XCTestCase {
             let values = (1...3).compactMap { Range(match.range(at: $0), in: compactSTEP).flatMap { Double(compactSTEP[$0]) } }
             return values.count == 3 && zip(values, [0.15, 0.35, 0.6]).allSatisfy { abs($0.0 - $0.1) < 1e-6 }
         }, "Mesh STEP export must retain the current physical part RGB")
+        let tree = try await stepTree(Data(step.utf8))
+        XCTAssertEqual(tree, "Mesh reconstruction{Reconstruction{body-main}}")
         let undo = try object(try await tools.handle(name: "lad_mesh_undo", arguments: ["contextID": context, "expectedRevisionID": r2]))
         XCTAssertEqual(undo["revisionID"] as? String, r1)
         let redo = try object(try await tools.handle(name: "lad_mesh_redo", arguments: ["contextID": context, "expectedRevisionID": r1]))

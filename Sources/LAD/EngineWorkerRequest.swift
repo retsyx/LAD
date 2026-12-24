@@ -34,6 +34,8 @@ enum EngineWorkerRequest: Encodable, Sendable {
         var solidColors: [SolidColor] = []
         /// One STEP file per group of solids, in order.
         var individualParts: [[Int]]?
+        /// The design's tree of folders and parts, which the files keep.
+        var names: STEPItem?
     }
 
     /// Replay a CAD program. Imported geometry is staged beside the request.
@@ -74,7 +76,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
         case operation, title, summary, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, checking,
              brepAsset,
              nativeIdentity, validatedNative,
-             solidIndices, solidTransforms, solidColors, individualParts, feature, features, pairs, poses, printDown,
+             solidIndices, solidTransforms, solidColors, individualParts, names, feature, features, pairs, poses, printDown,
              expectedParts, program, receipt
     }
 
@@ -106,6 +108,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
             if !export.solidTransforms.isEmpty { try values.encode(export.solidTransforms, forKey: .solidTransforms) }
             if !export.solidColors.isEmpty { try values.encode(export.solidColors, forKey: .solidColors) }
             try values.encodeIfPresent(export.individualParts, forKey: .individualParts)
+            try values.encodeIfPresent(export.names, forKey: .names)
         case let .faceDXF(source, face, solidTransforms):
             try encodeSource(source, operation: "dxf")
             try values.encode(face, forKey: .feature)

@@ -56,7 +56,8 @@ program's replay inputs and the runtime; each entry records the bundled engine
 that displayed it, and another engine's entry is displayed again by a `remesh`
 request (see below) instead of a replay. An export request containing
 `{"operation":"export","brepAsset":"source.brep"}` converts a privately staged
-native solid to STEP without rerunning the model or tessellating it again.
+native solid to STEP without rerunning the model or tessellating it again. Its
+optional `names` tree of the design, folders and parts becomes the file's assembly.
 Repeated app exports reuse the exact STEP bytes in memory.
 
 A program may read `lad.print`, which is true only when the worker builds the

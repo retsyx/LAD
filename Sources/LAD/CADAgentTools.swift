@@ -543,14 +543,15 @@ final class CADAgentTools {
             }
             return try await stageVersion(matches[0])
         case _ where tool.host.reconstruction:
-            var meshColors: [Int: PartColor] = [:]
+            var meshColors: [Int: PartColor] = [:], meshNames: STEPItem?
             if tool.host.exportPath != nil, let contextID = arguments["contextID"] as? String,
                let revisionID = arguments["revisionID"] as? String,
                let program = try meshSession.program(contextID: contextID, revisionID: revisionID),
                let artifact = artifactOrder.reversed().compactMap({ artifacts[$0] }).first(where: { $0.model.script == program }) {
                 meshColors = renderColors(for: artifact)
+                meshNames = stepNames(for: artifact)
             }
-            let output = try await meshSession.handle(name: name, arguments: arguments, engine: engine, python: python, threads: threads, solidColors: meshColors)
+            let output = try await meshSession.handle(name: name, arguments: arguments, engine: engine, python: python, threads: threads, solidColors: meshColors, names: meshNames)
             try checkCancellation()
             var values = output.values
             if let program = output.program, let preview = output.preview {
@@ -1035,7 +1036,7 @@ final class CADAgentTools {
                 indices = try Self.remappedExportIndices(requested, from: previous.parts, to: artifact.parts)
             }
             let data = try await engine.exportSTEP(preview, solidIndices: indices, solidColors: renderColors(for: artifact),
-                                                   python: python, threads: threads)
+                                                   names: stepNames(for: artifact), python: python, threads: threads)
             try checkCancellation()
             let relative = try string("path", arguments) ?? "exports/\(artifact.id).step"
             let url = try workspace.write(data, path: relative)
@@ -1392,6 +1393,10 @@ final class CADAgentTools {
 
     private func renderColors(for artifact: Artifact) -> [Int: PartColor] {
         PartColorState.solidColors(in: artifact.parts, overrides: artifact.partColors)
+    }
+
+    private func stepNames(for artifact: Artifact) -> STEPItem {
+        STEPItem(design: versions.designName ?? artifact.model.title, parts: artifact.parts)
     }
 
     private func artifact(_ arguments: [String: Any]) async throws -> Artifact {

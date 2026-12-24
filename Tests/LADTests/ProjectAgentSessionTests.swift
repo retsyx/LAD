@@ -151,7 +151,7 @@ final class ProjectAgentSessionTests: XCTestCase {
             units: "mm", script: String(decoding: source, as: UTF8.self)))
         let task = try ProjectAgentSession(python: ProcessInfo.processInfo.environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython,
             threads: 2, current: nil, currentPreview: nil,
-            versions: ProjectVersionContext(revisions: [historical], selectedRevisionID: nil))
+            versions: ProjectVersionContext(revisions: [historical], selectedRevisionID: nil, designName: "Lamp"))
         defer { task.cancel() }
         let uploaded = try await task.uploadFile(data: source, name: "box.py")
         let fileID = try XCTUnwrap(uploaded["fileID"] as? String)
@@ -173,6 +173,8 @@ final class ProjectAgentSessionTests: XCTestCase {
         let downloaded = try await task.downloadFile(fileID: stepID)
         let bytes = downloaded.data
         XCTAssertTrue(String(decoding: bytes.prefix(100), as: UTF8.self).contains("ISO-10303-21"))
+        let tree = try await stepTree(bytes)
+        XCTAssertEqual(tree, "Lamp{Part 1}", "The file must have the design's name rather than the build's title.")
         do {
             _ = try await task.call(name: "lad_import", arguments: ["path": stepID])
             XCTFail("A generated STEP export must not become a frozen imported input.")

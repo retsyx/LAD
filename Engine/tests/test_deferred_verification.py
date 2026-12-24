@@ -121,7 +121,7 @@ class DeferredVerificationTests(unittest.TestCase):
         preview = self.build(BOX, verify_later=True)
         original = worker.write_step
 
-        def moved(solids, path, cq, colors=None, indices=None):
+        def moved(solids, path, cq, colors=None, indices=None, names=None):
             return original([solid.translate((5, 0, 0)) for solid in solids], path, cq, colors=colors, indices=indices)
 
         with mock.patch.object(worker, "write_step", side_effect=moved):

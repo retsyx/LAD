@@ -9276,22 +9276,144 @@ def export_solid_colors(records, solid_count):
     return colors
 
 
-def write_step(solids, path, cq, colors=None, indices=None):
-    """Use one STEP serializer for candidate verification and actual exports."""
-    from cadquery.occ_impl.exporters.assembly import exportAssembly
-    assembly = cq.Assembly(name="Parts")
-    for index in range(len(solids)) if indices is None else indices:
-        apply_geometry_tolerance(solids[index])
+def export_names(names, solid_count):
+    """Check the names of an export: the design with its folders and parts, each
+    a `name`, its own `solidIndices` and, unless it is a part, its `children`."""
+    pending, owners = [names], []
+    while pending:
+        item = pending.pop()
+        if (not isinstance(item, dict) or not {"name", "solidIndices"} <= set(item) <= {"name", "solidIndices", "children"}
+                or not isinstance(item["name"], str) or not isinstance(item["solidIndices"], list)
+                or not isinstance(item.get("children", []), list)):
+            raise ModelError("The names of the exported parts are invalid.")
+        owners += item["solidIndices"]
+        pending += item.get("children", [])
+    if any(type(index) is not int for index in owners) or sorted(owners) != list(range(solid_count)):
+        raise ModelError("The names of the exported parts must include every solid once.")
+    return names
+
+
+def _step_string(text):
+    """Text as a STEP file writes it (ISO 10303-21): in printable ASCII, with
+    codes for other characters, of eight digits beyond the first 65,536."""
+    def coded(characters):
+        wide = ord(characters[0][0]) > 0xFFFF
+        digits = characters[0].encode("utf-32-be" if wide else "utf-16-be").hex().upper()
+        return f"\\X{4 if wide else 2}\\{digits}\\X0\\"
+
+    text = text.replace("\\", "\\\\").replace("'", "''")
+    text = re.sub("[^ -~\U00010000-\U0010ffff]+|[\U00010000-\U0010ffff]+", coded, text)
+    return f"'{text}'".encode("ascii")
+
+
+def _named_assembly(solids, names, indices, color, cq):
+    """A design's tree of folders and parts with only the solids of `indices`,
+    and the names to write for those the assembly has.
+
+    CadQuery wants unique names, and OpenCascade's STEP writer neither codes
+    them as STEP requires nor keeps the codes of a long one together. Theirs
+    are therefore placeholders.
+    """
+    exported, texts = set(indices), []
+
+    def named(name, shape=None, color=None):
+        texts.append(_step_string(name))
+        return cq.Assembly(shape, name=f"LAD-{len(texts) - 1}", color=color)
+
+    def item(node):
+        own = [index for index in node["solidIndices"] if index in exported]
+        items = [child for child in map(item, node.get("children", [])) if child is not None]
+        if own:
+            # A part of several solids stays one part, with several bodies.
+            shape = solids[own[0]] if len(own) == 1 else cq.Workplane().newObject([solids[index] for index in own])
+            items.insert(0, named(node["name"], shape, color(own[0])))
+        if not items or "children" not in node:
+            return items[0] if items else None
+        folder = named(node["name"])
+        for child in items:
+            folder.add(child)
+        return folder
+
+    return item(names), texts
+
+
+def _export_assembly(assembly, path):
+    """CadQuery's `exportAssembly`, which leaves a folder without a name where
+    the folder around it holds it. Other programs then show it as a number."""
+    from cadquery.occ_impl.assembly import toCAF
+    from OCP.IFSelect import IFSelect_ReturnStatus
+    from OCP.Interface import Interface_Static
+    from OCP.STEPCAFControl import STEPCAFControl_Writer
+    from OCP.STEPControl import STEPControl_StepModelType
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDF import TDF_Label, TDF_LabelSequence
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool
+    from OCP.XSControl import XSControl_WorkSession
+    _, document = toCAF(assembly, True)
+    tool, items = XCAFDoc_DocumentTool.ShapeTool_s(document.Main()), TDF_LabelSequence()
+    tool.GetShapes(items)
+    # The end of a loop over a sequence itself is a C++ exception, which takes milliseconds.
+    for number in range(1, items.Length() + 1):
+        held = TDF_LabelSequence()
+        tool.GetComponents_s(items.Value(number), held)
+        for position in range(1, held.Length() + 1):
+            place, item, name = held.Value(position), TDF_Label(), TDataStd_Name()
+            if tool.GetReferredShape_s(place, item) and item.FindAttribute(TDataStd_Name.GetID_s(), name):
+                TDataStd_Name.Set_s(place, name.Get())
+    writer = STEPCAFControl_Writer(XSControl_WorkSession(), False)
+    writer.SetColorMode(True)
+    writer.SetNameMode(True)
+    for setting, value in (("write.surfacecurve.mode", 1), ("write.stepcaf.subshapes.name", 1)):
+        Interface_Static.SetIVal_s(setting, value)
+    for setting in ("xstep.cascade.unit", "write.step.unit"):
+        Interface_Static.SetCVal_s(setting, "MM")
+    writer.Transfer(document, STEPControl_StepModelType.STEPControl_AsIs)
+    return writer.Write(str(path)) == IFSelect_ReturnStatus.IFSelect_RetDone
+
+
+def _write_step_names(path, texts):
+    """Put the names in the STEP file of a `_named_assembly`."""
+    import mmap
+    named = path.with_name(f"{path.name}.named")
+    with (path.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data,
+          named.open("wb") as target):
+        end = 0
+        for match in re.finditer(rb"'LAD-(\d+)'", data):
+            target.write(data[end:match.start()])
+            target.write(texts[int(match[1])])
+            end = match.end()
+        target.write(data[end:])
+    named.replace(path)
+
+
+def write_step(solids, path, cq, colors=None, indices=None, names=None):
+    """Use one STEP serializer for candidate verification and actual exports.
+
+    Exports keep the design's `names` (see `export_names`).
+    """
+    indices = range(len(solids)) if indices is None else indices
+
+    def color(index):
         value = (colors or {}).get(index)
         # The STEP writer stores alpha below 1 as surface transparency.
-        color = (cq.Color(value["red"], value["green"], value["blue"], value.get("alpha", 1))
-                 if value is not None else None)
-        assembly.add(solids[index], name=f"Part {index + 1}", color=color)
+        return (cq.Color(value["red"], value["green"], value["blue"], value.get("alpha", 1))
+                if value is not None else None)
+
+    for index in indices:
+        apply_geometry_tolerance(solids[index])
+    if names is None:
+        assembly = cq.Assembly(name="Parts")
+        for index in indices:
+            assembly.add(solids[index], name=f"Part {index + 1}", color=color(index))
+    else:
+        assembly, texts = _named_assembly(solids, names, indices, color, cq)
     try:
         with step_precision("write"):
-            if not exportAssembly(assembly, str(path), mode="default", precision_mode=1):
+            if not _export_assembly(assembly, path):
                 raise ModelError("STEP export could not write the design parts; the CAD exporter reported failure.",
                                  diagnostic={"stage": "step_export"})
+        if names is not None:
+            _write_step_names(path, texts)
     except ModelError:
         raise
     except Exception as error:
@@ -9399,14 +9521,14 @@ def _misread_faces(solids, folder, cq):
     return found
 
 
-def write_verified_step(shape, path, cq, preview_stats, colors=None):
+def write_verified_step(shape, path, cq, preview_stats, colors=None, names=None):
     """Write a design to STEP and check that it reads back as the same design.
 
     Only a file that does not is written again, with spline copies of the
     solids that need them. The design itself never changes.
     """
     solids = preview_stats["solids"]
-    write_step(solids, path, cq, colors=colors)
+    write_step(solids, path, cq, colors=colors, names=names)
     try:
         validate_step_roundtrip(shape, cq, path, preview_stats=preview_stats)
         return
@@ -9414,7 +9536,7 @@ def write_verified_step(shape, path, cq, preview_stats, colors=None):
         failure = error
     copies = step_solids(solids, path.parent, cq)
     if any(copy is not solid for copy, solid in zip(copies, solids)):
-        write_step(copies, path, cq, colors=colors)
+        write_step(copies, path, cq, colors=colors, names=names)
         try:
             validate_step_roundtrip(shape, cq, path, preview_stats=preview_stats)
             return
@@ -9798,12 +9920,14 @@ def print_orient_brep(spec, asset_directory, cq, threads):
 
 def export_brep(spec, asset_directory, output, cq, threads):
     """Create whole or selected STEP without replaying or tessellating."""
-    if set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "solidIndices", "solidColors", "individualParts", "solidTransforms"} or spec.get("brepAsset") != "source.brep":
+    if (set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "solidIndices", "solidColors", "individualParts", "solidTransforms", "names"}
+            or spec.get("brepAsset") != "source.brep"):
         raise ModelError("STEP export requires the private source.brep asset.")
     shape = read_brep(spec, asset_directory, cq, threads)
     solids = posed_solids(shape.Solids(), spec.get("solidTransforms", []), cq)
     indices = selected_solids(spec, solids)
     colors = export_solid_colors(spec.get("solidColors", []), len(solids))
+    names = export_names(spec["names"], len(solids)) if "names" in spec else None
     if not indices:
         raise ModelError("Select at least one part to export.")
     parts = spec.get("individualParts")
@@ -9832,7 +9956,7 @@ def export_brep(spec, asset_directory, output, cq, threads):
         for position, part in enumerate(parts):
             name = f"part-{position:04d}.step"
             step = output / name
-            write_step(solids, step, cq, colors=colors, indices=part)
+            write_step(solids, step, cq, colors=colors, indices=part, names=names)
             size = step.stat().st_size
             if size < 100 or size > MAX_GEOMETRY_BYTES - total:
                 raise ModelError("The exported STEP parts are invalid or exceed 512 MB in total.")
@@ -9840,7 +9964,7 @@ def export_brep(spec, asset_directory, output, cq, threads):
             files.append({"path": name, "solidIndices": part})
         report["partFiles"] = files
     else:
-        write_step(solids, output / "model.step", cq, colors=colors, indices=indices)
+        write_step(solids, output / "model.step", cq, colors=colors, indices=indices, names=names)
     return report
 
 

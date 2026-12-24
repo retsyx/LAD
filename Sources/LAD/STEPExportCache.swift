@@ -2,7 +2,7 @@ import Foundation
 
 /// Recently exported STEP bytes, shared by every engine in the process so the
 /// byte bound holds across design windows and agent sessions. Keys identify the
-/// native geometry, subset, colors and arrangement. Entries go with the build
+/// native geometry, subset, colors, arrangement and names. Entries go with the build
 /// artifacts that produced them, so released geometry never keeps its bytes.
 final class STEPExportCache: @unchecked Sendable {
     static let shared = STEPExportCache(maximumBytes: ProjectStore.maximumSTEPBytes, maximumEntries: 8)
