@@ -10,6 +10,7 @@ enum ProjectStore {
     static let maximumActivityTextBytes = 256_000_000
     static let maximumRevisions = 1_000
     static let maximumMessages = 10_000
+    static let maximumDraftBytes = 1_000_000
     static let maximumTasks = 10_000
     static let maximumEvents = 100_000
     private static let maximumActivityTitleBytes = 16_384
@@ -65,7 +66,7 @@ enum ProjectStore {
             catch { throw invalid("The saved design name is invalid. \(error.localizedDescription)") }
         }
         if let settings = project.codexSettings { try validateCodexSettings(settings) }
-        if let draft = project.draftPrompt, draft.utf8.count > 1_000_000 {
+        if let draft = project.draftPrompt, draft.utf8.count > maximumDraftBytes {
             throw invalid("The saved draft exceeds the request size limit.")
         }
         if let attachments = project.draftAttachments,

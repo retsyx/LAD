@@ -150,7 +150,7 @@ struct PromptTextEditor: NSViewRepresentable {
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let editor = scroll.documentView as? PromptTextView else { return }
-        editor.onFocus = nil; editor.onBlur = nil; editor.onCompose = nil
+        editor.onFocus = nil; editor.onBlur = nil; editor.onCompose = nil; editor.onExcess = nil
         editor.onAttachFiles = nil; editor.onAttachImages = nil
         editor.onSubmit = nil; editor.onDispatchNextQueuedRequest = nil
         editor.delegate = nil
@@ -161,6 +161,7 @@ struct PromptTextEditor: NSViewRepresentable {
         coordinator.writeText = { text = $0 }
         editor.onFocus = onFocus; editor.onBlur = onBlur
         editor.onCompose = { [weak coordinator] in coordinator?.readText() }
+        editor.onExcess = { [weak coordinator] in coordinator?.writeText?($0) }
         editor.onAttachFiles = onAttachFiles; editor.onAttachImages = onAttachImages
         editor.onSubmit = onSubmit; editor.onDispatchNextQueuedRequest = onDispatchNextQueuedRequest
         editor.takesText = takesText
@@ -241,6 +242,8 @@ final class PromptTextView: NSTextView {
     var onFocus: (() -> Void)?
     var onBlur: (() -> Void)?
     var onCompose: (() -> Void)?
+    /// Gets a text that is too long for a request, only to refuse it.
+    var onExcess: ((String) -> Void)?
     var onAttachFiles: (([URL]) -> Void)?
     var onAttachImages: (([PromptImagePayload]) -> Void)?
     var onSubmit: (() -> Void)?
@@ -256,12 +259,31 @@ final class PromptTextView: NSTextView {
 
     /// The text with what is being composed, without a proposed completion.
     var enteredText: String {
-        guard hasMarkedText(), marksCompletion else { return string }
-        return (string as NSString).replacingCharacters(in: markedRange(), with: "")
+        var text = string
+        if hasMarkedText(), marksCompletion { text = (text as NSString).replacingCharacters(in: markedRange(), with: "") }
+        // Comparing AppKit's own form of a long text takes many times longer.
+        text.makeContiguousUTF8()
+        return text
     }
 
+    /// AppKit asks however text is entered, and leaves the text, the selection
+    /// and undo as they are if it may not.
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
-        takesText && super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+        guard takesText else { return false }
+        if let excess = excess(in: affectedCharRange, replacementString: replacementString) {
+            onExcess?(excess)
+            return false
+        }
+        return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+    }
+
+    /// The whole text, if the change would make it too long for a request.
+    private func excess(in range: NSRange, replacementString: String?) -> String? {
+        // A UTF-16 unit takes at most three bytes.
+        guard let replacementString, !replacementString.isEmpty, let length = textStorage?.length,
+              (length - range.length + replacementString.utf16.count) * 3 > ProjectStore.maximumDraftBytes else { return nil }
+        let text = (string as NSString).replacingCharacters(in: range, with: replacementString)
+        return text.utf8.count > ProjectStore.maximumDraftBytes ? text : nil
     }
 
     /// AppKit reports a change of the text only once it is committed.

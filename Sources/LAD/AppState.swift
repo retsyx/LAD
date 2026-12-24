@@ -63,7 +63,16 @@ final class AppState {
         }
     }
     var prompt = "" {
-        didSet { if prompt != oldValue { scheduleDebouncedAutosave() } }
+        didSet {
+            guard prompt != oldValue else { return }
+            // A design with a longer draft could not be saved at all.
+            guard prompt.utf8.count <= ProjectStore.maximumDraftBytes else {
+                prompt = oldValue
+                error = "The text was not added because the request would exceed the design file's 1 MB message limit."
+                return
+            }
+            scheduleDebouncedAutosave()
+        }
     }
     private(set) var queuedRequests: [ProjectQueuedRequest] = []
     private(set) var queuePaused = false
