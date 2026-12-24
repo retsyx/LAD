@@ -124,6 +124,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         let window: NSWindow
         let directory: URL
         let preferences: TestPreferences
+        let geometry: CADGeometryCache
         let previousPolicy: NSApplication.ActivationPolicy
 
         init(width: CGFloat = 1280, prepare: (AppState, URL) throws -> Void) throws {
@@ -136,8 +137,10 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
                 .appendingPathComponent("LAD-demonstration-filter-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
+            geometry = CADGeometryCache(directory: directory.appendingPathComponent("geometry", isDirectory: true))
             state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: preferences.defaults)
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, geometryCache: geometry,
+                             defaults: preferences.defaults)
             state.newProjectWithSubmittedRequest()
             try prepare(state, directory)
             host = NSHostingView(rootView: WorkspaceView(state: state, conversationSearch: search, demonstrationFilter: filter))
@@ -163,6 +166,22 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
             window.close()
             try? FileManager.default.removeItem(at: directory)
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
+        }
+
+        /// Keeps geometry a version of the model loads without a worker.
+        func cacheGeometry(of model: ModelSpec) async throws {
+            let artifacts = try EngineBuildArtifacts.create(in: directory, token: UUID(), containsSTEP: false)
+            let brep = artifacts.folder.appendingPathComponent("model.brep")
+            try Data("DBRep_DrawableShape\n\nCASCADE Topology V3\n".utf8).write(to: brep)
+            let preview = PreviewMesh(vertices: [[0, 0, 0], [0.2, 0, 0], [0, 0.2, 0]], triangles: [[0, 1, 2]], edges: [[0, 0, 0, 0.2, 0, 0]],
+                                      bounds: [0, 0, 0, 0.2, 0.2, 0.2], volume: 0.008, area: 0.24, solids: 1, faces: 1, buildSeconds: 0,
+                                      threads: 1, stepPath: artifacts.folder.appendingPathComponent("model.step").path,
+                                      triangleSolids: [0], edgeSolids: [0], parts: [PartNode(id: "base", name: "Base", solidIndices: [0])],
+                                      brepPath: brep.path, normals: [[0, 0, 1], [0, 0, 1], [0, 0, 1]],
+                                      validatedHash: String(repeating: "a", count: 64), buildArtifacts: artifacts)
+            await geometry.store(preview, for: model, python: state.python).value
+            let kept = await geometry.preview(for: model, python: state.python)
+            XCTAssertNotNil(kept)
         }
 
         func settle(for duration: Duration = .milliseconds(30)) async {
@@ -318,6 +337,141 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
     }
 
     // MARK: Window
+
+    /// Showing a version for one of its demonstrations, from its response's
+    /// control or among the demonstrations listed alone, leaves the
+    /// conversation where the user is reading, also when that version is
+    /// first loaded, and so does Stop's return to the version before.
+    @MainActor
+    func testShowingAnotherVersionsDemonstrationKeepsTheReadersPlace() async throws {
+        TestScreen.hold()
+        var design = Design()
+        let fixture = try Fixture { state, directory in design.make(in: state, directory) }
+        defer { fixture.close() }
+        let state = fixture.state
+        let conversation = try await fixture.conversation()
+        try await fixture.cacheGeometry(of: Self.model)
+        let column = try await fixture.column(), area = fixture.host.convert(conversation.bounds, from: conversation)
+        let top = fixture.host.isFlipped ? area.minY : fixture.host.bounds.height - area.maxY
+        let shown = CGRect(x: column.minX, y: top, width: column.width, height: area.height)
+        /// The play icons the pane shows whole, top to bottom.
+        func plays() throws -> [CGRect] {
+            Self.rows(try fixture.image(scale: 2).points(showing: NSColor(Palette.agent), in: shown.insetBy(dx: 0, dy: 12)))
+        }
+        /// The version is loaded when it is next shown, as after opening the design.
+        func unload(_ version: Int) {
+            guard let index = state.revisions.firstIndex(where: { $0.id == design.revisions[version] }) else { return }
+            state.revisions[index].preview = nil
+        }
+        // The second version's response, with its three demonstrations.
+        await fixture.scroll(conversation, toDistanceFromTop: 420)
+        while try plays().count < 3, fixture.distanceFromEnd(conversation) > 300 {
+            await fixture.scroll(conversation, toDistanceFromTop: fixture.distanceFromTop(conversation) + 150)
+        }
+        let place = fixture.distanceFromTop(conversation)
+        XCTAssertGreaterThan(fixture.distanceFromEnd(conversation), 300, "The response is far from the conversation's end.")
+
+        for loads in [true, false] {
+            let how = loads ? "loaded first" : "already loaded"
+            /// Clicks, and waits until the design shows the version.
+            func show(_ version: Int, _ what: String, by act: () throws -> Void) async throws {
+                if loads { unload(version) }
+                try act()
+                XCTAssertEqual(state.selectedRevisionID, design.revisions[version], "\(what), \(how)")
+                XCTAssertEqual(state.isWorking, loads, "\(what), \(how)")
+                // The conversation takes note of the work before it ends.
+                fixture.host.layoutSubtreeIfNeeded()
+                try await fixture.wait("\(what), \(how), shows its version.") { !state.isWorking && state.mesh != nil }
+                XCTAssertNil(state.error)
+                await fixture.settle(for: .milliseconds(500))
+                XCTAssertEqual(fixture.distanceFromTop(conversation), place, accuracy: 0.5,
+                               "\(what), \(how), leaves the conversation where it was.")
+            }
+            let icons = try plays()
+            XCTAssertEqual(icons.count, 3)
+            guard icons.count == 3 else { return }
+            try await show(1, "A response's demonstration") { try fixture.click(CGPoint(x: icons[0].midX, y: icons[0].midY)) }
+            XCTAssertTrue(state.isDemonstrationLive(responseMessageID: design.responses[1], index: 0))
+            try await show(2, "Stop") { state.endDemonstrationPlayback() }
+
+            fixture.filter.isOn = true
+            try await fixture.wait("The demonstrations are listed.") { fixture.scrolls.count == 2 }
+            await fixture.settle(for: .milliseconds(200))
+            let rows = try plays()
+            let chips = Self.rows(try fixture.image(scale: 2).points(showing: Self.blend(Palette.accent, 0.1, over: Palette.panel), in: shown))
+            XCTAssertEqual(rows.count, 8)
+            XCTAssertEqual(chips.count, 3)
+            guard rows.count == 8, chips.count == 3 else { return }
+            try await show(0, "A listed demonstration") { try fixture.click(CGPoint(x: rows[0].midX, y: rows[0].midY)) }
+            XCTAssertTrue(state.isDemonstrationLive(responseMessageID: design.responses[0], index: 0))
+            try await show(1, "A listed version") { try fixture.click(CGPoint(x: chips[1].midX, y: chips[1].midY)) }
+            try await show(2, "Another listed version") { try fixture.click(CGPoint(x: chips[2].midX, y: chips[2].midY)) }
+            fixture.filter.isOn = false
+            try await fixture.wait("The conversation shows again.") { fixture.scrolls.count == 1 }
+            await fixture.settle(for: .milliseconds(200))
+            XCTAssertEqual(fixture.distanceFromTop(conversation), place, accuracy: 0.5)
+        }
+
+        // Playing a demonstration of a version that could not be built tries
+        // to build it again, once more without an engine.
+        let failing = try XCTUnwrap(state.revisions.firstIndex { $0.id == design.revisions[0] })
+        state.revisions[failing].preview = nil
+        state.revisions[failing].model = ModelSpec(title: "Lid", summary: "A lid", units: "mm", script: "result = 1")
+        for attempt in 1...2 {
+            state.startDemonstration(responseMessageID: design.responses[0])
+            XCTAssertEqual(state.selectedRevisionID, design.revisions[0])
+            XCTAssertTrue(state.isWorking, "Attempt \(attempt) builds the version.")
+            fixture.host.layoutSubtreeIfNeeded()
+            try await fixture.wait("Attempt \(attempt) fails.", seconds: 10) { !state.isWorking && state.error != nil }
+            await fixture.settle(for: .milliseconds(500))
+            XCTAssertEqual(fixture.distanceFromTop(conversation), place, accuracy: 0.5, "Attempt \(attempt) leaves the conversation where it was.")
+            state.error = nil
+            await fixture.settle(for: .milliseconds(300))
+            XCTAssertEqual(fixture.distanceFromTop(conversation), place, accuracy: 0.5)
+        }
+
+        // A request still shows at the conversation's end, which then stays
+        // in view as work begins and ends, and as messages arrive.
+        state.messages.append(ChatMessage(role: "user", content: "Round the lid's corners."))
+        try await fixture.wait("A request shows at the conversation's end.") { fixture.distanceFromEnd(conversation) < 20.5 }
+        await fixture.settle(for: .milliseconds(400))
+        let height = conversation.documentView?.bounds.height ?? 0
+        unload(1)
+        state.selectRevision(design.revisions[1])
+        fixture.host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(conversation.documentView?.bounds.height ?? 0, height, "Loading a version shows its progress.")
+        try await fixture.wait("The version shows.") { !state.isWorking && state.mesh != nil }
+        await fixture.settle(for: .milliseconds(500))
+        XCTAssertLessThan(fixture.distanceFromEnd(conversation), 20.5, "The end stays in view as a version loads.")
+        state.isWorking = true
+        try await fixture.wait("The end stays in view as work begins.") { fixture.distanceFromEnd(conversation) < 20.5 }
+        state.messages.append(ChatMessage(role: "assistant", content: Self.filler, phase: "commentary"))
+        try await fixture.wait("The end stays in view as a message arrives.") { fixture.distanceFromEnd(conversation) < 20.5 }
+        state.isWorking = false
+        await fixture.settle(for: .milliseconds(500))
+        XCTAssertLessThan(fixture.distanceFromEnd(conversation), 20.5, "The end stays in view as work ends.")
+    }
+
+    /// A design opened in the window shows its conversation's end, also one
+    /// with as many messages as the design before.
+    @MainActor
+    func testAnotherDesignOpensAtItsConversationsEnd() async throws {
+        TestScreen.hold()
+        var design = Design()
+        let fixture = try Fixture { state, directory in design.make(in: state, directory) }
+        defer { fixture.close() }
+        let state = fixture.state
+        let conversation = try await fixture.conversation()
+        await fixture.scroll(conversation, toDistanceFromTop: 420)
+        var messages = state.messages
+        for index in messages.indices { messages[index].id = UUID() }
+        let other = LADProject(messages: messages, revisions: state.revisions, selectedRevisionID: design.revisions[2],
+                               projectID: UUID(), projectName: "Another lid")
+        state.loadProject(other, from: fixture.directory.appendingPathComponent("Another lid.lad"))
+        try await fixture.wait("The opened design shows its conversation's end.") { fixture.distanceFromEnd(conversation) < 20.5 }
+        await fixture.settle(for: .milliseconds(500))
+        XCTAssertLessThan(fixture.distanceFromEnd(conversation), 20.5)
+    }
 
     /// The header's button turns the conversation into the demonstrations
     /// by version and back, leaving the conversation where it was.

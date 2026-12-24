@@ -619,15 +619,18 @@ private struct WorkspaceMessageList: View {
                 }
             }
             // Keep a found match in place while the conversation continues.
-            .onChange(of: state.messages.count) { _, _ in
+            // Another design's conversation shows its end.
+            .onChange(of: ConversationExtent(state)) { old, new in
                 heldMessageID = nil
-                if !search.isActive { follow(proxy) }
+                if !search.isActive || old.project != new.project { follow(proxy) }
             }
             .onChange(of: state.messages.last?.content) { _, _ in
                 if state.isWorking, !search.isActive, heldMessageID == nil { follow(proxy) }
             }
+            // Work alone, such as loading another version, adds only its
+            // progress below the end, which a reader elsewhere stays away from.
             .onChange(of: state.isWorking) { _, _ in
-                if !search.isActive, heldMessageID == nil { follow(proxy) }
+                if end.isFollowed, !search.isActive, heldMessageID == nil { follow(proxy) }
             }
             .onChange(of: state.conversationFocus) { _, focus in
                 guard let focus else { return }
@@ -695,10 +698,12 @@ private struct WorkspaceMessageList: View {
     private func endChanged(_ new: ConversationEndGeometry, proxy: ScrollViewProxy) {
         let old = end.geometry
         end.geometry = new
-        guard let old else { return }
         if new.isShown {
             end.isFollowed = true
-        } else if new.paneHeight != old.paneHeight {
+            return
+        }
+        guard let old else { return }
+        if new.paneHeight != old.paneHeight {
             guard end.isFollowed else { return }
             // The pane takes its new height as this layout ends; until
             // then a scroll to the end is still one for its earlier height.
@@ -866,6 +871,18 @@ private final class ConversationTextWidth {
 /// demonstrations listed alone. Read once, as the conversation shows again.
 private final class ConversationReveal {
     var leftDemonstrations = false
+}
+
+/// The design whose conversation shows, and how many messages it has.
+private struct ConversationExtent: Equatable {
+    let project: UUID
+    let messages: Int
+
+    @MainActor
+    init(_ state: AppState) {
+        project = state.projectEditingID
+        messages = state.messages.count
+    }
 }
 
 /// Where the conversation's end lies: the height of the conversation's
