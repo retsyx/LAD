@@ -101,9 +101,12 @@ private final class DemonstrationPlayer {
     }
 
     private func sync() {
+        // The moments of a camera on the move, which a Mac that reduces motion doesn't play.
+        var demonstrationView = state.viewportDemonstrationView
+        demonstrationView?.camera = state.demonstrationDisplay?.viewportCamera(reducingMotion: false)
         view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
                     projection: projection, demonstrationHiddenSolids: state.viewportDemonstrationHiddenSolids,
-                    demonstrationView: state.viewportDemonstrationView, solidTransforms: state.viewportSolidTransforms)
+                    demonstrationView: demonstrationView, solidTransforms: state.viewportSolidTransforms)
     }
 
     func cleanUp() {
