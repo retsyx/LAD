@@ -26,6 +26,8 @@ FLATTEST_CONE=1000.
 WIDEST_STEP,WIDEST_FACET=math.radians(61),math.radians(88)
 # Fewer than nine sides a turn can as well be designed ones.
 AMBIGUOUS_STEP,AMBIGUOUS_FACET=math.radians(41),math.radians(63)
+# Every recognized feature is an answer of its own. Only a faceted mesh has more flats than these.
+MOST_FEATURES=256
 
 
 def _unit(vector):
@@ -728,10 +730,10 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
         if not supported:
             return {"status":"no_result","payload":[],"diagnostics":[diagnostic("NO_ACCEPTABLE_FIT","No recognized region matches the requested families and local fitting policy",evidence_refs=[evidence["id"]])],"provenance":provenance}
         choices.append(supported)
-    count=math.prod(len(items) for items in choices)
-    if count>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED",f"Regional joint alternatives evaluate 64 of {count} combinations"))
+    count=math.prod(len(items) for items in choices);most=64 if len(choices)>1 else count
+    if count>most:diagnostics.append(diagnostic("BUDGET_EXHAUSTED",f"Regional joint alternatives evaluate {most} of {count} combinations"))
     candidates=[]
-    for chosen in itertools.islice(itertools.product(*choices),64):
+    for chosen in itertools.islice(itertools.product(*choices),most):
         members=copy.deepcopy(list(chosen));compiled=[];hard=[];soft=[]
         if constraints:
             # Regional recognition has already fitted finite source support.
@@ -747,7 +749,8 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
                 continue
         support={tid for member in members for tid in member["supporting_triangle_ids"]}
         observed={tid for record in records for tid in record["source_selection"]["triangle_ids"]}
-        unresolved=[{"triangle_id":tid,"category":"not_supported_by_this_alternative"} for tid in sorted(observed-support)]
+        # One feature leaves nearly all of a part, so the rest is counted: it is what the members' own triangles leave of the evidence.
+        unresolved=[{"category":"not_supported_by_this_alternative","triangle_count":len(observed-support)}]*bool(observed-support)
         dependencies={"source_hash":context["source_hash"],"evidence_dependencies":[record.get("dependencies",{}) for record in records]}
         candidate={"context_revision":context["id"],"context_ref":context["id"],"source_hash":context["source_hash"],"source_revision":context["id"],"based_on_revision":None,
                    "evidence_ids":[record["id"] for record in records],"family":members[0]["family"] if len(members)==1 else "joint","members":members,
@@ -758,9 +761,21 @@ def _recognized_candidates(context,records,requested,constraints,limit,tolerance
                    "conditioning_report":{m["id"]:m["conditioning_report"] for m in members},"complexity":{"members":len(members),"representation":"analytic_or_compact_line_arc_profile"},
                    "dependencies":dependencies,"dependency_fingerprint":canonical_digest(dependencies),"units":"mm","provenance":provenance}
         candidate["id"]="fit-"+canonical_digest(candidate)[:24];candidates.append(candidate)
-    candidates.sort(key=lambda c:(-sum(m["recognition_area"] for m in c["members"]),len(c["unresolved_evidence"]),c["id"]))
+    candidates.sort(key=lambda c:(-sum(m["recognition_area"] for m in c["members"]),c["id"]))
     if not candidates:return {"status":"no_result","payload":[],"diagnostics":diagnostics or [diagnostic("CONSTRAINT_CONFLICT","No recognized alternative satisfies the requested checked constraints")],"provenance":provenance}
-    return {"status":"partial" if diagnostics or any(c["unresolved_evidence"] for c in candidates) else "ok","payload":candidates[:limit],"diagnostics":diagnostics,"provenance":provenance}
+    status="partial" if diagnostics or any(c["unresolved_evidence"] for c in candidates) else "ok"
+    if len(choices)>1:
+        if len(candidates)>limit:diagnostics.append(_omitted(candidates,limit))
+    elif len(candidates)>MOST_FEATURES:
+        limit=MOST_FEATURES
+        diagnostics.append(diagnostic("FEATURES_OMITTED",f"These are the {limit} largest recognized features. {len(candidates)-limit} smaller ones are left out: fit fewer families, or recognize a smaller region.",omitted_count=len(candidates)-limit))
+    else:limit=len(candidates)
+    return {"status":status,"payload":candidates[:limit],"diagnostics":diagnostics,"provenance":provenance}
+
+
+def _omitted(candidates,limit):
+    left=", ".join(" + ".join(member["family"] for member in candidate["members"]) for candidate in candidates[limit:limit+8])
+    return diagnostic("ALTERNATIVES_OMITTED",f"{len(candidates)-limit} further alternatives fit too, but come after these: {left}{', ...' if len(candidates)>limit+8 else ''}. Name their families to get them.",severity="info",omitted_count=len(candidates)-limit)
 
 
 def _misfit(member):
@@ -891,7 +906,7 @@ def fit(context,evidence_records,families="auto",constraints=()):
         ranked=_ranked(candidates,lambda candidate:max(map(_misfit,candidate["members"])),lambda candidate:sum(FAMILIES.index(member["family"]) for member in candidate["members"]),
                        max(data["resolution"] for data in all_data),lambda candidate:len(candidate["unresolved_evidence"]))
         status="partial" if diagnostics or ranked[0]["unresolved_evidence"] else "ok"
-        if len(ranked)>limit:diagnostics.append(diagnostic("ALTERNATIVES_OMITTED",f"{len(ranked)-limit} further alternatives fit too, but are less simple or less close: {', '.join(' + '.join(member['family'] for member in candidate['members']) for candidate in ranked[limit:limit+8])}. Name their families to get them.",severity="info",omitted_count=len(ranked)-limit))
+        if len(ranked)>limit:diagnostics.append(_omitted(ranked,limit))
         return {"status":status,"payload":ranked[:limit],"diagnostics":diagnostics,"provenance":provenance}
     except (EvidenceError,ValueError,TypeError,KeyError,IndexError,np.linalg.LinAlgError) as error:
         conflict=getattr(error,"code",None)=="CONSTRAINT_CONFLICT"

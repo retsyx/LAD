@@ -1,4 +1,5 @@
 """Fitted analytic alternatives, joint hard relationships and profile evidence."""
+import json
 import math
 from pathlib import Path
 import sys
@@ -235,6 +236,32 @@ class FitTests(unittest.TestCase):
         c=ctx(*globe(5,24,30,45),fit_policy={"max_candidates":1});result=fit(c,[evidence(c)])
         self.assertEqual((result["status"],[candidate["family"] for candidate in result["payload"]]),("ok",["cone"]))
         note,=result["diagnostics"];self.assertEqual((note["code"],note["omitted_count"]),("ALTERNATIVES_OMITTED",1));self.assertIn("sphere",note["message"])
+
+    def test_every_recognized_feature_is_returned(self):
+        import cadquery as cq
+        from mesh_edits import compile_edit
+        from mesh_tools import _summary
+        import worker
+        centers=[(20.*x-50,20.*y-50) for x in range(6) for y in range(6)]
+        points,triangles=cq.Workplane().box(120,120,8).faces(">Z").workplane().pushPoints(centers).hole(6).val().tessellate(.05,.2)
+        c=ctx([p.toTuple() for p in points],triangles);e=evidence(c,{"kind":"recognize","scope":"all"})
+        # The top and bottom, and the four sides.
+        for families,holes,flats in (("auto",36,6),(["cylinder"],36,0)):
+            result=fit(c,[e],families=families);found=[member for candidate in result["payload"] for member in candidate["members"]];bores=[m for m in found if m["family"]=="cylinder"]
+            self.assertEqual((len(result["payload"]),len(bores),len(found)-len(bores)),(holes+flats,holes,flats))
+            at=sorted(tuple(np.round(m["geometry"]["origin"][:2],4)+0.) for m in bores);self.assertEqual(at,sorted(centers))
+            self.assertTrue(np.allclose([m["geometry"]["radius"] for m in bores],3,atol=1e-5));self.assertNotIn("FEATURES_OMITTED",[d["code"] for d in result["diagnostics"]])
+            # The answer and its record are about as large as the features, however large the part is.
+            shown=_summary(result);self.assertEqual([item["id"] for item in shown["payload"]],[item["id"] for item in result["payload"]])
+            self.assertLess(len(json.dumps(shown)),1000*len(shown["payload"]));self.assertLess(len(json.dumps(result)),20*len(triangles)+5000*len(found))
+        hole=result["payload"][30];left,=hole["unresolved_evidence"];self.assertEqual(left["triangle_count"],len(triangles)-len(hole["members"][0]["supporting_triangle_ids"]))
+        edit={"kind":"body","operation":"create","body_id":"pin","tool":{"fit_candidate":hole["id"],"extent":{"mode":"observed"}}}
+        plan=compile_edit(c,{"id":"r0","script":None,"state":{"body_ids":[]}},edit,lambda *_:hole)
+        self.assertAlmostEqual(worker.build_shape({"title":"Pin","summary":"One hole","units":"mm","script":plan["script"]}).Volume(),72*math.pi,places=2)
+        # Only more features than anyone could go through are cut, and counted.
+        many=[{**e["recognition_records"][-1],"id":f"recognition-{i}","area":float(i)} for i in range(300)]
+        cut=fit(c,[{**e,"recognition_records":many}],families=[many[0]["family"]]);self.assertEqual([item["members"][0]["recognition_record_id"] for item in cut["payload"]],[f"recognition-{i}" for i in range(299,43,-1)])
+        self.assertEqual([(d["code"],d["omitted_count"]) for d in cut["diagnostics"]],[("FEATURES_OMITTED",44)]);self.assertEqual(_summary(cut)["payload"][-1]["omitted_count"],192)
 
     def test_a_partial_fit_names_the_faces_that_stray_between_their_corners(self):
         # A shaft with a flat, whose last two triangles have all their corners on the round.

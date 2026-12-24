@@ -271,6 +271,15 @@ def _compact(value,depth=0):
     return value
 
 
+def _summary(result):
+    """What the agent reads at once. Of many recognized features it is only what tells them apart."""
+    features=result.get("payload")
+    if not isinstance(features,list) or len(features)<=16:return _compact(result)
+    shown=[{"id":item["id"],"members":[{key:member[key] for key in ("id","family","geometry","observed_extent")} for member in item["members"]]} for item in features[:64]]
+    listed=[*map(_compact,shown),*[{"omitted_count":len(features)-64,"available_in":"recordPath"}]*(len(features)>64)]
+    return {**_compact({key:value for key,value in result.items() if key!="payload"}),"payload":listed}
+
+
 def _refused_export(context,verified):
     """Why a STEP file did not pass its own comparison, and what can be done."""
     checks=[*verified["validity_checks"],*verified["representation_checks"],
@@ -337,7 +346,7 @@ class _Results:
         self.cancel=_exit_at(self.limit-LAST_SECONDS)
 
     def write(self,result,*,native_preview=False,program_available=False,step_available=False):
-        metadata=_compact(result)
+        metadata=_summary(result)
         metadata.update(native_preview=native_preview,program_available=program_available,step_available=step_available)
         # Until both files are whole, and never between the two, the process may end.
         names=("mesh-record.json","mesh-result.json")

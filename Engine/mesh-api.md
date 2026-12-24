@@ -141,6 +141,11 @@ otherwise `CORNERS_ONLY` says so. `ambiguous_parameters` contains
 by more than the tolerance, and `arcs_or_straight_sides` where fewer than nine to a
 turn could as well be straight sides.
 
+The features of one recognized record are not alternatives to each other, so
+`max_candidates` does not cut them: all are returned, or the 256 largest with
+`FEATURES_OMITTED`. Of more than 16, the tool text has the IDs, geometry and extents
+of the first 64; `recordPath` has the rest.
+
 Fitting a cylinder does not establish whether it is a boss, bore or hollow wall.
 That material decision belongs to the edit. Mesh-only fits survive unrelated
 CAD edits; CAD-dependent evidence and datums retain their exact dependencies.
