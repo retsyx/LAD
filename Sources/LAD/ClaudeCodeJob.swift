@@ -556,6 +556,9 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     }
 
     private func handleResult(_ object: [String: Any]) {
+        // A resumed session first notes each background command that ended with
+        // its earlier process, before it takes up the request. No turn ran.
+        if (object["origin"] as? [String: Any])?["kind"] as? String == "task-notification", object["num_turns"] as? Int == 0 { return }
         heldCommentary = nil
         resultCount += 1
         let subtype = object["subtype"] as? String ?? "error"

@@ -57,6 +57,25 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertTrue(capture.events.contains { $0.title == "Session resumed" })
     }
 
+    /// The frames of Claude Code 2.1.357 resuming a session whose process was
+    /// stopped while two background commands ran.
+    func testASessionResumedAfterBackgroundCommandsWereStoppedStillTakesTheRequest() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        for _ in range(2):
+            init()
+            send({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 0, 'result': '', 'stop_reason': None,
+                  'origin': {'kind': 'task-notification'}})
+        time.sleep(0.2)
+        init()
+        result({'status': 'message', 'message': 'Continued.', 'model': None})
+        """)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        let data = try await fixture.job(capture: capture, resuming: true).run(input: Data("Add a hole".utf8))
+        XCTAssertEqual(try message(AgentTaskResponse(data: data, additions: 0)), "Continued.")
+        XCTAssertEqual(capture.events.filter { $0.title == "Task finished" }.map(\.status), ["completed"])
+    }
+
     func testUnresumableSessionIsReportedBeforeAnyTaskStarts() async throws {
         // Claude Code reports an unknown session as an error result without
         // starting a session.
