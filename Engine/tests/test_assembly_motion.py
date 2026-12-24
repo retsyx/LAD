@@ -125,6 +125,38 @@ result.add(cq.Solid.makeBox(2,3,4), name='Arm', loc=cq.Location((20,0,0)), metad
             with self.subTest(index=index), self.assertRaises(ModelError):
                 validate_assembly_motion(value, physical_parts())
 
+    def test_positions_that_round_past_a_limit_are_at_it_and_others_fail(self):
+        for kind in ("revolute", "slider"):
+            for limit in (0, 0.001, 1.1, 110, 28274.333882308138, 1e8):
+                for side in (1, -1):
+                    def position(value):
+                        motion = definition()
+                        motion["joints"][0].update(type=kind, position=side * value, limits=sorted((side * limit, -side * 7)))
+                        return validate_assembly_motion(motion, physical_parts())["joints"][0]["position"]
+
+                    with self.subTest(kind=kind, limit=limit, side=side):
+                        self.assertEqual(position(limit), side * limit)
+                        self.assertEqual(position(math.nextafter(limit, math.inf)), side * limit)
+                        self.assertEqual(position(limit - 0.0005), side * (limit - 0.0005))
+                        with self.assertRaisesRegex(ModelError, "limits must contain the initial position"):
+                            position(limit + 1e-5)
+
+    def test_followers_reach_limits_that_match_their_drivers(self):
+        for teeth in range(8, 61):
+            for limit in (33.3, 75, 110):
+                # The follower's exact end, rounded on the way.
+                end = -limit * teeth / 25
+                motion = coupled_definition({"type": "linear", "ratio": -teeth / 25})
+                motion["joints"][0].update(position=limit, limits=[0, limit])
+                motion["joints"][1]["limits"] = [end, 0]
+                with self.subTest(teeth=teeth, limit=limit):
+                    position = validate_assembly_motion(motion, physical_parts())["joints"][1]["position"]
+                    self.assertGreaterEqual(position, end)
+                    self.assertAlmostEqual(position, end, delta=1e-12)
+                    motion["joints"][1]["limits"] = [end + 1e-5, 0]
+                    with self.assertRaisesRegex(ModelError, "limits must contain the initial position"):
+                        validate_assembly_motion(motion, physical_parts())
+
     def test_bad_construction_metadata_rejects_candidate(self):
         script = "result=cq.Assembly(cq.Solid.makeBox(1,2,3), metadata={'lad_motion':{}})"
         with self.assertRaisesRegex(ModelError, "Assembly motion requires"):

@@ -15,6 +15,9 @@ MAX_TOTAL_COUPLING_SAMPLES = 65536
 MAX_PARTS = 8192
 MAX_GROUNDED = 4096
 AXIS_TOLERANCE = 1e-6
+# How far past a limit rounding can place a joint that is at it, in degrees or
+# millimeters. The app uses the same tolerance.
+LIMIT_TOLERANCE = 1e-6
 
 
 class AssemblyMotionError(ValueError):
@@ -57,6 +60,14 @@ def _unit(value, label):
     if not math.isfinite(length) or abs(length - 1) > AXIS_TOLERANCE:
         _fail(f"The assembly {label} must be a unit vector.")
     return [component / length for component in vector]
+
+
+def _settled(position, limits):
+    """The position, or the limit that it is just past."""
+    if limits is None:
+        return position
+    limit = min(max(position, limits[0]), limits[1])
+    return limit if abs(position - limit) <= LIMIT_TOLERANCE else position
 
 
 def _dot(a, b):
@@ -171,6 +182,7 @@ def validate_motion(definition, parts):
             if max(abs(lower), abs(upper)) > 1e9 or lower > upper:
                 _fail("Assembly joint limits must be finite and ordered.")
             normalized["limits"] = [lower, upper]
+            normalized["position"] = _settled(position, normalized["limits"])
         if kind == "fixed" and (position != 0 or "limits" in joint):
             _fail("Fixed assembly joints cannot have a position or limits.")
         normalized_joints.append(normalized)
@@ -178,6 +190,7 @@ def validate_motion(definition, parts):
     normalized_couplings = _validate_couplings(definition.get("couplings", []), joints, normalized_joints)
     for joint in normalized_joints:
         limits = joint.get("limits")
+        joint["position"] = _settled(joint["position"], limits)
         if limits is not None and not limits[0] <= joint["position"] <= limits[1]:
             _fail(f"Assembly joint limits must contain the initial position of {joint['name']}.")
 
@@ -297,7 +310,8 @@ def _validate_couplings(couplings, authored_joints, joints):
                 _fail("A coupling advance requires a period.")
             else:
                 limits = by_id[driver].get("limits")
-                if limits is None or limits[0] < points[0][0] or limits[1] > points[-1][0]:
+                if (limits is None or limits[0] < points[0][0] - LIMIT_TOLERANCE
+                        or limits[1] > points[-1][0] + LIMIT_TOLERANCE):
                     _fail("A nonperiodic coupling's driver needs motion limits within its sample range.")
         normalized_couplings.append(normalized)
 

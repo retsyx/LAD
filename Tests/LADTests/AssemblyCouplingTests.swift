@@ -45,6 +45,24 @@ final class AssemblyCouplingTests: XCTestCase {
         XCTAssertThrowsError(try motion.move(parts: parts, to: ["a": 40], driving: "a"))
     }
 
+    func testFollowerReachesALimitThatMatchesItsDrivers() throws {
+        for teeth in 8...60 {
+            for limit in [33.3, 75, 110] {
+                // The follower's exact end, rounded on the way.
+                let end = -limit * Double(teeth) / 25
+                var motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -Double(teeth) / 25))
+                motion.joints[0].limits = [0, limit]; motion.joints[1].limits = [end, 0]
+                let pose = try motion.move(parts: parts, to: ["a": limit], driving: "a")
+                let position = try XCTUnwrap(pose.positions["b"])
+                XCTAssertGreaterThanOrEqual(position, end)
+                XCTAssertEqual(position, end, accuracy: 1e-12)
+                XCTAssertEqual(try motion.solve(parts: parts, positions: pose.positions), pose)
+                motion.joints[1].limits = [end + 1e-5, 0]
+                XCTAssertThrowsError(try motion.move(parts: parts, to: ["a": limit], driving: "a"))
+            }
+        }
+    }
+
     func testIndependentPositionsOmitFollowersAndFixedJoints() throws {
         var motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
         motion.joints[2].type = .fixed

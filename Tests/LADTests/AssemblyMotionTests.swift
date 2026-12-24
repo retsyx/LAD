@@ -83,6 +83,50 @@ final class AssemblyMotionTests: XCTestCase {
         XCTAssertNoThrow(try motion.move(parts: pair, to: ["hinge": -45], driving: "hinge"))
     }
 
+    func testPositionThatRoundsPastALimitIsAtItAndOthersAreRejected() throws {
+        for type in [AssemblyJoint.Kind.revolute, .slider] {
+            for limit in [0, 0.001, 1.1, 110, 28274.333882308138, 1e8] {
+                for side in [1.0, -1] {
+                    var motion = hinge()
+                    motion.joints[0].type = type; motion.joints[0].limits = [side * limit, -side * 7].sorted()
+                    for driving in ["hinge", nil] {
+                        func reached(_ position: Double) throws -> Double? {
+                            try motion.move(parts: pair, to: ["hinge": side * position], driving: driving).positions["hinge"]
+                        }
+                        let message = "\(type) \(side * limit)"
+                        XCTAssertEqual(try reached(limit), side * limit, message)
+                        XCTAssertEqual(try reached(limit.nextUp), side * limit, message)
+                        XCTAssertEqual(try reached(limit - 0.0005), side * (limit - 0.0005), message)
+                        XCTAssertThrowsError(try reached(limit + 1e-5), message) {
+                            XCTAssertEqual($0.localizedDescription, "The position of Hinge is outside its motion limits.")
+                        }
+                    }
+                    motion.joints[0].position = side * limit.nextUp
+                    XCTAssertEqual(try motion.solve(parts: pair).positions["hinge"], side * limit)
+                    motion.joints[0].position = side * (limit + 1e-5)
+                    XCTAssertThrowsError(try motion.solve(parts: pair))
+                }
+            }
+        }
+    }
+
+    func testClosedMechanismRestingOnALimitIsAtItAndCanBeSolvedAgain() throws {
+        for step in 1...400 {
+            // Turning the crank halfway back pushes the piston to its limit.
+            let crank = 5 + Double(step) * 0.4, limit = PlanarLinkage.pistonX(crank / 2) - PlanarLinkage.pistonX(crank)
+            var linkage = PlanarLinkage.sliderCrank(at: crank)
+            linkage.motion.joints[3].limits = [-200, limit]
+            let pose = try linkage.motion.move(parts: linkage.parts, to: ["crank": -crank / 2], driving: "crank")
+            XCTAssertLessThanOrEqual(try XCTUnwrap(pose.positions["slide"]), limit)
+            XCTAssertEqual(try XCTUnwrap(pose.positions["slide"]), limit, accuracy: 1e-6)
+            let again = try linkage.motion.solve(parts: linkage.parts, positions: pose.positions)
+            for (id, position) in pose.positions { XCTAssertEqual(try XCTUnwrap(again.positions[id]), position, accuracy: 1e-9, id) }
+            XCTAssertNoThrow(try linkage.motion.move(parts: linkage.parts, from: pose.positions, to: ["crank": 0], driving: "crank"))
+            XCTAssertThrowsError(try linkage.motion.move(parts: linkage.parts, from: pose.positions,
+                                                         to: ["crank": -crank / 2 - 0.1], driving: "crank"))
+        }
+    }
+
     func testClosedFourBarUpdatesPassiveJointsAndPreservesBranchContinuity() throws {
         let (motion, parts) = fourBar()
         let pose = try motion.move(parts: parts, to: ["a": 30], driving: "a")

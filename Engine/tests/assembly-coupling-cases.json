@@ -146,6 +146,39 @@
         {"drivers": {"a": 60}, "expected": {"b": 0, "c": 1}},
         {"drivers": {"a": -180}, "expected": {"b": 30, "c": 61}}
       ]
+    },
+    {
+      "name": "gears whose matching limits round apart",
+      "joints": [
+        {"id": "a", "name": "Driver", "type": "revolute", "parent": "x", "child": "y", "position": 33.3, "limits": [0, 33.3]},
+        {"id": "b", "name": "Follower", "type": "revolute", "parent": "z", "child": "w", "limits": [-26.639999999999997, 0]}
+      ],
+      "couplings": [{"id": "mesh", "type": "linear", "driver": "a", "follower": "b", "ratio": -0.8}],
+      "initial": {"a": 33.3, "b": -26.64},
+      "samples": [
+        {"drivers": {"a": 0}, "expected": {"b": 0}},
+        {"drivers": {"a": 33.300000000000004}, "expected": {"a": 33.3, "b": -26.64}}
+      ]
+    },
+    {
+      "name": "rack whose limit is its pinion's in millimeters",
+      "joints": [
+        {"id": "a", "name": "Driver", "type": "revolute", "parent": "x", "child": "y", "position": 270, "limits": [0, 270]},
+        {"id": "c", "name": "Third", "type": "slider", "parent": "u", "child": "v", "limits": [0, 28.274333882308134]}
+      ],
+      "couplings": [{"id": "rack", "type": "linear", "driver": "a", "follower": "c", "ratio": 0.10471975511965977}],
+      "initial": {"a": 270, "c": 28.274333882308138},
+      "samples": [{"drivers": {"a": 135}, "expected": {"c": 14.137166941154069}}]
+    },
+    {
+      "name": "bounded cam whose last sample rounds below its driver's limit",
+      "joints": [
+        {"id": "a", "name": "Driver", "type": "slider", "parent": "x", "child": "y", "position": 0, "limits": [0, 6.6000000000000005]},
+        {"id": "b", "name": "Follower", "type": "slider", "parent": "z", "child": "w"}
+      ],
+      "couplings": [{"id": "cam", "type": "table", "driver": "a", "follower": "b", "samples": [[0, 0], [3.3, 4], [6.6, 1]]}],
+      "initial": {"a": 0, "b": 0},
+      "samples": [{"drivers": {"a": 6.6000000000000005}, "expected": {"b": 1}}]
     }
   ],
   "invalid": [
@@ -166,6 +199,8 @@
     {"name": "bounded table driver without limits",
      "couplings": [{"id": "k", "type": "table", "driver": "a", "follower": "b", "samples": [[0, 0], [90, 1]]}]},
     {"name": "bounded table driver limits beyond its samples", "driverLimits": [-10, 90],
+     "couplings": [{"id": "k", "type": "table", "driver": "a", "follower": "b", "samples": [[0, 0], [90, 1]]}]},
+    {"name": "bounded table driver limits just beyond its samples", "driverLimits": [0, 90.0001],
      "couplings": [{"id": "k", "type": "table", "driver": "a", "follower": "b", "samples": [[0, 0], [90, 1]]}]},
     {"name": "follower of two couplings",
      "couplings": [{"id": "k", "type": "linear", "driver": "a", "follower": "b", "ratio": 1},

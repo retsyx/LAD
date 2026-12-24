@@ -62,6 +62,17 @@ struct AssemblyJoint: Codable, Sendable, Equatable, Identifiable {
     var isMovable: Bool { type != .fixed }
     var unit: String { type == .revolute ? "°" : "mm" }
 
+    /// How far past a limit rounding and closure can place a joint that is at
+    /// it, in degrees or millimeters. The worker uses the same tolerance.
+    static let limitTolerance = 1e-6
+
+    /// `position`, or the limit that it is just past.
+    func settled(_ position: Double) -> Double {
+        guard let limits, limits.count == 2 else { return position }
+        let limit = min(limits[1], max(limits[0], position))
+        return abs(position - limit) <= Self.limitTolerance ? limit : position
+    }
+
     private enum CodingKeys: String, CodingKey { case id, name, type, parent, child, position, limits }
 
     init(id: String, name: String? = nil, type: Kind, parent: String, child: String,
@@ -249,7 +260,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         for index in drivers.isEmpty ? moved : drivers where reached == nil {
             reached = try follow(index, from: begin, to: end, home: home, graph: graph)
         }
-        guard let reached, (try? checkLimits(graph.resolve(reached))) != nil else { throw closureError(driving) }
+        guard let reached, (try? resolved(reached, graph: graph)) != nil else { throw closureError(driving) }
         return try solve(graph: graph, positions: coordinates(reached), driving: driving)
     }
 
@@ -319,9 +330,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         guard supplied.allSatisfy({ $0.isFinite && abs($0) <= 1e9 }) else {
             throw LADError.message("The design's assembly pose contains an invalid joint position.")
         }
-        let values = graph.resolve(supplied)
-        try checkLimits(values)
-        return values
+        return try resolved(supplied, graph: graph)
     }
 
     private func solve(graph: Graph, positions: [String: Double], driving: String? = nil,
@@ -396,10 +405,9 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
             }
             guard Self.isClosed(evaluated.residual, scale: graph.scale) else { throw closureError(driving) }
         }
-        for index in free.indices { values[free[index]] = x[index] * factors[index] }
+        for index in free.indices { values[free[index]] = joints[free[index]].settled(x[index] * factors[index]) }
         if !graph.couplings.isEmpty {
-            values = graph.resolve(values)
-            do { try checkLimits(values) } catch { throw closureError(driving) }
+            do { values = try resolved(values, graph: graph) } catch { throw closureError(driving) }
         }
         var transforms = [Int: [Double]]()
         for (part, matrix) in evaluated.poses {
@@ -585,7 +593,11 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         return pose
     }
 
-    private func checkLimits(_ values: [Double]) throws {
+    /// `positions` with every follower where its driver puts it. All are
+    /// within their limits.
+    private func resolved(_ positions: [Double], graph: Graph) throws -> [Double] {
+        func settled(_ values: [Double]) -> [Double] { zip(joints, values).map { $0.settled($1) } }
+        let values = settled(graph.resolve(settled(positions)))
         for (index, joint) in joints.enumerated() {
             guard values[index].isFinite, abs(values[index]) <= 1e9,
                   joint.type != .fixed || abs(values[index]) <= 1e-12,
@@ -593,6 +605,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
                 throw LADError.message("The position of \(joint.name) is outside its motion limits.")
             }
         }
+        return values
     }
 
     private func closureError(_ driving: String?) -> LADError {
@@ -703,7 +716,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
             }
             if let limits = joint.limits {
                 guard limits.count == 2, limits.allSatisfy({ $0.isFinite && abs($0) <= 1e9 }),
-                      limits[0] <= limits[1], joint.position >= limits[0], joint.position <= limits[1] else {
+                      limits[0] <= limits[1], (limits[0]...limits[1]).contains(joint.settled(joint.position)) else {
                     throw LADError.message("The motion limits for \(joint.name) are invalid.")
                 }
             }
@@ -812,7 +825,8 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
                     }
                 } else {
                     guard coupling.advance == nil, let limits = joints[driver].limits,
-                          limits[0] >= law.xs[0], limits[1] <= law.xs[law.xs.count - 1] else {
+                          limits[0] >= law.xs[0] - AssemblyJoint.limitTolerance,
+                          limits[1] <= law.xs[law.xs.count - 1] + AssemblyJoint.limitTolerance else {
                         throw invalid("needs a driver with motion limits within its sample range")
                     }
                 }

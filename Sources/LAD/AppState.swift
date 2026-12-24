@@ -2319,9 +2319,9 @@ final class AppState {
     private func acceptAssemblyPose(_ pose: AssemblyPose, revisionID: UUID, fit: Bool = false, restoring: Bool = false,
                                     grab: AssemblyGrabSession? = nil) {
         assemblyMotionError = nil; restoringJointPositions = nil
+        requestedJointPositions = pose.positions
         if assemblyPose != pose {
             assemblyPose = pose
-            requestedJointPositions = pose.positions
             agentStateGeneration &+= 1
             refreshMeasurements()
         }

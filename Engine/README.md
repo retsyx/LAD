@@ -192,7 +192,9 @@ Joint types are `fixed`, `revolute` and `slider`. A zero-position mate aligns
 its connector frames; a revolute position rotates about the parent connector's
 Z axis in degrees, and a slider position translates along that axis in mm.
 `position` defaults to zero, and optional `[lower, upper]` limits must contain
-it. Fixed joints accept only zero position and no limits. Frames need not
+it. A position less than 1e-6 past a limit is at it, in the worker and the app:
+rounding in limits and ratios and the closure tolerance leave that much.
+Fixed joints accept only zero position and no limits. Frames need not
 coincide in the construction pose. Closed loops and multiple grounded parts
 are allowed, with at least one grounded physical part in each connected joint
 component. Definitions are bounded to 1,024 connectors and 256 joints.

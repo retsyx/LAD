@@ -99,6 +99,40 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedPositionThatRoundsPastALimitOpensAtTheLimitUnlikeOneBeyondIt() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (saved, shown) in [(120.00000000000001, 120.0), (120.01, 0)] {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+            state.newProjectWithSubmittedRequest()
+            var limited = motion
+            limited.joints[0].limits = [0, 120]
+            var preview = PreviewMesh(vertices: [[0,0,0]], triangles: [[0,0,0]], edges: [], bounds: [-10,0,0,12,4,6],
+                                      volume: 56, area: 112, solids: 2, faces: 12, buildSeconds: 0, threads: 1, stepPath: "motion-fixture")
+            preview.parts = parts; preview.assemblyMotion = limited
+            preview.assemblyPose = try limited.solve(parts: parts)
+            let revision = ProjectRevision(model: model, preview: preview, parts: parts, jointPositions: ["hinge": saved])
+            state.revisions = [revision]; state.selectedRevisionID = revision.id
+            XCTAssertTrue(state.loadStoredRevision())
+            try await waitForPose(state)
+            XCTAssertEqual(state.assemblyPose?.positions, ["hinge": shown])
+            XCTAssertEqual(state.assemblyMotionError == nil, shown == 120)
+            // The joint is where it is shown, also when asked just past it.
+            state.setJointPosition("hinge", to: 120)
+            try await waitForPose(state)
+            state.setJointPosition("hinge", to: 120.0000001)
+            try await waitForPose(state)
+            XCTAssertEqual(state.jointPosition(limited.joints[0]), 120)
+            XCTAssertNil(state.assemblyMotionError)
+            state.setJointPosition("hinge", to: 120.0001)
+            try await waitForPose(state)
+            XCTAssertEqual(state.jointPosition(limited.joints[0]), 120)
+            XCTAssertEqual(state.assemblyMotionError, "The position of Arm angle is outside its motion limits.")
+            await state.prepareToQuit()
+        }
+    }
+
+    @MainActor
     func testJointControlsKeepAClosedMechanismInItsConfiguration() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
