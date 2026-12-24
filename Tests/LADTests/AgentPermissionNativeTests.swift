@@ -189,6 +189,165 @@ final class AgentPermissionNativeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRequestMadeWhileLADIsHiddenIsAskedOnceWhenLADIsShown() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        for state in ["ordinary", "showing another sheet", "minimized"] {
+            let preferences = TestPreferences(), dock = DockAttention()
+            let controller = AgentPermissionController(defaults: preferences.defaults, presenter: dock.presenter())
+            let owner = makeWindow(title: "Hidden permission test")
+            let occupied = state == "showing another sheet" ? occupy(owner) : nil
+            defer {
+                if let occupied { owner.endSheet(occupied); occupied.close() }
+                owner.close()
+            }
+            if state == "minimized" {
+                owner.miniaturize(nil)
+                try await waitUntil { owner.isMiniaturized }
+            }
+            try await hideTests()
+            defer { NSApplication.shared.unhideWithoutActivation() }
+            let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+            defer { probe.task?.cancel() }
+            try await waitUntil { dock.requested == 1 }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertNil(probe.result, "Nobody was asked yet: \(state).")
+            XCTAssertTrue(NSApplication.shared.isHidden, "A request must not bring LAD back: \(state).")
+            XCTAssertEqual(permissionWindows(), [])
+
+            NSApplication.shared.unhideWithoutActivation()
+            try await waitUntil { !self.permissionWindows().isEmpty }
+            let window = try XCTUnwrap(permissionWindows().first)
+            XCTAssertTrue(window.sheetParent === (occupied == nil ? owner : nil))
+            XCTAssertTrue(try contents(of: window).request.contains("Use a helper"))
+            try await hideTests()
+            NSApplication.shared.unhideWithoutActivation()
+            try await waitUntil { owner.isVisible && window.isVisible }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(permissionWindows(), [window], "The request is there once: \(state).")
+            XCTAssertNil(probe.result)
+            XCTAssertEqual(dock.requested, 1)
+            XCTAssertEqual(dock.pending, 1)
+
+            try button(titled: "Allow", in: window).performClick(nil)
+            try await waitUntil { probe.result != nil }
+            XCTAssertTrue(try XCTUnwrap(probe.result).get().allowed)
+            XCTAssertEqual(dock.pending, 0, "The Dock must not go on asking for an answered request.")
+            try await waitUntil { self.permissionWindows().isEmpty }
+        }
+    }
+
+    @MainActor
+    func testRequestSurvivesHidingLADAndMinimizingItsWindow() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let preferences = TestPreferences()
+        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: DockAttention().presenter())
+        let owner = makeWindow(title: "Out of sight permission test")
+        defer { owner.close() }
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        defer { probe.task?.cancel() }
+        try await waitUntil { owner.attachedSheet != nil }
+        let sheet = try XCTUnwrap(owner.attachedSheet)
+
+        try await hideTests()
+        defer { NSApplication.shared.unhideWithoutActivation() }
+        try await Task.sleep(for: .milliseconds(300))
+        NSApplication.shared.unhideWithoutActivation()
+        try await waitUntil { sheet.isVisible }
+        owner.miniaturize(nil)
+        try await waitUntil { owner.isMiniaturized }
+        try await Task.sleep(for: .milliseconds(300))
+        owner.deminiaturize(nil)
+        try await waitUntil { sheet.isVisible }
+
+        XCTAssertNil(probe.result)
+        XCTAssertEqual(permissionWindows(), [sheet])
+        try button(titled: "Deny", in: sheet).performClick(nil)
+        try await waitUntil { probe.result != nil }
+        XCTAssertEqual(try XCTUnwrap(probe.result).get(), AgentPermissionDecision(allowed: false, source: .user, rememberedPolicy: nil))
+    }
+
+    @MainActor
+    func testRequestMadeForAMinimizedWindowIsAsked() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let preferences = TestPreferences()
+        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: DockAttention().presenter())
+        let owner = makeWindow(title: "Minimized permission test")
+        defer { owner.close() }
+        owner.miniaturize(nil)
+        try await waitUntil { owner.isMiniaturized }
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        defer { probe.task?.cancel() }
+        try await waitUntil { owner.attachedSheet?.isVisible == true }
+        try button(titled: "Allow", in: XCTUnwrap(owner.attachedSheet)).performClick(nil)
+        try await waitUntil { probe.result != nil }
+        XCTAssertTrue(try XCTUnwrap(probe.result).get().allowed)
+    }
+
+    @MainActor
+    func testRequestsEndWhileLADIsHiddenWithoutBringingItBack() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let preferences = TestPreferences(), dock = DockAttention()
+        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: dock.presenter())
+        let closing = makeWindow(title: "Closed while waiting"), closed = makeWindow(title: "Closed before"), open = makeWindow(title: "Open")
+        defer { for window in [closing, closed, open] { window.close() } }
+        closed.close()
+        try await hideTests()
+        defer { NSApplication.shared.unhideWithoutActivation() }
+        func ask(_ owner: NSWindow) -> NativePermissionProbe {
+            NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        }
+
+        let orphan = ask(closed)
+        try await waitUntil { orphan.result != nil }
+        assertCancelled(orphan)
+        let waiting = ask(closing)
+        try await waitUntil { dock.pending == 1 }
+        closing.close()
+        try await waitUntil { waiting.result != nil }
+        assertCancelled(waiting)
+        XCTAssertEqual(dock.pending, 0)
+
+        let stopped = ask(open)
+        try await waitUntil { dock.pending == 1 }
+        stopped.task?.cancel()
+        try await waitUntil { stopped.result != nil }
+        assertCancelled(stopped)
+        XCTAssertEqual(dock.pending, 0)
+        let decided = ask(open)
+        try await waitUntil { dock.pending == 1 }
+        controller.policy = .alwaysDeny
+        try await waitUntil { decided.result != nil }
+        XCTAssertEqual(try XCTUnwrap(decided.result).get(), AgentPermissionDecision(allowed: false, source: .policy, rememberedPolicy: .alwaysDeny))
+        XCTAssertEqual(dock.pending, 0)
+
+        XCTAssertTrue(NSApplication.shared.isHidden, "Ending a request must not bring LAD back.")
+        NSApplication.shared.unhideWithoutActivation()
+        try await waitUntil { open.isVisible }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(permissionWindows(), [], "An ended request must not be asked later.")
+    }
+
+    /// Hides this test process, which has no Dock icon and is not the user's app.
+    @MainActor
+    private func hideTests() async throws {
+        NSApplication.shared.hide(nil)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !NSApplication.shared.isHidden {
+            guard ContinuousClock.now < deadline else { throw XCTSkip("The window server did not hide the test process.") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @MainActor
+    private func permissionWindows() -> [NSWindow] {
+        NSApplication.shared.windows.filter { $0.title == "Agent Permission" && $0.isVisible }
+    }
+
     /// As long as an agent may make them.
     private static let longRequest: (operation: String, reason: String) = {
         let words = String(repeating: "Install the optional meshing helper into an isolated environment. ", count: 40)
@@ -252,7 +411,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     @MainActor
     private func fallbackPanel() async throws -> NSWindow {
         func shown() -> NSWindow? {
-            NSApplication.shared.windows.first { $0.title == "Agent Permission" && $0.isVisible && $0.sheetParent == nil }
+            permissionWindows().first { $0.sheetParent == nil }
         }
         try await waitUntil { shown() != nil }
         return try XCTUnwrap(shown())
@@ -267,7 +426,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     @MainActor
     private func makeWindow(title: String) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 160, y: 160, width: 520, height: 300),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = title
         window.isReleasedWhenClosed = false
         window.orderFront(nil)
@@ -319,5 +478,20 @@ private final class NativePermissionProbe {
             do { self?.result = .success(try await controller.request(operation: operation, reason: reason, consequence: consequence, window: owner)) }
             catch { self?.result = .failure(error) }
         }
+    }
+}
+
+/// Stands in for the Dock, so that no test asks for the user's attention.
+@MainActor
+private final class DockAttention {
+    private(set) var requested = 0
+    private var open = Set<Int>()
+    var pending: Int { open.count }
+
+    func presenter() -> NativeAgentPermissionPresenter {
+        let presenter = NativeAgentPermissionPresenter()
+        presenter.requestAttention = { self.requested += 1; self.open.insert(self.requested); return self.requested }
+        presenter.cancelAttention = { self.open.remove($0) }
+        return presenter
     }
 }

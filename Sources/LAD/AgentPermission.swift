@@ -82,11 +82,14 @@ final class AgentPermissionController: ObservableObject {
     private var queue: [UUID] = []
     private var activeID: UUID?
     private var presentation: AgentPermissionPresentation?
+    /// While LAD is hidden, AppKit reports open windows just like closed ones.
+    private let closedWindows = NSHashTable<NSWindow>.weakObjects()
 
     init(defaults: UserDefaults = .standard, presenter: (any AgentPermissionPresenting)? = nil) {
         self.defaults = defaults
         self.presenter = presenter ?? NativeAgentPermissionPresenter()
         policy = defaults.string(forKey: Self.preferenceKey).flatMap(AgentPermissionPolicy.init(rawValue:)) ?? .ask
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
     }
 
     func request(operation: String, reason: String, consequence: String? = nil,
@@ -107,13 +110,6 @@ final class AgentPermissionController: ObservableObject {
                                       continuation: continuation, cancellation: cancellation)
                 pending[id] = request
                 queue.append(id)
-                if let window {
-                    let ownerID = ObjectIdentifier(window)
-                    request.closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
-                        object: window, queue: .main) { [weak self] _ in
-                            MainActor.assumeIsolated { self?.ownerClosing(ownerID) }
-                        }
-                }
                 advance()
             }
         } onCancel: { [weak self] in
@@ -130,7 +126,7 @@ final class AgentPermissionController: ObservableObject {
         // Drain a snapshot without presenting another sheet between results.
         for id in queue {
             guard let request = pending[id] else { continue }
-            finish(id, result: request.isCancelledOrOrphaned ? .failure(CancellationError()) : .success(decision), advanceQueue: false)
+            finish(id, result: isCancelledOrOrphaned(request) ? .failure(CancellationError()) : .success(decision), advanceQueue: false)
         }
         advance()
     }
@@ -139,7 +135,7 @@ final class AgentPermissionController: ObservableObject {
         guard activeID == nil else { return }
         while let id = queue.first {
             guard let request = pending[id] else { queue.removeFirst(); continue }
-            if request.isCancelledOrOrphaned {
+            if isCancelledOrOrphaned(request) {
                 finish(id, result: .failure(CancellationError()), advanceQueue: false)
                 continue
             }
@@ -162,7 +158,7 @@ final class AgentPermissionController: ObservableObject {
 
     private func receive(_ response: AgentPermissionPromptResponse, for id: UUID) {
         guard activeID == id, let request = pending[id] else { return }
-        guard !request.isCancelledOrOrphaned else { cancel(id); return }
+        guard !isCancelledOrOrphaned(request) else { cancel(id); return }
         switch response {
         case .cancelled:
             cancel(id)
@@ -178,10 +174,19 @@ final class AgentPermissionController: ObservableObject {
         finish(id, result: .failure(CancellationError()))
     }
 
-    private func ownerClosing(_ ownerID: ObjectIdentifier) {
+    private func isCancelledOrOrphaned(_ request: Request) -> Bool {
+        guard !request.cancellation.isCancelled else { return true }
+        guard request.hadOwner else { return false }
+        guard let owner = request.prompt.window else { return true }
+        return closedWindows.contains(owner) && !owner.isVisible && !owner.isMiniaturized
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        closedWindows.add(window)
         // Cancel the owner's whole queue before advancing, so a second request
         // cannot briefly present another sheet on the window while it closes.
-        for id in queue where pending[id]?.ownerID == ownerID {
+        for id in queue where pending[id]?.prompt.window === window {
             finish(id, result: .failure(CancellationError()), advanceQueue: false)
         }
         advance()
@@ -190,7 +195,6 @@ final class AgentPermissionController: ObservableObject {
     private func finish(_ id: UUID, result: Result<AgentPermissionDecision, Error>, advanceQueue: Bool = true) {
         guard let request = pending.removeValue(forKey: id) else { return }
         queue.removeAll { $0 == id }
-        if let observer = request.closeObserver { NotificationCenter.default.removeObserver(observer) }
         let shown: AgentPermissionPresentation?
         if activeID == id {
             activeID = nil
@@ -208,21 +212,16 @@ final class AgentPermissionController: ObservableObject {
     private final class Request {
         let prompt: AgentPermissionPrompt
         let hadOwner: Bool
-        let ownerID: ObjectIdentifier?
         let continuation: CheckedContinuation<AgentPermissionDecision, Error>
         let cancellation: AgentPermissionCancellation
-        var closeObserver: NSObjectProtocol?
 
         init(operation: String, reason: String, consequence: String?, window: NSWindow?,
              continuation: CheckedContinuation<AgentPermissionDecision, Error>, cancellation: AgentPermissionCancellation) {
             prompt = AgentPermissionPrompt(operation: operation, reason: reason, consequence: consequence, window: window)
             hadOwner = window != nil
-            ownerID = window.map(ObjectIdentifier.init)
             self.continuation = continuation
             self.cancellation = cancellation
         }
-
-        var isCancelledOrOrphaned: Bool { cancellation.isCancelled || (hadOwner && prompt.window == nil) }
     }
 }
 
@@ -243,10 +242,18 @@ private final class AgentPermissionCancellation: @unchecked Sendable {
 }
 
 @MainActor
-private final class NativeAgentPermissionPresenter: AgentPermissionPresenting {
+final class NativeAgentPermissionPresenter: AgentPermissionPresenting {
+    /// Tells the user in the Dock that LAD is waiting, unless LAD is active.
+    var requestAttention: @MainActor () -> Int = { NSApplication.shared.requestUserAttention(.informationalRequest) }
+    var cancelAttention: @MainActor (Int) -> Void = { NSApplication.shared.cancelUserAttentionRequest($0) }
+
     func present(_ prompt: AgentPermissionPrompt,
                  completion: @escaping @MainActor (AgentPermissionPromptResponse) -> Void) -> AgentPermissionPresentation {
-        let session = AgentPermissionAlertSession(prompt: prompt, completion: completion)
+        let attention = requestAttention()
+        let session = AgentPermissionAlertSession(prompt: prompt) { [cancelAttention] response in
+            cancelAttention(attention)
+            if let response { completion(response) }
+        }
         session.show()
         return AgentPermissionPresentation { session.dismiss() }
     }
@@ -256,11 +263,13 @@ private final class NativeAgentPermissionPresenter: AgentPermissionPresenting {
 private final class AgentPermissionAlertSession: NSObject {
     private let alert = NSAlert()
     private let prompt: AgentPermissionPrompt
-    private var completion: (@MainActor (AgentPermissionPromptResponse) -> Void)?
+    private var completion: (@MainActor (AgentPermissionPromptResponse?) -> Void)?
     private var closeObserver: NSObjectProtocol?
+    private var unhideObserver: NSObjectProtocol?
     private var finished = false
 
-    init(prompt: AgentPermissionPrompt, completion: @escaping @MainActor (AgentPermissionPromptResponse) -> Void) {
+    /// Completes once, without a response if the request ended by itself.
+    init(prompt: AgentPermissionPrompt, completion: @escaping @MainActor (AgentPermissionPromptResponse?) -> Void) {
         self.prompt = prompt
         self.completion = completion
         super.init()
@@ -282,6 +291,20 @@ private final class AgentPermissionAlertSession: NSObject {
             object: alert.window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.complete(.cancelled) }
             }
+        showAlert()
+    }
+
+    private func showAlert() {
+        if let unhideObserver { NotificationCenter.default.removeObserver(unhideObserver) }
+        unhideObserver = nil
+        // Any window shown now would bring LAD back, so wait until the user does.
+        guard !NSApplication.shared.isHidden else {
+            unhideObserver = NotificationCenter.default.addObserver(forName: NSApplication.didUnhideNotification,
+                object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.showAlert() }
+                }
+            return
+        }
         if let owner = prompt.window {
             guard owner.isVisible || owner.isMiniaturized else { complete(.cancelled); return }
             if owner.attachedSheet == nil {
@@ -356,12 +379,13 @@ private final class AgentPermissionAlertSession: NSObject {
     private func complete(_ response: AgentPermissionPromptResponse?) {
         guard !finished else { return }
         finished = true
-        if let observer = closeObserver { NotificationCenter.default.removeObserver(observer) }
+        for observer in [closeObserver, unhideObserver].compactMap({ $0 }) { NotificationCenter.default.removeObserver(observer) }
         closeObserver = nil
+        unhideObserver = nil
         let callback = completion
         completion = nil
         if let owner = alert.window.sheetParent { owner.endSheet(alert.window, returnCode: .abort) }
         alert.window.orderOut(nil)
-        if let response { callback?(response) }
+        callback?(response)
     }
 }
