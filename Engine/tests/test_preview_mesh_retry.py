@@ -254,6 +254,30 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
 
+    def test_a_mesh_the_program_made_does_not_reach_the_display(self):
+        def rounded():
+            return cq.Workplane().box(60, 40, 10).edges("|Z").fillet(2).val().copy(mesh=False)
+
+        expected = worker.make_preview(rounded())
+        # Each quarter turn of radius 2 needs a point per 0.15 rad.
+        self.assertGreaterEqual(len(expected["edges"]), 8 * math.ceil(math.pi / 2 / 0.15))
+        # Both are finer than the display's deflection, which the native mesher would keep.
+        for deflection, angle, coarser in ((0.02, 1.2, True), (0.0002, 0.02, False)):
+            for whole in (True, False):
+                with self.subTest(angle=angle, whole=whole):
+                    shape = rounded()
+                    target = shape if whole else next(face for face in shape.Faces() if face.geomType() == "CYLINDER")
+                    BRepMesh.BRepMesh_IncrementalMesh(target.wrapped, deflection, False, angle)
+                    count = sum(poly.NbTriangles() for face in shape.Faces()
+                                if (poly := BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())) is not None)
+                    if whole:
+                        self.assertEqual(count < len(expected["triangles"]), coarser)
+                    # A program's fine mesh must not make the design too large to display either.
+                    with mock.patch.object(worker, "MAX_TRIANGLES", len(expected["triangles"])):
+                        preview = worker.make_preview(shape)
+                    for key in ("vertices", "normals", "triangles", "edges"):
+                        np.testing.assert_array_equal(preview[key], expected[key])
+
     def test_only_large_densely_trimmed_surfaces_of_revolution_and_planes_count_as_slow_for_watson(self):
         def holed(solid, holes, radius, direction):
             for index in range(holes):

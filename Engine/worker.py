@@ -7298,7 +7298,11 @@ def _preview_mesh(shape, solids, tolerance):
               for solids_in_group in _preview_solid_groups(solids, faces)]
     # One assembly-wide pass gives the native mesher every face at once, and
     # one acceptance pass reads all their meshes: no face has failed yet.
-    mesher = mesh(_preview_native_faces(solids, faces, [group["solids"] for group in groups]), attempts[0])
+    natives = _preview_native_faces(solids, faces, [group["solids"] for group in groups])
+    # BRepMesh would keep a mesh that the program or a STEP file left on them,
+    # at whatever angle it was made. A face without a surface keeps its own.
+    BRepTools.Clean_s(natives)
+    mesher = mesh(natives, attempts[0])
     perforated = bool(mesher.planes)
     prefetched = _preview_accept_faces([((solid_index, local_index), face, edges) for group in groups
                                         for solid_index in group["solids"]
