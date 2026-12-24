@@ -32,6 +32,19 @@ enum TestVolume {
         guard try attach(root, at: place ?? root, readOnly: readOnly) else { throw CocoaError(.fileReadUnknown) }
     }
 
+    /// Another disk with the identity of a disconnected one.
+    static func twin(of root: URL, in test: XCTestCase) throws -> URL {
+        let folder = root.deletingLastPathComponent(), other = folder.deletingLastPathComponent().appendingPathComponent("LAD-volume-\(UUID())", isDirectory: true)
+        test.addTeardownBlock {
+            _ = try? hdiutil(["detach", other.appendingPathComponent(root.lastPathComponent).path, "-force"])
+            try? FileManager.default.removeItem(at: other)
+        }
+        try FileManager.default.copyItem(at: folder, to: other)
+        let place = other.appendingPathComponent(root.lastPathComponent, isDirectory: true)
+        try reconnect(place)
+        return place
+    }
+
     /// Takes all the space there is, until the file returned is removed.
     static func fill(_ root: URL) throws -> URL {
         let filler = root.appendingPathComponent("filler")

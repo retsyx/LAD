@@ -207,7 +207,7 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         do {
             _ = try await store.write(project: makeProject(), projectID: UUID(), title: "Case", sequence: 1)
             XCTFail("A missing cloud parent must not be created as an ordinary local directory")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("unavailable")) }
+        } catch { XCTAssertTrue(error is ProjectUnavailable) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: missing.deletingLastPathComponent().path))
         let invalidRoot = parent.appendingPathComponent("LAD")
         let original = Data("existing user file".utf8)

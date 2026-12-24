@@ -53,9 +53,10 @@ final class ProjectSaveFailureTests: XCTestCase {
     func testAFolderThatIsGone() async throws {
         let place = try Place(self)
         try FileManager.default.removeItem(at: place.folder)
-        await place.assertFailures(copy: "The folder is not available.")
+        let missing = "The folder “\(ProjectSaveLocation.displayName(for: place.folder))” is not available. Put it back, or choose another folder."
+        await place.assertFailures(copy: missing)
         try Data("A file".utf8).write(to: place.folder)
-        await place.assertFailures(copy: "The folder is not available.")
+        await place.assertFailures(copy: missing)
     }
 
     func testANameTheDiskRefuses() async throws {

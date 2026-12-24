@@ -37,6 +37,41 @@ actor ProjectAutosaveStore {
         var manifestInode: UInt64
     }
 
+    /// A disk or folder that isn't there.
+    private enum MissingPlace {
+        case disk(String), folder(String)
+
+        /// What `folder` lacks.
+        init?(_ folder: URL) {
+            if let disk = Self.missingDisk(of: folder) { self = .disk(disk); return }
+            var isDirectory: ObjCBool = false
+            guard !FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) || !isDirectory.boolValue else { return nil }
+            self = .folder(ProjectSaveLocation.displayName(for: folder))
+        }
+
+        static func missingDisk(of folder: URL) -> String? {
+            let path = folder.standardizedFileURL.pathComponents
+            guard path.count > 2, path[1] == "Volumes" else { return nil }
+            let disk = URL(fileURLWithPath: "/Volumes/\(path[2])", isDirectory: true).resolvingSymlinksInPath()
+            return (try? disk.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true ? nil : path[2]
+        }
+
+        func opening(_ name: String) -> ProjectUnavailable {
+            switch self {
+            case .disk(let disk): ProjectUnavailable(errorDescription: "“\(name)” is on the disk “\(disk)”, which is not connected. Connect it and open the design again, or start a new design.")
+            case .folder(let folder): ProjectUnavailable(errorDescription: "“\(name)” is in \(folder), which is not available. Open the design once it is, or start a new design.")
+            }
+        }
+
+        /// `alternative` is what helps when it can't be brought back.
+        func saving(or alternative: String = "save a separate copy") -> ProjectUnavailable {
+            switch self {
+            case .disk(let disk): ProjectUnavailable(errorDescription: "The disk “\(disk)” is not connected. Connect it, or \(alternative).", isOnDisk: true)
+            case .folder(let folder): ProjectUnavailable(errorDescription: "The folder “\(folder)” is not available. Put it back, or \(alternative).")
+            }
+        }
+    }
+
     private struct SavedFile {
         var url: URL
         var sequence: Int
@@ -88,6 +123,7 @@ actor ProjectAutosaveStore {
 
     private func writeFile(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL?,
                            preferExactName: Bool, resolving conflict: ProjectSaveConflict?) throws -> URL {
+        if let file = preferredURL ?? saved[projectID]?.url { try requirePlace(of: file, projectID: projectID, origin: project.fileOrigin) }
         if let previous = saved[projectID], sequence <= previous.sequence {
             guard FileManager.default.fileExists(atPath: previous.url.path) else { throw ProjectFileMissing() }
             return previous.url
@@ -179,6 +215,36 @@ actor ProjectAutosaveStore {
         throw LADError.message("Could not choose an available design filename in \(directory.path).")
     }
 
+    /// Whether the design's file can be looked for. Another disk can take the
+    /// name of its own, which can come back under another one.
+    private func requirePlace(of file: URL, projectID: UUID?, origin: ProjectFileOrigin?) throws {
+        let folder = file.deletingLastPathComponent()
+        if let projectID, let disk = disk(of: projectID, origin: origin, in: folder), !disk.isAt(folder) {
+            guard currentFolder(on: disk, of: file, projectID: projectID) != nil else { throw MissingPlace.disk(disk.name).saving() }
+            // The window follows its file there.
+            throw ProjectFileMissing()
+        }
+        if let missing = MissingPlace(folder) { throw missing.saving() }
+    }
+
+    /// The disk `folder` was on when the design's file was last read or
+    /// written in it.
+    private func disk(of projectID: UUID, origin: ProjectFileOrigin?, in folder: URL) -> ProjectFileOrigin.Disk? {
+        guard let last = Self.baseline(supplied: origin, prior: saved[projectID]).origin, isManaged(last.url, directory: folder) else { return nil }
+        return last.disk
+    }
+
+    /// Where the folder of the design's file is now that its disk is at another
+    /// place. Disks that were formatted alike can share an identity, so it is
+    /// the one that has the design.
+    private func currentFolder(on disk: ProjectFileOrigin.Disk, of file: URL, projectID: UUID) -> URL? {
+        let number = observations.withLock { $0.files[projectID]?.fingerprint.inode }
+        return disk.folders.first { folder in
+            [folder.appendingPathComponent(file.lastPathComponent, isDirectory: false), number.flatMap { Self.projectFile(numbered: $0, in: folder) }]
+                .contains { $0.flatMap { try? ProjectStore.projectID(at: $0) } == projectID }
+        }
+    }
+
     struct RestoredProject: Sendable {
         var project: LADProject
         var url: URL
@@ -210,7 +276,7 @@ actor ProjectAutosaveStore {
                (try? ProjectStore.projectID(at: renamed)) == projectID, let restored = try open(renamed) { return restored }
             if Self.isProjectFile(preferredURL), FileManager.default.fileExists(atPath: preferredURL.path),
                let restored = try open(preferredURL) { return restored }
-            if let unavailable = Self.unavailableFolder(of: preferredURL) { throw unavailable }
+            if let missing = MissingPlace(preferredURL.deletingLastPathComponent()) { throw missing.opening(Self.name(of: preferredURL)) }
         }
         let missing = ProjectUnavailable(errorDescription: preferredURL.map {
             "“\(Self.name(of: $0))” could not be found in \(ProjectSaveLocation.displayName(for: $0.deletingLastPathComponent())). Open its .lad file or start a new design."
@@ -218,7 +284,7 @@ actor ProjectAutosaveStore {
         // Without its identity, any other file can be another design.
         guard let projectID else { throw missing }
         for directory in directories {
-            if directory == managedDirectory { try prepareDirectory(directory, creating: true) }
+            if directory == managedDirectory, (try? prepareDirectory(directory, creating: true)) == nil { continue }
             for url in try Self.designs(in: directory) {
                 // Compare identities from the manifest before loading a
                 // complete history that would only be discarded. A known
@@ -262,20 +328,6 @@ actor ProjectAutosaveStore {
     }
 
     private nonisolated static func name(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
-
-    /// Why a file can't be looked for: its disk or folder isn't there.
-    private nonisolated static func unavailableFolder(of url: URL) -> ProjectUnavailable? {
-        let folder = url.deletingLastPathComponent(), path = folder.standardizedFileURL.pathComponents
-        if path.count > 2, path[1] == "Volumes" {
-            let disk = URL(fileURLWithPath: "/Volumes/\(path[2])", isDirectory: true).resolvingSymlinksInPath()
-            guard (try? disk.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true else {
-                return ProjectUnavailable(errorDescription: "“\(name(of: url))” is on the disk “\(path[2])”, which is not connected. Connect it and open the design again, or start a new design.")
-            }
-        }
-        var isDirectory: ObjCBool = false
-        guard !FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) || !isDirectory.boolValue else { return nil }
-        return ProjectUnavailable(errorDescription: "“\(name(of: url))” is in \(ProjectSaveLocation.displayName(for: folder)), which is not available. Open the design once it is, or start a new design.")
-    }
 
     /// The number the file system gives a design's package, which stays with
     /// it when it is renamed or saved. A copy has its own.
@@ -334,7 +386,7 @@ actor ProjectAutosaveStore {
     /// has arrived.
     func checkFile(projectID: UUID, origin: ProjectFileOrigin?, at url: URL, movedTo moved: URL? = nil, savedSequence: Int,
                    readsName: Bool = false) throws -> FileState {
-        guard var located = locateFile(projectID: projectID, at: url, movedTo: moved, savedSequence: savedSequence) else { return .missing }
+        guard var located = locateFile(projectID: projectID, origin: origin, at: url, movedTo: moved, savedSequence: savedSequence) else { return .missing }
         located.removeAllCachedResourceValues()
         let status = Self.downloadingStatus(located)
         // iCloud may know of a newer file before it has any of it.
@@ -426,8 +478,14 @@ actor ProjectAutosaveStore {
     /// only holds the same design, such as a copy the user made, is never
     /// taken for it while the design's own is there, even under its former
     /// name. This one may be unreadable for now.
-    func locateFile(projectID: UUID, at url: URL, movedTo moved: URL? = nil, savedSequence: Int) -> URL? {
-        let url = URL(fileURLWithPath: url.path, isDirectory: false)
+    func locateFile(projectID: UUID, origin: ProjectFileOrigin?, at url: URL, movedTo moved: URL? = nil, savedSequence: Int) -> URL? {
+        var url = URL(fileURLWithPath: url.path, isDirectory: false)
+        // Its disk can have come back at another place.
+        let formerFolder = url.deletingLastPathComponent()
+        if let disk = disk(of: projectID, origin: origin, in: formerFolder), !disk.isAt(formerFolder) {
+            guard let current = currentFolder(on: disk, of: url, projectID: projectID) else { return nil }
+            url = current.appendingPathComponent(url.lastPathComponent, isDirectory: false)
+        }
         let inode = Self.packageInode(url), isThere = inode != nil || FileManager.default.fileExists(atPath: url.path)
         let folder = url.deletingLastPathComponent()
         func holdsAnotherDesign(_ url: URL) -> Bool {
@@ -442,7 +500,7 @@ actor ProjectAutosaveStore {
         // the window showed before, or at one a save has just renamed.
         guard let known = observations.withLock({ $0.files[projectID] }), known.fingerprint.inode != 0, known.fingerprint.inode != inode,
               // Only the folder's path resolves while the file is gone.
-              (known.url.lastPathComponent == url.lastPathComponent && isManaged(known.url, directory: folder)) ||
+              (known.url.lastPathComponent == url.lastPathComponent && (isManaged(known.url, directory: folder) || isManaged(known.url, directory: formerFolder))) ||
                 saved[projectID].map({ $0.sequence > savedSequence && $0.url == known.url }) == true else { return former }
         guard let renamed = Self.projectFile(numbered: known.fingerprint.inode, in: folder),
               !holdsAnotherDesign(renamed) else { return former }
@@ -489,6 +547,7 @@ actor ProjectAutosaveStore {
     /// after it as Finder names a copy. `existing` is an earlier copy to bring
     /// up to date.
     func saveCopy(_ project: LADProject, identity: UUID, beside url: URL, replacing existing: URL? = nil) throws -> (url: URL, origin: ProjectFileOrigin) {
+        try requirePlace(of: url, projectID: project.projectID, origin: project.fileOrigin)
         var stem = url.deletingPathExtension().lastPathComponent
         while stem.utf8.count > 200 { stem.removeLast() }
         let directory = url.deletingLastPathComponent()
@@ -538,6 +597,7 @@ actor ProjectAutosaveStore {
     }
 
     private func writeCopyFile(_ project: LADProject, to url: URL, preserving sourceURL: URL?, projectID sourceID: UUID?) throws -> ProjectFileOrigin {
+        if let missing = MissingPlace(url.deletingLastPathComponent()) { throw missing.saving(or: "choose another folder") }
         func protectSource(at destination: URL) throws {
             let matchesPath = sourceURL.map {
                 ProjectFileOrigin.canonicalURL($0).path == ProjectFileOrigin.canonicalURL(destination).path
@@ -625,26 +685,18 @@ actor ProjectAutosaveStore {
         return nil
     }
 
+    /// The folder to save in. LAD makes the one for new designs, but none
+    /// around it: those are the user's, or on a disk that isn't connected.
     @discardableResult
     private func prepareDirectory(_ directoryURL: URL, creating: Bool) throws -> ProjectFolderIdentity? {
         let manager = FileManager.default
-        if let attributes = try? manager.attributesOfItem(atPath: directoryURL.path) {
-            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
-                throw LADError.message("The design save location must be a directory.")
+        if let missing = MissingPlace(directoryURL) {
+            guard creating, case .folder = missing, MissingPlace(directoryURL.deletingLastPathComponent()) == nil else {
+                throw creating ? missing.saving(or: "choose another folder for new designs in Settings") : missing.saving()
             }
-            return ProjectFolderIdentity(attributes: attributes)
-        }
-        let parent = directoryURL.deletingLastPathComponent()
-        var directory: ObjCBool = false
-        if !manager.fileExists(atPath: parent.path, isDirectory: &directory) || !directory.boolValue {
-            if rootDirectory != nil || !creating { throw LADError.message("The design save directory is unavailable.") }
-            try manager.createDirectory(at: parent, withIntermediateDirectories: true)
-        }
-        if !manager.fileExists(atPath: directoryURL.path) {
-            guard creating else { throw LADError.message("The design save directory is unavailable.") }
             do { try manager.createDirectory(at: directoryURL, withIntermediateDirectories: false) }
             catch {
-                guard manager.fileExists(atPath: directoryURL.path) else { throw error }
+                guard Self.isOccupied(directoryURL) else { throw error }
             }
         }
         let attributes = try manager.attributesOfItem(atPath: directoryURL.path)

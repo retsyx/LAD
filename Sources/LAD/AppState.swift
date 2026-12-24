@@ -4618,7 +4618,8 @@ final class AppState {
     private func recordSaveFailure(_ failure: Error) {
         // The file has every change, and lacks only what LAD works out again.
         // Without its file, though, only this window has the design.
-        if saveConflict == nil, !(failure is ProjectSaveConflict), !(failure is ProjectFileMissing), !hasChangesSinceSaved() {
+        if saveConflict == nil, !(failure is ProjectSaveConflict), !(failure is ProjectFileMissing),
+           (failure as? ProjectUnavailable)?.isOnDisk != false, !hasChangesSinceSaved() {
             hasUnsavedChanges = false; saveStatus = nil
             return
         }
@@ -4715,7 +4716,7 @@ final class AppState {
             // The file can have another name since the design asked. A link in
             // its place is what the choice is about, not the item it leads to.
             var file = autosavedProjectURL ?? conflict.file.url
-            if let url = await autosaveStore.locateFile(projectID: projectID, at: file, movedTo: movedProjectURL, savedSequence: savedSequence) {
+            if let url = await autosaveStore.locateFile(projectID: projectID, origin: projectFileOrigin, at: file, movedTo: movedProjectURL, savedSequence: savedSequence) {
                 guard projectSessionID == session else { return }
                 followFile(to: url)
                 file = url
@@ -4975,7 +4976,7 @@ final class AppState {
                                                       savedSequence: savedSequence, readsName: fileNameIsNew)
         } catch {
             // What becomes of an unreadable file is decided where it is now.
-            let located = await autosaveStore.locateFile(projectID: projectID, at: url, movedTo: movedProjectURL, savedSequence: savedSequence)
+            let located = await autosaveStore.locateFile(projectID: projectID, origin: projectFileOrigin, at: url, movedTo: movedProjectURL, savedSequence: savedSequence)
             if let located, projectSessionID == session, !Task.isCancelled { followFile(to: located) }
             throw error
         }

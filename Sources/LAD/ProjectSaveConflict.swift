@@ -7,10 +7,51 @@ struct ProjectFileOrigin: Sendable, Equatable {
     let readID = UUID()
     var url: URL
     var sha256: String
+    let disk: Disk?
 
     init(url: URL, data: Data) {
         self.url = Self.canonicalURL(url)
         sha256 = SHA256.hexDigest(data)
+        disk = Disk(of: self.url.deletingLastPathComponent())
+    }
+
+    /// The disk the file is on, which can come back at another place while
+    /// another one takes its name.
+    struct Disk: Sendable, Equatable {
+        let name: String
+        private let uuid: String
+        private let root: URL
+        /// The path of the file's folder on it.
+        private let folder: [String]
+
+        /// Shared disks have no lasting identity.
+        fileprivate init?(of folder: URL) {
+            guard let values = try? folder.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeNameKey, .volumeURLKey, .volumeIsLocalKey]),
+                  values.volumeIsLocal == true, let uuid = values.volumeUUIDString, let name = values.volumeName,
+                  let root = values.volume?.resolvingSymlinksInPath(), folder.pathComponents.starts(with: root.pathComponents) else { return nil }
+            self.uuid = uuid; self.name = name; self.root = root
+            self.folder = Array(folder.pathComponents.dropFirst(root.pathComponents.count))
+        }
+
+        /// Whether the disk is where it has the folder at this place.
+        func isAt(_ place: URL) -> Bool {
+            let place = place.resolvingSymlinksInPath().path
+            return isMounted(at: root) && folder(in: root).path == place || folders.contains { $0.path == place }
+        }
+
+        /// Where the folder is on each disk with this identity.
+        var folders: [URL] {
+            (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: []) ?? []).filter(isMounted).map(folder)
+        }
+
+        private func isMounted(at root: URL) -> Bool {
+            // A new URL, as one can remember a disk that has gone.
+            (try? URL(fileURLWithPath: root.path, isDirectory: true).resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString == uuid
+        }
+
+        private func folder(in root: URL) -> URL {
+            folder.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }.resolvingSymlinksInPath()
+        }
     }
 
     func matches(_ other: URL) -> Bool {
@@ -84,6 +125,8 @@ struct ProjectFileInUse: LocalizedError, CustomNSError {
 /// The design a window showed last can't be found, or can't be reached for now.
 struct ProjectUnavailable: LocalizedError, Sendable {
     var errorDescription: String?
+    /// The disk that isn't connected still has the design's file.
+    var isOnDisk = false
 }
 
 /// Asks what to do when a design's file and its window both have changes the
