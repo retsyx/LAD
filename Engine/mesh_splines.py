@@ -17,6 +17,12 @@ import math
 import numpy as np
 
 from mesh_bounds import _I, _norm_upper, _Unsupported
+from mesh_intervals import Intervals, down, norm_upper, up, upper
+
+
+_ORDERS=((0,0),(1,0),(0,1),(2,0),(1,1),(0,2))
+# How much of the margin beyond a surface's ends rectangles may share.
+_MARGINS=(*(16.**-k for k in range(14)),0.)
 
 
 def _union(values):
@@ -64,23 +70,77 @@ def _pieces(knots, degree, count, low, high):
     return [(a,b,_span(knots,degree,count,a)) for a,b in zip(boundaries,boundaries[1:])]
 
 
-def _differentiate(control, knots, degree, axis=0):
-    """Differentiate a homogeneous curve or tensor net without changing input."""
-    moved = np.moveaxis(control, axis, 0)
+def _knot_width(knots, degree, i):
+    width = _I(knots[i+degree+1])-knots[i+1]
+    if width.lo <= 0 and knots[i+degree+1] != knots[i+1]:
+        raise _Unsupported('B-spline derivative knot spacing is below arithmetic resolution')
+    return width
+
+
+def _differentiate(control, knots, degree):
+    """Differentiate a homogeneous curve without changing input."""
     if degree == 0:
-        shape = list(moved.shape);shape[0] = 1
-        result = np.empty(shape,dtype=object)
-        for index in np.ndindex(*shape):result[index]=_I(0)
-        return np.moveaxis(result,0,axis),[knots[0],knots[-1]],0
-    result = np.empty((len(moved)-1, *moved.shape[1:]),dtype=object)
-    for i in range(len(moved)-1):
-        width = _I(knots[i+degree+1])-knots[i+1]
-        if width.lo <= 0 and knots[i+degree+1] != knots[i+1]:
-            raise _Unsupported('B-spline derivative knot spacing is below arithmetic resolution')
-        for other in np.ndindex(*moved.shape[1:]):
-            result[(i,*other)] = (_I(degree)*(moved[(i+1,*other)]-moved[(i,*other)])/width
+        result = np.empty((1,*control.shape[1:]),dtype=object)
+        for index in np.ndindex(*result.shape):result[index]=_I(0)
+        return result,[knots[0],knots[-1]],0
+    result = np.empty((len(control)-1, *control.shape[1:]),dtype=object)
+    for i in range(len(control)-1):
+        width = _knot_width(knots,degree,i)
+        for other in np.ndindex(*control.shape[1:]):
+            result[(i,*other)] = (_I(degree)*(control[(i+1,*other)]-control[(i,*other)])/width
                                   if width.lo > 0 else _I(0))
-    return np.moveaxis(result,0,axis),knots[1:-1],degree-1
+    return result,knots[1:-1],degree-1
+
+
+def _differentiate_net(net, knots, degree, axis):
+    """The same for a surface's net, along one axis."""
+    if degree == 0:
+        shape=list(net.lo.shape);shape[axis]=1
+        return Intervals(np.zeros(shape)),knots[[0,-1]],0
+    before,after=[slice(None)]*3,[slice(None)]*3
+    before[axis],after[axis]=slice(None,-1),slice(1,None)
+    widths=[_knot_width(knots.tolist(),degree,i) for i in range(net.lo.shape[axis]-1)]
+    shape=[1]*3;shape[axis]=-1
+    width=Intervals(*(np.reshape([getattr(w,bound) for w in widths],shape) for bound in ('lo','hi')))
+    result=(net[tuple(after)]-net[tuple(before)])*float(degree)/width
+    return result.where(width.lo>0,Intervals(0.)),knots[1:-1],degree-1
+
+
+def _first_control(knots, degree, count, parameters):
+    """The first active control for each parameter, and whether it is on the curve."""
+    span=np.clip(np.searchsorted(knots,parameters,side='right')-1,degree,count-1)
+    return span-degree,(parameters>=knots[degree])&(parameters<=knots[count])
+
+
+def _deboor_many(active, knots, degree, parameter, first):
+    """Enclose de Boor's algorithm along the first axis after the points'."""
+    work=[active[:,j] for j in range(degree+1)]
+    shape=(-1,)+(1,)*(active.lo.ndim-2)
+    for level in range(1,degree+1):
+        for j in range(degree,level-1,-1):
+            low,high=knots[first+j],knots[first+j+degree-level+1]
+            alpha=(parameter-low)/(Intervals(high)-low)
+            alpha=Intervals(alpha.lo.reshape(shape),alpha.hi.reshape(shape))
+            work[j]=(1-alpha)*work[j-1]+alpha*work[j]
+    return work[degree]
+
+
+def _within(value, controls, inside):
+    """Narrow to the control hull, which holds the curve between its end knots."""
+    hull=Intervals(controls.lo.min(axis=1),controls.hi.max(axis=1))
+    return value.intersection(hull).where(inside,value)
+
+
+def _blend(values, knots, degree, parameter, first):
+    """de Boor's algorithm without error bounds, along the first axis after the points'."""
+    work=[values[:,j] for j in range(degree+1)]
+    shape=(-1,)+(1,)*(values.ndim-2)
+    for level in range(1,degree+1):
+        for j in range(degree,level-1,-1):
+            low,high=knots[first+j],knots[first+j+degree-level+1]
+            alpha=((parameter-low)/(high-low)).reshape(shape)
+            work[j]=(1-alpha)*work[j-1]+alpha*work[j]
+    return work[degree]
 
 
 def _expanded(native):
@@ -159,7 +219,7 @@ class SplineCurve2D:
         second=tuple((a-s*dd[-1]-2*t*d[-1])/w for a,s,t in zip(dd[:-1],value,first))
         return _norm_upper(second)
 
-    def segments(self, first, last, target, maximum=8192):
+    def segments(self, first, last, target, clock=lambda:None, maximum=8192):
         """Knot-aware intervals with a conservative chord interpolation error."""
         if self.periodic:
             # The enclosure ends at the seam. What rounding puts beyond it is
@@ -172,6 +232,7 @@ class SplineCurve2D:
         todo=[(a,b) for a,b,_ in reversed(roots)];result=[]
         while todo:
             if len(result)+len(todo)>maximum:raise _Unsupported('B-spline trim enclosure budget exhausted')
+            clock()
             a,b=todo.pop()
             width=_I(b)-a
             try:error=(_I(self.second_bound(a,b))*width*width/8).hi
@@ -186,7 +247,6 @@ class SplineCurve2D:
 
 class SplineSurface:
     def __init__(self, surface, transform, bezier=False):
-        self.raw = surface
         self.degree=(surface.UDegree(),surface.VDegree())
         self.periodic=(False,False) if bezier else (surface.IsUPeriodic(),surface.IsVPeriodic())
         poles=tuple([*range(1,n+1),*[1]*periodic] for n,periodic in zip((surface.NbUPoles(),surface.NbVPoles()),self.periodic))
@@ -199,74 +259,167 @@ class SplineSurface:
                         else _expanded(surface.VKnotSequence()))
         for k,p,n in zip(self.knots,self.degree,count):_validate_knots(k,p,n)
         if count[0]*count[1]>65536:raise _Unsupported('B-spline surface pole budget exhausted')
-        self.control=np.empty((*count,4),dtype=object)
+        control=np.empty((2,*count,4))
         weights=[]
         for i in range(count[0]):
             for j in range(count[1]):
                 weight=surface.Weight(poles[0][i],poles[1][j])
                 if not math.isfinite(weight) or weight<=0:raise _Unsupported('Surface weights must be finite and positive')
                 point=transform(surface.Pole(poles[0][i],poles[1][j]).Coord(),True)
-                for k,value in enumerate(point):self.control[i,j,k]=_finite_control(value*weight)
-                self.control[i,j,3]=_I(weight)
+                for k,value in enumerate((*(_finite_control(x*weight) for x in point),_I(weight))):
+                    control[:,i,j,k]=value.lo,value.hi
                 weights.append(weight)
         self.uniform_weight=weights[0] if all(w==weights[0] for w in weights) else None
         self.bounds=(self.knots[0][self.degree[0]],self.knots[0][count[0]],
                      self.knots[1][self.degree[1]],self.knots[1][count[1]])
-        self.nets={(0,0):(self.control,self.knots,self.degree)}
-        for orders in [(1,0),(0,1),(2,0),(1,1),(0,2)]:
+        self.count=count
+        self.nets={(0,0):(Intervals(*control),tuple(map(np.asarray,self.knots)),self.degree)}
+        for orders in _ORDERS[1:]:
             axis=0 if orders[0] else 1
             prior=(orders[0]-1,orders[1]) if axis==0 else (orders[0],orders[1]-1)
             net,knots,degree=self.nets[prior]
-            derivative,k,p=_differentiate(net,knots[axis],degree[axis],axis)
+            derivative,k,p=_differentiate_net(net,knots[axis],degree[axis],axis)
             new_knots=list(knots);new_knots[axis]=k
             new_degree=list(degree);new_degree[axis]=p
             self.nets[orders]=(derivative,tuple(new_knots),tuple(new_degree))
         self.c0=tuple([k for k,multiplicity in sorted(Counter(values[p+1:n]).items()) if multiplicity>=p]
                       for values,p,n in zip(self.knots,self.degree,count))
-        # Only a heuristic projection initializer; interval checks authorize all
-        # witnesses and bounds independently of native projection convergence.
-        self.inverse=transform
-        self._projector=None
-        self._projection_seed=None
+        self._low,self._high=np.asarray(self.bounds).reshape(2,2).T
+        self._middles={}
+        self._margin=self._extended=self._windows=None
+        # Projection starts only. Interval checks decide independently of how
+        # well a projection converged.
+        self._samples=None
 
-    def _hull(self, orders, rectangle, controls_only=False):
+    def evaluate_many(self, u, v):
+        """Enclose the surface at the exact parameters u, v: three Intervals."""
+        net,knots,degree=self.nets[0,0]
+        (first_u,inside_u),(first_v,inside_v)=[_first_control(k,p,n,t) for k,p,n,t in
+                                               zip(knots,degree,net.lo.shape,(u,v))]
+        rows=first_u[:,None]+np.arange(degree[0]+1);columns=first_v[:,None]+np.arange(degree[1]+1)
+        active=net[rows[:,:,None],columns[:,None,:]]
+        value=_deboor_many(active,knots[0],degree[0],Intervals(u),first_u)
+        value=_within(value,active,inside_u[:,None,None])
+        across=value
+        value=_deboor_many(across,knots[1],degree[1],Intervals(v),first_v)
+        value=_within(value,across,inside_v[:,None])
+        controls=(len(u),(degree[0]+1)*(degree[1]+1),4)
+        value=_within(value,Intervals(active.lo.reshape(controls),active.hi.reshape(controls)),(inside_u&inside_v)[:,None])
+        weight=value[:,3] if self.uniform_weight is None else Intervals(self.uniform_weight)
+        weight=Intervals(np.where(weight.lo>0,weight.lo,np.nan),weight.hi)
+        return [value[:,k]/weight for k in range(3)]
+
+    def derivative_bounds(self, low, high, margin):
+        """Bound |Su|, |Sv|, |Suu|, |Suv| and |Svv| over rectangles low-high (n,2).
+
+        Every rectangle within the same knot spans shares the hull of their
+        derivative controls. Beyond the surface's own parameters, where trim
+        enclosures and chart corners may lie by up to margin, its end
+        polynomials continue. Across a C0 line there are no second derivatives.
+        """
+        margin=tuple(map(float,margin))
+        if margin!=self._margin:self._margin,self._windows,self._extended=margin,{},{}
+        # A bound over all of a wide margin may be infinite, so rectangles that
+        # reach only a little beyond the ends share a narrower one.
+        level=np.full(len(low),-1)
+        for k,part in enumerate(_MARGINS):
+            within=np.ones(len(low),dtype=bool)
+            for axis,(knots,p,n) in enumerate(zip(self.nets[0,0][1],self.degree,self.count)):
+                within&=(low[:,axis]>=knots[p]-part*margin[axis])&(high[:,axis]<=knots[n]+part*margin[axis])
+            level[within]=k
+        windows=[level]
+        known=np.isfinite(low).all(axis=1)&np.isfinite(high).all(axis=1)&(level>=0)
+        smooth=np.ones(len(low),dtype=bool)
+        for axis in (0,1):
+            knots,p,n=self.nets[0,0][1][axis],self.degree[axis],self.count[axis]
+            a,b=low[:,axis],high[:,axis]
+            c0=np.asarray(self.c0[axis])
+            first=np.clip(np.searchsorted(knots,a,side='right')-1,p,n-1)
+            last=np.maximum(first,np.clip(np.searchsorted(knots,b,side='left')-1,p,n-1))
+            smooth&=np.searchsorted(c0,a,side='right')>=np.searchsorted(c0,b,side='left')
+            windows+=[first,last,a<knots[p],b>knots[n]]
+        keys,inverse=np.unique(np.column_stack(windows),axis=0,return_inverse=True)
+        keys=[tuple(key) for key in keys.tolist()]
+        fresh=[key for key in keys if key not in self._windows]
+        self._windows.update(zip(fresh,self._bound_windows(fresh)))
+        result=np.reshape([self._windows[key] for key in keys],(-1,5))[inverse.ravel()]
+        result[~known]=np.inf
+        result[~smooth,2:]=np.inf
+        return result.T
+
+    def _extend(self, orders, margin):
+        """A control net with one more row and column at each end.
+
+        The added controls enclose the end polynomial over the whole margin,
+        so they hold it there as the net's own do between the end knots.
+        """
         net,knots,degree=self.nets[orders]
-        u0,u1,v0,v1=rectangle
-        values=[]
-        for a,b,uspan in _pieces(knots[0],degree[0],len(net),u0,u1):
-            for c,d,vspan in _pieces(knots[1],degree[1],net.shape[1],v0,v1):
-                inside=(a>=knots[0][degree[0]] and b<=knots[0][len(net)] and
-                        c>=knots[1][degree[1]] and d<=knots[1][net.shape[1]])
-                active=net[uspan-degree[0]:uspan+1,vspan-degree[1]:vspan+1].reshape(-1,4)
-                if controls_only and inside:
-                    # Derivative control nets already enclose their complete
-                    # polynomial span. This avoids interval dependency growth
-                    # and repeated de Boor work when only a norm is required.
-                    values.append(_union(active))
-                    continue
-                columns=[]
-                for j in range(vspan-degree[1],vspan+1):
-                    column=_deboor(net[:,j,:],knots[0],degree[0],_I(a,b),uspan)
-                    if a>=knots[0][degree[0]] and b<=knots[0][len(net)]:
-                        column=_clip_hull(column,net[uspan-degree[0]:uspan+1,j,:])
-                    columns.append(column)
-                # This local V net has an artificial span index degree, with
-                # its exact original knot window retained for de Boor.
-                vk=knots[1][vspan-degree[1]:vspan+degree[1]+2]
-                value=_deboor(columns,vk,degree[1],_I(c,d),degree[1])
-                if c>=knots[1][degree[1]] and d<=knots[1][net.shape[1]]:
-                    value=_clip_hull(value,columns)
-                if inside:
-                    value=_clip_hull(value,active)
-                values.append(value)
-        value=_union(values)
-        if self.uniform_weight is not None:value=(*value[:-1],_I(self.uniform_weight if orders==(0,0) else 0))
+        for axis in (0,1):
+            controls=Intervals(np.moveaxis(net.lo,axis,0),np.moveaxis(net.hi,axis,0))
+            p,n,k=degree[axis],len(controls.lo),knots[axis]
+            ends=np.array((k[p],k[n]))
+            first,_=_first_control(k,p,n,ends)
+            reach=Intervals(np.array((down(ends[0]-margin[axis]),ends[1])),np.array((ends[0],up(ends[1]+margin[axis]))))
+            beyond=_deboor_many(controls[first[:,None]+np.arange(p+1)],k,p,reach,first)
+            net=Intervals(*(np.moveaxis(np.concatenate((new[:1],own,new[1:])),0,axis)
+                            for new,own in ((beyond.lo,controls.lo),(beyond.hi,controls.hi))))
+        return net
+
+    def _bound_windows(self, windows):
+        """The derivative bounds for windows: the margin that holds them, and in
+        u and v each the first and last knot span, and whether the window
+        extends before and after the end knots."""
+        hulls=np.empty((len(_ORDERS),2,len(windows),4))
+        for row,(level,*window) in enumerate(windows):
+            origin=None
+            if level not in self._extended:
+                margin=[_MARGINS[level]*part for part in self._margin]
+                self._extended[level]=[self._extend(orders,margin) for orders in _ORDERS]
+            for orders,net,hull in zip(_ORDERS,self._extended[level],hulls):
+                block=[]
+                for axis,(first,last,before,after) in enumerate((window[:4],window[4:])):
+                    # The net's own controls begin at row 1 of the extended net.
+                    size=net.lo.shape[axis]-2
+                    start=min(first-self.degree[axis],size-1)
+                    stop=max(start,min(last-orders[axis],size-1))
+                    block.append(slice(0 if before else start+1,stop+(3 if after else 2)))
+                controls=net[tuple(block)]
+                if self.uniform_weight is None:
+                    # Quotients are far tighter around an origin near the controls.
+                    middle=controls.mid().reshape(-1,4)
+                    if origin is None:origin=(middle[:,:3]/middle[:,3:]).mean(axis=0)
+                    moved=controls[...,:3]-controls[...,3:]*origin
+                    controls=Intervals(np.concatenate((moved.lo,controls.lo[...,3:]),axis=2),np.concatenate((moved.hi,controls.hi[...,3:]),axis=2))
+                hull[0,row],hull[1,row]=controls.lo.min(axis=(0,1)),controls.hi.max(axis=(0,1))
+        h,hu,hv,huu,huv,hvv=[[Intervals(low[:,k],high[:,k]) for k in range(4)] for low,high in hulls]
+        if self.uniform_weight is not None:
+            h[3]=Intervals(self.uniform_weight)
+            for net in (hu,hv,huu,huv,hvv):net[3]=Intervals(0.)
+        w=Intervals(np.where(h[3].lo>0,h[3].lo,np.nan),h[3].hi)
+        s=[a/w for a in h[:3]]
+        su=[(a-x*hu[3])/w for a,x in zip(hu,s)]
+        sv=[(a-x*hv[3])/w for a,x in zip(hv,s)]
+        suu=[(a-x*huu[3]-y*hu[3]*2.)/w for a,x,y in zip(huu,s,su)]
+        suv=[(a-x*huv[3]-y*hv[3]-z*hu[3])/w for a,x,y,z in zip(huv,s,su,sv)]
+        svv=[(a-x*hvv[3]-y*hv[3]*2.)/w for a,x,y in zip(hvv,s,sv)]
+        return np.stack([upper(norm_upper(value)) for value in (su,sv,suu,suv,svv)],axis=1).tolist()
+
+    def _approximate(self, uv, orders):
+        net,knots,degree=self.nets[orders]
+        parts=[]
+        for axis in (0,1):
+            parts.append(_first_control(knots[axis],degree[axis],net.lo.shape[axis],uv[:,axis])[0])
+        rows=parts[0][:,None]+np.arange(degree[0]+1);columns=parts[1][:,None]+np.arange(degree[1]+1)
+        if orders not in self._middles:self._middles[orders]=net.mid()
+        value=self._middles[orders][rows[:,:,None],columns[:,None,:]]
+        for axis in (0,1):value=_blend(value,knots[axis],degree[axis],uv[:,axis],parts[axis])
         return value
 
-    def evaluate(self, uv):
-        u,v=uv;h=self._hull((0,0),(u,u,v,v))
-        if h[-1].lo<=0:raise _Unsupported('Surface rational denominator enclosure crosses zero')
-        return tuple(value/h[-1] for value in h[:-1])
+    def _tangents(self, uv):
+        """Approximate points and first derivatives."""
+        h,hu,hv=[self._approximate(uv,orders) for orders in ((0,0),(1,0),(0,1))]
+        point=h[:,:3]/h[:,3:]
+        return point,(hu[:,:3]-point*hu[:,3:])/h[:,3:],(hv[:,:3]-point*hv[:,3:])/h[:,3:]
 
     def past_seam(self, points):
         """How far rounding puts parameters beyond the seam of a periodic
@@ -280,52 +433,51 @@ class SplineSurface:
                 farthest=max(farthest,past)
         return farthest
 
-    def project(self, points):
-        from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
-        from OCP.gp import gp_Pnt
-        if self._projector is None:
-            self._projector=GeomAPI_ProjectPointOnSurf()
-            self._projector.Init(self.raw,*self.bounds,1e-9)
-        result=[]
-        for point in points:
-            try:
-                self._projector.Perform(gp_Pnt(*map(float,point)))
-                if not self._projector.IsDone() or not self._projector.NbPoints():raise ValueError('No projection')
-                uv=self._projector.LowerDistanceParameters()
-            except Exception:
-                if self._projection_seed is None:
-                    coordinates=[];values=[]
-                    for rect in self.rectangles(self.bounds):
-                        for u in np.linspace(rect[0],rect[1],3):
-                            for v in np.linspace(rect[2],rect[3],3):
-                                coordinates.append((float(u),float(v)));values.append(self.raw.Value(float(u),float(v)).Coord())
-                    self._projection_seed=np.asarray(coordinates),np.asarray(values)
-                coords,values=self._projection_seed
-                uv=coords[int(np.argmin(np.sum((values-point)**2,axis=1)))]
-            result.append(uv)
-        return np.asarray(result,dtype=float)
+    def tangents(self, uv):
+        return self._tangents(np.clip(uv,self._low,self._high))[1:]
 
-    def derivative_bounds(self, rectangle):
-        hull=lambda order:self._hull(order,rectangle,controls_only=True)
-        h=hull((0,0));w=h[-1]
-        if w.lo<=0:raise _Unsupported('Surface rational denominator enclosure crosses zero')
-        s=tuple(value/w for value in h[:-1])
-        hu,hv=[hull(order) for order in [(1,0),(0,1)]]
-        su=tuple((a-x*hu[-1])/w for a,x in zip(hu[:-1],s))
-        sv=tuple((a-x*hv[-1])/w for a,x in zip(hv[:-1],s))
-        huu,huv,hvv=[hull(order) for order in [(2,0),(1,1),(0,2)]]
-        suu=tuple((a-x*huu[-1]-2*y*hu[-1])/w for a,x,y in zip(huu[:-1],s,su))
-        suv=tuple((a-x*huv[-1]-y*hv[-1]-z*hu[-1])/w for a,x,y,z in zip(huv[:-1],s,su,sv))
-        svv=tuple((a-x*hvv[-1]-2*y*hv[-1])/w for a,x,y in zip(hvv[:-1],s,sv))
-        return tuple(map(_norm_upper,(su,sv,suu,suv,svv)))
+    def normals(self, uv):
+        su,sv=self.tangents(uv)
+        normal=np.cross(su,sv)
+        return normal/np.maximum(np.linalg.norm(normal,axis=1),1e-300)[:,None]
 
-    def curvature_error(self, rectangle):
-        u0,u1,v0,v1=rectangle
-        if any(u0<k<u1 for k in self.c0[0]) or any(v0<k<v1 for k in self.c0[1]):return math.inf
-        try:_,_,uu,uv,vv=self.derivative_bounds(rectangle)
-        except _Unsupported:return math.inf
-        du,dv=_I(u1)-u0,_I(v1)-v0
-        return (_I(uu)*du*du/8+_I(uv)*du*dv/4+_I(vv)*dv*dv/8).hi
+    def locate(self, points, near):
+        """Approximate parameters of the nearest surface points; points farther
+        than `near` are worth more than one start."""
+        if self._samples is None:
+            steps=[]
+            for axis in (0,1):
+                ends=np.unique(self.knots[axis][self.degree[axis]:self.count[axis]+1])
+                between=max(2,min(6,120//len(ends)))
+                steps.append(np.unique(np.concatenate([np.linspace(a,b,between+1) for a,b in zip(ends,ends[1:])])))
+            uv=np.column_stack([value.ravel() for value in np.meshgrid(*steps,indexing='ij')])
+            from scipy.spatial import cKDTree
+            self._samples=uv,cKDTree(self._tangents(uv)[0])
+        uv,tree=self._samples
+        _,starts=tree.query(points,k=min(3,len(uv)))
+        starts=np.reshape(starts,(len(points),-1))
+        result=uv[starts[:,0]].copy();best=np.full(len(points),np.inf)
+        for start in starts.T:
+            index=np.flatnonzero(best>near)
+            guess=uv[start[index]];moving=np.arange(len(index))
+            for _ in range(12):
+                if not len(moving):break
+                point,su,sv=self._tangents(guess[moving])
+                offset=points[index[moving]]-point
+                a,b,c=(su*su).sum(axis=1),(su*sv).sum(axis=1),(sv*sv).sum(axis=1)
+                d,e=(su*offset).sum(axis=1),(sv*offset).sum(axis=1)
+                determinant=a*c-b*b
+                regular=determinant>1e-14*a*c
+                step=np.column_stack((c*d-b*e,a*e-b*d))/np.where(regular,determinant,1)[:,None]
+                step=np.where(regular[:,None],step,np.column_stack((d/np.maximum(a,1e-300),e/np.maximum(c,1e-300))))
+                following=np.clip(guess[moving]+np.nan_to_num(step),self._low,self._high)
+                change=np.abs(following-guess[moving])
+                guess[moving]=following
+                moving=moving[(change>1e-13*(self._high-self._low)).any(axis=1)]
+            distance=np.linalg.norm(points[index]-self._tangents(guess)[0],axis=1)
+            better=distance<best[index]
+            best[index[better]]=distance[better];result[index[better]]=guess[better]
+        return result
 
     def rectangles(self, rectangle):
         u0,u1,v0,v1=rectangle

@@ -716,7 +716,7 @@ def compare(context,target,scope="all",quality="preview"):
                         "policy_fingerprint":canonical_digest(policy)},
         "provenance":{
             "parameters":{"scope":scope,"quality":quality},
-            "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-1"},
+            "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-2"},
             "reference_samples":source_coverage["sampling_fingerprint"]}}
     if quality=="final" and whole:
         _final(context,shape,source,report)
@@ -754,7 +754,7 @@ def _final(context,shape,source,report):
     from mesh_bounds import verify
     max_cells=settings.get("final_max_cells",100000)
     if type(max_cells) is not int or not 1<=max_cells<=2_000_000:raise ValueError("final_max_cells must be from 1 to 2,000,000")
-    bounds=verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=max_cells,arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)))
+    bounds=verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=max_cells,arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)),welded=(source.unique,source.indexed))
     report["methods_used"].append(bounds["report"]["error_verification_method"])
     for key,name in (("mesh_to_cad","source_to_result_deviation"),("cad_to_mesh","result_to_source_deviation")):
         value=bounds["report"][name];direction=report["geometry"][key]

@@ -67,18 +67,19 @@ class SplineVerificationTests(unittest.TestCase):
     def test_polynomial_surface_point_enclosures_include_native_values(self):
         shape=cq.Face.makeSplineApprox([[cq.Vector(x,y,.2*x*y) for y in (0,1,2)] for x in (0,1,2)])
         prepared=_Face(shape,.1);native=BRep_Tool.Surface_s(shape.wrapped)
-        for u,v in np.random.default_rng(904).uniform(.01,.99,(30,2)):
-            enclosure=prepared.evaluate((u,v));value=native.Value(u,v).Coord()
-            for item,coordinate in zip(enclosure,value):
-                self.assertLessEqual(item.lo,coordinate);self.assertGreaterEqual(item.hi,coordinate)
+        uv=np.random.default_rng(904).uniform(.01,.99,(30,2))
+        values=np.array([native.Value(u,v).Coord() for u,v in uv])
+        for item,coordinates in zip(prepared.spline.evaluate_many(*uv.T),values.T):
+            self.assertTrue(((item.lo<=coordinates)&(coordinates<=item.hi)).all())
         result=verify(triangles(shape),shape,.15,max_cells=5000)
         self.assertTrue(result['accepted'],result)
 
     def test_positive_rational_surface_has_bounded_success_and_native_point_enclosures(self):
         shape=rational_face();prepared=_Face(shape,.2);native=BRep_Tool.Surface_s(shape.wrapped)
-        for u,v in np.random.default_rng(411).uniform(.05,.95,(12,2)):
-            for item,coordinate in zip(prepared.evaluate((u,v)),native.Value(u,v).Coord()):
-                self.assertLessEqual(item.lo,coordinate);self.assertGreaterEqual(item.hi,coordinate)
+        uv=np.random.default_rng(411).uniform(.05,.95,(12,2))
+        values=np.array([native.Value(u,v).Coord() for u,v in uv])
+        for item,coordinates in zip(prepared.spline.evaluate_many(*uv.T),values.T):
+            self.assertTrue(((item.lo<=coordinates)&(coordinates<=item.hi)).all())
         result=verify(triangles(shape),shape,.3,max_cells=10000)
         self.assertTrue(result['accepted'],result)
         self.assertLessEqual(result['report']['result_to_source_deviation']['upper_bound'],.3)
@@ -129,14 +130,14 @@ class SplineVerificationTests(unittest.TestCase):
         shape=rational_face().located(cq.Location(cq.Vector(8,-4,3),cq.Vector(1,2,3),37))
         self.assertFalse(shape.wrapped.Location().IsIdentity())
         prepared=_Face(shape,.2);native=BRepAdaptor_Surface(shape.wrapped)
-        rectangle=(.15,.35,.2,.45)
-        bounds=prepared.spline.derivative_bounds(rectangle)
+        bounds=prepared.spline.derivative_bounds(np.array([[.15,.2]]),np.array([[.35,.45]]),(0,0))[:,0]
+        self.assertTrue(np.isfinite(bounds).all())
         for u in [.17,.25,.33]:
             for v in [.23,.32,.42]:
                 point=gp_Pnt();du=gp_Vec();dv=gp_Vec();duu=gp_Vec();dvv=gp_Vec();duv=gp_Vec()
                 native.D2(u,v,point,du,dv,duu,dvv,duv)
-                for interval,coordinate in zip(prepared.evaluate((u,v)),point.Coord()):
-                    self.assertLessEqual(interval.lo,coordinate);self.assertGreaterEqual(interval.hi,coordinate)
+                for interval,coordinate in zip(prepared.spline.evaluate_many(np.array([u]),np.array([v])),point.Coord()):
+                    self.assertLessEqual(interval.lo[0],coordinate);self.assertGreaterEqual(interval.hi[0],coordinate)
                 for derivative,bound in zip([du,dv,duu,duv,dvv],bounds):
                     self.assertLessEqual(derivative.Magnitude(),bound)
 
@@ -187,11 +188,11 @@ class SplineVerificationTests(unittest.TestCase):
         u0,u1,v0,v1=prepared.spline.bounds
         for u,v in [(0,0),(1,1),(0,.3),(.6,1),*np.random.default_rng(7).uniform(0,1,(20,2))]:
             uv=u0+(u1-u0)*u,v0+(v1-v0)*v
-            point=prepared.evaluate(uv);x,y,z=(c.mid() for c in point)
+            point=prepared.surface.evaluate(np.array([uv]));x,y,z=(float(c.mid()[0]) for c in point)
             # Every point is .5 from the circle of radius 2 along the ring.
             self.assertAlmostEqual(np.hypot(np.hypot(x,y)-2,z),.5,places=12)
             for interval,coordinate in zip(point,surface.Value(*uv).Coord()):
-                self.assertLess(interval.hi-interval.lo,1e-10);self.assertAlmostEqual(interval.mid(),coordinate,places=12)
+                self.assertLess(interval.hi[0]-interval.lo[0],1e-10);self.assertAlmostEqual(interval.mid()[0],coordinate,places=12)
 
     def spline_tube(self,radius=5,past=0):
         """A closed tube of height 4, one side of its seam moved by `past`."""

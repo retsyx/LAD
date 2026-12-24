@@ -7,14 +7,22 @@ meshing deflection, optimizer convergence, or a sampled maximum as a bound.
 Supported surfaces: planes, cylinders, cones, spheres, tori, and
 positive-weight B-spline/Bezier surfaces. Supported UV trims include lines,
 circles, ellipses and positive-weight B-spline/Bezier curves.
-Unsupported representations fail closed. Each UV
-rectangle is either proved outside the trim, or retained in the verification
-cover.  A winding computation is used only outside conservative enclosures of
-all trim segments.  Boundaries are therefore covered even when their membership
-is numerically uncertain.
+Unsupported representations fail closed.
 
-Arithmetic uses outward-rounded binary64 elementary operations and a Taylor
-remainder enclosure for trigonometry (not libm sin/cos accuracy assumptions).
+Source triangles are laid on the faces' parameters (mesh_charts). A triangle
+proven to lie within a face's outline is within its corners' distance, plus the
+surface's curvature over it, of the result; others are split, down to pieces
+bounded by one point of the result. A face surrounded by the triangles laid on
+it is covered by them all at once. Elsewhere it is cut into UV rectangles, each
+either proved outside the trim or bounded against single source triangles. A
+winding computation is used only outside conservative enclosures of all trim
+segments, so boundaries are covered even when their membership is numerically
+uncertain.
+
+Projections, nearest triangles and distances in ordinary arithmetic only choose
+what to prove. The bounds themselves use outward-rounded binary64 elementary
+operations on whole arrays (mesh_intervals) and a Taylor remainder enclosure
+for trigonometry (not libm sin/cos accuracy assumptions).
 The OCCT geometric coefficients and pcurves returned by the kernel are the
 engineering representation being verified.  Native representation validity and
 edge/pcurve consistency must be checked separately by the caller.  The report
@@ -25,18 +33,20 @@ size is taken off the allowance.
 from __future__ import annotations
 
 from functools import lru_cache
-import heapq
+from itertools import batched
 import math
 import sys
+import time
 from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
 
+from mesh_charts import CLEARANCES, Chart, Surface, outline_of
+from mesh_intervals import Intervals, Outline, norm_upper, up, upper
 from mesh_reference import triangle_distances
 
 
-_EPS = sys.float_info.epsilon
 _INF = float("inf")
 
 
@@ -105,6 +115,18 @@ def _norm_upper(coords):
     return _up(math.sqrt(max(0, total.hi)))
 
 
+def _stretch(*vectors):
+    """Bound the spectral norm of a matrix with these columns (Gershgorin)."""
+    rows = []
+    for a in vectors:
+        total = _I(0)
+        for b in vectors:
+            product = sum((x * y for x, y in zip(a, b)), _I(0))
+            total = total + max(abs(product.lo), abs(product.hi))
+        rows.append(total.hi)
+    return _I(_up(math.sqrt(max(rows))))
+
+
 def _difference_upper(a, b):
     return _norm_upper([x - y for x, y in zip(a, b)])
 
@@ -159,42 +181,12 @@ def _affine(center, *terms):
                  for i in range(len(center)))
 
 
-def _orient(a, b, p):
-    """Exact orientation of represented floats, with a fast interval filter."""
-    det = (_I(b[0]) - a[0]) * (_I(p[1]) - a[1]) - (
-        _I(b[1]) - a[1]) * (_I(p[0]) - a[0])
-    if det.lo > 0:
-        return 1
-    if det.hi < 0:
-        return -1
-    # Rare degeneracies only; Fraction is exact for finite binary64 inputs.
-    from fractions import Fraction as F
-    value = (F(b[0]) - F(a[0])) * (F(p[1]) - F(a[1])) - (
-        F(b[1]) - F(a[1])) * (F(p[0]) - F(a[0]))
-    return (value > 0) - (value < 0)
-
-
-def _winding(p, loops):
-    winding = 0
-    for loop in loops:
-        a, b = loop[:-1], loop[1:]
-        rising = np.flatnonzero((a[:, 1] <= p[1]) & (p[1] < b[:, 1]))
-        falling = np.flatnonzero((b[:, 1] <= p[1]) & (p[1] < a[:, 1]))
-        for index in rising:
-            if _orient(a[index], b[index], p) > 0:
-                winding += 1
-        for index in falling:
-            if _orient(a[index], b[index], p) < 0:
-                winding -= 1
-    return winding
-
-
 class _Unsupported(ValueError):
     pass
 
 
 class _Face:
-    def __init__(self, face, delta):
+    def __init__(self, face, delta, clock=lambda: None):
         from OCP.BRep import BRep_Tool
         from OCP.BRepTools import BRepTools
         from OCP.GeomAdaptor import GeomAdaptor_Surface
@@ -244,6 +236,8 @@ class _Face:
         except np.linalg.LinAlgError as error:
             raise _Unsupported("Singular analytic surface coordinate frame") from error
         self.nx, self.ny, self.nz = map(_norm_upper, (self.x, self.y, self.z))
+        # Bound |a*x + b*y| by flat*|(a,b)|, and |a*x + b*y + c*z| by space*|(a,b,c)|.
+        self.flat, self.space = _stretch(self.x, self.y), _stretch(self.x, self.y, self.z)
         self.r = self.major = 0.0
         self.sa = _I(0)
         self.ca = _I(1)
@@ -254,6 +248,7 @@ class _Face:
             self.sa, self.ca = _sincos(geometry.SemiAngle())
         elif self.kind == "torus":
             self.r, self.major = geometry.MinorRadius(), geometry.MajorRadius()
+        self.surface = Surface(self)
         self.bounds = tuple(map(float, BRepTools.UVBounds_s(face.wrapped)))
         if not all(math.isfinite(v) and abs(v) < 1e12 for v in self.bounds):
             raise _Unsupported("Infinite or numerically unbounded face parameter domain")
@@ -263,7 +258,7 @@ class _Face:
         if self.kind in ("sphere", "torus", "cylinder", "cone") and max(abs(u0), abs(u1)) > 1e8:
             raise _Unsupported("Periodic face parameter exceeds arithmetic enclosure range")
         self.lu, self.lv = self._first_derivative_bounds()
-        self.delta = delta
+        self.clock = clock
         # A face narrower than the enclosures of its curved trims has no
         # provable interior point until they are drawn closer.
         for refinement in (1, 16, 256):
@@ -279,7 +274,6 @@ class _Face:
         from OCP.BRepAdaptor import BRepAdaptor_Curve2d
         from OCP.TopAbs import TopAbs_REVERSED
 
-        self._eval_cache = {}
         self.loops = []
         boxes = []
         self.capsules = []
@@ -291,6 +285,7 @@ class _Face:
             while explorer.More():
                 edge = explorer.Current()
                 curve = BRepAdaptor_Curve2d(edge, face.wrapped)
+                self.clock()
                 nodes, segment_boxes, capsules = self._curve_segments(curve, trim_error)
                 if edge.Orientation() == TopAbs_REVERSED:
                     nodes.reverse()
@@ -328,11 +323,10 @@ class _Face:
         past_seam = self.spline.past_seam(np.concatenate(self.loops)) if self.spline is not None else 0.0
         self.trim_padding = ((_I(self.max_trim_closure) + 2 * self.max_trim_endpoint_enclosure + 2 * _I(past_seam)) *
                              (_I(self.lu) + self.lv)).hi
-        self.boundary_centers = (self.boxes[:, :2] + self.boxes[:, 2:]) * 0.5
         # Scale UV axes to approximate physical units.  Selection only; these
         # approximate metrics never enter an acceptance bound.
         self.metric = np.array([max(self.lu, 1e-30), max(self.lv, 1e-30)])
-        self.boundary_tree = cKDTree(self.boundary_centers * self.metric)
+        self.outline = Outline(self.loops, [radius for _, _, radius in self.capsules])
 
     def _join(self, a, b, corner, tolerance, boxes):
         """Close the trim straight from the end of one curve to the start of
@@ -341,8 +335,9 @@ class _Face:
             # The middle tells a gap from a whole turn around the surface,
             # whose two ends are the same point in space.
             middle = (a[0] * 0.5 + b[0] * 0.5, a[1] * 0.5 + b[1] * 0.5)
-            reach = max(_difference_upper(self.evaluate(uv), corner) for uv in (a, middle, b))
-            if reach > tolerance:
+            points = self.surface.evaluate(np.array((a, middle, b)))
+            reach = upper(norm_upper([axis - at for axis, at in zip(points, corner)])).max()
+            if not reach <= tolerance:
                 raise _Unsupported(f"The outline of a {self.kind} face is open: a gap between two of its curves reaches "
                                    f"{reach:.3g} mm from their corner, which has a tolerance of {tolerance:.3g} mm")
         gap = _norm_upper((_I(a[0]) - b[0], _I(a[1]) - b[1]))
@@ -366,7 +361,7 @@ class _Face:
             native = curve.BSpline() if kind == GeomAbs_BSplineCurve else curve.Bezier()
             spline = SplineCurve2D(native,kind==GeomAbs_BezierCurve)
             target = trim_error/max(self.lu+self.lv,1e-30)
-            pieces = spline.segments(first,last,target)
+            pieces = spline.segments(first,last,target,self.clock)
             nodes,boxes,capsules = [],[],[]
             for a,b,remainder in pieces:
                 endpoints=[];errors=[]
@@ -417,6 +412,7 @@ class _Face:
         nodes = []
         endpoint_errors = []
         for t in parameters:
+            self.clock()
             point = evaluate(float(t), float(t))
             nominal = tuple(p.mid() for p in point)
             error = _difference_upper(point, tuple(_I(x) for x in nominal))
@@ -439,67 +435,22 @@ class _Face:
             capsules.append((a, b, radius))
         return nodes, boxes, capsules
 
-    @staticmethod
-    def _capsule_disjoint_rectangle(capsule, rectangle):
-        a, b, radius = capsule
-        ex, ey = _I(b[0]) - a[0], _I(b[1]) - a[1]
-        dx, dy = _I(rectangle[0], rectangle[1]) - a[0], _I(rectangle[2], rectangle[3]) - a[1]
-        limit = _I(radius) * _norm_upper((ex, ey))
-        cross = ex * dy - ey * dx
-        if cross.lo > limit.hi or cross.hi < -limit.hi:
-            return True
-        dot = ex * dx + ey * dy
-        length2 = ex * ex + ey * ey
-        return dot.hi < -limit.hi or dot.lo > (length2 + limit).hi
-
-    @staticmethod
-    def _capsule_disjoint_triangle(capsule, triangle, orientation):
-        a, b, radius = capsule
-        for i in range(3):
-            p, q = triangle[i], triangle[(i + 1) % 3]
-            ex, ey = _I(q[0]) - p[0], _I(q[1]) - p[1]
-            limit = (_I(radius) * _norm_upper((ex, ey))).hi
-            ca = ex * (_I(a[1]) - p[1]) - ey * (_I(a[0]) - p[0])
-            cb = ex * (_I(b[1]) - p[1]) - ey * (_I(b[0]) - p[0])
-            if orientation > 0 and max(ca.hi, cb.hi) < -limit:
-                return True
-            if orientation < 0 and min(ca.lo, cb.lo) > limit:
-                return True
-        ex, ey = _I(b[0]) - a[0], _I(b[1]) - a[1]
-        limit = (_I(radius) * _norm_upper((ex, ey))).hi
-        crosses = [ex * (_I(p[1]) - a[1]) - ey * (_I(p[0]) - a[0]) for p in triangle]
-        return min(c.lo for c in crosses) > limit or max(c.hi for c in crosses) < -limit
-
-    def classify(self, rectangle, triangle=None):
-        u0, u1, v0, v1 = rectangle
-        b = self.boxes
-        overlaps = np.flatnonzero((b[:, 0] <= u1) & (b[:, 2] >= u0) &
-                                  (b[:, 1] <= v1) & (b[:, 3] >= v0))
-        orientation = _orient(*triangle) if triangle is not None else 0
-        for index in overlaps:
-            capsule = self.capsules[index]
-            if triangle is not None and orientation:
-                disjoint = self._capsule_disjoint_triangle(capsule, triangle, orientation)
-            else:
-                disjoint = self._capsule_disjoint_rectangle(capsule, rectangle)
-            if not disjoint:
-                return "boundary"
-        # A triangle vertex is an exact member of the represented parameter
-        # triangle; no rounded barycenter membership is assumed.
-        p = triangle[0] if triangle is not None else (u0 * 0.5 + u1 * 0.5, v0 * 0.5 + v1 * 0.5)
-        return "inside" if _winding(p, self.loops) else "outside"
-
     def _find_seed(self):
         u0, u1, v0, v1 = self.bounds
         for n in (3, 7, 15):
-            for u in np.linspace(u0, u1, n + 2)[1:-1]:
-                for v in np.linspace(v0, v1, n + 2)[1:-1]:
-                    if self.classify((u, u, v, v)) == "inside":
-                        return (float(u), float(v))
-        for u, v in self._points_between_trims():
-            if self.classify((u, u, v, v)) == "inside":
-                return (u, v)
+            grid = np.meshgrid(np.linspace(u0, u1, n + 2)[1:-1], np.linspace(v0, v1, n + 2)[1:-1], indexing="ij")
+            seed = self._first_inside(np.stack(grid, axis=-1).reshape(-1, 2))
+            if seed is not None:
+                return seed
+        for candidates in batched(self._points_between_trims(), 256):
+            seed = self._first_inside(np.array(candidates))
+            if seed is not None:
+                return seed
         return None
+
+    def _first_inside(self, points):
+        inside = self.outline.inside(points[:, None])
+        return tuple(points[np.argmax(inside)].tolist()) if inside.any() else None
 
     def _points_between_trims(self):
         """Points on lines of constant v, each midway between two trims.
@@ -507,12 +458,13 @@ class _Face:
         No trim node lies strictly between consecutive node levels, so the
         lines halfway between levels cross every part of the face, however
         thin.  The tallest gaps between levels and the widest stretches come
-        first.  Candidates only; classify() decides.
+        first.  Candidates only; the outline decides.
         """
         a = np.concatenate([loop[:-1] for loop in self.loops])
         b = np.concatenate([loop[1:] for loop in self.loops])
         levels = np.unique(a[:, 1])
         for index in np.argsort(levels[:-1] - levels[1:], kind="stable"):
+            self.clock()
             v = float(levels[index] * 0.5 + levels[index + 1] * 0.5)
             crossed = np.flatnonzero((a[:, 1] <= v) != (b[:, 1] <= v))
             start, end = a[crossed], b[crossed]
@@ -527,269 +479,583 @@ class _Face:
     def _first_derivative_bounds(self):
         if self.spline is not None:
             # Span-local interval derivatives avoid a sampled curvature claim.
-            values=[self.spline.derivative_bounds(rect)[:2] for rect in self.spline.rectangles(self.bounds)]
-            return max(v[0] for v in values),max(v[1] for v in values)
-        xy = _I(self.nx) + self.ny
+            low,high=np.reshape(self.spline.rectangles(self.bounds),(-1,2,2)).transpose(2,0,1)
+            own=np.reshape(self.spline.bounds,(2,2))
+            beyond=up(np.maximum(own[:,0]-low.min(axis=0),high.max(axis=0)-own[:,1]))
+            with np.errstate(all="ignore"):
+                values=self.spline.derivative_bounds(low,high,np.maximum(beyond,0))[:2].max(axis=1)
+            if not np.isfinite(values).all():
+                raise _Unsupported("B-spline surface has no finite derivative enclosure")
+            return tuple(values.tolist())
         if self.kind == "plane":
             return self.nx, self.ny
         if self.kind == "cylinder":
-            return (self.r * xy).hi, self.nz
+            return (self.r * self.flat).hi, self.nz
         if self.kind == "cone":
             radial = self.r + _I(self.bounds[2], self.bounds[3]) * self.sa
             rmax = max(abs(radial.lo), abs(radial.hi))
-            return (rmax * xy).hi, (xy + self.nz).hi
+            return (rmax * self.flat).hi, self.space.hi
         if self.kind == "sphere":
-            return (self.r * xy).hi, (self.r * (xy + self.nz)).hi
-        return ((_I(self.major) + self.r) * xy).hi, (self.r * (xy + self.nz)).hi
-
-    def curvature_error(self, rectangle):
-        if self.spline is not None:return self.spline.curvature_error(rectangle)
-        u0, u1, v0, v1 = rectangle
-        du, dv = _I(u1) - u0, _I(v1) - v0
-        xy = _I(self.nx) + self.ny
-        uu = uv = vv = _I(0)
-        if self.kind == "cylinder":
-            uu = self.r * xy
-        elif self.kind == "cone":
-            radial = self.r + _I(v0, v1) * self.sa
-            uu = max(abs(radial.lo), abs(radial.hi)) * xy
-            uv = max(abs(self.sa.lo), abs(self.sa.hi)) * xy
-        elif self.kind == "sphere":
-            uu = uv = self.r * xy
-            vv = self.r * (xy + self.nz)
-        elif self.kind == "torus":
-            uu = (_I(self.major) + self.r) * xy
-            uv = self.r * xy
-            vv = self.r * (xy + self.nz)
-        # Taylor about the barycentric mean; Popoviciu bounds coordinate
-        # variances by range^2/4.  This controls interpolation on either
-        # triangle of the rectangle (and arbitrary UV source triangles).
-        return max(0, (uu * du * du / 8 + uv * du * dv / 4 + vv * dv * dv / 8).hi)
-
-    def evaluate(self, uv):
-        key = tuple(map(float, uv))
-        cached = self._eval_cache.get(key)
-        if cached is not None:
-            return cached
-        u, v = key
-        if self.spline is not None:
-            result = self.spline.evaluate(key)
-        elif self.kind == "plane":
-            result = _affine(self.c, (self.x, u), (self.y, v))
-        else:
-            su, cu = _sincos(u)
-            if self.kind == "cylinder":
-                result = _affine(self.c, (self.x, cu * self.r),
-                                 (self.y, su * self.r), (self.z, v))
-            elif self.kind == "cone":
-                radius = self.r + _I(v) * self.sa
-                result = _affine(self.c, (self.x, cu * radius),
-                                 (self.y, su * radius), (self.z, _I(v) * self.ca))
-            else:
-                sv, cv = _sincos(v)
-                radius = cv * self.r
-                if self.kind == "torus":
-                    radius = radius + self.major
-                result = _affine(self.c, (self.x, cu * radius),
-                                 (self.y, su * radius), (self.z, sv * self.r))
-        if len(self._eval_cache) < 40000:
-            self._eval_cache[key] = result
-        return result
-
-    def project(self, points):
-        local = (np.asarray(points) - self.cn) @ self.inverse_frame.T
-        if self.spline is not None:return self.spline.project(local)
-        if self.kind == "plane":
-            return local[:, :2]
-        u = np.arctan2(local[:, 1], local[:, 0])
-        radial = np.hypot(local[:, 0], local[:, 1])
-        if self.kind in ("cylinder", "cone"):
-            v = local[:, 2]
-            if self.kind == "cone":
-                v = v * self.ca.mid() + (radial - self.r) * self.sa.mid()
-        elif self.kind == "sphere":
-            v = np.arctan2(local[:, 2], radial)
-        else:
-            v = np.arctan2(local[:, 2], radial - self.major)
-        result = np.column_stack((u, v))
-        for axis, periodic in ((0, True), (1, self.kind == "torus")):
-            if not periodic:
-                continue
-            low, high = self.bounds[2 * axis:2 * axis + 2]
-            center = (low + high) * 0.5
-            values = result[:, axis]
-            values += np.round((center - values) / (2 * math.pi)) * (2 * math.pi)
-            # Keep a small source triangle on a consistent side of a seam.
-            if np.ptp(values) > math.pi:
-                trial = values.copy()
-                trial[trial < center] += 2 * math.pi
-                if np.min(trial) >= low - 1e-12 and np.max(trial) <= high + 1e-12:
-                    values[:] = trial
-                else:
-                    trial = values.copy()
-                    trial[trial > center] -= 2 * math.pi
-                    if np.min(trial) >= low - 1e-12 and np.max(trial) <= high + 1e-12:
-                        values[:] = trial
-        return result
-
-    def source_bound(self, vertices):
-        nominal = np.array([[x.mid() for x in p] for p in vertices])
-        uv = self.project(nominal)
-        u0, u1, v0, v1 = self.bounds
-        # Moving projected parameters inward is an explicit affine map, not
-        # a claim that the source vertices lie on the surface.  Endpoint
-        # residuals below include the complete displacement.
-        eu = max(1024 * _EPS * max(1, abs(u0), abs(u1)), self.delta * 1e-7 / self.lu)
-        ev = max(1024 * _EPS * max(1, abs(v0), abs(v1)), self.delta * 1e-7 / self.lv)
-        uv[:, 0] = np.clip(uv[:, 0], min(u0 + eu, (u0 + u1) / 2), max(u1 - eu, (u0 + u1) / 2))
-        uv[:, 1] = np.clip(uv[:, 1], min(v0 + ev, (v0 + v1) / 2), max(v1 - ev, (v0 + v1) / 2))
-        rectangle = (float(uv[:, 0].min()), float(uv[:, 0].max()),
-                     float(uv[:, 1].min()), float(uv[:, 1].max()))
-        best = _INF
-        for attempt in range(2):
-            if attempt:
-                extent = np.max(np.sum(np.abs(uv - self.seed) * self.metric, axis=1))
-                fraction = min(0.05, self.delta * 0.04 / max(extent, 1e-30))
-                uv = uv * (1 - fraction) + np.asarray(self.seed) * fraction
-                rectangle = (float(uv[:, 0].min()), float(uv[:, 0].max()),
-                             float(uv[:, 1].min()), float(uv[:, 1].max()))
-            if self.classify(rectangle, triangle=uv) == "inside":
-                residual = max(_difference_upper(p, self.evaluate(q)) for p, q in zip(vertices, uv))
-                best = min(best, _up(residual + self.curvature_error(rectangle)))
-                if best <= self.delta:
-                    return best
-        # A single proven interior witness also bounds the entire source
-        # triangle by convexity of distance to that fixed point.
-        center = nominal.mean(axis=0)
-        projected = self.project(center[None, :])[0]
-        candidates = [tuple(projected), self.seed]
-        _, indices = self.boundary_tree.query(projected * self.metric,
-                                               k=min(3, len(self.boxes)))
-        for index in np.atleast_1d(indices):
-            b = self.boxes[index]
-            bc = self.boundary_centers[index]
-            step = np.maximum((b[2:] - b[:2]) * 1.5,
-                              self.delta * 0.16 / self.metric)
-            for direction in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                candidates.append(tuple(bc + step * direction))
-        for q in candidates:
-            if not (u0 <= q[0] <= u1 and v0 <= q[1] <= v1):
-                continue
-            if self.classify((q[0], q[0], q[1], q[1])) != "inside":
-                continue
-            point = self.evaluate(q)
-            bound = max(_difference_upper(p, point) for p in vertices)
-            best = min(best, bound)
-        return best
+            return (self.r * self.flat).hi, (self.r * self.space).hi
+        return ((_I(self.major) + self.r) * self.flat).hi, (self.r * self.space).hi
 
 
-class _Mesh:
+class _OutOfTime(Exception):
+    pass
+
+
+class _OutOfCells(Exception):
+    pass
+
+
+class _Unresolved(Exception):
+    """A comparison that no further work can settle."""
+
+
+_UNFINISHED = (
+    "The upper bounds reached so far hold, but do not show agreement within the allowance, so this neither "
+    "accepts nor rejects the result. First correct the largest discrepancies in a preview comparison. The check "
+    "needs far less work where the result has room to spare within the allowance, and with few analytic faces "
+    "instead of many small or spline ones. If the result cannot come closer, keep it as an intermediate "
+    "reconstruction or ask whether a larger maximum deviation is acceptable.")
+
+
+# Cells evaluated together, which bounds both memory and the time between two
+# looks at the clock.
+_BATCH = 4096
+_SIDES = np.array(((0, 1), (1, 2), (2, 0)))
+# Both diagonals of a rectangle with corners 0-3 cover all of it. Trying both
+# avoids splitting a flat face only because the source took the other one.
+_HALVES = np.array(((0, 1, 2), (0, 2, 3), (0, 1, 3), (1, 2, 3)))
+
+
+class _Budget:
+    """The work and time one comparison may still take."""
+
+    def __init__(self, cells, deadline):
+        self.cells, self.deadline, self.used = cells, deadline, 0
+
+    def clock(self):
+        # The app ends the engine by the wall clock, asleep or awake.
+        if self.deadline is not None and time.time() >= self.deadline:
+            raise _OutOfTime
+
+    def spend(self, cells):
+        if self.used + cells > self.cells:
+            raise _OutOfCells
+        self.used += cells
+
+
+class _SourceTree:
+    """Nearest source triangles for arrays of points: guesses, never bounds."""
+
     def __init__(self, triangles):
-        self.triangles = triangles
+        centers = triangles.mean(axis=1)
+        low = centers.min(axis=0)
+        grid = ((centers - low) / max(float(np.ptp(centers, axis=0).max()), 1e-300) * (2 ** 20 - 1)).astype(np.uint64)
+        code = np.zeros(len(triangles), dtype=np.uint64)
+        for bit in range(20):
+            for axis in range(3):
+                code |= ((grid[:, axis] >> np.uint64(bit)) & np.uint64(1)) << np.uint64(3 * bit + axis)
+        self.order = np.argsort(code, kind="stable")
+        self.triangles = triangles[self.order]
+        self.centers = cKDTree(centers[self.order])
+        low, high = self.triangles.min(axis=1), self.triangles.max(axis=1)
+        self.levels = []
+        while len(low) > 1:
+            starts = np.arange(0, len(low), 8)
+            low, high = np.minimum.reduceat(low, starts), np.maximum.reduceat(high, starts)
+            self.levels.insert(0, (low, high))
 
-    def candidates(self, point):
-        # Centroid-nearest selection can miss a very long narrow triangle
-        # whose interior contains the query.  Compute approximate triangle
-        # distances to choose witnesses; no accuracy claim relies on this
-        # floating point ranking (point_bound verifies feasibility).
-        distance2 = triangle_distances(point, self.triangles, witnesses=False)
-        count = min(4, len(distance2))
-        return np.argpartition(distance2, count - 1)[:count]
+    def nearest(self, points, within, clock, count=4):
+        """Up to `count` near triangles for each point, best first. The very
+        nearest is among them if it is closer than `within`."""
+        rows = np.empty((len(points), count), dtype=np.int64)
+        for first in range(0, len(points), 512):
+            clock()
+            p = points[first:first + 512]
+            _, start = self.centers.query(p, k=min(count, len(self.triangles)))
+            start = start.reshape(len(p), -1)
+            item = np.repeat(np.arange(len(p)), start.shape[1])
+            row = start.ravel()
+            reach = triangle_distances(p[item], self.triangles[row], witnesses=False).reshape(start.shape).max(axis=1)
+            reach = np.minimum(reach, within * within) * (1 + 1e-9) + 1e-300
+            found, node = np.arange(len(p)), np.zeros(len(p), dtype=np.int64)
+            for level, (low, high) in enumerate(self.levels):
+                if level:
+                    found, node = self._children(found, node, len(low))
+                gap = np.maximum(np.maximum(low[node] - p[found], p[found] - high[node]), 0)
+                close = (gap * gap).sum(axis=1) <= reach[found]
+                found, node = found[close], node[close]
+            if self.levels:
+                found, node = self._children(found, node, len(self.triangles))
+            item, row = np.concatenate((item, found)), np.concatenate((row, node))
+            distance = np.concatenate([triangle_distances(p[item[i:i + 100_000]], self.triangles[row[i:i + 100_000]],
+                                                          witnesses=False) for i in range(0, len(item), 100_000)])
+            order = np.lexsort((row, distance, item))
+            item, row = item[order], row[order]
+            fresh = np.r_[True, (item[1:] != item[:-1]) | (row[1:] != row[:-1])]
+            item, row = item[fresh], row[fresh]
+            starts = np.searchsorted(item, np.arange(len(p)))
+            ends = np.append(starts[1:], len(item))
+            rows[first:first + 512] = row[np.minimum(starts[:, None] + np.arange(count), ends[:, None] - 1)]
+        return rows
 
     @staticmethod
-    def point_bound(point, triangle):
-        """Upper distance to a feasible barycentric point of the triangle.
+    def _children(item, node, count):
+        child = (node[:, None] * 8 + np.arange(8)).ravel()
+        item = np.repeat(item, 8)
+        return item[child < count], child[child < count]
 
-        Projection calculations only choose weights.  Clipped nonnegative
-        weights, interpreted as exact floats and normalized with intervals,
-        establish membership independently of the optimizer's accuracy.
-        """
-        p = np.array([x.mid() for x in point])
-        a, b, c = triangle
-        ab, ac = b - a, c - a
-        d00, d01, d11 = np.dot(ab, ab), np.dot(ab, ac), np.dot(ac, ac)
-        ap = p - a
-        denominator = d00 * d11 - d01 * d01
-        weights = []
-        if denominator > 0 and math.isfinite(denominator):
-            d20, d21 = np.dot(ap, ab), np.dot(ap, ac)
-            v = (d11 * d20 - d01 * d21) / denominator
-            w = (d00 * d21 - d01 * d20) / denominator
-            if v >= 0 and w >= 0 and v + w <= 1:
-                weights.append(np.array([1 - v - w, v, w]))
-        # Segment candidates also handle degeneracies, very thin triangles,
-        # and a projection outside the triangle.
-        for i, j in ((0, 1), (1, 2), (2, 0)):
-            edge = triangle[j] - triangle[i]
-            length2 = np.dot(edge, edge)
-            t = float(np.clip(np.dot(p - triangle[i], edge) / length2, 0, 1)) if length2 > 0 else 0.0
-            bary = np.zeros(3)
-            bary[i], bary[j] = 1 - t, t
-            weights.append(bary)
-        best = _INF
-        for bary in weights:
-            bary = np.maximum(bary, 0)
-            denominator_i = sum((_I(float(x)) for x in bary), _I(0))
-            if denominator_i.lo <= 0:
-                continue
-            witness = tuple(sum((_I(float(bary[j])) * float(triangle[j, i]) for j in range(3)),
-                                _I(0)) / denominator_i for i in range(3))
-            best = min(best, _difference_upper(point, witness))
+
+def _distance_upper(points, triangles):
+    """Bound the distance from enclosed points to a point of each triangle.
+
+    The projection only chooses two weights. As exact nonnegative numbers with
+    a sum of at most one they name a point of the triangle, however well chosen.
+    """
+    nominal = np.stack([axis.mid() for axis in points], axis=1)
+    _, _, weights = triangle_distances(nominal, triangles)
+    v, w = np.maximum(weights[:, 1], 0), np.maximum(weights[:, 2], 0)
+    excess = np.where(up(v + w) > 1, (1 - 2.0 ** -50) / np.maximum(v + w, 1), 1.0)
+    v, w = v * excess, w * excess
+    member = (v >= 0) & (w >= 0) & (up(v + w) <= 1)
+    differences = []
+    for i, axis in enumerate(points):
+        origin = Intervals(triangles[:, 0, i])
+        differences.append(axis - (origin + (Intervals(triangles[:, 1, i]) - origin) * v +
+                                   (Intervals(triangles[:, 2, i]) - origin) * w))
+    return np.where(member, upper(norm_upper(differences)), np.inf)
+
+
+class _Cells:
+    """Cells still to be bounded: arrays with one row each."""
+
+    def __init__(self, **values):
+        self.values = values
+        values.setdefault("depth", np.zeros(len(self), dtype=np.int64))
+
+    def __getattr__(self, name):
+        try:
+            return self.__dict__["values"][name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def set(self, **values):
+        self.values.update(values)
+
+    def __len__(self):
+        return len(self.values["face"])
+
+    def select(self, rows):
+        return _Cells(**{name: value[rows] for name, value in self.values.items()})
+
+    def worst(self):
+        return float(self.upper.max(initial=0.0))
+
+    def take(self, budget):
+        """The cells farthest from being accepted, as many as one batch and the budget allow."""
+        count = min(_BATCH, len(self), (budget.cells - budget.used) // 2)
+        if count < 1:
+            raise _OutOfCells
+        budget.spend(2 * count)
+        return np.argpartition(-self.upper, count - 1)[:count] if count < len(self) else np.arange(count)
+
+    def replace(self, parents, children, kept):
+        rest = np.ones(len(self), dtype=bool)
+        rest[parents] = False
+        return _Cells(**{name: np.concatenate((value[rest], children.values[name][kept]))
+                         for name, value in self.values.items()})
+
+
+def _box(face, margin):
+    """The space within margin of a face, with room for rounding."""
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+    box = Bnd_Box()
+    BRepBndLib.Add_s(face.wrapped, box, False)
+    corners = np.reshape(box.Get(), (2, 3))
+    margin = margin + 1e-9 * np.abs(corners).max()
+    return corners[0] - margin, corners[1] + margin
+
+
+class _Comparison:
+    """Both directions of one comparison, with whatever has been bounded so far."""
+
+    def __init__(self, vertices, corners, shape, faces, allowance, working, budget):
+        self.vertices, self.corners, self.shape = vertices, corners, shape
+        self.allowance, self.working, self.budget = allowance, working, budget
+        self.triangles = vertices[corners]
+        self.charts = [Chart(face, _box(native, working), working, budget.clock)
+                       for native, face in zip(shape.Faces(), faces)]
+        self.tree = None
+        self.source_cells = self.result_cells = 0
+        self.source_upper = self.result_upper = _INF
+
+    # Source to result
+
+    def bound_source(self):
+        """Bound the distance from every source triangle to the result."""
+        self.budget.spend(len(self.corners))
+        self.source_cells = self.budget.used
+        self.root = np.full(len(self.corners), _INF)
+        self.root_face = np.full(len(self.corners), -1)
+        self.over = []
+        for number, chart in enumerate(self.charts):
+            self.over.append(self._source_over(number, chart))
+        waiting = np.flatnonzero(~(self.root <= self.working))
+        accepted = float(self.root[self.root <= self.working].max(initial=0.0))
+        cells = _Cells(origin=waiting, weights=np.broadcast_to(np.eye(3), (len(waiting), 3, 3)).copy(),
+                       face=self.root_face[waiting])
+        cells.set(upper=self._witnesses(cells, *self._corners_of(cells)))
+        rounds = 0
+        while True:
+            self.source_upper = max(accepted, cells.worst())
+            if not len(cells):
+                return
+            if rounds % 8 == 1:
+                self._reject_source(cells)
+            rounds += 1
+            if cells.depth.max() >= 40:
+                raise _Unresolved("Source subdivision reached its exact dyadic parameter limit")
+            parents = cells.take(self.budget)
+            children = self._halve_source(cells, parents)
+            children.set(upper=self._bound_source_cells(children))
+            self.source_cells = self.budget.used
+            done = children.upper <= self.working
+            accepted = max(accepted, float(children.upper[done].max(initial=0.0)))
+            cells = cells.replace(parents, children, ~done)
+
+    def _source_over(self, number, chart):
+        """Bound the source triangles that lie along one face, all at once."""
+        self.budget.clock()
+        low, high = chart.box
+        near = np.flatnonzero(((self.vertices >= low) & (self.vertices <= high)).all(axis=1))
+        base, pole = chart.project(self.vertices[near])
+        along = np.zeros(len(self.vertices), dtype=bool)
+        for first in range(0, len(near), _BATCH):
+            block = slice(first, first + _BATCH)
+            surface = np.stack([axis.mid() for axis in chart.evaluate(base[block])], axis=1)
+            gap = np.linalg.norm(surface - self.vertices[near[block]], axis=1)
+            along[near[block]] = gap <= 1.01 * self.working
+        selected = np.flatnonzero(along[self.corners].all(axis=1))
+        local = np.zeros(len(self.vertices), dtype=np.int64)
+        local[near] = np.arange(len(near))
+        points = [Intervals(self.vertices[near, i]) for i in range(3)]
+        placed = chart.place(base, pole, local[self.corners[selected]])
+        bounds = chart.bound_source(points, placed, len(selected))
+        better = bounds < self.root[selected]
+        self.root[selected[better]] = bounds[better]
+        self.root_face[selected[better]] = number
+        return points, placed, selected
+
+    def _corners_of(self, cells):
+        """Enclose each cell's three corners; and name them approximately."""
+        original = self.triangles[cells.origin]
+        points = []
+        for axis in range(3):
+            total = Intervals(cells.weights[:, :, 0]) * original[:, None, 0, axis]
+            for j in (1, 2):
+                total = total + Intervals(cells.weights[:, :, j]) * original[:, None, j, axis]
+            points.append(Intervals(total.lo.ravel(), total.hi.ravel()))
+        return points, np.stack([axis.mid() for axis in points], axis=1)
+
+    def _halve_source(self, cells, parents):
+        """Cut cells across their longest side, at exact dyadic weights."""
+        weights = cells.weights[parents]
+        nominal = np.einsum("nij,njk->nik", weights, self.triangles[cells.origin[parents]])
+        lengths = np.linalg.norm(nominal[:, _SIDES[:, 0]] - nominal[:, _SIDES[:, 1]], axis=2)
+        side = _SIDES[np.argmax(lengths, axis=1)]
+        number = np.arange(len(parents))
+        middle = (weights[number, side[:, 0]] + weights[number, side[:, 1]]) * 0.5
+        halves = np.repeat(weights, 2, axis=0)
+        halves[2 * number, side[:, 0]] = middle
+        halves[2 * number + 1, side[:, 1]] = middle
+        return _Cells(origin=np.repeat(cells.origin[parents], 2), weights=halves,
+                      face=np.repeat(cells.face[parents], 2), depth=np.repeat(cells.depth[parents] + 1, 2))
+
+    def _bound_source_cells(self, cells):
+        points, nominal = self._corners_of(cells)
+        best = np.full(len(cells), _INF)
+        within = np.stack([((nominal >= chart.box[0]) & (nominal <= chart.box[1])).all(axis=1).reshape(-1, 3).all(axis=1)
+                           for chart in self.charts])
+        # The face that served a cell's parent comes first; one bound within
+        # the allowance is enough.
+        for preferred in (True, False):
+            for number, chart in enumerate(self.charts):
+                index = np.flatnonzero(within[number] & ((cells.face == number) == preferred) & ~(best <= self.working))
+                if not len(index):
+                    continue
+                own = (index[:, None] * 3 + np.arange(3)).ravel()
+                base, pole = chart.project(nominal[own])
+                placed = chart.place(base, pole, np.arange(len(own)).reshape(-1, 3))
+                bounds = chart.bound_source([axis[own] for axis in points], placed, len(index))
+                better = bounds < best[index]
+                best[index[better]], cells.face[index[better]] = bounds[better], number
+        index = np.flatnonzero(~(best <= self.working))
+        best[index] = np.minimum(best[index], self._witnesses(cells, points, nominal, index))
         return best
 
-    def rectangle_bound(self, face, rectangle):
-        u0, u1, v0, v1 = rectangle
-        uv = ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
-        points = [face.evaluate(q) for q in uv]
-        curvature = face.curvature_error(rectangle)
-        best_cover = _INF
-        residual_cache = {}
-        # Both diagonals cover exactly the same rectangle.  Trying both
-        # avoids refining an entire flat face merely because the reference
-        # triangulator chose the other diagonal.
-        for cover in (((0, 1, 2), (0, 2, 3)), ((0, 1, 3), (1, 2, 3))):
-            bound = 0.0
-            for indices in cover:
-                center = np.mean([[x.mid() for x in points[i]] for i in indices], axis=0)
-                best = _INF
-                for ti in self.candidates(center):
-                    triangle = self.triangles[ti]
-                    for i in indices:
-                        key = (i, int(ti))
-                        if key not in residual_cache:
-                            residual_cache[key] = self.point_bound(points[i], triangle)
-                    residual = max(residual_cache[(i, int(ti))] for i in indices)
-                    best = min(best, residual)
-                bound = max(bound, best)
-            best_cover = min(best_cover, bound)
-            if _up(best_cover + curvature) <= face.delta:
-                break
-        return _up(best_cover + curvature)
+    def _witnesses(self, cells, points, nominal, index=None):
+        """Bound cells by their farthest corner from one proven point of the result."""
+        index = np.arange(len(cells)) if index is None else index
+        best = np.full(len(index), _INF)
+        centers = nominal.reshape(-1, 3, 3)[index].mean(axis=1)
+        for number, chart in enumerate(self.charts):
+            self.budget.clock()
+            rows = np.flatnonzero(((centers >= chart.box[0]) & (centers <= chart.box[1])).all(axis=1))
+            if not len(rows):
+                continue
+            uv, proven = chart.witnesses(centers[rows])
+            rows, uv = rows[proven], uv[proven]
+            bounds = self._farthest(points, index[rows], chart.evaluate(uv))
+            better = bounds < best[rows]
+            best[rows[better]], cells.face[index[rows[better]]] = bounds[better], number
+        rows = np.flatnonzero(np.isinf(best))
+        if len(rows):
+            seeds = [chart.evaluate(np.asarray([chart.face.seed])) for chart in self.charts]
+            places = np.array([[axis.mid()[0] for axis in seed] for seed in seeds])
+            _, choice = cKDTree(places).query(centers[rows])
+            seeds = [Intervals(np.array([seed[i].lo[0] for seed in seeds]), np.array([seed[i].hi[0] for seed in seeds])) for i in range(3)]
+            best[rows] = self._farthest(points, index[rows], [axis[choice] for axis in seeds])
+        return best
 
+    @staticmethod
+    def _farthest(points, cells, witness):
+        bounds = [norm_upper([axis[3 * cells + corner] - w for axis, w in zip(points, witness)]) for corner in range(3)]
+        return upper(np.maximum(np.maximum(bounds[0], bounds[1]), bounds[2]))
 
-def _source_vertices(original, bary):
-    return [tuple(sum((_I(float(weights[j])) * float(original[j, i]) for j in range(3)),
-                      _I(0)) for i in range(3)) for weights in bary]
+    # Result to source
+
+    def bound_result(self):
+        """Bound the distance from every point of the result's faces to the source."""
+        start = self.budget.used
+        accepted, roots, numbers = 0.0, [], []
+        self.around = []
+        for number, chart in enumerate(self.charts):
+            self.budget.spend(1)
+            self.result_cells = self.budget.used - start
+            covered, bound, around = self._cover(number, chart)
+            self.around.append((around, bound))
+            if covered:
+                accepted = max(accepted, bound)
+                continue
+            face = chart.face
+            own = face.spline.rectangles(face.bounds) if face.spline is not None else [face.bounds]
+            self.budget.spend(len(own) - 1)
+            roots.extend(own)
+            numbers.extend([number] * len(own))
+        self.over = None
+        cells = _Cells(rectangle=np.asarray(roots, dtype=np.float64).reshape(-1, 4), face=np.asarray(numbers, dtype=np.int64))
+        outside = self._bound_rectangles(cells)
+        done = cells.upper <= self.working
+        accepted = max(accepted, float(cells.upper[done & ~outside].max(initial=0.0)))
+        cells = cells.select(~done & ~outside)
+        rounds = 0
+        while True:
+            self.result_cells = self.budget.used - start
+            self.result_upper = max(accepted, cells.worst())
+            if not len(cells):
+                return
+            if rounds % 8 == 1:
+                self._reject_result(cells)
+            rounds += 1
+            if cells.depth.max() >= 60:
+                raise _Unresolved("Result parameter subdivision reached its precision limit")
+            parents = cells.take(self.budget)
+            children = self._halve_rectangles(cells, parents)
+            outside = self._bound_rectangles(children)
+            done = children.upper <= self.working
+            accepted = max(accepted, float(children.upper[done & ~outside].max(initial=0.0)))
+            cells = cells.replace(parents, children, ~done & ~outside)
+
+    def _cover(self, number, chart):
+        """Cover a face with the source triangles along it, without cells.
+
+        The triangles serving this face best are tried alone, then all that lie
+        along it. Corners on their joint boundary move out beyond the trims.
+        """
+        points, placed, selected = self.over[number]
+        self.over[number] = None
+        partial = (None, _INF)
+        if not len(selected):
+            return False, _INF, None
+        still = chart.distances(points, placed, np.arange(len(placed.corners)), placed.uv)
+        facing = chart.facing(points, placed)
+        served = self.root_face[selected][placed.owner] == number
+        for eligible in (served, np.ones(len(served), dtype=bool)):
+            usable = eligible & facing & (still <= self.working)
+            if not usable.any():
+                continue
+            walks = outline_of(placed.corners[usable])
+            if not walks:
+                continue
+            rim = np.unique(np.concatenate(walks))
+            changed = np.flatnonzero(np.isin(placed.corners, rim).any(axis=1) & usable)
+            trims = chart.trims_near(placed.uv[rim], self.working)
+            for fraction in CLEARANCES:
+                self.budget.clock()
+                uv = placed.uv.copy()
+                uv[rim] = chart.move(placed.uv[rim], trims, chart.clearance(fraction), 1)
+                bounds = still.copy()
+                bounds[changed] = chart.distances(points, placed, changed, uv)
+                kept = usable & (bounds <= self.working)
+                if not kept.any():
+                    break
+                whole = walks if (kept == usable).all() else outline_of(placed.corners[kept])
+                bound = float(bounds[kept].max())
+                if chart.covers(whole, uv):
+                    return True, bound, None
+                if whole and (partial[0] is None or whole is walks and fraction <= .25):
+                    partial = Outline([uv[walk] for walk in whole]), bound
+        return False, partial[1], partial[0]
+
+    @staticmethod
+    def _halve_rectangles(cells, parents):
+        """Cut parameter rectangles across their longer physical extent."""
+        rectangle = cells.rectangle[parents]
+        middle = rectangle[:, (0, 2)] * 0.5 + rectangle[:, (1, 3)] * 0.5
+        axis = np.where(cells.across[parents], 0, 1)
+        number = np.arange(len(parents))
+        middle = middle[number, axis]
+        if ((middle <= rectangle[number, 2 * axis]) | (middle >= rectangle[number, 2 * axis + 1])).any():
+            raise _Unresolved("Result parameter subdivision cannot make progress")
+        halves = np.repeat(rectangle, 2, axis=0)
+        halves[2 * number, 2 * axis + 1] = middle
+        halves[2 * number + 1, 2 * axis] = middle
+        return _Cells(rectangle=halves, face=np.repeat(cells.face[parents], 2), depth=np.repeat(cells.depth[parents] + 1, 2))
+
+    def _bound_rectangles(self, cells):
+        """Bound cells of the faces, and mark those proven to lie off their face."""
+        best = np.full(len(cells), _INF)
+        outside = np.zeros(len(cells), dtype=bool)
+        across = np.zeros(len(cells), dtype=bool)
+        for number in np.unique(cells.face).tolist():
+            self.budget.clock()
+            chart, (around, bound) = self.charts[number], self.around[number]
+            index = np.flatnonzero(cells.face == number)
+            r = cells.rectangle[index]
+            across[index] = (r[:, 1] - r[:, 0]) * chart.metric[0] >= (r[:, 3] - r[:, 2]) * chart.metric[1]
+            hulls = r[:, ((0, 2), (1, 2), (1, 3), (0, 3))]
+            clear = ~chart.outline.touches(hulls)
+            clear[clear] = chart.outline.winding(hulls[clear, 0]) == 0
+            outside[index[clear]] = True
+            index, hulls = index[~clear], hulls[~clear]
+            if around is not None:
+                covered = ~around.touches(hulls)
+                covered[covered] = around.winding(hulls[covered, 0]) % 2 == 1
+                best[index[covered]] = bound
+                index, hulls = index[~covered], hulls[~covered]
+            for first in range(0, len(index), _BATCH):
+                best[index[first:first + _BATCH]] = self._match(chart, hulls[first:first + _BATCH])
+        cells.set(upper=best, across=across)
+        return outside
+
+    def _match(self, chart, hulls):
+        """Bound rectangles by matching each half to one source triangle.
+
+        Distance to a triangle is convex, so the corners of the flat half bound
+        all of it, and the surface's curvature bounds the rest.
+        """
+        if self.tree is None:
+            self.tree = _SourceTree(self.triangles)
+        count = len(hulls)
+        points = [Intervals(axis.lo.reshape(count, 4), axis.hi.reshape(count, 4)) for axis in chart.evaluate(hulls.reshape(-1, 2))]
+        nominal = np.nan_to_num(np.stack([axis.mid() for axis in points], axis=2))
+        halves = nominal[:, _HALVES]
+        near = self.tree.nearest(halves.mean(axis=2).reshape(-1, 3), self.working, self.budget.clock)
+        item = np.repeat(np.arange(4 * count), near.shape[1] * 3)
+        corner = np.tile(np.arange(3), 4 * count * near.shape[1])
+        distance = triangle_distances(halves.reshape(-1, 3, 3)[item, corner],
+                                      self.tree.triangles[np.repeat(near.ravel(), 3)], witnesses=False)
+        choice = np.argmin(distance.reshape(4 * count, -1, 3).max(axis=2), axis=1)
+        chosen = near[np.arange(4 * count), choice].reshape(count, 4)
+        bounds = []
+        for half in range(4):
+            triangles = self.tree.triangles[chosen[:, half]]
+            corners = [_distance_upper([axis[:, i] for axis in points], triangles) for i in _HALVES[half]]
+            bounds.append(np.maximum(np.maximum(corners[0], corners[1]), corners[2]))
+        flat = np.minimum(np.maximum(bounds[0], bounds[1]), np.maximum(bounds[2], bounds[3]))
+        return upper(up(flat + chart.curvature(hulls.min(axis=1), hulls.max(axis=1))))
+
+    # Hopeless cases
+
+    def _reject_source(self, cells):
+        """Stop when a point of the source is plainly too far from the result.
+
+        No number of cells would bring its bound within the allowance. Nothing
+        is accepted or measured here, so rounded distances will do.
+        """
+        worst = np.argsort(-cells.upper)[:64]
+        centers = np.einsum("nij,njk->nk", cells.weights[worst] / 3, self.triangles[cells.origin[worst]])
+        weights = np.repeat(cells.weights[worst].mean(axis=1, keepdims=True), 3, axis=1)
+        points = _Cells(origin=cells.origin[worst], weights=weights, face=cells.face[worst].copy())
+        bounds = self._bound_source_cells(points)
+        for index in np.argsort(-bounds)[:4]:
+            if bounds[index] <= self._plainly_over():
+                return
+            distance = self._native_distance(centers[index])
+            if distance is not None and distance > self._plainly_over():
+                raise _Unresolved(self._too_far("reference", "result", centers[index], min(distance, bounds[index])))
+
+    def _reject_result(self, cells):
+        """The same for a point of the result."""
+        worst = np.argsort(-cells.upper)[:64]
+        rectangle = cells.rectangle[worst]
+        middle = rectangle[:, (0, 2)] * 0.5 + rectangle[:, (1, 3)] * 0.5
+        for number in np.unique(cells.face[worst]).tolist():
+            chart = self.charts[number]
+            uv = middle[cells.face[worst] == number]
+            uv = uv[chart.outline.inside(uv[:, None])]
+            if not len(uv):
+                continue
+            points = np.stack([axis.mid() for axis in chart.evaluate(uv)], axis=1)
+            near = self.tree.nearest(points, self.working, self.budget.clock)[:, 0]
+            distance = np.sqrt(triangle_distances(points, self.tree.triangles[near], witnesses=False))
+            if distance.max() > self._plainly_over():
+                point = points[np.argmax(distance)]
+                distance = math.sqrt(triangle_distances(point, self.triangles, witnesses=False).min())
+                raise _Unresolved(self._too_far("result", "reference", point, distance))
+
+    def _plainly_over(self):
+        return self.working * (1 + 1e-6) + 1e-12 * np.abs(self.vertices).max()
+
+    def _native_distance(self, point):
+        import cadquery as cq
+        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+        try:
+            faces = cq.Compound.makeCompound(self.shape.Faces())
+            solver = BRepExtrema_DistShapeShape(cq.Vertex.makeVertex(*map(float, point)).wrapped, faces.wrapped)
+            return float(solver.Value()) if solver.IsDone() and solver.NbSolution() else None
+        except Exception:
+            return None
+
+    def _too_far(self, one, other, point, distance):
+        x, y, z = (f"{value:.6g}" for value in point)
+        return (f"At ({x}, {y}, {z}) the {one} is about {distance:.4g} mm from the {other}, "
+                f"which the allowance of {self.allowance:.4g} mm does not admit")
 
 
 def _deviation(upper, cells, completed, margin):
     return {"lower_bound": 0.0,
             "upper_bound": _up(upper + margin) if math.isfinite(upper) else None,
             "verification": "bounded" if completed else "unverified",
-            "method": "native_parameter_domain_interpolation_enclosure",
+            "method": "native_domain_enclosures_by_charts_and_adaptive_cells",
             "processed_cells": cells,
             "complete": completed}
 
 
-def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
-           arithmetic_margin=0.0, **_metadata) -> dict[str, Any]:
+def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
+           arithmetic_margin=0.0, deadline=None, welded=None) -> dict[str, Any]:
     """Bound both directed distances; fail closed on unsupported/incomplete work.
 
-    ``max_cells`` is the combined adaptive-cell budget.  ``arithmetic_margin``
-    is additional physical padding, never a replacement for interval bounds.
-    It is subtracted from the working acceptance threshold and reported.
-    Metadata kwargs are accepted for the assembly integration; topology and
-    material obligations are deliberately the caller's responsibility.
+    ``max_cells`` is the combined adaptive-cell budget and ``deadline`` the
+    time.time() at which the work stops with the bounds reached so far.
+    ``arithmetic_margin`` is additional physical padding, never a replacement
+    for interval bounds. It is subtracted from the working acceptance threshold
+    and reported. ``welded`` gives the triangles' distinct points and each
+    triangle's three indices into them, when the caller already has them.
+    Topology and material obligations are the caller's responsibility.
     """
     triangles = np.asarray(mesh_triangles, dtype=np.float64)
     if triangles.ndim != 3 or triangles.shape[1:] != (3, 3) or not len(triangles):
@@ -802,15 +1068,23 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
         raise ValueError("arithmetic_margin must be finite and nonnegative")
     if isinstance(max_cells, bool) or not isinstance(max_cells, int) or max_cells < 1:
         raise ValueError("max_cells must be a positive integer")
+    if welded is None:
+        vertices, corners = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
+        corners = corners.reshape(-1, 3)
+    else:
+        vertices, corners = (np.asarray(part) for part in welded)
+        if not np.array_equal(vertices[corners], triangles):
+            raise ValueError("welded must describe mesh_triangles exactly")
     report = {
         "source_to_result_deviation": _deviation(_INF, 0, False, arithmetic_margin),
         "result_to_source_deviation": _deviation(_INF, 0, False, arithmetic_margin),
         "error_verification_method": {
-            "name": "adaptive_native_domain_enclosures",
+            "name": "native_domain_enclosures_by_charts_and_adaptive_cells",
             "arithmetic": "IEEE-754 binary64 outward nextafter rounding; enclosed Taylor sin/cos; exact filtered orientation",
             "arithmetic_margin": arithmetic_margin,
             "reference": "original supplied triangle surface set",
             "tested_result": "OCCT analytic or positive-weight spline support surfaces restricted by nominal UV trim wires",
+            "coverage": "each source triangle is bounded over one face, or split until it is; a face is covered at once where the source triangles along it surround it, and elsewhere by parameter rectangles matched to single triangles",
             "topology_and_material_verified": False,
             "lower_bounds": "zero (no infeasibility claim from upper-bound failure)",
             "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "bezier"],
@@ -828,13 +1102,22 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
             math.nextafter(0.0, 1.0) != float.fromhex('0x0.0000000000001p-1022') or
             float.fromhex('0x0.0000000000001p-1022') * 2 != float.fromhex('0x0.0000000000002p-1022')):
         return failure("This arithmetic enclosure requires IEEE-754 binary64 with gradual underflow")
+    budget = _Budget(max_cells, deadline)
+    comparison = None
+    def record(finished=()):
+        for key, name in (("source_to_result_deviation", "source"), ("result_to_source_deviation", "result")):
+            report[key] = _deviation(getattr(comparison, name + "_upper"), getattr(comparison, name + "_cells"),
+                                     name in finished, arithmetic_margin)
     try:
         native_faces = shape.Faces()
         if not native_faces:
             return failure("Result has no finite boundary faces")
         if len(triangles) + len(native_faces) > max_cells:
-            return failure("Root domain cells exceed the verification cell budget")
-        faces = [_Face(f, working) for f in native_faces]
+            raise _OutOfCells
+        # Overflow and invalid operations give infinite or NaN bounds, which
+        # are never accepted.
+        with np.errstate(all="ignore"):
+            faces = [_Face(face, working, budget.clock) for face in native_faces]
         report["error_verification_method"]["max_uv_endpoint_closure"] = max(f.max_trim_closure for f in faces)
         trim_padding = max(f.trim_padding for f in faces)
         report["error_verification_method"]["trim_endpoint_physical_padding"] = trim_padding
@@ -842,123 +1125,25 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
         working = _down(max_deviation - arithmetic_margin)
         if working <= 0:
             return failure(f"The gaps in the outlines of faces, up to {trim_padding:.3g} mm, use up the deviation allowance")
-        mesh = _Mesh(triangles)
-        serial = 0
-        used = 0
-        source_heap = []
-        accepted_source_upper = 0.0
-        def source_bound(vertices, preferred=0):
-            # Each face supplies an independently valid upper bound on distance
-            # to the entire result. One bound below the allowance is enough;
-            # evaluating every other face cannot strengthen the pass decision.
-            # Reuse the parent's useful face first for adaptive children.
-            best, selected = _INF, preferred
-            for fi in (preferred, *(i for i in range(len(faces)) if i != preferred)):
-                upper = faces[fi].source_bound(vertices)
-                if upper < best:
-                    best, selected = upper, fi
-                if best <= working:
-                    break
-            return best, selected
-        # Every root is bounded before adaptive work starts, so even an
-        # exhausted budget leaves an honest (possibly loose) global upper.
-        for ti, original in enumerate(triangles):
-            bary = np.eye(3)
-            vertices = _source_vertices(original, bary)
-            used += 1
-            upper, preferred = source_bound(vertices)
-            serial += 1
-            heapq.heappush(source_heap, (-upper, serial, ti, bary, 0, preferred))
-        while source_heap:
-            upper = -source_heap[0][0]
-            if upper <= working:
-                accepted_source_upper = max(accepted_source_upper, upper)
-                source_heap.clear()
-                break
-            if used >= max_cells:
-                report["source_to_result_deviation"] = _deviation(max(accepted_source_upper, upper), used, False, arithmetic_margin)
-                return failure("Source-to-result adaptive verification cell budget exhausted")
-            _, _, ti, bary, depth, preferred = heapq.heappop(source_heap)
-            if used + 2 > max_cells:
-                report["source_to_result_deviation"] = _deviation(max(accepted_source_upper, upper), used, False, arithmetic_margin)
-                return failure("Source-to-result adaptive verification cell budget exhausted")
-            if depth >= 40:
-                report["source_to_result_deviation"] = _deviation(max(accepted_source_upper, upper), used, False, arithmetic_margin)
-                return failure("Source subdivision reached its exact dyadic parameter limit")
-            original = triangles[ti]
-            nominal = bary @ original
-            lengths = [np.linalg.norm(nominal[j] - nominal[i]) for i, j in ((0, 1), (1, 2), (2, 0))]
-            i, j = ((0, 1), (1, 2), (2, 0))[int(np.argmax(lengths))]
-            midpoint = (bary[i] + bary[j]) * 0.5
-            for replace in (i, j):
-                child = bary.copy()
-                child[replace] = midpoint
-                vertices = _source_vertices(original, child)
-                used += 1
-                child_upper, child_preferred = source_bound(vertices, preferred)
-                if child_upper <= working:
-                    accepted_source_upper = max(accepted_source_upper, child_upper)
-                else:
-                    serial += 1
-                    heapq.heappush(source_heap, (-child_upper, serial, ti, child, depth + 1, child_preferred))
-        report["source_to_result_deviation"] = _deviation(accepted_source_upper, used, True, arithmetic_margin)
-        result_heap = []
-        accepted_result_upper = 0.0
-        source_used = used
-        for fi, face in enumerate(faces):
-            roots = face.spline.rectangles(face.bounds) if face.spline is not None else [face.bounds]
-            for rectangle in roots:
-                if used >= max_cells:
-                    return failure("Result root domain cells exceed the remaining verification budget")
-                used += 1
-                if face.classify(rectangle) == "outside":
-                    continue
-                upper = mesh.rectangle_bound(face, rectangle)
-                serial += 1
-                heapq.heappush(result_heap, (-upper, serial, fi, rectangle, 0))
-        while result_heap:
-            upper = -result_heap[0][0]
-            if upper <= working:
-                accepted_result_upper = max(accepted_result_upper, upper)
-                result_heap.clear()
-                break
-            if used >= max_cells:
-                report["result_to_source_deviation"] = _deviation(max(accepted_result_upper, upper), used - source_used, False, arithmetic_margin)
-                return failure("Result-to-source adaptive verification cell budget exhausted")
-            _, _, fi, rectangle, depth = heapq.heappop(result_heap)
-            if used + 2 > max_cells:
-                report["result_to_source_deviation"] = _deviation(max(accepted_result_upper, upper), used - source_used, False, arithmetic_margin)
-                return failure("Result-to-source adaptive verification cell budget exhausted")
-            face = faces[fi]
-            u0, u1, v0, v1 = rectangle
-            if depth >= 60:
-                return failure(f"Result parameter subdivision reached its precision limit: {face.kind} {rectangle} upper={upper}")
-            if (u1 - u0) * face.lu >= (v1 - v0) * face.lv:
-                mid = u0 * 0.5 + u1 * 0.5
-                children = ((u0, mid, v0, v1), (mid, u1, v0, v1))
-                if mid in (u0, u1):
-                    return failure("Result parameter subdivision cannot make progress")
-            else:
-                mid = v0 * 0.5 + v1 * 0.5
-                children = ((u0, u1, v0, mid), (u0, u1, mid, v1))
-                if mid in (v0, v1):
-                    return failure("Result parameter subdivision cannot make progress")
-            for child in children:
-                used += 1
-                if face.classify(child) == "outside":
-                    continue
-                child_upper = mesh.rectangle_bound(face, child)
-                if child_upper <= working:
-                    accepted_result_upper = max(accepted_result_upper, child_upper)
-                else:
-                    serial += 1
-                    heapq.heappush(result_heap, (-child_upper, serial, fi, child, depth + 1))
-        report["result_to_source_deviation"] = _deviation(accepted_result_upper, used - source_used, True, arithmetic_margin)
+        with np.errstate(all="ignore"):
+            comparison = _Comparison(vertices, corners, shape, faces, max_deviation, working, budget)
+            finished = ()
+            try:
+                comparison.bound_source()
+                finished = ("source",)
+                comparison.bound_result()
+                finished = ("source", "result")
+            finally:
+                record(finished)
         if any(report[key]["upper_bound"] > max_deviation for key in
                ("source_to_result_deviation", "result_to_source_deviation")):
             return failure("Final outward rounding leaves the threshold unresolved")
         return {"accepted": True, "report": report, "issues": []}
-    except (_Unsupported, ArithmeticError, OverflowError) as error:
+    except _OutOfTime:
+        return failure(f"Time ran out after {budget.used:,} cells of the continuous comparison. {_UNFINISHED}", "TIME_LIMIT")
+    except _OutOfCells:
+        return failure(f"The continuous comparison used up its budget of {max_cells:,} cells (final_max_cells). {_UNFINISHED}")
+    except (_Unresolved, _Unsupported, ArithmeticError, OverflowError) as error:
         return failure(str(error))
     except Exception as error:
         # Native geometric operations may raise several OCCT exception
