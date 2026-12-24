@@ -111,6 +111,11 @@ or unprocessed scope. A truncated result does not mark omitted regions explained
 Processed and unprocessed source triangles are reported as counts plus inclusive
 `[first, last]` triangle ID ranges.
 
+For the outline of a flat face, section a selection of that face alone in its
+fitted plane. A flat region lies in a plane if all of it is within `maxDeviation`;
+`coplanar_deviation` gives its distance. Where walls are selected too, only
+triangles in the plane to 32-bit accuracy do.
+
 ## Fits and material decisions
 
 Each returned `FitCandidate.id` is **one alternative**, not a solid operation.
