@@ -179,7 +179,7 @@ class RecognitionTests(unittest.TestCase):
                         low,high=((corners-geometry["origin"])@axis).min(),((corners-geometry["origin"])@axis).max()
                         self.assertAlmostEqual(low,0,places=4);self.assertEqual(extent["axial_interval"][0],0)
                         self.assertAlmostEqual(extent["axial_interval"][1],high,places=4)
-                        self.assertAlmostEqual(extent["angular_span"],whole,delta=.7)
+                        self.assertAlmostEqual(extent["angular_span"],whole,places=5)
                         np.testing.assert_allclose([extent["bounds"]["min"],extent["bounds"]["max"]],[corners.min(axis=0),corners.max(axis=0)])
                         self.assertLess(record["fit_report"]["source_vertex_maximum"],1e-4)
                         if not turned:

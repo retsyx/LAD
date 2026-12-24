@@ -49,6 +49,27 @@ def connected_components(indices, adjacency):
     return groups
 
 
+def angular_interval(azimuths):
+    """The least interval containing the arc of every face, given its corners' azimuths, and how much of it they cover.
+
+    The corners alone would leave a gap of one face in a full circle.
+    """
+    turn = 2*np.pi
+    azimuths = azimuths[np.isfinite(azimuths).any(axis=1)]
+    if not len(azimuths):
+        return 0., 0., 0.
+    middle = np.arctan2(np.nansum(np.sin(azimuths), axis=1), np.nansum(np.cos(azimuths), axis=1))
+    offsets = (azimuths-middle[:, None]+np.pi) % turn-np.pi
+    low, high = np.nanmin(offsets, axis=1), np.nanmax(offsets, axis=1)
+    first = (middle+low+np.pi) % turn-np.pi
+    order = np.argsort(first, kind="stable")
+    first, last = first[order], (first+high-low)[order]
+    gaps = np.maximum(first-np.maximum.accumulate(np.r_[last.max()-turn, last[:-1]]), 0)
+    cut = int(np.argmax(gaps))
+    gap = float(gaps[cut])
+    return (0., turn, turn) if gap < 1e-7 else (float(first[cut]), float(first[cut])+turn-gap, turn-float(gaps.sum()))
+
+
 def triangle_distances(point, faces, witnesses=True):
     """Squared distances from a point to each triangle of an (n, 3, 3) array.
 

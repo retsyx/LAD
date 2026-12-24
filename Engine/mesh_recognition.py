@@ -13,7 +13,7 @@ from scipy.optimize import least_squares
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components as graph_components
 
-from mesh_reference import canonical_digest, connected_components
+from mesh_reference import angular_interval, canonical_digest, connected_components
 
 VERSION = "regional-recognition-1"
 FAMILIES = {"plane", "sphere", "cylinder", "torus", "helical_sweep",
@@ -683,7 +683,8 @@ def _surface_region(tids, model, tri, normals, areas):
         x,y,_ = _frame(axis)
         along = (corners-np.asarray(model["origin"]))@axis
         model.update(origin=(np.asarray(model["origin"])+axis*along.min()).tolist(),height=float(np.ptp(along)))
-        region["angular_span"] = _span(np.arctan2(vectors@y,vectors@x))
+        start,end,_ = angular_interval(np.arctan2(vectors@y,vectors@x).reshape(-1,3))
+        region["angular_span"] = end-start
     region["analytic_model"] = model
     return region
 

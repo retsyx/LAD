@@ -14,7 +14,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from mesh_inspect import EvidenceError,_analysis,_selection,_frame,diagnostic
-from mesh_reference import canonical_digest
+from mesh_reference import angular_interval,canonical_digest
 
 VERSION="iterative-fit-1"
 # The supported families, the simplest explanation of a surface first.
@@ -196,21 +196,6 @@ def _azimuths(geometry,points,resolution):
     return np.where(np.hypot(u,v)>resolution,np.arctan2(v,u),np.nan)
 
 
-def _angular_interval(azimuths):
-    """The least interval containing the arc of every face, given its corners' azimuths, and how much of it they cover.
-
-    The corners alone would leave a gap of one face in a full circle.
-    """
-    turn=2*math.pi;azimuths=azimuths[np.isfinite(azimuths).any(axis=1)]
-    if not len(azimuths):return 0.,0.,0.
-    middle=np.arctan2(np.nansum(np.sin(azimuths),axis=1),np.nansum(np.cos(azimuths),axis=1))
-    offsets=(azimuths-middle[:,None]+math.pi)%turn-math.pi;low,high=np.nanmin(offsets,axis=1),np.nanmax(offsets,axis=1)
-    first=(middle+low+math.pi)%turn-math.pi;order=np.argsort(first,kind="stable")
-    first,last=first[order],(first+high-low)[order]
-    gaps=np.maximum(first-np.maximum.accumulate(np.r_[last.max()-turn,last[:-1]]),0);cut=int(np.argmax(gaps));gap=float(gaps[cut])
-    return (0.,turn,turn) if gap<1e-7 else (float(first[cut]),float(first[cut])+turn-gap,turn-float(gaps.sum()))
-
-
 def _extent(geometry,data):
     # A fit's own samples can be a part of the source, or lie inside its triangles.
     points=data["verification_points"];kind=geometry["kind"]
@@ -221,7 +206,7 @@ def _extent(geometry,data):
             # An observed tip is the apex. Rounding puts it on either side, and past it there is no cone.
             apex=-geometry["radius"]/geometry["slope"]
             low,high=(apex if geometry["radius"]+geometry["slope"]*z<=data["resolution"] else z for z in (low,high))
-        start,end,_=_angular_interval(_azimuths(geometry,data["faces"],data["resolution"]))
+        start,end,_=angular_interval(_azimuths(geometry,data["faces"],data["resolution"]))
         result.update(axial_interval=[low,high],angular_interval=[start,end],angular_zero_direction=_frame(axis)[0].tolist(),angular_span=end-start,
                       terminal_faces_observed=False,unsupported_angular_gap=2*math.pi-(end-start),seam_convention="largest unsupported gap; no convex filling of footprint")
     elif kind=="line":
@@ -362,12 +347,12 @@ def _support(geometry,data,tolerance):
             # One band is as good a cone. It is the sphere's only if it is no wider than its facets.
             around,azimuths=_turns({"origin":geometry["center"],"axis":circles},data);around=around[good];pace=_median(around,area[good])
             width=np.ptp(np.arcsin(np.clip((corners-geometry["center"])@circles/geometry["radius"],-1,1)))
-            if _angular_interval(azimuths[on])[2]<2.9*pace or coarse and (width>2.2*pace or around.max()>min(WIDEST_STEP,2.2*pace)):return on,distance,None
+            if angular_interval(azimuths[on])[2]<2.9*pace or coarse and (width>2.2*pace or around.max()>min(WIDEST_STEP,2.2*pace)):return on,distance,None
             doubts.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
     else:
-        if _angular_interval(azimuths[on])[2]<2.9*step or len(corners)<(7 if kind=="cone" else 6):return on,distance,None
+        if angular_interval(azimuths[on])[2]<2.9*step or len(corners)<(7 if kind=="cone" else 6):return on,distance,None
         # Sides this wide are a designed shape's unless they go all around.
-        if coarse and step>AMBIGUOUS_STEP and _angular_interval(azimuths[on])[2]<2*math.pi-1e-3:return on,distance,None
+        if coarse and step>AMBIGUOUS_STEP and angular_interval(azimuths[on])[2]<2*math.pi-1e-3:return on,distance,None
         # Chamfering a regular polygon leaves its corners on one circle, but wide and narrow sides alternate.
         narrow=_steps(azimuths[on],.05*step)<.8*step
         if coarse and step>math.radians(30) and min(narrow.sum(),(~narrow).sum())>2 and narrow.mean()>1/3:return on,distance,None
