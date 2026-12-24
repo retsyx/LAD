@@ -57,28 +57,23 @@ errors are MCP errors; useful geometric failures remain `partial` results.
 Write the typed query to a workspace JSON file. Examples:
 
 ```json
-{"kind":"select","source_triangles":[0,1,2]}
+{"kind":"select","box":{"min":[0,0,0],"max":[20,20,5],"mode":"clip"},"normal":{"direction":[0,0,1],"angle":0.1}}
+{"kind":"measure","evidence_ref":"evidence-..."}
+{"kind":"combine","operation":"difference","selections":["evidence-...",{"triangle_ids":[0,1,2]}]}
+{"kind":"grow","seed":{"triangle_ids":[4182]},"max_geodesic_distance":8,"barriers":["boundary","nonmanifold","sharp_feature"]}
+{"kind":"section","source":"reference","plane":{"origin":[0,0,10],"normal":[0,0,1]}}
+{"kind":"discrepancies","freshness":"refresh_or_partial"}
+{"kind":"recognize","families":["torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"]}
 ```
 
-```json
-{"kind":"select","scope":"all"}
-```
-
-```json
-{"kind":"grow","seed":{"source_triangle":4182},"max_geodesic_distance":8,"barriers":["boundary","nonmanifold","sharp_feature"]}
-```
-
-```json
-{"kind":"section","scope":"all","source":"reference","plane":{"origin":[0,0,10],"normal":[0,0,1]}}
-```
-
-```json
-{"kind":"discrepancies","scope":"all","freshness":"refresh_or_partial"}
-```
-
-```json
-{"kind":"recognize","scope":"all","families":["torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"]}
-```
+A query covers the whole part, or the region it names at its top level or as
+`selection` or `scope`: an evidence ID or `evidence_ref`, `triangle_ids`, `box`
+(`mode` is `intersects`, `inside` or `clip`, which cuts triangles at the box),
+`normal` (`angle` in radians; `oriented` for one direction only), `ray` with
+`origin` and `direction`, or `point` with `radius`. Several select what they have
+in common. `combine` takes a list of regions: `union`, `intersection`,
+`difference` or `symmetric_difference`. CAD measurements and sections always
+cover the whole CAD.
 
 Recognition is optional. It searches the selected source for bounded regional
 explanations rather than constructing or unioning a proposed solid. Each result

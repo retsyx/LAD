@@ -121,6 +121,17 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertFalse((folder/"model.brep").exists())
             self.assertEqual(context,before)
 
+    def test_evidence_unknown_in_the_task_is_explained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
+            for query in ({"kind":"measure","evidence_ref":"evidence-missing"},{"kind":"grow","seed":"evidence-missing"},
+                          {"kind":"combine","selections":["all","evidence-missing"]},{"kind":"discrepancies","scope":"evidence-missing","freshness":"no_refresh"}):
+                with self.subTest(query=query):
+                    _,refused,_=calls.call("inspect",contextAsset=opened["payload"]["context"],revisionAsset=opened["payload"]["revision"],queryAsset=query,evidenceAsset=[])
+                    problem,=refused["diagnostics"];self.assertEqual((refused["status"],problem["code"]),("error","UNKNOWN_EVIDENCE"))
+                    self.assertIn('This task has no evidence "evidence-missing"',problem["message"]);self.assertIn("lad_mesh_inspect",problem["message"])
+
     def test_reference_geometry_travels_once_as_binary_arrays(self):
         import struct
         mesh=box_mesh()

@@ -2034,7 +2034,7 @@
   },
   {
     "name": "lad_mesh_inspect",
-    "description": "Obtain immutable selectable evidence on the reference/current revision: select, grow, shrink, partition, combine, section, measure, or refresh discrepancies. Empty CAD is supported. Optional source-only query kind=recognize with scope/selection and families finds regional torus, helical_sweep, rounded_rectangle_extrusion and concentric_spherical_shell alternatives for fit; material decisions remain explicit edits. Complete selections and provenance stay in recordPath; queryPath is a workspace JSON object. See meshAPIHelpPath for exact schemas.",
+    "description": "Obtain immutable selectable evidence on the reference/current revision: select, grow, shrink, partition, combine, section, measure, or refresh discrepancies, for the whole part or a region named by evidence, triangle IDs, box, normal, ray or point. Empty CAD is supported. Optional source-only query kind=recognize with families finds regional torus, helical_sweep, rounded_rectangle_extrusion and concentric_spherical_shell alternatives for fit; material decisions remain explicit edits. Complete selections and provenance stay in recordPath; queryPath is a workspace JSON object. See meshAPIHelpPath for exact schemas.",
     "inputSchema": {
       "type": "object",
       "properties": {

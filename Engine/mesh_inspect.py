@@ -18,6 +18,15 @@ _FULL = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]
 # The most that rounding moves the corners of clipped triangles, in barycentric
 # coordinates. One clip adds a few units in the last place; this allows for many.
 _ROUNDING = 64*np.finfo(float).eps
+# Everything that can name a region, and what else each kind of query takes.
+_NESTED = {"selection","scope","predicate","evidence_ref","evidence_id","evidenceID","source_selection"}
+_SELECTORS = _NESTED|{"triangle_ids","source_triangles","source_triangle","source_members","box","bounds","normal","ray","point","radius"}
+_FORMS = ('"all", an evidence ID, or an object with evidence_ref, triangle_ids, box {min, max, mode}, normal {direction, angle, oriented}, '
+          'ray {origin, direction}, or point with radius')
+_OPTIONS = {"select":{"cad_entities"},"grow":{"seed","distance","max_geodesic_distance","barriers","sharp_angle","coherence"},
+            "shrink":{"seed","distance","max_geodesic_distance","barriers","sharp_angle","coherence"},"combine":{"selections","evidence_refs","operation"},
+            "partition":{"separator"},"section":{"plane","planes","source"},"measure":{"source"},
+            "discrepancies":{"freshness","minimum_residual"},"recognize":{"families","recognition_triangle_budget"}}
 
 
 class EvidenceError(ValueError):
@@ -104,28 +113,43 @@ def _analysis(context):
 
 def _indices(values,count):
     if not isinstance(values,(list,tuple)) or any(type(x) is not int or not 0<=x<count for x in values):
-        raise EvidenceError("INVALID_SELECTION","Triangle IDs must be original bounded integer IDs")
+        raise EvidenceError("INVALID_SELECTION",f"Triangle IDs are whole numbers from 0 to {count-1}")
     return sorted(set(values))
 
 
+def _whole(ids):
+    """Complete triangles as a selection. Polygons are never changed in place, so they share one."""
+    return {int(i):[_FULL] for i in ids}
+
+
 def _selection(record,context,resolve):
+    """The triangles an evidence record selects, given the record or its ID."""
     if isinstance(record,str):
-        if resolve is None:raise EvidenceError("STALE_REFERENCE","Evidence reference cannot be resolved")
-        record=resolve(record)
-        if isinstance(record,dict) and "payload" in record:record=record["payload"]
+        if resolve is None:raise EvidenceError("STALE_REFERENCE","Evidence cannot be looked up here. A region is "+_FORMS)
+        try:found=resolve(record)
+        except KeyError:found=None
+        if not isinstance(found,dict):
+            raise EvidenceError("UNKNOWN_EVIDENCE",f'This task has no evidence "{record[:80]}" of this reference. Select it with lad_mesh_inspect and use the evidenceID that returns. A region is '+_FORMS)
+        record=found.get("payload",found)
     if not isinstance(record,dict):raise EvidenceError("INVALID_SELECTION","Expected an evidence record or reference")
-    if "evidence_ref" in record:return _selection(record["evidence_ref"],context,resolve)
     if record.get("source_hash",context["source_hash"])!=context["source_hash"] or record.get("context_ref",context["id"])!=context["id"]:
         raise EvidenceError("STALE_REFERENCE","Evidence belongs to a different immutable source context")
-    members=record.get("selection",{}).get("source_members")
+    selected=record.get("selection",{});members=selected.get("source_members")
+    if not members and selected.get("cad_members"):raise EvidenceError("INVALID_SELECTION","This evidence selects CAD entities and no triangles of the reference")
     if members is None:
-        ids=record.get("triangle_ids",record.get("source_triangles",record.get("source_selection",{}).get("triangle_ids",[])))
-        return {i:[copy.deepcopy(_FULL)] for i in _indices(ids,len(context["triangles"]))}
+        ids=record.get("triangle_ids",record.get("source_triangles",record.get("source_selection",{}).get("triangle_ids")))
+        if ids is None:raise EvidenceError("INVALID_SELECTION","The evidence record names no triangles")
+        return _whole(_indices(ids,len(context["triangles"])))
+    return _members(members,len(context["triangles"]))
+
+
+def _members(members,count):
+    if not isinstance(members,list) or not all(isinstance(member,dict) for member in members):raise EvidenceError("INVALID_SELECTION","source_members must be a list of the members of an evidence record")
     result={}
-    if not isinstance(members,list):raise EvidenceError("INVALID_SELECTION","source_members must be a list")
     for member in members:
-        tid=member.get("triangle_id");_indices([tid],len(context["triangles"]))
-        polygons=member.get("barycentric_polygons",[member.get("barycentric_polygon",_FULL)])
+        tid=member.get("triangle_id");_indices([tid],count)
+        if not {"barycentric_polygons","barycentric_polygon"}&set(member):result.setdefault(tid,[]).append(_FULL);continue
+        polygons=member.get("barycentric_polygons",[member.get("barycentric_polygon")])
         if not isinstance(polygons,list):raise EvidenceError("INVALID_SELECTION","Invalid barycentric polygons")
         for polygon in polygons:
             array=np.asarray(polygon,float)
@@ -227,66 +251,122 @@ def _closest_triangle(point,face):
     return min(candidates,key=lambda bary:float(np.linalg.norm(point-bary@face)))
 
 
-def _resolve_select(context,analysis,query,resolve):
-    count=len(analysis["triangles"]);hit=None
-    if "evidence_ref" in query:return _selection(query,context,resolve),hit
-    if "source_triangles" in query or "triangle_ids" in query:return _selection(query,context,resolve),hit
-    if "source_triangle" in query:return {i:[copy.deepcopy(_FULL)] for i in _indices([query["source_triangle"]],count)},hit
-    if query.get("scope")=="all" and not any(key in query for key in ("predicate","box","normal","ray","point")):
-        return {i:[copy.deepcopy(_FULL)] for i in range(count)},hit
-    if "ray" in query:
-        ray=query["ray"];origin=_vector(ray.get("origin"),"ray origin");direction=_vector(ray.get("direction"),"ray direction",True)
-        faces=analysis["faces"];edge1=faces[:,1]-faces[:,0];edge2=faces[:,2]-faces[:,0]
-        cross=np.cross(direction,edge2);det=np.einsum("ij,ij->i",edge1,cross)
-        inv=np.divide(1,det,out=np.zeros_like(det),where=np.abs(det)>1e-15)
-        delta=origin-faces[:,0];u=np.einsum("ij,ij->i",delta,cross)*inv;cross2=np.cross(delta,edge1)
-        v=cross2@direction*inv;distance=np.einsum("ij,ij->i",edge2,cross2)*inv
-        valid=np.flatnonzero((np.abs(det)>1e-15)&(u>=0)&(v>=0)&(u+v<=1)&(distance>=0))
-        if not len(valid):return {},None
-        tid=int(min(valid,key=lambda i:(distance[i],i)))
-        bary=[float(1-u[tid]-v[tid]),float(u[tid]),float(v[tid])]
-        hit={"triangle_id":tid,"barycentric":bary,"position":(np.asarray(bary)@faces[tid]).tolist(),"distance":float(distance[tid]),"method":"nearest_forward_ray_triangle_intersection"}
-        return {tid:[copy.deepcopy(_FULL)]},hit
-    if "point" in query:
-        point=_vector(query["point"],"selection point");radius=_finite(query.get("radius"),"selection radius",True)
-        distances=np.linalg.norm(analysis["centroids"]-point,axis=1);bounds=np.max(np.linalg.norm(analysis["faces"]-analysis["centroids"][:,None],axis=2),axis=1)
-        possible=np.flatnonzero(distances-bounds<=radius);best=None
-        for tid in possible:
-            bary=_closest_triangle(point,analysis["faces"][tid]);position=bary@analysis["faces"][tid];distance=float(np.linalg.norm(position-point))
-            if distance<=radius and (best is None or distance<best[0]):best=(distance,int(tid),bary,position)
-        if best is None:return {},None
-        distance,tid,bary,position=best;return {tid:[copy.deepcopy(_FULL)]},{"triangle_id":tid,"barycentric":bary.tolist(),"position":position.tolist(),"distance":distance}
-    predicate=query.get("predicate",{"kind":"box",**query["box"]} if "box" in query else None)
-    if predicate:
-        if predicate.get("kind")!="box":raise EvidenceError("UNSUPPORTED_QUERY","Supported spatial predicate is an explicit box")
-        low=_vector(predicate.get("min"),"box minimum");high=_vector(predicate.get("max"),"box maximum")
-        if np.any(low>high):raise EvidenceError("INVALID_QUERY","Box limits are reversed")
-        mode=predicate.get("mode","intersects")
-        if mode not in ("inside","intersects","clip"):raise EvidenceError("INVALID_QUERY","Box mode must be inside, intersects or clip")
-        faces=analysis["faces"];possible=np.flatnonzero(np.all(faces.max(axis=1)>=low,axis=1)&np.all(faces.min(axis=1)<=high,axis=1));result={}
-        for tid in possible.tolist():
-            face=faces[tid];polygon=copy.deepcopy(_FULL)
-            if mode=="inside":
-                if np.all(face>=low) and np.all(face<=high):result[tid]=[polygon]
-                continue
-            for axis in range(3):
-                for bound,sign in ((low[axis],1),(high[axis],-1)):
-                    offsets=_offsets(sign*(face[:,axis]-bound))
-                    if polygon:polygon=_clip(polygon,lambda bary:float(np.dot(bary,offsets)))
-            if polygon:result[tid]=[polygon if mode=="clip" else copy.deepcopy(_FULL)]
-        return result,hit
-    if "normal" in query:
-        predicate=query["normal"];direction=_vector(predicate.get("direction"),"normal direction",True);angle=_finite(predicate.get("angle",.1),"normal angle",True)
-        dot=analysis["normals"]@direction
-        if not predicate.get("oriented",False):dot=np.abs(dot)
-        return {int(i):[copy.deepcopy(_FULL)] for i in np.flatnonzero((dot>=math.cos(angle))&(analysis["areas"]>0))},hit
-    raise EvidenceError("INVALID_QUERY","Selection requires original triangle IDs, a predicate, ray, bounded point, or scope all")
+def _fields(value,name,allowed):
+    """An object's fields. An unknown one is an error: ignored, it would change the answer unnoticed."""
+    if not isinstance(value,dict):raise EvidenceError("INVALID_SELECTION",f"{name} must be an object with "+", ".join(allowed))
+    unknown=next((key for key in value if key not in allowed),None)
+    if unknown is not None:raise EvidenceError("INVALID_SELECTION",f'{name} has no "{unknown}"; it takes '+", ".join(allowed))
+    return value
 
 
-def _grow(context,analysis,query,resolve,shrink=False):
-    raw=query.get("selection",query.get("seed",{"evidence_ref":query.get("evidence_ref")}))
-    if isinstance(raw,str) or isinstance(raw,dict) and "evidence_ref" in raw:selection=_selection(raw,context,resolve)
-    else:selection,_hit=_resolve_select(context,analysis,raw,resolve)
+def _region(value,context,analysis,resolve,hits):
+    """The triangles, whole or clipped, that a query or a comparison names as its region.
+
+    Every kind of query reads its region here, so that a form means the same
+    wherever it is written. Selectors given together select what they have in
+    common. Whatever is not understood is an error: ignored, the answer would
+    be for another region and look right. Rays and points add what they hit.
+    """
+    if value=="all":return _whole(range(len(analysis["triangles"])))
+    if isinstance(value,list) or type(value) is int:value={"triangle_ids":value}
+    if isinstance(value,str) or isinstance(value,dict) and ("source_hash" in value or "context_ref" in value):return _selection(value,context,resolve)
+    if not isinstance(value,dict):raise EvidenceError("INVALID_SELECTION","A region is "+_FORMS)
+    if "kind" in value:  # A nested select query, or a predicate that names its selector.
+        kind=str(value["kind"]);value={key:item for key,item in value.items() if key!="kind"}
+        if kind!="select" and kind not in value:value={kind:value}
+    # A copied evidence selection has these lists too.
+    value={key:item for key,item in value.items() if item or key not in ("cad_members","construction_members")}
+    unknown=next((key for key in value if key not in _SELECTORS),None)
+    if unknown is not None:raise EvidenceError("INVALID_SELECTION",f'"{unknown}" does not name a region. A region is '+_FORMS)
+    if "radius" in value and "point" not in value:raise EvidenceError("INVALID_SELECTION","radius belongs to a point")
+    if not value:raise EvidenceError("INVALID_SELECTION","The region names nothing. A region is "+_FORMS)
+    value={key:item for key,item in value.items() if item!="all"}
+    if not value:return _region("all",context,analysis,resolve,hits)
+    result=None
+    for key,item in value.items():
+        if key=="radius":continue
+        if key in _NESTED:selected=_region(item,context,analysis,resolve,hits)
+        elif key in ("triangle_ids","source_triangles","source_triangle"):selected=_whole(_indices(item if isinstance(item,list) else [item],len(analysis["triangles"])))
+        elif key=="source_members":selected=_members(item,len(analysis["triangles"]))
+        elif key in ("box","bounds"):selected=_in_box(analysis,item,key)
+        elif key=="normal":selected=_facing(analysis,item)
+        else:selected=_nearest(analysis,item,hits) if key=="ray" else _closest(analysis,item,value.get("radius"),hits)
+        result=selected if result is None else _set_operation(result,selected,"intersection")
+    return result
+
+
+def _in_box(analysis,box,name):
+    box=_fields(box,name,("min","max","mode"));low=_vector(box.get("min"),"box minimum");high=_vector(box.get("max"),"box maximum")
+    if np.any(low>high):raise EvidenceError("INVALID_QUERY","Box limits are reversed")
+    mode=box.get("mode","intersects")
+    if mode not in ("inside","intersects","clip"):raise EvidenceError("INVALID_QUERY","Box mode must be inside, intersects or clip")
+    faces=analysis["faces"];possible=np.flatnonzero(np.all(faces.max(axis=1)>=low,axis=1)&np.all(faces.min(axis=1)<=high,axis=1));result={}
+    for tid in possible.tolist():
+        face=faces[tid];polygon=_FULL
+        if mode=="inside":
+            if np.all(face>=low) and np.all(face<=high):result[tid]=[polygon]
+            continue
+        for axis in range(3):
+            for bound,sign in ((low[axis],1),(high[axis],-1)):
+                offsets=_offsets(sign*(face[:,axis]-bound))
+                if polygon:polygon=_clip(polygon,lambda bary:float(np.dot(bary,offsets)))
+        if polygon:result[tid]=[polygon if mode=="clip" else _FULL]
+    return result
+
+
+def _facing(analysis,normal):
+    if isinstance(normal,list):normal={"direction":normal}
+    normal=_fields(normal,"normal",("direction","angle","oriented"))
+    direction=_vector(normal.get("direction"),"normal direction",True);angle=_finite(normal.get("angle",.1),"normal angle",True)
+    if angle>math.pi:raise EvidenceError("INVALID_QUERY","The normal angle is in radians, at most pi")
+    dot=analysis["normals"]@direction
+    if not normal.get("oriented",False):dot=np.abs(dot)
+    return _whole(np.flatnonzero((dot>=math.cos(angle))&(analysis["areas"]>0)))
+
+
+def _nearest(analysis,ray,hits):
+    """The first triangle along a ray."""
+    ray=_fields(ray,"ray",("origin","direction"));origin=_vector(ray.get("origin"),"ray origin");direction=_vector(ray.get("direction"),"ray direction",True)
+    faces=analysis["faces"];edge1=faces[:,1]-faces[:,0];edge2=faces[:,2]-faces[:,0]
+    cross=np.cross(direction,edge2);det=np.einsum("ij,ij->i",edge1,cross)
+    inv=np.divide(1,det,out=np.zeros_like(det),where=np.abs(det)>1e-15)
+    delta=origin-faces[:,0];u=np.einsum("ij,ij->i",delta,cross)*inv;cross2=np.cross(delta,edge1)
+    v=cross2@direction*inv;distance=np.einsum("ij,ij->i",edge2,cross2)*inv
+    valid=np.flatnonzero((np.abs(det)>1e-15)&(u>=0)&(v>=0)&(u+v<=1)&(distance>=0))
+    if not len(valid):return {}
+    tid=int(min(valid,key=lambda i:(distance[i],i)))
+    bary=[float(1-u[tid]-v[tid]),float(u[tid]),float(v[tid])]
+    hits.append({"triangle_id":tid,"barycentric":bary,"position":(np.asarray(bary)@faces[tid]).tolist(),"distance":float(distance[tid]),"method":"nearest_forward_ray_triangle_intersection"})
+    return _whole([tid])
+
+
+def _closest(analysis,point,radius,hits):
+    """The triangle closest to a point, if one is within the radius."""
+    point=_vector(point,"selection point");radius=_finite(radius,"selection radius",True)
+    distances=np.linalg.norm(analysis["centroids"]-point,axis=1);bounds=np.max(np.linalg.norm(analysis["faces"]-analysis["centroids"][:,None],axis=2),axis=1)
+    possible=np.flatnonzero(distances-bounds<=radius);best=None
+    for tid in possible:
+        bary=_closest_triangle(point,analysis["faces"][tid]);position=bary@analysis["faces"][tid];distance=float(np.linalg.norm(position-point))
+        if distance<=radius and (best is None or distance<best[0]):best=(distance,int(tid),bary,position)
+    if best is None:return {}
+    distance,tid,bary,position=best
+    hits.append({"triangle_id":tid,"barycentric":bary.tolist(),"position":position.tolist(),"distance":distance})
+    return _whole([tid])
+
+
+def _query_region(context,analysis,query,resolve,hits):
+    """The region a query answers for, or None for one that takes its regions or CAD entities as a list."""
+    kind=query["kind"];named={key:value for key,value in query.items() if key in _SELECTORS}
+    others=[key for key,value in named.items() if value!="all"]
+    if others and kind=="combine":raise EvidenceError("INVALID_SELECTION",f'combine takes its regions as a list in selections, not as "{others[0]}"')
+    if others and "seed" in query:raise EvidenceError("INVALID_SELECTION",f'{kind} starts from its seed alone, so "{others[0]}" has no meaning beside it. To keep only what lies in another region, intersect the result with it through combine')
+    if others and "cad_entities" in query:raise EvidenceError("INVALID_SELECTION",f'cad_entities selects CAD and "{others[0]}" triangles of the reference; use a query for each')
+    if kind in ("select","grow","shrink") and not named and not {"seed","cad_entities"}&set(query):raise EvidenceError("INVALID_SELECTION",f"{kind} needs a region: "+_FORMS)
+    if kind=="combine" or "cad_entities" in query:return None
+    return _region(query["seed"] if "seed" in query else named or "all",context,analysis,resolve,hits)
+
+
+def _grow(context,analysis,query,selection,shrink=False):
     distance=_finite(query.get("distance",query.get("max_geodesic_distance",analysis["scale"])),"growth distance",True)
     barriers=query.get("barriers",["boundary","nonmanifold","sharp_feature"])
     if not isinstance(barriers,list) or set(barriers)-{"boundary","nonmanifold","sharp_feature"}:raise EvidenceError("INVALID_QUERY","Unknown growth barrier")
@@ -463,7 +543,13 @@ def inspect(context,revision,query,resolve_evidence=None):
         analysis=_analysis(context);policy=_query_policy(context)
         if not isinstance(query,dict):raise EvidenceError("INVALID_QUERY","Inspection query must be an object")
         if not isinstance(revision,dict) or not isinstance(revision.get("id"),str):raise EvidenceError("STALE_REFERENCE","Inspect requires an exact CAD revision, including an empty r0")
-        kind=query.get("kind");diagnostics=[];stopped=[];sections=[];hit=None;partition_groups=None;cad_used=False;cad_members=[];cad_measurements=None;unknown_scope=set()
+        kind=query.get("kind");diagnostics=[];stopped=[];sections=[];hits=[];partition_groups=None;cad_used=False;cad_members=[];cad_measurements=None;unknown_scope=set()
+        if not isinstance(kind,str) or kind not in _OPTIONS:raise EvidenceError("UNSUPPORTED_QUERY",f"Unsupported inspect query kind: {kind}. The kinds are "+", ".join(_OPTIONS))
+        unknown=next((key for key in query if key not in _SELECTORS|_OPTIONS[kind]|{"kind","role","limit"}),None)
+        if unknown is not None:
+            raise EvidenceError("INVALID_SELECTION",f'{kind} has no "{unknown}". Besides a region it takes '+", ".join(sorted(_OPTIONS[kind]|{"limit","role"}))+". A region, at the top level or as selection or scope, is "+_FORMS)
+        if query.get("source","reference") not in ("reference","source","cad","both"):raise EvidenceError("INVALID_QUERY",f"The source of a {kind} is reference, cad or both")
+        region=_query_region(context,analysis,query,resolve_evidence,hits);selection=region or {}
         if kind=="select" and "cad_entities" in query:
             refs=query["cad_entities"]
             if not isinstance(refs,list) or not refs or not all(isinstance(ref,str) for ref in refs):raise EvidenceError("INVALID_QUERY","CAD selection requires explicit semantic entity references")
@@ -474,17 +560,16 @@ def inspect(context,revision,query,resolve_evidence=None):
                 category="body" if ref in body_ids else "construction" if ref in constructions else "feature"
                 cad_members.append({"entity_ref":ref,"cad_revision":revision["id"],"category":category})
                 if category=="feature" and ref not in available:diagnostics.append(diagnostic("CAD_FEATURE_TOPOLOGY_UNRESOLVED","Feature identity is retained, but no unique current native face binding was supplied",related_entity_refs=[ref]))
-            selection={};cad_used=True
-        elif kind=="select":selection,hit=_resolve_select(context,analysis,query,resolve_evidence)
-        elif kind in ("grow","shrink"):selection,stopped=_grow(context,analysis,query,resolve_evidence,kind=="shrink")
+            cad_used=True
+        elif kind in ("grow","shrink"):selection,stopped=_grow(context,analysis,query,selection,kind=="shrink")
         elif kind=="combine":
-            refs=query.get("selections",query.get("evidence_refs",[]))
-            if not isinstance(refs,list) or not 1<=len(refs)<=32:raise EvidenceError("INVALID_QUERY","Combine requires 1..32 evidence selections")
-            selection=_selection(refs[0],context,resolve_evidence)
-            for item in refs[1:]:selection=_set_operation(selection,_selection(item,context,resolve_evidence),query.get("operation","union"))
-        elif kind in ("partition","section","measure","discrepancies","recognize"):
-            scope=query.get("selection",query.get("scope","all"))
-            selection={i:[copy.deepcopy(_FULL)] for i in range(len(analysis["triangles"]))} if scope=="all" else _selection(scope,context,resolve_evidence)
+            refs=query.get("selections",query.get("evidence_refs",[]));operation=query.get("operation","union")
+            if {"selections","evidence_refs"}<=set(query):raise EvidenceError("INVALID_QUERY","Name all regions to combine in selections; evidence_refs is another name for it")
+            if not isinstance(refs,list) or not 1<=len(refs)<=32:raise EvidenceError("INVALID_QUERY","Combine requires 1..32 regions in selections")
+            if operation not in ("union","intersection","difference","symmetric_difference"):raise EvidenceError("INVALID_QUERY","The operation of combine is union, intersection, difference or symmetric_difference")
+            selection,*others=[_region(item,context,analysis,resolve_evidence,hits) for item in refs]
+            for other in others:selection=_set_operation(selection,other,operation)
+        elif kind!="select":
             if kind=="partition":
                 separator=query.get("separator")
                 if separator:
@@ -501,7 +586,6 @@ def inspect(context,revision,query,resolve_evidence=None):
             elif kind=="section":
                 planes=query.get("planes",[query.get("plane")]);source=query.get("source","reference")
                 if not isinstance(planes,list) or not 1<=len(planes)<=policy["max_planes"] or not all(isinstance(p,dict) for p in planes):raise EvidenceError("INVALID_QUERY","Section planes exceed the declared query policy or are invalid")
-                if source not in ("reference","source","cad","both"):raise EvidenceError("INVALID_QUERY","Unknown section source")
                 for plane in planes:
                     if source in ("reference","source","both"):sections.append(_source_sections(analysis,selection,plane))
                     if source in ("cad","both"):
@@ -511,7 +595,8 @@ def inspect(context,revision,query,resolve_evidence=None):
                         else:sections.append(_cad_section(revision["_shape"],plane))
             elif kind=="discrepancies":
                 cad_used=True;comparison=revision.get("comparison")
-                if revision.get("_shape") is None:
+                if not selection:pass  # Nothing to compare.
+                elif revision.get("_shape") is None:
                     diagnostics.append(diagnostic("CAD_UNAVAILABLE","Source remains unexplained; distance to an empty CAD boundary is unavailable"))
                 elif not comparison:
                     diagnostics.append(diagnostic("COMPARISON_UNAVAILABLE","No current comparison covers this selection; refresh it through compare"))
@@ -533,8 +618,9 @@ def inspect(context,revision,query,resolve_evidence=None):
                     if shape.Solids():volume,centroid=measure(shape,volume=True)
                     cad_measurements={"area":area,"volume":volume,"centroid":centroid,
                                       "bounds":{"min":[bounds.xmin,bounds.ymin,bounds.zmin],"max":[bounds.xmax,bounds.ymax,bounds.zmax]},
-                                      "method":"native_analytic_integrals","guarantee":"kernel_numeric","cad_revision":revision["id"]}
-        else:raise EvidenceError("UNSUPPORTED_QUERY",f"Unsupported inspect query kind: {kind}")
+                                      "method":"native_analytic_integrals","guarantee":"kernel_numeric","scope":"whole CAD revision","cad_revision":revision["id"]}
+        if region=={}:diagnostics.append(diagnostic("EMPTY_SELECTION","The region contains no triangle of the reference, so this answers for nothing",severity="info"))
+        elif kind in ("combine","shrink") and not selection:diagnostics.append(diagnostic("EMPTY_SELECTION","No triangle is left in the result",severity="info"))
         maximum=query.get("limit",policy["max_triangles"])
         if type(maximum) is not int or not 1<=maximum<=policy["max_triangles"]:raise EvidenceError("INVALID_QUERY","Selection limit exceeds query_policy.max_triangles or is invalid")
         omitted=[]
@@ -558,7 +644,7 @@ def inspect(context,revision,query,resolve_evidence=None):
         payload={"kind":kind,"context_ref":context["id"],"source_hash":context["source_hash"],"source_revision":context["id"],"cad_revision":revision["id"] if cad_used else None,
                  "analysis_policy_id":VERSION,"normalized_query":copy.deepcopy(query),"selection":{"source_members":members,"cad_members":cad_members,"construction_members":[]},
                  "source_selection":{"triangle_ids":sorted(selection)},"regions":regions,"measurements":_measure(analysis,selection),"cad_measurements":cad_measurements,"sections":sections,
-                 "hit":hit,"stopped_barriers":stopped[:1000],"omitted_stopped_barrier_count":max(0,len(stopped)-1000),"interpretation_flags":["material_semantics_unresolved","observations_do_not_imply_a_bore_or_boss"],
+                 "hit":next((hit for hit in hits if hit["triangle_id"] in selected_ids),None),"stopped_barriers":stopped[:1000],"omitted_stopped_barrier_count":max(0,len(stopped)-1000),"interpretation_flags":["material_semantics_unresolved","observations_do_not_imply_a_bore_or_boss"],
                  "quality_flags":{"degenerate_triangle_ids":[tid for tid in analysis["degenerate_triangles"] if tid in selected_ids],
                                   "nonmanifold_edge_count":sum(len(uses)>2 and any(tid in selected_ids for tid,_ in uses) for uses in analysis["edges"].values()),
                                   "orientation_conflict_count":sum(len(uses)==2 and uses[0][1]==uses[1][1] and any(tid in selected_ids for tid,_ in uses) for uses in analysis["edges"].values())},
@@ -576,6 +662,6 @@ def inspect(context,revision,query,resolve_evidence=None):
             payload["completeness"].update(unprocessed_triangle_count=len(unprocessed),unprocessed_triangle_ranges=triangle_ranges(unprocessed))
         if isinstance(query.get("role"),str):payload["role"]=query["role"]
         payload["id"]="evidence-"+canonical_digest(payload)[:24];payload["evidence_id"]=payload["id"]
-        return {"status":"partial" if diagnostics or omitted else "ok","payload":payload,"diagnostics":diagnostics,"provenance":provenance}
+        return {"status":"partial" if omitted or any(item["severity"]!="info" for item in diagnostics) else "ok","payload":payload,"diagnostics":diagnostics,"provenance":provenance}
     except (EvidenceError,ValueError,TypeError,KeyError,IndexError,RuntimeError) as error:
         return {"status":"error","payload":None,"diagnostics":[diagnostic(getattr(error,"code","INVALID_QUERY"),str(error),severity="error")],"provenance":provenance}

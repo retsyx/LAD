@@ -26,6 +26,27 @@ def box_context():
     return context(vertices,triangles)
 
 
+# Every kind of query, with what it needs besides a region and what leaves the region as it is.
+QUERIES={"select":{},"grow":{"distance":0},"shrink":{"distance":0},"measure":{},"partition":{},"recognize":{"families":["plane"]},
+         "section":{"plane":{"origin":[0,0,1],"normal":[0,0,1]}},"discrepancies":{}}
+
+
+def region_forms(record):
+    """Every way to name the two triangles 2 and 3 on top of box_context's box, or only triangle 2."""
+    top={"min":[0,0,2],"max":[2,2,2],"mode":"inside"};both=[2,3]
+    return [(record["id"],both),([2,3],both),(record,both),(record["selection"],both),
+            ({"evidence_ref":record["id"]},both),({"evidence_id":record["id"]},both),({"evidenceID":record["id"]},both),({"evidence_ref":record},both),
+            ({"triangle_ids":[3,2,2]},both),({"source_triangles":[2,3]},both),({"source_selection":{"triangle_ids":[2,3]}},both),
+            ({"source_members":[{"triangle_id":2},{"triangle_id":3}]},both),
+            ({"box":top},both),({"bounds":top},both),({"predicate":{"kind":"box",**top}},both),({"kind":"box",**top},both),
+            ({"kind":"select","box":top},both),({"normal":{"direction":[0,0,1],"oriented":True}},both),
+            ({"normal":[0,0,1],"box":{"min":[0,0,1],"max":[2,2,3]}},both),({"triangle_ids":[0,2,3,5],"normal":[0,0,1],"box":top},both),
+            ({"evidence_ref":record["id"],"scope":"all"},both),({"selection":{"triangle_ids":[1,2,3]},"scope":{"triangle_ids":[2,3,4]}},both),
+            (2,[2]),({"source_triangle":2},[2]),({"triangle_ids":2},[2]),({"evidence_ref":record["id"],"triangle_ids":[2,7]},[2]),
+            ({"ray":{"origin":[1.5,.5,5],"direction":[0,0,-1]}},[2]),({"point":[1.5,.5,2.1],"radius":.5},[2]),
+            ({"ray":{"origin":[1.5,.5,5],"direction":[0,0,-1]},"normal":[0,0,1]},[2])]
+
+
 def cylinder_wall(radius,height,count):
     ring=[[radius*math.cos(2*math.pi*i/count),radius*math.sin(2*math.pi*i/count)] for i in range(count)]
     return np.array([[[*a,0],[*b,top],[*c,height]] for a,b in zip(ring,ring[1:]+ring[:1]) for b,top,c in ((b,0,b),(b,height,a))],float)
@@ -123,6 +144,85 @@ class InspectTests(unittest.TestCase):
                 strip=combined(clipped(float(low[2]-size),thin),lower,"difference")["measurements"]
                 self.assertAlmostEqual(strip["area"]/expected,1,delta=1e-4)
                 self.assertGreater(strip["bounds"]["max"][0]-strip["bounds"]["min"][0],size)
+
+    def test_every_query_answers_for_the_region_it_names_wherever_it_names_it(self):
+        c=box_context();record=self.ask(c,{"kind":"select","triangle_ids":[2,3]})
+        for kind,options in QUERIES.items():
+            for form,expected in region_forms(record):
+                places=[{"selection":form},{"scope":form},{"selection":form,"scope":"all"}]
+                if isinstance(form,dict) and not {"source_hash","kind","source_members"}&set(form):places.append(form)
+                if kind in ("grow","shrink"):places+=[{"seed":form},{"seed":form,"scope":"all"}]
+                for place in places:
+                    with self.subTest(kind=kind,place=place):
+                        result=inspect(c,self.revision,{"kind":kind,**options,**place},self.records.__getitem__)
+                        self.assertIn(result["status"],("ok","partial"),result["diagnostics"]);payload=result["payload"]
+                        self.assertEqual(payload["source_selection"]["triangle_ids"],expected)
+                        self.assertAlmostEqual(payload["measurements"]["area"],2*len(expected))
+                        self.assertEqual(payload["measurements"]["bounds"]["min"][2],2)
+            if kind not in ("select","grow","shrink"):
+                for whole in ({},{"scope":"all"},{"selection":"all"},{"selection":{"scope":"all"}}):
+                    self.assertAlmostEqual(inspect(c,self.revision,{"kind":kind,**options,**whole})["payload"]["measurements"]["area"],24)
+        for form,expected in region_forms(record):
+            for name in ("selections","evidence_refs"):
+                with self.subTest(kind="combine",form=form):
+                    self.assertEqual(self.ask(c,{"kind":"combine",name:[form]})["source_selection"]["triangle_ids"],expected)
+                    rest=self.ask(c,{"kind":"combine",name:["all",form],"operation":"difference"})
+                    self.assertEqual(rest["source_selection"]["triangle_ids"],[i for i in range(12) if i not in expected])
+
+    def test_a_clipped_region_stays_clipped_and_is_shared_exactly(self):
+        c=box_context();corner={"min":[0,0,0],"max":[1,1,3],"mode":"clip"};record=self.ask(c,{"kind":"select","box":corner})
+        self.assertAlmostEqual(record["measurements"]["area"],1+1+2+2)
+        for region in ({"box":corner},{"bounds":corner},{"evidence_ref":record["id"]},{"selection":record["selection"]}):
+            for facing in ({"normal":[0,0,1]},{"triangle_ids":[0,1,2,3]}):
+                with self.subTest(region=region,facing=facing):
+                    self.assertAlmostEqual(self.ask(c,{"kind":"measure",**region,**facing})["measurements"]["area"],2)
+                    self.assertAlmostEqual(self.ask(c,{"kind":"measure","selection":region,"scope":facing})["measurements"]["area"],2)
+
+    def test_a_region_without_triangles_is_a_complete_answer_that_says_so(self):
+        c=box_context();nothing={"box":{"min":[5,5,5],"max":[6,6,6]}}
+        none=self.ask(c,{"kind":"select",**nothing})
+        for kind,options in QUERIES.items():
+            for region in (nothing,{"scope":nothing},{"triangle_ids":[]},{"selection":none["id"]},{"ray":{"origin":[9,9,9],"direction":[1,0,0]}},
+                           {"triangle_ids":[0,1],"normal":[1,0,0]}):
+                with self.subTest(kind=kind,region=region):
+                    result=inspect(c,self.revision,{"kind":kind,**options,**region},self.records.__getitem__);payload=result["payload"]
+                    self.assertEqual((result["status"],payload["completeness"]["complete"],payload["measurements"]["area"]),("ok",True,0),result["diagnostics"])
+                    self.assertEqual([(d["code"],d["severity"]) for d in result["diagnostics"]],[("EMPTY_SELECTION","info")])
+                    self.assertIsNone(payload["hit"])
+        left=inspect(c,self.revision,{"kind":"combine","selections":["all","all"],"operation":"difference"})
+        self.assertEqual((left["status"],left["diagnostics"][0]["code"]),("ok","EMPTY_SELECTION"))
+
+    def test_a_region_that_is_not_understood_is_refused_by_name(self):
+        c=box_context();record=self.ask(c,{"kind":"select","triangle_ids":[2,3]})
+        other=self.ask({**c,"id":"ctx-another"},{"kind":"select","triangle_ids":[2,4]})
+        older=self.ask({**c,"source_hash":"older"},{"kind":"select","triangle_ids":[2,5]})
+        cad=inspect(c,{"id":"r1","body_ids":["body-main"]},{"kind":"select","cad_entities":["body-main"]})["payload"];self.records[cad["id"]]=cad
+        box={"min":[0,0,0],"max":[1,1,1]}
+        wrong=[({"evidence_ref":"evidence-missing"},"UNKNOWN_EVIDENCE",'no evidence "evidence-missing"'),({"scope":"top face"},"UNKNOWN_EVIDENCE","triangle_ids"),
+               ({"scope":other["id"]},"STALE_REFERENCE","different"),({"scope":older["id"]},"STALE_REFERENCE","different"),({"scope":cad["id"]},"INVALID_SELECTION","CAD"),
+               ({"scope":{}},"INVALID_SELECTION","triangle_ids"),({"scope":None},"INVALID_SELECTION","triangle_ids"),({"scope":True},"INVALID_SELECTION","triangle_ids"),({"scope":1.5},"INVALID_SELECTION","triangle_ids"),
+               ({"scope":{"faces":[1]}},"INVALID_SELECTION",'"faces"'),({"faces":[1]},"INVALID_SELECTION",'"faces"'),({"box":box,"region_id":"region-1"},"INVALID_SELECTION",'"region_id"'),
+               ({"triangle_ids":[12]},"INVALID_SELECTION","0 to 11"),({"triangle_ids":[True]},"INVALID_SELECTION","0 to 11"),({"triangle_ids":None},"INVALID_SELECTION","0 to 11"),({"scope":[record["id"]]},"INVALID_SELECTION","0 to 11"),
+               ({"box":[0,0,0]},"INVALID_SELECTION","min, max, mode"),({"box":{**box,"clip":True}},"INVALID_SELECTION",'"clip"'),({"box":{"min":[0,0,0]}},"INVALID_QUERY","maximum"),({"box":{**box,"mode":"cut"}},"INVALID_QUERY","mode"),
+               ({"normal":{"angle":.1}},"INVALID_QUERY","direction"),({"normal":{"direction":[0,0,1],"tolerance":.1}},"INVALID_SELECTION",'"tolerance"'),({"normal":{"direction":[0,0,1],"angle":10}},"INVALID_QUERY","radians"),
+               ({"ray":[0,0,1]},"INVALID_SELECTION","origin"),({"point":[0,0,0]},"INVALID_QUERY","radius"),({"radius":1},"INVALID_SELECTION","point"),
+               ({"source_members":[2]},"INVALID_SELECTION","source_members")]
+        for kind,options in QUERIES.items():
+            for region,code,word in wrong:
+                with self.subTest(kind=kind,region=region):self.refused(c,{"kind":kind,**options,**region},code,word)
+        for query,word in (({"kind":"select"},"region"),({"kind":"grow"},"region"),({"kind":"shrink","distance":1},"region"),
+                           ({"kind":"grow","seed":[2],"scope":[3]},'"scope"'),({"kind":"measure","seed":[2]},'"seed"'),
+                           ({"kind":"combine","selections":[[2]],"box":box},'"box"'),({"kind":"combine","selections":[[2],{"faces":[1]}]},'"faces"'),
+                           ({"kind":"select","cad_entities":["body-main"],"box":box},'"box"')):
+            with self.subTest(query=query):self.refused(c,query,"INVALID_SELECTION",word)
+        for query,word in (({"kind":"combine","selections":[[2]],"evidence_refs":[[3]]},"evidence_refs"),({"kind":"combine","selections":[[2],[3]],"operation":"subtract"},"difference"),
+                           ({"kind":"combine"},"selections"),({"kind":"measure","source":"CAD"},"cad")):
+            with self.subTest(query=query):self.refused(c,query,"INVALID_QUERY",word)
+
+    def refused(self,c,query,code,word):
+        result=inspect(c,{"id":"r1","body_ids":["body-main"]},query,self.records.__getitem__)
+        self.assertEqual((result["status"],result["payload"]),("error",None),query);problem,=result["diagnostics"]
+        self.assertEqual(problem["code"],code,problem["message"]);self.assertIn(word,problem["message"])
 
     def test_growth_stops_at_sharp_edges_and_shrink_zero_preserves_selection(self):
         c=box_context();grown=inspect(c,self.revision,{"kind":"grow","seed":{"source_triangle":0},"max_geodesic_distance":100,"barriers":["sharp_feature"]})
