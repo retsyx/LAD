@@ -346,9 +346,10 @@ final class ProjectWindowCoordinator: ObservableObject {
     /// SwiftUI can finish creating its ordinary launch window after opening
     /// the external file's scene. Retire only this untouched implicit window;
     /// explicit New Design and restored document windows remain independent.
+    /// The window a Dock click creates when no other is on screen stays.
     func discardUnusedInitialWindow(_ session: ProjectWindowSession, id: UUID, isImplicitWindow: Bool) -> Bool {
         guard isImplicitWindow, receivedExternalProject, session.canReceiveInitialProject,
-              initialExternalURLs[id] == nil else { return false }
+              initialExternalURLs[id] == nil, hasOtherWindow(besides: id) else { return false }
         unusedInitialWindows.insert(id)
         windows[id]?.window?.orderOut(nil)
         retireUnusedInitialWindows()
@@ -714,6 +715,14 @@ final class ProjectWindowCoordinator: ObservableObject {
 
     private func hasOtherWindow(for state: AppState, excluding id: UUID) -> Bool {
         entries.contains { $0.key != id && $0.value.state === state }
+    }
+
+    /// Whether another window shows, or is about to show, a design. One in the
+    /// Dock doesn't.
+    private func hasOtherWindow(besides id: UUID) -> Bool {
+        pendingURLs.values.contains { $0.windowID != id } || entries.keys.contains {
+            $0 != id && !unusedInitialWindows.contains($0) && windows[$0]?.window?.isMiniaturized != true
+        }
     }
 
     private func uniqueStates() -> [AppState] {
