@@ -14,7 +14,7 @@ import unittest
 
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
-from worker import ModelError, build_shape, import_input_asset, read_mesh, run, validate_spec, write_brep
+from worker import ModelError, build_shape, import_input_asset, mesh_to_solid, read_mesh, run, validate_spec, write_brep
 from agent_server import read_regular, transport_result
 
 
@@ -63,6 +63,23 @@ def subdivided_cube_triangles(divisions):
                 a, b, c, d = point(i, j), point(i + 1, j), point(i, j + 1), point(i + 1, j + 1)
                 triangles.extend(((a, b, d), (a, d, c)))
     return triangles
+
+
+def enclosed_volume(triangles):
+    """The volume a closed triangle surface encloses, by the divergence theorem."""
+    return math.fsum(a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2])
+                     + a[2] * (b[0] * c[1] - b[1] * c[0]) for a, b, c in triangles) / 6
+
+
+def split_edge_cube(width):
+    """A unit cube whose bottom front edge is split on the front side only, at
+    corners raised by `width`, then the slivers joining both sides."""
+    corners = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+    cube = [[corners[index] for index in face] for face in (
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7))]
+    split = [corners[0], (0.3, 0, width), (0.7, 0, width), corners[1]]
+    return (cube + [[a, b, corners[5]] for a, b in zip(split, split[1:])],
+            [[corners[0], b, a] for a, b in zip(split[1:], split[2:])])
 
 
 class AgentAssetTests(unittest.TestCase):
@@ -141,6 +158,70 @@ class AgentAssetTests(unittest.TestCase):
             path.write_text('solid open\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid\n')
             with self.assertRaisesRegex(ModelError, 'open|closed|watertight'):
                 import_input_asset(path, 'stl', cq)
+
+    def test_collapsed_triangles_do_not_reject_a_closed_mesh(self):
+        import cadquery as cq
+        shapes = {'sphere': cq.Workplane().sphere(5), 'cone': cq.Workplane().add(cq.Solid.makeCone(5, 0, 10)),
+                  'rounded corners': cq.Workplane().box(20, 20, 10).edges('|Z or >Z').fillet(2)}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'shape.stl'
+            for name, shape in shapes.items():
+                for ascii in (False, True):
+                    with self.subTest(shape=name, ascii=ascii):
+                        cq.exporters.export(shape, str(path), tolerance=0.1, angularTolerance=0.4, opt={'ascii': ascii})
+                        triangles = read_mesh(path, 'stl')
+                        whole = [triangle for triangle in triangles if len(set(map(tuple, triangle))) == 3]
+                        self.assertLess(len(whole), len(triangles), 'OpenCascade writes collapsed triangles here')
+                        solid = import_input_asset(path, 'stl', cq)
+                        self.assertEqual(len(solid.Solids()), 1)
+                        self.assertEqual(len(solid.Faces()), len(whole))
+                        self.assertAlmostEqual(solid.Volume(), enclosed_volume(triangles), places=5)
+
+            # Corners calculated around a pole differ by rounding: sin(pi) is not 0.
+            def point(row, column):
+                polar, turn = math.pi * row / 6, 2 * math.pi * (column % 8) / 8
+                return (5 * math.sin(polar) * math.cos(turn), 5 * math.sin(polar) * math.sin(turn), 5 * math.cos(polar))
+            triangles = [triangle for row in range(6) for column in range(8)
+                         for a, b, c, d in [(point(row, column), point(row + 1, column), point(row + 1, column + 1),
+                                             point(row, column + 1))] for triangle in ((a, b, c), (a, c, d))]
+            self.assertGreater(len({point(6, column) for column in range(8)}), 1)
+            path = Path(directory) / 'sphere.obj'
+            path.write_text(''.join('v %r %r %r\n' % corner for triangle in triangles for corner in triangle)
+                            + ''.join(f'f {3 * i + 1} {3 * i + 2} {3 * i + 3}\n' for i in range(len(triangles))))
+            solid = import_input_asset(path, 'obj', cq)
+            self.assertEqual(len(solid.Faces()), 2 * 8 * 5)
+            self.assertAlmostEqual(solid.Volume(), enclosed_volume(triangles), places=6)
+
+    def test_triangles_with_corners_on_one_line_join_a_split_edge(self):
+        import cadquery as cq
+        turn = cq.Location(cq.Vector(7, -3, 11), cq.Vector(1, 2, 3), 41)
+        for width, kept in ((0, 0), (1e-12, 0), (1e-5, 2)):
+            cube, slivers = split_edge_cube(width)
+            for placement in (cq.Location(), turn):
+                with self.subTest(width=width, turned=placement is turn):
+                    placed = [[cq.Vertex.makeVertex(*corner).moved(placement).toTuple() for corner in triangle]
+                              for triangle in cube + slivers]
+                    solid = mesh_to_solid(placed, cq)
+                    self.assertEqual(len(solid.Faces()), len(cube) + kept)
+                    self.assertAlmostEqual(solid.Volume(), 1, places=5)
+
+    def test_leaving_out_collapsed_triangles_never_closes_an_open_mesh(self):
+        import cadquery as cq
+        cube, slivers = split_edge_cube(0)
+        a, b, c = cube[2]
+        gap, _ = split_edge_cube(1e-5)
+        collapsed = [[a, a, b], [b, c, b]]
+        for name, triangles in {
+            'a missing triangle': cube[:2] + cube[3:] + slivers,
+            'a missing triangle beside collapsed ones': cube[:2] + cube[3:] + slivers + collapsed,
+            'a hole where a triangle collapsed': cube[:2] + [[a, b, b]] + cube[3:] + slivers,
+            'a narrow gap': gap,
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(ModelError, 'open or non-manifold'):
+                mesh_to_solid(triangles, cq)
+        self.assertAlmostEqual(mesh_to_solid(cube + slivers + collapsed, cq).Volume(), 1, places=7)
+        with self.assertRaisesRegex(ModelError, 'nonempty closed mesh'):
+            mesh_to_solid(collapsed + slivers, cq)
 
     def test_mesh_readers_preserve_56156_faces(self):
         # Match the reported STL count in every reader, using a closed mesh

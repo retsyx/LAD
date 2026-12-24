@@ -8366,13 +8366,39 @@ def read_mesh(path, format):
     return triangles
 
 
+def _has_width(polygon, tolerance):
+    """Whether a polygon's corners leave every straight line by more than a tolerance."""
+    first = max(polygon, key=lambda point: math.dist(point, polygon[0]))
+    last = max(polygon, key=lambda point: math.dist(point, first))
+    length = math.dist(first, last)
+    if length <= tolerance:
+        return False
+    x, y, z = ((b - a) / length for a, b in zip(first, last))
+    for point in polygon:
+        a, b, c = (value - start for value, start in zip(point, first))
+        if math.hypot(b * z - c * y, c * x - a * z, a * y - b * x) > tolerance:
+            return True
+    return False
+
+
 def mesh_to_solid(polygons, cq, validate=True):
-    """Sew closed faceted surfaces into exact BRep faces, retaining voids."""
+    """Sew closed faceted surfaces into exact BRep faces, retaining voids.
+
+    Exporters write triangles without area: collapsed ones at poles and cone
+    tips, and ones with all corners on one line, which join an edge to the
+    split edge beside it. The faces around a triangle no wider than the sewing
+    tolerance meet without it, so it is left out. Any wider gap still leaves
+    the mesh open.
+    """
     from OCP.BRep import BRep_Tool
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.ShapeFix import ShapeFix_Solid
-    sewing = BRepBuilderAPI_Sewing(1e-7)
+    tolerance = 1e-7
+    polygons = [polygon for polygon in polygons if _has_width(polygon, tolerance)]
+    if not polygons:
+        raise ModelError("Import a nonempty closed mesh.")
+    sewing = BRepBuilderAPI_Sewing(tolerance)
     try:
         for polygon in polygons:
             face = cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*point) for point in polygon], close=True))
@@ -8392,7 +8418,6 @@ def mesh_to_solid(polygons, cq, validate=True):
         # misclassify an intersecting body as a cavity and discard its exterior.
         # Once connected closed boundaries cannot cross or touch, a point on
         # either boundary classifies the containment of that entire shell.
-        tolerance = 1e-7
         samples = [solid.Vertices()[0].Center() for solid in solids]
         bounds = []
         for solid in solids:
