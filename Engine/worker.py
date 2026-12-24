@@ -6238,9 +6238,12 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
     of a ring triangle's own boundary segments, and the normal must turn by
     at most `angle` along each inner edge. Lines in failing intervals are
     respread more densely, and a failing ring halves the interval next to
-    its side. Returns UV nodes, nodes and 0-based triangles, counterclockwise
-    in UV, with the boundary nodes first, or None if the grid does not
-    verify.
+    its side. A ring as thin as its side's nodes allow can still deviate
+    between them, and beside a long straight side of a wavy face its
+    triangles fan out from few nodes and fold over, however thin it is; the
+    grid stops there. Returns UV nodes, nodes and 0-based triangles,
+    counterclockwise in UV, with the boundary nodes first, or None if the
+    grid does not verify.
     """
     import numpy as np
     chains, boundary_uv = boundary.chains, boundary.uv
@@ -6256,6 +6259,7 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
     if not (np.isfinite(sags).all() and np.isfinite(boundary_normals).all()):
         return None
     boundary_sags = np.split(sags, np.cumsum([len(chain) - 1 for chain in chains])[:-1])
+    thinned = {}  # The deviation of each side's ring before only its thickness changed.
     for attempt in range(6):
         U, V = lines
         m, n = len(U) - 1, len(V) - 1
@@ -6340,7 +6344,11 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
         xyz = np.concatenate((boundary.xyz, points.reshape(-1, 3)))
         # Ring triangles' centroids and edge midpoints.
         corners, corner_uv = xyz[ring], uv[ring]
-        corner_normals = np.concatenate((boundary_normals, normals.reshape(-1, 3)))[ring]
+        exact_normals = np.concatenate((boundary_normals, normals.reshape(-1, 3)))
+        facing, areas = _preview_cell_orientation(xyz, exact_normals, ring)
+        if ((areas > 1e-12) & (facing < -1e-8 / 3)).any():
+            return None  # Acceptance would find these triangles inward.
+        corner_normals = exact_normals[ring]
         directions = _preview_unit(np.concatenate((corner_normals.sum(axis=1)[:, None],
                                                    corner_normals + corner_normals[:, [1, 2, 0]]), axis=1))
         samples = np.concatenate((corner_uv.mean(axis=1)[:, None], (corner_uv + corner_uv[:, [1, 2, 0]]) / 2),
@@ -6351,11 +6359,17 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
         if not np.isfinite(error).all():
             return None
         worst = max(worst, error.max() / deflection)
+        deviating = {}
         for side, ring_error in enumerate(np.split(error, np.cumsum(list(map(len, rings)))[:-1])):
             if len(ring_error) and ring_error.max() > deflection:
+                if ring_error.max() >= thinned.get(side, math.inf):
+                    return None
                 # A thinner ring follows the side's own discretization.
+                deviating[side] = ring_error.max()
                 axis, position = ((1, 0), (0, -1), (1, -1), (0, 0))[side]
                 factors[axis][position] = max(factors[axis][position], 2.0, math.sqrt(ring_error.max() / target))
+        # Refining the lines that run into a side changes its ring as well.
+        thinned = {side: deviation for side, deviation in deviating.items() if not (factors[side % 2] > 1.0).any()}
         if not worst > 1.0 and all((factor <= 1.0).all() for factor in factors):
             if not np.isfinite(xyz).all():
                 return None

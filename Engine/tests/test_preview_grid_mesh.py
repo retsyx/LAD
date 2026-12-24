@@ -12,6 +12,7 @@ import OCP.BRepMesh as BRepMesh
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_NurbsConvert
+from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
 from OCP.Geom import Geom_BSplineSurface
 from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_ProjectPointOnCurve, GeomAPI_ProjectPointOnSurf
 from OCP.GeomAbs import GeomAbs_SurfaceType
@@ -93,19 +94,25 @@ def ring(uperiodic, vperiodic, rational):
                                uperiodic, vperiodic)
 
 
-def scanned_tile(size, x=0.0):
-    """A gently waved square of 100 mm whose bicubic B-spline surface has `size` poles a side."""
+def waved_face(size, width, height, wave, x=0.0):
+    """A bicubic B-spline surface of `size` poles a side at the heights `wave`
+    gives for positions from 0 to 1 along a `width` by `height` rectangle."""
     poles, knots = TColgp_Array2OfPnt(1, size, 1, size), TColStd_Array1OfReal(1, size - 2)
-    multiplicities, step = TColStd_Array1OfInteger(1, size - 2), 100 / (size - 1)
+    multiplicities = TColStd_Array1OfInteger(1, size - 2)
     for row in range(size):
         for column in range(size):
-            poles.SetValue(row + 1, column + 1, gp_Pnt(x + step * row, step * column, 5 * math.sin(0.05 * step * row + 1)
-                                                       * math.cos(0.04 * step * column + 1)))
+            along, across = row / (size - 1), column / (size - 1)
+            poles.SetValue(row + 1, column + 1, gp_Pnt(x + width * along, height * across, wave(along, across)))
     for index in range(size - 2):
         knots.SetValue(index + 1, index)
         multiplicities.SetValue(index + 1, 1 if 0 < index < size - 3 else 4)
     return cq.Face(BRepBuilderAPI_MakeFace(Geom_BSplineSurface(poles, knots, knots, multiplicities, multiplicities, 3, 3),
                                            1e-6).Face())
+
+
+def scanned_tile(size, x=0.0):
+    """A gently waved square of 100 mm with `size` poles a side."""
+    return waved_face(size, 100, 100, lambda along, across: 5 * math.sin(5 * along + 1) * math.cos(4 * across + 1), x)
 
 
 def native_mesh(shape, deflection):
@@ -285,6 +292,51 @@ class PreviewGridMeshTests(unittest.TestCase):
         self.assertTrue(structured)
         self.assertEqual(meshed, [("first", 0.15), (DELABELLA, 0.16), (WATSON, 0.15)],
                          "Watson at the first angle differs from the grids' first mesh.")
+
+    def test_a_wavy_plate_with_a_long_straight_side_is_left_to_watson_at_once(self):
+        # The waves die out along three sides, whose straight edges hold only their ends as nodes.
+        face = waved_face(40, 240, 160, lambda along, across: 8 * math.sin(5 * math.pi * along)
+                          * math.sin(3.5 * math.pi * across))
+        plate = cq.Shape.cast(BRepPrimAPI_MakePrism(face.wrapped, gp_Vec(0, 0, -8)).Shape())
+        meshed = []
+        first = worker._PreviewNativeMesh
+
+        def capture(*arguments, **options):
+            meshed.append(first(*arguments, **options))
+            return meshed[-1]
+        with (mock.patch.object(worker, "_PreviewNativeMesh", side_effect=capture),
+              mock.patch.object(BRepMesh, "BRepMesh_IncrementalMesh", side_effect=AssertionError("No face needs a retry."))):
+            preview = worker.make_preview(plate)
+        self.assertEqual(len(meshed), 1)
+        self.assertLess(len(preview["triangles"]), 19_000)
+
+    def test_structured_meshes_never_fold_beside_a_straight_side(self):
+        structured = 0
+        for amplitude, waves in ((3, 7), (4, 9), (6, 5), (12, 7)):
+            face = waved_face(40, 240, 160, lambda along, across: amplitude * math.sin(waves * math.pi * along)
+                              * math.sin(3.5 * math.pi * across))
+            with self.subTest(amplitude=amplitude, waves=waves):
+                if not native_mesh(face, 0.25).structured:
+                    continue
+                structured += 1
+                poly, exact = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location()), BRepAdaptor_Surface(face.wrapped)
+                point, along_u, along_v, normals = gp_Pnt(), gp_Vec(), gp_Vec(), []
+                for index in range(1, poly.NbNodes() + 1):
+                    exact.D1(*poly.UVNode(index).Coord(), point, along_u, along_v)
+                    normals.append(along_u.Crossed(along_v).Normalized().Coord())
+                xyz, normals = np.array([poly.Node(index).Coord() for index in range(1, poly.NbNodes() + 1)]), np.array(normals)
+                cells = np.array([poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1)]) - 1
+                facets = np.cross(xyz[cells[:, 1]] - xyz[cells[:, 0]], xyz[cells[:, 2]] - xyz[cells[:, 0]])
+                self.assertGreater(np.einsum("ni,ni->n", facets, normals[cells].sum(axis=1)).min(), 0)
+        self.assertGreaterEqual(structured, 3)
+
+    def test_a_ring_that_thinning_brings_no_closer_ends_the_grid(self):
+        # The sides' own nodes are too far apart for the waves between them.
+        face = waved_face(40, 240, 160, lambda along, across: 8 * math.sin(9 * math.pi * along + 1.2)
+                          * math.cos(4 * math.pi * across))
+        with mock.patch.object(worker, "_preview_grid_zipper", side_effect=worker._preview_grid_zipper) as zipped:
+            self.assertEqual(native_mesh(face, 0.25).structured, [])
+        self.assertLess(zipped.call_count, 6 * 4)
 
     def test_planning_grids_takes_memory_for_one_face_at_a_time(self):
         def peak(tiles):
