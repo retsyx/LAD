@@ -16,7 +16,7 @@ from agent_server import INSTRUCTIONS, NativeBridge, TOOLS
 class PermissionMCPToolTests(unittest.TestCase):
     def test_permission_schema_is_bounded_and_contains_no_execution_input(self):
         _, description, schema, read_only = next(tool for tool in TOOLS if tool[0] == 'lad_request_permission')
-        self.assertFalse(read_only, 'A remembered user decision may change the global policy.')
+        self.assertFalse(read_only, "A remembered user decision may change the design's choice.")
         self.assertEqual(schema['required'], ['operation', 'reason'])
         self.assertFalse(schema['additionalProperties'])
         self.assertEqual(set(schema['properties']), {'operation', 'reason'})
@@ -25,14 +25,14 @@ class PermissionMCPToolTests(unittest.TestCase):
             self.assertEqual(field['type'], 'string')
             self.assertEqual(field['minLength'], 1)
             self.assertEqual(field['maxLength'], maximum)
-        for phrase in ('does not install or execute anything', 'Mac-local global policy',
+        for phrase in ('does not install or execute anything', "The user's choice for this design may answer automatically",
                        'including after an earlier always-allow/always-deny result',
                        'final CAD replay must use bundled dependencies only'):
             self.assertIn(phrase, description)
 
     def test_instructions_require_current_permission_and_respect_denial(self):
         for phrase in ('call lad_request_permission', 'proceed only when allowed is true',
-                       'each new proposed operation', 'Settings can change at any time',
+                       'each new proposed operation', "the user can change this design's choice at any time",
                        'Saved chat, audit records and earlier-turn decisions are not current permission',
                        'do not rephrase or retry that same operation without new user direction',
                        'you execute approved installations yourself', "LAD's bundled dependencies only"):

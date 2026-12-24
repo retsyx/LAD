@@ -474,10 +474,11 @@ Before an optional download or installation, Codex calls `lad_request_permission
 with a specific operation and reason. The tool returns a decision only; it never
 installs or executes anything. After an allowed decision, Codex performs the
 operation in an isolated temporary environment inside its task workspace. Each
-new proposed operation must query the current global Mac-local policy, even after
-a previous always-allow or always-deny result. Saved chat/audit decisions are not
-grants. Settings can change Ask/Always Allow/Always Deny at any time; policy changes
-affect future or pending requests without terminating commands already running.
+new proposed operation must query the design's current choice, even after a
+previous always-allow or always-deny result. Saved chat/audit decisions are not
+grants. The user can change the design's choice at any time, which answers pending
+requests; when it no longer allows, a built-in task's network access and its
+commands end at once.
 Denied/canceled requests authorize nothing; do not rephrase or retry the same operation
 without new user direction. The shared runtime, global settings,
 original files and paths outside the workspace stay protected. The final CAD
