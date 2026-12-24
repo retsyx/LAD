@@ -106,6 +106,117 @@ class PreviewShadingTests(unittest.TestCase):
         np.testing.assert_allclose(z, HEIGHT + RISE * (x / LENGTH) ** DEGREE, rtol=0, atol=1e-9)
         np.testing.assert_allclose(normals[indices], self.exact_normals(x), rtol=0, atol=1e-7)
 
+    @staticmethod
+    def ring(radius, z):
+        """A closed spline through twelve points on a circle."""
+        angles = np.radians(np.arange(0, 360, 30))
+        return cq.Edge.makeSpline([cq.Vector(radius * x, radius * y, z)
+                                   for x, y in zip(np.cos(angles), np.sin(angles))], periodic=True)
+
+    def funnel(self, bottom, top, height, wall=0):
+        """A loft between two rings, whose sections are rings as well."""
+        def body(inset):
+            return cq.Solid.makeLoft([cq.Wire.assembleEdges([self.ring(*section)])
+                                      for section in ((bottom - inset, 0), (top - inset, height))])
+        return body(0).cut(body(wall)) if wall else body(0)
+
+    def test_walls_between_rings_of_different_size_follow_the_surface(self):
+        # The radius of a ring by angle, relative to its circle.
+        x, y = np.asarray([point.toTuple()[:2] for point in self.ring(1, 0).positions(np.linspace(0, 1, 20_001))]).T
+        angles, order = np.unique(np.arctan2(y, x), return_index=True)
+        relative = np.hypot(x, y)[order]
+        # On these sheared surfaces, cells reach far around the wall. The
+        # last one also needs chords split that no other diagonal replaces.
+        for bottom, top, height, wall in ((12, 28, 30, 2), (12, 28, 60, 0), (6, 14, 30, 0)):
+            with self.subTest(bottom=bottom, top=top, height=height):
+                with mock.patch.object(worker, '_refine_preview_shading', lambda mesh, tolerance: None):
+                    baseline = worker.make_preview(self.funnel(bottom, top, height, wall))
+                preview = worker.make_preview(self.funnel(bottom, top, height, wall))
+                tolerance = worker._preview_deflection(np.hypot(height, 2 * np.sqrt(2) * top))
+
+                def deviations(preview):
+                    weights = np.asarray([[a / 8, b / 8, (8 - a - b) / 8] for a in range(9) for b in range(9 - a)])
+                    points = weights @ preview['vertices'][preview['triangles']]
+                    points = points[np.ptp(points[..., 2], axis=1) > 1e-6]  # Not the flat ends.
+                    shape = np.interp(np.arctan2(points[..., 1], points[..., 0]), angles, relative, period=2 * np.pi)
+                    radii = bottom + (top - bottom) * points[..., 2] / height
+                    across = np.linalg.norm(points[..., :2], axis=-1)
+                    return np.minimum(np.abs(across - radii * shape), np.abs(across - (radii - wall) * shape)) * (
+                        height / np.hypot(height, top - bottom))
+
+                self.assertGreater(deviations(baseline).max(), 5 * tolerance)
+                self.assertLess(deviations(preview).max(), 1.02 * tolerance)
+                self.assertLess(len(preview['triangles']), 1.02 * len(baseline['triangles']))
+                # Neighboring faces keep their common points.
+                np.testing.assert_array_equal(preview['edges'], baseline['edges'])
+                for face in range(preview['faces']):
+                    self.assertEqual(self.boundary_segments(preview, self.triangles_of_face(preview, face)),
+                                     self.boundary_segments(baseline, self.triangles_of_face(baseline, face)))
+                normals = worker._preview_cell_orientation(preview['vertices'], preview['normals'],
+                                                           preview['triangles'])[0]
+                self.assertGreater(normals.min(), 0.9)
+
+    def test_only_a_side_further_than_the_tolerance_from_the_surface_strays(self):
+        # A cell on a cylinder of radius 10 about z, 0.4 rad wide.
+        def on_cylinder(angle, z):
+            return [10 * np.cos(angle), 10 * np.sin(angle), z, np.cos(angle), np.sin(angle), 0]
+
+        corners = np.asarray([on_cylinder(0, 0), on_cylinder(0.4, 0), on_cylinder(0.4, 5)])[None]
+        samples = np.asarray([on_cylinder(0.8 / 3, 5 / 3), on_cylinder(0.2, 0), on_cylinder(0.4, 2.5),
+                              on_cylinder(0.2, 2.5)])[None]
+        xyz, normals = corners[..., :3], corners[..., 3:]
+        sagitta = 10 * (1 - np.cos(0.2))
+        plain, strays = worker._preview_shading_scores(xyz, normals, samples, 1.01 * sagitta)
+        self.assertFalse(strays.any())
+        np.testing.assert_allclose(plain[0, 1:], 1, atol=1e-12)  # The shading is exact there.
+        scores, strays = worker._preview_shading_scores(xyz, normals, samples, sagitta / 1.01)
+        self.assertEqual(strays.tolist(), [[True, False, True]])
+        self.assertEqual(scores[0, [0, 2]].tolist(), plain[0, [0, 2]].tolist())
+        np.testing.assert_allclose(scores[0, [1, 3]], np.cos(np.radians(1.01)), atol=1e-12)
+        # Beside the chord on the surface is not away from it.
+        samples[0, 2] = on_cylinder(0.41, 2.5)
+        self.assertFalse(worker._preview_shading_scores(xyz, normals, samples, 0.02)[1][0, 1])
+
+    def test_refinement_ends_beside_an_outline_that_strays(self):
+        shape = self.funnel(12, 28, 30)
+        solids = worker._shape_entities(shape, 'Solid')
+        chunk, = (chunk for chunk in worker._preview_mesh(shape, solids, 0.08)[0]
+                  if np.ptp(chunk.points[:, 2]) > 1)
+        # The outline's chords, which never split, stray twenty times this tolerance.
+        results = []
+        for passes in (40, 80):
+            with mock.patch.object(worker, 'MAX_PREVIEW_SHADING_PASSES', passes):
+                (refined,), _, _ = worker._refine_preview_shading_faces([chunk], 0.004, 10 ** 6, 10 ** 5, 10 ** 4)
+            results.append(refined)
+        self.assertGreater(len(results[0].points), len(chunk.points))
+        self.assertLess(len(results[0].points), 1.2 * len(chunk.points))
+        np.testing.assert_array_equal(results[0].triangles, results[1].triangles)
+
+    def test_a_straying_edge_splits_though_others_of_its_face_fold(self):
+        # Four strips between parallel chords, each cut by a diagonal, and a separate pair of cells.
+        uv = [(x, .1 * level) for level in range(5) for x in (0, 2)] + [(5, 0), (7, 0), (6, 1), (6, -1)]
+        cells, owners = [(10, 11, 12), (11, 10, 13)], {(10, 11): [0, 1]}
+        for level in range(0, 8, 2):
+            cells += [(level, level + 1, level + 3), (level, level + 3, level + 2)]
+        for index, cell in enumerate(cells[2:], 2):
+            for edge in zip(cell, cell[1:] + cell[:1]):
+                owners.setdefault(tuple(sorted(edge)), []).append(index)
+        uv = np.asarray(uv, dtype=float)
+        xyz, normals = np.column_stack((uv, np.zeros(len(uv)))), np.tile((0., 0, 1), (len(uv), 1))
+        # Every edge inside the strips moves past the next one, which moves
+        # as well, but the last one past the outline: without its split the
+        # one before it folds, and so on.
+        proposed = {edge: (1, uv[list(edge)].mean(axis=0)[1] + .06, 0, 0, 0, 1)
+                    for edge, sharing in owners.items() if len(sharing) == 2 and edge != (10, 11)}
+        self.assertEqual(len(proposed), 7)
+        proposed[10, 11] = (6, 0, 0, 0, 0, 1)
+        arguments = (xyz, normals, uv, np.asarray(cells), proposed, owners, np.ones(10), np.zeros(10, dtype=int))
+        self.assertEqual(worker._preview_shading_split(*arguments), (None, {0}))
+        result, unchanged = worker._preview_shading_split(*arguments, straying=set(proposed))
+        self.assertEqual(unchanged, set())
+        np.testing.assert_array_equal(result[0][len(xyz):], [(6, 0, 0)])
+        self.assertEqual(result[4].tolist(), [False, False] + 8 * [True])
+
     def test_exhausted_shading_budget_retains_the_original_preview(self):
         with mock.patch.object(worker, '_refine_preview_shading', lambda mesh, tolerance: None):
             baseline = worker.make_preview(self.assembly())
@@ -266,7 +377,8 @@ class PreviewShadingTests(unittest.TestCase):
         tolerance = .1
         self.assertGreater(surface.Value(.5, .5).Z(), tolerance)
 
-        with mock.patch.object(worker, 'MAX_PREVIEW_SHADING_PASSES', 1):
+        # The other diagonal would show this surface as well.
+        with mock.patch.multiple(worker, MAX_PREVIEW_SHADING_PASSES=1, MAX_PREVIEW_SHADING_TURNS=0):
             unrefined = worker._refine_preview_shading_faces([chunk], tolerance, 64, 8, 0)[0][0]
             refined = worker._refine_preview_shading_faces([chunk], tolerance, 64, 8, 8)[0][0]
         self.assertIs(unrefined, chunk)

@@ -45,6 +45,7 @@ MAX_PREVIEW_SHADING_SAMPLES = 64_000
 MAX_PREVIEW_SHADING_PROJECTIONS = 512
 MAX_PREVIEW_SHADING_NODES = 8_192
 MAX_PREVIEW_SHADING_PASSES = 4
+MAX_PREVIEW_SHADING_TURNS = 64
 MAX_PREVIEW_GRID_NODES = 200_000
 MAX_PREVIEW_GRID_SAMPLES = 250_000
 MAX_PREVIEW_PLANE_PASSES = 10_000
@@ -7411,8 +7412,21 @@ def _preview_cross(a, b):
                      a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]), axis=-1)
 
 
-def _preview_shading_dots(corners, normals, samples):
-    """Compare at projected XYZ positions, accounting for nonuniform UV spacing."""
+def _preview_shading_distance_score(excess):
+    """The score of cells `excess` times as far from the surface as they may
+    be: the cosine of as many times the angle that shading may be off by."""
+    import numpy as np
+    return np.cos(np.minimum(excess * math.acos(PREVIEW_SHADING_NORMAL_DOT), math.pi))
+
+
+def _preview_shading_scores(corners, normals, samples, tolerance):
+    """How well each cell shows its surface at exact samples at its center
+    and its sides, and which of its sides stray from the surface.
+
+    A score is the cosine between the shaded and the exact normal, compared
+    at projected XYZ positions, accounting for nonuniform UV spacing, or
+    less at a side further than the tolerance from the surface.
+    """
     import numpy as np
     first, second = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
     plane = _preview_cross(first, second)
@@ -7436,7 +7450,22 @@ def _preview_shading_dots(corners, normals, samples):
     length = np.linalg.norm(blend, axis=-1)
     valid = within_cell & np.isfinite(length) & (length > 1e-12)
     dot = np.einsum("nsi,nsi->ns", blend, samples[..., 3:])
-    return np.divide(dot, length, out=np.ones_like(dot), where=valid)
+    scores = np.divide(dot, length, out=np.ones_like(dot), where=valid)
+    # A sample at the middle of a side's parameters may lie beside the
+    # chord, so measure from the chord along the surface's normal.
+    chords, beside = corners[:, [1, 2, 0]] - corners, samples[:, 1:, :3] - corners
+    along = np.einsum("nsi,nsi->ns", beside, chords) / np.einsum("nsi,nsi->ns", chords, chords)
+    distances = np.abs(np.einsum("nsi,nsi->ns", beside - along[..., None] * chords, samples[:, 1:, 3:]))
+    centers = np.abs(np.einsum("ni,ni->n", offset[:, 0], plane)) / np.sqrt(area_squared[:, 0])
+    # A cell's center nears the surface as its sides do. Sides that already
+    # follow the surface closely cannot bring it nearer: a chord of the
+    # face's outline, which never splits, may hold it off.
+    limits = np.where(within_cell[:, 0] & (centers > tolerance), tolerance / 4, tolerance)
+    excess = distances / limits[:, None]
+    strays = within_cell[:, 1:] & (excess > 1)
+    if strays.any():
+        scores[:, 1:][strays] = np.minimum(scores[:, 1:][strays], _preview_shading_distance_score(excess[strays]))
+    return scores, strays
 
 
 def _preview_shading_project_midpoint(surface, parameters, position, tolerance):
@@ -7485,12 +7514,13 @@ def _preview_split_cells(cells, pairs, first):
 
 
 def _preview_shading_split(xyz, normals, uv, cells, selected, owners, signs, faces, projected_parameters=None,
-                           project=None):
+                           project=None, straying=frozenset()):
     """Retry folded children at physical midpoints and keep independent splits.
 
     `signs` and `faces` hold each cell's face orientation and face number.
     Faces split independently: a face whose children still fold after the
-    retries, or that loses every edge it selected, keeps its cells. Returns
+    retries, or that loses every edge it selected, keeps its cells, except
+    that its `straying` edges still split wherever no child folds. Returns
     the nodes, normals and UVs with the kept splits' new nodes appended, the
     unsplit cells followed by the children, which cells were kept, each
     child's parent cell and each new node's face, or None if no split is
@@ -7514,9 +7544,8 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, signs, fac
         children, sizes = _preview_split_cells(cells[affected], keys, len(xyz))
         return candidate_xyz, candidate_normals, candidate_uv, affected, children, np.repeat(affected, sizes)
 
-    for attempt in range(3):
-        if not selected:
-            break
+    attempt = 0
+    while selected:
         candidate_xyz, candidate_normals, candidate_uv, affected, children, parents = split(selected)
         new_corners, new_uv = candidate_xyz[children], candidate_uv[children]
         first, second = new_uv[:, 1] - new_uv[:, 0], new_uv[:, 2] - new_uv[:, 0]
@@ -7526,13 +7555,12 @@ def _preview_shading_split(xyz, normals, uv, cells, selected, owners, signs, fac
         invalid = ~((cross_uv > 1e-16) & (outward > 1e-12))
         if not np.any(invalid):
             break
-        if attempt == 2:
+        attempt, rejected = attempt + 1, set(parents[invalid])
+        if attempt > 2:
             folding = set(faces[parents[invalid]].tolist())
-            selected = {key: sample for key, sample in selected.items() if faces[owners[key][0]] not in folding}
-            if selected:
-                candidate_xyz, candidate_normals, candidate_uv, affected, children, parents = split(selected)
-            break
-        rejected = set(parents[invalid])
+            selected = {key: sample for key, sample in selected.items() if faces[owners[key][0]] not in folding
+                        or key in straying and rejected.isdisjoint(owners[key])}
+            continue
         retry = {}
         for edge, sample in selected.items():
             if rejected.isdisjoint(owners[edge]):
@@ -8138,7 +8166,10 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
             start, end = key
             chord = xyz[end] - xyz[start]
             midpoint = (xyz[start] + xyz[end]) / 2
-            result = _preview_shading_project_midpoint(exact_surfaces[index], parameters, midpoint, tolerance)
+            # A chord that strays from the surface has to move further, but
+            # by less than to its ends.
+            result = _preview_shading_project_midpoint(exact_surfaces[index], parameters, midpoint,
+                                                       max(tolerance, np.linalg.norm(chord) / 2))
             projections[key] = None
             if result is not None:
                 # A single sample evaluates faster natively.
@@ -8149,6 +8180,9 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
                     length = np.linalg.norm(blend)
                     if length > 1e-12:
                         dot = float(np.dot(blend, sample[3:]) / length)
+                        distance = math.dist(sample[:3], midpoint)
+                        if distance > tolerance:
+                            dot = min(dot, float(_preview_shading_distance_score(distance / tolerance)))
                         projections[key] = sample, dot, result
         return projections.get(key)
 
@@ -8174,6 +8208,102 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         first, second = parameters[:, 1] - parameters[:, 0], parameters[:, 2] - parameters[:, 0]
         return signs[faces] * (first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]) > 1e-16
 
+    def rate(cells, edge_keys, edge_codes, faces):
+        """Each cell's samples, and its scores and straying sides at them."""
+        # Request each cell's sorted nodes, then its three edges. Midpoints
+        # add the sorted nodes' UVs in order and divide once, as NumPy's
+        # mean does. Scored cells request only known samples, so the unknown
+        # ones keep their order of first request.
+        nodes = np.sort(cells, axis=1)
+        codes = np.column_stack((((nodes[:, 0] + 1) * base + nodes[:, 1]) * base + nodes[:, 2], edge_codes))
+        midpoints = np.concatenate(
+            (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
+             (uv[edge_keys[..., 0]] + uv[edge_keys[..., 1]]) / 2), axis=1)
+        values = probe(codes.ravel(), midpoints.reshape(-1, 2), np.repeat(faces, 4)).reshape(len(cells), 4, 6)
+        return values, *_preview_shading_scores(xyz[cells], exact[cells], values, tolerance)
+
+    def read_boundaries(faces):
+        """List the node pairs of the native trim polygons of `faces`."""
+        nonlocal boundary_codes
+        for index in faces:
+            if index not in boundaries:
+                boundaries.add(index)
+                chunk, offset = chunks[index], offsets[index]
+                trims = _preview_boundary_edges(chunk.edges, chunk.poly, chunk.location)
+                boundary_codes = np.concatenate((boundary_codes, np.fromiter(
+                    ((first + offset) * base + second + offset for first, second in trims),
+                    dtype=np.int64, count=len(trims))))
+        boundary_codes.sort()
+
+    def neighbors(rows):
+        """Per side of cells `rows`: whether two cells share it, and which."""
+        # Every cell sharing a cell's edge also shares its nodes; list those
+        # cells by edge in ascending order.
+        codes, touched = edge_codes[rows], np.zeros(len(xyz), dtype=bool)
+        touched[cells[rows]] = True
+        nearby = np.flatnonzero(touched[cells].any(axis=1))
+        order = np.argsort(edge_codes[nearby].ravel(), kind="stable")
+        owner_codes, owner_cells = edge_codes[nearby].ravel()[order], nearby[order // 3]
+        start = np.searchsorted(owner_codes, codes)
+        shared = np.searchsorted(owner_codes, codes, side="right") - start == 2
+        return shared, owner_cells[np.stack((start, np.where(shared, start + 1, start)), axis=-1)]
+
+    def turn(rows):
+        """Join the other two corners of the pairs of cells whose shared chord
+        strays from the surface, where that shows the surface better.
+
+        On a sheared chart, cells that are compact in parameter space can
+        reach far around a curved wall: a fan of nearly parallel chords, all
+        of which stray. Splitting one folds the cells between it and the
+        next. `rows` are the cells with a straying side. Returns whether any
+        pair changed; it takes the place of the cells it replaces.
+        """
+        read_boundaries(np.unique(cell_faces[rows]).tolist())
+        shared, adjacent = neighbors(rows)
+        usable = (strays[rows] & shared & (suitable[adjacent] & scored[adjacent]).all(axis=-1)
+                  & ~_preview_sorted_isin(edge_codes[rows].ravel(), boundary_codes).reshape(-1, 3))
+        codes, unique = np.unique(edge_codes[rows][usable], return_index=True)
+        pairs = adjacent[usable][unique]
+        # Each pair's cells are (a, b, c) and (b, a, d), and become (c, a, d) and (c, d, b).
+        sides = np.argmax(edge_codes[pairs] == codes[:, None, None], axis=2)
+        a, b, c = cells[pairs[:, :1], (sides[:, :1] + np.arange(3)) % 3].T
+        d = cells[pairs[:, 1], (sides[:, 1] + 2) % 3]
+        new_codes = np.minimum(c, d) * base + np.maximum(c, d)
+        keep = np.flatnonzero((cells[pairs[:, 1], sides[:, 1]] == b) & (c != d) & ~np.isin(new_codes, edge_codes))
+        a, b, c, d, pairs, sides, new_codes = (values[keep] for values in (a, b, c, d, pairs, sides, new_codes))
+        made = np.stack((c, a, d, c, d, b), axis=1).reshape(-1, 3)
+        made_faces = np.repeat(cell_faces[pairs[:, 0]], 2)
+        made_measured = measure(made)
+        made_measured[2] &= wound(made, made_faces) & (_preview_cell_orientation(xyz, exact, made)[0] > 0)
+        keep = np.flatnonzero(made_measured[2].reshape(-1, 2).all(axis=1))
+        if not len(keep):
+            return False
+        chosen = (2 * keep[:, None] + np.arange(2)).ravel()
+        made, made_faces, made_measured = made[chosen], made_faces[chosen], [values[chosen] for values in made_measured]
+        pairs, sides, new_codes = pairs[keep], sides[keep], new_codes[keep]
+        made_samples, made_scores, made_strays = rate(made, *made_measured[3:], made_faces)
+        # The chord's and both centers' worst score, as the pair's other sides stay.
+        before = np.minimum(scores[pairs, 0], scores[pairs, 1 + sides]).min(axis=1)
+        side = 1 + np.argmax(made_measured[4] == np.repeat(new_codes, 2)[:, None], axis=1)
+        after = np.minimum(made_scores[:, 0], made_scores[np.arange(len(made)), side]).reshape(-1, 2).min(axis=1)
+        better = np.isfinite(made_samples).all(axis=(1, 2)).reshape(-1, 2).all(axis=1) & (after > before + 1e-9)
+        # The worst first; a cell changes once, and an edge joins two cells.
+        changed, taken = [], set()
+        for index in np.flatnonzero(better)[np.argsort(before[better], kind="stable")].tolist():
+            uses = {*pairs[index].tolist(), -1 - int(new_codes[index])}
+            if taken.isdisjoint(uses):
+                taken |= uses
+                changed.append(index)
+        if not changed:
+            return False
+        target, source = pairs[changed].ravel(), (2 * np.asarray(changed)[:, None] + np.arange(2)).ravel()
+        cells[target], samples[target] = made[source], made_samples[source]
+        scores[target], strays[target] = made_scores[source], made_strays[source]
+        for values, made_values in zip(measured, made_measured):
+            values[target] = made_values[source]
+        turned.update(cell_faces[target].tolist())
+        return True
+
     # Per-cell values, which depend only on each cell's own nodes. A pass
     # keeps every cell it does not split, so later passes measure only the
     # children, and sample and score only candidates not scored before: the
@@ -8193,6 +8323,8 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         for chunk, refining in zip(chunks, active.tolist())])
     measured[2] &= wound(cells, cell_faces)
     samples, scores, scored = np.empty((len(cells), 4, 6)), np.empty((len(cells), 4)), np.zeros(len(cells), dtype=bool)
+    # Sides that stray from the surface, and faces with turned cells.
+    strays, turned = np.zeros((len(cells), 3), dtype=bool), set()
     for _ in range(MAX_PREVIEW_SHADING_PASSES):
         if len(measured[0]) < len(cells):
             # Measure the children the last pass appended.
@@ -8202,6 +8334,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
             samples = np.concatenate((samples, np.empty((len(added[0]), 4, 6))))
             scores = np.concatenate((scores, np.empty((len(added[0]), 4))))
             scored = np.concatenate((scored, np.zeros(len(added[0]), dtype=bool)))
+            strays = np.concatenate((strays, np.zeros((len(added[0]), 3), dtype=bool)))
         side_squared, longest, suitable, edge_keys, edge_codes = measured
         candidates = np.flatnonzero(suitable & active[cell_faces])
         if not len(candidates):
@@ -8230,20 +8363,13 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
             candidate_faces = cell_faces[candidates]
         fresh = candidates[~scored[candidates]]
         if len(fresh):
-            # Request each candidate's sorted cell, then its three edges.
-            # Midpoints add the sorted nodes' UVs in order and divide once, as
-            # NumPy's mean does. Scored cells request only known samples, so
-            # the unknown ones keep their order of first request.
-            nodes, pairs = np.sort(cells[fresh], axis=1), edge_keys[fresh]
-            codes = np.column_stack((((nodes[:, 0] + 1) * base + nodes[:, 1]) * base + nodes[:, 2],
-                                     edge_codes[fresh]))
-            midpoints = np.concatenate(
-                (((uv[nodes[:, 0]] + uv[nodes[:, 1]]) + uv[nodes[:, 2]])[:, None] / 3,
-                 (uv[pairs[..., 0]] + uv[pairs[..., 1]]) / 2), axis=1)
-            samples[fresh] = probe(codes.ravel(), midpoints.reshape(-1, 2),
-                                   np.repeat(cell_faces[fresh], 4)).reshape(len(fresh), 4, 6)
-            scores[fresh] = _preview_shading_dots(xyz[cells[fresh]], exact[cells[fresh]], samples[fresh])
+            samples[fresh], scores[fresh], strays[fresh] = rate(cells[fresh], edge_keys[fresh], edge_codes[fresh],
+                                                                cell_faces[fresh])
             scored[fresh] = True
+        for _ in range(MAX_PREVIEW_SHADING_TURNS):
+            straying = candidates[strays[candidates].any(axis=1)]
+            if not len(straying) or not turn(straying):
+                break
         dots = scores[candidates]
         worst = dots.min(axis=1)
         failing = np.flatnonzero(worst < PREVIEW_SHADING_NORMAL_DOT)
@@ -8252,32 +8378,15 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         active[candidate_faces[failing]] = True
         if not len(failing):
             break
-        for index in np.flatnonzero(active).tolist():
-            if index not in boundaries:
-                boundaries.add(index)
-                chunk, offset = chunks[index], offsets[index]
-                trims = _preview_boundary_edges(chunk.edges, chunk.poly, chunk.location)
-                boundary_codes = np.concatenate((boundary_codes, np.fromiter(
-                    ((first + offset) * base + second + offset for first, second in trims),
-                    dtype=np.int64, count=len(trims))))
-        boundary_codes.sort()
+        read_boundaries(np.flatnonzero(active).tolist())
         # Each face's failing cells by their worst score, faces in order.
         failing = failing[np.lexsort((worst[failing], candidate_faces[failing]))]
         failing_cells = candidates[failing]
         sampled = samples[failing_cells]
         # An edge must be shared by two cells with sound UV winding. A native
         # trim, a seam or an edge bordering a collapsed cell retains its chord.
-        # Every cell sharing a failing cell's edge also shares its nodes; list
-        # those cells by edge in ascending order.
         failing_codes = edge_codes[failing_cells]
-        touched = np.zeros(len(xyz), dtype=bool)
-        touched[cells[failing_cells]] = True
-        nearby = np.flatnonzero(touched[cells].any(axis=1))
-        order = np.argsort(edge_codes[nearby].ravel(), kind="stable")
-        owner_codes, owner_cells = edge_codes[nearby].ravel()[order], nearby[order // 3]
-        start = np.searchsorted(owner_codes, failing_codes)
-        shared = np.searchsorted(owner_codes, failing_codes, side="right") - start == 2
-        adjacent = owner_cells[np.stack((start, np.where(shared, start + 1, start)), axis=-1)]
+        shared, adjacent = neighbors(failing_cells)
         usable = shared & suitable[adjacent].all(axis=-1) & np.isfinite(sampled[:, 1:]).all(axis=-1)
         # Bound the change in positions and keep the new vertex away from
         # either endpoint even when the UV parameter is stretched. Stacked
@@ -8296,13 +8405,15 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         selected, owners, projected_parameters = _preview_shading_select(
             edge_keys[failing_cells], failing_codes, adjacent, eligible, near, dots[failing],
             side_squared[failing_cells], sampled, nodes_left, project)
+        straying = set(edge_codes[strays].tolist())
         # A face that selects no edge is done.
         active[:] = False
         if not selected:
             break
         active[cell_faces[[owners[key][0] for key in selected]]] = True
         refined, unchanged = _preview_shading_split(xyz, exact, uv, cells, selected, owners, signs[cell_faces],
-                                                    cell_faces, projected_parameters, project)
+                                                    cell_faces, projected_parameters, project,
+                                                    {key for key in selected if key[0] * base + key[1] in straying})
         active[list(unchanged)] = False
         if refined is None:
             break
@@ -8314,8 +8425,8 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
         if not nodes_left or len(sample_codes) == samples_left:
             break
         measured = [values[kept] for values in measured]
-        samples, scores, scored = samples[kept], scores[kept], scored[kept]
-    if len(xyz) == offsets[-1]:
+        samples, scores, scored, strays = samples[kept], scores[kept], scored[kept], strays[kept]
+    if len(xyz) == offsets[-1] and not turned:
         return chunks, len(sample_codes), len(projections)
     if count == 1:
         chunk = chunks[0]
@@ -8329,7 +8440,7 @@ def _refine_preview_shading_faces(chunks, tolerance, samples_left, nodes_left, p
     local = np.empty(len(xyz), dtype=np.int64)
     local[node_order] = np.arange(len(xyz)) - np.repeat(node_bounds[:-1], np.diff(node_bounds))
     result = list(chunks)
-    for index in np.flatnonzero(np.diff(node_bounds) > sizes).tolist():
+    for index in sorted(turned.union(np.flatnonzero(np.diff(node_bounds) > sizes).tolist())):
         chunk = chunks[index]
         nodes = node_order[node_bounds[index]:node_bounds[index + 1]]
         result[index] = _PreviewFace(chunk.face, chunk.edges, chunk.poly, chunk.location, xyz[nodes], exact[nodes],
