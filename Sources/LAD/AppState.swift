@@ -4738,7 +4738,8 @@ final class AppState {
             do { file = try await Self.readWholeProject(at: url) }
             catch {
                 guard projectSessionID == session else { return }
-                guard let copy else { throw error }
+                let failure = ProjectSaveFailure.describing(error, reading: url)
+                guard let copy else { throw failure }
                 // The copy holds everything here, so the window goes on in it.
                 projectID = identity
                 projectName = ProjectAutosaveStore.projectName(ofFileAt: copy.url)
@@ -4751,7 +4752,7 @@ final class AppState {
                 savedProject = Self.withoutPreviews(projectSnapshot())
                 saveConflict = nil; saveStatus = nil; hasUnsavedChanges = false
                 if autosaveSequence != sequence { autosave() }
-                self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(error.localizedDescription)"
+                self.error = "The newer version could not be opened. This window shows your version, saved as “\(copy.url.deletingPathExtension().lastPathComponent)”.\n\n\(failure.localizedDescription)"
                 return
             }
             let givenName = autosaveStore.givenName(of: file, at: url)

@@ -71,6 +71,18 @@ actor ProjectAutosaveStore {
 
     func write(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL? = nil,
                preferExactName: Bool = false, resolving conflict: ProjectSaveConflict? = nil) throws -> URL {
+        do {
+            return try writeFile(project: project, projectID: projectID, title: title, sequence: sequence, preferredURL: preferredURL,
+                                 preferExactName: preferExactName, resolving: conflict)
+        } catch {
+            // A new file never takes the place of another, whatever its name.
+            throw ProjectSaveFailure.describing(error, writing: preferredURL ?? saved[projectID]?.url
+                ?? managedDirectory.appendingPathComponent(projectID.uuidString).appendingPathExtension("lad"))
+        }
+    }
+
+    private func writeFile(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL?,
+                           preferExactName: Bool, resolving conflict: ProjectSaveConflict?) throws -> URL {
         if let previous = saved[projectID], sequence <= previous.sequence {
             guard FileManager.default.fileExists(atPath: previous.url.path) else { throw ProjectFileMissing() }
             return previous.url
@@ -462,7 +474,8 @@ actor ProjectAutosaveStore {
     nonisolated func keepConflictVersion(_ version: ProjectConflictVersion, of url: URL) async throws -> URL {
         let project = try await Task.detached(priority: .userInitiated) {
             defer { ProjectStore.releaseCache(for: version.url) }
-            return try Self.readProject(from: version.url)
+            do { return try Self.readProject(from: version.url) }
+            catch { throw ProjectSaveFailure.describing(error, reading: version.url) }
         }.value
         let copy = try await saveCopy(project, identity: UUID(), beside: url)
         // One that stays is offered again another time.
@@ -478,6 +491,11 @@ actor ProjectAutosaveStore {
     /// an open project. Replacement here is authorized by the save panel.
     @discardableResult
     func writeCopy(_ project: LADProject, to url: URL, preserving sourceURL: URL? = nil, projectID sourceID: UUID? = nil) throws -> ProjectFileOrigin {
+        do { return try writeCopyFile(project, to: url, preserving: sourceURL, projectID: sourceID) }
+        catch { throw ProjectSaveFailure.describing(error, writing: url) }
+    }
+
+    private func writeCopyFile(_ project: LADProject, to url: URL, preserving sourceURL: URL?, projectID sourceID: UUID?) throws -> ProjectFileOrigin {
         func protectSource(at destination: URL) throws {
             let matchesPath = sourceURL.map {
                 ProjectFileOrigin.canonicalURL($0).path == ProjectFileOrigin.canonicalURL(destination).path

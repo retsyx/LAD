@@ -190,6 +190,28 @@ final class WorkspaceHeaderTests: XCTestCase {
         for scale in [1.0, 2] { XCTAssertGreaterThan(try fixture.statusPixels(scale: scale).underline, 100, "The conflict still waits at \(scale)x") }
     }
 
+    /// The status is one line, which is cut off where it has no room.
+    @MainActor
+    func testTheReasonForAFailedSaveFitsTheNarrowestWindow() async throws {
+        TestScreen.hold()
+        guard getuid() != 0 else { throw XCTSkip("Filesystem permission failures need an unprivileged test process.") }
+        let fixture = try Fixture(name: "Header reason check")
+        defer { fixture.close() }
+        let state = fixture.state
+        state.saveRetryDelays = .seconds(3_600)...(.seconds(3_600))
+        fixture.window.setContentSize(NSSize(width: 1080, height: 700))
+        guard await fixture.becomes({ !state.hasUnsavedChanges && !state.isWorking }) else { return XCTFail("The design was not saved.") }
+        try fixture.setWritable(false)
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        state.showGrid = false
+        guard await fixture.becomes({ state.retriesSave }) else { return XCTFail("The save did not fail.") }
+        let message = "Not saved: You don’t have permission to change the design’s file."
+        XCTAssertEqual(state.saveStatus, message)
+        let width = (message as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10)]).width
+        _ = await fixture.becomes({ try fixture.statusPixels().width > width - 3 })
+        for scale in [1.0, 2] { XCTAssertEqual(try fixture.statusPixels(scale: scale).width, width, accuracy: 3, "The whole message shows at \(scale)x") }
+    }
+
     @MainActor
     private final class Fixture {
         let directory: URL
@@ -238,6 +260,7 @@ final class WorkspaceHeaderTests: XCTestCase {
             window.contentView = nil
             window.close()
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
+            try? setWritable(true)
             try? FileManager.default.removeItem(at: directory)
         }
 
@@ -323,12 +346,12 @@ final class WorkspaceHeaderTests: XCTestCase {
             return image
         }
 
-        /// The accent-colored pixels below the design's name, and the longest
-        /// unbroken row of them in points.
-        func statusPixels(scale: CGFloat = 1) throws -> (accent: Int, underline: CGFloat) {
+        /// The accent-colored pixels below the design's name, the longest
+        /// unbroken row of them in points, and how far apart they are.
+        func statusPixels(scale: CGFloat = 1) throws -> (accent: Int, underline: CGFloat, width: CGFloat) {
             let image = try headerImage(scale: scale), accent = try XCTUnwrap(NSColor(Palette.accent).usingColorSpace(.sRGB))
             let center = image.pixelsWide / 2, reach = Int(200 * scale)
-            var count = 0, longest = 0
+            var count = 0, longest = 0, first = Int.max, last = 0
             for y in Int((WindowHeaderChrome.height / 2 + 11) * scale)..<image.pixelsHigh {
                 var run = 0
                 for x in (center - reach)..<(center + reach) {
@@ -336,11 +359,11 @@ final class WorkspaceHeaderTests: XCTestCase {
                     // Half covered, as an underline between two rows of pixels is.
                     let isAccent = color.map { $0.redComponent > 0.45 && $0.redComponent - $0.blueComponent > 0.5 * (accent.redComponent - accent.blueComponent) } ?? false
                     run = isAccent ? run + 1 : 0
-                    if isAccent { count += 1 }
+                    if isAccent { count += 1; first = min(first, x); last = max(last, x) }
                     longest = max(longest, run)
                 }
             }
-            return (count, CGFloat(longest) / scale)
+            return (count, CGFloat(longest) / scale, CGFloat(max(0, last - first + 1)) / scale)
         }
 
         private static func descendants(_ view: NSView) -> [NSView] {

@@ -600,7 +600,7 @@ final class ProjectAutosaveStoreTests: XCTestCase {
                 _ = try await store.write(project: project, projectID: id, title: "Bracket", sequence: sequence, preferredURL: first)
                 XCTFail("The folder can't change")
             } catch let failure as ProjectRenameFailure {
-                XCTAssertEqual((failure.reason as NSError).code, Int(EACCES))
+                XCTAssertEqual(((failure.reason as? ProjectSaveFailure)?.cause as? NSError)?.code, Int(EACCES))
             }
             XCTAssertEqual(try ProjectStore.read(from: first, caching: false).draftPrompt, project.draftPrompt)
         }

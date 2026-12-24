@@ -6,6 +6,7 @@ import XCTest
 enum TestVolume {
     static let exFAT = "ExFAT"
     static let fat32 = "MS-DOS FAT32"
+    static let hfs = "HFS+"
 
     static func mount(_ format: String, in test: XCTestCase) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-volume-\(UUID())", isDirectory: true)
@@ -27,13 +28,23 @@ enum TestVolume {
     }
 
     /// Connects it again, at the same place or for a moment at another.
-    static func reconnect(_ root: URL, at place: URL? = nil) throws {
-        guard try attach(root, at: place ?? root) else { throw CocoaError(.fileReadUnknown) }
+    static func reconnect(_ root: URL, at place: URL? = nil, readOnly: Bool = false) throws {
+        guard try attach(root, at: place ?? root, readOnly: readOnly) else { throw CocoaError(.fileReadUnknown) }
     }
 
-    private static func attach(_ root: URL, at place: URL? = nil) throws -> Bool {
+    /// Takes all the space there is, until the file returned is removed.
+    static func fill(_ root: URL) throws -> URL {
+        let filler = root.appendingPathComponent("filler")
+        FileManager.default.createFile(atPath: filler.path, contents: nil)
+        let file = try FileHandle(forWritingTo: filler)
+        for size in [1_048_576, 4_096, 512] { while (try? file.write(contentsOf: Data(count: size))) != nil {} }
+        try? file.close()
+        return filler
+    }
+
+    private static func attach(_ root: URL, at place: URL? = nil, readOnly: Bool = false) throws -> Bool {
         let image = root.deletingLastPathComponent().appendingPathComponent("volume.dmg")
-        return try hdiutil(["attach", image.path, "-nobrowse", "-noautoopen", "-mountpoint", (place ?? root).path])
+        return try hdiutil(["attach", image.path, "-nobrowse", "-noautoopen", "-mountpoint", (place ?? root).path] + (readOnly ? ["-readonly"] : []))
     }
 
     private static func hdiutil(_ arguments: [String]) throws -> Bool {
