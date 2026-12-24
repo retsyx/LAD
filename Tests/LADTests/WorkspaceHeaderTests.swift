@@ -190,6 +190,35 @@ final class WorkspaceHeaderTests: XCTestCase {
         for scale in [1.0, 2] { XCTAssertGreaterThan(try fixture.statusPixels(scale: scale).underline, 100, "The conflict still waits at \(scale)x") }
     }
 
+    @MainActor
+    func testTheHeaderSaysNothingOfWhatOnlyLADWouldSave() async throws {
+        TestScreen.hold()
+        guard getuid() != 0 else { throw XCTSkip("Filesystem permission failures need an unprivileged test process.") }
+        let fixture = try Fixture(name: "Header reading check")
+        defer { fixture.close() }
+        let state = fixture.state
+        state.saveRetryDelays = .seconds(3_600)...(.seconds(3_600))
+        guard await fixture.becomes({ !state.hasUnsavedChanges && !state.isWorking }) else { return XCTFail("The design was not saved.") }
+        // LAD gives a design the agent settings it lacks when it opens.
+        let url = try XCTUnwrap(state.projectURL)
+        var older = try ProjectStore.read(from: url, caching: false)
+        older.codexSettings = nil
+        // The window would bring in what changes in its own file.
+        state.newProject()
+        try ProjectStore.write(older, to: url)
+        try fixture.setWritable(false, at: url)
+        let saves = state.startedSaves
+        state.loadProject(try ProjectAutosaveStore.readProject(from: url), from: url)
+        XCTAssertGreaterThan(state.startedSaves, saves)
+        guard await fixture.becomes({ !state.hasUnsavedChanges || state.retriesSave }) else { return XCTFail("The save did not end.") }
+        try? await Task.sleep(for: .milliseconds(300))
+        for scale in [1.0, 2] { XCTAssertEqual(try fixture.statusPixels(scale: scale).accent, 0, "Nothing changed at \(scale)x") }
+
+        state.showGrid.toggle()
+        guard await fixture.becomes({ try fixture.statusPixels().underline > 100 }) else { return XCTFail("The change is not reported.") }
+        XCTAssertEqual(state.saveStatus, "Not saved: You don’t have permission to change the design’s file.")
+    }
+
     /// The status is one line, which is cut off where it has no room.
     @MainActor
     func testTheReasonForAFailedSaveFitsTheNarrowestWindow() async throws {
@@ -318,9 +347,9 @@ final class WorkspaceHeaderTests: XCTestCase {
         }
 
         /// Keeps the design's file from being replaced, or allows it again.
-        func setWritable(_ writable: Bool) throws {
+        func setWritable(_ writable: Bool, at url: URL? = nil) throws {
             try FileManager.default.setAttributes([.posixPermissions: writable ? 0o755 : 0o555],
-                                                  ofItemAtPath: try XCTUnwrap(state.projectURL).path)
+                                                  ofItemAtPath: try XCTUnwrap(url ?? state.projectURL).path)
         }
 
         /// Whether a condition holds within a while.

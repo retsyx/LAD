@@ -932,7 +932,7 @@ final class AppState {
                 if !loadStoredRevision(), let model = current { buildExisting(model) }
                 else if current == nil { isWorking = false; activity = "Ready"; operation = nil }
                 if let warning { error = warning }
-                if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosave() }
+                if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosaveDerived() }
             } catch {
                 guard operationID == token else { return }
                 continueWithNewProject(activity: "Design could not be restored", error: error is ProjectUnavailable
@@ -1046,6 +1046,7 @@ final class AppState {
         } catch {
             if projectSessionID == sessionID, autosaveSequence == sequence {
                 recordSaveFailure(error)
+                if !hasUnsavedChanges { return }
             }
             throw error
         }
@@ -2416,7 +2417,7 @@ final class AppState {
               revisions[index].jointPositions != positions else { return }
         if restoring { updateSavedRevision(revisionID, \.jointPositions, from: revisions[index].jointPositions, to: positions) }
         revisions[index].jointPositions = positions
-        if !restoring || !holdsDerivedSaves { scheduleDebouncedAutosave() }
+        if restoring { autosaveDerived() } else { scheduleDebouncedAutosave() }
     }
 
     /// A value LAD worked out again for a version isn't a change to it.
@@ -4167,7 +4168,7 @@ final class AppState {
         projectReady = true
         noteRecentProject(at: source)
         if !loadStoredRevision(), let current { buildExisting(current) }
-        if givenProjectName == nil || project.projectID == nil || project.codexSettings != codexSettings { autosave() }
+        if givenProjectName == nil || project.projectID == nil || project.codexSettings != codexSettings { autosaveDerived() }
         else { rememberAutosavedProject(source) }
     }
 
@@ -4520,14 +4521,15 @@ final class AppState {
     }
 
     /// Saves what this Mac worked out from the design's saved contents,
-    /// rather than a change the user or an agent made.
+    /// rather than a change the user or an agent made. LAD works it out again
+    /// when it could not be saved, so the user hears of neither.
     private func autosaveDerived() {
-        if !holdsDerivedSaves { autosave() }
+        if !holdsDerivedSaves { autosave(quietly: true) }
     }
 
-    /// `retrying` tells LAD's own further attempts at a failed save, which
-    /// the user need not notice, from every other save.
-    private func autosave(retrying: Bool = false) {
+    /// `retrying` tells LAD's own further attempts at a failed save from every
+    /// other save. The user need not notice these, nor the ones made `quietly`.
+    private func autosave(retrying: Bool = false, quietly: Bool = false) {
         guard canSaveProject, !isLoadingNewerFile else { return }
         saveRetryTask?.cancel(); saveRetryTask = nil
         saveRetryDelay = saveRetryDelays.lowerBound
@@ -4545,7 +4547,7 @@ final class AppState {
         // meanwhile, a single follow-up then writes the latest snapshot.
         if autosaveWrite?.session == projectSessionID {
             autosaveWrite?.followUp = true
-            if !retrying { saveStatus = "Saving…" }
+            if !retrying, !quietly { saveStatus = "Saving…" }
             return
         }
         let snapshot = projectSnapshot(), sequence = autosaveSequence, sessionID = projectSessionID
@@ -4553,7 +4555,7 @@ final class AppState {
         let preferExactName = pendingProjectRename
         autosaveWrite = AutosaveWrite(session: sessionID)
         startedSaves += 1
-        if !retrying { saveStatus = "Saving…" }
+        if !retrying, !quietly { saveStatus = "Saving…" }
         Task {
             do {
                 let url = try await autosaveStore.write(project: snapshot, projectID: documentID, title: name,
@@ -4585,10 +4587,17 @@ final class AppState {
     private func finishAutosaveWrite(session: UUID) {
         guard let write = autosaveWrite, write.session == session else { return }
         autosaveWrite = nil
-        if write.followUp, projectSessionID == session { autosave(retrying: isRetryingSave) }
+        // Whoever asked for it has set the status.
+        if write.followUp, projectSessionID == session { autosave(retrying: isRetryingSave, quietly: true) }
     }
 
     private func recordSaveFailure(_ failure: Error) {
+        // The file has every change, and lacks only what LAD works out again.
+        // Without its file, though, only this window has the design.
+        if saveConflict == nil, !(failure is ProjectSaveConflict), !(failure is ProjectFileMissing), !hasChangesSinceSaved() {
+            hasUnsavedChanges = false; saveStatus = nil
+            return
+        }
         saveStatus = "Not saved: \(failure.localizedDescription)"
         if let conflict = failure as? ProjectSaveConflict {
             // LAD's own attempt opens no dialog. The header offers the choice.
