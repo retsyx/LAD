@@ -64,6 +64,11 @@ PREVIEW_PLANE_MIN_NODES = 4_000
 # From this many, Watson may not finish if they cross, and Delabella on any.
 PREVIEW_RISKY_PLANE_MIN_NODES = 1_000
 PREVIEW_SHADING_NORMAL_DOT = math.cos(math.radians(1.0))
+# A closed surface that meets itself at more than this angle has a crease
+# there (_preview_creased). The preview's shading is only this accurate, and
+# OpenCascade's sweeps and fillings are only tangent within 0.01 radians.
+PREVIEW_SMOOTH_SEAM_ANGLE = math.radians(1.0)
+PREVIEW_SMOOTH_SEAM_TYPES = frozenset(("CYLINDER", "CONE", "SPHERE", "TORUS"))
 # Shading refines faces with more cells one at a time, and the rest together.
 PREVIEW_SHADING_BATCH_CELLS = 2_048
 # Dense basis rows (_PreviewSplineSampler.dense_samples) span at most this
@@ -2397,6 +2402,37 @@ def _preview_edge_polyline(edge, tolerance):
     if edge.IsClosed() and len(polyline) > 1 and polyline[-1] != polyline[0]:
         polyline.append(polyline[0].copy())
     return polyline
+
+
+def _preview_creased(face, edge):
+    """Whether a closed face bends sharply at `edge`, where its surface's two
+    sides meet.
+
+    A surface drawn from one closed spline, such as an airfoil, meets itself at
+    whatever angle the spline's ends do. Compare its normals just inside both
+    sides, several times in each span of the edge: a loft can be sharp at one
+    section only, and a spline's own ends can have no direction.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt, gp_Vec
+    first, last = BRep_Tool.Range_s(edge)
+    sides = [BRep_Tool.CurveOnSurface_s(side, face, first, last) for side in (edge, TopoDS.Edge_s(edge.Reversed()))]
+    surface, curve = BRepAdaptor_Surface(face, False), BRepAdaptor_Curve(edge)
+    point, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+    breaks = _span_breaks(curve.NbIntervals, curve.Intervals)
+    count = max(4, math.ceil(16 / (len(breaks) - 1)))
+    for start, end in zip(breaks, breaks[1:]):
+        for step in range(count):
+            parameter, normals = start + (end - start) * (step + 0.5) / count, []
+            ends = [side.Value(parameter).Coord() for side in sides]
+            for (u, v), (other_u, other_v) in (ends, ends[::-1]):
+                surface.D1(u + 1e-7 * (other_u - u), v + 1e-7 * (other_v - v), point, along_u, along_v)
+                normals.append(along_u.Crossed(along_v))
+            if min(map(gp_Vec.Magnitude, normals)) > 1e-300 and normals[0].Angle(normals[1]) > PREVIEW_SMOOTH_SEAM_ANGLE:
+                return True
+    return False
 
 
 def _preview_seam_vertices(solid, vertices, edges, seams):
@@ -7783,9 +7819,9 @@ class _PreviewInstance:
     `_preview_instance_classes` class share, filled by the first one.
 
     Per face in mesh order, its description and the map indices of its
-    edges; per edge map index, whether it is closed on the face first listing
-    it, whether it is closed, whether it is degenerate and its description;
-    and the hidden seam vertices. None where not read.
+    edges; per edge map index, whether it is a smooth seam of the face first
+    listing it, whether it is closed, whether it is degenerate and its
+    description; and the hidden seam vertices. None where not read.
     """
     __slots__ = ("faces", "face_edges", "seams", "closed", "degenerated", "edges", "hidden")
 
@@ -7927,6 +7963,7 @@ def make_preview(shape, preview_stats=None):
             # face, such as a sphere's meridian. It bounds no other face and
             # the surface is smooth across it, so it is neither drawn nor
             # picked; its arbitrary placement would otherwise read as a crease.
+            # Where the sides meet at an angle, the edge is a crease.
             polygons = chunk.polygons
             indices = instance.face_edges[local_index]
             if indices is None:
@@ -7937,7 +7974,8 @@ def make_preview(shape, preview_stats=None):
                 if seam is None:
                     seam = instance.seams[index]
                     if seam is None:
-                        seam = instance.seams[index] = closed(edge, face)
+                        seam = instance.seams[index] = closed(edge, face) and (
+                            item["type"] in PREVIEW_SMOOTH_SEAM_TYPES or not _preview_creased(face, edge))
                     seams[index] = seam
                     listed[index] = edge
                     if seam:
