@@ -111,6 +111,11 @@ struct ProjectLibrary: Sendable {
         return library
     }
 
+    /// Whether nobody has put anything in it.
+    var holdsOnlyDefaultFolders: Bool {
+        items.allSatisfy { $0.isFolder && $0.parentID == nil && Self.defaultFolders.contains($0.name) }
+    }
+
     /// The items of a design that reading or saving already validated.
     init(validated items: [ProjectLibraryItem]) {
         self.items = items

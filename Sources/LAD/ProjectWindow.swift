@@ -33,9 +33,17 @@ final class ProjectWindowSession: ObservableObject {
     }
 
     fileprivate var canReceiveInitialProject: Bool {
-        state.projectURL == nil && state.projectName == nil && state.revisions.isEmpty && state.messages.isEmpty &&
-            state.prompt.isEmpty && state.pendingAttachments.isEmpty && state.queuedRequests.isEmpty &&
-            !state.isReadingPromptAttachments && !state.hasUnsavedChanges && !state.canSaveProject
+        state.projectURL == nil && state.revisions.isEmpty && state.messages.isEmpty &&
+            !state.hasUnsavedChanges && !state.canSaveProject && !holdsUnsavableEntries
+    }
+
+    /// Whether the user entered something that no save keeps: in a new design
+    /// before its first request, or in a queued request being edited. As such
+    /// a design makes no file for settings alone, they don't count.
+    fileprivate var holdsUnsavableEntries: Bool {
+        state.editingQueuedRequestID != nil || !state.canSaveProject &&
+            (state.projectName != nil || !state.prompt.isEmpty || !state.pendingAttachments.isEmpty ||
+                state.isReadingPromptAttachments || !state.queuedRequests.isEmpty || !state.library.holdsOnlyDefaultFolders)
     }
 }
 
@@ -388,7 +396,8 @@ final class ProjectWindowCoordinator: ObservableObject {
     /// Open a dropped design in its receiving window, asking first if that
     /// stops a request in progress. Keep the old document intact until the
     /// incoming package validates and the outgoing save succeeds. One that
-    /// is being worked on stays, and the dropped design opens in another window.
+    /// holds an unsavable draft or is being worked on stays, and the dropped
+    /// design opens in another window.
     func replaceProject(at url: URL, in id: UUID) {
         guard let project = projectStoppedByOpening(url, in: id) else {
             startReplacing(with: url, in: id)
@@ -462,7 +471,7 @@ final class ProjectWindowCoordinator: ObservableObject {
                 } else {
                     // Its other windows go on with the design.
                     if hasOtherWindow(for: outgoing, excluding: id) { break }
-                    let stays = outgoing.hasRequestInProgress && !(stoppingRequest && saves == 0)
+                    let stays = session.holdsUnsavableEntries || outgoing.hasRequestInProgress && !(stoppingRequest && saves == 0)
                     if saves > 0, !stays, !outgoing.needsFlush { break }
                     if stays || saves == Self.savesBeforeStaying {
                         clearReservations(token: token)

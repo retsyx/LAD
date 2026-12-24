@@ -10,6 +10,139 @@ import XCTest
 final class ProjectWindowReplacementTests: XCTestCase {
     private typealias Entry = (label: String, enter: @MainActor (AppState, URL) throws -> Void, isKept: @MainActor (AppState) -> Bool)
 
+    // MARK: A new design that isn't saved yet
+
+    func testADroppedDesignOpensElsewhereWhenTheWindowHoldsAnUnsentDraft() async throws {
+        for (label, enter, isKept) in Self.drafts {
+            // While the dropped design is read, the user can still enter something.
+            for whileReading in [false, true] {
+                let fixture = try Fixture(self), label = "\(label), \(whileReading ? "while reading" : "before")"
+                let dropped = try fixture.design("Lid"), state = fixture.state()
+                state.start(restoringRecent: false)
+                let window = fixture.open(state)
+                if whileReading { fixture.holdReading() } else { try enter(state, fixture.root) }
+                fixture.coordinator.replaceProject(at: dropped, in: window.id)
+                if whileReading { try enter(state, fixture.root); fixture.resumeReading() }
+                try await fixture.waitUntil("the design opens: \(label)") { !fixture.requests.isEmpty || window.session.state !== state }
+
+                XCTAssertTrue(window.session.state === state, label)
+                XCTAssertEqual(fixture.requests.map(\.fileURL), [dropped], label)
+                try await fixture.waitUntil("the draft is whole: \(label)") { !state.isReadingPromptAttachments }
+                XCTAssertTrue(isKept(state), label)
+                XCTAssertNil(state.error, label)
+                XCTAssertTrue(state.canRenameProject, label)
+                XCTAssertNil(state.projectURL, "A draft alone makes no file: \(label)")
+
+                // The other window reads the design as any other.
+                guard let request = fixture.requests.first else { continue }
+                let other = ProjectWindowSession(state: fixture.state())
+                XCTAssertTrue(fixture.coordinator.register(other, id: request.id, sourceURL: request.fileURL), label)
+                other.state.start(restoringRecent: false, opening: request.fileURL)
+                try await fixture.waitUntil("the design is open: \(label)") { other.state.projectURL != nil }
+                XCTAssertEqual(other.state.messages.map(\.content), ["Make a Lid"], label)
+
+                XCTAssertNotNil(state.saveTargetRefusal(dropped), label)
+
+                // Without the draft, the window takes the design too.
+                state.prompt = ""; state.pendingAttachments = []
+                guard state.projectName == nil, state.library.holdsOnlyDefaultFolders else { continue }
+                fixture.coordinator.replaceProject(at: dropped, in: window.id)
+                try await fixture.waitUntil("both windows show the design: \(label)") { window.session.state === other.state }
+            }
+        }
+    }
+
+    func testAnUntouchedNewDesignIsReplacedInItsWindow() async throws {
+        let untouched: [(String, @MainActor (AppState) -> Void)] = [
+            ("nothing", { _ in }),
+            // As in LAD's first window, which gives way to a design from Finder.
+            ("view", { $0.showGrid = false; $0.projectionMode = .isometric; $0.setPartsPaneFraction(0.4) }),
+            ("agent", { $0.selectAgentVendor(.claude); $0.selectCodexReasoningEffort("high") }),
+            ("emptied", { $0.prompt = "Make a shelf"; $0.prompt = "" })
+        ]
+        for (label, touch) in untouched {
+            for first in [false, true] {
+                let fixture = try Fixture(self), dropped = try fixture.design("Lid"), state = fixture.state()
+                state.start(restoringRecent: false)
+                let window = fixture.open(state, isImplicitWindow: first)
+                touch(state)
+                if first { fixture.coordinator.openExternalProjects(at: [dropped]) }
+                else { fixture.coordinator.replaceProject(at: dropped, in: window.id) }
+                try await fixture.waitUntil("the design shows: \(label)") { window.session.state !== state }
+                XCTAssertEqual(window.session.state.messages.map(\.content), ["Make a Lid"], label)
+                XCTAssertTrue(fixture.requests.isEmpty, label)
+            }
+        }
+    }
+
+    func testADesignFromFinderOpensElsewhereWhenTheFirstWindowGetsADraftMeanwhile() async throws {
+        let fixture = try Fixture(self), state = fixture.state()
+        let lid = try fixture.design("Lid"), shelf = try fixture.design("Shelf")
+        state.start(restoringRecent: false)
+        let window = fixture.open(state, isImplicitWindow: true)
+        fixture.holdReading()
+        fixture.coordinator.openExternalProjects(at: [lid, shelf])
+        XCTAssertEqual(fixture.requests.map(\.fileURL), [shelf], "The first design is to open in the first window")
+        state.prompt = "Make a box"
+        fixture.resumeReading()
+        try await fixture.waitUntil("the design opens") { fixture.requests.count == 2 || window.session.state !== state }
+        XCTAssertTrue(window.session.state === state)
+        XCTAssertEqual(fixture.requests.map(\.fileURL), [shelf, lid])
+        XCTAssertEqual(state.prompt, "Make a box")
+    }
+
+    func testADesignOpenInAnotherWindowComesForwardWhenTheReceivingWindowHoldsADraft() async throws {
+        let fixture = try Fixture(self), dropped = try fixture.design("Lid"), draft = fixture.state()
+        let open = fixture.open(try fixture.loaded(dropped))
+        draft.start(restoringRecent: false)
+        draft.prompt = "Make a box"
+        let window = fixture.open(draft)
+        fixture.coordinator.markActive(window.id)
+        fixture.coordinator.replaceProject(at: dropped, in: window.id)
+        try await fixture.settle()
+        XCTAssertTrue(window.session.state === draft)
+        XCTAssertTrue(fixture.requests.isEmpty)
+        XCTAssertTrue(open.session.state.messages.map(\.content) == ["Make a Lid"])
+    }
+
+    func testADesignStillBeingOpenedGivesWayToTheDroppedOne() async throws {
+        let fixture = try Fixture(self), state = fixture.state()
+        let source = try fixture.design("Bracket"), dropped = try fixture.design("Lid")
+        let window = fixture.open(state, sourceURL: source)
+        state.start(restoringRecent: false, opening: source)
+        XCTAssertFalse(state.canRenameProject)
+        fixture.coordinator.replaceProject(at: dropped, in: window.id)
+        try await fixture.waitUntil("the design shows") { window.session.state !== state }
+        try await fixture.settle()
+        XCTAssertEqual(window.session.state.messages.map(\.content), ["Make a Lid"])
+        XCTAssertEqual(window.session.sourceURL, dropped)
+        XCTAssertTrue(fixture.requests.isEmpty)
+    }
+
+    func testAQueuedRequestBeingEditedStaysInItsWindow() async throws {
+        let fixture = try Fixture(self, agentDelay: 60)
+        let source = try fixture.design("Bracket"), dropped = try fixture.design("Lid"), state = try fixture.loaded(source)
+        state.selectAgentVendor(.codex)
+        try await fixture.waitUntil("the design is open") { !state.hasUnsavedChanges }
+        for request in ["Make it wider", "Make it longer"] { state.prompt = request; state.submit() }
+        state.cancel()
+        state.beginEditingQueuedRequest(id: try XCTUnwrap(state.queuedRequests.first?.id))
+        XCTAssertEqual(state.prompt, "Make it longer")
+        state.prompt = "Make it 20 mm longer"
+        let window = fixture.open(state)
+        fixture.coordinator.replaceProject(at: dropped, in: window.id)
+        try await fixture.waitUntil("the design opens elsewhere") { !fixture.requests.isEmpty || window.session.state !== state }
+        XCTAssertTrue(window.session.state === state)
+        XCTAssertEqual(state.prompt, "Make it 20 mm longer")
+        XCTAssertTrue(state.commitEditingQueuedRequest())
+        XCTAssertEqual(state.queuedRequests.map(\.content), ["Make it 20 mm longer"])
+
+        fixture.coordinator.replaceProject(at: dropped, in: window.id)
+        try await fixture.settle()
+        XCTAssertTrue(window.session.state === state, "The dropped design is about to show in its own window")
+        XCTAssertEqual(fixture.requests.count, 1)
+    }
+
     // MARK: Changes made during the save
 
     func testWhatIsEnteredDuringTheSaveIsSavedBeforeTheDesignLeavesItsWindow() async throws {
@@ -472,9 +605,9 @@ final class ProjectWindowReplacementTests: XCTestCase {
             return state
         }
 
-        func open(_ state: AppState) -> (session: ProjectWindowSession, id: UUID) {
+        func open(_ state: AppState, sourceURL: URL? = nil, isImplicitWindow: Bool = false) -> (session: ProjectWindowSession, id: UUID) {
             let session = ProjectWindowSession(state: state), id = UUID()
-            coordinator.register(session, id: id, sourceURL: state.projectURL)
+            coordinator.register(session, id: id, sourceURL: sourceURL ?? state.projectURL, isImplicitWindow: isImplicitWindow)
             return (session, id)
         }
 
