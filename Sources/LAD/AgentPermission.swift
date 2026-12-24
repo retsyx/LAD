@@ -301,6 +301,8 @@ private final class AgentPermissionAlertSession: NSObject {
     }
 
     private func showPanel() {
+        // An alert puts its request, text and buttons in place only when it runs itself.
+        alert.layout()
         for button in alert.buttons {
             button.target = self
             button.action = #selector(clicked(_:))

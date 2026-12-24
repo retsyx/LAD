@@ -97,28 +97,11 @@ final class AgentPermissionNativeTests: XCTestCase {
         let preferences = TestPreferences()
         let controller = AgentPermissionController(defaults: preferences.defaults)
         let owner = makeWindow(title: "Permission fallback owner test")
-        let occupied = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 120),
-                                styleMask: [.titled], backing: .buffered, defer: false)
-        occupied.title = "Existing test sheet"
-        occupied.isReleasedWhenClosed = false
-        defer {
-            owner.endSheet(occupied)
-            occupied.orderOut(nil)
-            occupied.close()
-            owner.close()
-        }
-        owner.beginSheet(occupied, completionHandler: nil)
-        try await waitUntil { owner.attachedSheet === occupied }
-        let existingWindows = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
+        let occupied = occupy(owner)
+        defer { owner.endSheet(occupied); occupied.close(); owner.close() }
         let probe = NativePermissionProbe(controller: controller, operation: "Use a supplied helper", reason: "Inspect this design", owner: owner)
         defer { probe.task?.cancel() }
-        func permissionPanel() -> NSWindow? {
-            NSApplication.shared.windows.first {
-                !existingWindows.contains(ObjectIdentifier($0)) && $0.title == "Agent Permission" && $0.isVisible
-            }
-        }
-        try await waitUntil { permissionPanel() != nil }
-        let panel = try XCTUnwrap(permissionPanel())
+        let panel = try await fallbackPanel()
         XCTAssertNil(panel.sheetParent)
         XCTAssertTrue(owner.attachedSheet === occupied)
         XCTAssertNil(NSApplication.shared.modalWindow)
@@ -129,6 +112,150 @@ final class AgentPermissionNativeTests: XCTestCase {
         XCTAssertTrue(owner.attachedSheet === occupied, "Dismissing permission must not end another native sheet.")
         XCTAssertEqual(controller.policy, .ask)
         XCTAssertNil(preferences.defaults.string(forKey: AgentPermissionController.preferenceKey))
+    }
+
+    @MainActor
+    func testFallbackPanelSaysTheSameAsTheSheet() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let preferences = TestPreferences()
+        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let free = makeWindow(title: "Permission sheet"), busy = makeWindow(title: "Permission panel")
+        let occupied = occupy(busy)
+        defer { busy.endSheet(occupied); occupied.close(); busy.close(); free.close() }
+        let network = "Allowing also enables network access for the rest of this design task."
+
+        for (operation, reason) in [("Install gmsh", "Check the mesh"), Self.longRequest] {
+            for consequence in [nil, network] {
+                let asked = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, owner: free)
+                try await waitUntil { free.attachedSheet != nil }
+                let sheet = try contents(of: XCTUnwrap(free.attachedSheet))
+                asked.task?.cancel()
+                try await waitUntil { asked.result != nil && free.attachedSheet == nil }
+
+                let fallback = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, owner: busy)
+                let panel = try await fallbackPanel()
+                XCTAssertEqual(try contents(of: panel), sheet)
+                XCTAssertEqual(sheet.request, "Operation\n\(operation)\n\nReason\n\(reason)")
+                XCTAssertEqual(sheet.texts.last, "Applies only to the agent’s temporary task workspace." + (consequence.map { " " + $0 } ?? ""))
+                XCTAssertEqual(sheet.buttons, ["Allow", "Deny", "Remember for all future requests across all designs on this Mac"])
+                XCTAssertEqual(sheet.defaultButton, "Deny")
+                fallback.task?.cancel()
+                try await waitUntil { fallback.result != nil && !panel.isVisible }
+            }
+        }
+    }
+
+    @MainActor
+    func testFallbackPanelDrawsTheWholeRequest() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let preferences = TestPreferences()
+        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let owner = makeWindow(title: "Permission panel drawing")
+        let occupied = occupy(owner)
+        defer { owner.endSheet(occupied); occupied.close(); owner.close() }
+        let probe = NativePermissionProbe(controller: controller, operation: "Install gmsh", reason: "Check the mesh",
+                                          consequence: "Allowing also enables network access for the rest of this design task.", owner: owner)
+        defer { probe.task?.cancel() }
+        let panel = try await fallbackPanel()
+        let content = try XCTUnwrap(panel.contentView)
+        let views = descendants(in: content).filter { !$0.isHiddenOrHasHiddenAncestor }
+        let request = try XCTUnwrap(views.compactMap { $0 as? NSTextView }.first)
+        let warning = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("network access") })
+        request.textColor = .magenta
+        let colored = NSMutableAttributedString(attributedString: warning.attributedStringValue)
+        colored.addAttribute(.foregroundColor, value: NSColor.cyan, range: NSRange(location: 0, length: colored.length))
+        warning.attributedStringValue = colored
+        let warningLines = warning.convert(warning.bounds, to: content).divided(atDistance: warning.bounds.height / 2, from: .minYEdge)
+
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            panel.appearance = NSAppearance(named: appearance)
+            for scale in [1, 2] {
+                let image = try render(content, scale: scale)
+                for line in [request.string.range(of: "Install gmsh"), request.string.range(of: "Check the mesh")] {
+                    let range = NSRange(try XCTUnwrap(line), in: request.string)
+                    let onScreen = request.firstRect(forCharacterRange: range, actualRange: nil)
+                    let place = content.convert(panel.convertFromScreen(onScreen), from: nil)
+                    XCTAssertTrue(content.bounds.contains(place))
+                    XCTAssertGreaterThan(ink(in: place, of: content, image) { $0.redComponent - $0.greenComponent > 0.4 && $0.blueComponent - $0.greenComponent > 0.4 }, 20,
+                                         "The request is not drawn at \(place), \(appearance.rawValue), \(scale)x.")
+                }
+                for place in [warningLines.slice, warningLines.remainder] {
+                    XCTAssertGreaterThan(ink(in: place, of: content, image) { $0.greenComponent - $0.redComponent > 0.4 && $0.blueComponent - $0.redComponent > 0.4 }, 20,
+                                         "The network warning is cut at \(place), \(appearance.rawValue), \(scale)x.")
+                }
+            }
+        }
+    }
+
+    /// As long as an agent may make them.
+    private static let longRequest: (operation: String, reason: String) = {
+        let words = String(repeating: "Install the optional meshing helper into an isolated environment. ", count: 40)
+        return (String(words.prefix(200)), String(words.prefix(2_000)))
+    }()
+
+    private struct Contents: Equatable {
+        var texts: [String]
+        var textSizes: [NSSize]
+        var request: String
+        var requestSize: NSSize
+        /// What VoiceOver reads for the request.
+        var spokenRequest: String
+        var buttons: [String]
+        var defaultButton: String?
+    }
+
+    @MainActor
+    private func contents(of window: NSWindow) throws -> Contents {
+        let views = descendants(in: try XCTUnwrap(window.contentView)).filter { !$0.isHiddenOrHasHiddenAncestor }
+        let texts = views.compactMap { $0 as? NSTextField }
+        let request = try XCTUnwrap(views.compactMap { $0 as? NSTextView }.first, "The window does not show the request.")
+        return Contents(texts: texts.map(\.stringValue), textSizes: texts.map(\.frame.size), request: request.string,
+                        requestSize: request.visibleRect.size,
+                        spokenRequest: "\(request.accessibilityLabel() ?? "") \(request.accessibilityValue() ?? "")",
+                        buttons: views.compactMap { ($0 as? NSButton)?.title }.sorted(), defaultButton: window.defaultButtonCell?.title)
+    }
+
+    /// The view drawn whole at a scale.
+    @MainActor
+    private func render(_ view: NSView, scale: Int) throws -> NSBitmapImageRep {
+        view.layoutSubtreeIfNeeded()
+        let image = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width) * scale, pixelsHigh: Int(view.bounds.height) * scale,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        image.size = view.bounds.size
+        view.cacheDisplay(in: view.bounds, to: image)
+        return image
+    }
+
+    /// How many pixels of a rectangle in the view have a color.
+    @MainActor
+    private func ink(in place: NSRect, of view: NSView, _ image: NSBitmapImageRep, matching matches: (NSColor) -> Bool) -> Int {
+        let scale = CGFloat(image.pixelsWide) / view.bounds.width
+        let top = view.isFlipped ? place.minY : view.bounds.height - place.maxY
+        let columns = Int(place.minX * scale)..<Int(place.maxX * scale), rows = Int(top * scale)..<Int((top + place.height) * scale)
+        return rows.reduce(0) { count, y in
+            count + columns.count { x in image.colorAt(x: x, y: y).map(matches) ?? false }
+        }
+    }
+
+    /// Gives the window another sheet, so that a request needs a panel of its own.
+    @MainActor
+    private func occupy(_ owner: NSWindow) -> NSWindow {
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.title = "Existing test sheet"
+        sheet.isReleasedWhenClosed = false
+        owner.beginSheet(sheet, completionHandler: nil)
+        return sheet
+    }
+
+    @MainActor
+    private func fallbackPanel() async throws -> NSWindow {
+        func shown() -> NSWindow? {
+            NSApplication.shared.windows.first { $0.title == "Agent Permission" && $0.isVisible && $0.sheetParent == nil }
+        }
+        try await waitUntil { shown() != nil }
+        return try XCTUnwrap(shown())
     }
 
     @MainActor
@@ -187,9 +314,9 @@ private final class NativePermissionProbe {
     var result: Result<AgentPermissionDecision, Error>?
     var task: Task<Void, Never>?
 
-    init(controller: AgentPermissionController, operation: String, reason: String, owner: NSWindow) {
+    init(controller: AgentPermissionController, operation: String, reason: String, consequence: String? = nil, owner: NSWindow) {
         task = Task { [weak self] in
-            do { self?.result = .success(try await controller.request(operation: operation, reason: reason, window: owner)) }
+            do { self?.result = .success(try await controller.request(operation: operation, reason: reason, consequence: consequence, window: owner)) }
             catch { self?.result = .failure(error) }
         }
     }
