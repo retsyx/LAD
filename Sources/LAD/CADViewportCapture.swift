@@ -107,9 +107,6 @@ final class CADViewportCapture: @unchecked Sendable {
         func isolate(_ original: SCNNode, _ copy: SCNNode) {
             if original === sourceCamera { copiedCamera = copy }
             if let geometry = original.geometry?.copy() as? SCNGeometry {
-                if let originalGeometry = original.geometry {
-                    CADStrokeGeometry.copyParameters(from: originalGeometry, to: geometry)
-                }
                 geometry.materials = original.geometry?.materials.map { material in
                     guard let copy = material.copy() as? SCNMaterial else { return material }
                     CADViewportSectionRendering.copyParameters(from: material, to: copy)

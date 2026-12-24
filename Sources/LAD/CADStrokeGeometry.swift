@@ -408,41 +408,49 @@ enum CADStrokeGeometry {
                                    elements: [SCNGeometryElement(data: prepared.indices, primitiveType: .triangles,
                                                                  primitiveCount: prepared.indexCount / 3,
                                                                  bytesPerIndex: MemoryLayout<Int32>.size)])
+        // The only element draws with the first. The other waits for a section.
+        geometry.materials = [ink, sectionInk].map { ink in
+            let material = ink.copy() as! SCNMaterial
+            material.diffuse.contents = color
+            return material
+        }
         setSectionPlane(nil, on: geometry)
         setJoinsEnabled(true, on: geometry)
         setViewportHeight(viewportHeight, on: geometry)
-        let material = SCNMaterial()
-        material.lightingModel = .constant
-        material.diffuse.contents = color
-        material.isDoubleSided = true
-        material.readsFromDepthBuffer = true
-        material.writesToDepthBuffer = false
-        geometry.materials = [material]
         return geometry
     }
 
+    /// SceneKit parses a shader each time one is assigned, for about a
+    /// millisecond, but not when a material that has one is copied. Each
+    /// solid's edges keep a copy of both inks and set their own parameters.
+    private static let ink = makeInk(clipped: false), sectionInk = makeInk(clipped: true)
+
+    private static func makeInk(clipped: Bool) -> SCNMaterial {
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.isDoubleSided = true
+        material.readsFromDepthBuffer = true
+        material.writesToDepthBuffer = false
+        material.shaderModifiers = clipped ? [.geometry: modifier, .fragment: sectionClipping] : [.geometry: modifier]
+        return material
+    }
+
     static func setViewportHeight(_ height: CGFloat, on geometry: SCNGeometry) {
-        geometry.setValue(NSNumber(value: Double(height.isFinite ? max(1, height) : 1)), forKey: viewportHeightKey)
+        set(NSNumber(value: Double(height.isFinite ? max(1, height) : 1)), forKey: viewportHeightKey, on: geometry)
     }
 
     static func setJoinsEnabled(_ enabled: Bool, on geometry: SCNGeometry) {
-        geometry.setValue(NSNumber(value: enabled ? 1.0 : 0.0), forKey: joinsEnabledKey)
+        set(NSNumber(value: enabled ? 1.0 : 0.0), forKey: joinsEnabledKey, on: geometry)
     }
 
     static func setSectionPlane(_ plane: CADSectionPlane?, on geometry: SCNGeometry) {
-        if plane != nil, geometry.shaderModifiers?[.fragment] != sectionClipping {
-            geometry.shaderModifiers = [.geometry: modifier, .fragment: sectionClipping]
-        } else if plane == nil, geometry.shaderModifiers?[.fragment] != nil || geometry.shaderModifiers?[.geometry] == nil {
-            geometry.shaderModifiers = [.geometry: modifier]
-        }
+        let clips = geometry.firstMaterial?.shaderModifiers?[.fragment] != nil
+        if clips != (plane != nil) { geometry.materials.reverse() }
         let equation = plane?.equation ?? .zero
-        geometry.setValue(NSValue(scnVector4: SCNVector4(equation.x, equation.y, equation.z, equation.w)), forKey: sectionPlaneKey)
+        set(NSValue(scnVector4: SCNVector4(equation.x, equation.y, equation.z, equation.w)), forKey: sectionPlaneKey, on: geometry)
     }
 
-    static func copyParameters(from source: SCNGeometry, to destination: SCNGeometry) {
-        guard source.shaderModifiers?[.geometry] == modifier else { return }
-        for key in [viewportHeightKey, joinsEnabledKey, sectionPlaneKey] {
-            if let value = source.value(forKey: key) { destination.setValue(value, forKey: key) }
-        }
+    private static func set(_ value: NSValue, forKey key: String, on geometry: SCNGeometry) {
+        for material in geometry.materials { material.setValue(value, forKey: key) }
     }
 }

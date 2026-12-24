@@ -1753,8 +1753,6 @@ final class CADSceneView: NSView {
             node.name = solid < 0 ? "legacy-edges" : "edges:\(solid)"
             node.categoryBitMask = CADViewportCategory.decorations
             node.renderingOrder = 1
-            node.geometry?.firstMaterial?.writesToDepthBuffer = false
-            node.geometry?.firstMaterial?.isDoubleSided = true
             edgeNode.addChildNode(node)
             if solid >= 0 { ownedEdgeSolids.insert(solid) }
         }
@@ -1788,11 +1786,14 @@ final class CADSceneView: NSView {
             // buffer visible after hiding a part, since its lines include it.
             node.isHidden = hidden
             node.categoryBitMask = partial ? CADViewportCategory.partialDecorations : CADViewportCategory.decorations
-            node.geometry?.firstMaterial?.diffuse.contents = mode == .wireframe ? solid.flatMap { assignedColor(for: $0) } ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
+            let ink = mode == .wireframe ? solid.flatMap { assignedColor(for: $0) } ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 : Self.edgeInk
-            node.geometry?.firstMaterial?.readsFromDepthBuffer = mode != .wireframe
-            node.geometry?.firstMaterial?.transparency = translucent ? 0.8 : 1
             if let geometry = node.geometry {
+                for material in geometry.materials {
+                    material.diffuse.contents = ink
+                    material.readsFromDepthBuffer = mode != .wireframe
+                    material.transparency = translucent ? 0.8 : 1
+                }
                 CADStrokeGeometry.setJoinsEnabled(mode == .edges, on: geometry)
             }
         }

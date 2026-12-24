@@ -97,9 +97,8 @@ final class ViewportStrokeTests: XCTestCase {
     @MainActor
     func testCopiedStrokeParametersRespectLogicalViewportAndRenderTargetResolution() throws {
         let original = CADStrokeGeometry.make([[-1, 0, 0, 1, 0, 0]], color: .white, viewportHeight: 192)
-        CADStrokeGeometry.setViewportHeight(192, on: original)
         let copy = try XCTUnwrap(original.copy() as? SCNGeometry)
-        CADStrokeGeometry.copyParameters(from: original, to: copy)
+        copy.materials = try original.materials.map { try XCTUnwrap($0.copy() as? SCNMaterial) }
         XCTAssertEqual(try number(copy, key: CADStrokeGeometry.viewportHeightKey), 192)
         let normal = try strokeWidth(render(copy, orthographic: true, zoomedOut: false))
         let retina = try strokeWidth(render(copy, orthographic: true, zoomedOut: false, size: CGSize(width: 512, height: 384)))
@@ -108,6 +107,67 @@ final class ViewportStrokeTests: XCTestCase {
         CADStrokeGeometry.setViewportHeight(384, on: copy)
         let resized = try strokeWidth(render(copy, orthographic: true, zoomedOut: false, size: CGSize(width: 512, height: 384)))
         XCTAssertEqual(Double(resized), Double(normal), accuracy: 1)
+        XCTAssertEqual(try number(original, key: CADStrokeGeometry.viewportHeightKey), 192)
+    }
+
+    @MainActor
+    func testEachPartsEdgesKeepTheirOwnWidthColorAndCut() throws {
+        let first = CADStrokeGeometry.make([[-1, 0, 0, 1, 0, 0]], color: .white, viewportHeight: 192)
+        let second = CADStrokeGeometry.make([[-1, 0, 0, 1, 0, 0]], color: .white, viewportHeight: 192)
+        let size = CGSize(width: 512, height: 384)
+        func width(_ geometry: SCNGeometry) throws -> Int {
+            try strokeWidth(render(geometry, orthographic: true, zoomedOut: false, size: size))
+        }
+        let ordinary = try width(first)
+        XCTAssertGreaterThan(ordinary, 1)
+        XCTAssertEqual(try width(second), ordinary)
+
+        CADStrokeGeometry.setViewportHeight(96, on: second)
+        XCTAssertEqual(Double(try width(second)), Double(2 * ordinary), accuracy: 1)
+        XCTAssertEqual(try width(first), ordinary)
+        CADStrokeGeometry.setViewportHeight(192, on: second)
+
+        // The cut takes away the middle of the view.
+        let cut = try XCTUnwrap(CADSectionPlane(point: SIMD3(-0.4, 0, 0), normal: SIMD3(1, 0, 0), cameraRight: SIMD3(0, 1, 0)))
+        CADStrokeGeometry.setSectionPlane(cut, on: second)
+        XCTAssertEqual(try width(second), 0)
+        XCTAssertEqual(try width(first), ordinary)
+        CADStrokeGeometry.setSectionPlane(nil, on: second)
+        XCTAssertEqual(try width(second), ordinary)
+
+        second.firstMaterial?.diffuse.contents = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        XCTAssertEqual(try width(second), 0, "A red edge has no white.")
+        XCTAssertEqual(try width(first), ordinary)
+    }
+
+    /// SceneKit reads a shader each time one is assigned, which froze large
+    /// designs while each part's edges did so. Forty parts, a cut switched on
+    /// and off, and a copy for an image cost less than twenty assignments.
+    @MainActor
+    func testPartsShareTheEdgeShaderInsteadOfReadingItAgain() throws {
+        let prepared = try CADStrokeGeometry.prepare([[-1, 0, 0, 1, 0, 0]])
+        let cut = try XCTUnwrap(CADSectionPlane(point: .zero, normal: SIMD3(1, 0, 0), cameraRight: SIMD3(0, 1, 0)))
+        let made = CADStrokeGeometry.make(prepared, color: .white, viewportHeight: 192)
+        let shader = try XCTUnwrap(made.firstMaterial?.shaderModifiers)
+        let clock = ContinuousClock()
+        func fastest(_ work: () -> Void) -> Duration { (0..<5).map { _ in clock.measure(work) }.min()! }
+        let reading = fastest {
+            for _ in 0..<20 { SCNMaterial().shaderModifiers = shader }
+        }
+        var parts = [SCNGeometry]()
+        let making = fastest {
+            parts = (0..<40).map { _ in CADStrokeGeometry.make(prepared, color: .white, viewportHeight: 192) }
+        }
+        let cutting = fastest {
+            for part in parts { CADStrokeGeometry.setSectionPlane(cut, on: part) }
+            for part in parts { CADStrokeGeometry.setSectionPlane(nil, on: part) }
+        }
+        let copying = fastest {
+            for part in parts { _ = part.firstMaterial?.copy() }
+        }
+        XCTAssertLessThan(making, reading)
+        XCTAssertLessThan(cutting, reading)
+        XCTAssertLessThan(copying, reading)
     }
 
     @MainActor
@@ -304,7 +364,7 @@ final class ViewportStrokeTests: XCTestCase {
 
     @MainActor
     private func number(_ geometry: SCNGeometry, key: String) throws -> Double {
-        try XCTUnwrap(geometry.value(forKey: key) as? NSNumber).doubleValue
+        try XCTUnwrap(geometry.firstMaterial?.value(forKey: key) as? NSNumber).doubleValue
     }
 
     @MainActor

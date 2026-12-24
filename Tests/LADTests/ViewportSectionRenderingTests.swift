@@ -115,7 +115,7 @@ final class ViewportSectionRenderingTests: XCTestCase {
             let ready = try await view.waitForCaptureResources(until: .now + .seconds(3))
             XCTAssertTrue(ready)
             let edge = try XCTUnwrap(view.scene.rootNode.childNode(withName: "edges:0", recursively: true))
-            edge.geometry?.firstMaterial?.diffuse.contents = NSColor.magenta
+            for material in edge.geometry?.materials ?? [] { material.diffuse.contents = NSColor.magenta }
             let whole = try await capture(view)
             view.update(mesh: preview, mode: .edges, grid: false, command: nil,
                         selectedSolids: [], hiddenSolids: [], projection: projection, sectionEnabled: true)
@@ -149,6 +149,37 @@ final class ViewportSectionRenderingTests: XCTestCase {
             let restored = try await capture(view)
             XCTAssertEqual(try ink(restored, at: removed), try ink(whole, at: removed), accuracy: 0.1)
         }
+    }
+
+    /// Edges draw with one material while cut and another while whole.
+    @MainActor
+    func testEdgesRestyledDuringASectionKeepTheirStyleAfterIt() async throws {
+        let preview = BoxPreview.make([[-10, -10, -10, 10, -4, 10], [-10, 4, -10, 10, 10, 10]], path: "/tmp/section-restyled-edges.step")
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 512, height: 360))
+        view.preparesRendererResources = false
+        let red = PartColor(red: 1, green: 0, blue: 0), green = PartColor(red: 0, green: 1, blue: 0), blue = PartColor(red: 0, green: 0, blue: 1)
+        func shown(_ mode: ViewportDisplayMode, _ colors: [Int: PartColor], section: Bool) async throws -> [[NSColor]] {
+            view.update(mesh: preview, mode: mode, grid: false, command: ViewportCommand(.isometric), selectedSolids: [],
+                        hiddenSolids: [], projection: .isometric, solidColors: colors, sectionEnabled: section)
+            let image = try await capture(view)
+            // Around the middle of each part's upper edge, on the side a section keeps.
+            return try [SCNVector3(-10, -7, 10), SCNVector3(-10, 7, 10)].map { try pixelBlock(view, image, around: $0, radius: 2) }
+        }
+        func assertColors(_ shown: [[NSColor]], _ expected: [PartColor], line: UInt = #line) {
+            for (pixels, part) in zip(shown, expected) {
+                func strongest(_ component: KeyPath<NSColor, CGFloat>) -> Double { Double(pixels.map { $0[keyPath: component] }.max() ?? 0) }
+                XCTAssertEqual(strongest(\.redComponent), part.red, accuracy: 0.2, line: line)
+                XCTAssertEqual(strongest(\.greenComponent), part.green, accuracy: 0.2, line: line)
+                XCTAssertEqual(strongest(\.blueComponent), part.blue, accuracy: 0.2, line: line)
+            }
+        }
+        assertColors(try await shown(.wireframe, [0: red, 1: blue], section: false), [red, blue])
+        assertColors(try await shown(.wireframe, [0: red, 1: blue], section: true), [red, blue])
+        assertColors(try await shown(.wireframe, [0: green, 1: blue], section: true), [green, blue])
+        assertColors(try await shown(.wireframe, [0: green, 1: blue], section: false), [green, blue])
+        _ = try await shown(.edges, [0: green, 1: blue], section: false)
+        assertColors(try await shown(.wireframe, [0: green, 1: red], section: false), [green, red])
+        assertColors(try await shown(.wireframe, [0: green, 1: red], section: true), [green, red])
     }
 
     @MainActor
