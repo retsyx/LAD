@@ -23,7 +23,7 @@ struct ProjectAgentToolResult {
 final class ProjectAgentSession {
     static let maximumUploadBytes = 64 * 1024 * 1024
     static let maximumFileBytes = 512 * 1024 * 1024
-    static let maximumStoredBytes = 512 * 1024 * 1024
+    nonisolated static let maximumStoredBytes = 512 * 1024 * 1024
     static let maximumFiles = 2_048
 
     private struct File {
@@ -44,8 +44,12 @@ final class ProjectAgentSession {
     private let workspace: CADAgentWorkspace
     private let tools: CADAgentTools
     private let onActivity: @Sendable (ProjectActivityEvent) -> Void
+    private let storageLimit: Int
     private var files: [String: File] = [:]
     private var fileIDsByPath: [String: String] = [:]
+    /// Files a call removed to make room, such as older reconstruction records.
+    /// They take no storage. Repeating the call that gave one brings it back.
+    private var removedFiles = Set<String>()
     private var storedBytes = 0
     private var pendingUploadBytes = 0
     private var pendingUploadCount = 0
@@ -60,9 +64,11 @@ final class ProjectAgentSession {
          permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
          permissionWindow: NSWindow? = nil, hiddenSolids: Set<Int> = [],
          solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
+         storageLimit: Int = maximumStoredBytes,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in }) throws {
         self.id = id
         self.onActivity = onActivity
+        self.storageLimit = storageLimit
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Agent-\(id.uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -189,6 +195,7 @@ final class ProjectAgentSession {
         defer { isBusy = false }
         let tool = try AgentToolCatalog.native()[name]
         let call = CADAgentToolCall(tools: tools, workspace: workspace, onActivity: onActivity)
+        defer { noteRemovedFiles() }
         // The activity records the native result, with its workspace paths.
         let native = try await call.perform(id: "tool:\(UUID().uuidString)", name: name, arguments: arguments,
             prepare: {
@@ -208,18 +215,19 @@ final class ProjectAgentSession {
                 }
                 return (native, snapshots)
             }, checkAvailable: { try checkAvailable() })
+        noteRemovedFiles()
         let result = try CADAgentToolResult(metadata: externalized(native.metadata), image: native.image, isError: native.isError)
         return ProjectAgentToolResult(result: result, files: descriptors(fileIDs(in: result.metadata)))
     }
 
     /// Every file handle the task has issued, oldest first.
-    var issuedFiles: [[String: Any]] { descriptors(Set(files.keys)) }
+    var issuedFiles: [[String: Any]] { descriptors(Set(files.keys).subtracting(removedFiles)) }
 
     func cancel() {
         guard !isCancelled else { return }
         isCancelled = true
         tools.cancel()
-        files.removeAll(); fileIDsByPath.removeAll(); generatedGeometryDigests.removeAll(); storedBytes = 0
+        files.removeAll(); fileIDsByPath.removeAll(); removedFiles.removeAll(); generatedGeometryDigests.removeAll(); storedBytes = 0
         try? FileManager.default.removeItem(at: workspaceURL)
     }
 
@@ -303,7 +311,13 @@ final class ProjectAgentSession {
 
     private func register(_ path: String, uploaded: Bool, identity: String = UUID().uuidString, contentDigest: String? = nil) throws -> File {
         let url = try workspace.url(path)
-        if let id = fileIDsByPath[url.path], let file = files[id] { return file }
+        if let id = fileIDsByPath[url.path], let file = files[id] {
+            if removedFiles.contains(id) {
+                try checkStorage(adding: file.byteCount)
+                removedFiles.remove(id); storedBytes += file.byteCount
+            }
+            return file
+        }
         // Descriptor-confined inspection checks every parent and rejects links
         // without loading a large export into the UI process again.
         let byteCount = try workspace.fileSize(url.path, maximumBytes: Self.maximumFileBytes, allowEmpty: true)
@@ -318,7 +332,16 @@ final class ProjectAgentSession {
         guard UUID(uuidString: identity) != nil, let file = files[identity] else {
             throw LADError.message("This file ID is unavailable in the chosen task. Upload or look up the file first.")
         }
+        guard !removedFiles.contains(identity) else {
+            throw LADError.message("LAD removed this file to make room for newer ones. Repeat the call that gave it to get it again.")
+        }
         return file
+    }
+
+    private func noteRemovedFiles() {
+        for file in files.values where !file.uploaded && !removedFiles.contains(file.id) && !FileManager.default.fileExists(atPath: file.path) {
+            removedFiles.insert(file.id); storedBytes -= file.byteCount
+        }
     }
 
     /// The task files an external result names.
@@ -344,8 +367,8 @@ final class ProjectAgentSession {
     }
 
     private func checkStorage(adding bytes: Int) throws {
-        guard files.count + pendingUploadCount < Self.maximumFiles,
-              bytes <= Self.maximumStoredBytes - storedBytes - pendingUploadBytes else {
+        guard files.count - removedFiles.count + pendingUploadCount < Self.maximumFiles,
+              bytes <= storageLimit - storedBytes - pendingUploadBytes else {
             throw LADError.message("This task's temporary file storage limit has been reached. Start a new task.")
         }
     }

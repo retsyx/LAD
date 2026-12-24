@@ -190,6 +190,50 @@ final class ProjectAgentSessionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(candidate.preview.brepPath)))
     }
 
+    /// A mesh reconstruction removes its oldest record files when they fill its
+    /// limit, so they must not fill the task's storage either.
+    @MainActor
+    func testFilesACallRemovedTakeNoStorageAndRepeatingTheirCallBringsThemBack() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native external CAD task workflow.")
+        }
+        // Room for two of the records, which take about 5,000 bytes each.
+        let task = try ProjectAgentSession(python: ProcessInfo.processInfo.environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython,
+            threads: 2, current: nil, currentPreview: nil, storageLimit: 14_000)
+        defer { task.cancel() }
+        func upload(_ value: Any, _ name: String) throws -> String {
+            try XCTUnwrap(task.upload(data: JSONSerialization.data(withJSONObject: value), name: name)["fileID"] as? String)
+        }
+        let mesh = try upload(["vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
+                               "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]], "box.json")
+        let opened = try metadata(try await task.call(name: "lad_mesh_open_reference", arguments: ["path": mesh, "units": "mm", "maxDeviation": 0.03]))
+        func inspect(_ height: Int) async throws -> String {
+            let query = try upload(["kind": "section", "scope": "all", "plane": ["origin": [0, 0, height], "normal": [0, 0, 1]]], "query.json")
+            let values = try metadata(try await task.call(name: "lad_mesh_inspect", arguments: [
+                "contextID": XCTUnwrap(opened["contextID"]), "revisionID": XCTUnwrap(opened["revisionID"]), "queryPath": query]))
+            return try XCTUnwrap(values["recordPath"] as? String)
+        }
+        let records = task.workspaceURL.appendingPathComponent("mesh/records")
+        let first = try await inspect(1), contents = try await task.downloadFile(fileID: first).data
+        for height in [2, 3] {
+            for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil) { try FileManager.default.removeItem(at: file) }
+            _ = try await inspect(height)
+        }
+        do {
+            _ = try await task.downloadFile(fileID: first)
+            XCTFail("The file is gone")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Repeat the call that gave it"), error.localizedDescription) }
+        XCTAssertFalse(task.issuedFiles.contains { $0["fileID"] as? String == first })
+        let again = try await inspect(1)
+        XCTAssertEqual(again, first)
+        let restored = try await task.downloadFile(fileID: again)
+        XCTAssertEqual(restored.data, contents)
+        do {
+            _ = try await inspect(2)
+            XCTFail("Files that remain count")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("storage limit"), error.localizedDescription) }
+    }
+
     @MainActor
     private func session() throws -> ProjectAgentSession {
         try ProjectAgentSession(python: "/missing/python", threads: 1, current: nil, currentPreview: nil)
