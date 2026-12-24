@@ -57,6 +57,41 @@ enum ClaudeExecutable {
         return executable(named: requested, in: searchDirectories)
     }
 
+    /// The arguments that make a resumed session follow the system prompt of
+    /// this launch. From 2.1.265 on, Claude Code otherwise keeps sending the one
+    /// recorded with the session's first request. Releases before 2.1.257 don't
+    /// have the option, and need none.
+    static func currentPromptArguments(for binary: URL) async -> [String] {
+        guard let version = await version(of: binary), !version.lexicographicallyPrecedes([2, 1, 257]) else { return [] }
+        return ["--system-prompt-snapshot", "off"]
+    }
+
+    /// The release an installation reports, such as [2, 1, 354].
+    static func version(of binary: URL) async -> [Int]? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                let pipes = AgentProcessPipes(process)
+                process.executableURL = binary
+                process.arguments = ["--version"]
+                process.currentDirectoryURL = FileManager.default.temporaryDirectory
+                process.environment = ClaudeCodeJob.environment(executable: binary, overrides: [:])
+                guard (try? process.run()) != nil else { continuation.resume(returning: nil); return }
+                pipes.configure()
+                let deadline = Date().addingTimeInterval(5)
+                var output = Data()
+                while !pipes.isOver, Date() < deadline, output.count < 4_096 {
+                    let wait = [deadline, pipes.overDeadline].compactMap { $0 }.min()
+                    _ = pipes.step(until: wait) { output.append($0) }
+                }
+                pipes.shutdown { if process.isRunning { process.terminate() } }
+                let number = String(decoding: output, as: UTF8.self).prefix { $0.isNumber || $0 == "." }
+                let version = number.split(separator: ".").compactMap { Int($0) }
+                continuation.resume(returning: version.count == 3 ? version : nil)
+            }
+        }
+    }
+
     private static func executable(named name: String, in directories: [URL]) -> URL? {
         for directory in directories where (directory.path as NSString).isAbsolutePath {
             let binary = directory.appendingPathComponent(name)

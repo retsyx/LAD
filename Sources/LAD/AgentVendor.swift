@@ -150,7 +150,8 @@ extension CodexAppServerJob: AgentTaskJob {}
 /// completes the request.
 struct AgentConversationUnavailable: LocalizedError {
     enum Reason: Sendable {
-        /// The agent does not have the session to resume. Nothing was started.
+        /// The agent does not have the session to resume, or cannot give it
+        /// LAD's current design instructions. Nothing was started.
         case missing
         /// The session's context stayed full after the agent's own compaction.
         case full
@@ -185,6 +186,9 @@ final class AgentConversation: @unchecked Sendable {
     var unreceivedAfter: UUID?
     /// Requests in a row that the session received and then failed.
     var failedRequests = 0
+    /// The digest of the guidance the session received last (`AgentGuidance`);
+    /// nil when it is not known.
+    var guidance: String?
 
     init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor

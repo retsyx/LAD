@@ -199,6 +199,7 @@ final class CodexService {
         let taskRuntime = URL(fileURLWithPath: (runtime as NSString).expandingTildeInPath).standardizedFileURL.path
         let server = ResourcePaths.root.appendingPathComponent("Engine/agent_server.py")
         guard FileManager.default.fileExists(atPath: server.path) else { throw CodexError.resourcesMissing }
+        let guidance = try AgentGuidance(instructions: instructions, server: server)
         let selectedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let effort = reasoningEffort == .defaultConfiguration ? nil : reasoningEffort.rawValue
         let schema = try Data(contentsOf: schemaURL)
@@ -244,6 +245,7 @@ final class CodexService {
                 try bridge.tools.registerReferenceAssets(item.requestViewModel?.inputAssets ?? [])
                 if let view = item.requestView { bridge.tools.registerRequestView(view) }
             }
+            let currentPrompt = vendor == .claude && resumeID != nil ? await ClaudeExecutable.currentPromptArguments(for: executableURL) : []
             func arguments(resuming sessionID: String?) throws -> [String] {
                 switch vendor {
                 case .codex:
@@ -252,12 +254,13 @@ final class CodexService {
                 case .claude:
                     return try ClaudeCodeJob.arguments(model: selectedModel, effort: effort, schema: schema,
                                                        workspace: directory, python: taskRuntime, server: server,
-                                                       instructions: instructions, resumeSessionID: sessionID)
+                                                       instructions: instructions, resumeSessionID: sessionID) + currentPrompt
                 }
             }
             let firstArguments = try arguments(resuming: resumeID)
 
             let unreceivedAfter = conversation.unreceivedAfter
+            let guidanceUpdate = vendor == .claude && resumeID != nil && conversation.guidance != guidance.digest ? guidance.requestUpdate : nil
             let libraryContents = try library.map { connection in
                 let current = try connection.library()
                 return ProjectLibrarySummary(documents: current.documentCount, folders: current.folderCount)
@@ -280,7 +283,7 @@ final class CodexService {
                 }
                 return (text: try Self.makeRequest(prompt: prompt, current: current, history: history, files: files,
                                                    workspace: directory, python: taskRuntime, versions: versions,
-                                                   resuming: resumeID != nil, unreceivedAfter: unreceivedAfter,
+                                                   resuming: resumeID != nil, guidanceUpdate: guidanceUpdate, unreceivedAfter: unreceivedAfter,
                                                    additions: additions.map(\.text), library: libraryContents),
                         images: files.currentImagePaths + additions.flatMap(\.images))
             }.value
@@ -395,6 +398,7 @@ final class CodexService {
                 case .codex:
                     job = CodexAppServerJob(executable: executableURL, arguments: firstArguments, directory: directory,
                         model: selectedModel, effort: effort, schema: schema, instructions: instructions, resumeThreadID: sessionID,
+                        instructionsUpdate: conversation.guidance == guidance.digest ? nil : guidance.sessionUpdate,
                         onProgress: onProgress, onMessage: onMessage,
                         onActivity: onActivity, onSteeringAvailability: onSteeringAvailability,
                         onEarlierResponse: onEarlierResponse, environment: taskEnvironment)
@@ -435,7 +439,7 @@ final class CodexService {
                     data = try await withTaskCancellationHandler {
                         try await job.run(input: Data(input.text.utf8), imagePaths: input.images)
                     } onCancel: { job.cancel() }
-                    record(job, in: conversation, project: project, outcome: .completed)
+                    record(job, guidance: guidance, in: conversation, project: project, outcome: .completed)
                     agentOutcome = .completed
                 } catch let unavailable as AgentConversationUnavailable {
                     if self.conversation === conversation { discard(conversation) }
@@ -447,7 +451,7 @@ final class CodexService {
                     // Stopped and failed tasks leave the agent's session intact, so
                     // the design's next request continues it.
                     let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
-                    record(job, in: conversation, project: project, outcome: outcome)
+                    record(job, guidance: guidance, in: conversation, project: project, outcome: outcome)
                     if job.receivedRequest { agentOutcome = outcome }
                     guard let error = error as? CodexError else { throw error }
                     let diagnostic = error.localizedDescription
@@ -559,11 +563,12 @@ final class CodexService {
     /// Notes how the task left the agent's thread or session. The design's
     /// conversation keeps it for the next request, and on this Mac for the
     /// design's next opening.
-    private func record(_ job: AgentTaskJob, in conversation: AgentConversation, project: AgentConversationKey?,
+    private func record(_ job: AgentTaskJob, guidance: AgentGuidance, in conversation: AgentConversation, project: AgentConversationKey?,
                         outcome: TaskOutcome) {
         if let id = job.conversationID { conversation.sessionID = id }
         if job.receivedRequest {
             conversation.unreceivedAfter = nil
+            conversation.guidance = guidance.digest
             // The session works: it completed a response in this task.
             if !job.earlierResponses.isEmpty { conversation.failedRequests = 0 }
             switch outcome {
@@ -619,17 +624,19 @@ final class CodexService {
     /// LAD's design instructions, including the rules for every request and for
     /// a continued conversation, travel as the agent's system or developer
     /// instructions, not in this request, so a resumed session does not collect
-    /// a copy of them with every turn. The saved conversation is a staged file
+    /// a copy of them with every turn. A session that began with other ones is
+    /// updated once (`AgentGuidance`). The saved conversation is a staged file
     /// the agent reads as needed. A resumed conversation already holds the
     /// earlier requests and the agent's own work, so only what LAD recorded
     /// since the agent's last turn is part of the request itself.
     nonisolated private static func makeRequest(prompt: String, current: ModelSpec?, history: [ChatMessage], files: CodexFileContext,
                                                 workspace: URL, python: String, versions: ProjectVersionContext,
-                                                resuming: Bool = false, unreceivedAfter: UUID? = nil,
+                                                resuming: Bool = false, guidanceUpdate: String? = nil, unreceivedAfter: UUID? = nil,
                                                 additions: [String] = [], library: ProjectLibrarySummary? = nil) throws -> String {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         var request = ""
         if resuming { request += "CONTINUING THIS DESIGN'S CONVERSATION\n\n" }
+        if let guidanceUpdate { request += guidanceUpdate + "\n\n" }
         request += "DESIGN CONTEXT\n"
         request += "TASK WORKSPACE: \(workspace.path)\nLAD PYTHON RUNTIME: \(python)\n\n"
         let count = versions.versions.count

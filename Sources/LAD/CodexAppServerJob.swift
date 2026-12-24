@@ -25,7 +25,7 @@ enum CodexSteeringError: LocalizedError {
 /// thread, or resumes it so the agent keeps its earlier context, and runs one
 /// turn. The input pipe stays open so additional information can steer it.
 final class CodexAppServerJob: @unchecked Sendable {
-    private enum Purpose: Equatable { case initialize, threadStart, turnStart, steer, interrupt }
+    private enum Purpose: Equatable { case initialize, threadStart, instructionsUpdate, turnStart, steer, interrupt }
     private struct PendingRPC {
         var purpose: Purpose
         var deadline: Date?
@@ -73,6 +73,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private let schema: Data
     private let instructions: String
     private let resumeThreadID: String?
+    /// The instructions to add to a resumed thread that holds other ones.
+    private let instructionsUpdate: String?
     private let onProgress: @Sendable (String) -> Void
     private let onMessage: @Sendable (CodexProgressMessage) -> Void
     private let onActivity: @Sendable (ProjectActivityEvent) -> Void
@@ -97,7 +99,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private static let maximumFinalBytes = 4_000_000
 
     init(executable: URL, arguments: [String], directory: URL, model: String, effort: String?, schema: Data,
-         instructions: String = "", resumeThreadID: String? = nil,
+         instructions: String = "", resumeThreadID: String? = nil, instructionsUpdate: String? = nil,
          onProgress: @escaping @Sendable (String) -> Void,
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
@@ -111,6 +113,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         self.schema = schema
         self.instructions = instructions
         self.resumeThreadID = resumeThreadID
+        self.instructionsUpdate = instructionsUpdate
         self.onProgress = onProgress
         self.onMessage = onMessage
         self.onActivity = onActivity
@@ -399,9 +402,10 @@ final class CodexAppServerJob: @unchecked Sendable {
                 return
             }
             if request.purpose == .interrupt { return }
-            // The app-server refused to resume the saved thread, so nothing
-            // has started. Failures before it answers leave the thread to resume.
-            if request.purpose == .threadStart, resumeThreadID != nil {
+            // The app-server refused to resume the saved thread or to update its
+            // instructions, so nothing has started. Failures before it answers
+            // leave the thread to resume.
+            if request.purpose == .threadStart || request.purpose == .instructionsUpdate, resumeThreadID != nil {
                 throw AgentConversationUnavailable(reason: .missing, detail: message)
             }
             throw CodexError.failed(message)
@@ -411,8 +415,9 @@ final class CodexAppServerJob: @unchecked Sendable {
         case .initialize:
             try notification("initialized")
             // The thread is saved by the app-server so a later request can
-            // resume it. LAD's design instructions are developer instructions,
-            // which survive the agent's own context compaction.
+            // resume it. LAD's design instructions are developer instructions.
+            // A resumed thread keeps those it started with, and takes these
+            // when the agent compacts its context.
             var params: [String: Any] = ["cwd": directory.path, "sandbox": "workspace-write", "approvalPolicy": "never"]
             if !instructions.isEmpty { params["developerInstructions"] = instructions }
             if let resumeThreadID {
@@ -436,7 +441,17 @@ final class CodexAppServerJob: @unchecked Sendable {
             onActivity(ProjectActivityEvent(id: "server:thread:\(id)", category: "lifecycle",
                 title: resumed ? "Session resumed" : "Session started", status: "completed", output: "Thread \(id)"))
             onProgress("Creating your design…")
-            try startTurn(threadID: id, input: Self.userInput(text: prompt, imagePaths: imagePaths))
+            if resumed, let instructionsUpdate {
+                // A developer message stays in the thread for its later turns,
+                // and compaction drops it for the thread's own instructions.
+                try enqueue("thread/inject_items", purpose: .instructionsUpdate, params: ["threadId": id, "items": [
+                    ["type": "message", "role": "developer", "content": [["type": "input_text", "text": instructionsUpdate]]]]])
+            } else {
+                try startTurn(threadID: id, input: Self.userInput(text: prompt, imagePaths: imagePaths))
+            }
+        case .instructionsUpdate:
+            guard let resumeThreadID else { return }
+            try startTurn(threadID: resumeThreadID, input: Self.userInput(text: prompt, imagePaths: imagePaths))
         case .turnStart:
             guard let turn = result["turn"] as? [String: Any], let id = turn["id"] as? String else {
                 throw CodexError.failed("The task returned an unreadable turn identifier.")

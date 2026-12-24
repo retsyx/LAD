@@ -22,18 +22,28 @@ struct FakeCodex {
     /// While this file exists, the next thread/resume exits the app-server
     /// before it answers.
     let failNextResumeURL: URL
+    /// What the thread's model sees, as Codex 0.179 keeps it: a thread gives
+    /// the developer instructions of its first turn, and ignores those of a
+    /// later resume until it compacts its context. Items that a client injects
+    /// stay until then.
+    let modelContextURL: URL
+    /// While this file exists, the next turn compacts the thread first.
+    let compactNextTurnURL: URL
 
     /// `resumable` lets later app-server processes resume the saved thread.
     init(body: String, resumable: Bool = false) throws {
-        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: "ack", resumable: resumable)
+        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: "ack", resumable: resumable, injectsItems: true)
     }
 
     /// `resumable` lets later app-server processes resume the saved thread.
-    init(responseJSON: String, delay: Double = 0.25, steeringMode: String = "ack", resumable: Bool = false) throws {
-        try self.init(body: nil, responseJSON: responseJSON, delay: delay, steeringMode: steeringMode, resumable: resumable)
+    /// Older Codex releases have no `thread/inject_items`.
+    init(responseJSON: String, delay: Double = 0.25, steeringMode: String = "ack", resumable: Bool = false,
+         injectsItems: Bool = true) throws {
+        try self.init(body: nil, responseJSON: responseJSON, delay: delay, steeringMode: steeringMode, resumable: resumable,
+                      injectsItems: injectsItems)
     }
 
-    private init(body: String?, responseJSON: String?, delay: Double, steeringMode: String, resumable: Bool = false) throws {
+    private init(body: String?, responseJSON: String?, delay: Double, steeringMode: String, resumable: Bool, injectsItems: Bool) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-FakeCodex-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         executable = directory.appendingPathComponent("codex")
@@ -47,12 +57,15 @@ struct FakeCodex {
         steeringURL = directory.appendingPathComponent("steering.jsonl")
         steeringReleaseURL = directory.appendingPathComponent("steering-release")
         failNextResumeURL = directory.appendingPathComponent("fail-next-resume")
+        modelContextURL = directory.appendingPathComponent("model-context.json")
+        compactNextTurnURL = directory.appendingPathComponent("compact-next-turn")
         var configuration: [String: Any] = [
             "inputPath": inputURL.path, "argumentsPath": argumentsURL.path, "capturePath": captureURL.path,
             "workingPath": workingDirectoryURL.path, "threadPath": threadRequestURL.path,
             "turnPath": turnRequestURL.path, "rpcPath": rpcRequestsURL.path, "steeringPath": steeringURL.path,
             "steeringReleasePath": steeringReleaseURL.path, "failResumePath": failNextResumeURL.path,
-            "delay": delay, "steeringMode": steeringMode, "resumable": resumable,
+            "contextPath": modelContextURL.path, "compactPath": compactNextTurnURL.path,
+            "delay": delay, "steeringMode": steeringMode, "resumable": resumable, "injectsItems": injectsItems,
             "ignoreTerm": body?.contains("trap '' TERM") == true,
             "inheritOutput": body?.contains(" &") == true
         ]
@@ -86,6 +99,20 @@ struct FakeCodex {
 
     func failNextResume() throws {
         try Data().write(to: failNextResumeURL)
+    }
+
+    func compactNextTurn() throws {
+        try Data().write(to: compactNextTurnURL)
+    }
+
+    /// Makes the saved thread one that began with these instructions.
+    func saveThread(instructions: String) throws {
+        try JSONEncoder().encode([["developer", instructions], ["user", "An earlier request"]]).write(to: modelContextURL)
+    }
+
+    /// The developer messages the model saw in the latest turn, oldest first.
+    func modelInstructions() throws -> [String] {
+        try JSONDecoder().decode([[String]].self, from: Data(contentsOf: modelContextURL)).filter { $0[0] == "developer" }.map { $0[1] }
     }
 
     /// The conversation file the latest request references, as its task read it.
@@ -143,6 +170,7 @@ child=None
 thread_id='thread'
 turn_id='turn'
 split_emoji=True
+thread_instructions=''
 
 if CONFIG['ignoreTerm']:
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
@@ -292,6 +320,21 @@ def run_scenario():
 def record(path,value,append=False):
     with open(path,'a' if append else 'w') as file:file.write(json.dumps(value,ensure_ascii=False)+'\n')
 
+def model_context():
+    path=pathlib.Path(CONFIG['contextPath'])
+    return json.loads(path.read_text()) if path.exists() else []
+
+def save_context(items):pathlib.Path(CONFIG['contextPath']).write_text(json.dumps(items))
+
+def take_turn(prompt):
+    items=model_context()
+    compact=pathlib.Path(CONFIG['compactPath'])
+    if compact.exists():
+        compact.unlink()
+        items=[entry for entry in items if entry[0]=='user']
+    if not any(entry[0]=='developer' for entry in items):items.append(['developer',thread_instructions])
+    save_context(items+[['user',prompt]])
+
 def capture_context():
     destination=pathlib.Path(CONFIG['capturePath']);destination.mkdir(exist_ok=True)
     for name in ('context','sources'):
@@ -307,6 +350,8 @@ try:
         if method=='initialize':reply(identity,{})
         elif method=='thread/start':
             record(CONFIG['threadPath'],params)
+            thread_instructions=params.get('developerInstructions','')
+            save_context([])
             reply(identity,{'thread':{'id':thread_id}})
         elif method=='thread/resume':
             record(CONFIG['threadPath'],params)
@@ -315,12 +360,17 @@ try:
                 failure.unlink()
                 sys.stderr.write('The app-server stopped before resuming.\n');sys.stderr.flush()
                 os._exit(1)
+            thread_instructions=params.get('developerInstructions','')
             if CONFIG['resumable'] and params.get('threadId')==thread_id:reply(identity,{'thread':{'id':thread_id}})
             else:frame({'id':identity,'error':{'code':-32600,'message':'No saved thread was found.'}})
+        elif method=='thread/inject_items' and CONFIG['injectsItems']:
+            save_context(model_context()+[[entry['role'],entry['content'][0]['text']] for entry in params['items']])
+            reply(identity,{})
         elif method=='turn/start':
             record(CONFIG['turnPath'],params)
             prompt='\n'.join(entry.get('text','') for entry in params.get('input',[]) if entry.get('type')=='text')
             pathlib.Path(CONFIG['inputPath']).write_text(prompt)
+            take_turn(prompt)
             pathlib.Path(CONFIG['workingPath']).write_text(os.getcwd()+'\n')
             capture_context()
             reply(identity,{'turn':{'id':turn_id,'status':'inProgress','items':[],'error':None}})
