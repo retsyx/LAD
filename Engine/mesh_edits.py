@@ -13,12 +13,18 @@ import ast
 import copy
 import inspect
 import math
+import sys
 
 
 VERSION = 'program-edits-1'
 _PARAMETER_NAME = '_lad_recon_parameters'
 _MARKER = '# LAD complete reconstruction program: program-edits-1'
 _MAX_SCRIPT_BYTES = 200_000  # Same complete-source limit as worker.validate_spec.
+_SOLIDS = ('box', 'cylinder', 'cone', 'sphere', 'torus', 'concentric_spherical_shell', 'helical_sweep',
+           'extrusion', 'profile', 'rounded_rectangle_extrusion', 'revolution')
+_DATUMS = ('plane', 'line', 'axis', 'circle', 'profile', 'cylinder', 'cone', 'sphere')
+_OPERATIONS = ('create', 'fuse', 'cut', 'intersect', 'fillet', 'update_parameters', 'program_replace')
+_POINT, _DIRECTION = 'three numbers [x, y, z]', 'a direction [x, y, z] other than zero'
 
 
 class EditError(ValueError):
@@ -31,16 +37,24 @@ def _fail(code, message, **details):
     raise EditError(code, message, **details)
 
 
+def _need(name, expected, value=None, code='INVALID_EDIT'):
+    """Refuse the value of a key, given by its path in the edit, and say what belongs there.
+
+    Only an error's code and message reach the agent, so the message says it all.
+    """
+    _fail(code, f'{name} is missing; it must be {expected}' if value is None else f'{name} must be {expected}')
+
+
 def _identity(value, name):
     if (not isinstance(value, str) or not 1 <= len(value) <= 200 or
             any(not character.isprintable() for character in value)):
-        _fail('INVALID_EDIT', f'{name} must be a printable semantic ID of at most 200 characters')
+        _need(name, 'a name of 1 to 200 printable characters', value)
     return value
 
 
-def _plain_number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        _fail('INVALID_EDIT', f'{name} must be finite')
+def _plain_number(value, name, expected='a number'):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not abs(value) <= sys.float_info.max:
+        _need(name, expected, value)
     return float(value)
 
 
@@ -51,60 +65,67 @@ def _resolved(value, state):
 
 
 def _number(value, name, state, *, positive=False, nonnegative=False):
+    expected = 'a positive number' if positive else 'a number of at least 0' if nonnegative else 'a number'
     if isinstance(value, dict):
-        if set(value) - {'parameter', 'value', 'min', 'max', 'fixed'} or 'parameter' not in value:
-            _fail('INVALID_EDIT', f'{name} has an invalid explicit parameter binding')
-        key = _identity(value['parameter'], 'parameter')
+        for field in value:
+            if field not in ('parameter', 'value', 'min', 'max', 'fixed'):
+                _fail('INVALID_EDIT', f'{name}.{field} is unknown; {name} must be {expected}, or an object with '
+                                      'parameter, value and optionally min, max and fixed')
+        key = _identity(value.get('parameter'), f'{name}.parameter')
         bindings = state['parameter_bindings']
         if key not in bindings:
             if 'value' not in value:
-                _fail('UNKNOWN_PARAMETER', 'A new parameter binding requires its initial value', parameter=key)
-            entry = {'value': _plain_number(value['value'], name), 'requirements': [], 'fixed': value.get('fixed', False)}
+                _need(f'{name}.value', f'the first value of the new parameter {key!r}', code='UNKNOWN_PARAMETER')
+            entry = {'value': _plain_number(value['value'], f'{name}.value', expected), 'requirements': [], 'fixed': value.get('fixed', False)}
             if not isinstance(entry['fixed'], bool):
-                _fail('INVALID_EDIT', 'Parameter fixed flag must be boolean', parameter=key)
+                _need(f'{name}.fixed', 'true or false', entry['fixed'])
             for bound in ('min', 'max'):
                 if bound in value:
-                    entry[bound] = _plain_number(value[bound], bound)
+                    entry[bound] = _plain_number(value[bound], f'{name}.{bound}')
             bindings[key] = entry
         entry = bindings[key]
         for field in ('value', 'min', 'max', 'fixed'):
             if field in value and value[field] != entry.get(field):
-                _fail('STALE_PARAMETER', 'Use update_parameters to change an existing explicit binding', parameter=key)
+                _fail('STALE_PARAMETER', f'{name}.{field} differs from that of the existing parameter {key!r}; give only its '
+                                         'name here, and change its value with update_parameters')
         requirement = 'positive' if positive else 'nonnegative' if nonnegative else 'finite'
         if requirement not in entry['requirements']:
             entry['requirements'].append(requirement)
-        _check_parameter(key, entry)
+        _check_parameter(key, entry, name)
         return {'parameter': key}
-    result = _plain_number(value, name)
+    result = _plain_number(value, name, expected)
     if positive and result <= 0 or nonnegative and result < 0:
-        _fail('INVALID_EDIT', f'{name} has an invalid magnitude')
+        _need(name, expected, value)
     return result
 
 
-def _check_parameter(key, entry):
-    value = _plain_number(entry['value'], key)
+def _check_parameter(key, entry, name):
+    value = _plain_number(entry['value'], name)
     if ('positive' in entry['requirements'] and value <= 0 or
             'nonnegative' in entry['requirements'] and value < 0 or
             'min' in entry and value < entry['min'] or
             'max' in entry and value > entry['max'] or
             'min' in entry and 'max' in entry and entry['min'] > entry['max']):
-        _fail('CONSTRAINT_CONFLICT', 'Parameter violates its explicit domain', parameter=key)
+        limits = [text for text in ('positive', 'nonnegative') if text in entry['requirements']]
+        limits += [f'{words} its {bound} {entry[bound]:g}' for bound, words in (('min', 'at least'), ('max', 'at most')) if bound in entry]
+        _fail('CONSTRAINT_CONFLICT', f'{name}: the value {value:g} of the parameter {key!r} must be ' + ' and '.join(limits))
 
 
 def _vector(value, name, state, *, count=3, direction=False):
+    expected = _DIRECTION if direction else _POINT if count == 3 else 'two numbers [x, y]'
     if not isinstance(value, (list, tuple)) or len(value) != count:
-        _fail('INVALID_EDIT', f'{name} must contain {count} coordinates')
-    result = [_number(v, name, state) for v in value]
+        _need(name, expected, value)
+    result = [_number(v, f'{name}[{index}]', state) for index, v in enumerate(value)]
     if direction and sum(_resolved(v, state)**2 for v in result) <= 1e-24:
-        _fail('INVALID_EDIT', f'{name} must be nonzero')
+        _need(name, expected, value)
     return result
 
 
-def _frame_check(x, z, state, message='Frame directions must be independent'):
+def _frame_check(x, z, state, name, other, default=', by default [1, 0, 0],'):
     x, z = [[_resolved(v, state) for v in vector] for vector in (x, z)]
     cross = [x[1]*z[2]-x[2]*z[1], x[2]*z[0]-x[0]*z[2], x[0]*z[1]-x[1]*z[0]]
     if sum(v*v for v in cross) <= 1e-20 * sum(v*v for v in x) * sum(v*v for v in z):
-        _fail('INVALID_EDIT', message)
+        _fail('INVALID_EDIT', f'{name}{default} must not be parallel to {other}')
 
 
 def _py(value):
@@ -402,7 +423,7 @@ def _state(revision):
             'authored_program': raw.get('authored_program')}
 
 
-def _keep_radii_positive(points, segments, state):
+def _keep_radii_positive(points, segments, state, name):
     """Refuse a revolution profile that crosses its axis; a radius below zero by rounding alone is zero."""
     circles = [[_resolved(v, state) for v in (*segment['center'], segment['radius'])]
                for segment in segments if segment['kind'] == 'circle']
@@ -421,97 +442,110 @@ def _keep_radii_positive(points, segments, state):
                 if (bx*y-by*near) * side > 0:
                     least = min(least, ax+near)
     if least < -rounding:
-        _fail('INVALID_PROFILE', 'Revolution profile cannot cross the axis')
+        _fail('INVALID_PROFILE', f'{name} must not cross the axis: the first coordinate of its points or segments is a radius')
     for point in points:
         if not isinstance(point[0], dict) and point[0] < 0:
             point[0] = 0.0
 
 
-def _profile(value, state, *, radial=False, allow_open=False):
+def _profile(value, state, name, *, radial=False, allow_open=False):
     if not isinstance(value, dict):
-        _fail('INVALID_PROFILE', 'A profile requires an explicit frame and closed loops')
-    result = {'origin': _vector(value.get('origin', [0, 0, 0]), 'profile origin', state),
-              'normal': _vector(value.get('normal', [0, 0, 1]), 'profile normal', state, direction=True),
-              'x_direction': _vector(value.get('x_direction', [1, 0, 0]), 'profile x direction', state, direction=True)}
-    _frame_check(result['x_direction'], result['normal'], state)
+        _need(name, 'an object with loops and optionally origin, normal and x_direction', value, 'INVALID_PROFILE')
+    result = {'origin': _vector(value.get('origin', [0, 0, 0]), f'{name}.origin', state),
+              'normal': _vector(value.get('normal', [0, 0, 1]), f'{name}.normal', state, direction=True),
+              'x_direction': _vector(value.get('x_direction', [1, 0, 0]), f'{name}.x_direction', state, direction=True)}
+    _frame_check(result['x_direction'], result['normal'], state, f'{name}.x_direction', f'{name}.normal')
     loops = value.get('loops')
     if not isinstance(loops, list) or not 1 <= len(loops) <= 64:
-        _fail('INVALID_PROFILE', 'A profile requires one outer loop and up to 63 holes')
-    if not allow_open and len(loops) > 1 and any(isinstance(loop, dict) and 'role' in loop for loop in loops):
-        if any(not isinstance(loop, dict) or loop.get('role') not in ('outer', 'hole') for loop in loops):
-            _fail('AMBIGUOUS_REBIND', 'Choose outer/hole roles for every profile loop before solid realization')
+        _need(f'{name}.loops', 'a list with the outline and up to 63 holes', loops, 'INVALID_PROFILE')
+    names = [f'{name}.loops[{index}]' for index in range(len(loops))]
+    for loop, where in zip(loops, names):
+        if not isinstance(loop, dict):
+            _need(where, 'an object with closed and points or segments', loop, 'INVALID_PROFILE')
+    if not allow_open and len(loops) > 1 and any('role' in loop for loop in loops):
+        for loop, where in zip(loops, names):
+            if loop.get('role') not in ('outer', 'hole'):
+                _need(f'{where}.role', 'outer or hole; tool.loop_roles gives the roles of all loops of a fitted profile in order',
+                      loop.get('role'), 'AMBIGUOUS_REBIND')
         if sum(loop['role'] == 'outer' for loop in loops) != 1:
-            _fail('AMBIGUOUS_REBIND', 'One solid profile requires exactly one outer loop')
-        loops = sorted(loops, key=lambda loop: loop['role'] != 'outer')
+            _fail('AMBIGUOUS_REBIND', f'{name}.loops must have the role outer exactly once')
+        loops, names = zip(*sorted(zip(loops, names), key=lambda item: item[0]['role'] != 'outer'))
     result['loops'] = []
-    for index, loop in enumerate(loops):
-        if (not isinstance(loop, dict) or not isinstance(loop.get('closed'), bool) or
-                not allow_open and loop['closed'] is not True):
-            _fail('INVALID_PROFILE', 'Open evidence cannot silently become a closed profile', loop=index)
+    for loop, where in zip(loops, names):
+        closed = loop.get('closed')
+        if not isinstance(closed, bool) or not allow_open and closed is not True:
+            _need(f'{where}.closed', 'true or false' if allow_open else 'true, because an open outline bounds no solid', closed, 'INVALID_PROFILE')
         if 'points' in loop:
-            if not isinstance(loop['points'], list) or not (3 if loop['closed'] else 2) <= len(loop['points']) <= 1024:
-                _fail('INVALID_PROFILE', 'Polygon profile point budget exceeded or insufficient')
-            points = [_vector(p, 'profile point', state, count=2) for p in loop['points']]
-            item = {'closed': loop['closed'], 'points': points}
+            least = 3 if closed else 2
+            if not isinstance(loop['points'], list) or not least <= len(loop['points']) <= 1024:
+                _need(f'{where}.points', f'a list of {least} to 1024 points [x, y]', loop['points'], 'INVALID_PROFILE')
+            points = [_vector(p, f'{where}.points[{index}]', state, count=2) for index, p in enumerate(loop['points'])]
+            item = {'closed': closed, 'points': points}
         else:
             segments = loop.get('segments')
             if not isinstance(segments, list) or not 1 <= len(segments) <= 1024:
-                _fail('INVALID_PROFILE', 'Profile requires bounded line/arc segments')
+                _need(f'{where}.segments', 'a list of 1 to 1024 lines and arcs or one circle, unless points gives a polygon', segments, 'INVALID_PROFILE')
             normalized = []
-            for segment in segments:
-                if not isinstance(segment, dict) or segment.get('kind') not in ('line', 'arc', 'circle'):
-                    _fail('UNSUPPORTED_OPERATION', 'Only analytic line/arc/circle profiles are supported')
+            for index, segment in enumerate(segments):
+                part = f'{where}.segments[{index}]'
+                if not isinstance(segment, dict):
+                    _need(part, 'an object with kind line or arc, start, end and, for an arc, mid, or with kind circle, center and radius', segment, 'INVALID_PROFILE')
+                if segment.get('kind') not in ('line', 'arc', 'circle'):
+                    _need(f'{part}.kind', 'line, arc or circle', segment.get('kind'), 'UNSUPPORTED_OPERATION')
                 kind = segment['kind']
                 if kind == 'circle':
-                    if len(segments) != 1 or not loop['closed']:
-                        _fail('INVALID_PROFILE', 'A circle is a closed loop by itself', loop=index)
-                    normalized.append({'kind': kind, 'center': _vector(segment.get('center'), 'profile circle center', state, count=2),
-                                       'radius': _number(segment.get('radius'), 'profile circle radius', state, positive=True)})
+                    if len(segments) != 1 or not closed:
+                        _fail('INVALID_PROFILE', f'{part} must be alone in a closed loop, because it is a circle')
+                    normalized.append({'kind': kind, 'center': _vector(segment.get('center'), f'{part}.center', state, count=2),
+                                       'radius': _number(segment.get('radius'), f'{part}.radius', state, positive=True)})
                     continue
                 item = {'kind': kind}
                 for key in ('start', 'end', *(['mid'] if kind == 'arc' else [])):
-                    item[key] = _vector(segment.get(key), 'profile '+key, state, count=2)
+                    item[key] = _vector(segment.get(key), f'{part}.{key}', state, count=2)
                 normalized.append(item)
             chain = [segment for segment in normalized if segment['kind'] != 'circle']
-            following = chain[1:] + (chain[:1] if loop['closed'] else [])
-            for a, b in zip(chain, following):
+            following = chain[1:] + (chain[:1] if closed else [])
+            for index, (a, b) in enumerate(zip(chain, following)):
                 if [_resolved(v, state) for v in a['end']] != [_resolved(v, state) for v in b['start']]:
-                    _fail('INVALID_PROFILE', 'Profile segment endpoints do not close exactly')
+                    _fail('INVALID_PROFILE', f'{where}.segments[{index}].end must equal the start of segments[{(index+1) % len(chain)}]')
             points = [p for segment in chain for p in (segment['start'], segment['end'], *([segment['mid']] if segment['kind'] == 'arc' else []))]
-            item = {'closed': loop['closed'], 'segments': normalized}
+            item = {'closed': closed, 'segments': normalized}
         if radial:
-            _keep_radii_positive(points, item.get('segments', []), state)
+            _keep_radii_positive(points, item.get('segments', []), state, where)
         if 'role' in loop:
             item['role'] = loop['role']
         result['loops'].append(item)
     return result
 
 
-def _fit_tool(tool, resolve_fit):
+def _fit_tool(tool, resolve_fit, families):
     if not isinstance(tool, dict):
-        _fail('INVALID_EDIT', 'An explicit construction tool is required')
+        _need('tool', 'an object with family and geometry, or with the fit_candidate to build', tool)
     if 'fit_candidate' not in tool:
         geometry = tool.get('geometry')
         family = tool.get('family', tool.get('realization'))
-        if not isinstance(geometry, dict) or not isinstance(family, str):
-            _fail('INVALID_EDIT', 'Tool requires family and geometry, or a fitted candidate reference')
+        if not isinstance(family, str):
+            _need('tool.family', 'one of ' + ', '.join(families) + ', unless tool.fit_candidate names a fit', family)
+        if not isinstance(geometry, dict):
+            _need('tool.geometry', f'an object with the dimensions of the {family}, unless tool.fit_candidate names a fit', geometry)
         return family, copy.deepcopy(geometry), None, []
-    identity = _identity(tool['fit_candidate'], 'fit candidate')
+    identity = _identity(tool['fit_candidate'], 'tool.fit_candidate')
     member_id = tool.get('member_id')
     if member_id is not None:
-        _identity(member_id, 'fit member')
+        _identity(member_id, 'tool.member_id')
     if resolve_fit is None:
         _fail('STALE_DEPENDENCY', 'Fit candidate resolver is unavailable', fit_candidate=identity)
     candidate = resolve_fit(identity, member_id)
     if not isinstance(candidate, dict):
-        _fail('STALE_DEPENDENCY', 'Fit resolver returned no immutable candidate', fit_candidate=identity)
+        _need('tool.fit_candidate', 'the id of a candidate that lad_mesh_fit returned for this reference', identity, 'STALE_DEPENDENCY')
     if 'members' in candidate:
         if candidate.get('id') != identity:
             _fail('STALE_DEPENDENCY', 'Fit resolver returned a different candidate identity')
         members = candidate['members']
         matches = [m for m in members if member_id is None or m.get('id') == member_id]
         if len(matches) != 1:
-            _fail('AMBIGUOUS_REBIND', 'A joint candidate requires a unique explicit member', fit_candidate=identity)
+            _need('tool.member_id', f'the id of one member of {identity}: ' + ', '.join(f'{m.get("id")} ({m.get("family")})' for m in members),
+                  member_id, 'AMBIGUOUS_REBIND')
         member = matches[0]
     else:
         member = candidate
@@ -527,119 +561,124 @@ def _fit_tool(tool, resolve_fit):
     return family, copy.deepcopy(geometry), provenance, copy.deepcopy(member.get('observed_extent', candidate.get('observed_extent')) or [])
 
 
-def _extent(tool, geometry, observed, state, *, through_allowed):
+def _extent(tool, geometry, observed, state, *, through_allowed, height=None):
     extent = copy.deepcopy(tool.get('extent'))
-    if extent is None and 'height' in geometry:
-        extent = {'mode': 'depth', 'depth': geometry['height']}
+    modes = 'bounded, depth, observed or through_all' if through_allowed else 'bounded, depth or observed'
+    if extent is None and height is not None:
+        extent = {'mode': 'depth', 'depth': height}
     if not isinstance(extent, dict):
-        _fail('INSUFFICIENT_EVIDENCE', 'Choose an explicit bounded, depth, observed, or through_all construction extent')
+        _need('tool.extent', f'an object with the mode {modes}', extent, 'INSUFFICIENT_EVIDENCE')
     mode = extent.get('mode')
     if mode == 'observed':
         interval = observed.get('axial_interval', observed.get('interval')) if isinstance(observed, dict) else observed
         if not isinstance(interval, (list, tuple)) or len(interval) != 2:
             interval = geometry.get('observed_interval')
         if not isinstance(interval, (list, tuple)) or len(interval) != 2:
-            _fail('INSUFFICIENT_EVIDENCE', 'The selected fit has no finite observed axial interval')
+            _fail('INSUFFICIENT_EVIDENCE', 'tool.extent.mode must be bounded or depth, because no observed interval of this tool is known')
         extent = {'mode': 'bounded', 'interval': interval}
         mode = 'bounded'
     if mode == 'bounded':
+        name, expected = 'tool.extent.interval', 'two increasing coordinates along the axis'
         interval = extent.get('interval')
         if not isinstance(interval, (list, tuple)) or len(interval) != 2:
-            _fail('INVALID_EDIT', 'Bounded extent requires two axial coordinates')
-        values = [_number(v, 'extent', state) for v in interval]
+            _need(name, expected, interval)
+        values = [_number(v, f'{name}[{index}]', state) for index, v in enumerate(interval)]
         if _resolved(values[1], state) <= _resolved(values[0], state):
-            _fail('INVALID_EDIT', 'Bounded extent must be increasing')
+            _need(name, expected, interval)
         return {'mode': 'bounded', 'interval': values}
     if mode == 'depth':
-        return {'mode': 'depth', 'start': _number(extent.get('start', 0), 'extent start', state),
-                'depth': _number(extent.get('depth'), 'extent depth', state, positive=True)}
-    if mode == 'through_all':
-        if not through_allowed:
-            _fail('INVALID_EDIT', 'through_all requires an existing cut/intersection target')
+        return {'mode': 'depth', 'start': _number(extent.get('start', 0), 'tool.extent.start', state),
+                'depth': _number(extent.get('depth'), 'tool.extent.depth', state, positive=True)}
+    if mode == 'through_all' and through_allowed:
         result = {'mode': 'through_all'}
         if 'margin' in extent:
-            result['margin'] = _number(extent['margin'], 'construction margin', state, positive=True)
+            result['margin'] = _number(extent['margin'], 'tool.extent.margin', state, positive=True)
         return result
-    _fail('UNSUPPORTED_OPERATION', 'Unsupported construction extent', mode=mode)
+    _need('tool.extent.mode', modes + ('; through_all needs a body to cut or intersect and is not for a helical_sweep' if mode == 'through_all' else ''),
+          mode, 'INVALID_EDIT' if mode == 'through_all' else 'UNSUPPORTED_OPERATION')
 
 
 def _operand(tool, state, resolve_fit, target, operation):
-    family, geometry, provenance, observed = _fit_tool(tool, resolve_fit)
+    family, geometry, provenance, observed = _fit_tool(tool, resolve_fit, _SOLIDS)
+    if not isinstance(tool.get('realization', family), str):
+        _need('tool.realization', 'one of ' + ', '.join(_SOLIDS), tool['realization'])
     family = tool.get('realization', family).lower()
+    if family not in _SOLIDS:
+        name = 'tool.realization' if 'realization' in tool else 'tool.family' if provenance is None else 'The family of the fitted member'
+        _need(name, 'one of ' + ', '.join(_SOLIDS) + f', not {family}', family, 'UNSUPPORTED_OPERATION')
+    base = 'tool.geometry' if provenance is None else f'{provenance["fit_candidate"]} geometry'
     if 'loop_roles' in tool:
         profile_geometry = geometry.get('profile', geometry)
-        loops = profile_geometry.get('loops')
+        loops = profile_geometry.get('loops') if isinstance(profile_geometry, dict) else None
         roles = tool['loop_roles']
         if (not isinstance(loops, list) or not isinstance(roles, list) or len(roles) != len(loops) or
                 any(role not in ('outer', 'hole') for role in roles) or roles.count('outer') != 1):
-            _fail('INVALID_PROFILE', 'Explicit loop_roles must identify one outer loop and remaining holes')
+            _need('tool.loop_roles', 'a list with outer once and hole for every other loop, in the order of the loops of the profile',
+                  roles, 'INVALID_PROFILE')
         for loop, role in zip(loops, roles):
-            loop['role'] = role
+            if isinstance(loop, dict):
+                loop['role'] = role
     target_expr = f'_lad_recon_bodies[{target!r}]' if target else 'None'
     through = operation in ('cut', 'intersect') and target is not None
-    vec = lambda key, default=None, direction=False: _vector(geometry.get(key, default), key, state, direction=direction)
-    num = lambda key, positive=True: _number(geometry.get(key), key, state, positive=positive)
+    vec = lambda key, default=None, direction=False: _vector(geometry.get(key, default), f'{base}.{key}', state, direction=direction)
+    num = lambda key, **limits: _number(geometry.get(key), f'{base}.{key}', state, **limits)
+    frame = lambda x, z, key: _frame_check(x, z, state, f'{base}.x_direction', f'{base}.{key}')
     extent = None
     if family == 'box':
-        args = [vec('origin', [0, 0, 0]), vec('x_direction', [1, 0, 0], True), vec('z_direction', [0, 0, 1], True), _vector(geometry.get('size'), 'size', state)]
+        args = [vec('origin', [0, 0, 0]), vec('x_direction', [1, 0, 0], True), vec('z_direction', [0, 0, 1], True), vec('size')]
         if any(_resolved(v, state) <= 0 for v in args[-1]):
-            _fail('INVALID_EDIT', 'Box dimensions must be positive')
-        _frame_check(args[1], args[2], state)
+            _need(f'{base}.size', 'three positive numbers [x, y, z]', args[-1])
+        frame(args[1], args[2], 'z_direction')
         expression = '_lad_recon_box(' + ', '.join(_py(v) for v in args) + ')'
     elif family in ('cylinder', 'cone'):
         origin, axis = vec('origin'), vec('axis', direction=True)
-        radius = _number(geometry.get('radius'), 'radius', state,
-                         positive=family == 'cylinder', nonnegative=family == 'cone')
-        extent = _extent(tool, geometry, observed, state, through_allowed=through)
+        radius = num('radius', positive=family == 'cylinder', nonnegative=family == 'cone')
+        extent = _extent(tool, geometry, observed, state, through_allowed=through, height=geometry.get('height'))
         args = [origin, axis, radius]
         if family == 'cone':
-            if 'slope' not in geometry:
-                _fail('INVALID_EDIT', 'Cone realization requires its explicit fitted radial slope')
-            args.append(num('slope', False))
+            args.append(num('slope'))
         args.append(extent)
         expression = f'_lad_recon_{family}(' + ', '.join(_py(v) for v in args) + ', ' + target_expr + ')'
     elif family == 'sphere':
-        expression = f'cq.Solid.makeSphere({_py(num("radius"))}, cq.Vector(*{_py(vec("center"))}), angleDegrees1=-90, angleDegrees2=90)'
+        expression = f'cq.Solid.makeSphere({_py(num("radius", positive=True))}, cq.Vector(*{_py(vec("center"))}), angleDegrees1=-90, angleDegrees2=90)'
     elif family == 'torus':
         if tool.get('extent') != {'mode': 'full'}:
-            _fail('INSUFFICIENT_EVIDENCE', 'Choose extent mode full explicitly; observed torus support does not establish a complete ring')
+            _need('tool.extent', '{"mode":"full"}, which builds the whole ring', tool.get('extent'), 'INSUFFICIENT_EVIDENCE')
         center, axis = vec('center'), vec('axis', direction=True)
-        major, minor = num('major_radius'), num('minor_radius')
+        major, minor = num('major_radius', positive=True), num('minor_radius', positive=True)
         if _resolved(minor, state) >= _resolved(major, state):
-            _fail('INVALID_EDIT', 'Ring torus requires minor radius below major radius')
+            _fail('INVALID_EDIT', f'{base}.minor_radius must be below major_radius')
         extent = {'mode': 'full'}
         expression = f'_lad_recon_torus({_py(center)}, {_py(axis)}, {_py(major)}, {_py(minor)})'
     elif family == 'concentric_spherical_shell':
         if tool.get('material') != 'between_surfaces':
-            _fail('INSUFFICIENT_EVIDENCE', 'Choose material between_surfaces explicitly before constructing the spherical shell')
+            _need('tool.material', 'between_surfaces, which fills the space between the two spheres', tool.get('material'), 'INSUFFICIENT_EVIDENCE')
         center = vec('center')
-        outer, inner = num('outer_radius'), num('inner_radius')
+        outer, inner = num('outer_radius', positive=True), num('inner_radius', positive=True)
         if _resolved(inner, state) >= _resolved(outer, state):
-            _fail('INVALID_EDIT', 'Spherical shell requires inner radius below outer radius')
+            _fail('INVALID_EDIT', f'{base}.inner_radius must be below outer_radius')
         expression = f'_lad_recon_spherical_shell({_py(center)}, {_py(outer)}, {_py(inner)})'
     elif family == 'helical_sweep':
-        if 'extent' not in tool:
-            _fail('INSUFFICIENT_EVIDENCE', 'Choose an explicit finite helical sweep extent')
         extent = _extent(tool, geometry, observed, state, through_allowed=False)
         origin, axis = vec('origin'), vec('axis', direction=True)
         x_direction = vec('x_direction', [1, 0, 0], True)
-        _frame_check(x_direction, axis, state)
-        pitch = num('pitch')
+        frame(x_direction, axis, 'axis')
+        pitch = num('pitch', positive=True)
         handedness = geometry.get('handedness')
         if handedness not in ('left', 'right'):
-            _fail('INVALID_EDIT', 'Helical handedness must be left or right')
-        phase = _number(geometry.get('phase_degrees', 0), 'helical phase', state)
-        profile = _profile(geometry.get('profile'), state, radial=True)
+            _need(f'{base}.handedness', 'left or right', handedness)
+        phase = _number(geometry.get('phase_degrees', 0), f'{base}.phase_degrees', state)
+        profile = _profile(geometry.get('profile'), state, f'{base}.profile', radial=True)
         if ([_resolved(v, state) for v in profile['origin']] != [0, 0, 0] or
                 [_resolved(v, state) for v in profile['normal']] != [0, 0, 1] or
                 [_resolved(v, state) for v in profile['x_direction']] != [1, 0, 0] or
                 len(profile['loops']) != 1 or 'points' not in profile['loops'][0]):
-            _fail('INVALID_PROFILE', 'Helical profile must be one closed polygon in radius/axial-phase coordinates')
+            _fail('INVALID_PROFILE', f'{base}.profile must have one loop with points [radius, axial position] and no origin, normal, x_direction or segments')
         points = [[_resolved(v, state) for v in p] for p in profile['loops'][0]['points']]
         radial, axial = [p[0] for p in points], [p[1] for p in points]
         resolved_pitch = _resolved(pitch, state)
         if min(radial) <= 0 or max(axial)-min(axial) >= resolved_pitch:
-            _fail('INVALID_PROFILE', 'Helical profile requires positive radii and axial span below one pitch')
+            _fail('INVALID_PROFILE', f'{base}.profile.loops[0].points must have positive radii and extend along the axis by less than the pitch')
         if extent['mode'] == 'bounded':
             low, high = [_resolved(v, state) for v in extent['interval']]
         else:
@@ -651,27 +690,27 @@ def _operand(tool, state, resolve_fit, target, operation):
         expression = ('_lad_recon_helical_sweep(' + ', '.join(_py(v) for v in
                       (origin, axis, x_direction, pitch, handedness, phase, profile, extent)) + ')')
     elif family in ('profile', 'extrusion', 'rounded_rectangle_extrusion'):
-        if family == 'rounded_rectangle_extrusion' and 'extent' not in tool:
-            _fail('INSUFFICIENT_EVIDENCE', 'Choose an explicit rounded-profile construction extent')
-        profile = _profile(geometry.get('profile', geometry), state)
-        direction = _vector(geometry.get('direction', profile['normal']), 'extrusion direction', state, direction=True)
-        extent = _extent(tool, geometry, observed, state, through_allowed=through)
+        whole = 'loops' in geometry and 'profile' not in geometry
+        profile = _profile(geometry if whole else geometry.get('profile'), state, base if whole else f'{base}.profile')
+        direction = vec('direction', profile['normal'], True)
+        extent = _extent(tool, geometry, observed, state, through_allowed=through,
+                         height=None if family == 'rounded_rectangle_extrusion' else geometry.get('height'))
         expression = f'_lad_recon_extrude({_py(profile)}, {_py(direction)}, {_py(extent)}, {target_expr})'
-    elif family == 'revolution':
-        profile = _profile(geometry.get('profile'), state, radial=True)
+    else:  # revolution
+        profile = _profile(geometry.get('profile'), state, f'{base}.profile', radial=True)
         angle = tool.get('angle_degrees', geometry.get('angle_degrees'))
+        expected = 'the angle to turn, above 0 and at most 360'
         if angle is None:
-            _fail('INSUFFICIENT_EVIDENCE', 'Choose an explicit revolution angle; angular support alone is not a full revolution')
-        angle = _number(angle, 'revolution angle', state, positive=True)
-        if _resolved(angle, state) > 360:
-            _fail('INVALID_EDIT', 'Revolution angle must be at most 360 degrees')
+            _need('tool.angle_degrees', expected, code='INSUFFICIENT_EVIDENCE')
+        turned = _number(angle, 'tool.angle_degrees', state, positive=True)
+        if _resolved(turned, state) > 360:
+            _need('tool.angle_degrees', expected, angle)
+        angle = turned
         axis = vec('axis', direction=True)
         near_x = abs(_resolved(axis[0], state)) > .9*math.hypot(*(_resolved(v, state) for v in axis))
         x_direction = vec('x_direction', [0, 1, 0] if near_x else [1, 0, 0], True)
-        _frame_check(x_direction, axis, state, 'Revolution x_direction must not be parallel to its axis')
+        _frame_check(x_direction, axis, state, f'{base}.x_direction', f'{base}.axis', default='')
         expression = f'_lad_recon_revolve({_py(profile)}, {_py(vec("origin"))}, {_py(axis)}, {_py(x_direction)}, {_py(angle)})'
-    else:
-        _fail('UNSUPPORTED_OPERATION', 'This fitted family has no implemented solid realization', family=family)
     def bindings_only(value):
         if isinstance(value, dict):
             if 'parameter' in value:
@@ -688,7 +727,7 @@ def _operand(tool, state, resolve_fit, target, operation):
     return expression, realization
 
 
-def _merge_requirements(state, edit):
+def _merge_requirements(state, edit, prefix=''):
     # Omission never disables an established obligation or invariant.  The
     # initial vocabulary only adds/replaces records by an explicit stable ID.
     for name in ('constraints', 'active_invariants', 'completion_obligations'):
@@ -696,43 +735,43 @@ def _merge_requirements(state, edit):
             continue
         incoming = edit[name]
         if not isinstance(incoming, list):
-            _fail('INVALID_EDIT', name + ' must be a list of identified records')
+            _need(prefix + name, 'a list of requirements', incoming)
         old = state[name]
-        for record in incoming:
+        for index, record in enumerate(incoming):
+            where = f'{prefix}{name}[{index}]'
             if isinstance(record, str):
-                identity = _identity(record, name)
+                identity = _identity(record, where)
                 existing = [v for v in old if (v if isinstance(v, str) else v.get('id')) == identity]
                 if not existing:
                     old.append(record)
                 continue
             if not isinstance(record, dict):
-                _fail('INVALID_EDIT', name + ' records require stable IDs')
-            identity = _identity(record.get('id'), name + ' ID')
+                _need(where, "an object with id and kind, or the ID of one of the policy's requirement_definitions", record)
+            identity = _identity(record.get('id'), f'{where}.id')
             matches = [i for i, value in enumerate(old) if (value if isinstance(value, str) else value.get('id')) == identity]
             if matches and old[matches[0]] != record:
-                _fail('CONSTRAINT_CONFLICT', 'Existing requirement cannot be weakened by an ordinary edit', requirement=identity)
+                _fail('CONSTRAINT_CONFLICT', f'{where} differs from the existing requirement {identity!r}, which an edit cannot change')
             if not matches:
                 old.append(copy.deepcopy(record))
 
 
 def _custom_program(program, body_ids, bindings, state):
     if not isinstance(program, str) or not program.strip():
-        _fail('INVALID_PROGRAM', 'program_replace requires a complete source snapshot')
+        _need('programPath', 'the path of a file with the complete Python program', code='INVALID_PROGRAM')
     if len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Complete source exceeds the worker budget; source was not truncated')
     try:
         tree = ast.parse(program)
     except SyntaxError as error:
-        _fail('INVALID_PROGRAM', 'Complete CAD program is not valid Python', line=error.lineno)
-    if bindings is None:
-        if len(body_ids) != 1:
-            _fail('AMBIGUOUS_REBIND', 'Multiple bodies require explicit semantic-to-Python-variable bindings')
+        _fail('INVALID_PROGRAM', f'programPath: line {error.lineno} is not valid Python: {error.msg}')
+    if bindings is None and len(body_ids) == 1:
         bindings = {body_ids[0]: 'result'}
     if not isinstance(bindings, dict) or set(bindings) != set(body_ids):
-        _fail('INVALID_EDIT', 'Body bindings must cover exactly the declared body IDs')
-    for symbol in bindings.values():
+        _need('body_bindings', 'an object that gives the Python variable of each body in body_ids: ' + ', '.join(body_ids), bindings,
+              'AMBIGUOUS_REBIND' if bindings is None else 'INVALID_EDIT')
+    for identity, symbol in bindings.items():
         if not isinstance(symbol, str) or not symbol.isidentifier():
-            _fail('INVALID_EDIT', 'Body bindings must be Python identifiers, not executable expressions')
+            _need(f'body_bindings.{identity}', 'the name of a Python variable', symbol)
     # Python requires future imports ahead of ordinary imports. Retain their
     # complete original prefix instead of making a valid saved program fail
     # merely because this snapshot adds modeling helpers.
@@ -776,54 +815,54 @@ def compile_edit(context, revision, edit, resolve_fit=None):
     if len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Base complete source exceeds the worker budget; source was not truncated')
     dependencies, evolution, normalized, changes = [], [], [], {'body': False, 'construction': False}
-    if edit.get('operation') == 'group':
-        _merge_requirements(state, edit)
-    edits = edit.get('edits') if edit.get('operation') == 'group' else [edit]
+    grouped = edit.get('operation') == 'group'
+    if grouped:
+        _merge_requirements(state, edit, 'group: ')
+    edits = edit.get('edits') if grouped else [edit]
     if not isinstance(edits, list) or not 1 <= len(edits) <= 64:
-        _fail('RESOURCE_LIMIT', 'Atomic edit group must contain 1 to 64 operations')
+        _need('group: edits', 'a list of 1 to 64 edits', edits, 'RESOURCE_LIMIT' if isinstance(edits, list) and edits else 'INVALID_EDIT')
     for index, operation in enumerate(edits):
         if not isinstance(operation, dict):
-            _fail('INVALID_EDIT', 'Each atomic edit must be an object', operation_index=index)
+            _need(f'group: edits[{index}]', 'an object with kind and operation', operation)
+        kind, action = operation.get('kind'), operation.get('operation')
         try:
             _merge_requirements(state, operation)
-            kind, action = operation.get('kind'), operation.get('operation')
             if kind not in ('body', 'construction'):
-                _fail('INVALID_EDIT', 'Edit kind must be body or construction')
+                if 'edits' in operation and not grouped:
+                    _need('operation', 'group for an edit with edits', action)
+                _need('kind', 'body or construction', kind)
             if kind == 'construction':
                 if action not in ('add', 'create'):
-                    _fail('UNSUPPORTED_OPERATION', 'Construction edits currently add explicit immutable datums/profiles')
-                identity = _identity(operation.get('construction_id'), 'construction ID')
+                    _need('operation', 'add for the kind construction', action, 'UNSUPPORTED_OPERATION')
+                identity = _identity(operation.get('construction_id'), 'construction_id')
                 if identity in state['constructions']:
-                    _fail('AMBIGUOUS_ENTITY', 'Construction ID already exists', entity=identity)
-                family, geometry, provenance, observed = _fit_tool(operation.get('tool'), resolve_fit)
+                    _fail('AMBIGUOUS_ENTITY', f'construction_id {identity!r} exists already; give another')
+                family, geometry, provenance, observed = _fit_tool(operation.get('tool'), resolve_fit, _DATUMS)
+                if family not in _DATUMS:
+                    _need('tool.family' if provenance is None else 'The family of the fitted member',
+                          'one of ' + ', '.join(_DATUMS) + f' for a construction, not {family}', family, 'UNSUPPORTED_OPERATION')
+                base = 'tool.geometry' if provenance is None else f'{provenance["fit_candidate"]} geometry'
+                vec = lambda key, default=None, direction=False: _vector(geometry.get(key, default), f'{base}.{key}', state, direction=direction)
+                num = lambda key, **limits: _number(geometry.get(key), f'{base}.{key}', state, **limits)
                 # Validate datums/curves without inventing a finite body.
                 if family == 'plane':
-                    geometry = {'origin': _vector(geometry.get('origin'), 'plane origin', state),
-                                'normal': _vector(geometry.get('normal'), 'plane normal', state, direction=True),
-                                'x_direction': _vector(geometry.get('x_direction', [1, 0, 0]), 'plane x direction', state, direction=True)}
-                    _frame_check(geometry['x_direction'], geometry['normal'], state)
+                    normalized_geometry = {'origin': vec('origin'), 'normal': vec('normal', direction=True),
+                                           'x_direction': vec('x_direction', [1, 0, 0], True)}
+                    _frame_check(normalized_geometry['x_direction'], normalized_geometry['normal'], state, f'{base}.x_direction', f'{base}.normal')
                 elif family in ('axis', 'line'):
-                    geometry = {'origin': _vector(geometry.get('origin'), 'axis origin', state),
-                                'direction': _vector(geometry.get('direction', geometry.get('axis')), 'axis direction', state, direction=True)}
+                    normalized_geometry = {'origin': vec('origin'), 'direction': vec('direction', geometry.get('axis'), True)}
                 elif family == 'circle':
-                    geometry = {'center': _vector(geometry.get('center'), 'circle center', state),
-                                'normal': _vector(geometry.get('normal'), 'circle normal', state, direction=True),
-                                'radius': _number(geometry.get('radius'), 'circle radius', state, positive=True)}
+                    normalized_geometry = {'center': vec('center'), 'normal': vec('normal', direction=True), 'radius': num('radius', positive=True)}
                 elif family == 'profile':
-                    geometry = _profile(geometry, state, allow_open=True)
+                    normalized_geometry = _profile(geometry, state, base, allow_open=True)
                 elif family in ('cylinder', 'cone'):
-                    normalized_geometry = {'origin': _vector(geometry.get('origin'), family+' origin', state),
-                                           'axis': _vector(geometry.get('axis'), family+' axis', state, direction=True),
-                                           'radius': _number(geometry.get('radius'), family+' radius', state,
-                                                             positive=family == 'cylinder', nonnegative=family == 'cone')}
+                    normalized_geometry = {'origin': vec('origin'), 'axis': vec('axis', direction=True),
+                                           'radius': num('radius', positive=family == 'cylinder', nonnegative=family == 'cone')}
                     if family == 'cone':
-                        normalized_geometry['slope'] = _number(geometry.get('slope'), 'cone slope', state)
-                    geometry = normalized_geometry
-                elif family == 'sphere':
-                    geometry = {'center': _vector(geometry.get('center'), 'sphere center', state),
-                                'radius': _number(geometry.get('radius'), 'sphere radius', state, positive=True)}
-                else:
-                    _fail('UNSUPPORTED_OPERATION', 'Construction-only family is unavailable', family=family)
+                        normalized_geometry['slope'] = num('slope')
+                else:  # sphere
+                    normalized_geometry = {'center': vec('center'), 'radius': num('radius', positive=True)}
+                geometry = normalized_geometry
                 state['constructions'][identity] = {'id': identity, 'family': family, 'geometry': geometry,
                                                      'observed_extent': observed, 'fit': provenance}
                 if provenance:
@@ -832,13 +871,17 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 normalized.append({'kind': kind, 'operation': action, 'construction_id': identity})
                 evolution.append({'entity': identity, 'relationship': 'generated', 'category': 'construction'})
                 continue
+            if action not in _OPERATIONS:
+                _need('operation', 'one of ' + ', '.join(_OPERATIONS) + ' for the kind body', action, 'UNSUPPORTED_OPERATION')
             if action == 'program_replace':
+                if grouped and 'program' not in operation:
+                    _fail('UNSUPPORTED_OPERATION', 'program_replace takes the file at programPath only outside a group')
                 ids = operation.get('body_ids', ['body-main'])
                 if not isinstance(ids, list) or not ids or len(ids) > 256:
-                    _fail('INVALID_EDIT', 'program_replace requires bounded semantic body IDs')
-                ids = [_identity(value, 'body ID') for value in ids]
+                    _need('body_ids', 'a list of 1 to 256 body IDs', ids)
+                ids = [_identity(value, f'body_ids[{position}]') for position, value in enumerate(ids)]
                 if len(set(ids)) != len(ids):
-                    _fail('AMBIGUOUS_ENTITY', 'Body IDs must be unique')
+                    _fail('AMBIGUOUS_ENTITY', 'body_ids must not name a body twice')
                 program = _custom_program(operation.get('program'), ids, operation.get('body_bindings'), state)
                 state['body_ids'], state['generated_program'] = ids, True
                 changes['body'] = True
@@ -848,29 +891,30 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             if action == 'update_parameters':
                 values = operation.get('values')
                 if not isinstance(values, dict) or not values:
-                    _fail('INVALID_EDIT', 'update_parameters requires explicit bound parameter values')
+                    _need('values', 'an object with the new number of each parameter to change', values)
                 if not state['generated_program'] or not program:
-                    _fail('UNSUPPORTED_OPERATION', 'Program has no explicit generated parameter bindings; replace its complete source instead')
+                    _fail('UNSUPPORTED_OPERATION', 'values cannot change, because no body of this revision was built with parameters')
                 for key, value in values.items():
                     if key not in state['parameter_bindings']:
-                        _fail('UNKNOWN_PARAMETER', 'Cannot edit an undeclared program parameter', parameter=key)
+                        known = ', '.join(state['parameter_bindings']) or 'none'
+                        _fail('UNKNOWN_PARAMETER', f'values.{key} is not a parameter of the program, which has: {known}')
                     binding = state['parameter_bindings'][key]
                     if binding.get('fixed'):
-                        _fail('CONSTRAINT_CONFLICT', 'Parameter is fixed', parameter=key)
-                    binding['value'] = _plain_number(value, key)
-                    _check_parameter(key, binding)
+                        _fail('CONSTRAINT_CONFLICT', f'values.{key} cannot change, because the parameter is fixed')
+                    binding['value'] = _plain_number(value, f'values.{key}')
+                    _check_parameter(key, binding, f'values.{key}')
                 program = _seed(program, state)
                 changes['body'] = bool(state['body_ids'])
                 evolution.extend({'entity': identity, 'relationship': 'modified', 'category': 'body', 'reason': 'complete program regeneration'} for identity in state['body_ids'])
                 normalized.append({'kind': kind, 'operation': action, 'values': copy.deepcopy(values)})
                 continue
             target = operation.get('target_body', operation.get('body_id', 'body-main' if action == 'create' else None))
-            target = _identity(target, 'target body')
+            target = _identity(target, 'target_body')
             if action == 'create':
                 if target in state['body_ids']:
-                    _fail('AMBIGUOUS_ENTITY', 'Body ID already exists', entity=target)
+                    _fail('AMBIGUOUS_ENTITY', f'target_body {target!r} exists already; give another')
             elif target not in state['body_ids']:
-                _fail('UNKNOWN_ENTITY', 'Target body does not exist in the selected revision', entity=target)
+                _fail('UNKNOWN_ENTITY', f'target_body {target!r} does not exist; the bodies are: ' + (', '.join(state['body_ids']) or 'none'))
             if not program:
                 program = _header(state)
                 state['generated_program'] = True
@@ -882,25 +926,26 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             label = f'operation {index}: {action} {target}'
             prefix = f'\n# {label}\n'
             if action == 'fillet':
-                radius = _number(operation.get('radius'), 'fillet radius', state, positive=True)
+                radius = _number(operation.get('radius'), 'radius', state, positive=True)
                 anchors = operation.get('edges', operation.get('edge_anchors'))
                 if not isinstance(anchors, list) or not 1 <= len(anchors) <= 256:
-                    _fail('INVALID_EDIT', 'Fillet requires bounded semantic geometric edge anchors')
+                    _need('edges', 'a list of 1 to 256 objects with point and max_distance', anchors)
                 selected = []
-                for anchor in anchors:
+                for position, anchor in enumerate(anchors):
+                    where = f'edges[{position}]'
                     if not isinstance(anchor, dict):
-                        _fail('INVALID_EDIT', 'Fillet anchor must be an object')
-                    item = {'point': _vector(anchor.get('point'), 'edge anchor', state),
-                            'max_distance': _number(anchor.get('max_distance'), 'anchor bound', state, positive=True)}
+                        _need(where, 'an object with point, max_distance and optionally adjacent_surfaces', anchor)
+                    item = {'point': _vector(anchor.get('point'), f'{where}.point', state),
+                            'max_distance': _number(anchor.get('max_distance'), f'{where}.max_distance', state, positive=True)}
                     if 'adjacent_surfaces' in anchor:
                         families = anchor['adjacent_surfaces']
                         if not isinstance(families, list) or not 1 <= len(families) <= 2 or any(not isinstance(v, str) for v in families):
-                            _fail('INVALID_EDIT', 'Edge adjacency must identify one or two surface families')
+                            _need(f'{where}.adjacent_surfaces', 'a list with the surface types of the faces at the edge, such as ["plane", "cylinder"]', families)
                         item['adjacent_surfaces'] = [v.lower() for v in families]
                     selected.append(item)
                 expression = f'_lad_recon_fillet(_lad_recon_bodies[{target!r}], {_py(radius)}, {_py(selected)}, {target!r})'
                 realized = {'family': 'fillet', 'radius': radius, 'edge_anchors': selected}
-            elif action in ('create', 'fuse', 'cut', 'intersect'):
+            else:
                 expression, realized = _operand(operation.get('tool'), state, resolve_fit,
                                                 None if action == 'create' else target, action)
                 if action != 'create':
@@ -908,8 +953,6 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                     expression = f'_lad_recon_bodies[{target!r}].{method}({expression})'
                 if realized.get('fit'):
                     dependencies.append(realized['fit'])
-            else:
-                _fail('UNSUPPORTED_OPERATION', 'Unsupported typed body operation', operation=action)
             prefix += 'try:\n'
             prefix += f'    _lad_recon_bodies[{target!r}] = _lad_recon_one({expression}, {target!r})\n'
             prefix += f'except Exception as _lad_recon_error:\n    raise ValueError({label!r} + ": " + str(_lad_recon_error)) from _lad_recon_error\n'
@@ -920,9 +963,9 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 state['body_ids'].append(target)
             feature = operation.get('feature_id')
             if feature is not None:
-                feature = _identity(feature, 'feature ID')
+                feature = _identity(feature, 'feature_id')
                 if feature in state['features']:
-                    _fail('AMBIGUOUS_ENTITY', 'Feature ID already exists', entity=feature)
+                    _fail('AMBIGUOUS_ENTITY', f'feature_id {feature!r} exists already; give another')
                 state['features'][feature] = {'id': feature, 'body_id': target, 'operation': action,
                                                'realization': realized,
                                                'construction_intent_only': True}
@@ -934,6 +977,8 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             changes['body'] = True
         except EditError as error:
             error.details.setdefault('operation_index', index)
+            named = f': {action}' if isinstance(action, str) and action in (*_OPERATIONS, 'add') else ''
+            error.args = (f'operation {index}{named}: {error}',)
             raise
     if program and len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Complete replay program exceeds the worker source budget; source was not truncated')

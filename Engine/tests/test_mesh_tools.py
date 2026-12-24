@@ -193,6 +193,19 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertEqual(missing["source_selection"]["triangle_ids"],[2,3]);self.assertAlmostEqual(missing["measurements"]["area"],1.5*8)
             nothing=ask(20,30);self.assertEqual((nothing["status"],nothing["diagnostics"][0]["code"]),("ok","EMPTY_SELECTION"))
 
+    def test_refused_edits_say_what_is_wrong(self):
+        # The code and message are all that reaches the agent.
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
+            context=opened["payload"]["context"];revision=opened["payload"]["revision"]
+            for tool,code,message in [
+                    ({"fit_candidate":"fit-unknown"},"STALE_DEPENDENCY","operation 0: create: tool.fit_candidate must be the id of a candidate that lad_mesh_fit returned for this reference"),
+                    ({"family":"sphere","geometry":{"center":[0,0,0]}},"INVALID_EDIT","operation 0: create: tool.geometry.radius is missing; it must be a positive number")]:
+                _,record,_=calls.call("try_edit",contextAsset=context,revisionAsset=revision,fitsAsset=[],editAsset={"kind":"body","operation":"create","tool":tool})
+                self.assertEqual(record["status"],"error")
+                self.assertEqual([(item["code"],item["message"]) for item in record["diagnostics"]],[(code,message)])
+
     def test_reference_geometry_travels_once_as_binary_arrays(self):
         import struct
         mesh=box_mesh()

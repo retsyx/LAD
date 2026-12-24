@@ -339,6 +339,26 @@ def _cylinder_requirement(shape,requirement):
     return _result_requirement(requirement,"pass",method="actual exposed analytic cylinder/regular trim checks and native through-path intersection",matched_faces=matches)
 
 
+# The keys each kind of requirement reads as numbers, with their count, and those it needs.
+_FEATURE_KEYS={"axis":3,"radius":0,"origin":3,"axial_range":2,"tolerance":0},("axis","radius")
+_REQUIREMENT_KEYS={"body_count":({},()),"volume":({"tolerance":0},()),"bounds":({"minimum":3,"maximum":3,"tolerance":0},("minimum","maximum")),
+                   "cylinder":_FEATURE_KEYS,"bore":_FEATURE_KEYS,"through_bore":_FEATURE_KEYS}
+
+
+def _check_keys(requirement):
+    """Name the key of a requirement that is missing or can't be read, and what belongs there."""
+    kind=requirement.get("kind")
+    if not isinstance(kind,str) or kind not in _REQUIREMENT_KEYS:raise ValueError("kind must be one of "+", ".join(_REQUIREMENT_KEYS))
+    keys,needed=_REQUIREMENT_KEYS[kind]
+    for key,count in keys.items():
+        value=requirement.get(key);expected={0:"a number",2:"two increasing numbers",3:"three numbers [x, y, z]"}[count]
+        if value is None and key in needed:raise ValueError(f"{key} is missing; it must be {expected}")
+        if key not in requirement or value is None and key=="axial_range":continue
+        try:array=np.asarray(value,float)
+        except (ValueError,TypeError,OverflowError):array=np.empty(0)
+        if array.shape!=((count,) if count else ()) or not np.isfinite(array).all():raise ValueError(f"{key} must be {expected}")
+
+
 def check_requirements(context,target,requirements):
     """Check immutable predicates against the actual target, never fit metadata."""
     if not isinstance(requirements,list):raise ValueError("Requirements must be a list")
@@ -354,22 +374,22 @@ def check_requirements(context,target,requirements):
         kind=requirement.get("kind")
         if shape is None or shape.isNull() or not shape.Solids():results.append(_result_requirement(requirement,"fail","Required solid is absent"));continue
         try:
+            _check_keys(requirement)
             if kind=="body_count":
                 count=requirement.get("count",requirement.get("value"))
-                if type(count) is not int or count<1:raise ValueError("Body count must be a positive integer")
+                if type(count) is not int or count<1:raise ValueError("count must be a positive integer")
                 actual=len(shape.Solids());results.append(_result_requirement(requirement,"pass" if actual==count else "fail",observed=actual,expected=count))
             elif kind=="volume":
                 value=sum(context["measure_shape"](s,volume=True)[0] for s in shape.Solids());low=requirement.get("minimum",-math.inf);high=requirement.get("maximum",math.inf);tol=float(requirement.get("tolerance",1e-8))
-                if any(isinstance(requirement[k],bool) or not isinstance(requirement[k],(int,float)) or not math.isfinite(requirement[k]) for k in ("minimum","maximum") if k in requirement) or not math.isfinite(tol) or tol<=0 or low>high:raise ValueError("Volume limits and tolerance must be finite, positive-tolerance ordered numbers")
+                if any(isinstance(requirement[k],bool) or not isinstance(requirement[k],(int,float)) or not math.isfinite(requirement[k]) for k in ("minimum","maximum") if k in requirement) or not math.isfinite(tol) or tol<=0 or low>high:raise ValueError("minimum and maximum must be numbers in increasing order, and tolerance a positive number")
                 status="fail" if value<low-tol or value>high+tol else "inconclusive" if abs(value-low)<=tol or abs(value-high)<=tol else "pass"
                 results.append(_result_requirement(requirement,status,observed=value,units=context["units"]+"^3",method="OCCT native volume integrals with declared tolerance",tolerance=tol))
             elif kind=="bounds":
                 low=_numbers(requirement["minimum"]);high=_numbers(requirement["maximum"]);b=shape.BoundingBox();actual_low=np.asarray([b.xmin,b.ymin,b.zmin]);actual_high=np.asarray([b.xmax,b.ymax,b.zmax]);tol=float(requirement.get("tolerance",1e-6))
-                if np.any(high<low) or not math.isfinite(tol) or tol<=0:raise ValueError("Bounds and tolerance must be ordered finite values with positive tolerance")
+                if np.any(high<low) or not math.isfinite(tol) or tol<=0:raise ValueError("minimum must not exceed maximum, and tolerance must be positive")
                 status="pass" if np.all(actual_low>=low-tol) and np.all(actual_high<=high+tol) else "fail"
                 results.append(_result_requirement(requirement,status,observed={"minimum":actual_low.tolist(),"maximum":actual_high.tolist()},method="native analytic bounding box containment",tolerance=tol))
-            elif kind in {"cylinder","bore","through_bore"}:results.append(_cylinder_requirement(shape,requirement))
-            else:results.append(_result_requirement(requirement,"inconclusive","Unsupported realized-geometry requirement predicate"))
+            else:results.append(_cylinder_requirement(shape,requirement))
         except (ValueError,KeyError,TypeError) as error:results.append(_result_requirement(requirement,"inconclusive",str(error)))
         except Exception as error:results.append(_result_requirement(requirement,"inconclusive",f"Native requirement check did not complete: {error}"))
     return results

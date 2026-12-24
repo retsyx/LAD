@@ -297,7 +297,7 @@ class ProgramEditTests(unittest.TestCase):
                                 for o, u, v, w in zip((1, 2, 3), first, second, along)]
                     for got, value in zip(cq.Shape.centerOfMass(shape).toTuple(), expected):
                         self.assertAlmostEqual((got - value) / size, 0, places=7)
-        with self.assertRaisesRegex(EditError, 'x_direction must not be parallel to its axis'):
+        with self.assertRaisesRegex(EditError, 'tool.geometry.x_direction must not be parallel to tool.geometry.axis'):
             turned([3, -4, 12], [-6, 8, -24], 360)
         plan = turned([{'parameter': 'lean', 'value': 1}, 0, 1], [0, 0, 1], 360)
         self.assertAlmostEqual(build(plan).Volume(), 168 * math.pi, places=7)
@@ -343,7 +343,8 @@ class ProgramEditTests(unittest.TestCase):
             with self.assertRaises(EditError) as caught:
                 turned(loop)
             self.assertEqual((caught.exception.code, str(caught.exception)),
-                             ('INVALID_PROFILE', 'Revolution profile cannot cross the axis'))
+                             ('INVALID_PROFILE', 'operation 0: create: tool.geometry.profile.loops[0] must not cross the axis: '
+                              'the first coordinate of its points or segments is a radius'))
         turned({'segments': [{'kind': 'arc', 'start': d, 'mid': e, 'end': f}, {'kind': 'line', 'start': f, 'end': d}]})
 
     def test_sphere_and_cone_apex_realizations_are_native_solids(self):

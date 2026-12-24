@@ -171,12 +171,11 @@ them when their native validity and comparison methods are supported. A small
 patch can legitimately return several families and weakly determined parameters.
 
 A profile's `sampled_maximum` is its greatest distance from the section's points
-and straight segments. A full circle is one segment,
-`{"kind":"circle","center":[x,y],"radius":r}`, alone in its closed loop. The sides
-of a triangle, square, pentagon or hexagon are lines. More sides may be a coarsely
-meshed arc: when they leave the arc by more than the allowed deviation, the fit is
-`partial` and has a candidate with straight sides (up to 12) and one with arcs,
-marked `arcs_or_straight_sides`.
+and straight segments. A full circle is one `circle` segment, alone in its closed
+loop. The sides of a triangle, square, pentagon or hexagon are lines. More sides
+may be a coarsely meshed arc: when they leave the arc by more than the allowed
+deviation, the fit is `partial` and has a candidate with straight sides (up to 12)
+and one with arcs, marked `arcs_or_straight_sides`.
 
 An `extrusion` needs two or more parallel sections with the same closed outlines.
 They and the source surface between them must keep to the profile within the fitting
@@ -187,11 +186,6 @@ tolerance; otherwise `NOT_ONE_EXTRUSION` says by how much they leave it. With
 A `revolution` is fitted to all of the selected surface, without sections. Triangles
 that do not turn about its axis, such as those of a flat, a keyway or an off-center
 hole, are reported in the same way as `NOT_ONE_REVOLUTION`.
-
-A revolution turns its profile, in radius and height coordinates, counterclockwise
-about `axis` by `angle_degrees`. It starts in the half plane of `x_direction`, of
-which only the part perpendicular to the axis counts. The default is `[1,0,0]`, or
-`[0,1,0]` for an axis near X.
 
 Constraints JSON is an array. A fixed constraint uses `kind:"fixed"`,
 `parameter`, `value`, and `member` or `evidence_ref` (the target is optional for
@@ -217,43 +211,78 @@ can still be combined in an atomic edit group.
 
 ## Typed edits and complete programs
 
-An edit has `kind: "body" | "construction"` and an `operation`. A body operation
-names a stable `target_body`. A tool either names a fitted candidate/member or
-supplies a compact explicit family and geometry. Finite extent is an explicit
-decision (`observed`, `bounded`, `depth`, or `through_all` where supported).
+The file at `editPath` holds one edit, like each of these lines:
 
 ```json
-{"kind":"body","operation":"create","target_body":"body-main","tool":{"family":"box","geometry":{"origin":[0,0,0],"size":[20,20,8]}}}
+{"kind":"body","operation":"create","target_body":"body-main","feature_id":"base","tool":{"family":"box","geometry":{"size":[{"parameter":"base-width","value":20,"min":1,"max":40},20,8]}}}
+{"kind":"body","operation":"cut","target_body":"body-main","tool":{"fit_candidate":"fit-...","member_id":"member-...","extent":{"mode":"through_all"}}}
+{"kind":"body","operation":"fillet","target_body":"body-main","radius":1,"edges":[{"point":[0,0,4],"max_distance":0.01,"adjacent_surfaces":["plane","plane"]}]}
+{"kind":"body","operation":"update_parameters","values":{"base-width":22}}
+{"kind":"construction","operation":"add","construction_id":"bore-axis","tool":{"family":"line","geometry":{"origin":[10,10,0],"direction":[0,0,1]}}}
+{"operation":"group","edits":[{"kind":"body","operation":"create","target_body":"knob","tool":{"family":"cylinder","geometry":{"origin":[40,0,0],"axis":[0,0,1],"radius":5},"extent":{"mode":"depth","depth":4}}},{"kind":"body","operation":"fuse","target_body":"knob","tool":{"family":"sphere","geometry":{"center":[40,0,4],"radius":3}}}]}
+{"kind":"body","operation":"program_replace","body_ids":["plate","pin"],"body_bindings":{"plate":"plate_solid","pin":"pin_solid"}}
 ```
+
+- `create`, `fuse`, `cut` and `intersect` take the same keys and leave one solid
+  in `target_body`, by default `body-main` for `create`. `feature_id`, also for
+  a `fillet`, is an optional new name.
+- Each of a fillet's `edges` finds the only edge within `max_distance` of
+  `point`. The optional `adjacent_surfaces` are the surface types of the faces
+  on both its sides, such as `plane`, `cylinder` or `bspline`.
+- Any number in a tool or fillet can be a parameter, with optional `min`, `max`
+  and `"fixed":true`. `{"parameter":"base-width"}` uses it again.
+- A `construction` keeps a datum or profile, which needs no body and is never
+  part of the delivered solid.
+- A `group` applies all of its 1 to 64 edits or none.
+
+A `tool` names a fit, or gives a `family` and a `geometry` with the keys of a
+fit's geometry:
 
 ```json
-{"kind":"body","operation":"cut","target_body":"body-main","feature_id":"central-bore","tool":{"fit_candidate":"fit-...","member_id":"member-...","extent":{"mode":"through_all"}}}
+{"family":"box","geometry":{"origin":[0,0,0],"x_direction":[1,0,0],"z_direction":[0,0,1],"size":[20,20,8]}}
+{"family":"cylinder","geometry":{"origin":[0,0,0],"axis":[0,0,1],"radius":3},"extent":{"mode":"bounded","interval":[-1,5]}}
+{"family":"cone","geometry":{"origin":[0,0,0],"axis":[0,0,1],"radius":3,"slope":-0.5},"extent":{"mode":"depth","depth":4,"start":0}}
+{"family":"sphere","geometry":{"center":[0,0,0],"radius":3}}
+{"family":"torus","geometry":{"center":[0,0,0],"axis":[0,0,1],"major_radius":5,"minor_radius":1},"extent":{"mode":"full"}}
+{"family":"concentric_spherical_shell","geometry":{"center":[0,0,0],"outer_radius":5,"inner_radius":4},"material":"between_surfaces"}
+{"family":"extrusion","geometry":{"direction":[0,0,1],"profile":{"origin":[0,0,0],"normal":[0,0,1],"x_direction":[1,0,0],"loops":[{"closed":true,"segments":[{"kind":"line","start":[0,0],"end":[10,0]},{"kind":"arc","start":[10,0],"mid":[5,5],"end":[0,0]}]},{"closed":true,"segments":[{"kind":"circle","center":[5,2],"radius":1}]}]}},"extent":{"mode":"depth","depth":5}}
+{"family":"revolution","geometry":{"origin":[0,0,0],"axis":[0,0,1],"x_direction":[1,0,0],"profile":{"loops":[{"closed":true,"points":[[0,0],[2,0],[1,3],[0,3]]}]}},"angle_degrees":360}
+{"family":"helical_sweep","geometry":{"origin":[0,0,0],"axis":[0,0,1],"x_direction":[1,0,0],"pitch":2,"handedness":"right","phase_degrees":0,"profile":{"loops":[{"closed":true,"points":[[4,0],[5,0.5],[4,1]]}]}},"extent":{"mode":"bounded","interval":[0,6]}}
 ```
 
-Body operations include `create`, `fuse`, `cut`, `intersect`, `fillet`, explicit
-`update_parameters`, and `program_replace`. A `group` with `edits[]` executes
-atomically. Construction `add` keeps datums/profiles separately and can commit
-with no body. Construction objects never leak into the delivered solid.
+- Optional are `x_direction`, `z_direction`, `normal`, `phase_degrees`, `start`
+  and the `origin` of a box or profile, with the defaults shown, and
+  `direction`, by default the profile's normal.
+- Only the part of an `x_direction` perpendicular to the normal or axis counts.
+- `extent` can also be `observed`, the interval of the fit's evidence, or, to cut
+  or intersect, `through_all` with an optional `margin`. Positions are measured
+  along the axis or direction from the origin.
+- A fit also needs the `extent`, `material` or `angle_degrees` of its family,
+  which the evidence does not establish.
+- A cone has its `radius` at the origin; `slope` is the change per mm of axis.
+- The first loop of a profile is the outline and the others are holes, unless
+  every loop has a `role`, `outer` or `hole`. A fit with several loops needs one
+  for each in the tool: `"loop_roles":["outer","hole"]`. Fits of the families
+  `profile` and `rounded_rectangle_extrusion` are extruded.
+- A revolution turns its profile, in radius and height coordinates,
+  counterclockwise about `axis` by `angle_degrees`. It starts in the half plane
+  of `x_direction`, by default `[0,1,0]` for an axis near X.
+- A helix turns one polygon in the same coordinates, shorter than its pitch. Its
+  phase is tied to the origin for any extent, and it has at most 128 turns.
+- `realization` builds a fit as another family with the same keys.
 
-Specialized fitted tools use these explicit construction decisions:
+A construction takes no extent. Its families are `line`, `cylinder`, `cone`,
+`sphere`, `profile`, also with `"closed":false`, and:
 
-- `torus`: choose `extent:{"mode":"full"}` to extend the observed toroidal
-  surface to a complete ring torus. Only positive embedded ring radii are supported.
-- `rounded_rectangle_extrusion`: use the fitted exact line/arc `profile` and
-  choose `observed`, `bounded`, `depth`, or `through_all` extent as for an extrusion.
-- `helical_sweep`: choose a finite `observed`, `bounded`, or `depth` extent.
-  Profile coordinates are radius and axial phase in millimeters. Pitch,
-  handedness and phase remain tied to the fitted origin even when clipping to a
-  nonintegral or negative axial interval. Through-all and more than 128 generated
-  turns are unsupported.
-- `concentric_spherical_shell`: choose `material:"between_surfaces"` to construct
-  the material between the fitted inner and outer spheres. Recognition alone
-  does not establish that this is the intended material.
+```json
+{"family":"plane","geometry":{"origin":[0,0,8],"normal":[0,0,1],"x_direction":[1,0,0]}}
+{"family":"circle","geometry":{"center":[10,10,8],"normal":[0,0,1],"radius":3}}
+```
 
-`program_replace` references a **complete** self-contained workspace Python
-program through the tool's `programPath`. Its edit JSON can declare `body_ids`
-and explicit body bindings. It enables the full bundled CadQuery/OCP vocabulary
-without a feature-node graph interpreter. Never inline program source in tool
+`program_replace`, outside a group, takes a **complete** self-contained Python
+program from the tool's `programPath`. `body_bindings` gives the variable with
+the solid of each of `body_ids`. Omit both for one body, `body-main`, in
+`result`. Never inline program source in tool
 arguments or import generated BREP/STEP/meshes. Complete program snapshots are
 the replay truth; native geometry and previews are temporary task data.
 LAD adds its own `_lad_recon_*` helpers around the supplied source, and the
@@ -262,16 +291,8 @@ helpers, imports OCP, looks names up dynamically, or builds faces, shells and
 polygon wires directly stays `inconclusive`: its preview can be inspected but
 not committed.
 
-Typed dimensions may use explicit bindings such as
-`{"parameter":"base-width","value":20,"min":1}`. Later `update_parameters`
-with `values:{"base-width":22}` regenerates the complete program and dependent
-operations. Fixed bindings remain fixed. Arbitrary programs without bindings
-are revised by replacing their complete source.
-
-Semantic body/feature IDs persist in source and metadata. Fillets resolve bounded
-geometric anchors and optional adjacent-surface families, never saved native
-edge indices. Ambiguous rebinding fails explicitly. Operations do not silently
-reduce radii, heal geometry or increase tolerances to make a preview pass.
+Operations do not silently reduce radii, heal geometry or increase tolerances to
+make a preview pass.
 
 ## Intermediate validity and final acceptance
 
@@ -284,9 +305,20 @@ Keep these distinct:
 
 `completion_obligations` describe required finished features. They may remain
 unresolved while building an intermediate solid. `active_invariants` protect
-established features and must pass each ordinary commit. Omitting a requirement
-from an edit cannot disable it. A valid base that fills a future bore is normal
-intermediate progress. Improving one scalar distance on every step is unnecessary.
+established features and, like `constraints`, must pass each ordinary commit. A
+valid base that fills a future bore is normal intermediate progress. Improving
+one scalar distance on every step is unnecessary. Every edit or group can add
+records to these lists, but not change or remove one:
+
+```json
+{"active_invariants":[{"id":"one-body","kind":"body_count","count":1},{"id":"envelope","kind":"bounds","minimum":[0,0,0],"maximum":[20,20,8]},{"id":"material","kind":"volume","minimum":2900,"maximum":3000},{"id":"bore","kind":"through_bore","origin":[10,10,0],"axis":[0,0,1],"radius":3,"tolerance":0.01,"axial_range":[0,8]}]}
+```
+
+`cylinder` and `bore` take the keys of `through_bore`, and `bounds` and `volume`
+also a `tolerance`. `origin`, `tolerance`, `axial_range` and each limit of a
+volume are optional. Other kinds remain unresolved. `"mandatory":false` keeps a
+record from deciding final acceptance. A string in a list is the ID of a record
+in the policy's `requirement_definitions`, an object with the records by ID.
 
 Reference `policyPath` can declare `reference_interpretation`, requirement lists,
 and bounded `fit_policy`, `query_policy`, `compare_policy` settings. Unsupported
@@ -302,11 +334,7 @@ For a justified single closed source boundary, the interpretation record is:
 This declares the intended material interpretation; the final audit still checks
 closure, orientation, embedding and topology. Explicit disjoint bodies can use
 `nesting:"explicit"`. General nested/contacting-shell interpretation remains
-inconclusive. Requirement predicates include `body_count` with `count`, `volume`
-with `minimum`/`maximum`, bounding-box containment, and exposed `cylinder`, `bore`
-or `through_bore` with `origin`, `axis`, `radius`, `tolerance` and optional
-`axial_range`. Unknown predicates remain unresolved. Stable string references
-can resolve through `requirement_definitions` in the policy.
+inconclusive.
 
 `fit_policy` supports `sample_budget` (16–10000), `max_candidates` (1–16), local
 `distance_tolerance` and Boolean `allow_partial`. `query_policy` supports
@@ -331,7 +359,6 @@ matching full accepted report. It validates solid STEP readback and compares the
 readback against the original source under the same allowance. A refused export
 keeps no file and gives the reasons in `diagnostics`. An unaccepted
 reconstruction artifact cannot bypass this gate through `lad_export_step`.
-An explicit intermediate-delivery choice leaves this checked-export gate intact.
 
 There is no triangle-per-face, disguised spline-facet, or generated-geometry
 import fallback. Keep iterating from localized evidence while useful changes

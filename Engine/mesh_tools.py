@@ -411,8 +411,8 @@ def _perform(spec,directory,output,threads,worker,results):
             if spec.get("programAsset"):edit["program"]=read_asset(directory,spec["programAsset"],worker.MAX_SCRIPT_BYTES).read_text()
             fits=read_json(directory,spec["fitsAsset"]) if spec.get("fitsAsset") else []
             def resolve_fit(ref,*_args):
-                record=next(item for item in fits if item["id"]==ref)
-                _dependencies(record,context,revision)
+                record=next((item for item in fits if item["id"]==ref),None)
+                if record:_dependencies(record,context,revision)
                 return record
             plan=compile_edit(context,revision,edit,resolve_fit=resolve_fit)
             script=plan.get("script")
