@@ -173,7 +173,7 @@ final class CADAgentMeshToolsTests: XCTestCase {
         try write(["kind": "body", "operation": "create", "target_body": "body-main",
                    "tool": ["family": "box", "geometry": ["size": [2, 3, ["parameter": "height", "value": 2]]]]], "edit.json")
         let first = try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: ["contextID": context, "revisionID": r0, "editPath": "edit.json"]))
-        let firstPayload = try XCTUnwrap(first["payload"] as? [String: Any])
+        let firstPayload = try XCTUnwrap(first["payload"] as? [String: Any], String(describing: first))
         XCTAssertEqual(firstPayload["commit_eligible"] as? Bool, true, String(describing: first))
         XCTAssertEqual((firstPayload["quick_comparison"] as? [String: Any])?["cache_reuse"] as? String, "base comparison computed")
         let repeated = try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: ["contextID": context, "revisionID": r0, "editPath": "edit.json"]))

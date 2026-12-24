@@ -62,14 +62,33 @@ jobs:
 
       - name: Run Swift and engine tests
         id: tests
+        env:
+          LAD_RUN_SANDBOX_TESTS: '1'
         run: |
           .github/scripts/sample_memory.sh > "$RUNNER_TEMP/memory.log" &
           sampler=$!
           trap 'kill "$sampler"' EXIT
-          Scripts/test.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+          Scripts/test.sh -v 2>&1 | tee "$RUNNER_TEMP/test.log"
 
+      # The Swift tests that the step above skipped for want of the CAD engine.
+      # The limit leaves time for the report if one of them hangs.
+      - name: Run Swift tests with the CAD engine
+        id: engine-tests
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        timeout-minutes: 60
+        env:
+          LAD_RUN_ENGINE_TESTS: '1'
+        run: |
+          .github/scripts/sample_memory.sh > "$RUNNER_TEMP/engine-memory.log" &
+          sampler=$!
+          trap 'kill "$sampler"' EXIT
+          .github/scripts/run_engine_tests.sh "$RUNNER_TEMP/test.log" 2>&1 | tee "$RUNNER_TEMP/engine-test.log"
+
+      # Fails if a test was skipped that CI must run.
       - name: Report test results
         if: always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')
         run: >-
-          python3 -I .github/scripts/report_test_run.py "${{ steps.tests.outcome }}"
+          python3 -I .github/scripts/report_test_run.py
+          "${{ steps.tests.outcome == 'success' && steps.engine-tests.outcome == 'success' && 'success' || 'failure' }}"
           "$RUNNER_TEMP/test.log" "$RUNNER_TEMP/memory.log"
+          "$RUNNER_TEMP/engine-test.log" "$RUNNER_TEMP/engine-memory.log"

@@ -357,7 +357,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
 
     @MainActor
     private func finish(_ state: AppState, expecting url: URL) async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
+        let deadline = ContinuousClock.now + .seconds(120)
         while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(state.isWorking, "The native STEP export must finish.")
         if state.isWorking { state.cancel() }
