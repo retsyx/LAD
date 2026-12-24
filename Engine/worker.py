@@ -115,6 +115,8 @@ BOUNDS_TOLERANCE_MM = 1e-8
 # ezdxf writes splines up to this degree.
 DXF_CURVE_TOLERANCE_MM = 1e-5
 MAX_DXF_SPLINE_DEGREE = 10
+# A curve's length is integrated until halving its intervals changes it by less.
+LENGTH_TOLERANCE_MM = 1e-8
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
 _validation_scope = ContextVar("validation_scope", default="native_candidate")
@@ -1767,7 +1769,7 @@ def _preview_bounds(solids):
 
 
 def _topology_describers():
-    """The functions behind face_metadata, edge_metadata and _wire_length.
+    """The functions behind face_metadata and edge_metadata.
 
     A preview describes every face and edge of a design. Binding their native
     names once per traversal spares an import of each name on every call.
@@ -1775,7 +1777,7 @@ def _topology_describers():
     from cadquery.occ_impl.shape_protocols import geom_LUT_EDGE, geom_LUT_FACE
     from cadquery.occ_impl.shapes import Face
     from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_CompCurve, BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.GeomAbs import GeomAbs_CurveType, GeomAbs_SurfaceType
     from OCP.GeomAdaptor import GeomAdaptor_Surface
@@ -1821,19 +1823,29 @@ def _topology_describers():
                 positions[index] = position
         return list(position)
 
-    def describe_edge(edge, solid_index, local_index, polyline, closed=None, vertices=None):
-        """Describe a native edge with the values of CadQuery's Edge methods.
+    def curve_length(curve):
+        """An adapted curve's length to LENGTH_TOLERANCE_MM.
 
-        One adaptor serves geomType, Length and the analytic fields. Length is
-        still its first evaluation, as on CadQuery's fresh adaptor. `closed`
+        Without a tolerance, as in CadQuery's Length(), OpenCascade applies one
+        Gauss rule to a whole ellipse and one to each span of a spline, which
+        can miss a flat or sharply bent one by several percent.
+        """
+        return GCPnts_AbscissaPoint.Length_s(curve, LENGTH_TOLERANCE_MM)
+
+    def describe_edge(edge, solid_index, local_index, polyline, closed=None, vertices=None, measured=None):
+        """Describe a native edge with the values of CadQuery's Edge methods,
+        but its `curve_length`.
+
+        One adaptor serves the type, length and analytic fields. `closed`
         is the edge's BRep_Tool.IsClosed where already known; it compares the
         edge's vertices, whatever the edge's orientation. Bounds are read as
-        `endpoint` reads them with `vertices`.
+        `endpoint` reads them with `vertices`. `measured` is what
+        `face_edges` measured of the edge, or None.
         """
         curve = BRepAdaptor_Curve(edge)
         ShapeAnalysis.FindBounds_s(edge, start, end)
         item = {"id": {"kind": "edge", "solidIndex": solid_index, "localIndex": local_index},
-                "type": edge_types[curve.GetType().value], "length": GCPnts_AbscissaPoint.Length_s(curve),
+                "type": edge_types[curve.GetType().value], "length": curve_length(curve) if measured is None else measured[0],
                 "polyline": polyline, "startPoint": endpoint(start, vertices), "endPoint": endpoint(end, vertices),
                 "closed": BRep_Tool.IsClosed_s(edge) if closed is None else closed}
         kind = item["type"]
@@ -1851,7 +1863,7 @@ def _topology_describers():
                         center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
         return item
 
-    def describe_instance_edge(described, edge, solid_index, local_index, polyline, vertices=None):
+    def describe_instance_edge(described, edge, solid_index, local_index, polyline, vertices=None, measured=None):
         """describe_edge's item for `edge`, given an edge of another solid of
         its `_preview_instance_classes` class at the same map index described
         as `described`.
@@ -1867,7 +1879,7 @@ def _topology_describers():
                     startPoint=endpoint(start, vertices), endPoint=endpoint(end, vertices))
         kind = item["type"]
         if kind in placed_lengths:
-            item["length"] = GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(edge))
+            item["length"] = curve_length(BRepAdaptor_Curve(edge)) if measured is None else measured[0]
         elif kind == "LINE":
             item["direction"] = list(item["direction"])
         elif kind == "CIRCLE":
@@ -1876,29 +1888,33 @@ def _topology_describers():
             item.update(center=list(BRepAdaptor_Curve(edge).Ellipse().Location().Coord()), axis=list(item["axis"]))
         return item
 
-    def wire_length(wire):
-        """Keep CadQuery's curve integration of a native wire without its one-edge map iterator.
+    def face_edges(face, edges=None):
+        """The length and curve type value of each edge a face's wires run
+        along, as often as they do, leaving out edges inside the face. A
+        degenerate edge has no length or type.
 
-        Summing individual edge lengths is not equivalent for all trimmed or
-        singular wires. Use the identical single-curve/composite-curve choice and
-        native integrator as Wire.Length, retaining its boundary semantics: a
-        single curve adapts the wire's last non-degenerate edge.
+        `edges` is None or a solid's edge map's FindIndex with a list of these
+        values by map index, measured where None. A solid's faces share their
+        edges, so each is measured once.
         """
-        return GCPnts_AbscissaPoint.Length_s(wire_curve(wire))
+        if edges is None:
+            listed = TopTools_IndexedMapOfShape()
+            TopExp.MapShapes_s(face, TopAbs_EDGE, listed)
+            edges = listed.FindIndex, [None] * (listed.Extent() + 1)
+        find, measures = edges
+        wires, values = TopTools_IndexedMapOfShape(), []
+        TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
+        for position in range(1, wires.Extent() + 1):
+            data = ShapeExtend_WireData(TopoDS.Wire_s(wires.FindKey(position)))
+            for edge in map(data.Edge, range(1, data.NbEdges() + 1)):
+                index = find(edge)
+                if measures[index] is None:
+                    curve = None if BRep_Tool.Degenerated_s(edge) else BRepAdaptor_Curve(edge)
+                    measures[index] = (0.0, None) if curve is None else (curve_length(curve), curve.GetType().value)
+                values.append(measures[index])
+        return values
 
-    def wire_curve(wire):
-        """The fresh adaptor whose length is wire_length's."""
-        # ShapeAnalysis_Wire.Load reads the wire into this sequence.
-        if ShapeExtend_WireData(wire).NbEdges() == 1:
-            edges = TopTools_IndexedMapOfShape()
-            TopExp.MapShapes_s(wire, TopAbs_EDGE, edges)
-            curve = BRepAdaptor_Curve([edge for edge in map(TopoDS.Edge_s, map(edges.FindKey, range(1, edges.Extent() + 1)))
-                                       if not BRep_Tool.Degenerated_s(edge)][-1])
-        else:
-            curve = BRepAdaptor_CompCurve(wire)
-        return curve
-
-    def describe_face(face, solid_index, local_index, measured=None, wire_types=None):
+    def describe_face(face, solid_index, local_index, measured=None, edges=None, edge_kinds=None):
         """Describe a native face with the values of CadQuery's Face methods.
 
         Area and center are `_shape_measurements`, or `measured`, the
@@ -1906,9 +1922,10 @@ def _topology_describers():
         Face.geomType() reads its type from a BRepAdaptor_Surface, which takes
         it from the face's untransformed surface; an unrestricted adaptor skips
         measuring the face's UV bounds. Its analytic surfaces do not depend on
-        them either. Wires are measured in `_shape_entities` order: the
-        perimeter's float sum depends on it. Where `wire_types` is a list, the
-        curve type value of each wire's length adaptor is appended to it.
+        them either. The perimeter adds up the lengths of `face_edges`, since
+        OpenCascade's composite curve of a wire can leave some out where the
+        wire meets itself. Where `edge_kinds` is a list, their curve type
+        values are appended to it.
         """
         if measured is None:
             measured = _shape_measurements(Face(face))
@@ -1918,14 +1935,12 @@ def _topology_describers():
             # An adaptor of a face without a surface reports this type too;
             # adapting the missing surface raises.
             kind = GeomAdaptor_Surface(BRep_Tool.Surface_s(face, TopLoc_Location())).GetType().value
-        wires = TopTools_IndexedMapOfShape()
-        TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
-        curves = [wire_curve(TopoDS.Wire_s(wires.FindKey(index))) for index in range(1, wires.Extent() + 1)]
+        lengths = face_edges(face, edges)
         item = {"id": feature_id("face", solid_index, local_index), "type": face_types[kind],
                 "area": measured[0], "center": list(measured[1]),
-                "perimeter": sum(map(GCPnts_AbscissaPoint.Length_s, curves))}
-        if wire_types is not None:
-            wire_types += (curve.GetType().value for curve in curves)
+                "perimeter": sum(length for length, _ in lengths)}
+        if edge_kinds is not None:
+            edge_kinds += (kind for _, kind in lengths)
         if item["type"] == "PLANE":
             # Face.normalAt() evaluates the exact normal at the middle of the UV
             # bounds. A plane's parametric derivatives are its constant axes, so
@@ -1968,7 +1983,7 @@ def _topology_describers():
             item["axis"] = list(item["axis"])
         return item
 
-    return describe_face, describe_edge, wire_length, describe_instance_face, describe_instance_edge, placed_curves
+    return describe_face, describe_edge, describe_instance_face, describe_instance_edge, placed_curves
 
 
 def edge_metadata(edge, solid_index, local_index, polyline):
@@ -2527,11 +2542,6 @@ def _shape_volume(shape, solids, surfaces, properties):
     while leaf.ShapeType() == "Compound":
         leaf = next(iter(leaf))
     return properties[0]["volume"] if leaf.ShapeType() == "Solid" else shape.Volume()
-
-
-def _wire_length(wire):
-    """Integrate one native wire's length; see `_topology_describers`."""
-    return _topology_describers()[2](wire)
 
 
 def face_metadata(face, solid_index, local_index):
@@ -8098,7 +8108,7 @@ def make_preview(shape, preview_stats=None):
         _preview_json_pool()  # Start the interpreters that will encode the topology while meshing.
     mesh = _preview_mesh(shape, solids, tolerance)
     _refine_preview_shading(mesh, tolerance)
-    describe_face, describe_edge, _, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
+    describe_face, describe_edge, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
     closed = BRep_Tool.IsClosed_s
     # Keep an explicit triangle-to-solid mapping for native part picking. A
     # fused body is one selectable solid; a disconnected union/pattern has
@@ -8131,12 +8141,13 @@ def make_preview(shape, preview_stats=None):
         TopExp.MapShapes_s(solid.wrapped, TopAbs_VERTEX, vertex_map)
         # Per map index of the solid's edges: whether it is a seam (None
         # until a face lists it), the number of the mesh polyline its first
-        # meshed face gave and the edge as the first face lists it. Faces
-        # list edges as the solid's map keeps them: both explore the solid's
-        # faces in order, composing orientations and locations alike.
+        # meshed face gave, the edge as the first face lists it and what
+        # describing its faces measured. Faces list edges as the solid's map
+        # keeps them: both explore the solid's faces in order, composing
+        # orientations and locations alike.
         edge_map = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(solid.wrapped, TopAbs_EDGE, edge_map)
-        seams, polylines, listed = ([None] * (edge_map.Extent() + 1) for _ in range(3))
+        seams, polylines, listed, lengths = ([None] * (edge_map.Extent() + 1) for _ in range(4))
         key = classes[solid_index]
         instance = instances.get(key) if key is not None else None
         if instance is None:
@@ -8144,6 +8155,7 @@ def make_preview(shape, preview_stats=None):
             if key is not None:
                 instances[key] = instance
         seam_candidates, find_index = [], edge_map.FindIndex
+        face_edges = find_index, lengths
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, chunk in enumerate(mesh[solid_index]):
@@ -8152,13 +8164,14 @@ def make_preview(shape, preview_stats=None):
             if described and measured is not None:
                 item = describe_instance_face(described, solid_index, local_index, measured[local_index])
             elif described is None and key is not None:
-                # The integrator measures spline wires on the placed curve.
-                wire_types = []
+                # The integrator measures splines on the placed curve.
+                edge_kinds = []
                 item = describe_face(face, solid_index, local_index,
-                                     None if measured is None else measured[local_index], wire_types)
-                instance.faces[local_index] = placed_curves.isdisjoint(wire_types) and item
+                                     None if measured is None else measured[local_index], face_edges, edge_kinds)
+                instance.faces[local_index] = placed_curves.isdisjoint(edge_kinds) and item
             else:
-                item = describe_face(face, solid_index, local_index, None if measured is None else measured[local_index])
+                item = describe_face(face, solid_index, local_index,
+                                     None if measured is None else measured[local_index], face_edges)
             topology["faces"].append(item)
             node_count, triangle_count = len(face_nodes), len(chunk.triangles)
             if node_total + node_count > MAX_VERTICES or triangle_total + triangle_count > MAX_TRIANGLES:
@@ -8228,7 +8241,7 @@ def make_preview(shape, preview_stats=None):
             if instance.hidden is None:
                 instance.hidden = _preview_seam_vertices(solid, vertex_map, edge_map, seam_edges)
             hidden = instance.hidden
-        solid_edges.append((edge_map, seams, polylines, listed, instance, vertex_map, hidden))
+        solid_edges.append((edge_map, seams, polylines, listed, lengths, instance, vertex_map, hidden))
     # Read every mesh polyline's points in one pass, in the order the edges
     # below list them: as rows for the topology and as display segments.
     vertices = np.concatenate(face_points)
@@ -8242,7 +8255,7 @@ def make_preview(shape, preview_stats=None):
     # Display polylines are runs of mesh rows between sampled ones.
     lines, line_lengths, line_solids, line_features, segment_total = [], [], [], [], 0
     run = cursor = 0
-    for solid_index, (edge_map, seams, polylines, listed, instance, vertex_map, hidden) in enumerate(solid_edges):
+    for solid_index, (edge_map, seams, polylines, listed, lengths, instance, vertex_map, hidden) in enumerate(solid_edges):
         # Vertex positions by map index, as the edges' bounds read them.
         positions = [None] * (vertex_map.Extent() + 1)
         vertex_positions = vertex_map.FindIndex, positions
@@ -8276,10 +8289,11 @@ def make_preview(shape, preview_stats=None):
             edge_index = len(topology["edges"])
             described = instance.edges[index]
             if described is not None:
-                item = describe_instance_edge(described, edge, solid_index, local_index, points, vertex_positions)
+                item = describe_instance_edge(described, edge, solid_index, local_index, points, vertex_positions,
+                                              lengths[index])
             else:
                 item = instance.edges[index] = describe_edge(edge, solid_index, local_index, points, ends,
-                                                             vertex_positions)
+                                                             vertex_positions, lengths[index])
             local_index += 1
             if seam:
                 item["seam"] = True

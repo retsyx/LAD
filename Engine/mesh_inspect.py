@@ -411,7 +411,9 @@ def _source_sections(analysis,selection,plane):
 
 
 def _cad_section(shape,plane):
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+    from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.gp import gp_Pln,gp_Pnt,gp_Dir
     import cadquery as cq
     origin=_vector(plane["origin"],"section origin");normal=_vector(plane["normal"],"section normal",True)
@@ -419,9 +421,11 @@ def _cad_section(shape,plane):
     if not algorithm.IsDone():raise EvidenceError("NUMERICAL_FAILURE","Native CAD section failed")
     edges=cq.Shape.cast(algorithm.Shape()).Edges();result=[]
     for edge in edges:
-        count=max(2,min(257,int(edge.Length()/max(1e-5,edge.Length()/64))+1))
+        # Edge.Length() applies one fixed rule, which misses flat ellipses and sharp bends.
+        length=GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(edge.wrapped),1e-8)
+        count=max(2,min(257,int(length/max(1e-5,length/64))+1))
         positions=[edge.positionAt(float(t)).toTuple() for t in np.linspace(0,1,count)]
-        result.append({"closed":edge.IsClosed(),"points":[list(p) for p in positions],"geometry_type":edge.geomType(),"length":edge.Length(),"guarantee":"kernel_intersection_display_sampling"})
+        result.append({"closed":edge.IsClosed(),"points":[list(p) for p in positions],"geometry_type":edge.geomType(),"length":length,"guarantee":"kernel_intersection_display_sampling"})
     return {"source":"cad","plane":copy.deepcopy(plane),"curves":result,"points":[],"coplanar_regions":[],"closed_sketch_inferred":False}
 
 

@@ -7,16 +7,37 @@ import unittest
 import cadquery as cq
 import numpy as np
 from OCP.BRep import BRep_Builder
+from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.Poly import Poly_Triangle, Poly_Triangulation
-from OCP.TopAbs import TopAbs_EDGE
-from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS_Face
-from OCP.gp import gp_Pnt
+from OCP.TopAbs import TopAbs_INTERNAL
+from OCP.TopoDS import TopoDS_Face, TopoDS_Wire
+from OCP.gp import gp_Pln, gp_Pnt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
-from worker import _shape_measurements, _wire_length, edge_metadata, face_metadata, part_metadata
+from worker import _shape_measurements, edge_metadata, face_metadata, part_metadata
+
+
+def chord_length(edge, count=1_000):
+    """An edge's length from its points alone: the chords between equal
+    parameter steps, extrapolated from two step sizes."""
+    curve = BRepAdaptor_Curve(edge.wrapped)
+    points = np.array([curve.Value(value).Coord()
+                       for value in np.linspace(curve.FirstParameter(), curve.LastParameter(), 2 * count + 1)])
+    coarse, fine = (np.linalg.norm(np.diff(points[::step], axis=0), axis=1).sum() for step in (2, 1))
+    return (4 * fine - coarse) / 3
+
+
+def ellipse_length(a, b):
+    """A whole ellipse's length, by the arithmetic-geometric mean of its semiaxes."""
+    total, power, square = a * a, 0.5, a * a - b * b
+    while power * square > 1e-17 * total:
+        total -= power * square
+        square = ((a - b) / 2) ** 2
+        a, b, power = (a + b) / 2, math.sqrt(a * b), 2 * power
+    return 2 * math.pi * total / a
 
 
 class PreviewPropertyTests(unittest.TestCase):
@@ -44,7 +65,8 @@ class PreviewPropertyTests(unittest.TestCase):
                         metadata = face_metadata(candidate.wrapped, owner, local)
                         self.assertEqual(metadata["area"], candidate.Area())
                         self.assert_point_equal(metadata["center"], candidate.Center().toTuple())
-                        self.assertEqual(metadata["perimeter"], sum(wire.Length() for wire in candidate.Wires()))
+                        self.assertAlmostEqual(metadata["perimeter"], sum(
+                            chord_length(edge) for wire in candidate.Wires() for edge in wire), places=7)
                         self.assertEqual(metadata["id"], {"kind": "face", "solidIndex": owner, "localIndex": local})
                         self.assertEqual(metadata["type"], candidate.geomType())
                         if metadata["type"] == "PLANE":
@@ -73,7 +95,7 @@ class PreviewPropertyTests(unittest.TestCase):
                     metadata = edge_metadata(candidate.wrapped, 1, index, [])
                     self.assertEqual(metadata["id"], {"kind": "edge", "solidIndex": 1, "localIndex": index})
                     self.assertEqual(metadata["type"], candidate.geomType())
-                    self.assertEqual(metadata["length"], candidate.Length())
+                    self.assertAlmostEqual(metadata["length"], chord_length(candidate), places=7)
                     self.assertEqual(metadata["startPoint"], list(candidate.startPoint().toTuple()))
                     self.assertEqual(metadata["endPoint"], list(candidate.endPoint().toTuple()))
                     self.assertEqual(metadata["closed"], candidate.IsClosed())
@@ -108,30 +130,68 @@ class PreviewPropertyTests(unittest.TestCase):
                 self.assertEqual(actual_area, area)
                 self.assert_point_equal(actual_center, center)
 
-    def test_wire_integrals_retain_single_curves_closed_seams_holes_and_composite_boundaries(self):
-        annulus = cq.Workplane("XY").circle(5).circle(2).extrude(1).val()
-        cylinder = cq.Solid.makeCylinder(3, 5)
-        side = next(face for face in cylinder.Faces() if face.geomType() == "CYLINDER")
-        seam_wire = side.Wires()[0]
-        explorer = TopExp_Explorer(seam_wire.wrapped, TopAbs_EDGE)
-        occurrences = []
-        while explorer.More():
-            occurrences.append(explorer.Current())
-            explorer.Next()
-        self.assertTrue(any(first.IsSame(second) for index, first in enumerate(occurrences)
-                            for second in occurrences[index + 1:]),
-                        "The cylindrical face fixture must retain both occurrences of its seam.")
-        annular_face = next(face for face in annulus.Faces() if len(face.Wires()) == 2)
-        self.assertEqual(face_metadata(annular_face.wrapped, 0, 0)["perimeter"],
-                         sum(wire.Length() for wire in annular_face.Wires()))
-        wires = [cq.Wire.assembleEdges([cq.Edge.makeCircle(3)]),
-                 cq.Wire.assembleEdges([cq.Edge.makeCircle(3, angle1=20, angle2=160)]), seam_wire]
-        for solid in self.solids() + [annulus]:
-            wires.extend(wire for face in solid.Faces() for wire in face.Wires())
-        for index, wire in enumerate(wires):
-            with self.subTest(wire=index):
-                self.assertEqual(_wire_length(wire.wrapped), wire.Length(),
-                                 "Use the same native integration path, not a sum of separately integrated edges.")
+
+class LengthTests(unittest.TestCase):
+    """Lengths of curves that one quadrature rule per curve or span misses,
+    against closed forms."""
+
+    def assert_length(self, edge, expected):
+        located = edge.moved(cq.Location((120, -340, 56), (1, 2, 3), 37))
+        for name, candidate in (("alone", edge), ("reversed", cq.Edge(edge.wrapped.Reversed())), ("located", located)):
+            with self.subTest(edge=name):
+                length = edge_metadata(candidate.wrapped, 0, 0, [])["length"]
+                self.assertAlmostEqual(length, expected, places=7)
+
+    def test_ellipses(self):
+        self.assertAlmostEqual(ellipse_length(3, 3), 6 * math.pi, places=12)
+        for a, b in ((20, 10), (20, 5), (20, 1), (20, 0.05), (4, 2)):
+            with self.subTest(ellipse=(a, b)):
+                self.assert_length(cq.Edge.makeEllipse(a, b), ellipse_length(a, b))
+            for start in (0, 90):
+                with self.subTest(ellipse=(a, b), start=start):
+                    self.assert_length(cq.Edge.makeEllipse(a, b, angle1=start, angle2=start + 90), ellipse_length(a, b) / 4)
+
+    def test_sharply_bent_splines(self):
+        # The parabola y = kx² from -w to w.
+        w = 10
+        for k in (0.05, 1, 20):
+            bezier = cq.Edge.makeBezier([cq.Vector(-w, k * w * w), cq.Vector(0, -k * w * w), cq.Vector(w, k * w * w)])
+            expected = w * math.hypot(1, 2 * k * w) + math.asinh(2 * k * w) / (2 * k)
+            for name, edge in (("bezier", bezier), ("spline", bezier.toNURBS())):
+                with self.subTest(k=k, edge=name):
+                    self.assert_length(edge, expected)
+        bent = cq.Edge.makeSpline([cq.Vector(0, 0), cq.Vector(1, 50), cq.Vector(2, 0)])
+        self.assert_length(bent, chord_length(bent, 100_000))
+
+    def test_perimeters_of_faces_with_such_rims(self):
+        plate = cq.Workplane().rect(60, 40).ellipse(20, 5).extrude(3)
+        self.assertEqual([round(face_metadata(face.wrapped, 0, 0)["perimeter"] - 200, 7)
+                          for face in plate.faces("|Z").vals()], [round(ellipse_length(20, 5), 7)] * 2)
+        preview = worker.make_preview(plate.val())
+        rims = [edge["length"] for edge in preview["topology"]["edges"] if edge["type"] == "ELLIPSE"]
+        self.assertEqual([round(length, 7) for length in rims], [round(ellipse_length(20, 5), 7)] * 2)
+
+    def test_a_perimeter_counts_every_edge_its_wires_run_along(self):
+        # Two rectangles whose outlines meet in a corner, as one wire.
+        def outline(points):
+            corners = [cq.Vertex.makeVertex(*point, 0).wrapped for point in points]
+            return [BRepBuilderAPI_MakeEdge(*ends).Edge() for ends in zip(corners, corners[1:] + corners[:1])]
+        def face(edges):
+            builder, wire = BRep_Builder(), TopoDS_Wire()
+            builder.MakeWire(wire)
+            for edge in edges:
+                builder.Add(wire, edge)
+            return BRepBuilderAPI_MakeFace(gp_Pln(), wire).Face()
+
+        first, second = [(0, 0), (3, 0), (3, 4), (0, 4)], [(0, 0), (-5, 0), (-5, -2), (0, -2)]
+        prism = cq.Solid.extrudeLinear(cq.Face(face(outline(first) + outline(second))), cq.Vector(0, 0, 2))
+        ends = [face for face in prism.Faces() if abs(face.Area() - 22) < 1e-9]
+        self.assertEqual([round(face_metadata(end.wrapped, 0, 0)["perimeter"], 9) for end in ends], [28, 28])
+        # A line drawn inside a face bounds nothing.
+        line = cq.Edge.makeLine(cq.Vector(1, 1), cq.Vector(2, 1)).wrapped.Oriented(TopAbs_INTERNAL)
+        marked = face([*outline(first), line])
+        self.assertEqual(len(cq.Face(marked).Edges()), 5)
+        self.assertAlmostEqual(face_metadata(marked, 0, 0)["perimeter"], 14)
 
 
 class SplineMeasurementTests(unittest.TestCase):

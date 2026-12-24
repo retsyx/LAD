@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -93,6 +94,17 @@ class InspectTests(unittest.TestCase):
         self.assertAlmostEqual(measured["payload"]["cad_measurements"]["area"],24)
         self.assertEqual(measured["payload"]["cad_measurements"]["centroid"],list(shape.Center().toTuple()))
         self.assertAlmostEqual(shape.Volume(),8)
+
+    def test_cad_section_measures_a_flat_ellipse(self):
+        import cadquery as cq
+        # A plane through a cylinder of radius 2 at a slope of 7:1.
+        revision={"id":"r1","_shape":cq.Solid.makeCylinder(2,60,cq.Vector(0,0,-30))}
+        result=inspect(box_context(),revision,{"kind":"section","source":"cad","plane":{"origin":[0,0,0],"normal":[-7,0,1]}})
+        curve,=result["payload"]["sections"][0]["curves"]
+        # The midpoint rule around an ellipse of semiaxes 2√50 and 2 converges geometrically.
+        angles=[2*math.pi*(step+.5)/4_000 for step in range(4_000)]
+        self.assertEqual(curve["geometry_type"],"ELLIPSE")
+        self.assertAlmostEqual(curve["length"],sum(math.hypot(math.sqrt(200)*math.sin(a),2*math.cos(a)) for a in angles)*2*math.pi/4_000,places=7)
 
     def test_unavailable_cad_stale_handles_and_limits_are_explicit(self):
         c=box_context();empty=inspect(c,self.revision,{"kind":"discrepancies"})
