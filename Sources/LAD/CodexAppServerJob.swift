@@ -44,6 +44,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private lazy var pipes = AgentProcessPipes(process)
     private let lock = NSLock()
     private var cancelled = false
+    /// It was stopped to take back its network access.
+    private var revoked = false
     private var cancellationDate: Date?
     private var running = false
     private var finished = false
@@ -62,6 +64,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var completedResponses: [AgentTaskResponse] = []
     /// The IDs LAD gave the information it added to the turn.
     private var additionIDs = Set<String>()
+    private var takenAdditionCount = 0
     private var nextRequestID = 1
     private var pending: [Int: PendingRPC] = [:]
     private var outbound: [Data] = []
@@ -156,6 +159,10 @@ final class CodexAppServerJob: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return startedTurn
     }
+    var takenAdditions: Int {
+        lock.lock(); defer { lock.unlock() }
+        return takenAdditionCount
+    }
     var earlierResponses: [AgentTaskResponse] {
         lock.lock(); defer { lock.unlock() }
         return completedResponses
@@ -177,7 +184,8 @@ final class CodexAppServerJob: @unchecked Sendable {
                     let data = try execute(input: input, imagePaths: imagePaths)
                     continuation.resume(returning: data)
                 } catch {
-                    continuation.resume(throwing: error)
+                    lock.lock(); let revoked = revoked; lock.unlock()
+                    continuation.resume(throwing: revoked && error is CancellationError ? AgentNetworkAccessRevoked() : error)
                 }
             }
         }
@@ -213,10 +221,17 @@ final class CodexAppServerJob: @unchecked Sendable {
         }
     }
 
-    func cancel() {
+    func cancel() { stop(revoking: false) }
+
+    /// Codex gives a command its sandbox when it starts, and an interrupted
+    /// turn leaves its commands running, so they are ended here.
+    func revokeNetworkAccess() { stop(revoking: true) }
+
+    private func stop(revoking: Bool) {
         lock.lock()
-        guard !finished, !cancelled else { lock.unlock(); return }
+        guard !finished, !cancelled, !revoking || (networkAccess && terminal == nil) else { lock.unlock(); return }
         cancelled = true
+        revoked = revoking
         cancellationDate = Date()
         let currentThread = threadID, currentTurn = turnID
         lock.unlock()
@@ -226,6 +241,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             try? enqueue("turn/interrupt", purpose: .interrupt,
                          params: ["threadId": currentThread, "turnId": currentTurn])
         }
+        if revoking { DispatchQueue.global(qos: .userInitiated).async { [directory] in AgentTaskProcesses.end(in: directory) } }
         // First allow the protocol interrupt to stop commands/agents. Always
         // terminate a server that does not promptly honor it.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [self] in
@@ -336,7 +352,9 @@ final class CodexAppServerJob: @unchecked Sendable {
             continuation.resume(throwing: CodexSteeringError.uncertain(wasCancelled ? "The task stopped before acknowledging the additional information." : "The task’s connection closed before acknowledging the additional information."))
         }
         pipes.shutdown { if process.isRunning { process.terminate() } }
-        lock.lock(); running = false; lock.unlock()
+        lock.lock(); running = false; let hadNetworkAccess = networkAccess; lock.unlock()
+        // Permission ends with the task, also for commands that detached themselves.
+        if hadNetworkAccess { AgentTaskProcesses.end(in: directory) }
     }
 
     private static func frame(_ object: [String: Any]) throws -> Data {
@@ -604,6 +622,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             onEarlierResponse()
         }
         receivedAdditions.insert(id)
+        lock.lock(); takenAdditionCount = receivedAdditions.count; lock.unlock()
     }
     private func emitActivity(_ source: [String: Any], completed: Bool, thread: String) {
         guard let originalKind = source["type"] as? String, let id = source["id"] as? String else { return }
@@ -649,9 +668,9 @@ final class CodexAppServerJob: @unchecked Sendable {
         lock.unlock()
         if restart, let currentThread {
             finalResponse = nil
-            onActivity(ProjectActivityEvent(id: "server:network:\(turn["id"] as? String ?? UUID().uuidString)", category: "lifecycle",
+            onActivity(ProjectActivityEvent(id: "server:network:\(UUID().uuidString)", category: "lifecycle",
                 title: "Network access enabled", status: "completed",
-                output: "Continued the task in a turn with network access after this operation was allowed: \(operation)"))
+                output: "This operation was allowed: \(operation)"))
             do {
                 try startTurn(threadID: currentThread, input: Self.userInput(text: Self.networkContinuation(operation), imagePaths: []))
             } catch {

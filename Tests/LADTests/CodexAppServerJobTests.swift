@@ -525,7 +525,7 @@ private final class AppServerCapture: @unchecked Sendable {
 
 /// Deliberately uses actual app-server frames, independent of the old exec-event
 /// compatibility fixture used by higher-level request/context tests.
-private struct AppServerFixture {
+struct AppServerFixture {
     let directory: URL
     let executable: URL
     init(onTurn: String = "pass", onSteer: String = "reply(rpc, {'turnId': 'turn-1'})", onInterrupt: String = "reply(rpc, {})",
@@ -540,7 +540,7 @@ private struct AppServerFixture {
         func indent(_ code: String) -> String { code.split(separator: "\n", omittingEmptySubsequences: false).map { "    " + $0 }.joined(separator: "\n") }
         let script = """
         #!/usr/bin/python3
-        import json, os, signal, subprocess, sys, time
+        import json, os, pathlib, signal, subprocess, sys, time, uuid
         ROOT = os.path.dirname(os.path.abspath(__file__))
         def send(frame):
             print(json.dumps(frame), flush=True)
@@ -557,6 +557,17 @@ private struct AppServerFixture {
         def finish(result):
             note('item/completed', {'item': {'id': 'final', 'type': 'agentMessage', 'phase': 'final_answer', 'text': json.dumps(result)}})
             note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': []}})
+        def log(value):
+            with open(os.path.join(ROOT, 'notes.jsonl'), 'a') as file: file.write(json.dumps(value) + '\\n')
+        def request_permission(operation):
+            # As LAD's MCP server asks, which Codex starts.
+            identity = str(uuid.uuid4())
+            pending = pathlib.Path('.lad-tools/requests') / (identity + '.pending')
+            pending.write_text(json.dumps({'id': identity, 'name': 'lad_request_permission', 'arguments': {'operation': operation, 'reason': 'The task needs it.'}}))
+            pending.rename(pending.with_suffix('.json'))
+            response = pathlib.Path('.lad-tools/responses') / (identity + '.json')
+            while not response.exists(): time.sleep(0.01)
+            return json.loads(json.loads(response.read_text())['content'][0]['text'])
         with open(os.path.join(ROOT, 'configuration.json')) as file: USER = json.load(file)
         FEATURES = ['apps', 'plugins', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
                     'skill_mcp_dependency_install']
@@ -608,6 +619,17 @@ private struct AppServerFixture {
         try String(contentsOf: directory.appendingPathComponent("requests.jsonl"), encoding: .utf8)
             .split(separator: "\n").map { try XCTUnwrap(try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
     }
+    /// What the stand-in noted with `log`, over all of its processes.
+    func notes() throws -> [String] {
+        let url = directory.appendingPathComponent("notes.jsonl")
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: Data($0.utf8), options: .fragmentsAllowed) as? String)
+        }
+    }
+}
+
+private extension AppServerFixture {
     func job(capture: AppServerCapture = AppServerCapture(), resuming threadID: String? = nil) -> CodexAppServerJob {
         CodexAppServerJob(executable: executable, arguments: ["app-server", "--listen", "stdio://"], directory: directory,
             model: "captured-model", effort: "ultra", schema: Data("{\"type\":\"object\"}".utf8),

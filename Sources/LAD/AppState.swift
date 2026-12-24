@@ -423,7 +423,9 @@ final class AppState {
     private var queuedAttachmentToken = UUID()
     private var promptAttachmentReads: [PromptAttachmentInput] = []
     private var loaded = false
-    private var projectReady = false
+    private var projectReady = false {
+        didSet { if projectReady { startsProject = false; followProjectFileForPermissions() } }
+    }
     private enum Opening { case recent, file(URL, projectID: UUID?) }
     /// What the window opens or restores. Until that is loaded the window
     /// holds a new design, and goes on with it if that fails or is stopped.
@@ -443,8 +445,14 @@ final class AppState {
     static let retainedRevisionPreviews = 4
     private var recentPreviewRevisionIDs: [UUID] = []
     private var projectSessionID = UUID() {
-        didSet { startInputCache() }
+        didSet { startInputCache(); startsProject = true; permissionDesign = AgentPermissionDesign() }
     }
+    /// What the design's permission choice belongs to. Its agents, and external
+    /// ones working in it, follow the choice.
+    private(set) var permissionDesign = AgentPermissionDesign()
+    /// While a window turns to another design, its identity and file are those
+    /// of neither.
+    private var startsProject = true
     /// Receipts earned after display by replays whose saved receipt no longer
     /// matched, by native solid path. The displayed preview keeps its value.
     private var verifiedReplayReceipts: [String: String] = [:]
@@ -452,9 +460,15 @@ final class AppState {
     private var replayVerification: Task<Void, Never>?
     /// Displayed replays, by native solid path, whose checks have no outcome yet.
     private var unverifiedReplays: Set<String> = []
-    private var projectID = UUID()
+    private var projectID = UUID() {
+        didSet { if projectID != oldValue { followProjectFileForPermissions() } }
+    }
     private var autosavedProjectURL: URL? {
-        didSet { if autosavedProjectURL != oldValue { movedProjectURL = nil; monitorProjectFile(); checkForConflictVersions() } }
+        didSet {
+            guard autosavedProjectURL != oldValue else { return }
+            movedProjectURL = nil; monitorProjectFile(); checkForConflictVersions()
+            followProjectFileForPermissions()
+        }
     }
     private var projectFileOrigin: ProjectFileOrigin?
     /// The design as last loaded from its file or saved to it. Only what
@@ -539,7 +553,7 @@ final class AppState {
     private let autosaveStore: ProjectAutosaveStore
     /// The app preferences this design reads and writes.
     private let defaults: UserDefaults
-    private let permissionController: AgentPermissionController?
+    let permissions: AgentPermissionController
     private let runtimeOverride: String?
     private var isActiveProject = false
     private var lastNotedRecentURL: URL?
@@ -567,7 +581,7 @@ final class AppState {
          defaults: UserDefaults = .standard, permissionController: AgentPermissionController? = nil) {
         self.autosaveStore = autosaveStore
         self.defaults = defaults
-        self.permissionController = permissionController
+        permissions = permissionController ?? .shared
         self.geometryCache = geometryCache
         runtimeOverride = python
         projectThumbnailRenderer = thumbnailRenderer
@@ -1670,7 +1684,7 @@ final class AppState {
                         self.setSteeringAvailable(available)
                     }
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                   permissionController: permissionController,
+                   permissionController: permissions, permissionDesign: permissionDesign,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                    library: libraryConnection(), onAnswer: showAnswer)
                 // Take the single-use validated geometry before any early exit,
@@ -1767,7 +1781,7 @@ final class AppState {
                             self.setSteeringAvailable(available)
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                       permissionController: permissionController,
+                       permissionController: permissions, permissionDesign: permissionDesign,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                        library: libraryConnection(), attachedImages: earlierImages,
                        stagedColors: stagedColors, stagedMaterials: stagedMaterials, onAnswer: { [weak self] answer in
@@ -4087,6 +4101,8 @@ final class AppState {
         Task {
             do {
                 try await autosaveStore.writeCopy(snapshot, to: target)
+                let copy = AgentConversationKey(path: ProjectFileOrigin.canonicalURL(target).path, projectID: snapshot.projectID ?? projectID)
+                if copy != permissionDesign.file { permissions.forget(copy) }
                 if !snapshot.revisions.isEmpty { onRecentProjectChanged?(target, nil) }
                 guard projectSessionID == sessionID else { return }
                 autosave()
@@ -4346,6 +4362,10 @@ final class AppState {
         (autosavedProjectURL ?? projectURL).map {
             AgentConversationKey(path: ProjectFileOrigin.canonicalURL($0).path, projectID: projectID)
         }
+    }
+
+    private func followProjectFileForPermissions() {
+        if !startsProject { permissions.follow(agentConversationKey, for: permissionDesign) }
     }
 
     private func rememberAutosavedProject(_ url: URL) {

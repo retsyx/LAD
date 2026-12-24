@@ -41,6 +41,9 @@ final class CADAgentTools {
     private let threads: Int
     private let engine: EngineService
     private let permissionController: AgentPermissionController
+    private let permissionDesign: AgentPermissionDesign
+    /// Names this task to the permission controller.
+    private let permissionTask = UUID()
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
     private weak var viewport: CADSceneView?
@@ -87,6 +90,8 @@ final class CADAgentTools {
     /// allowed decision enables it for the rest of that task. External clients
     /// own their own network and leave this unset.
     var onPermissionAllowed: (@MainActor (_ operation: String) -> Void)?
+    /// The user took back what allowed this task's network access.
+    var onPermissionRevoked: (@MainActor () -> Void)?
     /// Reports whether this task is waiting for a permission decision. A
     /// built-in design task lets the Mac sleep meanwhile; external clients
     /// leave this unset.
@@ -105,7 +110,7 @@ final class CADAgentTools {
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
-         permissionController: AgentPermissionController? = nil, permissionWindow: NSWindow? = nil,
+         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil, permissionWindow: NSWindow? = nil,
          library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = [],
          stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         workspace = try CADAgentWorkspace(directory: directory)
@@ -120,6 +125,7 @@ final class CADAgentTools {
         self.versions = versions
         self.engine = engine
         self.permissionController = permissionController ?? .shared
+        self.permissionDesign = permissionDesign ?? AgentPermissionDesign()
         self.viewport = viewport
         self.requestViews = Dictionary(requestViews.map { ($0.id, $0) }) { _, latest in latest }
         latestRequestViewID = requestViews.last?.id
@@ -415,6 +421,7 @@ final class CADAgentTools {
         cancelled = true
         versionTasks.values.forEach { $0.cancel() }
         permissionRequest?.task.cancel()
+        permissionController.endAccess(of: permissionTask)
         engine.cancel()
     }
 
@@ -458,7 +465,7 @@ final class CADAgentTools {
                                "meshAPIHelpPath": meshHelp.path,
                                "programInterface": "Full installed CadQuery and OCP Python APIs; assign result. cq, math, np and imported_assets are preloaded. imported_model is available when the current design has an original STEP input.",
                                "capabilities": ["sketches", "lofts", "sweeps", "splines", "surfaces", "shells", "offsets", "booleans", "assemblies", "direct OCP", "exact measurements", "PNG rendering", "STEP export"],
-                               "externalTools": "External tools are user-managed. Before each new optional download or dependency installation, call lad_request_permission with the proposed operation and reason, even after a previous always-allow/always-deny result; Settings can change at any time. Proceed only when the current result has allowed true. That tool returns a decision only; you execute any approved operation in an isolated environment inside this task workspace, using LAD's Python as the base for a helper environment if needed. Never change LAD's shared runtime, global settings, original sources or files outside the task workspace. Final authored geometry must replay using only LAD's bundled CAD dependencies and registered reference inputs. lad_import is only for pre-existing external/reference inputs and faithful format conversions of user-provided inputs; never export/import or reimport geometry generated as part of this design by LAD or external tools.",
+                               "externalTools": "External tools are user-managed. Before each new optional download or dependency installation, call lad_request_permission with the proposed operation and reason, even after a previous always-allow/always-deny result; the user can change this design's choice at any time. Proceed only when the current result has allowed true. That tool returns a decision only; you execute any approved operation in an isolated environment inside this task workspace, using LAD's Python as the base for a helper environment if needed. Never change LAD's shared runtime, global settings, original sources or files outside the task workspace. Final authored geometry must replay using only LAD's bundled CAD dependencies and registered reference inputs. lad_import is only for pre-existing external/reference inputs and faithful format conversions of user-provided inputs; never export/import or reimport geometry generated as part of this design by LAD or external tools.",
                                "apiHelp": "The selected runtime is ready to use. Inspect Python help(cq.Workplane.loft), help(cq.Solid), or installed OCP classes with workspace commands; no CAD environment bootstrap is needed.",
                                "inputAssets": inputs.values.sorted { $0.id < $1.id }.map { ["assetID": $0.id, "name": $0.name, "format": $0.format] }])
         case "lad_request_permission":
@@ -480,9 +487,19 @@ final class CADAgentTools {
                 owner = window
             } else { owner = nil }
             let id = UUID()
-            let grantsNetwork = onPermissionAllowed != nil
-            let consequence = grantsNetwork ? "Allowing also enables network access for the rest of this design task." : nil
-            let request = Task { try await controller.request(operation: operation, reason: reason, consequence: consequence, window: owner) }
+            let access = onPermissionAllowed.map { grant in
+                AgentPermissionAccess(task: permissionTask, grant: { grant(operation) }, revoke: { [weak self] in
+                    // The agent starts over and asks again; nothing waits for this answer.
+                    self?.permissionRequest?.task.cancel()
+                    self?.onPermissionRevoked?()
+                })
+            }
+            let consequence = access != nil ? "Allowing also enables network access for the rest of this design task." : nil
+            let design = permissionDesign
+            let request = Task {
+                try await controller.request(operation: operation, reason: reason, consequence: consequence, design: design,
+                                             access: access, window: owner)
+            }
             permissionRequest = (id, request)
             let pendingChanged = onPermissionPending
             pendingChanged?(true)
@@ -503,11 +520,7 @@ final class CADAgentTools {
                                "nextStep": decision.allowed
                                    ? "Permission granted for this proposed operation inside this task workspace. Execute it yourself; LAD has not run anything. Use an isolated local environment for optional installs, keep final CAD replay dependent only on LAD's bundled dependencies, and query permission again for each new operation."
                                    : "Permission denied. Do not perform the proposed operation or rephrase/retry it without new user direction. Continue with existing or bundled capabilities, or explain the limitation."]
-            if decision.allowed, grantsNetwork, let grant = onPermissionAllowed {
-                // Grant before the agent can act on this decision.
-                grant(operation)
-                values["networkAccess"] = "enabled for the rest of this task"
-            }
+            if decision.allowed, access != nil { values["networkAccess"] = "enabled for the rest of this task" }
             return try result(values)
         case "lad_versions":
             try allowed(arguments, ["offset", "limit"])

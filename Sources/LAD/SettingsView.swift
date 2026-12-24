@@ -6,7 +6,7 @@ struct LADSettingsView: View {
     @AppStorage(ProjectSaveLocation.preferenceKey) private var projectSaveDirectory = ""
     @AppStorage("workerThreads") private var threads = 0
     @ObservedObject private var cadRuntime = CADRuntimeManager.shared
-    @ObservedObject private var agentPermissions = AgentPermissionController.shared
+    @ObservedObject var agentPermissions = AgentPermissionController.shared
     @AppStorage(AgentVendorPreference.preferenceKey) private var storedAgent = ""
     /// Nil until discovery finishes, so no agent is disabled prematurely.
     @State private var availableAgents: Set<AgentVendor>?
@@ -94,12 +94,8 @@ struct LADSettingsView: View {
                 }
             }
             Section("Agent permissions") {
-                Picker("Requests", selection: $agentPermissions.policy) {
-                    Text("Ask each time").tag(AgentPermissionPolicy.ask)
-                    Text("Always allow").tag(AgentPermissionPolicy.alwaysAllow)
-                    Text("Always deny").tag(AgentPermissionPolicy.alwaysDeny)
-                }
-                .pickerStyle(.menu)
+                Button("Reset All Designs to Ask Each Time") { agentPermissions.resetAll() }
+                    .disabled(!agentPermissions.canReset)
             }
             ExternalAgentSettingsView(server: .shared)
             Section("CAD engine") {
@@ -128,6 +124,50 @@ struct LADSettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             projectSaveDirectory = url.standardizedFileURL.path
         }
+    }
+}
+
+/// How the design shown in this composer answers its agent's requests.
+@MainActor
+struct AgentPermissionMenu: View {
+    let state: AppState
+    @ObservedObject private var permissions: AgentPermissionController
+
+    init(state: AppState) {
+        self.state = state
+        permissions = state.permissions
+    }
+
+    private var choice: AgentPermissionPolicy { permissions.choice(for: state.permissionDesign) }
+
+    /// A symbol stands for the choice where its title has no room.
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            menu { Text(choice.title).lineLimit(1) }
+            menu { Image(systemName: choice.symbol) }
+        }
+        // A menu that is not shown keeps the size of its former title.
+        .id(choice)
+    }
+
+    private func menu(@ViewBuilder label: () -> some View) -> some View {
+        Menu {
+            Section("Agent permissions") {
+                Picker("Agent permissions", selection: Binding(get: { choice },
+                                                               set: { permissions.choose($0, for: state.permissionDesign) })) {
+                    ForEach(AgentPermissionPolicy.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.inline).labelsHidden()
+            }
+        } label: {
+            label()
+                .foregroundStyle(Palette.accent)
+                .font(.system(size: 11)).padding(.vertical, 6)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.visible)
+        .fixedSize(horizontal: true, vertical: true)
+        .accessibilityLabel("Agent permissions")
+        .accessibilityValue(choice.title)
+        .help("Agent permissions: \(choice.title)")
     }
 }
 

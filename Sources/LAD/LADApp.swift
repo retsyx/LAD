@@ -9,6 +9,7 @@ struct LADApp: App {
     init() {
         CADGeometryCache.viewport = CADGeometryCache()
         AgentSessionCache.shared = AgentSessionCache()
+        AgentPermissionController.shared = AgentPermissionController(choices: AgentPermissionChoices(url: AgentPermissionChoices.defaultURL))
     }
 
     var body: some Scene {

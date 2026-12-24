@@ -3,7 +3,7 @@ import SwiftUI
 import XCTest
 @testable import LAD
 
-/// The row below the prompt: attachment buttons, menu, Stop and Send.
+/// The row below the prompt: attachment buttons, menus, Stop and Send.
 final class ComposerRowTests: XCTestCase {
     private static let longModel = "Claude Opus 5.6 (1M context)"
 
@@ -27,7 +27,8 @@ final class ComposerRowTests: XCTestCase {
             // With plenty of room, everything is where it belongs.
             try await row.setWidth(520)
             let expected = try row.ends()
-            for (vendor, model) in [(AgentVendor.claude, Self.longModel), (.codex, "gpt-5.6")] {
+            for (vendor, model, choice) in [(AgentVendor.claude, Self.longModel, AgentPermissionPolicy.alwaysAllow), (.codex, "gpt-5.6", .ask)] {
+                fixture.state.permissions.choose(choice, for: fixture.state.permissionDesign)
                 fixture.state.selectAgentVendor(vendor)
                 fixture.state.selectCodexModel(model)
                 fixture.state.selectCodexReasoningEffort("xhigh")
@@ -37,10 +38,12 @@ final class ComposerRowTests: XCTestCase {
                     let ends = try row.ends()
                     XCTAssertTrue(ends.left == expected.left, "The attachment buttons moved: \(place)")
                     XCTAssertTrue(ends.right == expected.right, "Stop or Send moved: \(place)")
-                    let menu = try row.menu(), room = row.frame
-                    XCTAssertGreaterThanOrEqual(menu.minX, room.minX + 42, "The menu covers the attachment buttons: \(place)")
-                    XCTAssertLessThanOrEqual(menu.maxX, room.maxX - (phase == .ready ? 36 : 74), "The menu covers Stop or Send: \(place)")
-                    XCTAssertGreaterThan(menu.width, 60, "Nothing is left of the menu: \(place)")
+                    let menus = try row.menus(), room = row.frame
+                    XCTAssertGreaterThanOrEqual(menus.permission.minX, room.minX + 42, "The menus cover the attachment buttons: \(place)")
+                    XCTAssertLessThanOrEqual(menus.permission.maxX, menus.model.minX + 3, "The menus cover each other: \(place)")
+                    XCTAssertLessThanOrEqual(menus.model.maxX, room.maxX - (phase == .ready ? 36 : 74), "The menus cover Stop or Send: \(place)")
+                    XCTAssertGreaterThan(menus.permission.width, 25, "Nothing is left of the permission menu: \(place)")
+                    XCTAssertGreaterThan(menus.model.width, 60, "Nothing is left of the model menu: \(place)")
                 }
             }
         }
@@ -87,7 +90,7 @@ final class ComposerRowTests: XCTestCase {
             try await Row(fixture).setWidth(520)
         }
         XCTAssertEqual(try Row(used).title(), "Codex · gpt-5.6 · Default")
-        XCTAssertEqual(try Row(used).menu(), try Row(fresh).menu(), "The menu keeps the size of a former title.")
+        XCTAssertEqual(try Row(used).menus().model, try Row(fresh).menus().model, "The menu keeps the size of a former title.")
 
         fresh.state.selectAgentVendor(.claude)
         fresh.state.selectCodexModel(Self.longModel)
@@ -97,7 +100,7 @@ final class ComposerRowTests: XCTestCase {
             try await Row(fresh).setWidth(width)
             titles.append(try Row(fresh).title())
         }
-        XCTAssertEqual(titles, ["Claude · \(Self.longModel) · Extra High", Self.longModel])
+        XCTAssertEqual(titles, ["\(Self.longModel) · Extra High", Self.longModel])
     }
 
     private enum Phase: CaseIterable { case ready, attached, working, editing }
@@ -143,16 +146,21 @@ final class ComposerRowTests: XCTestCase {
             return NSRect(x: area.minX, y: area.minY - 38, width: area.width, height: 28)
         }
 
-        private func menuButton() throws -> NSPopUpButton {
+        private func menuButtons() throws -> [NSPopUpButton] {
             let row = frame
             let menus = Self.descendants(host).compactMap { $0 as? NSPopUpButton }
                 .filter { !$0.isHiddenOrHasHiddenAncestor && row.insetBy(dx: -400, dy: 0).contains(NSPoint(x: $0.convert($0.bounds, to: nil).midX, y: $0.convert($0.bounds, to: nil).midY)) }
-            XCTAssertEqual(menus.count, 1)
-            return try XCTUnwrap(menus.last)
+            guard menus.count == 2 else { XCTFail("\(menus.count) menus"); throw CocoaError(.featureUnsupported) }
+            return menus.sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
         }
 
-        func menu() throws -> NSRect { let menu = try menuButton(); return menu.convert(menu.bounds, to: nil) }
-        func title() throws -> String { try menuButton().title }
+        func menus() throws -> (permission: NSRect, model: NSRect) {
+            let menus = try menuButtons().map { $0.convert($0.bounds, to: nil) }
+            return (menus[0], menus[1])
+        }
+
+        /// The title of the agent and model menu.
+        func title() throws -> String { try menuButtons()[1].title }
 
         /// What is drawn where the row's buttons belong.
         func ends() throws -> (left: [NSColor], right: [NSColor]) {

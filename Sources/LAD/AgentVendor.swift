@@ -140,6 +140,12 @@ protocol AgentTaskJob: AnyObject, Sendable {
     /// Task sandboxes start without network access. An allowed permission
     /// decision enables it for the rest of the task.
     func grantNetworkAccess(for operation: String)
+    /// Takes that back at once. The commands that have it cannot lose it alone,
+    /// so they and the agent end, and `run` throws `AgentNetworkAccessRevoked`.
+    /// The agent's session stays for a task without network access to continue.
+    func revokeNetworkAccess()
+    /// How many of the messages added to this task the agent took in.
+    var takenAdditions: Int { get }
     /// The web pages that searches found, as far as LAD decides what the agent
     /// reads. Codex reads the pages it asks for from its service's own copies.
     var foundWebPages: [String] { get }
@@ -152,6 +158,8 @@ extension AgentTaskJob {
 }
 
 extension CodexAppServerJob: AgentTaskJob {}
+
+struct AgentNetworkAccessRevoked: Error {}
 
 /// The agent cannot continue the design's conversation, so the request can run
 /// in a new one. Only the agent's own report decides this. Other failures leave

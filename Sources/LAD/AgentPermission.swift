@@ -2,12 +2,6 @@ import AppKit
 import Combine
 import Foundation
 
-enum AgentPermissionPolicy: String, CaseIterable, Sendable {
-    case ask
-    case alwaysAllow
-    case alwaysDeny
-}
-
 enum AgentPermissionDecisionSource: String, Sendable {
     case policy
     case user
@@ -41,7 +35,7 @@ final class AgentPermissionPrompt {
 }
 
 /// Dismissal must not produce an approval. A late presenter callback is ignored
-/// after cancellation, window close, or a global policy change.
+/// after cancellation, window close, or a change of the design's choice.
 @MainActor
 final class AgentPermissionPresentation {
     private var onDismiss: (@MainActor () -> Void)?
@@ -61,22 +55,28 @@ protocol AgentPermissionPresenting {
                  completion: @escaping @MainActor (AgentPermissionPromptResponse) -> Void) -> AgentPermissionPresentation
 }
 
+/// What allowing a request turns on for its task until the task ends or the
+/// user takes the permission back.
+struct AgentPermissionAccess {
+    let task: UUID
+    let grant: @MainActor () -> Void
+    let revoke: @MainActor () -> Void
+}
+
 /// This gate returns permission metadata only. It never installs software or
-/// executes the requested operation. Its Mac-local policy is outside projects.
+/// executes the requested operation. Each design has its own choice, kept on
+/// this Mac outside the design (`AgentPermissionChoices`).
 @MainActor
 final class AgentPermissionController: ObservableObject {
-    static let shared = AgentPermissionController()
-    static let preferenceKey = "agentPermissionPolicy"
+    /// The app gives it this Mac's record at launch. In other hosts, including
+    /// tests, choices last only as long as their controller.
+    static var shared = AgentPermissionController()
 
-    @Published var policy: AgentPermissionPolicy {
-        didSet {
-            guard oldValue != policy else { return }
-            defaults.set(policy.rawValue, forKey: Self.preferenceKey)
-            applyPolicy()
-        }
-    }
-
-    private let defaults: UserDefaults
+    var choices: AgentPermissionChoices
+    /// The open designs, as far as they had a choice or a file.
+    let designs = NSHashTable<AgentPermissionDesign>.weakObjects()
+    /// What allowed requests turned on for the tasks still running, by task.
+    private(set) var accesses: [UUID: (design: AgentPermissionDesign, access: AgentPermissionAccess)] = [:]
     private let presenter: any AgentPermissionPresenting
     private var pending: [UUID: Request] = [:]
     private var queue: [UUID] = []
@@ -85,15 +85,14 @@ final class AgentPermissionController: ObservableObject {
     /// While LAD is hidden, AppKit reports open windows just like closed ones.
     private let closedWindows = NSHashTable<NSWindow>.weakObjects()
 
-    init(defaults: UserDefaults = .standard, presenter: (any AgentPermissionPresenting)? = nil) {
-        self.defaults = defaults
+    init(choices: AgentPermissionChoices = AgentPermissionChoices(), presenter: (any AgentPermissionPresenting)? = nil) {
+        self.choices = choices
         self.presenter = presenter ?? NativeAgentPermissionPresenter()
-        policy = defaults.string(forKey: Self.preferenceKey).flatMap(AgentPermissionPolicy.init(rawValue:)) ?? .ask
         NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
     }
 
-    func request(operation: String, reason: String, consequence: String? = nil,
-                 window: NSWindow?) async throws -> AgentPermissionDecision {
+    func request(operation: String, reason: String, consequence: String? = nil, design: AgentPermissionDesign,
+                 access: AgentPermissionAccess? = nil, window: NSWindow?) async throws -> AgentPermissionDecision {
         try Task.checkCancellation()
         guard !operation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -106,11 +105,12 @@ final class AgentPermissionController: ObservableObject {
         let result = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AgentPermissionDecision, Error>) in
-                let request = Request(operation: operation, reason: reason, consequence: consequence, window: window,
-                                      continuation: continuation, cancellation: cancellation)
+                let request = Request(operation: operation, reason: reason, consequence: consequence, design: design,
+                                      access: access, window: window, continuation: continuation, cancellation: cancellation)
                 pending[id] = request
                 queue.append(id)
-                advance()
+                // Another design's open question does not hold up a choice made here.
+                answerByChoice()
             }
         } onCancel: { [weak self] in
             cancellation.cancel()
@@ -120,12 +120,27 @@ final class AgentPermissionController: ObservableObject {
         return result
     }
 
-    private func applyPolicy() {
-        guard policy != .ask else { advance(); return }
-        let decision = AgentPermissionDecision(allowed: policy == .alwaysAllow, source: .policy, rememberedPolicy: policy)
+    /// The task is over, and with it what its requests turned on.
+    func endAccess(of task: UUID) {
+        guard accesses[task] != nil else { return }
+        objectWillChange.send()
+        accesses[task] = nil
+    }
+
+    func revokeAccess(where isAffected: (AgentPermissionDesign) -> Bool) {
+        let affected = accesses.values.filter { isAffected($0.design) }
+        for (_, access) in affected { accesses[access.task] = nil }
+        for (_, access) in affected { access.revoke() }
+    }
+
+    /// Answers the waiting requests of designs that do not ask each time.
+    func answerByChoice() {
         // Drain a snapshot without presenting another sheet between results.
         for id in queue {
             guard let request = pending[id] else { continue }
+            let choice = choice(for: request.design)
+            guard choice != .ask else { continue }
+            let decision = AgentPermissionDecision(allowed: choice == .alwaysAllow, source: .policy, rememberedPolicy: choice)
             finish(id, result: isCancelledOrOrphaned(request) ? .failure(CancellationError()) : .success(decision), advanceQueue: false)
         }
         advance()
@@ -137,11 +152,6 @@ final class AgentPermissionController: ObservableObject {
             guard let request = pending[id] else { queue.removeFirst(); continue }
             if isCancelledOrOrphaned(request) {
                 finish(id, result: .failure(CancellationError()), advanceQueue: false)
-                continue
-            }
-            if policy != .ask {
-                finish(id, result: .success(AgentPermissionDecision(allowed: policy == .alwaysAllow,
-                        source: .policy, rememberedPolicy: policy)), advanceQueue: false)
                 continue
             }
             activeID = id
@@ -166,7 +176,7 @@ final class AgentPermissionController: ObservableObject {
             let remembered: AgentPermissionPolicy? = remember ? (allowed ? .alwaysAllow : .alwaysDeny) : nil
             let decision = AgentPermissionDecision(allowed: allowed, source: .user, rememberedPolicy: remembered)
             finish(id, result: .success(decision), advanceQueue: !remember)
-            if let remembered { policy = remembered }
+            if let remembered { choose(remembered, for: request.design); advance() }
         }
     }
 
@@ -204,6 +214,12 @@ final class AgentPermissionController: ObservableObject {
         // Remove state before dismissal: AppKit can synchronously report the
         // aborted sheet, and a test presenter may call back during dismissal.
         shown?.dismiss()
+        if let access = request.access, case .success(let decision) = result, decision.allowed {
+            // A change of the choice from here on finds it and takes it back.
+            objectWillChange.send()
+            accesses[access.task] = (request.design, access)
+            access.grant()
+        }
         request.continuation.resume(with: result)
         if advanceQueue { advance() }
     }
@@ -211,12 +227,16 @@ final class AgentPermissionController: ObservableObject {
     @MainActor
     private final class Request {
         let prompt: AgentPermissionPrompt
+        let design: AgentPermissionDesign
+        let access: AgentPermissionAccess?
         let hadOwner: Bool
         let continuation: CheckedContinuation<AgentPermissionDecision, Error>
         let cancellation: AgentPermissionCancellation
 
-        init(operation: String, reason: String, consequence: String?, window: NSWindow?,
-             continuation: CheckedContinuation<AgentPermissionDecision, Error>, cancellation: AgentPermissionCancellation) {
+        init(operation: String, reason: String, consequence: String?, design: AgentPermissionDesign, access: AgentPermissionAccess?,
+             window: NSWindow?, continuation: CheckedContinuation<AgentPermissionDecision, Error>, cancellation: AgentPermissionCancellation) {
+            self.design = design
+            self.access = access
             prompt = AgentPermissionPrompt(operation: operation, reason: reason, consequence: consequence, window: window)
             hadOwner = window != nil
             self.continuation = continuation
@@ -283,7 +303,7 @@ private final class AgentPermissionAlertSession: NSObject {
         alert.addButton(withTitle: "Deny")
         alert.addButton(withTitle: "Allow")
         alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Remember for all future requests across all designs on this Mac"
+        alert.suppressionButton?.title = "Remember for this design"
         alert.suppressionButton?.state = .off
         alert.accessoryView = requestView()
         alert.window.title = "Agent Permission"

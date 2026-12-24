@@ -57,6 +57,7 @@ final class ProjectAgentSession {
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
          partColors: [String: PartColor] = [:], materials: CADPartMaterialContext = CADPartMaterialContext(),
          viewport: CADSceneView? = nil, liveView: (@MainActor () -> ProjectRequestView?)? = nil,
+         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
          permissionWindow: NSWindow? = nil, hiddenSolids: Set<Int> = [],
          solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in }) throws {
@@ -71,7 +72,8 @@ final class ProjectAgentSession {
             tools = try CADAgentTools(directory: folder, python: python, threads: max(1, threads),
                 current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), viewport: viewport, liveView: liveView,
                 hiddenSolids: hiddenSolids, solidColors: solidColors, versions: versions,
-                partLayout: partLayout, partColors: partColors, materials: materials, permissionWindow: permissionWindow)
+                partLayout: partLayout, partColors: partColors, materials: materials,
+                permissionController: permissionController, permissionDesign: permissionDesign, permissionWindow: permissionWindow)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error

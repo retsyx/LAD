@@ -874,6 +874,40 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(decision["allowed"] as? Bool, true)
     }
 
+    @MainActor
+    func testPermissionRequestsFollowTheChoiceOfTheirDesign() async throws {
+        let fixture = try makeFixture()
+        _ = NSApplication.shared
+        let states = try [fixture.addProject(), fixture.addProject()]
+        for state in states {
+            // The design's window, outside of every screen: nothing is asked.
+            let id = UUID(), anchor = ProjectWindowAnchor()
+            fixture.coordinator.register(ProjectWindowSession(state: state), id: id, sourceURL: nil)
+            let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 520, height: 300), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = anchor
+            anchor.configure(id: id, state: state, coordinator: fixture.coordinator)
+            window.orderFrontRegardless()
+            addTeardownBlock { @MainActor in anchor.disconnect(); window.close() }
+        }
+        let issued = try fixture.server.access.create(name: "Asking", capabilities: [.build])
+        try await fixture.start()
+        let agent = try ImpatientAgent(endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token)
+        var tasks: [Any] = []
+        for state in states {
+            let task = try await begin(fixture.server, state: state, client: issued.client)
+            tasks.append(try XCTUnwrap(task["taskID"]))
+        }
+        for choices in [[AgentPermissionPolicy.alwaysAllow, .alwaysDeny], [.alwaysDeny, .alwaysAllow]] {
+            for (state, choice) in zip(states, choices) { state.permissions.choose(choice, for: state.permissionDesign) }
+            for (task, choice) in zip(tasks, choices) {
+                let decision = try metadata(try await agent.call("lad_request_permission", ["taskID": task, "operation": "Use a helper", "reason": "Analyze this design"], patience: .seconds(20)))
+                XCTAssertEqual(decision["allowed"] as? Bool, choice == .alwaysAllow)
+                XCTAssertEqual(decision["rememberedPolicy"] as? String, choice.rawValue)
+            }
+        }
+    }
+
     /// The processes that run a design's program, or wait to run the next one.
     private func programProcesses() throws -> Set<String> {
         let process = Process(), output = Pipe()

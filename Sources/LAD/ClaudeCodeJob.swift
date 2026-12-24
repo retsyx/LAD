@@ -87,10 +87,13 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         var readsKnownPage = false
     }
 
+    private let directory: URL
     private let process = Process()
     private lazy var pipes = AgentProcessPipes(process, readBufferSize: 65_536)
     private let lock = NSLock()
     private var cancelled = false
+    /// It was stopped to take back its network access.
+    private var revoked = false
     private var cancellationDate: Date?
     private var running = false
     private var finished = false
@@ -142,6 +145,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
          onSteeringAvailability: @escaping @Sendable (Bool) -> Void,
          onEarlierResponse: @escaping @Sendable () -> Void = {},
          environment overrides: [String: String]) {
+        self.directory = directory
         self.resuming = resuming
         self.webPages = webPages
         self.onProgress = onProgress
@@ -174,6 +178,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     /// Claude Code starts its session for the request it read.
     var receivedRequest: Bool { conversationID != nil }
 
+    var takenAdditions: Int {
+        lock.lock(); defer { lock.unlock() }
+        return receivedSteers.union(replayedSteers).count
+    }
+
     var earlierResponses: [AgentTaskResponse] {
         lock.lock(); defer { lock.unlock() }
         return completedResponses
@@ -197,7 +206,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                 catch {
                     // Releases without startup_failure_reason report a session
                     // they cannot find only in text, before starting one.
-                    lock.lock(); let unresumed = resuming && establishedSessionID == nil && !cancelled; lock.unlock()
+                    lock.lock(); let unresumed = resuming && establishedSessionID == nil && !cancelled, revoked = revoked; lock.unlock()
+                    if revoked, error is CancellationError { continuation.resume(throwing: AgentNetworkAccessRevoked()); return }
                     let missing = unresumed && error is CodexError
                         && error.localizedDescription.contains("No conversation found with session ID")
                     continuation.resume(throwing: missing
@@ -231,10 +241,18 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         }
     }
 
-    func cancel() {
+    func cancel() { stop(revoking: false) }
+
+    /// Claude Code asks once about each host of a command and remembers what it
+    /// was allowed for as long as it runs, so it has to end. The connections of
+    /// its commands go through it.
+    func revokeNetworkAccess() { stop(revoking: true) }
+
+    private func stop(revoking: Bool) {
         lock.lock()
-        guard !finished, !cancelled else { lock.unlock(); return }
+        guard !finished, !cancelled, !revoking || (networkGranted && result == nil) else { lock.unlock(); return }
         cancelled = true
+        revoked = revoking
         cancellationDate = Date()
         let id = "lad-interrupt-\(nextControlID)"; nextControlID += 1
         if let data = try? Self.frame(["type": "control_request", "request_id": id, "request": ["subtype": "interrupt"]]) {
@@ -243,6 +261,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         lock.unlock()
         pipes.wake()
         publishAvailability(false)
+        if revoking { DispatchQueue.global(qos: .userInitiated).async { [directory] in AgentTaskProcesses.end(in: directory) } }
         // First allow the protocol interrupt to stop tools and subagents.
         // Always terminate a CLI that does not promptly honor it.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [self] in
@@ -254,7 +273,12 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     /// Takes effect for the CLI's next network permission request; connections
     /// already allowed are unaffected.
     func grantNetworkAccess(for operation: String) {
-        lock.lock(); networkGranted = true; lock.unlock()
+        lock.lock()
+        guard !networkGranted, !cancelled, !finished, result == nil else { lock.unlock(); return }
+        networkGranted = true
+        lock.unlock()
+        onActivity(ProjectActivityEvent(id: "server:network:\(UUID().uuidString)", category: "lifecycle", title: "Network access enabled",
+            status: "completed", output: "This operation was allowed: \(operation)"))
     }
 
     static func userMessage(text: String, id: String) -> [String: Any] {
@@ -370,7 +394,9 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                 : "The task’s connection closed before acknowledging the additional information."))
         }
         pipes.shutdown { if process.isRunning { process.terminate() } }
-        lock.lock(); running = false; lock.unlock()
+        lock.lock(); running = false; let hadNetworkAccess = networkGranted; lock.unlock()
+        // Permission ends with the task, also for commands that detached themselves.
+        if hadNetworkAccess { AgentTaskProcesses.end(in: directory) }
     }
 
     private static func frame(_ object: [String: Any]) throws -> Data {

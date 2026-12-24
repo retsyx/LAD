@@ -8,15 +8,15 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testNativeSheetDisplaysRequestAndReturnsAllowAndDeny() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let owner = makeWindow(title: "Permission decision test")
         defer { owner.close() }
 
         for allowed in [false, true] {
             let operation = "Inspect a supplied analysis helper"
             let reason = "Check the reference dimensions before refining the design"
-            let probe = NativePermissionProbe(controller: controller, operation: operation, reason: reason, owner: owner)
+            let probe = NativePermissionProbe(controller: controller, operation: operation, reason: reason, design: design, owner: owner)
             defer { probe.task?.cancel() }
             try await waitUntil { owner.attachedSheet != nil }
             let sheet = try XCTUnwrap(owner.attachedSheet)
@@ -32,24 +32,23 @@ final class AgentPermissionNativeTests: XCTestCase {
             XCTAssertEqual(decision.allowed, allowed)
             XCTAssertEqual(decision.source, .user)
             XCTAssertNil(decision.rememberedPolicy)
-            XCTAssertEqual(controller.policy, .ask)
+            XCTAssertEqual(controller.choice(for: design), .ask)
             try await waitUntil { owner.attachedSheet == nil && !sheet.isVisible }
         }
     }
 
     @MainActor
-    func testNativeRememberChoicePersistsInInjectedPreferences() async throws {
+    func testNativeRememberChoiceBelongsToTheDesign() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let originalGlobalPolicy = UserDefaults.standard.string(forKey: AgentPermissionController.preferenceKey)
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let owner = makeWindow(title: "Remember permission test")
         defer { owner.close() }
 
         for allowed in [false, true] {
-            controller.policy = .ask
-            let probe = NativePermissionProbe(controller: controller, operation: "Use an optional helper", reason: "Analyze this design", owner: owner)
+            controller.choose(.ask, for: design)
+            let probe = NativePermissionProbe(controller: controller, operation: "Use an optional helper", reason: "Analyze this design", design: design, owner: owner)
             defer { probe.task?.cancel() }
             try await waitUntil { owner.attachedSheet != nil }
             let sheet = try XCTUnwrap(owner.attachedSheet)
@@ -62,22 +61,20 @@ final class AgentPermissionNativeTests: XCTestCase {
             XCTAssertEqual(decision.allowed, allowed)
             XCTAssertEqual(decision.source, .user)
             XCTAssertEqual(decision.rememberedPolicy, expected)
-            XCTAssertEqual(controller.policy, expected)
-            XCTAssertEqual(preferences.defaults.string(forKey: AgentPermissionController.preferenceKey), expected.rawValue)
+            XCTAssertEqual(controller.choice(for: design), expected)
             try await waitUntil { owner.attachedSheet == nil && !sheet.isVisible }
         }
-        XCTAssertEqual(UserDefaults.standard.string(forKey: AgentPermissionController.preferenceKey), originalGlobalPolicy)
     }
 
     @MainActor
     func testTaskCancellationDismissesNativeSheetWithoutRemembering() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let owner = makeWindow(title: "Permission cancellation test")
         defer { owner.close() }
-        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: owner)
         defer { probe.task?.cancel() }
         try await waitUntil { owner.attachedSheet != nil }
         let sheet = try XCTUnwrap(owner.attachedSheet)
@@ -85,8 +82,8 @@ final class AgentPermissionNativeTests: XCTestCase {
         probe.task?.cancel()
         try await waitUntil { probe.result != nil && owner.attachedSheet == nil && !sheet.isVisible }
         assertCancelled(probe)
-        XCTAssertEqual(controller.policy, .ask)
-        XCTAssertNil(preferences.defaults.string(forKey: AgentPermissionController.preferenceKey))
+        XCTAssertEqual(controller.choice(for: design), .ask)
+        XCTAssertFalse(controller.canReset)
         XCTAssertNil(NSApplication.shared.modalWindow)
     }
 
@@ -94,12 +91,12 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testClosingFallbackPanelPreservesAnExistingOwnerSheetAndGrantsNothing() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let owner = makeWindow(title: "Permission fallback owner test")
         let occupied = occupy(owner)
         defer { owner.endSheet(occupied); occupied.close(); owner.close() }
-        let probe = NativePermissionProbe(controller: controller, operation: "Use a supplied helper", reason: "Inspect this design", owner: owner)
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a supplied helper", reason: "Inspect this design", design: design, owner: owner)
         defer { probe.task?.cancel() }
         let panel = try await fallbackPanel()
         XCTAssertNil(panel.sheetParent)
@@ -110,16 +107,16 @@ final class AgentPermissionNativeTests: XCTestCase {
         try await waitUntil { probe.result != nil && !panel.isVisible }
         assertCancelled(probe)
         XCTAssertTrue(owner.attachedSheet === occupied, "Dismissing permission must not end another native sheet.")
-        XCTAssertEqual(controller.policy, .ask)
-        XCTAssertNil(preferences.defaults.string(forKey: AgentPermissionController.preferenceKey))
+        XCTAssertEqual(controller.choice(for: design), .ask)
+        XCTAssertFalse(controller.canReset)
     }
 
     @MainActor
     func testFallbackPanelSaysTheSameAsTheSheet() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let free = makeWindow(title: "Permission sheet"), busy = makeWindow(title: "Permission panel")
         let occupied = occupy(busy)
         defer { busy.endSheet(occupied); occupied.close(); busy.close(); free.close() }
@@ -127,18 +124,18 @@ final class AgentPermissionNativeTests: XCTestCase {
 
         for (operation, reason) in [("Install gmsh", "Check the mesh"), Self.longRequest] {
             for consequence in [nil, network] {
-                let asked = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, owner: free)
+                let asked = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, design: design, owner: free)
                 try await waitUntil { free.attachedSheet != nil }
                 let sheet = try contents(of: XCTUnwrap(free.attachedSheet))
                 asked.task?.cancel()
                 try await waitUntil { asked.result != nil && free.attachedSheet == nil }
 
-                let fallback = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, owner: busy)
+                let fallback = NativePermissionProbe(controller: controller, operation: operation, reason: reason, consequence: consequence, design: design, owner: busy)
                 let panel = try await fallbackPanel()
                 XCTAssertEqual(try contents(of: panel), sheet)
                 XCTAssertEqual(sheet.request, "Operation\n\(operation)\n\nReason\n\(reason)")
                 XCTAssertEqual(sheet.texts.last, "Applies only to the agent’s temporary task workspace." + (consequence.map { " " + $0 } ?? ""))
-                XCTAssertEqual(sheet.buttons, ["Allow", "Deny", "Remember for all future requests across all designs on this Mac"])
+                XCTAssertEqual(sheet.buttons, ["Allow", "Deny", "Remember for this design"])
                 XCTAssertEqual(sheet.defaultButton, "Deny")
                 fallback.task?.cancel()
                 try await waitUntil { fallback.result != nil && !panel.isVisible }
@@ -150,13 +147,13 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testFallbackPanelDrawsTheWholeRequest() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults)
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController()
         let owner = makeWindow(title: "Permission panel drawing")
         let occupied = occupy(owner)
         defer { owner.endSheet(occupied); occupied.close(); owner.close() }
         let probe = NativePermissionProbe(controller: controller, operation: "Install gmsh", reason: "Check the mesh",
-                                          consequence: "Allowing also enables network access for the rest of this design task.", owner: owner)
+                                          consequence: "Allowing also enables network access for the rest of this design task.", design: design, owner: owner)
         defer { probe.task?.cancel() }
         let panel = try await fallbackPanel()
         let content = try XCTUnwrap(panel.contentView)
@@ -194,8 +191,9 @@ final class AgentPermissionNativeTests: XCTestCase {
         TestScreen.hold()
         try requireWindowServer()
         for state in ["ordinary", "showing another sheet", "minimized"] {
-            let preferences = TestPreferences(), dock = DockAttention()
-            let controller = AgentPermissionController(defaults: preferences.defaults, presenter: dock.presenter())
+            let dock = DockAttention()
+            let design = AgentPermissionDesign()
+            let controller = AgentPermissionController(presenter: dock.presenter())
             let owner = makeWindow(title: "Hidden permission test")
             let occupied = state == "showing another sheet" ? occupy(owner) : nil
             defer {
@@ -208,7 +206,7 @@ final class AgentPermissionNativeTests: XCTestCase {
             }
             try await hideTests()
             defer { NSApplication.shared.unhideWithoutActivation() }
-            let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+            let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: owner)
             defer { probe.task?.cancel() }
             try await waitUntil { dock.requested == 1 }
             try await Task.sleep(for: .milliseconds(300))
@@ -242,11 +240,11 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testRequestSurvivesHidingLADAndMinimizingItsWindow() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: DockAttention().presenter())
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController(presenter: DockAttention().presenter())
         let owner = makeWindow(title: "Out of sight permission test")
         defer { owner.close() }
-        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: owner)
         defer { probe.task?.cancel() }
         try await waitUntil { owner.attachedSheet != nil }
         let sheet = try XCTUnwrap(owner.attachedSheet)
@@ -273,13 +271,13 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testRequestMadeForAMinimizedWindowIsAsked() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: DockAttention().presenter())
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController(presenter: DockAttention().presenter())
         let owner = makeWindow(title: "Minimized permission test")
         defer { owner.close() }
         owner.miniaturize(nil)
         try await waitUntil { owner.isMiniaturized }
-        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: owner)
         defer { probe.task?.cancel() }
         try await waitUntil { owner.attachedSheet?.isVisible == true }
         try button(titled: "Allow", in: XCTUnwrap(owner.attachedSheet)).performClick(nil)
@@ -291,15 +289,16 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testRequestsEndWhileLADIsHiddenWithoutBringingItBack() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = TestPreferences(), dock = DockAttention()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: dock.presenter())
+        let dock = DockAttention()
+        let design = AgentPermissionDesign()
+        let controller = AgentPermissionController(presenter: dock.presenter())
         let closing = makeWindow(title: "Closed while waiting"), closed = makeWindow(title: "Closed before"), open = makeWindow(title: "Open")
         defer { for window in [closing, closed, open] { window.close() } }
         closed.close()
         try await hideTests()
         defer { NSApplication.shared.unhideWithoutActivation() }
         func ask(_ owner: NSWindow) -> NativePermissionProbe {
-            NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", owner: owner)
+            NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: owner)
         }
 
         let orphan = ask(closed)
@@ -320,7 +319,7 @@ final class AgentPermissionNativeTests: XCTestCase {
         XCTAssertEqual(dock.pending, 0)
         let decided = ask(open)
         try await waitUntil { dock.pending == 1 }
-        controller.policy = .alwaysDeny
+        controller.choose(.alwaysDeny, for: design)
         try await waitUntil { decided.result != nil }
         XCTAssertEqual(try XCTUnwrap(decided.result).get(), AgentPermissionDecision(allowed: false, source: .policy, rememberedPolicy: .alwaysDeny))
         XCTAssertEqual(dock.pending, 0)
@@ -444,7 +443,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     @MainActor
     private func rememberButton(in window: NSWindow) throws -> NSButton {
         let root = try XCTUnwrap(window.contentView)
-        return try XCTUnwrap(descendants(in: root).compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("Remember for all future requests") })
+        return try XCTUnwrap(descendants(in: root).compactMap { $0 as? NSButton }.first { $0.title.hasPrefix("Remember") })
     }
 
     @MainActor
@@ -475,9 +474,9 @@ private final class NativePermissionProbe {
     var result: Result<AgentPermissionDecision, Error>?
     var task: Task<Void, Never>?
 
-    init(controller: AgentPermissionController, operation: String, reason: String, consequence: String? = nil, owner: NSWindow) {
+    init(controller: AgentPermissionController, operation: String, reason: String, consequence: String? = nil, design: AgentPermissionDesign, owner: NSWindow) {
         task = Task { [weak self] in
-            do { self?.result = .success(try await controller.request(operation: operation, reason: reason, consequence: consequence, window: owner)) }
+            do { self?.result = .success(try await controller.request(operation: operation, reason: reason, consequence: consequence, design: design, window: owner)) }
             catch { self?.result = .failure(error) }
         }
     }

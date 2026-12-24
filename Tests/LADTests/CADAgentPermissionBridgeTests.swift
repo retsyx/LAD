@@ -7,11 +7,10 @@ import XCTest
 final class CADAgentPermissionBridgeTests: XCTestCase {
     @MainActor
     func testPermissionSchemaAndPolicyDecisionsRoundTripWithoutExecutingAnything() async throws {
-        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
-        controller.policy = .alwaysDeny
+        let controller = AgentPermissionController(presenter: presenter)
         let fixture = try PermissionBridgeFixture(controller: controller)
+        controller.choose(.alwaysDeny, for: fixture.design)
         defer { fixture.close() }
 
         let initialized = try await rpc(fixture.client, method: "initialize", parameters: ["protocolVersion": "2024-11-05"])
@@ -35,7 +34,7 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
         XCTAssertEqual(denied["executionPerformed"] as? Bool, false)
         XCTAssertEqual(denied["scope"] as? String, "task_workspace")
 
-        controller.policy = .alwaysAllow
+        controller.choose(.alwaysAllow, for: fixture.design)
         let allowed = try object(try await tool(fixture.client, arguments: arguments))
         XCTAssertEqual(allowed["allowed"] as? Bool, true)
         XCTAssertEqual(allowed["source"] as? String, "policy")
@@ -51,10 +50,8 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
 
     @MainActor
     func testNativeArgumentValidationRejectsCommandPayloadsBeforeAsking() async throws {
-        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
-        controller.policy = .ask
+        let controller = AgentPermissionController(presenter: presenter)
         let fixture = try PermissionBridgeFixture(controller: controller)
         defer { fixture.close() }
         let invalidArguments: [[String: Any]] = [
@@ -67,19 +64,18 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
             XCTAssertFalse(try text(result).isEmpty)
         }
         XCTAssertTrue(presenter.entries.isEmpty)
-        XCTAssertEqual(controller.policy, .ask)
+        XCTAssertFalse(controller.canReset)
         XCTAssertEqual(fixture.capture.events.filter { $0.status == "failed" }.count, 3)
     }
 
     @MainActor
-    func testRememberedUserDecisionAppliesToAnotherDesignBridge() async throws {
-        let preferences = TestPreferences()
+    func testRememberedUserDecisionAppliesToTheDesignsNextTaskOnly() async throws {
         let presenter = PermissionBridgePresenter()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
-        controller.policy = .ask
+        let controller = AgentPermissionController(presenter: presenter)
         let first = try PermissionBridgeFixture(controller: controller)
-        let second = try PermissionBridgeFixture(controller: controller)
-        defer { first.close(); second.close() }
+        let second = try PermissionBridgeFixture(controller: controller, design: first.design)
+        let other = try PermissionBridgeFixture(controller: controller)
+        defer { first.close(); second.close(); other.close() }
         let pending = Task { try await tool(first.client, arguments: ["operation": "Use supplied helper", "reason": "Inspect the reference geometry"]) }
         try await waitUntil { presenter.entries.count == 1 }
         XCTAssertEqual(presenter.entries[0].prompt.operation, "Use supplied helper")
@@ -89,23 +85,26 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
         XCTAssertEqual(granted["allowed"] as? Bool, true)
         XCTAssertEqual(granted["source"] as? String, "user")
         XCTAssertEqual(granted["rememberedPolicy"] as? String, AgentPermissionPolicy.alwaysAllow.rawValue)
-        XCTAssertEqual(controller.policy, .alwaysAllow)
+        XCTAssertEqual(controller.choice(for: first.design), .alwaysAllow)
 
         let inherited = try object(try await tool(second.client, arguments: ["operation": "Use another supplied helper", "reason": "Inspect this design"]))
         XCTAssertEqual(inherited["allowed"] as? Bool, true)
         XCTAssertEqual(inherited["source"] as? String, "policy")
         XCTAssertEqual(presenter.entries.count, 1)
-        XCTAssertEqual(AgentPermissionController(defaults: preferences.defaults, presenter: presenter).policy, .alwaysAllow)
+        let elsewhere = Task { try await tool(other.client, arguments: ["operation": "Use a helper", "reason": "Inspect another design"]) }
+        try await waitUntil { presenter.entries.count == 2 }
+        presenter.respond(1, with: .decision(allowed: false, remember: false))
+        let denied = try object(try await elsewhere.value)
+        XCTAssertEqual(denied["allowed"] as? Bool, false)
+        XCTAssertEqual(denied["source"] as? String, "user")
         XCTAssertTrue(first.capture.events.contains { $0.status == "completed" })
         XCTAssertTrue(second.capture.events.contains { $0.status == "completed" })
     }
 
     @MainActor
     func testStoppingOneDesignCancelsItsPromptAndAuditWithoutDenyingAnotherDesign() async throws {
-        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
-        let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
-        controller.policy = .ask
+        let controller = AgentPermissionController(presenter: presenter)
         let first = try PermissionBridgeFixture(controller: controller)
         let second = try PermissionBridgeFixture(controller: controller)
         defer { first.close(); second.close() }
@@ -120,18 +119,18 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
         try await waitUntil { first.capture.events.contains { $0.status == "canceled" } && presenter.entries.count == 2 }
         XCTAssertTrue(presenter.dismissed.contains(0))
         XCTAssertFalse(first.capture.events.contains { $0.status == "completed" })
-        XCTAssertEqual(controller.policy, .ask)
+        XCTAssertFalse(controller.canReset)
 
         // A late native completion from the dismissed prompt cannot remember a
         // policy or complete the second design's still-pending request.
         presenter.respond(0, with: .decision(allowed: true, remember: true))
-        XCTAssertEqual(controller.policy, .ask)
+        XCTAssertFalse(controller.canReset)
         XCTAssertFalse(second.capture.events.contains { $0.status == "completed" })
         presenter.respond(1, with: .decision(allowed: false, remember: false))
         let denial = try object(try await secondCall.value)
         XCTAssertEqual(denial["allowed"] as? Bool, false)
         XCTAssertEqual(denial["source"] as? String, "user")
-        XCTAssertEqual(controller.policy, .ask)
+        XCTAssertFalse(controller.canReset)
         XCTAssertTrue(second.capture.events.contains { $0.status == "completed" })
         XCTAssertFalse(second.capture.events.contains { $0.status == "canceled" })
     }
@@ -198,15 +197,17 @@ private final class PermissionBridgeFixture {
     let bridge: CADAgentBridge
     let client: PermissionMCPClient
     let capture = PermissionBridgeActivityCapture()
+    let design: AgentPermissionDesign
 
-    init(controller: AgentPermissionController) throws {
+    init(controller: AgentPermissionController, design: AgentPermissionDesign = AgentPermissionDesign()) throws {
+        self.design = design
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-permission-bridge-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         root = try EngineArtifact.canonicalDirectory(directory)
         let capture = capture
         bridge = try CADAgentBridge(workspace: root, python: "/unavailable/permission-test-cad-python", threads: 1,
             current: nil, currentPreview: nil, engine: EngineService(), viewport: nil, hiddenSolids: [], solidColors: [:],
-            onActivity: { capture.append($0) }, permissionController: controller)
+            onActivity: { capture.append($0) }, permissionController: controller, permissionDesign: design)
         guard let python = [EngineService.defaultPython, "/usr/bin/python3", "/opt/homebrew/bin/python3"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else {
             bridge.stop()

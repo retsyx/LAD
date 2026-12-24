@@ -78,6 +78,9 @@ final class CodexService {
         var attachments: [SourceAttachment]
         var requestView: ProjectRequestView?
         var requestViewModel: ModelSpec?
+        /// As the task was sent it.
+        var text: String
+        var images: [String]
     }
     private var addedInformation: [AddedInformation] = []
     /// Additions still on their way to the task, and the waits for them.
@@ -176,7 +179,7 @@ final class CodexService {
         onSteeringAvailability: @escaping @Sendable (Bool) -> Void = { _ in },
         requestView: ProjectRequestView? = nil, requestViewModel: ModelSpec? = nil,
         revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
-        permissionController: AgentPermissionController? = nil,
+        permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
         library: ProjectLibraryConnection? = nil,
         attachedImages: [SourceAttachment] = [],
@@ -236,7 +239,8 @@ final class CodexService {
                     viewport: viewport, requestViews: history.compactMap(\.requestView) + (requestView.map { [$0] } ?? []),
                     hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
-                    partLayout: partLayout, partColors: partColors, materials: materials, permissionController: permissionController,
+                    partLayout: partLayout, partColors: partColors, materials: materials,
+                    permissionController: permissionController, permissionDesign: permissionDesign,
                     library: library, attachedImages: attachedImages, stagedColors: stagedColors, stagedMaterials: stagedMaterials)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.
@@ -388,12 +392,14 @@ final class CodexService {
             // A response LAD cannot accept gets one correction in the same
             // session, with this turn's tools, so its builds stay valid.
             var rejection: String?
+            // The next attempt goes on in the session the last one left.
+            var goesOn = false
             // Why LAD could not accept an earlier response, until a later one
             // delivers a design.
             var earlierFailure: (any Error)?
             while true {
                 let correcting = rejection != nil
-                let sessionID = correcting ? conversation.sessionID : resumeID
+                let sessionID = goesOn ? conversation.sessionID : resumeID
                 let onEarlierResponse: @Sendable () -> Void = { [weak self] in
                     Task { @MainActor in self?.takeEarlierResponses?() }
                 }
@@ -409,7 +415,7 @@ final class CodexService {
                         onActivity: onActivity, onSteeringAvailability: onSteeringAvailability,
                         onEarlierResponse: onEarlierResponse, environment: taskEnvironment)
                 case .claude:
-                    job = ClaudeCodeJob(executable: executableURL, arguments: correcting ? try arguments(resuming: sessionID) : firstArguments,
+                    job = ClaudeCodeJob(executable: executableURL, arguments: goesOn ? try arguments(resuming: sessionID) : firstArguments,
                         directory: directory, resuming: sessionID != nil,
                         webPages: AgentWebPages(found: conversation.webPages, namedIn: userTexts + addedInformation.map(\.prompt)),
                         onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
@@ -418,6 +424,7 @@ final class CodexService {
                 }
                 // Network access in the task sandbox follows allowed permission decisions.
                 bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
+                bridge.tools.onPermissionRevoked = { [weak job] in job?.revokeNetworkAccess() }
                 activeJob = job
                 activeWorkspace = directory
                 defer { if activeJob === job { activeJob = nil; activeWorkspace = nil } }
@@ -448,6 +455,19 @@ final class CodexService {
                     } onCancel: { job.cancel() }
                     record(job, guidance: guidance, in: conversation, project: project, outcome: .completed)
                     agentOutcome = .completed
+                } catch is AgentNetworkAccessRevoked {
+                    record(job, guidance: guidance, in: conversation, project: project, outcome: .stopped)
+                    try Task.checkCancellation()
+                    guard !stopsAfterDelivery else { throw CancellationError() }
+                    onActivity(ProjectActivityEvent(id: "server:network:\(UUID().uuidString)", category: "lifecycle",
+                        title: "Network access turned off", status: "completed",
+                        output: "This request’s permission was taken back. Its commands were stopped, and the agent continues without network access."))
+                    // Information the agent had not taken in yet ended with its process.
+                    let waiting = addedInformation.dropFirst(earlierAdditions + job.takenAdditions)
+                    input = (([conversation.sessionID == nil ? request.text : Self.revocationNotice] + waiting.map(\.text)).joined(separator: "\n\n"),
+                             (conversation.sessionID == nil ? request.images : []) + waiting.flatMap(\.images))
+                    goesOn = true
+                    continue
                 } catch let unavailable as AgentConversationUnavailable {
                     if self.conversation === conversation { discard(conversation) }
                     // A correction that cannot resume the session leaves the
@@ -483,6 +503,7 @@ final class CodexService {
                         output: String(reason.suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
                     input = (Self.correctionRequest(reason), [])
                     rejection = reason
+                    goesOn = true
                     earlierFailure = nil // An answer can be all that corrects both.
                 }
             }
@@ -548,6 +569,11 @@ final class CodexService {
             }
         }
     }
+
+    /// Continues a task that lost its network access.
+    nonisolated static let revocationNotice = """
+    LAD interrupted this turn because the user took back the permission this design had. Network access is off again, also for operations that were allowed earlier, and every command this task had running was stopped. Continue the current design request from where you stopped without repeating completed work. Before anything that needs the network, call lad_request_permission again and proceed only if it returns allowed true. Finish with the final response JSON as instructed.
+    """
 
     private func deliverCompletedDesign(_ outcome: AgentFollowUp.Outcome) -> CodexProjectResult? {
         guard let design = completedDesign else { return nil }
@@ -768,7 +794,7 @@ final class CodexService {
         job.addWebPages(namedIn: prompt)
         let turn = try await job.steer(text: request.text, imagePaths: request.images)
         addedInformation.append(AddedInformation(prompt: prompt, attachments: attachments, requestView: requestView,
-                                                 requestViewModel: requestViewModel))
+                                                 requestViewModel: requestViewModel, text: request.text, images: request.images))
         return turn
     }
 

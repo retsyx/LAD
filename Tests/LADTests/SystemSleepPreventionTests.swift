@@ -77,8 +77,7 @@ final class SystemSleepPreventionTests: XCTestCase {
         LAD_MODEL
         """))
         defer { fixture.cleanUp() }
-        let permissions = AgentPermissionController(defaults: fixture.preferences.defaults)
-        XCTAssertEqual(permissions.policy, .ask)
+        let permissions = AgentPermissionController()
         let state = fixture.state(permissionController: permissions)
         defer { state.cancel() }
         state.prompt = "How thick are the walls?"; state.submit()

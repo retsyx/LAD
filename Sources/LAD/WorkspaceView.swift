@@ -1051,7 +1051,7 @@ private struct WorkspaceComposer: View {
                             .help("Attach a screenshot")
                             .accessibilityLabel("Attach screenshot")
                     }
-                    // The menu takes the room that the buttons leave.
+                    // The menus take the room that the buttons leave.
                     reasoningSelector.frame(maxWidth: .infinity, alignment: .trailing)
                     if state.isWorking {
                         Button { state.stopGeneration() } label: {
@@ -1083,7 +1083,10 @@ private struct WorkspaceComposer: View {
     }
 
     private var reasoningSelector: some View {
-        CodexModelMenu(state: state)
+        HStack(spacing: 4) {
+            AgentPermissionMenu(state: state)
+            CodexModelMenu(state: state).layoutPriority(1)
+        }
     }
 }
 

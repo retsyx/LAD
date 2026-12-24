@@ -13,7 +13,7 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         let arguments = ["operation": "touch \(marker.path)", "reason": "Check a permission decision"]
         let before = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
         for (policy, allowed) in [(AgentPermissionPolicy.alwaysDeny, false), (.alwaysAllow, true), (.alwaysDeny, false)] {
-            fixture.controller.policy = policy
+            fixture.controller.choose(policy, for: fixture.design)
             let response = try await tools.handle(name: "lad_request_permission", arguments: arguments)
             XCTAssertFalse(response.isError, "Denial is a successful decision, not a tool error.")
             let output = try content(response)
@@ -55,11 +55,11 @@ final class CADAgentPermissionToolsTests: XCTestCase {
             }
         }
         XCTAssertTrue(fixture.presenter.prompts.isEmpty)
-        XCTAssertEqual(fixture.controller.policy, .ask)
+        XCTAssertEqual(fixture.controller.choice(for: fixture.design), .ask)
     }
 
     @MainActor
-    func testOneTimeDecisionReceivesItsDesignWindowAndDoesNotChangeGlobalPolicy() async throws {
+    func testOneTimeDecisionReceivesItsDesignWindowAndIsNotRemembered() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         _ = NSApplication.shared
@@ -81,7 +81,7 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         XCTAssertEqual(output["allowed"] as? Bool, false)
         XCTAssertEqual(output["source"] as? String, "user")
         XCTAssertTrue(output["rememberedPolicy"] is NSNull)
-        XCTAssertEqual(fixture.controller.policy, .ask)
+        XCTAssertEqual(fixture.controller.choice(for: fixture.design), .ask)
 
         viewport.removeFromSuperview()
         do {
@@ -109,7 +109,7 @@ final class CADAgentPermissionToolsTests: XCTestCase {
             } catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
             XCTAssertEqual(fixture.presenter.dismissed, [0])
             fixture.presenter.respond(0, .decision(allowed: true, remember: true))
-            XCTAssertEqual(fixture.controller.policy, .ask)
+            XCTAssertEqual(fixture.controller.choice(for: fixture.design), .ask)
         }
     }
 
@@ -147,16 +147,16 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         var granted: [String] = []
         tools.onPermissionAllowed = { granted.append($0) }
         let arguments = ["operation": "Install an optional mesh helper", "reason": "Convert a supplied reference"]
-        fixture.controller.policy = .alwaysDeny
+        fixture.controller.choose(.alwaysDeny, for: fixture.design)
         var output = try content(try await tools.handle(name: "lad_request_permission", arguments: arguments))
         XCTAssertEqual(output["allowed"] as? Bool, false)
         XCTAssertNil(output["networkAccess"])
         XCTAssertEqual(granted, [])
-        fixture.controller.policy = .alwaysAllow
+        fixture.controller.choose(.alwaysAllow, for: fixture.design)
         output = try content(try await tools.handle(name: "lad_request_permission", arguments: arguments))
         XCTAssertEqual(output["networkAccess"] as? String, "enabled for the rest of this task")
         XCTAssertEqual(granted, ["Install an optional mesh helper"])
-        fixture.controller.policy = .ask
+        fixture.controller.choose(.ask, for: fixture.design)
         let pending = Task { try await tools.handle(name: "lad_request_permission", arguments: arguments) }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
         XCTAssertEqual(fixture.presenter.prompts[0].consequence, "Allowing also enables network access for the rest of this design task.")
@@ -165,7 +165,7 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         XCTAssertEqual(granted.count, 2)
         // External clients own their network: no grant and no network claim.
         let external = try fixture.tools()
-        fixture.controller.policy = .alwaysAllow
+        fixture.controller.choose(.alwaysAllow, for: fixture.design)
         output = try content(try await external.handle(name: "lad_request_permission", arguments: arguments))
         XCTAssertEqual(output["allowed"] as? Bool, true)
         XCTAssertNil(output["networkAccess"])
@@ -188,21 +188,21 @@ final class CADAgentPermissionToolsTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let root: URL
-        let defaults = TestPreferences().defaults
         let presenter: PermissionToolsPresenter
         let controller: AgentPermissionController
+        let design = AgentPermissionDesign()
 
         init() throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-permission-tools-\(UUID().uuidString)").resolvingSymlinksInPath()
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             presenter = PermissionToolsPresenter()
-            controller = AgentPermissionController(defaults: defaults, presenter: presenter)
+            controller = AgentPermissionController(presenter: presenter)
         }
 
         func tools(viewport: CADSceneView? = nil) throws -> CADAgentTools {
             try CADAgentTools(directory: root, python: "/unavailable/permission-test-python", threads: 1,
                               current: nil, currentPreview: nil, engine: EngineService(), viewport: viewport,
-                              permissionController: controller)
+                              permissionController: controller, permissionDesign: design)
         }
 
         func remove() {
