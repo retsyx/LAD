@@ -34,6 +34,7 @@ MAX_EDGE_SEGMENTS = 250_000
 MAX_SCRIPT_BYTES = 200_000
 MAX_GEOMETRY_BYTES = 512_000_000
 MAX_VALIDATION_FAILURES = 24
+MAX_STEP_FACE_CHECKS = 1_000
 MAX_PREVIEW_EXACT_ORIENTATION_CELLS = 4_096
 MAX_PREVIEW_REFINEMENT_NODES = 20_000
 MAX_PREVIEW_REFINEMENT_PASSES = 16
@@ -8855,6 +8856,141 @@ def write_step(solids, path, cq, colors=None, indices=None):
                          diagnostic={"stage": "step_export"}) from error
 
 
+def _spline_copy(solid):
+    """An OCCT solid with splines in place of its offset and revolved geometry.
+
+    None when there is nothing to replace. Everything else stays as it is, the
+    splines are within 0.000001 mm, and the original does not change.
+    """
+    from OCP.GeomAbs import GeomAbs_C2
+    from OCP.ShapeCustom import ShapeCustom, ShapeCustom_RestrictionParameters
+    precision, degree, segments = 1e-6, 25, 100_000
+    kinds = ShapeCustom_RestrictionParameters()
+    kinds.ConvertExtrusionSurf = kinds.ConvertCurve3d = kinds.ConvertCurve2d = kinds.SegmentSurfaceMode = False
+    # High limits leave the solid's own splines alone.
+    kinds.GMaxDegree, kinds.GMaxSeg = degree, segments
+    try:
+        copy = ShapeCustom.BSplineRestriction_s(solid, precision, precision, degree, segments,
+                                                GeomAbs_C2, GeomAbs_C2, True, False, kinds)
+    except Exception:
+        return None
+    return None if copy.IsNull() or copy.IsSame(solid) else copy
+
+
+def step_solids(solids, folder, cq, indices=None):
+    """The solids to write to STEP: each as it is, or a spline copy if its own file reads back wrong.
+
+    STEP stores no curves in a surface's parameters, so reading works out anew
+    where each face lies on its surface. It can take the wrong part of an
+    offset or revolved surface that closes in a point, as at a shelled corner
+    whose radius is twice its fillet or at a round bend of a pipe, and it
+    misplaces offset spline edges. Spline copies of these read back right.
+    """
+    import tempfile
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    # Instances of one solid share its copy and its check.
+    unplaced, copies, places = TopTools_IndexedMapOfShape(), {}, {}
+    for index in range(len(solids)) if indices is None else indices:
+        solid = solids[index].wrapped.Located(TopLoc_Location())
+        key = unplaced.Add(solid)
+        if key not in copies:
+            copies[key] = _spline_copy(solid)
+        if copies[key] is not None:
+            places.setdefault(key, []).append(index)
+    if not places:
+        return solids
+
+    def reads_back(solid, written, path):
+        try:
+            stats = {}
+            validate_shape(solid, preview_stats=stats, exact=False)
+            write_step([written], path, cq)
+            validate_step_roundtrip(solid, cq, path, preview_stats=stats)
+        except ModelError:
+            return False
+        return True
+
+    result = list(solids)
+    # A repeated build skips the exact checks it passed before, but this file is new.
+    token = _validated_replay.set(False)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".step-copy-", dir=folder) as directory:
+            path = Path(directory) / "solid.step"
+            for key, indices in places.items():
+                placed = [cq.Shape.cast(copies[key].Moved(solids[index].wrapped.Location())) for index in indices]
+                solid = solids[indices[0]]
+                if not reads_back(solid, solid, path) and reads_back(solid, placed[0], path):
+                    for index, copy in zip(indices, placed):
+                        result[index] = copy
+    finally:
+        _validated_replay.reset(token)
+    return result
+
+
+def _misread_faces(solids, folder, cq):
+    """The curved faces of a design that change or break in a STEP file of their own.
+
+    Areas and gaps may differ as those of a whole part in `validate_step_roundtrip`.
+    """
+    import tempfile
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    found = []
+    curved = [(solid_index, index, face) for solid_index, solid in enumerate(solids)
+              for index, face in enumerate(_shape_entities(solid, "Face")) if face.geomType() != "PLANE"]
+    with tempfile.TemporaryDirectory(prefix=".step-face-", dir=folder) as directory:
+        path = Path(directory) / "face.step"
+        for solid_index, index, face in curved[:MAX_STEP_FACE_CHECKS]:
+            area = _shape_measurements(face)[0]
+            write_step([face], path, cq)
+            with step_precision("read"):
+                readback = cq.Compound.makeCompound(cq.importers.importStep(str(path)).vals())
+            apply_geometry_tolerance(readback, _greatest_tolerance(face) + GEOMETRY_TOLERANCE_MM)
+            if (not math.isclose(area, _shape_measurements(readback)[0], rel_tol=1e-6,
+                                 abs_tol=4 * GEOMETRY_TOLERANCE_MM * math.sqrt(area))
+                    or not BRepCheck_Analyzer(readback.wrapped, True, False, True).IsValid()):
+                found.append({"entity": feature_id("face", solid_index, index), "surface": face.geomType().lower(),
+                              "bounds": exact_bounds(face)})
+                if len(found) == MAX_VALIDATION_FAILURES:
+                    break
+    return found
+
+
+def write_verified_step(shape, path, cq, preview_stats, colors=None):
+    """Write a design to STEP and check that it reads back as the same design.
+
+    Only a file that does not is written again, with spline copies of the
+    solids that need them. The design itself never changes.
+    """
+    solids = preview_stats["solids"]
+    write_step(solids, path, cq, colors=colors)
+    try:
+        validate_step_roundtrip(shape, cq, path, preview_stats=preview_stats)
+        return
+    except ModelError as error:
+        failure = error
+    copies = step_solids(solids, path.parent, cq)
+    if any(copy is not solid for copy, solid in zip(copies, solids)):
+        write_step(copies, path, cq, colors=colors)
+        try:
+            validate_step_roundtrip(shape, cq, path, preview_stats=preview_stats)
+            return
+        except ModelError as error:
+            failure = error
+    try:
+        faces = _misread_faces(copies, path.parent, cq)
+    except Exception:
+        faces = []  # The failure itself matters more than where it is.
+    if not faces:
+        raise failure
+    lines = [str(failure), "Faces of the design that STEP does not preserve:"]
+    lines += [f"solid[{face['entity']['solidIndex']}]/face[{face['entity']['localIndex']}] ({face['surface']}); bounds (mm): ["
+              + ", ".join(f"{value:.9g}" for value in face["bounds"]) + "]" for face in faces]
+    if any(face["surface"] == "sphere" for face in faces):
+        lines.append("Turning the sphere a quarter turn about X, Y or Z before the Boolean usually avoids this.")
+    raise ModelError("\n".join(lines), diagnostic={**(failure.diagnostic or {}), "designFaces": faces}) from failure
+
+
 def _print_surface_samples(solid):
     """Area-weighted exact-surface normals; never create or read a mesh.
 
@@ -9247,6 +9383,7 @@ def export_brep(spec, asset_directory, output, cq, threads):
     else:
         indices = list(range(len(solids)))
     report = {"solids": len(shape.Solids()), "faces": len(shape.Faces())}
+    solids = step_solids(solids, output, cq, indices)
     if parts is not None:
         files, total = [], 0
         for position, part in enumerate(parts):
@@ -9953,9 +10090,7 @@ def verify_brep(spec, asset_directory, output, cq, threads):
     # it produced, as a build that runs these checks does.
     expected = _expected_parts(spec.get("expectedParts"), len(stats["solids"]))
     with tempfile.TemporaryDirectory(prefix=".step-validation-", dir=output) as directory:
-        step = Path(directory) / "candidate.step"
-        write_step(stats["solids"], step, cq)
-        validate_step_roundtrip(shape, cq, step, preview_stats={**stats, "solidProperties": expected})
+        write_verified_step(shape, Path(directory) / "candidate.step", cq, {**stats, "solidProperties": expected})
     return {"verified": True}
 
 
@@ -10130,21 +10265,17 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
             # turn closed native geometry into open shells. Verify it before the
             # candidate can be accepted, here or in its deferred verification.
             # Export the same unique physical solids as the app's colored exporter.
-            solids = preview_stats["solids"]
             if reuse_validation:
                 if not defer_step:
-                    write_step(solids, step, cq)
+                    write_step(step_solids(preview_stats["solids"], output, cq), step, cq)
             elif deferred:
                 pass
             elif defer_step:
                 import tempfile
                 with tempfile.TemporaryDirectory(prefix=".step-validation-", dir=output) as directory:
-                    validation_step = Path(directory) / "candidate.step"
-                    write_step(solids, validation_step, cq)
-                    validate_step_roundtrip(shape, cq, validation_step, preview_stats=preview_stats)
+                    write_verified_step(shape, Path(directory) / "candidate.step", cq, preview_stats)
             else:
-                write_step(solids, step, cq)
-                validate_step_roundtrip(shape, cq, step, preview_stats=preview_stats)
+                write_verified_step(shape, step, cq, preview_stats)
             try:
                 preview = make_preview(shape, preview_stats=preview_stats)
             except ModelError:

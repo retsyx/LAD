@@ -336,9 +336,7 @@ def execute(spec,directory,output,threads=1,*,worker):
                     import tempfile
                     import cadquery as cq
                     with tempfile.TemporaryDirectory(prefix=".mesh-step-",dir=output) as folder:
-                        step=Path(folder)/"validation.step"
-                        worker.write_step(stats["solids"],step,cq)
-                        worker.validate_step_roundtrip(shape,cq,step,preview_stats=stats)
+                        worker.write_verified_step(shape,Path(folder)/"validation.step",cq,stats)
                     preview["validity_checks"]={"status":"valid","native_exact":True,"closed_positive_solids":True,"step_roundtrip":True}
                     preview["body_audit"]=audit_body(shape,face_budget=context.get("compare_policy",{}).get("native_si_face_budget",2048))
                 elif shape is None:preview["validity_checks"]={"status":"not_evaluated","reason":"construction-only revision has no body"}
@@ -378,10 +376,9 @@ def execute(spec,directory,output,threads=1,*,worker):
             if comparison.get("acceptance")!="pass" or comparison.get("geometry_hash")!=revision.get("geometry_hash") or comparison.get("source_hash")!=context["source_hash"]:
                 raise ValueError("Export requires a full accepted comparison for this exact revision")
             import cadquery as cq
-            shape=target["shape"];worker.validate_shape(shape)
+            shape=target["shape"];stats={};worker.validate_shape(shape,preview_stats=stats)
             colors=worker.export_solid_colors(read_json(directory,spec["colorsAsset"]) if spec.get("colorsAsset") else [],len(shape.Solids()))
-            worker.write_step(shape.Solids(),output/"export.step",cq,colors=colors)
-            worker.validate_step_roundtrip(shape,cq,output/"export.step")
+            worker.write_verified_step(shape,output/"export.step",cq,stats,colors=colors)
             restored=cq.importers.importStep(str(output/"export.step")).val()
             readback={**target,"shape":restored,"id":revision["id"]+"/step-readback","geometry_hash":None}
             verified=compare(context,readback,quality="final")

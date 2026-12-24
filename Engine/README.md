@@ -453,6 +453,15 @@ comparisons use at least this tolerance; surface area and volume may differ by
 one millionth or, on small and thin parts, by what moving one side of a cube of
 the same surface area by the linear tolerance would change.
 
+STEP stores no curves in a surface's parameters, so its readers can misplace
+faces on offset and revolved surfaces that close in a point, such as shelled
+corners and round pipe bends, and faces along offset splines. When a design's
+file reads back wrong, the solids responsible are written again as copies with
+splines in place of that geometry, within 0.000001 mm, and verified again.
+Exports check solids with such geometry one by one and write the same copies.
+The design keeps its exact surfaces. A design that still fails is refused, with
+the faces that do not survive a STEP file of their own.
+
 External tools are user-managed. The bundled CAD baseline needs no extra install.
 Before an optional download or installation, Codex calls `lad_request_permission`
 with a specific operation and reason. The tool returns a decision only; it never
