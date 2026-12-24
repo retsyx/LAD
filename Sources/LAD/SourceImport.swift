@@ -220,11 +220,12 @@ enum SourceImport {
             while nextEnd < ends.count, ends[nextEnd] <= NSMaxRange(start) { nextEnd += 1 }
             // No path is longer, even one of percent-encoded characters.
             let limit = min(source.length, start.location + 3 * Int(PATH_MAX))
-            guard nextEnd < ends.count, ends[nextEnd] <= limit else { continue }
-            let lineEnd = source.rangeOfCharacter(from: pathBreaks, range: NSRange(location: start.location, length: limit - start.location))
-            let last = lineEnd.location == NSNotFound ? limit : lineEnd.location
             // A path seldom holds one more extension, let alone eight.
-            let candidates = ends[nextEnd...].prefix(8).prefix { $0 <= last }.compactMap { end -> (range: NSRange, reference: SourceReference)? in
+            let near = ends[nextEnd...].prefix(8).prefix { $0 <= limit }
+            guard let furthest = near.last else { continue }
+            let lineEnd = source.rangeOfCharacter(from: pathBreaks, range: NSRange(location: start.location, length: furthest - start.location))
+            let last = lineEnd.location == NSNotFound ? furthest : lineEnd.location
+            let candidates = near.prefix { $0 <= last }.compactMap { end -> (range: NSRange, reference: SourceReference)? in
                 let range = NSRange(location: start.location, length: end - start.location)
                 guard !remote.intersects(integersIn: Range(range)!) else { return nil }
                 return reference(source.substring(with: range)).map { (range, $0) }
@@ -251,7 +252,7 @@ enum SourceImport {
 
     private static func reference(_ text: String) -> SourceReference? {
         guard text.lowercased().hasPrefix("file://") else {
-            return SourceReference(text: text, url: URL(fileURLWithPath: (text as NSString).expandingTildeInPath).standardizedFileURL)
+            return SourceReference(text: text, url: URL(fileURLWithPath: (text as NSString).expandingTildeInPath, isDirectory: false).standardizedFileURL)
         }
         // This handles percent-encoded spaces as well as human-written file:///
         // paths containing literal spaces.

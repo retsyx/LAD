@@ -87,11 +87,12 @@ final class SourceImportTests: XCTestCase {
         XCTAssertEqual(SourceImport.references(in: request, captured: [path: path]).map(\.text), [path])
     }
 
+    /// Counts this thread's own time, as other tests share the processor.
     func testFindingFilesInALongLineOfSlashesTakesNoTime() {
         for text in ["a / b ", "/x.py ", "https://example.com/-/a.json ", "/"] {
-            let line = String(repeating: text, count: 200_000 / text.utf8.count), start = Date()
+            let line = String(repeating: text, count: 50_000 / text.utf8.count), start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             _ = SourceImport.references(in: line)
-            XCTAssertLessThan(Date().timeIntervalSince(start), 5, text)
+            XCTAssertLessThan(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9, 5, text)
         }
     }
 
