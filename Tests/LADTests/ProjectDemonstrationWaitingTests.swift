@@ -103,8 +103,9 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
             defer { design.remove() }
             let state = design.state
             let host = NSHostingView(rootView: WorkspaceView(state: state))
-            let window = NSWindow(contentRect: NSRect(x: 60, y: 120, width: 1080, height: 700), styleMask: [.titled],
-                                  backing: .buffered, defer: false)
+            // Tall enough for both rows above a failed build's error, without scrolling.
+            let window = FixedSizeWindow(contentRect: NSRect(x: 60, y: 120, width: 1080, height: 940), styleMask: [.titled],
+                                         backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: .darkAqua)
             window.contentView = host

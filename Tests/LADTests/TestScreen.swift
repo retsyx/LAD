@@ -1,5 +1,4 @@
-import Darwin
-import Foundation
+import AppKit
 
 /// The screen, for tests that show windows on it. Each such test activates its
 /// own process and makes its windows key, so tests running at the same time in
@@ -18,4 +17,9 @@ enum TestScreen {
         }
         return descriptor
     }()
+}
+
+/// Keeps its size on a smaller screen, where a window is otherwise shortened to fit.
+final class FixedSizeWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
