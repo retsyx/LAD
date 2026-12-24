@@ -102,6 +102,75 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: outside), sentinel)
     }
 
+    /// What takes a design's name need not be a design.
+    func testAnItemThatCannotBeReadKeepsItsName() async throws {
+        let manager = FileManager.default
+        let items: [(String, (URL) throws -> Void)] = [
+            ("locked", { url in
+                try ProjectStore.write(self.makeProject(), to: url)
+                chmod(url.appendingPathComponent("project.json").path, 0)
+            }),
+            ("too large", { url in
+                try ProjectStore.write(self.makeProject(), to: url)
+                XCTAssertEqual(truncate(url.appendingPathComponent("project.json").path, off_t(ProjectPackage.maximumRootBytes) + 1), 0)
+            }),
+            ("closed", { url in try ProjectStore.write(self.makeProject(), to: url); chmod(url.path, 0) }),
+            ("empty", { url in try manager.createDirectory(at: url, withIntermediateDirectories: false) }),
+            ("link", { url in try manager.createSymbolicLink(atPath: url.path, withDestinationPath: "/nonexistent/Case.lad") })
+        ]
+        func state(_ url: URL) -> [String] {
+            [url, url.appendingPathComponent("project.json")].map { item in
+                var information = stat()
+                guard lstat(item.path, &information) == 0 else { return "none" }
+                return "\(information.st_ino) \(information.st_mode) \(information.st_size) \(information.st_mtimespec.tv_sec)"
+            }
+        }
+        for (name, make) in items {
+            let root = try folder(), store = ProjectAutosaveStore(rootDirectory: root), taken = root.appendingPathComponent("Case.lad")
+            try make(taken)
+            addTeardownBlock { chmod(taken.path, 0o755) }
+            let before = state(taken)
+            do {
+                let first = try await store.write(project: makeProject(), projectID: UUID(), title: "Case", sequence: 1)
+                XCTAssertEqual(first.lastPathComponent, "Case (2).lad", name)
+                var project = makeProject(), id = UUID()
+                project.projectName = "Case"
+                let named = try await store.write(project: project, projectID: id, title: "Case", sequence: 2, preferExactName: true)
+                XCTAssertEqual(named.lastPathComponent, "Case (3).lad", name)
+                id = UUID(); project.projectName = "Lid"
+                let lid = try await store.write(project: project, projectID: id, title: "Lid", sequence: 3)
+                project.projectName = "Case"
+                let renamed = try await store.write(project: project, projectID: id, title: "Case", sequence: 4, preferredURL: lid, preferExactName: true)
+                XCTAssertEqual(renamed.lastPathComponent, "Case (4).lad", name)
+                XCTAssertEqual(try ProjectStore.projectID(at: renamed), id, name)
+            } catch { XCTFail("\(name): \(error.localizedDescription)") }
+            XCTAssertEqual(state(taken), before, name)
+        }
+    }
+
+    func testADesignsOwnFileThatCannotBeReadIsNotTakenForAnother() async throws {
+        let root = try folder(), store = ProjectAutosaveStore(rootDirectory: root), id = UUID()
+        var project = makeProject()
+        let url = try await store.write(project: project, projectID: id, title: "Case", sequence: 1)
+        let manifest = url.appendingPathComponent("project.json"), saved = try Data(contentsOf: manifest)
+        project.draftPrompt = "Typed here"
+        for (sequence, writer) in [store, ProjectAutosaveStore(rootDirectory: root)].enumerated() {
+            var opened = project
+            opened.fileOrigin = ProjectFileOrigin(url: url, data: saved)
+            XCTAssertEqual(truncate(manifest.path, off_t(ProjectPackage.maximumRootBytes) + 1), 0)
+            do {
+                _ = try await writer.write(project: opened, projectID: id, title: "Case", sequence: sequence + 2, preferredURL: url)
+                XCTFail("The file can't be read")
+            } catch { XCTAssertTrue(error is ProjectFileMissing, "\(error)") }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["Case.lad"])
+            try saved.write(to: manifest)
+            let again = try await writer.write(project: opened, projectID: id, title: "Case", sequence: sequence + 4, preferredURL: url)
+            XCTAssertEqual(again, url)
+            XCTAssertEqual(try ProjectStore.read(from: url, caching: false).draftPrompt, "Typed here")
+            try saved.write(to: manifest)
+        }
+    }
+
     func testStaleAutosaveCannotRenameOrReplaceNewerProject() async throws {
         let root = try folder().appendingPathComponent("LAD", isDirectory: true)
         let store = ProjectAutosaveStore(rootDirectory: root)

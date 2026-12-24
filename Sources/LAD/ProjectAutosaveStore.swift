@@ -436,6 +436,12 @@ actor ProjectAutosaveStore {
         ProjectSaveConflict(file: ProjectFileOrigin(url: url, data: (try? ProjectStore.readArchive(from: url)) ?? Data()))
     }
 
+    /// Whether a name is taken, also by a link that leads nowhere.
+    private nonisolated static func isOccupied(_ url: URL) -> Bool {
+        var information = stat()
+        return lstat(url.path, &information) == 0
+    }
+
     /// Whether a later version of LAD wrote the file. Waiting doesn't change that.
     nonisolated static func isUnsupported(_ url: URL) -> Bool { ProjectPackage.isUnsupported(at: url) }
 
@@ -453,7 +459,7 @@ actor ProjectAutosaveStore {
         var destination = existing, number = 1
         while destination == nil {
             let candidate = directory.appendingPathComponent(number == 1 ? "\(stem) copy.lad" : "\(stem) copy \(number).lad", isDirectory: false)
-            if FileManager.default.fileExists(atPath: candidate.path) { number += 1 } else { destination = candidate }
+            if Self.isOccupied(candidate) { number += 1 } else { destination = candidate }
         }
         var copy = project
         copy.projectID = identity
@@ -611,8 +617,7 @@ actor ProjectAutosaveStore {
                       old.map({ $0.deletingLastPathComponent().resolvingSymlinksInPath() == expected }) ?? true else {
                     throw LADError.message("The design location changed while saving. Open the design again.")
                 }
-                let manager = FileManager.default
-                if manager.fileExists(atPath: target.path), target.standardizedFileURL.path != old?.standardizedFileURL.path {
+                if Self.isOccupied(target), target.standardizedFileURL.path != old?.standardizedFileURL.path {
                     // Existing files at a new title are collisions, even when
                     // they happen to contain a copy of the same project ID.
                     if moving {
@@ -628,7 +633,7 @@ actor ProjectAutosaveStore {
                     // Ownership is checked here, under the write coordinator.
                     // A removed/replaced source cannot become a new destination.
                     func checkOwnership() throws {
-                        guard manager.fileExists(atPath: old.path),
+                        guard Self.isOccupied(old),
                               try self.canUpdate(old, project: project, projectID: projectID, previous: previous, resolving: conflict) else {
                             throw ProjectFileMissing()
                         }
@@ -683,7 +688,13 @@ actor ProjectAutosaveStore {
         let prior = previous.flatMap { $0.origin.matches(url) ? $0 : nil }
         let (baseline, fingerprint) = Self.baseline(supplied: supplied, prior: prior)
         if authorization == nil, fingerprint == current { return true }
-        let bytes = try ProjectStore.readArchive(from: url)
+        let bytes: Data
+        do { bytes = try ProjectStore.readArchive(from: url) }
+        catch {
+            // An item that can't be read is never taken for the design's file.
+            if authorization == nil { return false }
+            throw error
+        }
         let observed = ProjectFileOrigin(url: url, data: bytes)
         if let expected = authorization ?? baseline {
             guard observed.sha256 == expected.sha256 else { throw ProjectSaveConflict(file: observed) }
