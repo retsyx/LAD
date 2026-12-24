@@ -346,6 +346,23 @@ final class AppStateNewerFileTests: XCTestCase {
         XCTAssertNil(state.saveConflict)
     }
 
+    func testARequestWaitsForALookAtTheFileSinceItChanged() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        // This look finds the file as it was, and the window hears of that
+        // only after the request is made.
+        state.checkForNewerFile()
+        await Task.yield()
+        XCTAssertFalse(fixture.readsNewerFile())
+        try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        state.prompt = "Asked here"
+        state.submit()
+        XCTAssertFalse(state.hasRequestInProgress)
+        try await fixture.waitUntil("the newer version shows") { state.messages.last?.content == "Asked elsewhere" }
+        XCTAssertEqual(state.prompt, "Asked here")
+        XCTAssertNil(state.saveConflict)
+    }
+
     func testReopeningAnUntouchedClosedDesignShowsTheNewerFile() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
@@ -1317,6 +1334,16 @@ final class AppStateNewerFileTests: XCTestCase {
             try change(&project)
             try ProjectStore.write(project, to: url, thumbnail: project.thumbnailData)
             return try ProjectStore.readArchive(from: url)
+        }
+
+        /// Reads the file as a check does, holding the main actor meanwhile.
+        func readsNewerFile() -> Bool {
+            let finished = DispatchSemaphore(value: 0), isNewer = OSAllocatedUnfairLock(initialState: false)
+            Task.detached { [store, url, id = state.projectDocumentID] in
+                if case .newer? = try? await store.checkFile(projectID: id, origin: nil, at: url, savedSequence: 0) { isNewer.withLock { $0 = true } }
+                finished.signal()
+            }
+            return finished.wait(timeout: .now() + 15) == .success && isNewer.withLock { $0 }
         }
 
         /// Renames the file as in Finder, and waits until its window shows that.

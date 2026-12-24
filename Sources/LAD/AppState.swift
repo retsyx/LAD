@@ -4697,7 +4697,8 @@ final class AppState {
     private func mustCheckFile() -> Bool {
         guard autosavedProjectURL != nil, saveConflict == nil,
               newerFileWaits || newerFileShows || autosaveStore.hasUncheckedFile(projectID: projectID) else { return false }
-        if projectFileCheck == nil { checkForNewerFile() }
+        // A look under way can have read the file before it changed.
+        checkForNewerFile()
         return projectFileCheck != nil
     }
 
