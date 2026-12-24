@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import cadquery as cq
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
@@ -62,6 +63,18 @@ CASES = {"wide cup": (CUP.format(20, 10, 2), cup_volume(20, 10, 2)),
          "wall around a spline": (WALL, wall_volume())}
 
 
+def holed_ball_volume(radius, cut, middle, a, b):
+    """A ball cut flat `cut` below its center, less an elliptical hole along Z centered at x = `middle`."""
+    height = radius + cut
+    # The hole takes the ball's height above the flat, integrated over its outline.
+    nodes, weights = np.polynomial.legendre.leggauss(40)
+    reach, angles = (nodes + 1) / 2, np.arange(256) * 2 * math.pi / 256
+    x, y = middle + a * np.outer(reach, np.cos(angles)), b * np.outer(reach, np.sin(angles))
+    heights = np.sqrt(radius ** 2 - x ** 2 - y ** 2) + cut
+    return (math.pi * height ** 2 * (3 * radius - height) / 3
+            - a * b * 2 * math.pi / 256 * (weights / 2 * reach) @ heights.sum(axis=1))
+
+
 def solid(script):
     return worker.build_shape({"title": "Part", "summary": "STEP test.", "units": "mm", "script": script}, 2).Solids()[0]
 
@@ -103,6 +116,20 @@ class StepCopyTests(unittest.TestCase):
                 self.assertAlmostEqual(preview["volume"] / expected, 1, delta=1e-7)
                 self.assert_file_holds(output / "model.step", [expected])
                 self.assertEqual({path.name for path in output.iterdir() if path.name.startswith(".step")}, set())
+
+    def test_a_hole_that_touches_the_edge_of_its_face_reads_back(self):
+        # The file's readers tell the two outlines' common vertex apart, and
+        # then take the outlines for crossing.
+        for gap in (1e-7, 0, -1e-9, -1e-7):
+            with self.subTest(gap=gap):
+                preview, output = self.build(f"""ball = cq.Workplane().sphere(20).cut(
+    cq.Workplane().box(80, 80, 80).translate((0, 0, -56)))
+result = ball.cut(cq.Workplane().center(9 + {gap}, 0).ellipse(3, 4).extrude(100, both=True))""")
+                expected = holed_ball_volume(20, 16, 9 + gap, 3, 4)
+                self.assertAlmostEqual(preview["volume"] / expected, 1, delta=1e-7)
+                self.assert_file_holds(output / "model.step", [expected])
+                trusted = worker.import_step(output / "model.step", cq, validate=False)
+                self.assertTrue(trusted.isValid(), "Later builds read the same solid without validating it.")
 
     def test_a_deferred_verification_accepts_them_and_keeps_the_exact_solid(self):
         for name, (script, expected) in CASES.items():

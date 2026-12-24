@@ -109,6 +109,8 @@ GEOMETRY_TOLERANCE_MM = 1e-4
 BOUNDARY_GAP_RATIO = 1e-3
 MIN_BOUNDARY_GAP_MM = 0.1
 MAX_BOUNDARY_GAP_MM = 0.25
+CONTACT_REMEDY = ("If a hole reaches the side of its part or another hole there, leave a wall between them "
+                  "or let the hole cut clearly through it.")
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
 # DXF drawings approximate the curves DXF has no exact form for this closely.
@@ -456,6 +458,8 @@ def geometry_validation_error(shape, analyzer):
         lines.append("STEP readback indices must not be used as selections in the original design.")
     elif scope == "native_candidate":
         lines.append("Merging faces and edges after a Boolean can cause this; if one made this geometry, try it with clean=False.")
+    if any(failure["status"] in {"BRepCheck_IntersectingWires", "BRepCheck_InvalidImbricationOfWires"} for failure in failures):
+        lines.append("Outlines of a face touch or cross. " + CONTACT_REMEDY)
     for failure in failures:
         line = f"{failure['status']}: {label(failure['entity'])}"
         if failure.get("context"):
@@ -706,6 +710,66 @@ def _only_solids(shape):
     return False
 
 
+def _flat_outline(face):
+    """A point in an outline of `face`, other than its only one, that has no
+    width: there, the face touches another one along a line."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS, TopoDS_Iterator
+    from OCP.gp import gp_Pnt, gp_Vec
+    if face.NbChildren() < 2:
+        return None
+    surface, outlines = BRepAdaptor_Surface(TopoDS.Face(face), False), TopoDS_Iterator(face)
+    while outlines.More():
+        wire, area, length = outlines.Value(), 0.0, 0.0
+        outlines.Next()
+        point, across, along = None, gp_Vec(), gp_Vec()
+        explorer = TopExp_Explorer(wire, TopAbs_EDGE)
+        while explorer.More():
+            edge = TopoDS.Edge(explorer.Current())
+            explorer.Next()
+            curve = BRepAdaptor_Curve2d(edge, TopoDS.Face(face))
+            first, last = curve.FirstParameter(), curve.LastParameter()
+            path = [curve.Value(first + (last - first) * step / 16).Coord() for step in range(17)]
+            if point is None:
+                origin, point = path[0], gp_Pnt()
+                surface.D1(*path[8], point, across, along)
+                scale = across.Magnitude(), along.Magnitude()
+            path = [[(value - start) * size for value, start, size in zip(place, origin, scale)] for place in path]
+            length += sum(map(math.dist, path, path[1:]))
+            swept = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(path, path[1:])) / 2
+            area += {TopAbs_FORWARD: swept, TopAbs_REVERSED: -swept}.get(edge.Orientation(), 0)  # Others lie inside.
+        if point is not None and abs(area) <= length * GEOMETRY_TOLERANCE_MM / 2:
+            return point.Coord()
+    return None
+
+
+def _line_contact(solid):
+    """A point where a solid touches itself along a line, or None: on an edge
+    that more than two faces meet in, or in an outline without width."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    from OCP.TopoDS import TopoDS
+    owners = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, owners)
+    for index in range(1, owners.Extent() + 1):
+        edge = TopoDS.Edge(owners.FindKey(index))
+        # A seam bounds its one face twice.
+        if owners.FindFromIndex(index).Extent() > 2 and not BRep_Tool.Degenerated_s(edge):
+            curve = BRepAdaptor_Curve(edge)
+            return curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2).Coord()
+    return next(filter(None, (_flat_outline(face.wrapped) for face in _shape_entities(solid, "Face"))), None)
+
+
+def _line_contact_message(point):
+    return ("The solid touches itself along a line near [" + ", ".join(f"{round(value, 3) + 0:g}" for value in point) +
+            "] mm, so it has no wall there. " + CONTACT_REMEDY)
+
+
 def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
     """Reject lossy STEP conversion before publishing a candidate's preview.
 
@@ -738,7 +802,9 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
                              "stage": "step_readback", "geometryScope": "step_readback"}) from error
     before, after = expected["solidProperties"], actual["solidProperties"]
     if len(before) != len(after):
-        raise ModelError(f"Design failed STEP verification: expected {len(before)} closed solids, received {len(after)}.",
+        contact = next(filter(None, map(_line_contact, _shape_entities(shape, "Solid"))), None)
+        raise ModelError(f"Design failed STEP verification: expected {len(before)} closed solids, received {len(after)}."
+                         + (f" {_line_contact_message(contact)}" if contact else ""),
                          diagnostic={"stage": "step_geometry_comparison", "geometryScope": "step_readback",
                                      "expectedSolids": len(before), "receivedSolids": len(after)})
     # Bounds and centroids use a linear tolerance relative to each part's own
@@ -5464,9 +5530,32 @@ class _PreviewPlaneMesh:
         return None if len(flat) else triangles
 
 
-def _preview_plane_meshes(faces, planes):
+def _preview_edges_touch(face, deflection, angle):
+    """Whether edges of a plane touch, or are so close that their chords cross."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_EdgeDiscret, BRepMesh_ModelBuilder, BRepMesh_ModelHealer
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.IMeshTools import IMeshTools_Context
+    from OCP.Precision import Precision
+    if BRepAdaptor_Surface(face, False).GetType() != GeomAbs_SurfaceType.GeomAbs_Plane:
+        return False
+    context = IMeshTools_Context()
+    context.SetModelBuilder(BRepMesh_ModelBuilder())
+    context.SetEdgeDiscret(BRepMesh_EdgeDiscret())
+    context.SetModelHealer(BRepMesh_ModelHealer())
+    context.SetShape(BRepBuilderAPI_Copy(face, False, False).Shape())  # Without its failed mesh.
+    settings = context.ChangeParameters()
+    settings.Deflection = settings.DeflectionInterior = deflection
+    settings.Angle, settings.AngleInterior, settings.MinSize = angle, 2 * angle, Precision.Confusion_s()
+    return (context.BuildModel() and context.DiscretizeEdges() and context.HealModel()
+            and _preview_trims_cross(context.GetModel().GetFace(0)))
+
+
+def _preview_plane_meshes(faces, planes, attach=True):
     """Store triangulations (`_PreviewPlaneMesh`) on the `planes` of a meshing
-    model's faces, and return the indices of those that have one.
+    model's faces, and return the indices of those that have one. Unless they
+    `attach`, only divide edges as they need.
 
     Where edges nearly touch, their chords can cross. BRepMesh's healing
     leaves shallow crossings, on which Watson may not finish, so those edges
@@ -5505,6 +5594,8 @@ def _preview_plane_meshes(faces, planes):
                 continue
         if not divided:
             break
+    if not attach:
+        return []
     for index in crossing:
         faces[index].SetStatus(IMeshData_Failure)
     if meshes:
@@ -6614,6 +6705,10 @@ class _PreviewNativeMesh:
     the triangulator of its parameters, as BRepMesh_IncrementalMesh does,
     except the planes that triangulator would or might take long on and, for
     Delabella, the extrusions.
+
+    The edges of `touching` planes meet inside, or their chords cross however
+    often healing divides them, so these planes are left to NumPy before
+    healing. Those found so are added to it.
     """
 
     def __del__(self):
@@ -6622,11 +6717,19 @@ class _PreviewNativeMesh:
         # so the faces go here, while the model is still alive.
         self._faces = []
 
-    def __init__(self, target, parameters, retry=False):
+    def __init__(self, target, parameters, retry=False, touching=()):
+        self._faces, self._status, self.touching = [], None, list(touching)
+        self.delabella, self.planes, self.structured = [], [], []
+        while found := self._mesh(target, parameters, retry):
+            self.touching += found
+
+    def _mesh(self, target, parameters, retry):
+        """Mesh the target, or return planes to add to `touching` before that."""
         from OCP.BRepMesh import (BRepMesh_DelabellaMeshAlgoFactory, BRepMesh_EdgeDiscret, BRepMesh_FaceDiscret,
                                   BRepMesh_MeshAlgoFactory, BRepMesh_ModelBuilder, BRepMesh_ModelHealer,
                                   BRepMesh_ModelPostProcessor, BRepMesh_ModelPreProcessor)
-        from OCP.IMeshData import IMeshData_Reused
+        from OCP.GeomAbs import GeomAbs_SurfaceType
+        from OCP.IMeshData import IMeshData_Reused, IMeshData_SelfIntersectingWire
         from OCP.IMeshTools import IMeshTools_Context, IMeshTools_MeshAlgoType, IMeshTools_Parameters
         from OCP.Message import Message_ProgressRange
         from OCP.Precision import Precision
@@ -6648,8 +6751,8 @@ class _PreviewNativeMesh:
         settings.Relative, settings.InParallel = parameters.Relative, parameters.InParallel
         settings.ControlSurfaceDeflection = parameters.ControlSurfaceDeflection
         settings.CleanModel = False
-        self._context, self._faces, self._status = context, [], None
-        self.delabella, self.planes, self.structured = [], [], []
+        self._faces = []  # Of an earlier context, before it goes (see __del__).
+        self._context = context
         if not context.BuildModel():
             return
         # Each edge's discretization allocates its points from the model's one
@@ -6661,16 +6764,33 @@ class _PreviewNativeMesh:
         settings.InParallel = parameters.InParallel and context.GetModel().EdgesNb() < 2000
         edges = context.DiscretizeEdges()
         settings.InParallel = parameters.InParallel
-        if not (edges and context.HealModel() and context.PreProcessModel()):
+        if not edges:
             return
         model = context.GetModel()
         self._faces = faces = list(map(model.GetFace, range(model.FacesNb())))
+        touching = [index for index, face in enumerate(faces)
+                    if any(map(face.GetFace().IsPartner, self.touching))] if self.touching else []
+        if touching:
+            _preview_plane_meshes(faces, touching, attach=False)
+        if not context.HealModel():
+            return
+        # Healing divides edges whose chords cross again and again, for
+        # seconds of meshing, and never ends the crossing where two touch.
+        crossing = [face for index, face in enumerate(faces)
+                    if index not in touching and face.GetStatusMask() & int(IMeshData_SelfIntersectingWire)]
+        found = [face.GetFace() for face, kind in zip(crossing, _preview_surface_kinds(crossing))
+                 if kind == int(GeomAbs_SurfaceType.GeomAbs_Plane)]
+        if found:
+            return found
+        if not context.PreProcessModel():
+            return
         # Planar and structured meshes replace Watson's on the faces they
         # suit; both passes skip those faces as if their meshes were reused.
         # The planes come first, as they can add nodes to edges.
         slow, planes = _preview_watson_slow(faces, parameters.Deflection)
-        dense = [index for index, nodes in planes.items()
-                 if delabella or nodes >= PREVIEW_PLANE_MIN_NODES or _preview_trims_cross(faces[index])]
+        dense = touching + [
+            index for index, nodes in planes.items() if index not in touching
+            and (delabella or nodes >= PREVIEW_PLANE_MIN_NODES or _preview_trims_cross(faces[index]))]
         planar = _preview_plane_meshes(faces, dense)
         structured = [] if retry else _preview_grid_meshes(faces, settings.AngleInterior)
         for index in planar + structured:
@@ -6757,6 +6877,7 @@ def _preview_mesh(shape, solids, tolerance):
     accepted = [0, 0]  # Nodes and triangles of solids whose meshes passed.
     # A face's surface projector, shared by its audits across attempts.
     projectors = {}
+    touching = []  # Planes with a failed mesh, whose edges might touch.
 
     def projector(key):
         if key not in projectors:
@@ -6770,11 +6891,16 @@ def _preview_mesh(shape, solids, tolerance):
         parameters.Deflection, parameters.Angle = linear_deflection, angle
         parameters.Relative, parameters.InParallel = False, True
         parameters.ControlSurfaceDeflection = refine_surface != "every face"
+        options = {"touching": touching} if touching else {}
         if algorithm == mixed:
-            return _PreviewNativeMesh(target, parameters)
-        parameters.MeshAlgo = algorithm
-        return (_PreviewNativeMesh(target, parameters, retry=True) if perforated or extruded and algorithm == delabella
-                else BRepMesh_IncrementalMesh(target, parameters))
+            mesher = _PreviewNativeMesh(target, parameters, **options)
+        else:
+            parameters.MeshAlgo = algorithm
+            if not (perforated or touching or extruded and algorithm == delabella):
+                return BRepMesh_IncrementalMesh(target, parameters)
+            mesher = _PreviewNativeMesh(target, parameters, retry=True, **options)
+        touching[:] = mesher.touching  # It may have found more.
+        return mesher
 
     def compound(shapes):
         target, builder = TopoDS_Compound(), BRep_Builder()
@@ -6887,6 +7013,8 @@ def _preview_mesh(shape, solids, tolerance):
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)
             group["failed"][key], group["last"] = None, key
+            if contact := _flat_outline(face):
+                raise exhausted(group, contact) from error  # No setting meshes it, and one might never end.
             # Accepted faces keep their meshes unless a later remesh replaces them.
             kept.update(passed)
             # A prefetched first-pass read also holds other groups' faces.
@@ -6900,6 +7028,10 @@ def _preview_mesh(shape, solids, tolerance):
                 # surface refinement and complete trim audit on every face.
                 group["attempts"].insert(0, (algorithm, angle, linear_deflection, "every face"))
                 group["refinement_queued"] = True
+            elif not any(map(face.IsPartner, touching)) and _preview_edges_touch(face, linear_deflection, angle):
+                # Triangulate it in NumPy, dividing edges whose chords cross.
+                touching.append(face)
+                group["attempts"].insert(0, attempt)
             elif group["tried"].get(key, group["base"]) != attempt:
                 # The face kept a mesh from an earlier attempt; give it this one.
                 group["attempts"].insert(0, attempt)
@@ -6914,7 +7046,8 @@ def _preview_mesh(shape, solids, tolerance):
         accepted[:] = total_nodes, total_triangles
         return True
 
-    def exhausted(group):
+    def exhausted(group, contact=None):
+        contact = contact or next(filter(None, (_line_contact(solids[index]) for index in group["solids"])), None)
         algorithm, angle, linear_deflection, refine_surface = group["attempt"]
         diagnostic = {"stage": "preview_meshing", "geometryScope": "native_candidate",
                       "openCascadeMeshingStatus": group["status"],
@@ -6924,7 +7057,8 @@ def _preview_mesh(shape, solids, tolerance):
                       "Delabella" if algorithm == delabella else algorithm}
         if group["feature"] is not None:
             diagnostic["feature"] = group["feature"]
-        return ModelError(f"OpenCascade could not produce a complete design preview ({group['failure']}).",
+        return ModelError(_line_contact_message(contact) if contact else
+                          f"OpenCascade could not produce a complete design preview ({group['failure']}).",
                           diagnostic=diagnostic)
 
     # A group's faces were meshed by its `base` attempt, except those that
@@ -8534,6 +8668,73 @@ def validate_parts(parts, solid_count):
     return parts
 
 
+def _outline_contacts(face):
+    """The vertices at each point in which two outlines of a face meet, as
+    where a hole touches the edge of the face from inside."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    from OCP.TopoDS import TopoDS, TopoDS_Iterator
+    if face.NbChildren() < 2:
+        return []
+    contacts, outlines = {}, TopoDS_Iterator(face)
+    while outlines.More():
+        vertices, points = TopTools_IndexedMapOfShape(), {}
+        TopExp.MapShapes_s(outlines.Value(), TopAbs_VERTEX, vertices)
+        for index in range(1, vertices.Extent() + 1):
+            vertex = TopoDS.Vertex(vertices.FindKey(index))
+            points.setdefault(BRep_Tool.Pnt_s(vertex).Coord(), []).append(vertex)
+        for point, found in points.items():
+            contacts.setdefault(point, []).append(found)
+        outlines.Next()
+    return [sum(found, []) for found in contacts.values() if len(found) > 1]
+
+
+def _outlines_touch_soundly(shapes):
+    """Whether every shape in which outlines of a face meet is valid."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    return all(BRepCheck_Analyzer(apply_geometry_tolerance(shape).wrapped).IsValid() for shape in shapes
+               if any(_outline_contacts(face.wrapped) for face in _shape_entities(shape, "Face")))
+
+
+def _join_outlines(path, cq):
+    """Read the parts of a STEP in which outlines of a face touch, or None.
+
+    Reading gives each outline vertices of its own, also where two meet in
+    one. OpenCascade then takes them for crossing, and repairs them by dividing
+    their edges. Read them as they are instead, and join their vertices. The
+    file lacks the tolerance of such a vertex, which spans the length over
+    which the outlines are too close to tell apart.
+    """
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepTools import BRepTools_ReShape
+    from OCP.Resource import Resource_DataMapOfAsciiStringAsciiString
+    from OCP.STEPControl import STEPControl_Reader
+    from OCP.TCollection import TCollection_AsciiString
+    reader, repairs = STEPControl_Reader(), Resource_DataMapOfAsciiStringAsciiString()
+    repairs.Bind(TCollection_AsciiString("FixShape.FixIntersectingWiresMode"), TCollection_AsciiString("0"))
+    with step_precision("read"):
+        reader.ReadFile(str(path))
+        reader.SetShapeFixParameters(repairs)
+        reader.TransferRoots()
+    values = [cq.Shape.cast(reader.Shape(index + 1)) for index in range(reader.NbShapes())]
+    joined, shared = BRepTools_ReShape(), []
+    for face in (face for value in values for face in _shape_entities(value, "Face")):
+        for first, *others in _outline_contacts(face.wrapped):
+            shared.append(first)
+            for vertex in others:
+                if not vertex.IsSame(first):
+                    joined.Replace(vertex, first.Oriented(vertex.Orientation()))
+    values = [cq.Shape.cast(joined.Apply(value.wrapped)) for value in values]
+    for tolerance in (GEOMETRY_TOLERANCE_MM, 1e-3, 1e-2):
+        for vertex in shared:
+            BRep_Builder().UpdateVertex(vertex, tolerance)
+        if _outlines_touch_soundly(values):
+            return values
+    return None
+
+
 def import_step(path, cq, preview_stats=None, validate=True):
     # A STEP can have multiple transfer roots. Workplane.val() silently keeps
     # only the first one; combine every imported root in its stored order.
@@ -8541,6 +8742,8 @@ def import_step(path, cq, preview_stats=None, validate=True):
         values = cq.importers.importStep(str(path)).vals()
     if not values or any(not isinstance(value, cq.Shape) for value in values):
         raise ModelError("The saved STEP contains no solid geometry.")
+    if not _outlines_touch_soundly(values):
+        values = _join_outlines(path, cq) or values
     shape = values[0] if len(values) == 1 else cq.Compound.makeCompound(values)
     return validate_shape(shape, preview_stats=preview_stats) if validate else trusted_input(shape)
 

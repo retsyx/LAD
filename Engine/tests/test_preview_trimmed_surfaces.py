@@ -25,6 +25,7 @@ from OCP.gp import gp_Pnt, gp_Vec
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
 import test_geometry_tolerance as geometry_tolerance
+from test_step_copies import holed_ball_volume
 
 
 def trimmed_shell(radius=3, reduced=False, twisted_bore=False):
@@ -279,6 +280,40 @@ class PreviewTrimmedSurfaceTests(unittest.TestCase):
     def test_text_engraved_over_the_pole_of_a_ball_is_complete(self):
         ball = cq.Workplane('XY').sphere(20).cut(cq.Workplane('XY', origin=(0, 0, 18)).text('LAD', 8, 10)).val()
         self.assert_encloses(worker.make_preview(ball), ball.Volume(), .06)
+
+    def test_ball_whose_hole_touches_the_rim_of_its_flat_is_complete(self):
+        # The flat's two outlines meet in one point, where the chords of their
+        # edges cross. The wedge between the hole and the ball is still solid.
+        radius, cut = 20, 16
+        rim = math.sqrt(radius ** 2 - cut ** 2)
+        for a, b, gap, turn in [(3, 4, 1e-9, 0), (3, 4, 1e-7, 0), (3, 4, -1e-7, 0), (5, 2.5, 0, 30), (3, 3, 1e-7, 0)]:
+            with self.subTest(a=a, b=b, gap=gap, turn=turn):
+                middle = rim - a + gap
+                hole = cq.Workplane().center(middle, 0)
+                hole = (hole.circle(a) if a == b else hole.ellipse(a, b)).extrude(100, both=True).val()
+                shape = cq.Solid.makeSphere(radius, angleDegrees1=-90, angleDegrees2=90).cut(
+                    hole.rotate((0, 0, 0), (0, 0, 1), turn)).cut(
+                    cq.Solid.makeBox(80, 80, 80, cq.Vector(-40, -40, -80 - cut)))
+                preview = worker.make_preview(shape)
+                self.assert_complete_native_coverage(shape, preview)
+                self.assert_encloses(preview, holed_ball_volume(radius, cut, middle, a, b), .06)
+
+    def test_edges_that_touch_get_no_more_nodes_than_they_need(self):
+        # Healing by the native mesher gave these edges ten times the nodes.
+        plate = cq.Workplane().box(60, 40, 5)
+        apart, touching = (len(worker.make_preview(plate.cut(
+            cq.Workplane().center(24 + gap, 3).ellipse(6, 9).extrude(10, both=True)).val())["triangles"])
+            for gap in (-.01, 1e-7))
+        self.assertLess(touching, 10 * apart)
+
+    def test_a_hole_that_touches_the_side_along_a_line_is_refused_by_name(self):
+        plate = cq.Workplane().box(60, 40, 5)
+        for hole in [cq.Workplane().center(24, 3).circle(6).extrude(10),
+                     # The native mesher does not finish on this one's side.
+                     cq.Workplane().center(24 - 1e-7, 3).ellipse(6, 9).extrude(10, both=True)]:
+            with self.assertRaisesRegex(worker.ModelError,
+                                        r"touches itself along a line near \[30, 3, [-\d.]+\] mm.*leave a wall"):
+                worker.make_preview(plate.cut(hole).val())
 
     def test_egg_crate_plate_keeps_only_folds_too_narrow_to_see(self):
         # Steep waves in both directions leave slivers that fold at every

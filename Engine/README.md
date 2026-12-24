@@ -542,6 +542,8 @@ nodes on any layout, and decides orientations exactly. From 1,000 nodes, it also
 takes planes on which the chords of nearly touching edges cross, where Watson may
 not finish, and every plane that Delabella would mesh in a retry. Edges whose
 chords cross first get more nodes, for every face they bound, until they do not.
+A plane of any size is triangulated this way where the native mesher's healing
+cannot part such chords, as where a hole touches the rim of its face in a point.
 
 A face whose native mesh fails the display audit is meshed again with the next
 setting, together with the faces sharing its edges. BRepMesh reuses the meshes of
@@ -566,6 +568,12 @@ steep, wavy surfaces a few slivers fold however often they are split. Such a
 fold is accepted if every repaired cell lies on the surface and the fold is no
 wider than the deflection that would display its face alone; the cells around it
 cover it.
+
+A solid that touches itself in a point, such as a ball cut flat whose hole
+touches the rim of the flat from inside, is displayed as it is. One that touches
+itself along a line, such as a plate whose blind hole touches its side, has no
+wall there. The kernel often accepts such a solid, and LAD then does too; where it
+cannot be meshed or saved, the error names the line and asks for a wall.
 
 ## CAD programs
 
