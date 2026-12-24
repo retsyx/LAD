@@ -15,13 +15,32 @@ final class ProjectSaveLocationTests: XCTestCase {
         XCTAssertEqual(ProjectSaveLocation.displayName(for: ProjectSaveLocation.documentsDirectory(home: home), home: home), "Documents/LAD")
         // Copies can be both in the LAD folder and beside it.
         XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: URL(fileURLWithPath: cloud.path), home: home), "iCloud Drive/LAD")
-        XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: cloud.deletingLastPathComponent(), home: home), "iCloud Drive")
+        XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: cloud.deletingLastPathComponent(), home: home), "iCloud Drive (top level)")
         XCTAssertEqual(ProjectSaveLocation.exactDisplayName(for: ProjectSaveLocation.documentsDirectory(home: home), home: home), "Documents/LAD")
         let chosen = home.appendingPathComponent("My Special Folder", isDirectory: true)
         defaults.set(chosen.path, forKey: ProjectSaveLocation.preferenceKey)
         XCTAssertEqual(ProjectSaveLocation.directory(defaults: defaults, home: home), chosen)
         defaults.removeObject(forKey: ProjectSaveLocation.preferenceKey)
         XCTAssertEqual(ProjectSaveLocation.directory(defaults: defaults, home: home), cloud)
+    }
+
+    /// Settings shows a folder of the user's own beside LAD's two.
+    func testEveryFolderHasANameOfItsOwn() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-folder-names-\(UUID())", isDirectory: true)
+        let cloud = ProjectSaveLocation.cloudDirectory(home: home), documents = ProjectSaveLocation.documentsDirectory(home: home)
+        let drive = cloud.deletingLastPathComponent()
+        let folders = [cloud, drive, documents, documents.deletingLastPathComponent(), home, cloud.appendingPathComponent("LAD"),
+                       drive.appendingPathComponent("iCloud Drive"), drive.appendingPathComponent("Documents/LAD"), drive.appendingPathComponent("Documents"),
+                       home.appendingPathComponent("iCloud Drive"), home.appendingPathComponent("LAD"), documents.appendingPathComponent("LAD"),
+                       URL(fileURLWithPath: "/Volumes/iCloud Drive"), URL(fileURLWithPath: "/Volumes/Documents/LAD")]
+        for exists in [false, true] {
+            if exists { for folder in folders where folder.path.hasPrefix(home.path) { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) } }
+            let names = folders.map { ProjectSaveLocation.displayName(for: $0, home: home) }
+            XCTAssertEqual(Set(names).count, folders.count, "\(names)")
+            XCTAssertEqual(names[0], "iCloud Drive")
+            XCTAssertEqual(names[1], "iCloud Drive (top level)")
+            XCTAssertEqual(names[2], "Documents/LAD")
+        }
     }
 
     @MainActor

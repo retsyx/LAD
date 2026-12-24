@@ -68,9 +68,9 @@ final class AppStateLastProjectTests: XCTestCase {
                              insteadOf: missing.appendingPathComponent("Bracket.lad"))
         }
         XCTAssertEqual(warning(designs, copies),
-            "“Bracket” could not be found in iCloud Drive/LAD. This window shows “Bracket” in iCloud Drive, which holds the same design but may be an older copy.")
+            "“Bracket” could not be found in iCloud Drive/LAD. This window shows “Bracket” in iCloud Drive (top level), which holds the same design but may be an older copy.")
         XCTAssertEqual(warning(copies, designs),
-            "“Bracket” could not be found in iCloud Drive. This window shows “Bracket” in iCloud Drive/LAD, which holds the same design but may be an older copy.")
+            "“Bracket” could not be found in iCloud Drive (top level). This window shows “Bracket” in iCloud Drive/LAD, which holds the same design but may be an older copy.")
     }
 
     func testTheWarningStaysWhenThePreviewFailsToo() async throws {

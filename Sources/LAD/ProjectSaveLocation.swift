@@ -22,7 +22,8 @@ enum ProjectSaveLocation {
         let location = directory.standardizedFileURL.resolvingSymlinksInPath()
         let cloud = cloudDirectory(home: home).resolvingSymlinksInPath()
         let cloudRoot = cloud.deletingLastPathComponent()
-        if location.path == cloud.path || location.path == cloudRoot.path { return "iCloud Drive" }
+        if location.path == cloud.path { return "iCloud Drive" }
+        if location.path == cloudRoot.path { return "iCloud Drive (top level)" }
         if location.path == documentsDirectory(home: home).resolvingSymlinksInPath().path { return "Documents/LAD" }
         if location.pathComponents.starts(with: cloudRoot.pathComponents) {
             return "iCloud Drive/" + location.pathComponents.dropFirst(cloudRoot.pathComponents.count).joined(separator: "/")
@@ -30,8 +31,8 @@ enum ProjectSaveLocation {
         return (directory.path as NSString).abbreviatingWithTildeInPath
     }
 
-    /// Tells copies in iCloud Drive and in its LAD folder apart, which
-    /// `displayName` gives one name.
+    /// Names the LAD folder in iCloud Drive too, for messages that tell a
+    /// file in it from a copy elsewhere.
     static func exactDisplayName(for directory: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
         directory.resolvingSymlinksInPath().path == cloudDirectory(home: home).resolvingSymlinksInPath().path
             ? "iCloud Drive/LAD" : displayName(for: directory, home: home)
