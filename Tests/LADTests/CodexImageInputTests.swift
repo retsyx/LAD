@@ -33,7 +33,7 @@ final class CodexImageInputTests: XCTestCase {
         XCTAssertEqual(input.dropFirst().compactMap { $0["path"] as? String }, currentReferences.map(\.readPath))
         XCTAssertEqual(try references(marker: "ATTACHED SOURCE FILE REFERENCES (JSON):", in: request).map(\.name), [source.name])
         for (reference, attachment) in zip(imageReferences, [first, second, older]) {
-            XCTAssertEqual(try fixture.capturedData(at: reference.readPath), attachment.data)
+            XCTAssertEqual(try fixture.capturedData(at: XCTUnwrap(reference.readPath)), attachment.data)
             XCTAssertEqual(reference.path, attachment.path)
             XCTAssertEqual(reference.sha256, attachment.sha256)
             XCTAssertEqual(reference.byteCount, attachment.byteCount)
@@ -89,7 +89,8 @@ final class CodexImageInputTests: XCTestCase {
             XCTAssertEqual(reference.attachmentID, attachment.id)
             XCTAssertEqual(reference.file.path, attachment.path)
             XCTAssertEqual(reference.file.sha256, attachment.sha256)
-            XCTAssertEqual(try fixture.capturedData(at: reference.file.readPath), attachment.data)
+            XCTAssertTrue(reference.isStaged)
+            XCTAssertEqual(try fixture.capturedData(at: XCTUnwrap(reference.file.readPath)), attachment.data)
             XCTAssertFalse(request.contains(attachment.data.base64EncodedString()))
         }
         let expectedFiles = Set(allAttachments.map(\.sha256)).count
@@ -192,6 +193,77 @@ final class CodexImageInputTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.turnRequestURL.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.argumentsURL.path))
         }
+    }
+
+    func testOlderImagesBeyondTheStagingLimitAreListedAsNotStaged() throws {
+        let shared = stored("Shared.png", bytes: 30)
+        // Oldest first. From the newest, 25 of the request's, 30, 20 and 25
+        // make 100; the 90 in between never fits, nor does 1 after them.
+        let history = [stored("First.png", bytes: 1), stored("Old.png", bytes: 25), shared, stored("Large.png", bytes: 90),
+                       stored("Recent.png", bytes: 20), shared].map { ChatMessage(role: "user", content: "Look", attachments: [$0]) }
+        let current = stored("Current.png", bytes: 25)
+        let (manifest, files) = try staged(history: history, attachments: [current], maximumImageBytes: 100)
+        XCTAssertEqual(manifest.map(\.file.name),
+                       ["Current.png", "First.png", "Old.png", "Shared.png", "Large.png", "Recent.png", "Shared.png"],
+                       "Every image stays listed, in the conversation's order.")
+        XCTAssertEqual(manifest.map(\.isStaged), [true, false, true, true, false, true, true])
+        XCTAssertEqual(manifest.map { $0.file.readPath != nil }, manifest.map(\.isStaged))
+        XCTAssertEqual(manifest[3].file.readPath, manifest[6].file.readPath)
+        XCTAssertEqual(files.values.map(\.count).sorted(), [20, 25, 25, 30], "A repeated image counts and is written once.")
+        for entry in manifest {
+            guard let path = entry.file.readPath else { continue }
+            XCTAssertEqual(files[path]?.count, entry.file.byteCount)
+        }
+    }
+
+    func testTheRequestsOwnImagesAreStagedEvenWithoutRoomForOthers() throws {
+        let images = [stored("Front.png", bytes: 60), stored("Side.png", bytes: 70)]
+        let history = [ChatMessage(role: "user", content: "Look", attachments: [stored("Old.png", bytes: 1)])]
+        let (manifest, files) = try staged(history: history, attachments: images, maximumImageBytes: 100)
+        XCTAssertEqual(manifest.map(\.isStaged), [true, true, false])
+        XCTAssertEqual(files.values.map(\.count).sorted(), [60, 70])
+    }
+
+    func testDesignWithMoreImagesThanOneRequestStagesStillTakesRequests() throws {
+        XCTAssertLessThan(SourceImport.maximumImageTotalBytes, CodexFileContext.maximumImageBytes)
+        let photo = Data(repeating: 7, count: 20_000_000)
+        let history = (0..<14).map { index in
+            ChatMessage(role: "user", content: "Look", attachments: [stored("Photo \(index).png", data: photo)])
+        }
+        // 280 MB in all, of which the newest 240 MB fit.
+        let (manifest, files) = try staged(history: history, attachments: [])
+        XCTAssertEqual(manifest.map(\.isStaged), [false, false] + Array(repeating: true, count: 12))
+        XCTAssertEqual(files.count, 12)
+    }
+
+    /// The image manifest and staged image files of a request, by path.
+    private func staged(history: [ChatMessage], attachments: [SourceAttachment],
+                        maximumImageBytes: Int = CodexFileContext.maximumImageBytes) throws -> (manifest: [CodexImageReference], files: [String: Data]) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-image-limit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let context = try CodexFileContext.prepare(current: nil, history: history, attachments: attachments, directory: directory,
+                                                   maximumImageBytes: maximumImageBytes)
+        XCTAssertEqual(context.currentImagePaths.count, attachments.count)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let manifest = try decoder.decode([CodexImageReference].self,
+                                          from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(context.imageManifestPath))))
+        let folder = directory.appendingPathComponent("context/images")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        return (manifest, try Dictionary(uniqueKeysWithValues: names.map { name in
+            let url = folder.appendingPathComponent(name)
+            return (url.path, try Data(contentsOf: url, options: .mappedIfSafe))
+        }))
+    }
+
+    /// An image as a design holds it, whose saved contents are trusted.
+    private func stored(_ name: String, bytes: Int) -> SourceAttachment {
+        stored(name, data: Data(repeating: 7, count: bytes))
+    }
+
+    private func stored(_ name: String, data: Data) -> SourceAttachment {
+        SourceAttachment(name: name, path: "clipboard://\(name)", content: "", sha256: SHA256.hexDigest(Data(name.utf8)), imageData: data)
     }
 
     private func userInput(_ params: [String: Any]) throws -> [[String: Any]] {

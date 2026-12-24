@@ -17,6 +17,14 @@ struct CodexSourceReference: Codable, Sendable {
 /// Complete image history is indexed locally, so a reference to an older log
 /// image remains usable without replaying all historical media to the model.
 struct CodexImageReference: Codable, Sendable {
+    struct File: Codable, Sendable {
+        var name: String
+        var path: String
+        /// Absent for an image that is not staged.
+        var readPath: String?
+        var sha256: String
+        var byteCount: Int
+    }
     var attachmentID: UUID
     var messageID: UUID?
     /// user for the user's images, including the current request's;
@@ -24,7 +32,9 @@ struct CodexImageReference: Codable, Sendable {
     var messageRole: String
     var messageDate: Date?
     var isCurrent: Bool
-    var file: CodexSourceReference
+    /// False for an older image that `maximumImageBytes` leaves out.
+    var isStaged: Bool
+    var file: File
 }
 
 /// Native topology indices are meaningful only in this immutable origin recipe.
@@ -88,6 +98,10 @@ struct CodexDemonstrationReference: Codable, Sendable {
 
 struct CodexFileContext: Sendable {
     private static let maximumContextBytes = 256_000_000
+    /// The images one request stages, each distinct one counted once. It is
+    /// more than a request's own images may total, and a quarter of what a
+    /// design may hold.
+    static let maximumImageBytes = 256_000_000
     var currentModelPath: String?
     var sources: [CodexSourceReference]
     /// Bounded metadata for images attached to the current request.
@@ -115,7 +129,8 @@ struct CodexFileContext: Sendable {
 
     static func prepare(current: ModelSpec?, history: [ChatMessage], attachments: [SourceAttachment], directory: URL,
                         partLayout: PartLayout? = nil, requestView: ProjectRequestView? = nil,
-                        requestViewModel: ModelSpec? = nil, revisionModels: [UUID: ModelSpec] = [:]) throws -> CodexFileContext {
+                        requestViewModel: ModelSpec? = nil, revisionModels: [UUID: ModelSpec] = [:],
+                        maximumImageBytes: Int = maximumImageBytes) throws -> CodexFileContext {
         let manager = FileManager.default
         let context = directory.appendingPathComponent("context", isDirectory: true)
         try manager.createDirectory(at: context, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -185,33 +200,35 @@ struct CodexFileContext: Sendable {
             let folder = context.appendingPathComponent("images", isDirectory: true)
             try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             // Saved and attached images were checked when they were added.
-            var stored: [String: String] = [:]
-            var totalBytes = 0
-            var manifest: [CodexImageReference] = []
-            func stage(_ attachment: SourceAttachment, message: ChatMessage?) throws {
-                let data = attachment.data
-                let path: String
-                if let existing = stored[attachment.sha256] {
-                    path = existing
-                } else {
-                    guard data.count <= maximumContextBytes - totalBytes else {
-                        throw LADError.message("The image references exceed the design's 256 MB asset limit.")
-                    }
-                    totalBytes += data.count
-                    let ext = attachment.fileExtension == "png" ? "png" : "jpg"
-                    let url = folder.appendingPathComponent("image-\(attachment.sha256).\(ext)")
-                    try write(data, to: url)
-                    path = url.path
-                    stored[attachment.sha256] = path
-                }
-                let reference = CodexSourceReference(name: attachment.name, path: attachment.path, readPath: path,
-                                                     sha256: attachment.sha256, byteCount: data.count)
-                manifest.append(CodexImageReference(attachmentID: attachment.id, messageID: message?.id,
-                    messageRole: message?.role ?? "user", messageDate: message?.date, isCurrent: message == nil, file: reference))
-                if message == nil { currentImageReferences.append(reference) }
+            var stagedPaths: [String: String] = [:]
+            var stagedBytes = 0
+            func stage(_ image: SourceAttachment) throws -> String {
+                let ext = image.fileExtension == "png" ? "png" : "jpg"
+                let url = folder.appendingPathComponent("image-\(image.sha256).\(ext)")
+                try write(image.data, to: url)
+                stagedBytes += image.byteCount
+                stagedPaths[image.sha256] = url.path
+                return url.path
             }
-            for attachment in currentImages { try stage(attachment, message: nil) }
-            for item in historicalImages { try stage(item.attachment, message: item.message) }
+            // The request's own images always, then the conversation's from the
+            // newest, as they fit. The manifest names those left out.
+            for image in currentImages {
+                let path = try stagedPaths[image.sha256] ?? stage(image)
+                currentImageReferences.append(CodexSourceReference(name: image.name, path: image.path, readPath: path,
+                                                                   sha256: image.sha256, byteCount: image.byteCount))
+            }
+            for (image, _) in historicalImages.reversed()
+            where stagedPaths[image.sha256] == nil && image.byteCount <= maximumImageBytes - stagedBytes {
+                _ = try stage(image)
+            }
+            func reference(_ image: SourceAttachment, message: ChatMessage?) -> CodexImageReference {
+                let path = stagedPaths[image.sha256]
+                return CodexImageReference(attachmentID: image.id, messageID: message?.id, messageRole: message?.role ?? "user",
+                    messageDate: message?.date, isCurrent: message == nil, isStaged: path != nil,
+                    file: .init(name: image.name, path: image.path, readPath: path, sha256: image.sha256, byteCount: image.byteCount))
+            }
+            let manifest = currentImages.map { reference($0, message: nil) }
+                + historicalImages.map { reference($0.attachment, message: $0.message) }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             encoder.dateEncodingStrategy = .iso8601
