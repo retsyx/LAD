@@ -16,6 +16,9 @@ private final class PromptImageThumbnailCache {
         images.totalCostLimit = 32 * 1_024 * 1_024
     }
 
+    /// The thumbnail, if it is ready.
+    func readyThumbnail(for attachment: SourceAttachment) -> NSImage? { images.object(forKey: attachment.sha256 as NSString) }
+
     func thumbnail(for attachment: SourceAttachment) async -> NSImage? {
         let key = attachment.sha256 as NSString
         if let cached = images.object(forKey: key) { return cached }
@@ -85,7 +88,8 @@ struct PromptImageAttachmentView: View {
 
     private var image: some View {
         Group {
-            if let thumbnail {
+            // A message drawn again shows its images at once.
+            if let thumbnail = thumbnail ?? PromptImageThumbnailCache.shared.readyThumbnail(for: attachment) {
                 Image(nsImage: thumbnail).resizable().scaledToFill()
             } else {
                 Rectangle().fill(Palette.raised)

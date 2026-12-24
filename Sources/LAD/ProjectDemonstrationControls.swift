@@ -16,12 +16,20 @@ struct ProjectDemonstrationResponseControls: View {
     /// What the conversation's search found in their titles, by their place.
     var titleHighlights: [Int: ConversationSearchHighlights] = [:]
 
+    private static let spacing: CGFloat = 4
+
+    /// The height the controls of a number of demonstrations take.
+    static func height(of count: Int) -> CGFloat {
+        count == 1 ? ProjectDemonstrationResponseControl.height(compact: false)
+            : CGFloat(count) * ProjectDemonstrationResponseControl.height(compact: true) + CGFloat(count - 1) * spacing
+    }
+
     var body: some View {
         if demonstrations.count == 1 {
             ProjectDemonstrationResponseControl(state: state, messageID: messageID, demonstration: demonstrations[0],
                                                 titleHighlights: titleHighlights[0])
         } else {
-            VStack(spacing: 4) {
+            VStack(spacing: Self.spacing) {
                 ForEach(demonstrations.indices, id: \.self) { index in
                     ProjectDemonstrationResponseControl(state: state, messageID: messageID, index: index,
                                                         demonstration: demonstrations[index], compact: true,
@@ -65,6 +73,8 @@ struct ProjectDemonstrationResponseControl: View {
     private static let showResponseWidth: CGFloat = 22
     private static let showResponseInset: CGFloat = 4
 
+    static func height(compact: Bool) -> CGFloat { compact ? 30 : 32 }
+
     private var single: Bool { demonstration.steps.count == 1 }
 
     var body: some View {
@@ -92,7 +102,7 @@ struct ProjectDemonstrationResponseControl: View {
         }
         .disabled(!enabled)
         .padding(.leading, 5).padding(.trailing, onShowResponse == nil ? 10 : Self.showResponseInset)
-        .frame(height: compact ? 30 : 32)
+        .frame(height: Self.height(compact: compact))
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
         .overlay(alignment: .bottomLeading) {
             if !single, let display, display.demonstration.duration > 0 {

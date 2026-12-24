@@ -71,23 +71,110 @@ struct ConversationTextLayout {
     }
 }
 
-/// Each message's displayed text, formatted once per content change.
-@MainActor
-final class ConversationTextCache {
-    private var entries: [UUID: (content: String, text: NSAttributedString)] = [:]
+/// Each message's displayed text, formatted once per content change, and the
+/// size it takes in the conversation at a width. Messages not formatted or
+/// measured yet are together, on several threads: a design's conversation
+/// opens with all of its messages, and a new width measures them all again.
+/// Layout may ask from any thread.
+final class ConversationTexts: @unchecked Sendable {
+    private final class Entry {
+        let content: String
+        let text: NSAttributedString
+        /// Room beside the text at each side in the conversation, or nil for
+        /// text measured only by the view showing it.
+        let padding: CGFloat?
+        /// Sizes measured, last for the width last asked about. While its
+        /// width changes, the conversation also asks about the least and
+        /// greatest it can have.
+        var sizes: [(width: CGFloat, size: CGSize)] = []
 
-    func text(for message: ChatMessage) -> NSAttributedString {
-        if let entry = entries[message.id], entry.content == message.content { return entry.text }
-        let text = ConversationText.attributedText(for: message)
-        entries[message.id] = (message.content, text)
-        return text
+        init(content: String, text: NSAttributedString, padding: CGFloat?) {
+            self.content = content
+            self.text = text
+            self.padding = padding
+        }
+
+        func size(at width: CGFloat) -> CGSize? {
+            guard let index = sizes.lastIndex(where: { $0.width == width }) else { return nil }
+            let known = sizes[index]
+            if index < sizes.count - 1 { sizes.append(sizes.remove(at: index)) }
+            return known.size
+        }
     }
 
-    /// Forgets messages no longer in the conversation.
-    func keep(_ messages: [ChatMessage]) {
-        guard entries.count > messages.count else { return }
-        let ids = Set(messages.map(\.id))
-        entries = entries.filter { ids.contains($0.key) }
+    /// Narrower conversations, as while a window is first laid out, are not measured.
+    private static let minimumWidth: CGFloat = 100
+    private static let keptWidths = 8
+
+    private let lock = NSLock()
+    private var entries: [UUID: Entry] = [:]
+    /// Counts the texts laid out to measure them.
+    private(set) var measuredCount = 0
+
+    /// Formats the conversation's messages, and forgets others.
+    func show(_ messages: [ChatMessage]) {
+        lock.withLock {
+            var changed: [(ChatMessage, CGFloat?)] = []
+            for message in messages {
+                let padding = ConversationRun.isMeasured(message) ? ConversationMessageRow.padding(of: message) : nil
+                if let entry = entries[message.id], entry.content == message.content, entry.padding == padding { continue }
+                changed.append((message, padding))
+            }
+            let formatted = Self.concurrently(changed) { Entry(content: $0.content, text: ConversationText.attributedText(for: $0), padding: $1) }
+            for (index, entry) in formatted.enumerated() { entries[changed[index].0.id] = entry }
+            if entries.count > messages.count {
+                let ids = Set(messages.map(\.id))
+                entries = entries.filter { ids.contains($0.key) }
+            }
+        }
+    }
+
+    func text(for message: ChatMessage) -> NSAttributedString {
+        lock.withLock {
+            if let entry = entries[message.id], entry.content == message.content { return entry.text }
+            let entry = Entry(content: message.content, text: ConversationText.attributedText(for: message),
+                              padding: ConversationRun.isMeasured(message) ? ConversationMessageRow.padding(of: message) : nil)
+            entries[message.id] = entry
+            return entry.text
+        }
+    }
+
+    /// The size of a message's text in a conversation of a width.
+    func size(of id: UUID, conversationWidth width: CGFloat) -> CGSize {
+        guard width.isFinite, width >= Self.minimumWidth else { return .zero }
+        return lock.withLock {
+            guard let entry = entries[id] else { return .zero }
+            if let known = entry.size(at: width) { return known }
+            let unknown = entries.values.filter { entry in entry.padding != nil && !entry.sizes.contains { $0.width == width } }
+            let sizes = Self.concurrently(unknown) { entry in
+                let width = width - 2 * (entry.padding ?? 0)
+                return ConversationTextLayout(entry.text, width: width).size(width: width)
+            }
+            measuredCount += unknown.count
+            for (entry, size) in zip(unknown, sizes) {
+                entry.sizes.append((width, size))
+                if entry.sizes.count > Self.keptWidths { entry.sizes.removeFirst() }
+            }
+            return entry.size(at: width) ?? .zero
+        }
+    }
+
+    private static func concurrently<Element, Result>(_ elements: [Element], _ transform: (Element) -> Result) -> [Result] {
+        guard elements.count > 8 else { return elements.map(transform) }
+        let threads = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+        return [Result](unsafeUninitializedCapacity: elements.count) { buffer, count in
+            nonisolated(unsafe) let start = buffer.baseAddress!
+            withoutActuallyEscaping(transform) { transform in
+                nonisolated(unsafe) let transform = transform
+                nonisolated(unsafe) let elements = elements
+                DispatchQueue.concurrentPerform(iterations: threads) { thread in
+                    for index in stride(from: thread, to: elements.count, by: threads) {
+                        (start + index).initialize(to: transform(elements[index]))
+                    }
+                }
+            }
+            count = elements.count
+        }
     }
 }
 
@@ -97,10 +184,12 @@ struct ConversationMessageText: NSViewRepresentable {
     let text: NSAttributedString
     var highlights: [NSRange] = []
     var current: NSRange?
+    var onFocus: ((Bool) -> Void)?
 
     func makeNSView(context: Context) -> ConversationTextView { ConversationTextView() }
 
     func updateNSView(_ view: ConversationTextView, context: Context) {
+        view.onFocus = onFocus
         view.show(text)
         view.highlight(highlights, current: current)
     }
@@ -121,6 +210,8 @@ class ConversationTextView: NSTextView {
     /// asks about several widths before placing the text at one of them.
     private var fitted: [(width: CGFloat, size: CGSize)] = []
     private var measuring: ConversationTextLayout?
+    /// Reports the text taking the keyboard, and with it any selection, and losing it.
+    var onFocus: ((Bool) -> Void)?
 
     init() {
         let storage = NSTextStorage()
@@ -235,9 +326,16 @@ class ConversationTextView: NSTextView {
         return menu
     }
 
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        if let onFocus { Task { onFocus(true) } }
+        return true
+    }
+
     /// One message shows a selection at a time, as with SwiftUI text.
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
+        if let onFocus { Task { onFocus(false) } }
         setSelectedRange(NSRange(location: selectedRange().location, length: 0))
         return true
     }

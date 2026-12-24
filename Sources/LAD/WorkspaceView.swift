@@ -543,16 +543,16 @@ private struct WorkspaceMessageList: View {
     let onPreview: (SourceAttachment) -> Void
     let onRevealLibraryDocument: (UUID) -> Void
     @State private var textWidth = ConversationTextWidth()
-    @State private var texts = ConversationTextCache()
+    @State private var texts = ConversationTexts()
     /// Version navigation keeps its request in place instead of following
     /// replay activity to the bottom, until the conversation changes.
     @State private var heldMessageID: UUID?
     @State private var highlightedFocus: AppState.ConversationFocus?
+    /// Where the conversation is to scroll once the message there is drawn.
+    @State private var target: ConversationScrollTarget?
     @State private var reveal = ConversationReveal()
     @State private var end = ConversationEnd()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let userMessagePadding: CGFloat = 13
 
     /// The demonstrations the conversation lists alone while its filter is on.
     private var listedDemonstrations: ProjectDemonstrationCatalog? {
@@ -570,7 +570,7 @@ private struct WorkspaceMessageList: View {
     }
 
     var body: some View {
-        texts.keep(state.messages)
+        texts.show(state.messages)
         let listed = listedDemonstrations
         let matches = searchMatches(in: listed)
         let current = matches.isEmpty ? nil : min(search.index, matches.count - 1)
@@ -582,14 +582,13 @@ private struct WorkspaceMessageList: View {
                 }
                 ZStack {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
+                        VStack(alignment: .leading, spacing: ConversationMessages.spacing) {
                             rule("DESIGN CONVERSATION")
-                            ForEach(state.messages) { message in
-                                messageView(message, highlights: highlights[message.id],
-                                            current: listed == nil ? current.map { matches[$0] } : nil)
-                                    .id(message.id)
-                            }
-                            if state.isWorking { workingRow.id("activity") }
+                            ConversationMessages(state: state, texts: texts, highlights: highlights,
+                                                 current: listed == nil ? current.map { matches[$0] } : nil,
+                                                 marked: highlightedFocus?.messageID, target: target?.messageID,
+                                                 onPreview: onPreview, onRevealLibraryDocument: onRevealLibraryDocument)
+                            if state.isWorking { ConversationWorkingRow(state: state).id("activity") }
                             ConversationEndMarker { endChanged($0, proxy: proxy) }.id("bottom")
                         }
                         .coordinateSpace(.named(ConversationEndGeometry.content))
@@ -611,7 +610,7 @@ private struct WorkspaceMessageList: View {
                                     state: state, catalog: listed,
                                     titleHighlights: ConversationSearchHighlights.byEntry(matches, current: current.map { matches[$0] }),
                                     onShowResponse: { state.revealDemonstrationResponse(messageID: $0) })
-                                if state.isWorking { workingRow }
+                                if state.isWorking { ConversationWorkingRow(state: state) }
                             }
                             .padding(20)
                         }
@@ -640,7 +639,7 @@ private struct WorkspaceMessageList: View {
                 if listedDemonstrations != nil { reveal.leftDemonstrations = true }
                 filter.isOn = false
                 end.isFollowed = false
-                withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(focus.messageID, anchor: .top) }
+                target = ConversationScrollTarget(messageID: focus.messageID, animation: reduceMotion ? nil : .default)
                 highlightedFocus = focus
                 Task {
                     try? await Task.sleep(for: .seconds(2))
@@ -648,6 +647,7 @@ private struct WorkspaceMessageList: View {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.6)) { highlightedFocus = nil }
                 }
             }
+            .onChange(of: target) { _, target in target?.scroll(proxy) }
             // A request the user sends shows in the conversation.
             .onChange(of: state.sentRequestCount) { _, _ in filter.isOn = false }
             .onChange(of: matches.count, initial: true) { _, count in search.matchCount = count }
@@ -676,13 +676,6 @@ private struct WorkspaceMessageList: View {
             Text(label).font(.system(size: 8, weight: .medium)).tracking(1.3).foregroundStyle(Palette.muted).fixedSize()
             Rectangle().fill(Palette.line).frame(height: 1)
         }.padding(.top, 6)
-    }
-
-    private var workingRow: some View {
-        HStack(spacing: 10) {
-            ProgressView().controlSize(.small)
-            Text(state.activityStatus).font(.system(size: 12)).foregroundStyle(Palette.muted)
-        }
     }
 
     /// Scrolls to the conversation's end, which the conversation then follows.
@@ -736,7 +729,7 @@ private struct WorkspaceMessageList: View {
         let part: ConversationSearchPartID.Part, fraction: CGFloat
         switch matches[index].element {
         case .text:
-            let width = textWidth.value - (message.role == "user" ? 2 * Self.userMessagePadding : 0)
+            let width = textWidth.value - 2 * ConversationMessageRow.padding(of: message)
             part = .text
             fraction = ConversationSearch.verticalFraction(of: matches[index].range, in: texts.text(for: message), width: width)
         case .attachment(let id):
@@ -750,117 +743,21 @@ private struct WorkspaceMessageList: View {
             part = .documents
             fraction = ConversationSearch.verticalFraction(ofRow: documents.firstIndex { $0.id == id } ?? 0, among: documents.count)
         }
-        proxy.scrollTo(ConversationSearchPartID(messageID: message.id, part: part), anchor: UnitPoint(x: 0, y: fraction))
-    }
-
-    private func messageView(_ message: ChatMessage, highlights: [ConversationSearchMatch]?,
-                             current: ConversationSearchMatch?) -> some View {
-        // What search finds text in here, `ConversationSearch.titles` lists too.
-        let found = ConversationSearchHighlights.byElement(highlights, current: current?.messageID == message.id ? current : nil)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: message.role == "user" ? "person.crop.circle" : message.role == "system" ? "exclamationmark.circle" : "sparkle")
-                    .foregroundStyle(message.role == "assistant" ? Palette.accent : Palette.muted)
-                Text(message.role == "user" ? "YOU" : message.role == "system" ? "STATUS" :
-                     message.phase == "commentary" ? "UPDATE" : message.phase == "final_answer" ? "COMPLETE" : "LAD")
-                    .font(.system(size: 9, weight: .semibold)).tracking(1.1).foregroundStyle(Palette.muted)
-                Spacer()
-                if message.role == "user" { RequestRevisionButton(state: state, message: message) }
-                Text(message.date, style: .time).font(.system(size: 9)).foregroundStyle(Palette.muted.opacity(0.6))
-                CopyButton(label: "Copy message", write: { [texts] pasteboard in
-                    ConversationCopy(message: message, displayed: texts.text(for: message)).write(to: pasteboard)
-                })
-            }
-            ConversationMessageText(text: texts.text(for: message), highlights: found[.text]?.ranges ?? [],
-                                    current: found[.text]?.current)
-                .id(ConversationSearchPartID(messageID: message.id, part: .text))
-            if let attachments = message.attachments, !attachments.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    let images = attachments.filter(\.isImage)
-                    if !images.isEmpty {
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 4) {
-                                ForEach(images) { attachment in
-                                    PromptImageAttachmentView(attachment: attachment, onPreview: { onPreview(attachment) })
-                                }
-                            }
-                        }.frame(height: 124)
-                    }
-                    ForEach(attachments.filter { !$0.isImage }) { attachment in
-                        HStack(alignment: .top, spacing: 4) {
-                            DisclosureGroup {
-                                ScrollView([.horizontal, .vertical]) {
-                                    Text(attachment.content).font(.system(size: 10, design: .monospaced))
-                                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                                }.frame(maxHeight: 170).padding(.top, 6)
-                            } label: {
-                                Label {
-                                    ConversationSearchTitle(attachment.name, highlights: found[.attachment(attachment.id)])
-                                } icon: {
-                                    Image(systemName: "doc.text")
-                                }
-                                .font(.system(size: 10)).foregroundStyle(Palette.accent)
-                                .lineLimit(1).truncationMode(.middle)
-                            }
-                            CopyButton(text: attachment.content, label: "Copy \(attachment.name)")
-                        }
-                        .id(ConversationSearchPartID(messageID: message.id, part: .attachment(attachment.id)))
-                    }
-                }
-            }
-            if message.role == "assistant", let demonstrations = message.demonstrations, !demonstrations.isEmpty {
-                ProjectDemonstrationResponseControls(state: state, messageID: message.id, demonstrations: demonstrations,
-                                                     titleHighlights: found.demonstrationTitles)
-                    .id(ConversationSearchPartID(messageID: message.id, part: .demonstrations))
-            }
-            if message.role == "assistant", let documents = message.libraryDocumentIDs, !documents.isEmpty {
-                ProjectLibraryResponseDocuments(library: state.library, ids: documents, nameHighlights: found.documentNames,
-                                                onReveal: onRevealLibraryDocument)
-                    .id(ConversationSearchPartID(messageID: message.id, part: .documents))
-            }
-        }
-        .padding(message.role == "user" ? Self.userMessagePadding : 0)
-        .background(message.role == "user" ? Palette.raised.opacity(0.65) : .clear, in: RoundedRectangle(cornerRadius: 9))
-        .overlay {
-            if highlightedFocus?.messageID == message.id {
-                RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.accent, lineWidth: 1.5)
-            }
-        }
+        target = ConversationScrollTarget(messageID: message.id, part: part, anchor: UnitPoint(x: 0, y: fraction))
     }
 }
 
-/// Shows the design version a request was made on, with the request's selection.
-private struct RequestRevisionButton: View {
+/// What the agent is doing, below the conversation while it works. Its own
+/// view, so that a new status updates nothing else.
+private struct ConversationWorkingRow: View {
     let state: AppState
-    let message: ChatMessage
 
     var body: some View {
-        if state.canShowRequestRevision(message), let id = message.requestRevisionID {
-            let name = state.revisionName(for: id)
-            let hasSelection = message.requestView.map { $0.hasSelection && $0.revisionID == id } ?? false
-            Button { state.showRequestRevision(messageID: message.id) } label: {
-                ProjectRevisionChip(name: name, hasSelection: hasSelection)
-                    .frame(maxWidth: 140)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(state.isWorking)
-            .opacity(state.isWorking ? 0.5 : 1)
-            .help(hasSelection ? "Show \(name) with this request's selection" : "Show \(name)")
-            .accessibilityLabel(hasSelection ? "Show version \(name) with selection" : "Show version \(name)")
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(state.activityStatus).font(.system(size: 12)).foregroundStyle(Palette.muted)
         }
     }
-}
-
-/// A part of a message that search scrolls to: its text, an attached
-/// file's row, or its demonstrations or documents stacked together.
-private struct ConversationSearchPartID: Hashable {
-    enum Part: Hashable {
-        case text, attachment(UUID), demonstrations, documents
-    }
-
-    let messageID: UUID
-    let part: Part
 }
 
 private final class ConversationTextWidth {
@@ -871,6 +768,23 @@ private final class ConversationTextWidth {
 /// demonstrations listed alone. Read once, as the conversation shows again.
 private final class ConversationReveal {
     var leftDemonstrations = false
+}
+
+/// A message, or a part of one, for the conversation to scroll to.
+private struct ConversationScrollTarget: Equatable {
+    let id = UUID()
+    let messageID: UUID
+    var part: ConversationSearchPartID.Part?
+    var anchor = UnitPoint.top
+    var animation: Animation?
+
+    @MainActor
+    func scroll(_ proxy: ScrollViewProxy) {
+        withAnimation(animation) {
+            if let part { proxy.scrollTo(ConversationSearchPartID(messageID: messageID, part: part), anchor: anchor) }
+            else { proxy.scrollTo(messageID, anchor: anchor) }
+        }
+    }
 }
 
 /// The design whose conversation shows, and how many messages it has.
