@@ -2556,9 +2556,11 @@ final class CADAgentTools {
                                     artifact: Artifact) async throws -> DemonstrationScene {
         let demonstration = staged.demonstration, step = demonstration.steps[index]
         var preview = artifact.preview!
-        // The frame playback shows at the same moment.
-        let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
-                                              jointPositions: preview.assemblyPose?.positions ?? [:])
+        // The frame playback shows at the same moment, from the fitted view.
+        let shown = preview.bounds(at: preview.assemblyPose)
+        var camera = ProjectDemonstrationCamera.fittedIsometric(bounds: shown)?.rig()
+        camera?.adoptBounds(shown)
+        let entry = ProjectDemonstrationEntry(camera: camera, jointPositions: preview.assemblyPose?.positions ?? [:])
         let frame = demonstration.frame(at: demonstration.moment(ofStep: index, transitionProgress: progress), entry: entry,
                                         bounds: preview.bounds)
         if let pose = staged.poses[index] {

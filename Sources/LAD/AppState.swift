@@ -2543,7 +2543,8 @@ final class AppState {
         // The viewport keeps holding the user's camera and section from one
         // demonstration to the next, which starts from what is shown.
         let entry = demonstrationDisplay.map(shownDemonstrationEntry) ?? ProjectDemonstrationEntry(
-            camera: viewportView?.userCameraRig, section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
+            camera: demonstrationEntryCamera(viewportView?.userCameraRig),
+            section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
             jointPositions: assemblyPose?.positions ?? [:])
         if demonstrationDisplay != nil { endDemonstration() }
         if let size = viewportView?.bounds.size {
@@ -2846,11 +2847,20 @@ final class AppState {
 
     /// What a shown demonstration's frame shows now, for a timeline to start from.
     private func shownDemonstrationEntry(_ display: ProjectDemonstrationDisplay) -> ProjectDemonstrationEntry {
-        ProjectDemonstrationEntry(camera: viewportView?.cameraRig,
+        ProjectDemonstrationEntry(camera: demonstrationEntryCamera(viewportView?.cameraRig),
             section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
                 : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
             jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:],
             explodeOffsets: display.frame.explodeOffsets ?? [:])
+    }
+
+    /// `camera` orbiting about the displayed design. The viewport's still
+    /// orbits about the version it showed before when a demonstration starts
+    /// by switching to its own.
+    private func demonstrationEntryCamera(_ camera: CameraRig?) -> CameraRig? {
+        guard var camera, let mesh else { return camera }
+        camera.adoptBounds(mesh.bounds(at: assemblyPose))
+        return camera
     }
 
     func pauseDemonstration() {

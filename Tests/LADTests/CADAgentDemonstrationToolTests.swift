@@ -901,14 +901,16 @@ struct DemonstrationToolFixture {
     /// through a cam: 0 up to Travel 0, rising to 10 at Travel 2 and back to
     /// 0 at Travel 5, beyond Swing's limit of 5 between Travel 1 and 3.5.
     /// `boxes` adds a folder of boxes, with IDs of 600 characters, to have that many.
-    init(jointed: Bool = true, coupled: Bool = false, boxes: Int? = nil) throws {
+    /// `origin` places the design away from the world's, and `travel` its lid along the slider.
+    init(jointed: Bool = true, coupled: Bool = false, boxes: Int? = nil, at origin: [Double] = [0, 0, 0], travel: Double = 0) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-tool-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let native = directory.appendingPathComponent("model.brep")
         try Data("DBRep_DrawableShape\n".utf8).write(to: native)
         func box(_ x: Double) -> [[Double]] {
-            [[x-2,-2,-1],[x,-2,-1],[x,2,-1],[x-2,2,-1],[x-2,-2,1],[x,-2,1],[x,2,1],[x-2,2,1]]
+            [[x-2,-2,-1],[x,-2,-1],[x,2,-1],[x-2,2,-1],[x-2,-2,1],[x,-2,1],[x,2,1],[x-2,2,1]].map(placed)
         }
+        func placed(_ point: [Double]) -> [Double] { zip(point, origin).map { $0 + $1 } }
         let faces = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
         let solids = boxes ?? (coupled ? 3 : 2)
         var nodes = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
@@ -921,7 +923,7 @@ struct DemonstrationToolFixture {
         parts = nodes
         var mesh = PreviewMesh(vertices: (0..<solids).flatMap { box(-1 + 4 * Double($0)) },
             triangles: (0..<solids).flatMap { solid in faces.map { $0.map { $0 + 8 * solid } } },
-            edges: [], bounds: [-3, -2, -1, -1 + 4 * Double(solids - 1), 2, 1], volume: 32 * Double(solids), area: 56 * Double(solids),
+            edges: [], bounds: placed([-3, -2, -1]) + placed([-1 + 4 * Double(solids - 1), 2, 1]), volume: 32 * Double(solids), area: 56 * Double(solids),
             solids: solids, faces: 6 * solids, buildSeconds: 0, threads: 1, stepPath: directory.appendingPathComponent("model.step").path,
             triangleSolids: (0..<solids).flatMap { Array(repeating: $0, count: 12) }, parts: nodes,
             brepPath: native.path)
@@ -929,22 +931,24 @@ struct DemonstrationToolFixture {
         mesh.topology = CADTopology(vertices: [], edges: [],
             faces: (0..<solids).map { solid in
                 CADFace(id: CADFeatureID(kind: .face, solidIndex: solid, localIndex: 0), type: "PLANE", area: 8,
-                        center: [-2 + 4 * Double(solid), 0, 1], normal: [0, 0, 1])
+                        center: placed([-2 + 4 * Double(solid), 0, 1]), normal: [0, 0, 1])
             },
             parts: (0..<solids).map { solid in
                 let x = -1 + 4 * Double(solid)
-                return CADPart(solidIndex: solid, area: 56, volume: 32, bounds: [x - 2, -2, -1, x, 2, 1], centroid: [x - 1, 0, 0])
+                return CADPart(solidIndex: solid, area: 56, volume: 32, bounds: placed([x - 2, -2, -1]) + placed([x, 2, 1]),
+                               centroid: placed([x - 1, 0, 0]))
             })
         mesh.triangleFaces = (0..<solids).flatMap { Array(repeating: $0, count: 12) }
         guard jointed else {
-            mesh.topology?.vertices = [CADVertex(id: corners[0], position: [-1, -2, 1]), CADVertex(id: corners[1], position: [1, -2, 1])]
+            mesh.topology?.vertices = [CADVertex(id: corners[0], position: placed([-1, -2, 1])),
+                                       CADVertex(id: corners[1], position: placed([1, -2, 1]))]
             preview = mesh
             return
         }
         var motion = AssemblyMotion(grounded: ["base"], connectors: [
             .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
             .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
-                .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", limits: [-5, 5])])
+                .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b", position: travel, limits: [-5, 5])])
         if coupled {
             motion.connectors += [.init(id: "c", part: "lid", origin: [0, 0, 0], xAxis: [1, 0, 0], zAxis: [0, 0, 1]),
                                   .init(id: "d", part: "arm", origin: [0, 0, 0], xAxis: [1, 0, 0], zAxis: [0, 0, 1])]

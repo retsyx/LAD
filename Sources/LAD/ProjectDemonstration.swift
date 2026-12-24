@@ -258,7 +258,8 @@ struct ProjectDemonstrationVersion: Sendable {
         for part in preview.topology?.parts ?? [] where part.bounds.count == 6 && part.bounds.allSatisfy(\.isFinite) {
             solidBounds[part.solidIndex] = part.bounds
         }
-        let triangles = preview.triangleIndices.count / 3
+        // Triangles stand in only where a solid has no exact bounds.
+        let triangles = solidBounds.count < preview.solids ? preview.triangleIndices.count / 3 : 0
         let owners = preview.triangleSolids?.count == triangles ? preview.triangleSolids : nil
         var low = [Int: SIMD3<Double>](), high = [Int: SIMD3<Double>]()
         for triangle in 0..<triangles {
@@ -300,6 +301,16 @@ struct ProjectDemonstrationVersion: Sendable {
         let all = matrices.isEmpty ? bounds : union(Array(solidBounds.keys)) ?? bounds
         guard !hidden.isEmpty else { return all }
         return union(solidBounds.keys.filter { !hidden.contains($0) }) ?? all
+    }
+}
+
+extension PreviewMesh {
+    /// The whole design's bounds where `pose` places its parts, which the
+    /// viewport fits and orbits.
+    func bounds(at pose: AssemblyPose?) -> [Double] {
+        guard let placements = pose?.solidTransforms, !placements.isEmpty else { return bounds }
+        return ProjectDemonstrationVersion(revisionID: UUID(), parts: [], preview: self, pose: pose)
+            .fittingBounds(hidden: [], placements: placements)
     }
 }
 
@@ -783,10 +794,11 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     }
 }
 
-/// The view a demonstration starts from: the user's camera (with its orbit
-/// center, radius and projection), section and pose, and no explode unless
-/// it plays again from its own end. The first step eases in from it; a
-/// missing camera cuts to the first step's.
+/// The view a demonstration starts from: the user's camera, section and
+/// pose, and no explode unless it plays again from its own end. The first
+/// step eases in from it; a missing camera cuts to the first step's. The
+/// camera orbits about the design (see `PreviewMesh.bounds(at:)`), and so
+/// does every move between steps, which keeps the design framed on the way.
 struct ProjectDemonstrationEntry: Sendable {
     var camera: CameraRig? = nil
     var section: ProjectRequestSection? = nil
