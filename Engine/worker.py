@@ -98,6 +98,10 @@ MAX_FACE_INTEGRAL_SAMPLES = 200_000
 GEOMETRY_TOLERANCE_MM = 1e-4
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
+# DXF drawings approximate the curves DXF has no exact form for this closely.
+# ezdxf writes splines up to this degree.
+DXF_CURVE_TOLERANCE_MM = 1e-5
+MAX_DXF_SPLINE_DEGREE = 10
 LIMIT = 100_000.0
 _validated_replay = ContextVar("validated_replay", default=False)
 _validation_scope = ContextVar("validation_scope", default="native_candidate")
@@ -9017,21 +9021,35 @@ def face_drawing_plane(face, cq):
 
 
 def _dxf_edge(edge, cq):
-    """The edge itself, or a periodic spline's edge on the same curve without
-    its period.
+    """An edge CadQuery can draw, with the parameters of the edge given.
+
+    Lines, circles, ellipses, Bézier curves and splines are drawn exactly.
+    CadQuery cannot draw a hyperbola or parabola, whose whole curve is
+    infinite, nor a spline of too high a degree, as filleting leaves and as it
+    makes of an offset curve. These become cubic splines within
+    DXF_CURVE_TOLERANCE_MM.
 
     CadQuery cuts the edge's range out of its curve with OpenCascade's
     SplitBSplineCurve, which returns a different curve when a periodic
     spline's range falls short of the full period by less than its tolerance.
     Reading a closed edge from BREP text leaves it such a range: the end
-    parameter can be one rounding step off.
+    parameter can be one rounding step off. A periodic spline's edge therefore
+    moves to the same curve without its period.
     """
+    from OCP.Approx import Approx_Curve3d
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-    from OCP.GeomAbs import GeomAbs_BSplineCurve
+    from OCP.GeomAbs import (GeomAbs_BezierCurve, GeomAbs_BSplineCurve, GeomAbs_C1, GeomAbs_Circle,
+                             GeomAbs_Ellipse, GeomAbs_Line)
     from OCP.Precision import Precision
     adaptor = BRepAdaptor_Curve(edge.wrapped)
-    if adaptor.GetType() != GeomAbs_BSplineCurve:
+    kind = adaptor.GetType()
+    if kind in (GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse):
+        return edge
+    if kind not in (GeomAbs_BezierCurve, GeomAbs_BSplineCurve) or adaptor.Degree() > MAX_DXF_SPLINE_DEGREE:
+        approximation = Approx_Curve3d(adaptor, DXF_CURVE_TOLERANCE_MM, GeomAbs_C1, 1000, 3)
+        return cq.Edge(BRepBuilderAPI_MakeEdge(approximation.Curve()).Edge())
+    if kind == GeomAbs_BezierCurve:
         return edge
     curve = adaptor.BSpline()
     if not curve.IsPeriodic():
@@ -9087,11 +9105,12 @@ def _dxf_deviation(entity, edge, plane):
 
 
 def export_face_dxf(spec, asset_directory, output, cq, threads):
-    """Draw one planar face as an exact 2D DXF, without replaying or meshing.
+    """Draw one planar face as a true-size 2D DXF, without replaying or meshing.
 
     Face indices follow the native topology order of previews and measurements.
-    Lines, circles, arcs and ellipses remain analytic; other curves become
-    exact splines.
+    Lines, circles, arcs and ellipses remain analytic. Other curves become
+    splines: exact ones, or within DXF_CURVE_TOLERANCE_MM where `_dxf_edge`
+    must approximate them.
     """
     if set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "feature", "solidTransforms"}:
         raise ModelError("The DXF export request contains unsupported fields.")
@@ -9115,7 +9134,10 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
     edges = [edge for wire in face.Wires() for edge in wire]
     # The exporter moves a workplane's contents from its plane onto the
     # drawing's XY plane. A bare shape would also skip its spline conversion.
-    document.add_shape(cq.Workplane(plane).add([_dxf_edge(edge, cq) for edge in edges]))
+    try:
+        document.add_shape(cq.Workplane(plane).add([_dxf_edge(edge, cq) for edge in edges]))
+    except Exception as error:
+        raise ModelError("An edge of the selected face has a curve that cannot be drawn as DXF.") from error
     if any(not _dxf_deviation(entity, edge, plane) <= GEOMETRY_TOLERANCE_MM
            for edge, entity in zip(edges, document.msp, strict=True)):
         raise ModelError("The DXF drawing does not follow the edges of the selected face.")

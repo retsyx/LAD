@@ -44,6 +44,33 @@ def face_index(solid, normal):
     raise AssertionError(f'No planar face with normal {normal}')
 
 
+def sampled(curves):
+    """Exported curves as dense points, with each point's fraction along its curve."""
+    import numpy as np
+    fractions = np.linspace(0, 1, 2001)
+    result = []
+    for curve in curves:
+        spline = curve.construction_tool()
+        points = np.array([tuple(point) for point in spline.points(fractions * spline.max_t)])
+        assert abs(points[:, 2]).max() < 1e-9, 'A drawing is flat'
+        result.append(points[:, :2])
+    return result
+
+
+def length(points):
+    import numpy as np
+    return np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
+
+
+def integral(function, low, high):
+    """Gauss-Legendre over short pieces, exact to rounding for these outlines."""
+    import numpy as np
+    nodes, weights = np.polynomial.legendre.leggauss(20)
+    edges = np.linspace(low, high, 65)
+    half = np.diff(edges)[:, None] / 2
+    return float((function(edges[:-1, None] + half * (nodes + 1)) * weights * half).sum())
+
+
 class FaceDXFExportTests(unittest.TestCase):
     def export(self, folder, solids, feature, **fields):
         import cadquery as cq
@@ -154,7 +181,7 @@ class FaceDXFExportTests(unittest.TestCase):
         circle = next(entity for entity in posed if entity.dxftype() == 'CIRCLE')
         self.assertAlmostEqual((circle.dxf.center - (cy - 20, 12 - cx, 0)).magnitude, 0, places=9)
 
-    def assert_follows_face(self, entities, face):
+    def assert_follows_face(self, entities, face, tolerance=1e-6):
         """The drawn curves lie on the face's edges and are as long."""
         import cadquery as cq
         import numpy as np
@@ -175,10 +202,10 @@ class FaceDXFExportTests(unittest.TestCase):
             length += sum((b - a).magnitude for a, b in zip(points, points[1:]))
             for point in points[::20]:
                 vertex = cq.Vertex.makeVertex(*plane.toWorldCoords(tuple(point)).toTuple())
-                self.assertLess(vertex.distance(edges), 1e-6, kind)
+                self.assertLess(vertex.distance(edges), tolerance, kind)
         self.assertAlmostEqual(length / sum(edge.Length() for edge in face.Edges()), 1, delta=5e-3)
 
-    def assert_flat_faces_are_followed(self, solid, **fields):
+    def assert_flat_faces_are_followed(self, solid, tolerance=1e-6, **fields):
         import cadquery as cq
         with tempfile.TemporaryDirectory() as directory:
             worker.write_brep(cq.Compound.makeCompound([solid]), Path(directory) / 'source.brep')
@@ -188,7 +215,7 @@ class FaceDXFExportTests(unittest.TestCase):
         for index, face in enumerate(worker._shape_entities(saved, 'Face')):
             if face.geomType() == 'PLANE':
                 entities = self.drawing([solid], 0, index, **fields)
-                self.assert_follows_face(entities, face)
+                self.assert_follows_face(entities, face, tolerance)
                 drawn += [entity.dxftype() for entity in entities]
         return drawn
 
@@ -227,6 +254,126 @@ class FaceDXFExportTests(unittest.TestCase):
             for solid in (shape.val(), shape.val().mirror('XY')):
                 with self.subTest(kinds=kinds):
                     self.assertEqual(set(self.assert_flat_faces_are_followed(solid)), kinds)
+
+    def test_a_flat_cut_through_a_cone_draws_its_hyperbola(self):
+        import cadquery as cq
+        import numpy as np
+        # Radius 10 at z = 0 and the tip at z = 20, cut at x = 3: z = 20 - 2 sqrt(9 + y^2).
+        cone = cq.Solid.makeCone(10, 0, 20).cut(cq.Solid.makeBox(20, 40, 30, cq.Vector(3, -20, -5)))
+        height, end = lambda y: 20 - 2 * np.sqrt(9 + y * y), math.sqrt(91)
+        middle = integral(lambda y: height(y) ** 2 / 2, -end, end) / integral(height, -end, end)
+        entities = self.drawing([cone], 0, face_index(cone, (1, 0, 0)))
+        self.assertEqual({entity.dxftype() for entity in entities}, {'LINE', 'SPLINE'})
+        self.assert_closed_outline(entities)
+        # The cone's seam may divide the hyperbola.
+        curves = sampled(entity for entity in entities if entity.dxftype() == 'SPLINE')
+        points = np.concatenate(curves)
+        # The face is seen from outside, with world Y to the right and Z up.
+        self.assertLess(abs(points[:, 1] + middle - height(points[:, 0])).max(), 1.1e-5)
+        self.assertAlmostEqual(points[:, 0].min(), -end, places=6)
+        self.assertAlmostEqual(points[:, 0].max(), end, places=6)
+        self.assertAlmostEqual(sum(map(length, curves)), integral(
+            lambda y: np.sqrt(1 + 4 * y * y / (9 + y * y)), -end, end), places=4)
+        line = next(entity for entity in entities if entity.dxftype() == 'LINE')
+        self.assertAlmostEqual(line.dxf.start.y, -middle, places=6)
+        self.assertAlmostEqual((line.dxf.end - line.dxf.start).magnitude, 2 * end, places=6)
+
+    def test_a_cut_parallel_to_a_cones_side_draws_its_parabola(self):
+        import cadquery as cq
+        import numpy as np
+        # The plane through (3, 0, 0) along the side from (10, 0, 0) to (0, 0, 20). At a distance s
+        # up that slope, s = sqrt(5) t with y^2 = 91 - 14 t.
+        slope = cq.Plane((3, 0, 0), (0, 1, 0), (2, 0, 1))
+        cone = cq.Solid.makeCone(10, 0, 20).cut(cq.Workplane(slope).rect(80, 80).extrude(40).val())
+        entities = self.drawing([cone], 0, face_index(cone, (2 / math.sqrt(5), 0, 1 / math.sqrt(5))))
+        self.assertEqual(sorted(entity.dxftype() for entity in entities), ['LINE', 'SPLINE'])
+        self.assert_closed_outline(entities)
+        [points] = sampled(entity for entity in entities if entity.dxftype() == 'SPLINE')
+        # The centroid of a parabolic segment is at 2/5 of its height.
+        rise = math.sqrt(5) / 14
+        self.assertLess(abs(points[:, 1] + 0.4 * 91 * rise - rise * (91 - points[:, 0] ** 2)).max(), 1e-6)
+        self.assertAlmostEqual(np.ptp(points[:, 0]), 2 * math.sqrt(91), places=6)
+
+    def test_offset_ellipses_are_drawn_at_their_distance_around_a_hole(self):
+        import cadquery as cq
+        import numpy as np
+        a, b, gap = 20, 9, 2
+        outer, hole = (cq.Workplane().ellipse(a, b).offset2D(distance).extrude(4) for distance in (gap, -gap))
+        frame = outer.cut(hole).val()
+        around = integral(lambda angle: np.hypot(a * np.sin(angle), b * np.cos(angle)), 0, math.tau)
+        for normal in ((0, 0, 1), (0, 0, -1)):
+            entities = self.drawing([frame], 0, face_index(frame, normal))
+            self.assertEqual({entity.dxftype() for entity in entities}, {'SPLINE'})
+            self.assert_closed_outline(entities)
+            outlines = {gap: 0, -gap: 0}
+            for points in sampled(entities):
+                # The nearest point of the ellipse x = a cos t, y = b sin t, by Newton's method.
+                x, y = points.T
+                t = np.arctan2(y * a, x * b)
+                for _ in range(20):
+                    dx, dy = x - a * np.cos(t), y - b * np.sin(t)
+                    slope = dx * a * np.sin(t) - dy * b * np.cos(t)
+                    t -= slope / (a * a * np.sin(t) ** 2 + b * b * np.cos(t) ** 2
+                                  + dx * a * np.cos(t) + dy * b * np.sin(t))
+                distance = np.hypot(x - a * np.cos(t), y - b * np.sin(t))
+                side = gap if np.hypot(x[0] / a, y[0] / b) > 1 else -gap
+                self.assertLess(abs(distance - gap).max(), 1.1e-5)
+                outlines[side] += length(points)
+            # A parallel curve is longer or shorter than a convex outline by 2 pi times its distance.
+            for side, total in outlines.items():
+                self.assertAlmostEqual(total, around + math.tau * side, places=3)
+
+    def test_a_spline_of_a_degree_dxf_cannot_hold_keeps_its_shape(self):
+        import cadquery as cq
+        import numpy as np
+        heights = [0, 9, 14, 6, 18, 11, 7, 16, 12, 5, 13, 8, 0]
+        poles = [(40 * index / 12, height) for index, height in enumerate(heights)]
+        curve = cq.Edge.makeBezier([cq.Vector(*pole) for pole in poles])
+        plate = cq.Solid.extrudeLinear(cq.Face.makeFromWires(cq.Wire.assembleEdges(
+            [curve, cq.Edge.makeLine(cq.Vector(40, 0), cq.Vector(0, 0))])), cq.Vector(0, 0, 3))
+        entities = self.drawing([plate], 0, face_index(plate, (0, 0, 1)))
+        self.assertEqual(sorted(entity.dxftype() for entity in entities), ['LINE', 'SPLINE'])
+        self.assert_closed_outline(entities)
+        spline = next(entity for entity in entities if entity.dxftype() == 'SPLINE')
+        self.assertLessEqual(spline.dxf.degree, 10)
+        line = next(entity for entity in entities if entity.dxftype() == 'LINE')
+        left = min((line.dxf.start, line.dxf.end), key=lambda point: point.x)
+        [points] = sampled([spline])
+        points = (points if points[0, 0] < points[-1, 0] else points[::-1]) - (left.x, left.y)
+        # Its evenly spaced poles make x = 40 t, so y is the Bernstein polynomial of the heights.
+        t = points[:, 0] / 40
+        expected = sum(math.comb(12, index) * t ** index * (1 - t) ** (12 - index) * height
+                       for index, height in enumerate(heights))
+        self.assertLess(abs(points[:, 1] - expected).max(), 5e-5)
+
+    def test_every_other_curve_follows_its_face_from_both_sides(self):
+        import cadquery as cq
+        tilted = cq.Workplane(cq.Plane((7, -3, 12), (1, 0.2, 0.4), (-1, 2, 3)))
+        profile = cq.Workplane('XZ').polyline([(0, 0), (0, 8), (8.4, 8), (12, 5.9), (12, 0)]).close()
+        ellipse = tilted.ellipse(20, 9).extrude(4)
+        shapes = {
+            'chamfered nut': cq.Workplane().polygon(6, 20).extrude(8).intersect(profile.revolve()),
+            'countersink through a wall': cq.Workplane().box(20, 20, 10).faces('>Z').workplane().center(6, 0).cskHole(4, 12, 82),
+            'offset spline': tilted.spline(ring(7, 20), periodic=True).close().offset2D(1).extrude(4),
+            'filleted ellipse': ellipse.faces(cq.selectors.DirectionMinMaxSelector(tilted.plane.zDir)).edges().fillet(1),
+        }
+        pose = {'solid': 0, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
+        for name, shape in shapes.items():
+            for solid in (shape.val(), shape.val().mirror('XY')):
+                with self.subTest(name=name):
+                    self.assertIn('SPLINE', self.assert_flat_faces_are_followed(
+                        solid, tolerance=1.1e-5, solidTransforms=[pose]))
+
+    def test_a_curve_that_cannot_be_drawn_is_named_in_plain_words(self):
+        from OCP.Standard import Standard_Failure
+        solid = plate()
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(worker, '_dxf_edge', side_effect=Standard_Failure('No such curve'))):
+            folder = Path(directory)
+            with self.assertRaises(worker.ModelError) as failure:
+                self.export(folder, [solid], {'kind': 'face', 'solidIndex': 0, 'localIndex': face_index(solid, (0, 0, 1))})
+            self.assertEqual(str(failure.exception), 'An edge of the selected face has a curve that cannot be drawn as DXF.')
+            self.assertFalse((folder / 'face.dxf').exists())
 
     def test_a_drawing_that_leaves_the_edges_is_refused(self):
         from cadquery.occ_impl.exporters.dxf import DxfDocument
