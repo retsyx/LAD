@@ -109,6 +109,37 @@ result = cq.Workplane('XY').box(1,2,3)
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 6)
 
+    def test_a_program_cannot_take_back_that_it_started(self):
+        # LAD then no longer blames its own installation for a failure.
+        source = """
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+os.chdir(os.environ['LAD_MODEL_OUTPUT'])
+open('other', 'w').close()
+def swap(first, second):
+    RENAME_SWAP = 2
+    if libc.renamex_np(first.encode(), second.encode(), RENAME_SWAP):
+        raise OSError(ctypes.get_errno(), 'renamex_np')
+def through_a_link():
+    os.link('.program', 'link')
+    os.unlink('.program')
+def in_other_letters():
+    # Volumes that ignore case take the new name for the same file.
+    os.rename('.program', '.PROGRAM')
+    os.unlink('.PROGRAM')
+    raise AssertionError('The sandbox let a program remove the file after renaming it')
+for action in [lambda: os.unlink('.program'), lambda: os.rename('.program', 'moved'), lambda: os.replace('other', '.program'),
+               lambda: swap('other', '.program'), lambda: swap('.program', 'other'), through_a_link, in_other_letters]:
+    try:
+        action()
+    except PermissionError:
+        pass
+    assert os.path.lexists('.program'), 'The sandbox let a program remove the file'
+result = cq.Workplane('XY').box(1,2,3)
+"""
+        preview = self.build(source)
+        self.assertAlmostEqual(preview["volume"], 6)
+
     def test_space_cannot_be_taken_without_writing_and_files_stay_deletable(self):
         # LAD limits what a program writes and deletes what it leaves.
         source = """

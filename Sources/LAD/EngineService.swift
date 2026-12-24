@@ -47,10 +47,12 @@ struct EngineBuildFailure: LocalizedError {
     /// Classify a worker that exited unsuccessfully while performing `action`.
     init(action: String, sandboxed: Bool, diagnostic: EngineFailureDiagnostic.Diagnostic) {
         let text = diagnostic.text
-        if text.contains("No module named") {
+        // Only what cannot come from a program is evidence about LAD itself.
+        let isLADs = !diagnostic.programRan && diagnostic.kind != "design"
+        if isLADs, text.contains("No module named") {
             self.init(kind: .runtime, message: "LAD’s CAD runtime is incomplete. Reinstall LAD and try again.\n\n\(text.suffix(1_200))",
                       report: diagnostic.report)
-        } else if sandboxed, text.contains("sandbox_apply") || text.contains("sandbox-exec:") {
+        } else if isLADs, sandboxed, text.contains("sandbox_apply") || text.contains("sandbox-exec:") {
             self.init(kind: .sandbox, message: "The macOS sandbox could not start this design. Restart LAD outside an enclosing sandbox and try again.\n\n\(text.suffix(1_200))",
                       report: diagnostic.report)
         } else {
@@ -75,6 +77,8 @@ enum EngineFailureDiagnostic {
         var report: String?
         /// The worker's classification of a reported failure: "design" or "runtime".
         var kind: String?
+        /// Whether the design's program ran, which can write all of the above.
+        var programRan = false
     }
 
     private struct Report: Decodable {
@@ -86,6 +90,14 @@ enum EngineFailureDiagnostic {
     private static let marker = "LAD CAD engine:"
 
     static func read(in folder: URL, stderr: String) -> Diagnostic {
+        var diagnostic = report(in: folder, stderr: stderr)
+        // The worker leaves this FIFO as it starts the program.
+        var info = stat()
+        diagnostic.programRan = Darwin.lstat(folder.appendingPathComponent(".program").path, &info) == 0
+        return diagnostic
+    }
+
+    private static func report(in folder: URL, stderr: String) -> Diagnostic {
         if let data = try? EngineArtifact.read(folder.appendingPathComponent("error.json"), in: folder,
                                                maximumBytes: 65_536),
            let report = try? JSONDecoder().decode(Report.self, from: data),
@@ -101,8 +113,6 @@ enum EngineFailureDiagnostic {
         }
         return Diagnostic(text: text, report: report)
     }
-
-    static func message(in folder: URL, stderr: String) -> String { read(in: folder, stderr: stderr).text }
 
     /// The failure as the agent and conversation see it: the worker's own
     /// report when it made one.
@@ -892,15 +902,10 @@ final class EngineService {
         }
         try Task.checkCancellation()
         guard reply.status == "complete" else {
-            if designFailures {
-                throw EngineBuildFailure(action: action, sandboxed: true,
-                                         diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: reply.message ?? ""))
-            }
-            let diagnostic = EngineFailureDiagnostic.message(in: folder, stderr: reply.message ?? "")
-            if diagnostic.contains("No module named") {
-                throw LADError.message("LAD’s CAD runtime is incomplete. Reinstall LAD and try again.\n\n\(diagnostic.suffix(1_200))")
-            }
-            throw LADError.message("The CAD engine could not \(action).\n\n\(diagnostic)")
+            let failure = EngineBuildFailure(action: action, sandboxed: true,
+                                             diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: reply.message ?? ""))
+            if designFailures { throw failure }
+            throw LADError.message(failure.message)
         }
         return RunResult(artifacts: artifacts, token: UUID())
     }

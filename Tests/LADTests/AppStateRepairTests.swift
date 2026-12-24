@@ -124,6 +124,23 @@ final class AppStateRepairTests: XCTestCase {
         XCTAssertTrue(request.hasSuffix("return the complete replacement design."), request)
     }
 
+    /// Building the design's own version never reaches the import.
+    @MainActor
+    func testAModuleOnlyThePrintingVersionMissesIsRepaired() async throws {
+        let fixture = try RepairFixture(first: """
+        pathlib.Path('print.py').write_text("result=cq.Workplane('XY').box(4,4,4)\\nif lad.print:\\n    import trimesh\\n")
+        ready(call('lad_build', {'programPath':'print.py'})['artifactID'])
+        """, repair: "ready(build(['base']))")
+        defer { fixture.remove() }
+        let state = try await fixture.run()
+        defer { await state.prepareToQuit() }
+
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.revisions.count, 1)
+        let request = try fixture.request(1)
+        XCTAssertTrue(request.contains("Python design at line 3: ModuleNotFoundError: No module named 'trimesh'"), request)
+    }
+
     func testTheKeptPartsOfALargeDesignLeaveRoomForTheRequest() {
         let changes = (0..<4_096).map { CADPartColorChange(partID: "part-\($0)", color: Self.red) }
         let text = CodexService.stagedWork(colors: changes, materials: CADPartMaterialPatch(), images: [], demonstrations: [])

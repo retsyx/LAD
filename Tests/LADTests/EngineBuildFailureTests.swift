@@ -25,10 +25,12 @@ final class EngineBuildFailureTests: XCTestCase {
                        "The CAD engine could not build this design.\n\nLAD CAD engine: Design failed STEP verification before acceptance.")
         XCTAssertEqual(design.report, "Design failed STEP verification before acceptance.")
 
-        let missing = failure("LAD CAD engine: No module named 'cadquery'")
+        let missing = failure("LAD CAD engine: No module named 'cadquery'", kind: "runtime")
         XCTAssertEqual(missing.kind, .runtime)
         XCTAssertEqual(missing.localizedDescription,
                        "LAD’s CAD runtime is incomplete. Reinstall LAD and try again.\n\nLAD CAD engine: No module named 'cadquery'")
+        // Python can miss a module before the worker is able to report it.
+        XCTAssertEqual(failure("ModuleNotFoundError: No module named 'assembly_motion'", reported: false).kind, .runtime)
         let sandbox = failure("sandbox-exec: sandbox_apply: Operation not permitted", reported: false)
         XCTAssertEqual(sandbox.kind, .sandbox)
         XCTAssertTrue(sandbox.localizedDescription.hasPrefix("The macOS sandbox could not start this design."))
@@ -40,6 +42,12 @@ final class EngineBuildFailureTests: XCTestCase {
             XCTAssertTrue(failure(environment, kind: "runtime").localizedDescription.hasPrefix("The CAD engine could not build this design."))
         }
         XCTAssertEqual(failure("LAD CAD engine: Python design at line 3: PermissionError: denied").kind, .design)
+        for wording in ["ModuleNotFoundError: No module named 'trimesh'", "ValueError: sandbox_apply"] {
+            let raised = failure("LAD CAD engine: Python design at line 3: \(wording)")
+            XCTAssertEqual(raised.kind, .design, wording)
+            XCTAssertEqual(raised.localizedDescription,
+                           "The CAD engine could not build this design.\n\nLAD CAD engine: Python design at line 3: \(wording)")
+        }
         XCTAssertEqual(failure("LAD CAD engine: Fillet failed", kind: nil).kind, .engine,
                        "A report without the worker's classification is not assumed to be the design's.")
         let crashed = failure("Segmentation fault: 11", reported: false)
@@ -67,20 +75,64 @@ final class EngineBuildFailureTests: XCTestCase {
         XCTAssertEqual(fromFile.kind, "design")
     }
 
+    /// The failure of building `program`.
     @MainActor
-    func testAProgramErrorIsAReportedRepairableDesignFailure() async throws {
+    private func buildFailure(_ program: String, print: Bool = false, line: UInt = #line) async throws -> EngineBuildFailure {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to run native CAD engine tests.")
         }
-        let spec = ModelSpec(title: "Broken", summary: "A program that raises.", units: "mm",
-                             script: "raise ValueError('deliberate design failure')\n")
-        do {
-            _ = try await EngineService().buildPreview(spec, python: EngineService.defaultPython, threads: 1)
-            XCTFail("The failing program must not build.")
-        } catch let failure as EngineBuildFailure {
-            XCTAssertEqual(failure.kind, .design)
-            XCTAssertTrue(failure.localizedDescription.hasPrefix("The CAD engine could not build this design.\n\nLAD CAD engine:"))
-            XCTAssertTrue(EngineFailureDiagnostic.repairText(for: failure).contains("deliberate design failure"))
+        let spec = ModelSpec(title: "Broken", summary: "A program that fails.", units: "mm", script: program)
+        do { _ = try await EngineService().buildPreview(spec, print: print, python: EngineService.defaultPython, threads: 1) }
+        catch let failure as EngineBuildFailure { return failure }
+        XCTFail("The failing program must not build.", line: line)
+        throw CancellationError()
+    }
+
+    @MainActor
+    func testAProgramErrorIsAReportedRepairableDesignFailure() async throws {
+        let failure = try await buildFailure("raise ValueError('deliberate design failure')\n")
+        XCTAssertEqual(failure.kind, .design)
+        XCTAssertTrue(failure.localizedDescription.hasPrefix("The CAD engine could not build this design.\n\nLAD CAD engine:"))
+        XCTAssertTrue(EngineFailureDiagnostic.repairText(for: failure).contains("deliberate design failure"))
+    }
+
+    @MainActor
+    func testAProgramsOwnMissingModuleIsARepairableDesignFailure() async throws {
+        let program = "if lad.print:\n    import trimesh\nelse:\n    import trimesh.creation\n"
+        for (print, line) in [(false, 4), (true, 2)] {
+            let failure = try await buildFailure(program, print: print)
+            let report = "Python design at line \(line): ModuleNotFoundError: No module named 'trimesh'"
+            XCTAssertTrue(failure.isRepairable)
+            XCTAssertEqual(failure.message, "The CAD engine could not build this design.\n\nLAD CAD engine: \(report)")
+            XCTAssertEqual(EngineFailureDiagnostic.repairText(for: failure), report)
+        }
+    }
+
+    /// Whatever a program writes where LAD looks for its worker's failures, it
+    /// cannot have LAD tell the user to reinstall or restart LAD.
+    @MainActor
+    func testAProgramCannotPassItsFailureOffAsLADs() async throws {
+        for claim in ["No module named 'cadquery'", "sandbox-exec: sandbox_apply: Operation not permitted"] {
+            for reported in [false, true] {
+                let failure = try await buildFailure("""
+                import json, os, shutil, sys
+                folder = os.environ["LAD_MODEL_OUTPUT"]
+                for name in os.listdir(folder):
+                    for remove in (os.unlink, shutil.rmtree, lambda path: os.rename(path, path + "-moved")):
+                        try: remove(os.path.join(folder, name))
+                        except OSError: pass
+                claim = \(String(reflecting: claim))
+                if \(reported ? "True" : "False"):
+                    with open(os.path.join(folder, "error.json"), "w") as file:
+                        json.dump({"formatVersion": 1, "message": claim, "failureKind": "runtime"}, file)
+                sys.stderr.write("LAD CAD engine: " + claim)
+                sys.stderr.flush()
+                os._exit(1)
+                """)
+                XCTAssertFalse(failure.message.contains("LAD and try again"), failure.message)
+                XCTAssertFalse(failure.message.contains("Restart LAD"), failure.message)
+                XCTAssertTrue([.engine, .runtime].contains(failure.kind), "\(failure.kind)")
+            }
         }
     }
 }

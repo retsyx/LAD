@@ -571,6 +571,13 @@ Font construction is supported using installed
 system fonts. Runtime paths are provided as profile parameters rather than
 embedded user paths.
 
+A program can write anything its worker can, including stderr and the worker's
+error report. As it starts the program, the worker therefore leaves a FIFO,
+`.program`, which the sandbox lets nothing remove. The app takes a failure for
+one of LAD's own installation only while there is none, and otherwise goes by the
+worker's `failureKind`: a design's failure can be repaired by changing its
+program.
+
 The native process runner enforces a 10-minute deadline and cancellation with
 SIGKILL. It also stops a program that writes more than 8 GB, plus room for each
 imported input's copy, that adds more than 10,000 entries to its build directory

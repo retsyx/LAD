@@ -42,6 +42,9 @@
 ; LAD stages requests in OUTPUT while a long-lived process runs there, so no
 ; path in it may lead outside it.
 (deny file-write-create (vnode-type SYMLINK))
+; The worker leaves a FIFO in OUTPUT as it starts a design program. The program
+; cannot take it back, so LAD knows that what followed may be the program's work.
+(deny file-write-unlink (vnode-type FIFO))
 ; LAD limits the bytes a process writes, so none may reserve space without
 ; writing it.
 (deny system-fcntl (fcntl-command F_PREALLOCATE))

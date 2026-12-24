@@ -904,6 +904,18 @@ class LADBuildMode:
         return "lad"
 
 
+def mark_program_start():
+    """Leave a FIFO in the app's build folder just before the program runs.
+
+    The program can write whatever this worker can, so the app then no longer
+    takes a failure for one of LAD's own installation. The sandbox lets no
+    process inside it remove a FIFO.
+    """
+    folder = os.environ.get("LAD_MODEL_OUTPUT")
+    if folder:
+        os.mkfifo(Path(folder) / ".program", 0o600)
+
+
 def build_script(script, cq, source_asset=None, input_assets=None, preview_stats=None, printing=False,
                  validated_inputs=None, exact=True, validate_inputs=False, checking=False):
     """Run ordinary Python with the installed CadQuery/OpenCascade APIs.
@@ -950,6 +962,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
         except Exception as error:
             raise ModelError(f"Could not read the imported STEP geometry: {error}") from error
     validated_inputs.hand_over()
+    mark_program_start()
     try:
         compiled = compile(script, "<LAD model>", "exec")
         exec(compiled, namespace, namespace)
