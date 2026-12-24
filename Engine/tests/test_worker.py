@@ -29,7 +29,7 @@ class ValidationTests(unittest.TestCase):
             original = worker.validation_hash(spec, root, cq)
             read = Path.read_bytes
             engine = Path(worker.__file__).resolve().parent
-            sources = {engine / "worker.py", engine / "assembly_motion.py"}
+            sources = {engine / "worker.py", engine / "assembly_motion.py", engine / "tapers.py"}
 
             def changed(path):
                 data = read(path)

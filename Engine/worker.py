@@ -666,6 +666,50 @@ def sound_clean_steps(cq):
         cq.Shape.clean, shapes.clean, functions.clean = method, function, function
 
 
+@contextmanager
+def safe_tapers():
+    """Make the tapered extrusions of outlines with splines in LAD (see tapers.py).
+
+    OpenCascade's operation crashes or hangs on some of them, which nothing can
+    tell before it runs, and fails on most others. It still makes all others.
+    """
+    from cadquery.occ_impl import shapes
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_Line
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    prism, feature = shapes.LocOpe_DPrism, shapes.BRepFeat_MakeDPrism
+
+    def has_splines(face):
+        edges = TopExp_Explorer(face, TopAbs_EDGE)
+        while edges.More():
+            if BRepAdaptor_Curve(TopoDS.Edge(edges.Current())).GetType() not in (GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse):
+                return True
+            edges.Next()
+        return False
+
+    def make_prism(face, *sizes):
+        if not has_splines(face):
+            return prism(face, *sizes)
+        from tapers import SplineTaper
+        return SplineTaper(face, *sizes)
+
+    class Feature(feature):  # CadQuery asks whether an operation is one of these.
+        def __new__(cls, base, face, *options):
+            if not has_splines(face):
+                return super().__new__(cls)
+            from tapers import spline_feature
+            return spline_feature(base, face, *options)
+
+    shapes.LocOpe_DPrism, shapes.BRepFeat_MakeDPrism = make_prism, Feature
+    try:
+        yield
+    finally:
+        shapes.LocOpe_DPrism, shapes.BRepFeat_MakeDPrism = prism, feature
+
+
 def validate_boundary(shape, inputs=()):
     """Reject solids whose edges really miss their faces (see _boundary_gap).
 
@@ -1206,7 +1250,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     try:
         # Without this file's own `from __future__` imports.
         compiled = compile(script, "<LAD model>", "exec", dont_inherit=True)
-        with sound_clean_steps(cq):
+        with sound_clean_steps(cq), safe_tapers():
             exec(compiled, namespace, namespace)
     except BaseException as error:
         # Keep SyntaxError/traceback line numbers useful to the Codex repair
@@ -10577,7 +10621,7 @@ def runtime_info(cq):
 # those checks change or when anything changes the geometry they validated:
 # program execution, input import, tolerance handling, assembly and motion
 # adaptation, or STEP export and readback. Other worker edits keep receipts.
-VALIDATION_RULES_VERSION = 2
+VALIDATION_RULES_VERSION = 3
 
 
 def validation_hash(spec, directory, cq):

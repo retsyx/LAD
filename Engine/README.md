@@ -601,6 +601,16 @@ whose tolerances grew, and keeps the uncleaned one if its boundary has a gap
 (see above); every other clean step is CadQuery's own. Merged spline edges can
 still fail the exact checks, whose error then suggests `clean=False`.
 
+OpenCascade's tapered extrusion crashes on some outlines with splines, such as
+an airfoil drawn as one closed spline, and fails on most others. Nothing tells
+which before it runs, so while a program runs `tapers.py` makes the tapered
+extrusions and cuts of such outlines over a set distance: the section at each
+height is the outline inset by the height times the tangent of the taper, with
+rounded corners where it grows and mitred ones where it shrinks, as
+OpenCascade makes them. Tapered cuts of such outlines through a solid or up to
+a face are refused by line. Outlines of lines, arcs and ellipses stay with
+OpenCascade.
+
 The result may be a CadQuery Shape, a Workplane containing shapes, a CadQuery
 Assembly, or a raw `OCP.TopoDS.TopoDS_Shape`. Assemblies convert to compounds
 with their child and root locations applied and their named hierarchy retained
