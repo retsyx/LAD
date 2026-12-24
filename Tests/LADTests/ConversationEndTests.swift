@@ -4,8 +4,8 @@ import XCTest
 @testable import LAD
 
 /// While the conversation follows its end, the end stays in view when the
-/// height of the conversation's pane changes, as when a failed request's
-/// error shows below it. A reader's place elsewhere stays.
+/// conversation's pane changes size: its height, as when a failed request's
+/// error shows below it, or its width. A reader's place elsewhere stays.
 final class ConversationEndTests: XCTestCase {
     /// The conversation rests with its last message above its 20-point margin.
     private static let restingDistance: CGFloat = 20.5
@@ -86,6 +86,66 @@ final class ConversationEndTests: XCTestCase {
         try await fixture.wait("The error takes room a last time.") { conversation.contentSize.height < height - 50 }
         try await fixture.wait("The end the reader returned to stays in view.") {
             fixture.distanceFromEnd(conversation) < Self.restingDistance
+        }
+    }
+
+    /// Another width wraps the messages anew, which moves the end. A followed
+    /// end stays where the pane shows it as each step of a drag draws, and a
+    /// reader elsewhere is not taken there.
+    @MainActor
+    func testAFollowedEndStaysInPlaceWhenTheConversationsWidthChanges() async throws {
+        TestScreen.hold()
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let conversation = try await fixture.conversation()
+        func length() -> CGFloat { conversation.documentView?.bounds.height ?? 0 }
+        await fixture.setConversationWidth(400)
+        fixture.state.messages.append(ChatMessage(role: "user", content: "Round the lid's corners."))
+        try await fixture.wait("The conversation follows the request to its end.") {
+            fixture.distanceFromEnd(conversation) < Self.restingDistance
+        }
+        await fixture.settle(for: .milliseconds(400))
+
+        // Where following rests the end, then as far as the conversation scrolls.
+        for place in ["resting", "scrolled to the end"] {
+            if place != "resting" { await fixture.scroll(conversation, toDistanceFromTop: .greatestFiniteMagnitude) }
+            let distance = fixture.distanceFromEnd(conversation)
+            XCTAssertEqual(distance, place == "resting" ? 20 : 0, accuracy: 0.5)
+            let requestEnd = try fixture.lastRequestEnd(in: conversation, scale: 2)
+            let start = length()
+            var lengths: Set<CGFloat> = []
+            for width: CGFloat in [396, 380, 341, 372, 400, 470, 520, 400] {
+                // As the width is taken, and once everything it leads to is done.
+                await fixture.setConversationWidth(width, settling: nil)
+                for moment in ["at once", "later"] {
+                    if moment == "later" { await fixture.settle(for: .milliseconds(250)) }
+                    let what = "\(place), \(Int(width)) points wide, \(moment)"
+                    XCTAssertEqual(fixture.distanceFromEnd(conversation), distance, accuracy: 0.5, what)
+                    for scale: CGFloat in [1, 2] {
+                        XCTAssertEqual(try fixture.lastRequestEnd(in: conversation, scale: scale), requestEnd, accuracy: 1,
+                                       "\(what), drawn at \(Int(scale))x")
+                    }
+                }
+                lengths.insert(length())
+            }
+            XCTAssertEqual(length(), start, accuracy: 0.5)
+            XCTAssertGreaterThan(try XCTUnwrap(lengths.max()) - XCTUnwrap(lengths.min()), 400, "The widths wrap the messages differently.")
+        }
+
+        // The window's corner changes the height too.
+        await fixture.resize(width: 1100, height: 700)
+        await fixture.settle(for: .milliseconds(600))
+        XCTAssertLessThan(fixture.distanceFromEnd(conversation), Self.restingDistance, "The end stays in view in a smaller window.")
+        await fixture.resize(width: 1280, height: 800)
+        await fixture.settle(for: .milliseconds(600))
+        XCTAssertLessThan(fixture.distanceFromEnd(conversation), Self.restingDistance, "The end stays in view in a larger window.")
+
+        // A reader elsewhere stays there.
+        await fixture.setConversationWidth(400)
+        await fixture.scroll(conversation, toDistanceFromTop: 420)
+        for width: CGFloat in [380, 341, 400, 520, 400] {
+            await fixture.setConversationWidth(width)
+            XCTAssertEqual(fixture.distanceFromTop(conversation), 420, accuracy: 0.5, "\(Int(width)) points wide")
         }
     }
 
@@ -240,10 +300,21 @@ final class ConversationEndTests: XCTestCase {
             await settle(for: .milliseconds(200))
         }
 
-        /// Gives the window's content a height, as dragging the window's edge does.
-        func resize(height: CGFloat) async {
-            window.setContentSize(NSSize(width: host.bounds.width, height: height))
+        /// Gives the window's content a size, as dragging the window's edges does.
+        func resize(width: CGFloat? = nil, height: CGFloat) async {
+            window.setContentSize(NSSize(width: width ?? host.bounds.width, height: height))
             await settle(for: .milliseconds(200))
+        }
+
+        /// Gives the conversation's pane a width, as dragging the divider beside it does.
+        func setConversationWidth(_ width: CGFloat, settling duration: Duration? = .milliseconds(200)) async {
+            guard let split = descendants(host).lazy.compactMap({ $0 as? NSSplitView }).first(where: { $0.isVertical }) else {
+                return XCTFail("The window has no divider beside its conversation.")
+            }
+            split.setPosition(split.bounds.width - width - split.dividerThickness, ofDividerAt: split.arrangedSubviews.count - 2)
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            if let duration { await settle(for: duration) }
         }
 
         /// How far above the pane's end the last request the pane shows

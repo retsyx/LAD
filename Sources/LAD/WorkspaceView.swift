@@ -589,7 +589,7 @@ private struct WorkspaceMessageList: View {
                                                  marked: highlightedFocus?.messageID, target: target?.messageID,
                                                  onPreview: onPreview, onRevealLibraryDocument: onRevealLibraryDocument)
                             if state.isWorking { ConversationWorkingRow(state: state).id("activity") }
-                            ConversationEndMarker { endChanged($0, proxy: proxy) }.id("bottom")
+                            ConversationEndMarker(end: end) { endChanged($0, proxy: proxy) }.id("bottom")
                         }
                         .coordinateSpace(.named(ConversationEndGeometry.content))
                         // Read only when revealing a match; resizing must not
@@ -820,11 +820,74 @@ private struct ConversationEndGeometry: Equatable {
 
 /// The conversation's end, reporting where it lies as that changes.
 private struct ConversationEndMarker: View {
+    let end: ConversationEnd
     let onChange: (ConversationEndGeometry) -> Void
 
     var body: some View {
         Color.clear.frame(height: 1)
+            .background { ConversationEndKeeper(end: end) }
             .onGeometryChange(for: ConversationEndGeometry.self) { ConversationEndGeometry($0) } action: { onChange($0) }
+    }
+}
+
+/// Keeps a followed end where it shows in the pane as the conversation's
+/// width changes, which wraps the messages above it anew. The conversation
+/// scrolls as it takes the width, so it never draws anywhere else.
+private struct ConversationEndKeeper: NSViewRepresentable {
+    let end: ConversationEnd
+
+    func makeNSView(context: Context) -> KeeperView { KeeperView(end: end) }
+    func updateNSView(_ view: KeeperView, context: Context) {}
+
+    final class KeeperView: NSView {
+        private let end: ConversationEnd
+        /// The width of the conversation the end was last placed for.
+        private var width: CGFloat = 0
+        /// The room the pane showed below the end at that width.
+        private var room: CGFloat = 0
+
+        init(end: ConversationEnd) {
+            self.end = end
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard window != nil, let pane = enclosingScrollView?.contentView else { return }
+            pane.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: pane)
+        }
+
+        override func setFrameSize(_ size: NSSize) {
+            super.setFrameSize(size)
+            needsLayout = true
+        }
+
+        override func layout() {
+            super.layout()
+            guard let scroll = enclosingScrollView, let content = scroll.documentView else { return }
+            let pane = scroll.contentView
+            if width != 0, content.frame.width != width, end.isFollowed {
+                var shown = pane.bounds
+                shown.origin.y = convert(bounds, to: content).maxY + room - shown.height
+                pane.scroll(to: pane.constrainBoundsRect(shown).origin)
+                scroll.reflectScrolledClipView(pane)
+            }
+            width = content.frame.width
+            scrolled()
+        }
+
+        /// Notes the room below the end, except while the conversation takes
+        /// another width, when the pane shows another part of it until the
+        /// end is placed again.
+        @objc private func scrolled() {
+            guard let scroll = enclosingScrollView, let content = scroll.documentView, content.frame.width == width else { return }
+            room = max(0, scroll.contentView.bounds.maxY - convert(bounds, to: content).maxY)
+        }
     }
 }
 
