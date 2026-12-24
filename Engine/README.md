@@ -578,6 +578,13 @@ one of LAD's own installation only while there is none, and otherwise goes by th
 worker's `failureKind`: a design's failure can be repaired by changing its
 program.
 
+A crash of OpenCascade ends the worker without a report. The app tells it from
+the signal macOS reports, unless the app stopped the worker itself, and counts it
+as the design's failure once the program has started, or in a verification of its
+geometry. Python's `faulthandler` writes the stacks to stderr as the process
+crashes, from which the app names the program's line. A worker ended by any other
+signal, such as SIGKILL when memory runs out, says nothing about the design.
+
 The native process runner enforces a 10-minute deadline and cancellation with
 SIGKILL. It also stops a program that writes more than 8 GB, plus room for each
 imported input's copy, that adds more than 10,000 entries to its build directory

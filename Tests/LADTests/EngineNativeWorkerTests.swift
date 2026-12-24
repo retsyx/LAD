@@ -105,6 +105,42 @@ final class EngineNativeWorkerTests: XCTestCase {
         XCTAssertEqual(limits.nativeRequestTime, .seconds(3_600), "Agents wait up to an hour for a motion check.")
     }
 
+    /// A worker that crashes in a design's exact checks fails the design, but
+    /// not for good: another worker can check it again. When another program
+    /// ends the worker, the design is not to blame.
+    @MainActor
+    func testACrashInADesignsChecksIsItsRepairableFailure() async throws {
+        try requireRuntime()
+        let engine = EngineService(), python = EngineService.defaultPython
+        let preview = try await engine.buildPreview(ModelSpec(title: "Box", summary: "A box.", units: "mm",
+                                                              script: "result = cq.Solid.makeBox(1, 2, 3)"),
+                                                    python: python, threads: 1, verifyLater: true)
+        while !engine.hasPreparedBuildWorker { try await Task.sleep(for: .milliseconds(10)) }
+        /// The error of the design's checks once `signal` ends the new worker running them.
+        func error(endingWith signal: Int32) async throws -> Error {
+            let others = Set(EngineProcessGuardTests.children(of: getpid()))
+            let serving = Task { try await engine.verified(preview, python: python, threads: 1) }
+            while await !engine.verifier.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+            let started = Set(EngineProcessGuardTests.children(of: getpid())).subtracting(others)
+            XCTAssertEqual(started.count, 1)
+            for pid in started { Darwin.kill(pid, signal) }
+            let result = await serving.result
+            guard case .failure(let error) = result else { throw LADError.message("The ended worker's request succeeded.") }
+            return error
+        }
+
+        let crashed = try await error(endingWith: SIGSEGV)
+        XCTAssertEqual((crashed as? EngineBuildFailure)?.isRepairable, true)
+        XCTAssertEqual(crashed.localizedDescription, "The CAD engine could not verify this design.\n\n"
+                       + "The CAD kernel crashed on the geometry the design returned (segmentation fault).")
+        let killed = try await error(endingWith: SIGKILL)
+        XCTAssertEqual((killed as? EngineBuildFailure)?.kind, .engine)
+        XCTAssertEqual(killed.localizedDescription, "The CAD engine could not verify this design.\n\n"
+                       + "macOS or another program stopped the CAD engine before it finished.")
+        let validated = try await engine.verified(preview, python: python, threads: 1)
+        XCTAssertEqual(validated.validatedHash, preview.pendingValidationHash)
+    }
+
     /// Exact checks run one at a time. Those of a design nobody holds anymore
     /// are skipped, and those nobody waits for give way to a design waiting to
     /// be accepted.

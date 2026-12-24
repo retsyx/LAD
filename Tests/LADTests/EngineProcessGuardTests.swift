@@ -168,7 +168,7 @@ final class EngineProcessGuardTests: XCTestCase {
 
     private static func isAlive(_ pid: pid_t) -> Bool { Darwin.kill(pid, 0) == 0 }
 
-    private static func children(of pid: pid_t) -> [pid_t] {
+    static func children(of pid: pid_t) -> [pid_t] {
         var pids = [pid_t](repeating: 0, count: 64)
         let count = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         return pids.prefix(Int(max(count, 0))).sorted()

@@ -9917,6 +9917,19 @@ def await_build(start):
     return options
 
 
+def report_crashes():
+    """Write every Python thread's stack to stderr when native code crashes.
+
+    The app names the program's line from it. A crash in one of the kernel's
+    own threads shows in the stack of the Python thread waiting for them.
+    """
+    import faulthandler
+    import signal
+    faulthandler.enable(file=2, c_stack=False)
+    # A trap, such as a failed check in a system library, which `enable` leaves out.
+    faulthandler.register(signal.SIGTRAP, file=2, chain=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="Answer native-geometry requests on stdin.")
@@ -9933,6 +9946,7 @@ def main():
     arguments = parser.parse_args()
     if arguments.serve:
         return serve()
+    report_crashes()
     if arguments.await_build is not None and arguments.output is not None:
         try:
             options = await_build(arguments.await_build)

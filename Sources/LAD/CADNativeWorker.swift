@@ -27,6 +27,9 @@ actor CADNativeWorker {
     /// The limit a request exceeded.
     enum Overrun: Error { case time, memory }
 
+    /// A signal LAD did not send ended the worker during a request.
+    struct Ended: Error { var signal: Int32 }
+
     private let temporaryDirectory: URL
     /// The scratch root, kept by the process and the request folders inside
     /// it; once none remains, the next request makes a new one.
@@ -220,6 +223,7 @@ private final class CADNativeServer: @unchecked Sendable {
     private var pending: [Int: CheckedContinuation<CADNativeWorker.Reply, Error>] = [:]
     private var buffer = Data()
     private var stopped = false
+    private var endSignal: Int32?
 
     /// Starts the process in the sandbox, able to write only `root`.
     init(launch: EngineService.WorkerLaunch, root: EngineBuildArtifacts) throws {
@@ -240,15 +244,15 @@ private final class CADNativeServer: @unchecked Sendable {
             let data = handle.availableData
             guard let self, !data.isEmpty else {
                 handle.readabilityHandler = nil
-                self?.markStopped()
+                self?.awaitEnd()
                 return
             }
             self.receive(data)
         }
         // The scratch folder stays until the process has exited.
-        process.terminationHandler = { [weak self, scratch] _ in
+        process.terminationHandler = { [weak self, scratch] process in
             withExtendedLifetime(scratch) { processGuard.end() }
-            self?.markStopped()
+            self?.markStopped(by: EngineProcessEnd(of: process).signal)
         }
         try process.run()
     }
@@ -276,20 +280,15 @@ private final class CADNativeServer: @unchecked Sendable {
             guard !stopped else { lock.unlock(); continuation.resume(throwing: stoppedError()); return }
             pending[id] = continuation
             lock.unlock()
-            if !write(line) {
-                lock.lock()
-                let waiting = pending.removeValue(forKey: id)
-                lock.unlock()
-                waiting?.resume(throwing: stoppedError())
-            }
+            if !write(line) { awaitEnd() }
         }
     }
 
     /// SIGKILL at once, as for a build: the worker has nothing to finish.
     func terminate() {
+        markStopped()
         try? input.close()
         if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
-        markStopped()
     }
 
     private func write(_ data: Data) -> Bool {
@@ -323,10 +322,18 @@ private final class CADNativeServer: @unchecked Sendable {
         if broken { terminate() }
     }
 
-    private func markStopped() {
+    /// The process closes its pipes as it ends, a moment before macOS reports
+    /// how it ended. Its requests fail with that, or without it before long.
+    private func awaitEnd() {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2) { [weak self] in self?.markStopped() }
+    }
+
+    /// `signal` is the one that ended the process, unless LAD sent it.
+    private func markStopped(by signal: Int32? = nil) {
         lock.lock()
         guard !stopped else { lock.unlock(); return }
         stopped = true
+        endSignal = signal
         let waiting = pending
         pending = [:]
         lock.unlock()
@@ -334,7 +341,8 @@ private final class CADNativeServer: @unchecked Sendable {
         for continuation in waiting.values { continuation.resume(throwing: error) }
     }
 
-    private func stoppedError() -> LADError {
+    private func stoppedError() -> Error {
+        if let signal = lock.withLock({ endSignal }) { return CADNativeWorker.Ended(signal: signal) }
         let log = scratch.folder.appendingPathComponent("stderr.log")
         let tail = (try? EngineArtifact.tail(log, in: scratch.folder, maximumBytes: 3_000)).map { String(decoding: $0, as: UTF8.self) } ?? ""
         return LADError.message("The CAD engine stopped before finishing.\(tail.isEmpty ? "" : "\n\n\(tail)")")

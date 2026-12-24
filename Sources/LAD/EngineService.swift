@@ -67,6 +67,21 @@ struct EngineBuildFailure: LocalizedError {
     }
 }
 
+/// How an engine process ended.
+struct EngineProcessEnd: Sendable {
+    /// Its exit status, or the signal that ended it.
+    let status: Int32
+    let isSignal: Bool
+
+    init(of process: Process) {
+        status = process.terminationStatus
+        isSignal = process.terminationReason == .uncaughtSignal
+    }
+
+    var succeeded: Bool { !isSignal && status == 0 }
+    var signal: Int32? { isSignal ? status : nil }
+}
+
 /// Worker failures remain bounded data from the private build directory.
 /// A separate report keeps native validation details clear of stderr noise.
 enum EngineFailureDiagnostic {
@@ -89,12 +104,63 @@ enum EngineFailureDiagnostic {
 
     private static let marker = "LAD CAD engine:"
 
-    static func read(in folder: URL, stderr: String) -> Diagnostic {
-        var diagnostic = report(in: folder, stderr: stderr)
+    /// `signal` is the one that ended the process, unless LAD sent it.
+    static func read(in folder: URL, stderr: String, signal: Int32? = nil) -> Diagnostic {
         // The worker leaves this FIFO as it starts the program.
         var info = stat()
-        diagnostic.programRan = Darwin.lstat(folder.appendingPathComponent(".program").path, &info) == 0
+        let programRan = Darwin.lstat(folder.appendingPathComponent(".program").path, &info) == 0
+        var diagnostic = report(in: folder, stderr: stderr)
+        if diagnostic.kind == nil, let signal {
+            diagnostic = ended(by: signal, at: programRan ? crashSite(in: stderr) : nil)
+        }
+        diagnostic.programRan = programRan
         return diagnostic
+    }
+
+    /// What the CAD kernel was doing for a design when it crashed.
+    enum CrashSite: Equatable {
+        /// A call the program made from this line.
+        case line(Int)
+        /// LAD's checks, STEP verification or preview of the geometry it returned.
+        case result
+        case unknown
+    }
+
+    /// The signals of a crash in a process's own code. macOS and other
+    /// programs end one with others, such as SIGKILL.
+    private static let crashes = [SIGSEGV: "segmentation fault", SIGBUS: "bus error", SIGILL: "illegal instruction",
+                                  SIGFPE: "arithmetic error", SIGABRT: "abort", SIGTRAP: "trap"]
+
+    /// A process ended by a signal LAD did not send. A crash while it worked on
+    /// a design is that design's failure; `site` is nil for any other.
+    static func ended(by signal: Int32, at site: CrashSite?) -> Diagnostic {
+        guard let crash = crashes[signal] else {
+            return Diagnostic(text: "macOS or another program stopped the CAD engine before it finished.")
+        }
+        let text = switch site {
+        case .line(let line): "Python design at line \(line): The CAD kernel crashed (\(crash))."
+        case .result: "The CAD kernel crashed on the geometry the design returned (\(crash))."
+        case .unknown, nil: "The CAD kernel crashed (\(crash))."
+        }
+        return Diagnostic(text: text, kind: site == nil ? nil : "design")
+    }
+
+    /// Where a crash happened, from the Python stacks the worker writes to
+    /// stderr as it crashes. The program can write there too, so they only say
+    /// where in the design it was.
+    static func crashSite(in stderr: String) -> CrashSite {
+        var stacks = stderr[...]
+        if let start = stacks.range(of: "Fatal Python error: ", options: .backwards) { stacks = stacks[start.upperBound...] }
+        // Without a stack of its own, the crashed thread is one of the kernel's,
+        // working for the call another thread waits for.
+        if let start = stacks.range(of: "Current thread 0x", options: .backwards) {
+            stacks = stacks[start.upperBound...]
+            if let end = stacks.range(of: "\n\n") { stacks = stacks[..<end.lowerBound] }
+        }
+        guard stacks.contains("(most recent call first):") else { return .unknown }
+        if let frame = stacks.firstMatch(of: #/File "<LAD model>", line (\d{1,6}) in /#), let line = Int(frame.1) { return .line(line) }
+        // Python leaves out the outermost calls of a very deep stack.
+        return stacks.contains("\n  File ") && !stacks.contains("\n  ...") ? .result : .unknown
     }
 
     private static func report(in folder: URL, stderr: String) -> Diagnostic {
@@ -348,11 +414,11 @@ final class EngineService {
             } onCancel: {
                 handoff.resume(with: .failure(CancellationError()))
             }
-        } catch let failure as EngineBuildFailure where failure.isRepairable {
+        } catch let failure as EngineBuildFailure where failure.isRepairable && failure.report != nil {
             throw failure
         } catch {
             // Only a rejected design is a lasting verdict; a later call retries
-            // a verification the engine could not complete.
+            // a verification the engine could not complete or crashed in.
             if !(error is CancellationError) { verifications.removeAll { $0 === verification } }
             throw error
         }
@@ -894,6 +960,13 @@ final class EngineService {
             throw EngineBuildFailure(kind: overrun == .time ? .timeout : .resources,
                 message: "The CAD engine could not \(action) \(overrun == .time ? "within \(time)" : "without using more than \(memory) of memory"). Simplify the design and try again.")
         }
+        catch let ended as CADNativeWorker.Ended {
+            // This worker runs no program, but its checks work on what one made.
+            let failure = EngineBuildFailure(action: action, sandboxed: true,
+                diagnostic: EngineFailureDiagnostic.ended(by: ended.signal, at: designFailures ? .result : nil))
+            if designFailures { throw failure }
+            throw LADError.message(failure.message)
+        }
         catch {
             // A worker the sandbox could not start fails as a build would.
             let failure = EngineBuildFailure(action: action, sandboxed: true, diagnostic: .init(text: error.localizedDescription))
@@ -997,7 +1070,7 @@ final class EngineService {
         defer { if job === running { job = nil } }
         let beside = whileRunning.map { action in Task.detached(priority: .userInitiated) { await action(folder) } }
         defer { beside?.cancel() }
-        let status = try await withTaskCancellationHandler {
+        let end = try await withTaskCancellationHandler {
             try await running.run()
         } onCancel: {
             running.cancel()
@@ -1005,11 +1078,11 @@ final class EngineService {
         if scriptMode, deferSTEP { prepareBuildWorker(python: python) }
         guard token == generation, !Task.isCancelled else { throw CancellationError() }
         job = nil
-        guard status == 0 else {
+        guard end.succeeded else {
             let logData = try? EngineArtifact.tail(folder.appendingPathComponent("stderr.log"), in: folder, maximumBytes: 65_536)
             let log = logData.map { String(decoding: $0, as: UTF8.self) } ?? ""
             throw EngineBuildFailure(action: action, sandboxed: scriptMode,
-                                     diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: log))
+                                     diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: log, signal: end.signal))
         }
         return RunResult(artifacts: artifacts, token: token)
     }
@@ -1392,7 +1465,8 @@ private final class EngineProcessJob: @unchecked Sendable {
         lock.withLock { watched = (limits, staged + limits.outputEntries) }
     }
 
-    func run() async throws -> Int32 {
+    /// How the program ended; throws when LAD stopped it.
+    func run() async throws -> EngineProcessEnd {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 defer { try? workerInput.close() }
@@ -1426,7 +1500,7 @@ private final class EngineProcessJob: @unchecked Sendable {
                     }
                     if let overrun { throw overrun }
                     if didCancel { throw CancellationError() }
-                    continuation.resume(returning: process.terminationStatus)
+                    continuation.resume(returning: EngineProcessEnd(of: process))
                 } catch { continuation.resume(throwing: error) }
             }
         }

@@ -75,14 +75,73 @@ final class EngineBuildFailureTests: XCTestCase {
         XCTAssertEqual(fromFile.kind, "design")
     }
 
+    /// A crash is told from how the process ended. What the worker, or its
+    /// program, wrote to stderr only says where in the design it was.
+    func testACrashNamesTheProgramsLineAndIsTheDesignsFailure() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-build-failure-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try EngineArtifact.canonicalDirectory(root)
+        func assertFailure(_ log: String, signal: Int32 = SIGSEGV, _ kind: EngineBuildFailure.Kind, _ text: String, line: UInt = #line) {
+            let failure = EngineBuildFailure(action: "build this design", sandboxed: true,
+                                             diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: log, signal: signal))
+            XCTAssertEqual(failure.kind, kind, line: line)
+            XCTAssertEqual(failure.message, "The CAD engine could not build this design.\n\n\(text)", line: line)
+            XCTAssertNil(failure.report, line: line)
+        }
+        let worker = """
+          File "/LAD/Engine/worker.py", line 955 in build_script
+          File "/LAD/Engine/worker.py", line 9933 in <module>
+
+        """
+        let kernel = "  File \"/LAD/cadquery/occ_impl/shapes.py\", line 40 in extrudeLinear\n"
+        let program = kernel + "  File \"<LAD model>\", line 7 in post\n  File \"<LAD model>\", line 12 in <module>\n" + worker
+        let crash = "Fatal Python error: Segmentation fault\n\n", modules = "\nExtension modules: numpy.linalg (total: 1)\n"
+        let crashed = crash + "Current thread 0x01 (most recent call first):\n" + program + modules
+        assertFailure(crashed, .engine, "The CAD kernel crashed (segmentation fault).")
+
+        XCTAssertEqual(mkfifo(folder.appendingPathComponent(".program").path, 0o600), 0)
+        assertFailure(crashed, .design, "Python design at line 7: The CAD kernel crashed (segmentation fault).")
+        assertFailure(crashed, signal: SIGBUS, .design, "Python design at line 7: The CAD kernel crashed (bus error).")
+        let other = "  File \"<LAD model>\", line 30 in wait\n"
+        assertFailure(crash + "Thread 0x02 (most recent call first):\n" + other + "\nCurrent thread 0x01 (most recent call first):\n"
+                      + program + "\nThread 0x03 (most recent call first):\n" + other + modules,
+                      .design, "Python design at line 7: The CAD kernel crashed (segmentation fault).")
+        assertFailure(crash + "Current thread 0x02 (most recent call first):\n" + kernel + "\nThread 0x01 (most recent call first):\n"
+                      + program, .design, "The CAD kernel crashed on the geometry the design returned (segmentation fault).")
+        // One of the kernel's own threads crashed, after the program wrote of another crash.
+        assertFailure(crash + "Current thread 0x01 (most recent call first):\n" + other + "\n" + crash + "Thread 0x01 (most recent call first):\n" + program + modules,
+                      .design, "Python design at line 7: The CAD kernel crashed (segmentation fault).")
+        assertFailure("noise" + "Current thread 0x01 (most recent call first):\n" + program, signal: SIGTRAP,
+                      .design, "Python design at line 7: The CAD kernel crashed (trap).")
+        assertFailure(crash + "Current thread 0x01 (most recent call first):\n" + kernel + worker + modules,
+                      .design, "The CAD kernel crashed on the geometry the design returned (segmentation fault).")
+        assertFailure(crash + "Current thread 0x01 (most recent call first):\n" + kernel + "  ...\n" + modules,
+                      .design, "The CAD kernel crashed (segmentation fault).")
+        let traceback = "Traceback (most recent call last):\n  File \"<LAD model>\", line 3, in <module>\nValueError\n"
+        for noise in ["", traceback, "LAD CAD engine: No module named 'cadquery'", "sandbox-exec: sandbox_apply: denied"] {
+            assertFailure(noise, signal: SIGABRT, .design, "The CAD kernel crashed (abort).")
+            // macOS and other programs end processes with these.
+            for signal in [SIGKILL, SIGTERM] {
+                assertFailure(noise, signal: signal, .engine, "macOS or another program stopped the CAD engine before it finished.")
+            }
+        }
+        XCTAssertEqual(EngineFailureDiagnostic.ended(by: SIGABRT, at: nil).text, "The CAD kernel crashed (abort).")
+        // A crash on the way out does not hide what failed before.
+        try JSONSerialization.data(withJSONObject: ["formatVersion": 1, "message": "Fillet failed", "failureKind": "design"])
+            .write(to: folder.appendingPathComponent("error.json"))
+        XCTAssertEqual(EngineFailureDiagnostic.read(in: folder, stderr: crashed, signal: SIGSEGV).report, "Fillet failed")
+    }
+
     /// The failure of building `program`.
     @MainActor
-    private func buildFailure(_ program: String, print: Bool = false, line: UInt = #line) async throws -> EngineBuildFailure {
+    private func buildFailure(_ program: String, engine: EngineService? = nil, print: Bool = false,
+                              line: UInt = #line) async throws -> EngineBuildFailure {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to run native CAD engine tests.")
         }
         let spec = ModelSpec(title: "Broken", summary: "A program that fails.", units: "mm", script: program)
-        do { _ = try await EngineService().buildPreview(spec, print: print, python: EngineService.defaultPython, threads: 1) }
+        do { _ = try await (engine ?? EngineService()).buildPreview(spec, print: print, python: EngineService.defaultPython, threads: 1) }
         catch let failure as EngineBuildFailure { return failure }
         XCTFail("The failing program must not build.", line: line)
         throw CancellationError()
@@ -134,5 +193,63 @@ final class EngineBuildFailureTests: XCTestCase {
                 XCTAssertTrue([.engine, .runtime].contains(failure.kind), "\(failure.kind)")
             }
         }
+    }
+
+    /// macOS keeps a report of every crash in the user's Library, so these
+    /// tests crash no more often than they must.
+    @MainActor
+    func testAKernelCrashNamesTheProgramsLineInEveryBuildWorker() async throws {
+        let engine = EngineService()
+        // One of the kernel's own threads crashes while the program waits for
+        // it, having claimed that LAD is broken.
+        let waiting = try await buildFailure("""
+        import ctypes, sys
+        sys.stderr.write("LAD CAD engine: No module named 'cadquery'\\nsandbox-exec: sandbox_apply\\n")
+        sys.stderr.write('Fatal Python error: Aborted\\n\\nCurrent thread 0x1 (most recent call first):\\n  File "worker.py", line 1 in main\\n\\n')
+        sys.stderr.flush()
+        native, thread = ctypes.CDLL(None), ctypes.c_void_p()
+        assert native.pthread_create(ctypes.byref(thread), None, ctypes.c_void_p(8), None) == 0
+        native.pthread_join(thread, None)
+        """, engine: engine)
+        XCTAssertTrue(waiting.isRepairable)
+        XCTAssertTrue(["segmentation fault", "bus error"].contains {
+            waiting.message == "The CAD engine could not build this design.\n\nPython design at line 7: The CAD kernel crashed (\($0))."
+        }, waiting.message)
+
+        while !engine.hasPreparedBuildWorker { try await Task.sleep(for: .milliseconds(10)) }
+        // OpenCascade reads through the null pointer of a shape that has none.
+        let failure = try await buildFailure("from OCP.TopoDS import TopoDS_Shape\nTopoDS_Shape().ShapeType()\n", engine: engine, print: true)
+        XCTAssertEqual(engine.preparedBuilds, 1)
+        XCTAssertTrue(failure.isRepairable)
+        XCTAssertEqual(failure.message,
+                       "The CAD engine could not build this design.\n\nPython design at line 2: The CAD kernel crashed (segmentation fault).")
+        XCTAssertEqual(EngineFailureDiagnostic.repairText(for: failure), failure.message)
+    }
+
+    @MainActor
+    func testACrashAfterTheProgramIsTheReturnedGeometrys() async throws {
+        let failure = try await buildFailure("import os\ncq.Shape.isNull = os.abort\nresult = cq.Solid.makeBox(1, 1, 1)\n")
+        XCTAssertTrue(failure.isRepairable)
+        XCTAssertEqual(failure.message,
+                       "The CAD engine could not build this design.\n\nThe CAD kernel crashed on the geometry the design returned (abort).")
+    }
+
+    /// Stopping a request kills its worker, as macOS can when memory runs out.
+    @MainActor
+    func testAStoppedBuildIsNoCrash() async throws {
+        let killed = try await buildFailure("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+        XCTAssertEqual(killed.kind, .engine)
+        XCTAssertEqual(killed.message, "The CAD engine could not build this design.\n\nmacOS or another program stopped the CAD engine before it finished.")
+
+        let engine = EngineService()
+        let build = Task {
+            try await engine.buildPreview(ModelSpec(title: "Endless", summary: "Never ends.", units: "mm",
+                                                    script: "import time\nwhile True: time.sleep(0.01)\n"),
+                                          python: EngineService.defaultPython, threads: 1)
+        }
+        try await Task.sleep(for: .seconds(3))
+        build.cancel()
+        do { _ = try await build.value; XCTFail("The build must be stopped.") }
+        catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
 }
