@@ -254,6 +254,60 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         }
     }
 
+    /// Even when the user confirms it: the save panel doesn't say what is there.
+    @MainActor
+    func testAnExportNeverReplacesADesignOrAFolderOfOtherFiles() async throws {
+        try requireRuntime()
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel")) != nil else { throw XCTSkip("Save panels are unavailable.") }
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts), manager = FileManager.default
+        state.newProjectWithSubmittedRequest()
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, partLayout: PartLayout(nodes: parts), parts: parts)
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        state.messages.append(ChatMessage(role: "user", content: "Keep this"))
+        await state.prepareToQuit()
+        let own = try XCTUnwrap(state.projectURL), closed = fixture.directory.appendingPathComponent("Closed.lad", isDirectory: true)
+        try manager.copyItem(at: own, to: closed)
+        let folder = fixture.directory.appendingPathComponent("Photos.step", isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("mine".utf8).write(to: folder.appendingPathComponent("lid.jpg"))
+        let flat = try XCTUnwrap(state.mesh?.topology?.faces.first { $0.type == "PLANE" }?.id)
+
+        for (target, message) in [(own, "is the name of a design."), (closed, "is the name of a design."), (folder, "contains other files.")] {
+            let paths = try manager.subpathsOfDirectory(atPath: target.path).sorted()
+            for (kind, individual, export) in [("parts", true, { state.exportSTEP() }), ("design", false, { state.exportSTEP() }),
+                                               ("face", false, { state.exportFaceDXF(flat) })] as [(String, Bool, () -> Void)] {
+                let context = "\(kind) onto \(target.lastPathComponent)"
+                let refusal = "“\(target.lastPathComponent)” \(!individual && target == folder ? "is a folder." : message) Choose another name for the export."
+                state.runExportPanel = { panel in
+                    let box = panel.accessoryView?.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }.first { $0.title == "Export individual parts" }
+                    if let box, (box.state == .on) != individual { box.performClick(nil) }
+                    // The panel stays open with the refusal. Whatever it returns is checked again.
+                    XCTAssertEqual(Self.refusal(of: target, in: panel), refusal, context)
+                    XCTAssertNil(Self.refusal(of: target.deletingLastPathComponent().appendingPathComponent("New"), in: panel), context)
+                    return target
+                }
+                export()
+                let deadline = ContinuousClock.now + .seconds(60)
+                while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(state.error, "Export failed. \(refusal)", context)
+                XCTAssertNil(state.notice, context)
+                XCTAssertEqual(try manager.subpathsOfDirectory(atPath: target.path).sorted(), paths, context)
+            }
+        }
+        XCTAssertEqual(try ProjectStore.read(from: own, caching: false).messages.last?.content, "Keep this")
+        XCTAssertEqual(try ProjectStore.read(from: closed, caching: false).messages.last?.content, "Keep this")
+    }
+
+    @MainActor
+    private static func refusal(of url: URL, in panel: NSSavePanel) -> String? {
+        do { try (panel.delegate as? SavePanelPresentation)?.panel(panel, validate: url); return nil }
+        catch { return (error as NSError).userInfo[NSLocalizedDescriptionKey] as? String }
+    }
+
     @MainActor
     func testAStoppedExportSaysNothing() async throws {
         try requireRuntime()

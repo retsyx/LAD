@@ -126,6 +126,61 @@ final class STEPIndividualExportTests: XCTestCase {
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), ["MagSafe Charger Stand"])
     }
 
+    /// The save panel asks about replacing "a file or folder", and a design is a folder too.
+    func testAnApprovedReplacementNeverTakesADesignOrOtherFiles() throws {
+        let root = try temporaryDirectory(), manager = FileManager.default
+        defer { try? manager.removeItem(at: root); ProjectPackage.clearSessionCache() }
+        let parts = [STEPIndividualExport.Part(name: "Base", solidIndices: [0])], bytes = [Data("new base".utf8)]
+        func contents(_ folder: URL) throws -> [String: Data] {
+            try manager.subpathsOfDirectory(atPath: folder.path).reduce(into: [:]) { result, path in
+                let url = folder.appendingPathComponent(path)
+                result[path] = try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true ? Data(contentsOf: url) : Data()
+            }
+        }
+        func assertKept(_ folder: URL, _ message: String, line: UInt = #line) throws {
+            let before = try contents(folder)
+            XCTAssertThrowsError(try STEPIndividualExport.write(bytes, parts: parts, to: folder, replaceExisting: true), line: line) {
+                XCTAssertEqual($0.localizedDescription, "“\(folder.lastPathComponent)” \(message) Choose another name for the export.", line: line)
+            }
+            XCTAssertEqual(try contents(folder), before, folder.lastPathComponent, line: line)
+        }
+        var project = LADProject(messages: [], revisions: [ProjectRevision(model: .bracket)], projectID: UUID())
+        project.selectedRevisionID = project.revisions[0].id
+        for name in ["Case.lad", "Caps.LAD"] {
+            let design = root.appendingPathComponent(name, isDirectory: true)
+            _ = try ProjectStore.write(project, to: design)
+            try assertKept(design, "is the name of a design.")
+            XCTAssertEqual(try ProjectStore.read(from: design, caching: false).revisions.count, 1)
+        }
+        let renamed = root.appendingPathComponent("Without its extension", isDirectory: true)
+        try manager.moveItem(at: root.appendingPathComponent("Caps.LAD"), to: renamed)
+        try assertKept(renamed, "contains other files.")
+
+        for path in ["notes.txt", "Photos/lid.jpg", ".hidden", "Old/.git/config", "part.stl"] {
+            let folder = root.appendingPathComponent("Folder of \(path.replacingOccurrences(of: "/", with: "-"))", isDirectory: true)
+            let file = folder.appendingPathComponent(path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("mine".utf8).write(to: file)
+            try Data("old base".utf8).write(to: folder.appendingPathComponent("Base.step"))
+            try assertKept(folder, "contains other files.")
+        }
+
+        // An earlier export is replaced, also after Finder showed it. So is an empty folder.
+        let earlier = root.appendingPathComponent("Earlier", isDirectory: true), empty = root.appendingPathComponent("Empty", isDirectory: true)
+        try STEPIndividualExport.write([Data("old".utf8)], parts: [.init(name: "Obsolete", solidIndices: [0])], to: earlier)
+        try Data().write(to: earlier.appendingPathComponent(".DS_Store"))
+        try manager.createDirectory(at: empty, withIntermediateDirectories: false)
+        for folder in [earlier, empty] {
+            try STEPIndividualExport.write(bytes, parts: parts, to: folder, replaceExisting: true)
+            XCTAssertEqual(try contents(folder), ["Base.step": bytes[0]])
+        }
+
+        // A new folder with that name would look like a design that can't be opened.
+        let new = root.appendingPathComponent("New.lad")
+        XCTAssertThrowsError(try STEPIndividualExport.write(bytes, parts: parts, to: new))
+        XCTAssertFalse(manager.fileExists(atPath: new.path))
+    }
+
     func testExportsAndReplacesOnADriveWithoutExclusiveRename() throws {
         let root = try TestVolume.mount(TestVolume.exFAT, in: self), manager = FileManager.default
         func contents(_ folder: URL) throws -> Set<String> {

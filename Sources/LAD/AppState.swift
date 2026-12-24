@@ -4188,8 +4188,10 @@ final class AppState {
 
     /// Asks where to export the design the user chose to, which must still be
     /// the same afterwards.
-    private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedDesign, now design: () -> ExportedDesign) -> URL? {
-        guard let url = runExportPanel(panel), projectSessionID == chosen.sessionID else { return nil }
+    private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedDesign, now design: () -> ExportedDesign,
+                                   asFolder: @escaping () -> Bool = { false }) -> URL? {
+        let presentation = SavePanelPresentation(panel: panel) { try ExportTarget.check($0, asFolder: asFolder()) }
+        guard let url = withExtendedLifetime(presentation, { runExportPanel(panel) }), projectSessionID == chosen.sessionID else { return nil }
         if design() != chosen { error = Self.changedDuringExport(url) }
         else if !canExport {
             error = "“\(url.lastPathComponent)” was not exported because LAD started working on the design. Export it again when the work is done."
@@ -4220,7 +4222,7 @@ final class AppState {
         panel.nameFieldStringValue = "\(SuggestedFilename.stem(projectDisplayName)).step"
         let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
-        guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
+        guard let url = exportDestination(panel, of: design, now: designForSTEP, asFolder: { options.exportIndividualParts }) else { return }
         exportSTEP(to: url, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4246,7 +4248,7 @@ final class AppState {
         panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(name).step"
         let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
-        guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
+        guard let url = exportDestination(panel, of: design, now: designForSTEP, asFolder: { options.exportIndividualParts }) else { return }
         exportSTEP(to: url, solidIndices: solids, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4264,7 +4266,7 @@ final class AppState {
         let colors = Self.completePartColors(in: nodes, stored: revision.partColors ?? [:])
         let exportColors = PartColorState.solidColors(in: nodes, overrides: colors)
         let runtime = python, cores = threads
-        export("STEP", to: url) { [self] in
+        export("STEP", to: url, asFolder: exportIndividualParts) { [self] in
             let output: (files: [Data], parts: [STEPIndividualExport.Part])
             do {
                 output = try await stepExportOutput(preview, model: revision.model, solidIndices: solidIndices, nodes: nodes,
@@ -4303,7 +4305,10 @@ final class AppState {
     /// Prepares an export, then writes it with what that returns. The export
     /// holds all it writes, so later changes to the design leave it as it is,
     /// and it ends without a word only when the user stops it or closes the design.
-    private func export(_ format: String, to url: URL, preparing: @escaping @MainActor () async throws -> @Sendable () throws -> Void) {
+    private func export(_ format: String, to url: URL, asFolder: Bool = false,
+                        preparing: @escaping @MainActor () async throws -> @Sendable () throws -> Void) {
+        do { try ExportTarget.check(url, asFolder: asFolder) }
+        catch { self.error = "Export failed. \(error.localizedDescription)"; return }
         let token = UUID(), sessionID = projectSessionID
         operationID = token
         isWorking = true; activity = "Exporting \(format)…"; error = nil

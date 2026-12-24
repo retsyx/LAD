@@ -74,6 +74,7 @@ enum STEPIndividualExport {
         } else {
             guard errno == ENOENT else { throw posixError(at: destination) }
         }
+        try ExportTarget.check(destination, asFolder: true)
 
         // Stage in a private same-volume replacement directory rather than
         // beside the destination: file providers such as iCloud Desktop mark a
@@ -95,6 +96,7 @@ enum STEPIndividualExport {
             do { return try ExclusiveRename.move(staging, to: destination) }
             catch let error as NSError where [EEXIST, ENOTEMPTY].contains(Int32(error.code)) {}
             guard replaceExisting else { throw destinationExists(destination) }
+            try ExportTarget.check(destination, asFolder: true)
             if renamex_np(staging.path, destination.path, UInt32(RENAME_SWAP)) == 0 { return }
             if errno == ENOTSUP {
                 // exFAT and FAT drives can't exchange two items. The old one
