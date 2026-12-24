@@ -203,7 +203,7 @@ final class ProjectSaveTargetTests: XCTestCase {
         bracket.runSaveAsPanel = { panel in refusal = Self.refusal(panel, file); return file }
         let saves = bracket.startedSaves
         bracket.saveProject(as: true)
-        try await fixture.waitUntil("the design is saved") { bracket.startedSaves >= saves + 2 && !bracket.hasUnsavedChanges || bracket.error != nil }
+        try await fixture.waitUntil("the design is saved") { bracket.startedSaves > saves && !bracket.hasUnsavedChanges || bracket.error != nil }
         XCTAssertNil(refusal)
         XCTAssertNil(bracket.error)
         XCTAssertNil(bracket.saveConflict)

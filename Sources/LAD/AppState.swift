@@ -1081,28 +1081,25 @@ final class AppState {
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
         let snapshot = projectSnapshot(savedTo: url)
-        do {
-            let origin = try await autosaveStore.writeCopy(snapshot, to: url)
-            if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
-            if projectSessionID == sessionID, autosaveSequence == sequence {
-                savedProject = Self.withoutPreviews(snapshot); fileNameIsNew = false; givenProjectName = nil
-                projectName = snapshot.projectName
-                projectFileOrigin = origin
-                autosavedProjectURL = url
-                if projectURL != url { projectURL = url }
-                pendingProjectRename = false
-                hasUnsavedChanges = false
-                saveStatus = nil
-                // The next launch opens this file. Open Recent keeps the former one too.
-                if !snapshot.revisions.isEmpty { lastNotedRecentURL = ProjectFileOrigin.canonicalURL(url) }
-                rememberAutosavedProject(url)
-            }
-        } catch {
-            if projectSessionID == sessionID, autosaveSequence == sequence {
-                saveStatus = "Not saved: \(error.localizedDescription)"
-            }
-            throw error
-        }
+        // A failure says nothing new of the design's own file, which the
+        // status tells of. The caller reports it.
+        let origin = try await autosaveStore.writeCopy(snapshot, to: url)
+        if !snapshot.revisions.isEmpty { onRecentProjectChanged?(url, nil) }
+        guard projectSessionID == sessionID, autosaveSequence == sequence else { return }
+        savedProject = Self.withoutPreviews(snapshot); fileNameIsNew = false; givenProjectName = nil
+        projectName = snapshot.projectName
+        projectFileOrigin = origin
+        autosavedProjectURL = url
+        if projectURL != url { projectURL = url }
+        pendingProjectRename = false
+        // What became of the former file no longer matters.
+        stopCheckingProjectFile()
+        clearSaveConflict()
+        hasUnsavedChanges = false
+        saveStatus = nil
+        // The next launch opens this file. Open Recent keeps the former one too.
+        if !snapshot.revisions.isEmpty { lastNotedRecentURL = ProjectFileOrigin.canonicalURL(url) }
+        rememberAutosavedProject(url)
     }
 
     func stopGeneration() {
@@ -1131,9 +1128,7 @@ final class AppState {
         opening = nil
         projectReady = false
         projectSavingEnabled = false
-        saveConflict = nil
-        presentedSaveConflict = nil
-        saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        clearSaveConflict()
         conflictVersionPromptTask?.cancel(); conflictVersionPromptTask = nil
         stopCheckingProjectFile()
         savedSequence = autosaveSequence
@@ -4101,21 +4096,22 @@ final class AppState {
         guard let target = chooseSaveTarget(in: panel, running: runSaveAsPanel) else { return }
         do { try checkSaveTarget(target) } catch { self.error = error.localizedDescription; return }
         let snapshot = projectSnapshot(savedTo: target), sessionID = projectSessionID
-        startedSaves += 1
-        saveStatus = "Saving…"
+        // The save status tells of the design's own file, which a copy leaves alone.
         Task {
             do {
-                try await autosaveStore.writeCopy(snapshot, to: target)
+                let origin = try await autosaveStore.writeCopy(snapshot, to: target)
                 let copy = AgentConversationKey(path: ProjectFileOrigin.canonicalURL(target).path, projectID: snapshot.projectID ?? projectID)
                 if copy != permissionDesign.file { permissions.forget(copy) }
                 if !snapshot.revisions.isEmpty { onRecentProjectChanged?(target, nil) }
-                guard projectSessionID == sessionID else { return }
+                guard projectSessionID == sessionID, isOwnFile(target) else { return }
+                // The user replaced the design's own file, whatever it held.
+                savedProject = Self.withoutPreviews(snapshot)
+                projectFileOrigin = origin
+                clearSaveConflict()
                 autosave()
             } catch {
-                if projectSessionID == sessionID {
-                    self.error = error.localizedDescription
-                    saveStatus = "Not saved: \(error.localizedDescription)"
-                }
+                guard projectSessionID == sessionID else { return }
+                self.error = "Could not save “\(target.deletingPathExtension().lastPathComponent)”. \(error.localizedDescription)"
             }
         }
     }
@@ -4461,9 +4457,7 @@ final class AppState {
         projectReady = false
         // Existing files retain normal autosaving, including empty archives.
         projectSavingEnabled = true
-        saveConflict = nil
-        presentedSaveConflict = nil
-        saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
+        clearSaveConflict()
         conflictVersionPromptTask?.cancel(); conflictVersionPromptTask = nil
         stopCheckingProjectFile()
         holdsDerivedSaves = false; needsStoredRevision = false
@@ -4642,6 +4636,13 @@ final class AppState {
     func retrySave(automatically: Bool = false) {
         guard retriesSave, !isClosed, !isQuitting, !isFlushingProject else { return }
         autosave(retrying: automatically)
+    }
+
+    /// The design's file holds one version, so nothing is left to choose.
+    private func clearSaveConflict() {
+        saveConflict = nil
+        presentedSaveConflict = nil
+        saveConflictPromptTask?.cancel(); saveConflictPromptTask = nil
     }
 
     /// Shared document views coalesce onto one native conflict sheet.
@@ -5498,11 +5499,14 @@ final class AppState {
     private func projectSnapshot(savedTo url: URL) -> LADProject {
         var project = projectSnapshot()
         let name = ProjectAutosaveStore.projectName(ofFileAt: url)
-        let replacesOwnFile = autosavedProjectURL.map(ProjectFileOrigin.canonicalURL) == ProjectFileOrigin.canonicalURL(url)
         // Accepting the header's name keeps a number LAD gave the file from naming the design.
         let isOwnNumber = name == projectDisplayName && projectURL.map { ProjectAutosaveStore.isNamed($0, after: filenameStem) } == true
-        if name != filenameStem, !isOwnNumber, !replacesOwnFile { project.projectName = name }
+        if name != filenameStem, !isOwnNumber, !isOwnFile(url) { project.projectName = name }
         return project
+    }
+
+    private func isOwnFile(_ url: URL) -> Bool {
+        autosavedProjectURL.map(ProjectFileOrigin.canonicalURL) == ProjectFileOrigin.canonicalURL(url)
     }
 
     /// This descriptor is cheap to compare during an unrelated autosave. Its

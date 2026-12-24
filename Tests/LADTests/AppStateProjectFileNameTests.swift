@@ -256,10 +256,12 @@ final class AppStateProjectFileNameTests: XCTestCase {
                 target = designs.deletingLastPathComponent().appendingPathComponent(place.hasSuffix("/") ? place + panel.nameFieldStringValue : "\(place).lad")
                 return target
             }
-            let saves = state.startedSaves
+            var listed: URL?
+            state.onRecentProjectChanged = { url, _ in listed = url }
             state.saveProject(as: true)
-            // Writing the copy ends with a save of the design itself.
-            try await waitUntil("the copy is saved") { state.startedSaves >= saves + 2 && !state.hasUnsavedChanges || state.error != nil }
+            // Open Recent lists the copy once it is written.
+            try await waitUntil("the copy is saved") { listed == target || state.error != nil }
+            state.onRecentProjectChanged = nil
             XCTAssertNil(state.error)
             return try XCTUnwrap(target)
         }

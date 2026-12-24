@@ -153,6 +153,44 @@ final class WorkspaceHeaderTests: XCTestCase {
     }
 
     @MainActor
+    func testTheHeaderSaysNothingOfACopy() async throws {
+        TestScreen.hold()
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel"))?.takeUnretainedValue() is NSSavePanel else {
+            throw XCTSkip("macOS made no save panel.")
+        }
+        let fixture = try Fixture(name: "Header copy check")
+        defer { fixture.close() }
+        let state = fixture.state
+        state.saveRetryDelays = .seconds(3_600)...(.seconds(3_600))
+        guard await fixture.becomes({ !state.hasUnsavedChanges && !state.isWorking }) else { return XCTFail("The design was not saved.") }
+        let missing = fixture.directory.appendingPathComponent("Missing/Copy.lad"), copy = fixture.directory.appendingPathComponent("Copy.lad")
+        state.runSaveAsPanel = { _ in missing }
+        state.saveProject(as: true)
+        guard await fixture.becomes({ state.error != nil }) else { return XCTFail("The copy did not fail.") }
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try fixture.statusPixels().accent, 0, "The design itself is saved")
+
+        // LAD's own attempt finds the conflict, so no dialog opens.
+        try fixture.setWritable(false)
+        state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+        state.showGrid = false
+        guard await fixture.becomes({ state.retriesSave }) else { return XCTFail("The save did not fail.") }
+        try fixture.setWritable(true)
+        let url = try XCTUnwrap(state.projectURL)
+        var project = try ProjectStore.read(from: url, caching: false)
+        project.messages.append(ChatMessage(role: "user", content: "Asked elsewhere"))
+        try ProjectStore.write(project, to: url)
+        state.retrySave(automatically: true)
+        guard await fixture.becomes({ state.saveConflict != nil }) else { return XCTFail("The conflict was not found.") }
+        guard await fixture.becomes({ try fixture.statusPixels().underline > 100 }) else { return XCTFail("The conflict does not show.") }
+        state.runSaveAsPanel = { _ in copy }
+        state.saveProject(as: true)
+        guard await fixture.becomes({ FileManager.default.fileExists(atPath: copy.path) }) else { return XCTFail("The copy was not written.") }
+        try? await Task.sleep(for: .milliseconds(300))
+        for scale in [1.0, 2] { XCTAssertGreaterThan(try fixture.statusPixels(scale: scale).underline, 100, "The conflict still waits at \(scale)x") }
+    }
+
+    @MainActor
     private final class Fixture {
         let directory: URL
         let state: AppState

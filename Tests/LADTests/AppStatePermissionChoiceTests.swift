@@ -52,9 +52,11 @@ final class AppStatePermissionChoiceTests: XCTestCase {
         let savedAs = fixture.elsewhere.appendingPathComponent("Saved as.lad")
         state.runSaveAsPanel = { _ in savedAs }
         func saveAs() async throws {
-            let saves = state.startedSaves
+            var listed: URL?
+            state.onRecentProjectChanged = { url, _ in listed = url }
             state.saveProject(as: true)
-            try await fixture.waitUntil("the copy is saved") { state.startedSaves >= saves + 2 && !state.hasUnsavedChanges || state.error != nil }
+            // Open Recent lists the copy once it is written.
+            try await fixture.waitUntil("the copy is saved") { listed == savedAs || state.error != nil }
             XCTAssertNil(state.error)
         }
         try await saveAs()
