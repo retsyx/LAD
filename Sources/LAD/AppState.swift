@@ -121,9 +121,9 @@ final class AppState {
     @ObservationIgnored var runSaveAsPanel: @MainActor (NSSavePanel) -> URL? = {
         SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
     }
-    /// Runs a part export's dialog and returns where to save, or nil when
+    /// Runs an export's dialog and returns where to save, or nil when
     /// cancelled. Tests answer it instead.
-    @ObservationIgnored var runPartsExportPanel: @MainActor (NSSavePanel) -> URL? = {
+    @ObservationIgnored var runExportPanel: @MainActor (NSSavePanel) -> URL? = {
         SavePanelPresentation.runModal($0) == .OK ? $0.url : nil
     }
     /// Opens a library document's staged copy with the app LAD checked. Tests
@@ -4175,16 +4175,52 @@ final class AppState {
         else { rememberAutosavedProject(source) }
     }
 
+    /// What an export would write. The dialog keeps LAD running, so an agent's
+    /// commit, a file from another Mac or a queued request can change it.
+    private struct ExportedDesign: Equatable {
+        let sessionID: UUID
+        let revisionID: UUID?
+        let geometry: String?
+        let transforms: [Int: [Double]]
+        var parts: [PartNode] = []
+        var colors: [Int: PartColor] = [:]
+    }
+
+    /// Asks where to export the design the user chose to, which must still be
+    /// the same afterwards.
+    private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedDesign, now design: () -> ExportedDesign) -> URL? {
+        guard let url = runExportPanel(panel), projectSessionID == chosen.sessionID else { return nil }
+        if design() != chosen { error = Self.changedDuringExport(url) }
+        else if !canExport {
+            error = "“\(url.lastPathComponent)” was not exported because LAD started working on the design. Export it again when the work is done."
+        } else { return url }
+        return nil
+    }
+
+    private static func changedDuringExport(_ url: URL) -> String {
+        "“\(url.lastPathComponent)” was not exported because the design changed in the meantime. Export it again to save the design as it is now."
+    }
+
+    private func designForSTEP() -> ExportedDesign {
+        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: mesh?.stepPath,
+                       transforms: assemblyPose?.solidTransforms ?? [:], parts: partTree, colors: solidColors)
+    }
+
+    private func designForDXF() -> ExportedDesign {
+        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: displayedMesh?.stepPath,
+                       transforms: displayedSolidTransforms)
+    }
+
     func exportSTEP() {
         guard canExport else { return }
-        let panel = NSSavePanel()
+        let design = designForSTEP(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSTEP")
         panel.title = "Export design"
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = "\(safeName(title)).step"
         let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
         panel.accessoryView = options
-        guard SavePanelPresentation.runModal(panel) == .OK, let url = panel.url else { return }
+        guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
         exportSTEP(to: url, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4202,17 +4238,15 @@ final class AppState {
         let solidCount = currentSolidCount
         let solids = solids.intersection(Set(0..<solidCount))
         guard canExport, !solids.isEmpty else { return }
-        let revisionID = selectedRevisionID, sessionID = projectSessionID
         let parts = STEPIndividualExport.parts(in: partTree, selected: solids, solidCount: solidCount)
-        let panel = NSSavePanel()
+        let design = designForSTEP(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSelectedPartsSTEP")
         panel.title = panelTitle
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(name).step"
         let options = STEPExportOptionsView(panel: panel, projectName: STEPIndividualExport.folderName(for: title), defaults: defaults)
         panel.accessoryView = options
-        guard let url = runPartsExportPanel(panel),
-              revisionID == selectedRevisionID, sessionID == projectSessionID else { return }
+        guard let url = exportDestination(panel, of: design, now: designForSTEP) else { return }
         exportSTEP(to: url, solidIndices: solids, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4229,61 +4263,72 @@ final class AppState {
         let nodes = revision.partLayout?.nodes ?? revision.parts ?? Self.defaultParts(for: preview)
         let colors = Self.completePartColors(in: nodes, stored: revision.partColors ?? [:])
         let exportColors = PartColorState.solidColors(in: nodes, overrides: colors)
+        let runtime = python, cores = threads
+        export("STEP", to: url) { [self] in
+            let output: (files: [Data], parts: [STEPIndividualExport.Part])
+            do {
+                output = try await stepExportOutput(preview, model: revision.model, solidIndices: solidIndices, nodes: nodes,
+                                                    colors: exportColors, for3DPrinting: for3DPrinting,
+                                                    individualParts: exportIndividualParts, python: runtime, threads: cores)
+            } catch EngineExportError.nativeArtifactUnavailable {
+                // Replay can enumerate solids differently. Bind the
+                // captured colors and subset to fresh stable ownership.
+                var rebuilt = try await engine.buildPreview(revision.model, python: runtime, threads: cores, validatedHash: revision.validatedHash)
+                if let motion = rebuilt.assemblyMotion {
+                    rebuilt.assemblyPose = try motion.solve(parts: rebuilt.parts ?? [], positions: preview.assemblyPose?.positions ?? [:])
+                }
+                try Task.checkCancellation()
+                let restored = try Self.restoredPartState(for: revision, preview: rebuilt, selected: solidIndices ?? [])
+                let rebuiltNodes = restored.layout?.nodes ?? restored.parts
+                let rebuiltColors = PartColorState.solidColors(in: rebuiltNodes, overrides: colors)
+                if selectedRevisionID == revisionID, let index = revisions.firstIndex(where: { $0.id == revisionID && $0.model == revision.model }) {
+                    try cacheReplayedPreview(rebuilt, at: index)
+                }
+                output = try await stepExportOutput(rebuilt, model: revision.model,
+                                                    solidIndices: solidIndices == nil ? nil : restored.selected,
+                                                    nodes: rebuiltNodes, colors: rebuiltColors,
+                                                    for3DPrinting: for3DPrinting,
+                                                    individualParts: exportIndividualParts, python: runtime, threads: cores)
+            }
+            return {
+                if exportIndividualParts {
+                    try STEPIndividualExport.write(output.files, parts: output.parts, to: url, replaceExisting: replaceExisting)
+                } else {
+                    try output.files[0].write(to: url, options: .atomic)
+                }
+            }
+        }
+    }
+
+    /// Prepares an export, then writes it with what that returns. The export
+    /// holds all it writes, so later changes to the design leave it as it is,
+    /// and it ends without a word only when the user stops it or closes the design.
+    private func export(_ format: String, to url: URL, preparing: @escaping @MainActor () async throws -> @Sendable () throws -> Void) {
         let token = UUID(), sessionID = projectSessionID
         operationID = token
-        let runtime = python, cores = threads
-        isWorking = true; activity = "Exporting STEP…"; error = nil
+        isWorking = true; activity = "Exporting \(format)…"; error = nil
         operation = Task {
+            var failure: String?
             do {
-                let output: (files: [Data], parts: [STEPIndividualExport.Part])
-                do {
-                    output = try await stepExportOutput(preview, model: revision.model, solidIndices: solidIndices, nodes: nodes,
-                                                        colors: exportColors, for3DPrinting: for3DPrinting,
-                                                        individualParts: exportIndividualParts, python: runtime, threads: cores)
-                } catch EngineExportError.nativeArtifactUnavailable {
-                    // Replay can enumerate solids differently. Bind the
-                    // captured colors and subset to fresh stable ownership.
-                    var rebuilt = try await engine.buildPreview(revision.model, python: runtime, threads: cores, validatedHash: revision.validatedHash)
-                    if let motion = rebuilt.assemblyMotion {
-                        rebuilt.assemblyPose = try motion.solve(parts: rebuilt.parts ?? [], positions: preview.assemblyPose?.positions ?? [:])
-                    }
-                    guard operationID == token, projectSessionID == sessionID, selectedRevisionID == revisionID,
-                          !Task.isCancelled, let index = revisions.firstIndex(where: { $0.id == revisionID }) else { return }
-                    let restored = try Self.restoredPartState(for: revision, preview: rebuilt, selected: solidIndices ?? [])
-                    let rebuiltNodes = restored.layout?.nodes ?? restored.parts
-                    let rebuiltColors = PartColorState.solidColors(in: rebuiltNodes, overrides: colors)
-                    try cacheReplayedPreview(rebuilt, at: index)
-                    output = try await stepExportOutput(rebuilt, model: revision.model,
-                                                        solidIndices: solidIndices == nil ? nil : restored.selected,
-                                                        nodes: rebuiltNodes, colors: rebuiltColors,
-                                                        for3DPrinting: for3DPrinting,
-                                                        individualParts: exportIndividualParts, python: runtime, threads: cores)
-                }
-                guard operationID == token, projectSessionID == sessionID, selectedRevisionID == revisionID,
-                      !Task.isCancelled, revisions.contains(where: { $0.id == revisionID }) else { return }
+                let write = try await preparing()
+                try Task.checkCancellation()
                 let writing = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
-                    if exportIndividualParts {
-                        try STEPIndividualExport.write(output.files, parts: output.parts, to: url,
-                                                       replaceExisting: replaceExisting)
-                    } else {
-                        try output.files[0].write(to: url, options: .atomic)
-                    }
+                    try write()
                 }
                 try await withTaskCancellationHandler {
                     try await writing.value
                 } onCancel: { writing.cancel() }
-                guard operationID == token, projectSessionID == sessionID, selectedRevisionID == revisionID,
-                      !Task.isCancelled else { return }
-                notice = "STEP exported · \(url.lastPathComponent)"
-                activity = "Ready"; isWorking = false; operation = nil
             } catch is CancellationError {
-                if operationID == token { isWorking = false; activity = "Ready"; operation = nil }
+                failure = Self.changedDuringExport(url)
             } catch {
-                guard operationID == token, projectSessionID == sessionID else { return }
-                self.error = "Export failed. \(error.localizedDescription)"
-                activity = "Export needs attention"; isWorking = false; operation = nil
+                failure = "Export failed. \(error.localizedDescription)"
             }
+            guard !Task.isCancelled, projectSessionID == sessionID else { return }
+            if let failure { error = failure } else { notice = "\(format) exported · \(url.lastPathComponent)" }
+            // Showing another version replaces the operation.
+            guard operationID == token else { return }
+            activity = failure == nil ? "Ready" : "Export needs attention"; isWorking = false; operation = nil
         }
     }
 
@@ -4318,51 +4363,24 @@ final class AppState {
 
     func exportFaceDXF(_ face: CADFeatureID) {
         guard canExportFaceDXF(face) else { return }
-        let revisionID = selectedRevisionID, sessionID = projectSessionID, previewPath = displayedMesh?.stepPath
-        let panel = NSSavePanel()
+        let design = designForDXF(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportFaceDXF")
         panel.title = "Export face as DXF"
         panel.allowedContentTypes = [UTType(filenameExtension: "dxf") ?? .data]
         panel.nameFieldStringValue = FaceDXFExport.fileName(design: projectDisplayName,
                                                             part: FaceDXFExport.partName(for: face.solidIndex, in: partTree))
         // Face indices belong to the displayed geometry; never apply them to a replacement.
-        guard SavePanelPresentation.runModal(panel) == .OK, let url = panel.url, revisionID == selectedRevisionID,
-              sessionID == projectSessionID, displayedMesh?.stepPath == previewPath else { return }
+        guard let url = exportDestination(panel, of: design, now: designForDXF) else { return }
         exportFaceDXF(face, to: url)
     }
 
     /// Draw the face from the displayed native geometry at its current pose.
     func exportFaceDXF(_ face: CADFeatureID, to url: URL) {
-        guard canExportFaceDXF(face), let preview = displayedMesh, let revisionID = selectedRevisionID else { return }
-        let transforms = displayedSolidTransforms
-        let token = UUID(), sessionID = projectSessionID
-        operationID = token
-        let runtime = python, cores = threads
-        isWorking = true; activity = "Exporting DXF…"; error = nil
-        operation = Task {
-            do {
-                let data = try await engine.exportFaceDXF(preview, face: face, solidTransforms: transforms,
-                                                          python: runtime, threads: cores)
-                guard operationID == token, projectSessionID == sessionID, selectedRevisionID == revisionID,
-                      !Task.isCancelled else { return }
-                let writing = Task.detached(priority: .userInitiated) {
-                    try Task.checkCancellation()
-                    try data.write(to: url, options: .atomic)
-                }
-                try await withTaskCancellationHandler {
-                    try await writing.value
-                } onCancel: { writing.cancel() }
-                guard operationID == token, projectSessionID == sessionID, selectedRevisionID == revisionID,
-                      !Task.isCancelled else { return }
-                notice = "DXF exported · \(url.lastPathComponent)"
-                activity = "Ready"; isWorking = false; operation = nil
-            } catch is CancellationError {
-                if operationID == token { isWorking = false; activity = "Ready"; operation = nil }
-            } catch {
-                guard operationID == token, projectSessionID == sessionID else { return }
-                self.error = "Export failed. \(error.localizedDescription)"
-                activity = "Export needs attention"; isWorking = false; operation = nil
-            }
+        guard canExportFaceDXF(face), let preview = displayedMesh else { return }
+        let transforms = displayedSolidTransforms, runtime = python, cores = threads
+        export("DXF", to: url) { [self] in
+            let data = try await engine.exportFaceDXF(preview, face: face, solidTransforms: transforms, python: runtime, threads: cores)
+            return { try data.write(to: url, options: .atomic) }
         }
     }
 

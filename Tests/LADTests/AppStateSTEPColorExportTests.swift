@@ -137,7 +137,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         XCTAssertEqual(state.selectedPartSolids, Set(first.solidIndices))
 
         let row = fixture.directory.appendingPathComponent("row.step")
-        state.runPartsExportPanel = { _ in row }
+        state.runExportPanel = { _ in row }
         state.exportPartsSTEP(in: second)
         try await finish(state, expecting: row)
         var exported = try await readParts(row)
@@ -146,12 +146,134 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         XCTAssertEqual(state.selectedFeatures, [vertex])
 
         let selection = fixture.directory.appendingPathComponent("selection.step")
-        state.runPartsExportPanel = { _ in selection }
+        state.runExportPanel = { _ in selection }
         state.exportSelectedPartsSTEP()
         try await finish(state, expecting: selection)
         exported = try await readParts(selection)
         XCTAssertEqual(exported.count, 1)
         try assertPart(at: [1, 1.5, 2], volume: 24, bounds: [0, 0, 0, 2, 3, 4], color: red, in: exported)
+    }
+
+    /// Nothing is exported when an agent commits another version while the
+    /// dialog is open. Exported again, the file holds that version.
+    @MainActor
+    func testEveryExportHoldsTheDesignShownWhenItWasChosen() async throws {
+        try requireRuntime()
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel")) != nil else { throw XCTSkip("Save panels are unavailable.") }
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts)
+        let changed = ModelSpec(title: "Changed fixture", summary: "Larger bodies.", units: "mm", script: """
+        result=cq.Assembly(name='Parts', metadata={'lad_id':'parts'})
+        result.add(cq.Solid.makeBox(3,3,4), name='First', metadata={'lad_id':'first'})
+        result.add(cq.Solid.makeBox(5,2,4), name='Second', loc=cq.Location((20,7,9)), metadata={'lad_id':'second'})
+        """)
+        let newer = try await fixture.engine.buildPreview(changed, python: EngineService.defaultPython, threads: 2)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: newer.stepPath).deletingLastPathComponent()) }
+        func commit() throws {
+            let id = UUID()
+            try state.beginExternalAgentAudit(id: id, client: ProjectExternalAgentIdentity(clientID: "agent", name: "Agent"), request: "Enlarge it")
+            let snapshot = state.agentSnapshot()
+            _ = try state.commitExternalAgent(ProjectAgentCandidate(model: changed, preview: newer, colorChanges: []), taskID: id, artifactID: "candidate",
+                                              expectedStateToken: snapshot.stateToken, key: id.uuidString, snapshot: snapshot)
+        }
+        state.newProjectWithSubmittedRequest()
+        let first = ProjectRevision(model: fixture.model, preview: fixture.preview, partLayout: PartLayout(nodes: parts), parts: parts)
+        state.revisions = [first]
+        state.selectedRevisionID = first.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let exports: [(String, [Double], [Double], () throws -> Void)] = [
+            ("design", [24, 30], [36, 40], { state.exportSTEP() }),
+            ("selection", [30], [40], { state.selectPartNodes(["second"]); state.exportSelectedPartsSTEP() }),
+            ("row", [24], [36], { state.exportPartsSTEP(in: try XCTUnwrap(state.partTree.flatMap(\.flattened).first { $0.id == "first" })) }),
+        ]
+        for (name, shown, committed, export) in exports {
+            state.selectRevision(first.id)
+            let url = fixture.directory.appendingPathComponent("\(name).step"), previous = Data("previous export".utf8)
+            state.runExportPanel = { _ in url }
+            try export()
+            try await finish(state, expecting: url)
+            try await assertVolumes(shown, in: url)
+
+            try previous.write(to: url)
+            state.runExportPanel = { _ in
+                do { try commit() } catch { XCTFail("\(name): \(error)") }
+                return url
+            }
+            try export()
+            XCTAssertFalse(state.isWorking, name)
+            XCTAssertEqual(state.error, "“\(name).step” was not exported because the design changed in the meantime. Export it again to save the design as it is now.")
+            XCTAssertEqual(try Data(contentsOf: url), previous, name)
+
+            state.runExportPanel = { _ in url }
+            try export()
+            try await finish(state, expecting: url)
+            try await assertVolumes(committed, in: url)
+            XCTAssertEqual(state.notice, "STEP exported · \(name).step")
+        }
+    }
+
+    /// Closing or a save can bring in another version of the design while an
+    /// export is under way.
+    @MainActor
+    func testAnExportUnderWayFinishesWhenAnotherVersionShows() async throws {
+        try requireRuntime()
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts)
+        let first = ProjectRevision(model: fixture.model, preview: fixture.preview, partLayout: PartLayout(nodes: parts), parts: parts)
+        let shown = BoxPreview.make([[0, 0, 0, 9, 9, 9]], path: fixture.directory.appendingPathComponent("shown.step").path)
+        let second = ProjectRevision(model: .bracket, preview: shown)
+        var replayed = fixture.preview
+        replayed.stepPath = fixture.directory.appendingPathComponent("unregistered.step").path
+        replayed.brepPath = nil
+        replayed.buildArtifacts = nil
+        for (name, preview) in [("built", fixture.preview), ("replayed", replayed)] {
+            for removed in [false, true] {
+                var exported = first
+                exported.preview = preview
+                state.revisions = [exported, second]
+                state.selectedRevisionID = first.id
+                XCTAssertTrue(state.loadStoredRevision())
+                state.notice = nil
+                let url = fixture.directory.appendingPathComponent("\(name) \(removed).step")
+                state.exportSTEP(to: url)
+                if removed { state.revisions = [second] }
+                state.selectedRevisionID = second.id
+                let deadline = ContinuousClock.now + .seconds(60)
+                while state.notice == nil, state.error == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertNil(state.error, name)
+                XCTAssertEqual(state.notice, "STEP exported · \(url.lastPathComponent)")
+                XCTAssertFalse(state.isWorking, name)
+                XCTAssertEqual(state.activity, "Ready", name)
+                try await assertVolumes([24, 30], in: url)
+                XCTAssertEqual(state.selectedRevisionID, second.id)
+                XCTAssertTrue(state.loadStoredRevision())
+                XCTAssertEqual(state.mesh?.stepPath, shown.stepPath, "The export never shows its own version again.")
+            }
+        }
+    }
+
+    @MainActor
+    func testAStoppedExportSaysNothing() async throws {
+        try requireRuntime()
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, parts = try XCTUnwrap(fixture.preview.parts)
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, partLayout: PartLayout(nodes: parts), parts: parts)
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let url = fixture.directory.appendingPathComponent("stopped.step")
+        state.exportSTEP(to: url)
+        try await Task.sleep(for: .milliseconds(20))
+        state.cancel()
+        XCTAssertFalse(state.isWorking)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(state.error)
+        XCTAssertNil(state.notice)
+        XCTAssertEqual(state.activity, "Ready")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
     @MainActor
@@ -357,7 +479,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
 
     @MainActor
     private func finish(_ state: AppState, expecting url: URL) async throws {
-        let deadline = ContinuousClock.now + .seconds(120)
+        let deadline = ContinuousClock.now + .seconds(60)
         while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(state.isWorking, "The native STEP export must finish.")
         if state.isWorking { state.cancel() }
@@ -365,6 +487,13 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw LADError.message("No STEP was exported: \(state.error ?? state.activity)")
         }
+    }
+
+    @MainActor
+    private func assertVolumes(_ expected: [Double], in url: URL, line: UInt = #line) async throws {
+        let volumes = try await readParts(url).map(\.volume).sorted()
+        XCTAssertEqual(volumes.count, expected.count, line: line)
+        for (volume, expected) in zip(volumes, expected) { XCTAssertEqual(volume, expected, accuracy: 1e-6, line: line) }
     }
 
     private struct ExportedPart: Decodable, Sendable {

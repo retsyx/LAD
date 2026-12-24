@@ -168,6 +168,47 @@ final class AppStatePrintViewTests: XCTestCase {
         XCTAssertEqual(try area(state, floor), .pi * (9 - 1.6 * 1.6), accuracy: 1e-6)
     }
 
+    /// The 3D printing version is built for the shown design alone, so an
+    /// export can lose it to another version that shows.
+    @MainActor
+    func testAnExportForPrintingNeverEndsWithoutAWord() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the 3D printing export test.")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-print-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = ModelSpec(title: "Counterbored kit", summary: "Printing version fixture.", units: "mm", script: Self.program)
+        let preview = try await EngineService().buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
+        let first = ProjectRevision(model: model, preview: preview, partLayout: PartLayout(nodes: preview.parts ?? []), parts: preview.parts)
+        let second = ProjectRevision(model: .bracket, preview: BoxPreview.make([[0, 0, 0, 9, 9, 9]], path: directory.appendingPathComponent("other").path))
+        for delay in [0, 300] {
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")),
+                                 geometryCache: nil, defaults: TestPreferences().defaults)
+            defer { state.cancel() }
+            state.revisions = [first, second]
+            state.selectedRevisionID = first.id
+            XCTAssertTrue(state.loadStoredRevision())
+            let url = directory.appendingPathComponent("printing \(delay).step")
+            state.exportSTEP(to: url, for3DPrinting: true)
+            try await Task.sleep(for: .milliseconds(delay))
+            XCTAssertTrue(state.isWorking)
+            state.selectedRevisionID = second.id
+            XCTAssertTrue(state.loadStoredRevision())
+            let deadline = ContinuousClock.now + .seconds(60)
+            while state.notice == nil, state.error == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(state.isWorking)
+            if FileManager.default.fileExists(atPath: url.path) {
+                XCTAssertEqual(state.notice, "STEP exported · \(url.lastPathComponent)")
+                let bounds = try await readBounds(url)
+                XCTAssertEqual(bounds.count, 2)
+            } else {
+                XCTAssertEqual(state.error, "“\(url.lastPathComponent)” was not exported because the design changed in the meantime. Export it again to save the design as it is now.")
+            }
+        }
+    }
+
     private func plateFace(_ face: CADFace, _ type: String, z: Double? = nil, radius: Double? = nil) -> Bool {
         face.id.solidIndex == 0 && face.type == type &&
             z.map { abs(face.center[2] - $0) < 1e-6 && abs(abs(face.normal?[2] ?? 0) - 1) < 1e-9 } ?? true &&

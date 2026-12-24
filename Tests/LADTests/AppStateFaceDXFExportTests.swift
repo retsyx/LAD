@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import XCTest
 @testable import LAD
 
@@ -86,6 +86,57 @@ final class AppStateFaceDXFExportTests: XCTestCase {
         XCTAssertEqual(points.map(\.y).min() ?? .nan, -1, accuracy: 1e-9)
         XCTAssertEqual(points.map(\.y).max() ?? .nan, 1, accuracy: 1e-9)
         XCTAssertEqual(state.revisions.map(\.id), [revision.id])
+
+        // Another version showing meanwhile leaves the drawing as it was chosen.
+        let other = ProjectRevision(model: .bracket, preview: BoxPreview.make([[0, 0, 0, 9, 9, 9]], path: "/tmp/other"))
+        state.revisions = [revision, other]
+        state.notice = nil
+        let underWay = directory.appendingPathComponent("under way.dxf")
+        state.exportFaceDXF(top, to: underWay)
+        state.selectedRevisionID = other.id
+        try await wait("the drawing is exported") { state.notice != nil || state.error != nil }
+        XCTAssertEqual(state.notice, "DXF exported · under way.dxf")
+        XCTAssertFalse(state.isWorking)
+        XCTAssertEqual(state.activity, "Ready")
+        XCTAssertEqual(entityPoints(in: try String(contentsOf: underWay, encoding: .utf8)).map(\.x).max() ?? .nan, 2.5, accuracy: 1e-9)
+
+        // An agent's version, committed while the dialog is open, is exported only when chosen.
+        guard NSSavePanel.perform(NSSelectorFromString("savePanel")) != nil else { throw XCTSkip("Save panels are unavailable.") }
+        var longer = model
+        longer.script = model.script.replacingOccurrences(of: "makeBox(5,2,3)", with: "makeBox(7,2,3)")
+        let newer = try await engine.buildPreview(longer, python: EngineService.defaultPython, threads: 2)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: newer.stepPath).deletingLastPathComponent()) }
+        state.newProjectWithSubmittedRequest()
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let chosen = directory.appendingPathComponent("chosen.dxf")
+        state.runExportPanel = { _ in
+            do {
+                let id = UUID()
+                try state.beginExternalAgentAudit(id: id, client: ProjectExternalAgentIdentity(clientID: "agent", name: "Agent"), request: "Lengthen it")
+                let snapshot = state.agentSnapshot()
+                _ = try state.commitExternalAgent(ProjectAgentCandidate(model: longer, preview: newer, colorChanges: []), taskID: id, artifactID: "candidate",
+                                                  expectedStateToken: snapshot.stateToken, key: "lengthen", snapshot: snapshot)
+            } catch { XCTFail("\(error)") }
+            return chosen
+        }
+        state.exportFaceDXF(top)
+        XCTAssertFalse(state.isWorking)
+        XCTAssertEqual(state.error, "“chosen.dxf” was not exported because the design changed in the meantime. Export it again to save the design as it is now.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chosen.path))
+        state.runExportPanel = { _ in chosen }
+        state.exportFaceDXF(top)
+        try await wait("the drawing is exported") { !state.isWorking }
+        XCTAssertNil(state.error)
+        XCTAssertEqual(entityPoints(in: try String(contentsOf: chosen, encoding: .utf8)).map(\.x).max() ?? .nan, 3.5, accuracy: 1e-9)
+    }
+
+    @MainActor
+    private func wait(_ description: String, line: UInt = #line, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), "Timed out waiting until \(description).", line: line)
     }
 
     /// Entity start/end coordinates (group codes 10/20 and 11/21).

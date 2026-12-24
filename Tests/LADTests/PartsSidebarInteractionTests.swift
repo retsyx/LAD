@@ -318,7 +318,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
         let host = try XCTUnwrap(window.contentView)
         XCTAssertTrue(state.loadStoredRevision())
         var exports = [String]()
-        state.runPartsExportPanel = { panel in
+        state.runExportPanel = { panel in
             exports.append("\(panel.title ?? ""): \(panel.nameFieldStringValue)")
             return nil
         }
