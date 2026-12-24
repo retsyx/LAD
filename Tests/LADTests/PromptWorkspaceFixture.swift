@@ -12,6 +12,7 @@ final class PromptWorkspaceFixture {
     let window: NSWindow
     let host: NSHostingView<WorkspaceView>
     let editor: PromptTextView
+    let search = ConversationSearchController()
 
     init() async throws {
         _ = NSApplication.shared
@@ -23,7 +24,7 @@ final class PromptWorkspaceFixture {
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
-        host = NSHostingView(rootView: WorkspaceView(state: state))
+        host = NSHostingView(rootView: WorkspaceView(state: state, conversationSearch: search))
         host.sizingOptions = []
         window.contentView = host
         window.orderBack(nil)
@@ -50,6 +51,13 @@ final class PromptWorkspaceFixture {
         host.layoutSubtreeIfNeeded()
     }
 
+    /// Ends the agent's work, with a reply if it gave one.
+    func finishWork(reply: String? = nil) async {
+        if let reply { state.messages.append(ChatMessage(role: "assistant", content: reply, phase: "response")) }
+        state.isWorking = false
+        await settle()
+    }
+
     /// Queues a request behind work that starts no agent.
     func queue(_ content: String) throws -> ProjectQueuedRequest {
         state.isWorking = true
@@ -72,8 +80,15 @@ final class PromptWorkspaceFixture {
     /// The Send button ends the row below the editor.
     func clickSend() throws {
         let area = try XCTUnwrap(editor.enclosingScrollView).convert(editor.enclosingScrollView!.bounds, to: nil)
+        try click(NSPoint(x: area.maxX - 15, y: area.minY - 24))
+    }
+
+    /// The design name is in the middle of the header.
+    func clickName() throws { try click(NSPoint(x: host.bounds.midX, y: host.bounds.maxY - WindowHeaderChrome.height / 2)) }
+
+    private func click(_ location: NSPoint) throws {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: area.maxX - 15, y: area.minY - 24),
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location,
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
         }

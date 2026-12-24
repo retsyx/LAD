@@ -958,6 +958,8 @@ private struct WorkspaceComposer: View {
     let viewportReference: WorkspaceViewportReference
     @Binding var promptFocused: Bool
     @Binding var previewImageAttachment: SourceAttachment?
+    /// Work such as an export ends with the same reply still to be answered.
+    @State private var focusedReplyID: UUID?
 
     var body: some View {
         let editingRequestID = state.editingQueuedRequestID
@@ -1072,8 +1074,11 @@ private struct WorkspaceComposer: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.line, lineWidth: 1))
         }.padding(16)
             .onChange(of: state.editingQueuedRequestID) { _, _ in promptFocused = true }
-            .onChange(of: state.awaitingResponse, initial: true) { _, awaiting in
-                if awaiting { promptFocused = true }
+            .onChange(of: state.awaitedReplyID, initial: true) { _, reply in
+                guard let reply, reply != focusedReplyID else { return }
+                focusedReplyID = reply
+                let window = viewportReference.window ?? viewportReference.view?.window
+                if window?.isEditingTextOutsidePrompt != true { promptFocused = true }
             }
     }
 

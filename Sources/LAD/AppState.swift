@@ -360,8 +360,12 @@ final class AppState {
     var onProjectAgentInvalidated: (() -> Void)?
     /// Advances with every change of the design that an agent's commit could undo or miss.
     private var agentStateGeneration: UInt64 = 0
-    var awaitingResponse: Bool {
-        !isWorking && messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" })?.phase == "response"
+    var awaitingResponse: Bool { awaitedReplyID != nil }
+    /// The agent's reply that the user's next message answers.
+    var awaitedReplyID: UUID? {
+        guard !isWorking, let last = messages.last(where: { $0.role == "assistant" && $0.phase != "commentary" }),
+              last.phase == "response" else { return nil }
+        return last.id
     }
     var submissionWillQueue: Bool {
         isWorking || isSendingQueuedRequestID != nil || (!queuedRequests.isEmpty && !awaitingResponse)

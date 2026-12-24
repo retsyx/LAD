@@ -215,6 +215,14 @@ struct PromptTextEditor: NSViewRepresentable {
     }
 }
 
+extension NSWindow {
+    /// A text field being edited has the keyboard through an editable text view.
+    var isEditingTextOutsidePrompt: Bool {
+        guard let editor = firstResponder as? NSTextView else { return false }
+        return editor.isEditable && !(editor is PromptTextView)
+    }
+}
+
 @MainActor
 final class PromptTextView: NSTextView {
     var onFocus: (() -> Void)?
