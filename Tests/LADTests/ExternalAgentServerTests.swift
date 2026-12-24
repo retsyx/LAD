@@ -27,6 +27,29 @@ final class ExternalAgentServerTests: XCTestCase {
         } catch { XCTAssertEqual(error.localizedDescription, ProjectAgentError.denied.localizedDescription) }
     }
 
+    /// Claude Code 2.1.354 skips a server that has a "url" and no "type".
+    @MainActor
+    func testCopiedConfigurationNamesTheTransportAndIsTheDocumentedOne() async throws {
+        let fixture = try makeFixture()
+        try await fixture.start()
+        func server(in configuration: String) throws -> [String: Any] {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(configuration.utf8)) as? [String: Any])
+            return try XCTUnwrap((object["mcpServers"] as? [String: Any])?["lad"] as? [String: Any])
+        }
+        let copied = try server(in: fixture.server.configuration(token: "client-token"))
+        XCTAssertEqual(copied["type"] as? String, "http")
+        XCTAssertEqual(copied["url"] as? String, fixture.server.endpoint)
+        XCTAssertEqual(copied["headers"] as? [String: String], ["Authorization": "Bearer client-token"])
+
+        let guide = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../BUILDING.md").standardizedFileURL, encoding: .utf8)
+        let example = try XCTUnwrap(guide.components(separatedBy: "```json\n").dropFirst().first { $0.contains("mcpServers") }?
+            .components(separatedBy: "```").first)
+        let documented = try server(in: example)
+        XCTAssertEqual(Set(documented.keys), Set(copied.keys))
+        XCTAssertEqual(documented["type"] as? String, "http")
+    }
+
     @MainActor
     func testDesignAllowlistAndCapabilitiesApplyBeforeAnyWorkOrNativeDialog() async throws {
         let fixture = try makeFixture()

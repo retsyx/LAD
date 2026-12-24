@@ -284,6 +284,7 @@ Each client receives its own revocable credential and grants for reading, buildi
 {
   "mcpServers": {
     "lad": {
+      "type": "http",
       "url": "http://127.0.0.1:47512/mcp",
       "headers": {
         "Authorization": "Bearer <client-token>"

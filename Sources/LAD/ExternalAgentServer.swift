@@ -138,7 +138,7 @@ final class ExternalAgentServer: ObservableObject {
 
     func configuration(token: String) throws -> String {
         guard let endpoint else { throw LADError.message("Enable the local MCP server before copying its configuration.") }
-        return String(decoding: try JSONSerialization.data(withJSONObject: ["mcpServers": ["lad": ["url": endpoint,
+        return String(decoding: try JSONSerialization.data(withJSONObject: ["mcpServers": ["lad": ["type": "http", "url": endpoint,
             "headers": ["Authorization": "Bearer \(token)"]]]], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
     }
 
