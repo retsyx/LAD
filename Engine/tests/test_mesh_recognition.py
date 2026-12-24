@@ -12,8 +12,10 @@ import cadquery as cq
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from mesh_inspect import inspect
+from mesh_edits import compile_edit
 from mesh_fit import fit
 from mesh_tools import open_reference
+import worker
 
 
 def context(mesh):
@@ -107,6 +109,81 @@ class RecognitionTests(unittest.TestCase):
                         deviation=record["fit_report"]["triangle_centroid_maximum"]
                         self.assertGreater(deviation,0);self.assertLess(deviation,radius*.1**2/8)
                     self.assertEqual(self.surfaces(mesh,["torus"]),[])
+
+    def test_parts_of_one_cylinder_are_measured_and_cut_separately(self):
+        W=cq.Workplane;whole=2*math.pi
+        def block(x,y,z,z0=0):return W().box(x,y,z,centered=(True,True,False)).translate((0,0,z0))
+        def rod(radius,low,high):return W().circle(radius).extrude(high-low).translate((0,0,low))
+        # Each part with the blanks it is rebuilt from, its exact volume and the
+        # intervals its cylinders cover, positive where the material is inside.
+        parts={
+            "opposed blind holes":([(30,30,40,0)],block(30,30,40).cut(rod(5,0,6)).cut(rod(5,34,40)),36000-12*25*math.pi,[(-1,0,6),(-1,34,40)]),
+            "opposed holes of different depth":([(30,30,40,0)],block(30,30,40).cut(rod(5,0,6)).cut(rod(5,31,40)),36000-15*25*math.pi,[(-1,0,6),(-1,31,40)]),
+            "bosses on two sides":([(30,30,10,0)],block(30,30,10).union(rod(6,-7,0)).union(rod(6,10,22)),9000+19*36*math.pi,[(1,-7,0),(1,10,22)]),
+            "shaft through a block":([(30,30,20,0)],block(30,30,20).union(rod(6,-15,35)),18000+30*36*math.pi,[(1,-15,0),(1,20,35)]),
+            "hole opposite a boss":([(30,30,20,0)],block(30,30,20).union(rod(6,20,28)).cut(rod(6,0,11)),18000-3*36*math.pi,[(-1,0,11),(1,20,28)]),
+            "clevis":([(24,24,28,0)],block(24,24,28).cut(block(24,24,12,8).translate((4,0,0))).cut(rod(4,-1,40)),(28*24-12*20)*24-16*16*math.pi,[(-1,0,8),(-1,20,28)]),
+            "grooved bore":([(40,40,40,0)],block(40,40,40).cut(rod(8,0,40)).cut(rod(10,18,22)),64000-(36*64+4*100)*math.pi,[(-1,0,18),(-1,18,22),(-1,22,40)])}
+        for name,(blanks,part,volume,expected) in parts.items():
+            for turned in (False,True):
+                with self.subTest(part=name,turned=turned):
+                    c=context(stl_mesh(part.val(),.3,.6,turned));evidence=self.recognize(c,["cylinder"])
+                    records=evidence["recognition_records"];found=[]
+                    for record in records:
+                        geometry,extent=record["geometry"],record["observed_extent"]
+                        axis=np.asarray(geometry["axis"]);corners=np.asarray(c["vertices"]).reshape(-1,3,3)[record["triangle_ids"]].reshape(-1,3)
+                        low,high=((corners-geometry["origin"])@axis).min(),((corners-geometry["origin"])@axis).max()
+                        self.assertAlmostEqual(low,0,places=4);self.assertEqual(extent["axial_interval"][0],0)
+                        self.assertAlmostEqual(extent["axial_interval"][1],high,places=4)
+                        self.assertAlmostEqual(extent["angular_span"],whole,delta=.7)
+                        np.testing.assert_allclose([extent["bounds"]["min"],extent["bounds"]["max"]],[corners.min(axis=0),corners.max(axis=0)])
+                        self.assertLess(record["fit_report"]["source_vertex_maximum"],1e-4)
+                        if not turned:
+                            ends=sorted((geometry["origin"][2],geometry["origin"][2]+axis[2]*high))
+                            found.append((record["orientation_agreement"],*[round(end,3) for end in ends]))
+                        else:found.append((record["orientation_agreement"],round(high,3)))
+                    self.assertEqual(sorted(found),sorted(expected if not turned else [(sign,high-low) for sign,low,high in expected]))
+                    if turned:continue
+                    c["fit_policy"]={"max_candidates":16}
+                    fitted=fit(c,[evidence],families=["cylinder"])["payload"];self.assertEqual(len(fitted),len(records))
+                    orientation={record["id"]:record["orientation_agreement"] for record in records}
+                    edits=[{"kind":"body","operation":"fuse" if index else "create","target_body":"part",
+                            "tool":{"family":"box","geometry":{"origin":[-x/2,-y/2,z0],"size":[x,y,z]}}} for index,(x,y,z,z0) in enumerate(blanks)]
+                    if name=="clevis":edits.append({"kind":"body","operation":"cut","target_body":"part","tool":{"family":"box","geometry":{"origin":[-8,-12,8],"size":[24,24,12]}}})
+                    for candidate in sorted(fitted,key=lambda entry:-orientation[entry["members"][0]["recognition_record_id"]]):
+                        member=candidate["members"][0]
+                        edits.append({"kind":"body","operation":"fuse" if orientation[member["recognition_record_id"]]>0 else "cut","target_body":"part",
+                                      "tool":{"fit_candidate":candidate["id"],"member_id":member["id"],"extent":{"mode":"observed"}}})
+                    plan=compile_edit({"id":c["id"],"units":"mm","max_deviation":0.},{"id":"r0","script":None,"state":{"body_ids":[]}},
+                                      {"operation":"group","edits":edits},lambda identity,*_:next(entry for entry in fitted if entry["id"]==identity))
+                    built=worker.build_shape({"title":"t","summary":"s","units":"mm","script":plan["script"]})
+                    self.assertAlmostEqual(built.Volume()/volume,1,places=5)
+
+    def test_half_shells_facing_each_other_are_two_cylinders(self):
+        ring=cq.Workplane().circle(20).circle(15).extrude(12)
+        shells=ring.cut(cq.Workplane().rect(60,6).extrude(12))
+        found=self.surfaces(stl_mesh(shells.val(),.05,.2,True),["cylinder"])
+        self.assertEqual([key for key,_ in found],[("cylinder",15)]*2+[("cylinder",20)]*2)
+        for (_,radius),record in found:
+            self.assertAlmostEqual(record["observed_extent"]["angular_span"],math.pi-2*math.asin(3/radius),places=4)
+            self.assertAlmostEqual(record["observed_extent"]["axial_interval"][1],12,places=4)
+
+    def test_a_seam_in_the_mesh_does_not_split_a_cylinder(self):
+        def wall(low,high,start,turn,count):
+            angles=start+turn*np.arange(count+1)/count
+            bottom,top=(np.column_stack((10*np.cos(angles),10*np.sin(angles),np.full(count+1,float(z)))) for z in (low,high))
+            return np.stack((bottom[:-1],bottom[1:],top[1:],bottom[:-1],top[1:],top[:-1]),axis=1).reshape(-1,3,3)
+        half=wall(0,20,math.pi,math.pi,16);cracked=half.astype(np.float32)
+        cracked[np.abs(half[...,1])<1e-9]=np.nextafter(cracked[np.abs(half[...,1])<1e-9],np.float32(100))
+        walls={"a seam along the axis":([wall(0,20,0,math.pi,16),cracked],[20]),
+               "a seam around the axis":([wall(0,10,0,2*math.pi,32),wall(10,20,.05,2*math.pi,48)],[20]),
+               "a gap along the axis":([wall(0,20,.1,math.pi-.2,16),wall(0,20,math.pi+.1,math.pi-.2,16)],[20,20]),
+               "a gap around the axis":([wall(0,8,0,2*math.pi,32),wall(12,20,.05,2*math.pi,48)],[8,8])}
+        for name,(patches,lengths) in walls.items():
+            with self.subTest(walls=name):
+                corners=np.concatenate(patches).reshape(-1,3)
+                found=self.surfaces({"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()},["cylinder"])
+                self.assertEqual([round(record["observed_extent"]["axial_interval"][1],3) for _,record in found],lengths)
 
     def test_flats_cut_into_a_cylinder_are_not_part_of_it(self):
         shaft=cq.Workplane().circle(8).extrude(20)

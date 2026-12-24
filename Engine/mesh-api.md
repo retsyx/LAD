@@ -93,6 +93,10 @@ hexagon, chamfered or not, and flats cut into a cylinder are planes. The rims of
 a bore, cone or straight round edge, or a few uneven bands around an axis, are
 not a torus. A regular polygon of seven or more sides cannot be told from a
 coarse cylinder.
+Each cylinder record is one connected wall, measured on its own triangles:
+opposed blind holes, coaxial bosses and facing half shells are separate records.
+Its `observed_extent` gives the `axial_interval` from the origin along the axis
+and the `angular_span`, in radians, that the wall covers.
 `recognition_triangle_budget` defaults to 100,000 and may be raised to 1,000,000;
 it bounds the inspected original triangles without decimating them. Full records
 are under `recognition_records`, provisional partitions under `recognized_regions`,

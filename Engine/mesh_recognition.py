@@ -10,19 +10,14 @@ import copy
 import math
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components as graph_components
 
 from mesh_reference import canonical_digest, connected_components
 
 VERSION = "regional-recognition-1"
 FAMILIES = {"plane", "sphere", "cylinder", "torus", "helical_sweep",
             "rounded_rectangle_extrusion", "concentric_spherical_shell"}
-
-
-def _rounded(value):
-    if isinstance(value, dict): return {k: _rounded(v) for k, v in value.items()}
-    if isinstance(value, list): return [_rounded(v) for v in value]
-    if isinstance(value, float): return round(value, 8)
-    return value
 
 
 def _canonical_direction(vector):
@@ -48,6 +43,12 @@ def _circle(points):
     if radius2 <= 0: return None
     origin, radius = center+answer[:-1], math.sqrt(radius2)
     return origin, radius, float(np.abs(np.linalg.norm(points-origin, axis=1)-radius).max())
+
+
+def _span(angles):
+    """The part of a turn that angles cover, without the widest gap between them."""
+    ordered = np.sort(angles,axis=None)
+    return 2*math.pi-float(np.max(np.diff(np.r_[ordered,ordered[0]+2*math.pi])))
 
 
 def _facet_turns(angles):
@@ -100,6 +101,50 @@ def _cylindrical_groups(candidates, tri, areas, adjacency, model, tolerance, min
         parts = connected_components(arcs,adjacency)
         result.extend(parts if parts and all(len(part) >= minimum for part in parts) else [group])
     return result
+
+
+def _labels(count, first, second):
+    """Number each of `count` things by the group its links join it to."""
+    return graph_components(coo_matrix((np.ones(len(first)),(first,second)),shape=(count,count)),directed=False)[1]
+
+
+def _members(labels):
+    """What carries each label."""
+    return np.split(np.argsort(labels,kind="stable"),np.cumsum(np.bincount(labels))[:-1])
+
+
+def _over_seams(parts, triangles, points, model, tolerance):
+    """Join parts of a cylinder that only a seam or crack in the mesh separates.
+
+    The mesh ends there on both sides, along the same line on the cylinder.
+    """
+    if len(parts) < 2:
+        return parts
+    edges = np.sort(np.concatenate([triangles[:,[first,(first+1)%3]] for first in range(3)]),axis=1)
+    _,number,uses = np.unique(edges,axis=0,return_inverse=True,return_counts=True)
+    owner = np.full(len(triangles),-1)
+    for index,part in enumerate(parts):
+        owner[part] = index
+    owner = np.tile(owner,3)
+    own = np.flatnonzero((uses[number.reshape(-1)] == 1) & (owner >= 0))
+    owner = owner[own]
+    if len(np.unique(owner)) < 2:
+        return parts
+    x,y,axis = _frame(np.asarray(model["axis"]))
+    relative = points[edges[own]]-np.asarray(model["origin"])
+    angle,height = np.arctan2(relative@y,relative@x),relative@axis
+    def apart(angles,heights):
+        """Differences in position on the unrolled cylinder."""
+        return np.stack((((angles+math.pi)%(2*math.pi)-math.pi)*model["radius"],heights),axis=-1)
+    step = apart(angle[:,1]-angle[:,0],height[:,1]-height[:,0])
+    links = []
+    for index in range(len(own)):
+        to_middle = apart(angle[index,0]-angle[:,0],height[index,0]-height[:,0])+step[index]/2
+        along = np.clip(np.sum(to_middle*step,axis=1)/np.maximum(np.sum(step*step,axis=1),1e-300),0,1)
+        near = np.linalg.norm(to_middle-along[:,None]*step,axis=1) <= tolerance
+        links.extend((owner[index],other) for other in np.unique(owner[near]))
+    first,second = np.asarray(links,int).reshape(-1,2).T
+    return [sorted(tid for index in joined for tid in parts[index]) for joined in _members(_labels(len(parts),first,second))]
 
 
 def _axes(points, normals, areas):
@@ -180,12 +225,7 @@ def _sphere_evidence(points, triangles, normals, scale):
             # cannot identify that sphere; retain the evidence for cylinders
             # instead of inventing spherical curvature between the rings.
             continue
-        model = {"kind":"sphere","center":(origin+center*scale).tolist(),"radius":radius*scale}
-        midpoint_error = np.abs(np.linalg.norm(centroids[support]-center,axis=1)-radius)*scale
-        result.append({"model":model,"triangle_ids":support.tolist(),
-                       "source_vertex_maximum":float(vertex_error[support].max()*scale),
-                       "triangle_centroid_maximum":float(midpoint_error.max()),
-                       "orientation_agreement":int(np.sign(np.median(normal_dot[support])))})
+        result.append({"model":{"kind":"sphere","center":(origin+center*scale).tolist(),"radius":radius*scale},"triangle_ids":support.tolist()})
     return result
 
 
@@ -228,9 +268,8 @@ def _circle_consensus(points, *, maximum=5, seed=0):
 
 
 def _cylinder_evidence(points, triangles, normals, areas, axes, scale, excluded, adjacency=None):
-    result, seen = [], set()
+    result = []
     tri = points[triangles]
-    centers = tri.mean(axis=1)
     origin = (points.min(axis=0)+points.max(axis=0))/2
     axes = list(axes)
     if adjacency is not None:
@@ -281,25 +320,49 @@ def _cylinder_evidence(points, triangles, normals, areas, axes, scale, excluded,
                 continue
             # A tiny arc is retained as uncertainty, not a full-circle claim.
             angle_points = tri[support].reshape(-1,3)-centerline
-            angles = np.arctan2(angle_points@y,angle_points@x)
-            span = 2*math.pi-float(np.max(np.diff(np.r_[np.sort(angles),np.sort(angles)[0]+2*math.pi])))
-            if span < math.radians(20):
+            if _span(np.arctan2(angle_points@y,angle_points@x)) < math.radians(20):
                 continue
-            model = {"kind":"cylinder","origin":(centerline+axis*low).tolist(),
-                     "axis":axis.tolist(),"radius":float(radius*scale),"height":high-low}
-            signature = canonical_digest(_rounded(model))
-            if signature in seen:
-                continue
-            seen.add(signature)
-            direction = centers[support]-centerline
-            direction -= (direction@axis)[:,None]*axis
-            direction /= np.maximum(np.linalg.norm(direction,axis=1)[:,None],1e-30)
-            signed = np.sum(direction*normals[support],axis=1)
-            center_error = np.abs(np.linalg.norm((centers[support]-centerline)-((centers[support]-centerline)@axis)[:,None]*axis,axis=1)-radius*scale)
-            result.append({"model":model,"triangle_ids":support.tolist(),"angular_span_degrees":math.degrees(span),
-                           "source_vertex_maximum":float(error[support].max()),"triangle_centroid_maximum":float(center_error.max()),
-                           "orientation_agreement":int(np.sign(np.median(signed)))})
+            result.append({"model":{"kind":"cylinder","origin":centerline.tolist(),"axis":axis.tolist(),"radius":float(radius*scale)},"triangle_ids":support.tolist()})
     return result
+
+
+def _region(tids, tri, areas, kind, plane=None):
+    values = tri[tids].reshape(-1,3)
+    return {"id":"region-"+canonical_digest(tids)[:20],"triangle_ids":tids,"area":float(areas[tids].sum()),"normal":plane["normal"] if plane else None,
+            "plane":plane,"provisional":True,"surface_kind":kind,"bounds":{"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()}}
+
+
+def _surface_region(tids, model, tri, normals, areas):
+    """A region on a sphere, cylinder or torus, measured on its own triangles.
+
+    Other triangles, and other regions, may lie on the same surface.
+    """
+    kind,model = model["kind"],dict(model)
+    axis = np.asarray(model.get("axis",(0.,0.,0.)))
+    def outward(positions):
+        """Vectors to positions from the surface's center, axis or ring, and its radius."""
+        relative = positions-np.asarray(model.get("center",model.get("origin")))
+        if kind == "sphere":
+            return relative,model["radius"]
+        radial = relative-(relative@axis)[:,None]*axis
+        if kind == "cylinder":
+            return radial,model["radius"]
+        return relative-model["major_radius"]*radial/np.maximum(np.linalg.norm(radial,axis=1)[:,None],1e-30),model["minor_radius"]
+    region = _region(tids,tri,areas,kind)
+    corners,middle = tri[tids].reshape(-1,3),tri[tids].mean(axis=1)
+    vectors,radius = outward(corners)
+    deviation = np.abs(np.linalg.norm(vectors,axis=1)-radius)
+    inner,_ = outward(middle)
+    region.update(orientation_agreement=int(np.sign(np.median(np.sum(inner*normals[tids],axis=1)))),
+                  fit_error={"source_vertex_maximum":float(deviation.max()),
+                             "triangle_centroid_maximum":float(np.abs(np.linalg.norm(inner,axis=1)-radius).max()),"estimated":True})
+    if kind == "cylinder":
+        x,y,_ = _frame(axis)
+        along = (corners-np.asarray(model["origin"]))@axis
+        model.update(origin=(np.asarray(model["origin"])+axis*along.min()).tolist(),height=float(np.ptp(along)))
+        region["angular_span"] = _span(np.arctan2(vectors@y,vectors@x))
+    region["analytic_model"] = model
+    return region
 
 
 def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale):
@@ -335,7 +398,7 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
     evidence.extend(_cylinder_evidence(points,triangles,normals,areas,axes,scale,excluded,adjacency) if len(triangles)>=32 else [])
     evidence.sort(key=lambda item:-float(areas[item["triangle_ids"]].sum()))
     assigned = np.zeros(len(triangles),dtype=bool)
-    groups = []
+    regions = []
     for item in evidence:
         tids = np.asarray(item["triangle_ids"],int)
         tids = tids[~assigned[tids]]
@@ -343,11 +406,12 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
             continue
         if item["model"]["kind"] == "cylinder":
             connections = _cylindrical_groups(tids,tri,areas,adjacency,item["model"],scale*3e-6,8)
+            connections = _over_seams(connections,triangles,points,item["model"],scale*3e-6)
         else:
             connections = [connected for connected in connected_components(tids,adjacency) if len(connected) >= 8]
         for connected in connections:
             assigned[connected] = True
-            groups.append((connected,item))
+            regions.append(_surface_region(connected,item["model"],tri,normals,areas))
     for tids in plane_groups:
         # Substantial planar evidence becomes one region; isolated curved facets
         # are deferred to connected unresolved patches rather than thousands of
@@ -363,7 +427,7 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
             center = sample.mean(axis=0)
             _,_,vectors = np.linalg.svd((sample-center)[::max(1,len(sample)//2000)],full_matrices=False)
             normal = _canonical_direction(vectors[-1])
-            groups.append((connected,{"plane":{"normal":normal.tolist(),"offset":float(normal@center)}}))
+            regions.append(_region(connected,tri,areas,"plane",{"normal":normal.tolist(),"offset":float(normal@center)}))
     residual_adjacency = [set() for _ in triangles]
     for current,neighbors in enumerate(adjacency):
         if assigned[current]:
@@ -372,26 +436,9 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
             if not assigned[neighbor] and abs(float(normals[current]@normals[neighbor])) > math.cos(math.radians(25)):
                 residual_adjacency[current].add(neighbor)
     for tids in connected_components(np.flatnonzero(~assigned),residual_adjacency):
-        groups.append((tids,{}))
-    regions,lookup = [],{}
-    for tids,item in groups:
-        tids = sorted(tids)
-        identity = "region-"+canonical_digest(tids)[:20]
-        for tid in tids:
-            lookup[tid] = identity
-        values = tri[tids].reshape(-1,3)
-        plane = item.get("plane")
-        region = {"id":identity,"triangle_ids":tids,"area":float(areas[tids].sum()),"normal":plane["normal"] if plane else None,
-                  "plane":plane,"provisional":True,"surface_kind":item.get("model",{}).get("kind","plane" if plane else "unresolved_curved"),
-                  "bounds":{"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()}}
-        if "model" in item:
-            region.update(analytic_model=item["model"],orientation_agreement=item["orientation_agreement"],
-                          fit_error={"source_vertex_maximum":item["source_vertex_maximum"],"triangle_centroid_maximum":item["triangle_centroid_maximum"],"estimated":True})
-            if "angular_span_degrees" in item:
-                region["angular_span_degrees"] = item["angular_span_degrees"]
-        regions.append(region)
+        regions.append(_region(tids,tri,areas,"unresolved_curved"))
     regions.sort(key=lambda entry:(-entry["area"],entry["id"]))
-    return regions,lookup
+    return regions
 
 
 def _frames(regions):
@@ -535,26 +582,8 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
                 groups = _cylindrical_groups(available,tri,areas,adjacency,model,scale*3e-6,12)
             for connected in groups:
                 remaining.difference_update(connected)
-                values = tri[connected].reshape(-1,3)
-                axis = np.asarray(model["axis"]);reference=model.get("center",model.get("origin"));relative=values-reference
-                axial = relative@axis;radial=np.linalg.norm(relative-axial[:,None]*axis,axis=1)
-                vertex_error = np.abs(radial-model["radius"]) if model["kind"]=="cylinder" else np.abs(np.hypot(radial-model["major_radius"],axial)-model["minor_radius"])
-                middle=tri[connected].mean(axis=1)-reference;height=middle@axis
-                vector=middle-height[:,None]*axis;length=np.linalg.norm(vector,axis=1)
-                direction=vector if model["kind"]=="cylinder" else middle-model["major_radius"]*vector/np.maximum(length[:,None],1e-30)
-                deviation=np.abs(length-model["radius"]) if model["kind"]=="cylinder" else np.abs(np.linalg.norm(direction,axis=1)-model["minor_radius"])
-                direction/=np.maximum(np.linalg.norm(direction,axis=1)[:,None],1e-30)
-                output.append({"id":"region-"+canonical_digest(connected)[:20],"triangle_ids":connected,"area":float(areas[connected].sum()),
-                               "surface_kind":model["kind"],"analytic_model":model,"normal":None,"plane":None,"provisional":True,
-                               "orientation_agreement":int(np.sign(np.median(np.sum(direction*normals[connected],axis=1)))),
-                               "fit_error":{"source_vertex_maximum":float(vertex_error.max()),"triangle_centroid_maximum":float(deviation.max()),"estimated":True},
-                               "bounds":{"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()}})
-        for connected in connected_components(remaining,adjacency):
-            item = copy.deepcopy(region)
-            item.update(id="region-"+canonical_digest(connected)[:20],triangle_ids=connected,area=float(areas[connected].sum()))
-            values=tri[connected].reshape(-1,3)
-            item["bounds"]={"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()}
-            output.append(item)
+                output.append(_surface_region(connected,model,tri,normals,areas))
+        output.extend(_region(connected,tri,areas,"unresolved_curved") for connected in connected_components(remaining,adjacency))
     output.sort(key=lambda item:(-item["area"],item["id"]))
     return output
 
@@ -845,7 +874,7 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
     adjacency=[{mapping[neighbor] for neighbor in analysis["adjacency"][tid] if neighbor in mapping} for tid in selected]
     scale=analysis["scale"]
     axes=_axes(points,normals,areas)
-    regions,_lookup=_coherent_regions(points,triangles,normals,areas,adjacency,axes,scale)
+    regions=_coherent_regions(points,triangles,normals,areas,adjacency,axes,scale)
     center=(points.min(axis=0)+points.max(axis=0))/2
     hints=[{"id":"axis-hint-"+str(i),"axis_hint":axis.tolist(),"axis_origin":center.tolist(),"surface_kind":"frame_hint","triangle_ids":[],"area":0.} for i,axis in enumerate(axes)]
     if "torus" in requested:
@@ -864,9 +893,8 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
                 remaining=[]
                 for region in regions:
                     for group in connected_components(set(region["triangle_ids"])-covered,adjacency):
-                        item=copy.deepcopy(region);values=points[triangles[group]].reshape(-1,3)
-                        item.update(id="region-"+canonical_digest(group)[:20],triangle_ids=group,area=float(areas[group].sum()),bounds={"min":values.min(axis=0).tolist(),"max":values.max(axis=0).tolist()})
-                        remaining.append(item)
+                        remaining.append(_surface_region(group,region["analytic_model"],points[triangles],normals,areas) if "analytic_model" in region
+                                         else _region(group,points[triangles],areas,region["surface_kind"],region["plane"]))
                 regions=remaining+tori
     helices=helical_profile_evidence(points,triangles,normals,regions+hints,scale) if "helical_sweep" in requested else []
     rounded=rounded_extrusion_evidence(points,triangles,regions+hints,scale) if "rounded_rectangle_extrusion" in requested else []
@@ -898,7 +926,7 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
         if family=="cylinder":
             height=geometry.pop("height");interval=[0.,height]
             record=add(family,geometry,region["triangle_ids"],error,interior,orientation_agreement=region.get("orientation_agreement"))
-            if record:record["observed_extent"]["axial_interval"]=interval
+            if record:record["observed_extent"].update(axial_interval=interval,angular_span=region["angular_span"])
         else:
             add(family,geometry,region["triangle_ids"],error,interior,orientation_agreement=region.get("orientation_agreement"))
     for feature in helices:
