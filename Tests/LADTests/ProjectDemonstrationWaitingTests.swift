@@ -1,0 +1,227 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import LAD
+
+/// A demonstration of a version that has to be built waits for it, and its
+/// row in the conversation follows however the wait ends.
+final class ProjectDemonstrationWaitingTests: XCTestCase {
+    /// The ways a wait ends without its version, by what the user does.
+    @MainActor
+    private static let ends: [(name: String, end: (AppState, Design) async throws -> Void)] = [
+        ("the build fails", { state, _ in
+            for _ in 0..<1_000 where state.isWorking { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(state.error)
+        }),
+        ("Stop in the row", { state, _ in state.endDemonstrationPlayback() }),
+        ("LAD's work is stopped", { state, _ in state.cancel() }),
+        ("another version is chosen", { state, design in state.selectRevision(design.shownID) }),
+        ("the version is built again", { state, _ in state.rebuild() }),
+        ("the 3D printing version is shown", { state, _ in state.printVersionView = true }),
+        ("the 3D printing layout is shown", { state, _ in state.printLayoutView = true }),
+        ("the design is closed", { state, _ in state.newProject() }),
+    ]
+
+    @MainActor
+    func testARowStopsWaitingHoweverTheWaitEnds() async throws {
+        for (name, end) in Self.ends {
+            for responseID in [\Design.singleID, \Design.severalID] {
+                let design = try Design(script: "result = None", python: "/missing/python")
+                defer { design.remove() }
+                let state = design.state, id = design[keyPath: responseID]
+                state.startDemonstration(responseMessageID: id)
+                XCTAssertTrue(state.isDemonstrationLive(responseMessageID: id), "It waits for its version.")
+                XCTAssertNil(state.demonstrationDisplay)
+                XCTAssertTrue(state.isWorking)
+                let redrawn = expectation(description: "The row follows when \(name).")
+                withObservationTracking { _ = state.isDemonstrationLive(responseMessageID: id) } onChange: { redrawn.fulfill() }
+
+                try await end(state, design)
+                XCTAssertFalse(state.isDemonstrationLive(responseMessageID: id), name)
+                await fulfillment(of: [redrawn], timeout: 1)
+
+                // Nothing of the wait is left to start by itself later.
+                state.printVersionView = false
+                state.printLayoutView = false
+                if state.selectedRevisionID == design.builtID { try design.giveVersionItsGeometry() }
+                if state.selectedRevisionID != nil { XCTAssertTrue(state.loadStoredRevision()) }
+                await Task.yield()
+                XCTAssertNil(state.demonstrationDisplay, name)
+                XCTAssertFalse(state.isDemonstrationLive(responseMessageID: id), name)
+                await state.prepareToQuit()
+            }
+        }
+    }
+
+    /// Play tries again on a version that could not be built, and Stop still
+    /// returns to the version the user had before.
+    @MainActor
+    func testPlayTriesAgainAfterAFailedBuild() async throws {
+        for responseID in [\Design.singleID, \Design.severalID] {
+            let design = try Design(script: "result = None", python: "/missing/python")
+            defer { design.remove() }
+            let state = design.state, id = design[keyPath: responseID]
+            func waitForBuild() async throws {
+                for _ in 0..<1_000 where state.isWorking { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertFalse(state.isWorking)
+            }
+            state.startDemonstration(responseMessageID: id)
+            try await waitForBuild()
+            XCTAssertTrue(state.canStartDemonstration(responseMessageID: id))
+
+            state.error = nil
+            state.startDemonstration(responseMessageID: id)
+            XCTAssertTrue(state.isWorking, "The version is built again.")
+            XCTAssertTrue(state.isDemonstrationLive(responseMessageID: id))
+            try await waitForBuild()
+            XCTAssertNotNil(state.error, "What failed again is reported again.")
+            XCTAssertFalse(state.isDemonstrationLive(responseMessageID: id))
+
+            try design.giveVersionItsGeometry()
+            state.startDemonstration(responseMessageID: id)
+            XCTAssertEqual(state.demonstrationDisplay?.responseMessageID, id)
+            state.endDemonstrationPlayback()
+            XCTAssertEqual(state.selectedRevisionID, design.shownID)
+            await state.prepareToQuit()
+        }
+    }
+
+    /// The rows as they are drawn while versions are really built: one whose
+    /// program fails, one that is still running when the user stops waiting,
+    /// and one that is displayed.
+    @MainActor
+    func testRowsAreDrawnAsTheirDemonstrationsWait() async throws {
+        TestScreen.hold()
+        for (script, end) in [
+            ("raise ValueError('no lid')", nil),
+            ("import time\ntime.sleep(600)", { state, _ in state.endDemonstrationPlayback() }),
+            ("import time\ntime.sleep(600)", { state, _ in state.cancel() }),
+            ("import time\ntime.sleep(600)", { state, design in state.selectRevision(design.shownID) }),
+            ("result = cq.Workplane().box(4, 4, 2)", nil),
+        ] as [(String, (@MainActor (AppState, Design) -> Void)?)] {
+            let design = try Design(script: script, python: nil)
+            defer { design.remove() }
+            let state = design.state
+            let host = NSHostingView(rootView: WorkspaceView(state: state))
+            let window = NSWindow(contentRect: NSRect(x: 60, y: 120, width: 1080, height: 700), styleMask: [.titled],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.contentView = host
+            window.orderFrontRegardless()
+            defer { window.close() }
+
+            let builds = script.contains("box")
+            for (row, id) in [design.singleID, design.severalID].enumerated() {
+                let context = "\(row == 0 ? "One step" : "Several steps"), \(script)"
+                try await assertLiveRows([], in: host, "Before it plays. \(context)")
+                state.startDemonstration(responseMessageID: id)
+                if builds || end != nil { try await assertLiveRows([row], in: host, "While it waits. \(context)") }
+                if let end { end(state, design) } else {
+                    for _ in 0..<3_000 where state.isWorking { try await Task.sleep(for: .milliseconds(10)) }
+                    XCTAssertFalse(state.isWorking, context)
+                }
+                XCTAssertEqual(state.demonstrationDisplay?.responseMessageID, builds ? id : nil, "\(context) \(state.error ?? "")")
+                try await assertLiveRows(builds ? [row] : [], in: host, "Once the wait is over. \(context)")
+                state.endDemonstrationPlayback()
+                state.selectRevision(design.shownID)
+                if builds, let index = state.revisions.firstIndex(where: { $0.id == design.builtID }) {
+                    state.revisions[index].preview = nil
+                }
+            }
+            await state.prepareToQuit()
+        }
+    }
+
+    /// Which of the conversation's two rows are drawn as shown or about to
+    /// be: with the agent-colored outline around the whole row.
+    @MainActor
+    private func assertLiveRows(_ expected: [Int], in host: NSView, _ message: String,
+                                file: StaticString = #filePath, line: UInt = #line) async throws {
+        var drawn: [Int]?
+        for _ in 0..<40 where drawn != expected {
+            host.layoutSubtreeIfNeeded()
+            host.window?.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(30))
+            drawn = try liveRows(in: host, scale: 1)
+            if drawn == expected { drawn = try liveRows(in: host, scale: 2) }
+        }
+        XCTAssertEqual(drawn, expected, message, file: file, line: line)
+        struct WrongRows: Error {}
+        // Going on would only keep the screen from other tests.
+        if drawn != expected { throw WrongRows() }
+    }
+
+    @MainActor
+    private func liveRows(in host: NSView, scale: CGFloat) throws -> [Int]? {
+        func find(_ view: NSView) -> CADSceneView? { (view as? CADSceneView) ?? view.subviews.lazy.compactMap(find).first }
+        let viewport = try XCTUnwrap(find(host))
+        let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
+        bitmap.size = host.bounds.size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.bitmapData)
+        // Agent-colored lines right of the viewport, those of a dimmed row
+        // included, joined into rows.
+        var rows: [(top: Int, bottom: Int, left: Int, right: Int)] = []
+        for y in 0..<bitmap.pixelsHigh {
+            let line = (Int(host.convert(viewport.bounds, from: viewport).maxX * scale) + 2..<bitmap.pixelsWide).filter { x in
+                let pixel = data + y * bitmap.bytesPerRow + x * bitmap.samplesPerPixel
+                return Int(pixel[2]) - Int(pixel[0]) > 25
+            }
+            guard let left = line.first, let right = line.last else { continue }
+            if let last = rows.last, CGFloat(y - last.bottom) < 8 * scale {
+                rows[rows.count - 1] = (last.top, y, min(last.left, left), max(last.right, right))
+            } else { rows.append((y, y, left, right)) }
+        }
+        guard rows.count == 2 else { return nil }
+        return rows.indices.filter { CGFloat(rows[$0].right - rows[$0].left) > 150 * scale }
+    }
+
+    /// A design showing one version, with a demonstration of one step and
+    /// one of several of another that has to be built.
+    @MainActor
+    final class Design {
+        let state: AppState
+        let shownID: UUID, builtID: UUID
+        let singleID = UUID(), severalID = UUID()
+        private let fixture: DemonstrationToolFixture
+
+        init(script: String, python: String?) throws {
+            fixture = try DemonstrationToolFixture(jointed: false)
+            let directory = fixture.directory.appendingPathComponent("save")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: python,
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, geometryCache: nil,
+                             defaults: TestPreferences(codex: "/missing/codex").defaults)
+            state.newProjectWithSubmittedRequest()
+            let shown = ProjectRevision(model: fixture.model, preview: fixture.preview, parts: fixture.parts)
+            let built = ProjectRevision(model: ModelSpec(title: "Lid", summary: "A lid", units: "mm", script: script))
+            shownID = shown.id
+            builtID = built.id
+            state.revisions = [shown, built]
+            state.selectedRevisionID = shownID
+            XCTAssertTrue(state.loadStoredRevision())
+            // Short enough for both rows to be in view.
+            state.messages += [(singleID, 1), (severalID, 3)].map { id, steps in
+                ChatMessage(id: id, role: "assistant", content: "Here it is.", phase: "response", demonstrations: [
+                    ProjectDemonstration(title: "The lid", revisionID: builtID, scriptedAspects: [],
+                                         steps: Array(repeating: ProjectDemonstrationStep(transition: 0, hold: 60), count: steps)),
+                ])
+            }
+        }
+
+        func giveVersionItsGeometry() throws {
+            let index = try XCTUnwrap(state.revisions.firstIndex { $0.id == builtID })
+            state.revisions[index].preview = fixture.preview
+        }
+
+        func remove() {
+            state.cancel()
+            fixture.remove()
+        }
+    }
+}
