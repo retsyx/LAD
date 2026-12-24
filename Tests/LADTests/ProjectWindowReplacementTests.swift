@@ -579,6 +579,40 @@ final class ProjectWindowReplacementTests: XCTestCase {
         try await fixture.waitUntil("it is gone") { try fixture.drawing(of: window) == before }
     }
 
+    func testNothingWaitsForASlowDesignThatIsNoLongerWanted() async throws {
+        enum Reason: CaseIterable { case quits, closes, anotherDrop }
+        for reason in Reason.allCases {
+            let fixture = try Fixture(self), label = "\(reason)"
+            let source = try fixture.design("Bracket"), lid = try fixture.design("Lid"), shelf = try fixture.design("Shelf")
+            let state = try fixture.loaded(source), window = fixture.open(state)
+            let arrives = fixture.hold(lid)
+            fixture.coordinator.replaceProject(at: lid, in: window.id)
+            try await fixture.settle()
+            state.prompt = "Typed meanwhile"
+            var quits = false
+            switch reason {
+            case .quits: Task { quits = await fixture.coordinator.prepareToQuit() }
+            case .closes: fixture.coordinator.windowClosed(window.id)
+            case .anotherDrop: fixture.coordinator.replaceProject(at: shelf, in: window.id)
+            }
+            try await fixture.waitUntil("it is done: \(label)") {
+                guard !state.hasUnsavedChanges else { return false }
+                return switch reason {
+                case .quits: quits
+                case .closes: true
+                case .anotherDrop: window.session.state !== state
+                }
+            }
+            XCTAssertEqual(try ProjectStore.read(from: source, caching: false).draftPrompt, "Typed meanwhile", label)
+            let shown = window.session.state
+            arrives.signal()
+            try await fixture.settle()
+            XCTAssertTrue(window.session.state === shown, label)
+            XCTAssertEqual(shown.messages.map(\.content), [reason == .anotherDrop ? "Make a Shelf" : "Make a Bracket"], label)
+            XCTAssertNil(shown.error, label)
+        }
+    }
+
     // MARK: Fixture
 
     /// What the user can enter in a new design that never sent a request.

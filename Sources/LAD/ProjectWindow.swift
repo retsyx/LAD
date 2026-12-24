@@ -704,14 +704,26 @@ final class ProjectWindowCoordinator: ObservableObject {
             if hasLoadedProject(closing.state) { return .open(closing.state, destination) }
             // A closing window may have canceled its very first read. It has
             // no validated document to reuse, so validate before saving the receiver.
-            return .package(try await readProject(destination), destination)
+            return .package(try await read(destination), destination)
         }
         if let existing = entryID(matching: url), let state = entries[existing]?.state {
             // Registration precedes the initial asynchronous read. Its source
             // alias alone does not establish that the package is a valid design.
             if hasLoadedProject(state) { return .open(state, url) }
         }
-        return .package(try await readProject(url), url)
+        return .package(try await read(url), url)
+    }
+
+    /// Reads a design unless it is no longer wanted. A download from iCloud
+    /// can't be canceled, but nothing has to wait for it.
+    private func read(_ url: URL) async throws -> LADProject {
+        let (results, result) = AsyncThrowingStream.makeStream(of: LADProject.self)
+        Task {
+            do { result.yield(try await readProject(url)); result.finish() }
+            catch { result.finish(throwing: error) }
+        }
+        for try await project in results { return project }
+        throw CancellationError()
     }
 
     /// The closing whose save the design to open has to wait for.
