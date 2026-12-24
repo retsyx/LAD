@@ -450,7 +450,9 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
 import ctypes, json, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-import mesh_compare, mesh_tools, worker
+# Loaded before the deadline is set, the libraries' seconds of loading do not
+# count against the little time the operation gets.
+import cadquery, mesh_compare, mesh_edits, mesh_fit, mesh_inspect, mesh_tools, worker
 place, function = sys.argv[4].split(".")
 def never_returns(*arguments, **options):
     ctypes.PyDLL(None).sleep(600)
