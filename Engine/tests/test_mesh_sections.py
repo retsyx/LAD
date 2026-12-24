@@ -2,8 +2,10 @@
 import hashlib
 import json
 import math
+import os
 from fractions import Fraction
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -248,6 +250,21 @@ class SectionTests(unittest.TestCase):
         # A deliberate cut across the face, or the same plane through the body, has nothing to report.
         self.section(face, {"origin": [3, 3, 2], "normal": [1, 0, .3]})
         self.section("all", {**tilted, "origin": [3, 3, 1]})
+
+    def test_a_section_has_the_same_evidence_id_in_every_process(self):
+        # Six triangles that each touch the plane with one corner. Their order must not follow Python's hash seed.
+        script = """if True:
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            from mesh_inspect import inspect
+            vertices = [point for i in range(6) for point in ([i, 0, 0], [i, 1, 1], [i + .5, 1, 1])]
+            context = {"id": "ctx", "source_hash": "source", "vertices": vertices, "triangles": [[3 * i, 3 * i + 1, 3 * i + 2] for i in range(6)]}
+            payload = inspect(context, {"id": "r0"}, {"kind": "section", "plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}})["payload"]
+            print(payload["id"], len(payload["sections"][0]["points"]))"""
+        engine = str(Path(__file__).resolve().parents[1])
+        answers = {subprocess.run([sys.executable, "-B", "-c", script, engine], env={**os.environ, "PYTHONHASHSEED": seed},
+                                  capture_output=True, text=True, check=True).stdout for seed in "123"}
+        self.assertEqual([answer.split()[1] for answer in answers], ["6"])
 
 
 if __name__ == "__main__":

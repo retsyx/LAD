@@ -608,7 +608,7 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
             positions=[events[event]["position"] for event in chain]
             curves.append({"closed":chain[-1]==chain[0],"points":positions,"parameters":[[(np.asarray(p)-origin)@x,(np.asarray(p)-origin)@y] for p in positions],
                            "source_segments":[{k:v for k,v in segment.items() if k!="endpoints"} for segment in used],"guarantee":"floating_point_intersection_with_original_topology"})
-    isolated=[events[k] for k in set(contacts) if k not in graph]
+    isolated=[events[k] for k in sorted(set(contacts)) if k not in graph]
     multiplicity=[{"triangle_ids":sorted({segment["triangle_id"] for segment in uses}),"kind":"coincident_segment_multiplicity"}
                   for uses in dedup.values() if len({segment["triangle_id"] for segment in uses})>2]
     # How far an outlined face is from a plane that is only approximately its own.
