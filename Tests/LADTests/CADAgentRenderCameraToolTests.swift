@@ -125,6 +125,42 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
     }
 
     @MainActor
+    func testASectionSaysWhenItsOverlapsAreNotMarked() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cut: [String: Any] = ["point": [0, 0, 0], "normal": [1, 0, 0]]
+        func tools(_ preview: PreviewMesh) throws -> CADAgentTools {
+            try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: .bracket, currentPreview: preview,
+                              engine: EngineService())
+        }
+        // Too many crossings to find their overlaps.
+        let gratings = try tools(SectionTestParts.gratings().preview("/session/gratings"))
+        var arguments: [String: Any] = ["view": "right", "sectionPlane": cut, "width": 320, "height": 256]
+        let section = try await gratings.handle(name: "lad_render", arguments: arguments)
+        XCTAssertNotNil(section.metadata["sectionPlane"])
+        let report = try XCTUnwrap(section.metadata["sectionOverlaps"] as? String)
+        XCTAssertTrue(report.contains("may still overlap"), report)
+        arguments["solidIndices"] = [0]
+        let alone = try await gratings.handle(name: "lad_render", arguments: arguments)
+        XCTAssertNil(alone.metadata["sectionOverlaps"], "One part alone overlaps nothing.")
+        arguments = ["view": "right", "width": 320, "height": 256]
+        let whole = try await gratings.handle(name: "lad_render", arguments: arguments)
+        XCTAssertNil(whole.metadata["sectionOverlaps"])
+
+        let staged = try await gratings.handle(name: "lad_demonstrate", arguments: ["title": "Crossing", "steps": [
+            ["caption": "Two gratings."], ["section": cut], ["section": "off"]]])
+        let steps = try XCTUnwrap(staged.metadata["steps"] as? [[String: Any]])
+        XCTAssertEqual(steps.map { $0["sectionOverlaps"] as? String }, [nil, report, nil])
+
+        // Overlaps that are marked need no words.
+        arguments["sectionPlane"] = cut
+        let marked = try await tools(SectionTestParts.enclosure(120).parts.preview("/session/enclosure"))
+            .handle(name: "lad_render", arguments: arguments)
+        XCTAssertNotNil(marked.metadata["sectionPlane"])
+        XCTAssertNil(marked.metadata["sectionOverlaps"])
+    }
+
+    @MainActor
     func testAsBuiltRenderKeepsPartsWhereTheProgramBuiltThem() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

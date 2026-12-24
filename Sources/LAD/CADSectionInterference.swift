@@ -1,180 +1,83 @@
 import Foundation
 import simd
 
-/// Part occupancy in the section plane. The input covers each solid's filled
-/// interior, so cavities and open contours have already been excluded.
+/// Where parts overlap in the section plane. The input covers each solid's
+/// filled interior, so cavities and open contours are already excluded.
 enum CADSectionInterference {
-    struct Trapezoid {
+    struct Material {
         let owner: Int
-        let bottomLeft, bottomRight, topRight, topLeft: SIMD2<Double>
-
-        var bottomY: Double { bottomLeft.y }
-        var topY: Double { topLeft.y }
-
-        func edges(at y: Double) -> SIMD2<Double> {
-            let t = (y - bottomY) / (topY - bottomY)
-            return SIMD2(
-                bottomLeft.x + (topLeft.x - bottomLeft.x) * t,
-                bottomRight.x + (topRight.x - bottomRight.x) * t
-            )
-        }
+        let area: CADSectionSweep.Trapezoid
     }
 
-    struct Result {
-        var normal = [SIMD2<Double>]()
-        var interfering = [SIMD2<Double>]()
+    /// The areas that two or more owners cover, each once. Empty when no
+    /// parts overlap, and nil when finding out would exceed `limit`.
+    static func overlaps(in material: [Material], tolerance: Double, limit: CADSectionSweep.Limit) throws
+        -> [CADSectionSweep.Trapezoid]? {
+        var limit = limit
+        guard let overlapping = try candidates(in: material, tolerance: tolerance, limit: &limit) else { return nil }
+        guard !overlapping.isEmpty else { return [] }
+        var owners = [Int: Int]()
+        var edges = [CADSectionSweep.Edge]()
+        edges.reserveCapacity(overlapping.count * 2)
+        for item in overlapping {
+            let owner = owners[item.owner] ?? owners.count
+            owners[item.owner] = owner
+            edges.append(.init(start: item.area.bottomLeft, end: item.area.topLeft, owner: owner, change: 1))
+            edges.append(.init(start: item.area.bottomRight, end: item.area.topRight, owner: owner, change: -1))
+        }
+        var fill = Fill(owners: owners.count)
+        return try CADSectionSweep.trapezoids(between: edges, filling: &fill, tolerance: tolerance, limit: &limit)
     }
 
-    private struct Bounds {
-        var minX, maxX, minY, maxY: Double
-
-        init(_ trapezoid: Trapezoid) {
-            minX = min(trapezoid.bottomLeft.x, trapezoid.topLeft.x)
-            maxX = max(trapezoid.bottomRight.x, trapezoid.topRight.x)
-            minY = trapezoid.bottomY
-            maxY = trapezoid.topY
+    /// The areas that may overlap another owner's: only these are divided
+    /// further, so parts with room between them cost little.
+    private static func candidates(in material: [Material], tolerance: Double, limit: inout CADSectionSweep.Limit) throws
+        -> [Material]? {
+        guard let first = material.first, material.contains(where: { $0.owner != first.owner }) else { return [] }
+        struct Box {
+            let index, owner: Int
+            let minX, maxX, top: Double
         }
-
-        mutating func include(_ other: Bounds) {
-            minX = min(minX, other.minX)
-            maxX = max(maxX, other.maxX)
-            minY = min(minY, other.minY)
-            maxY = max(maxY, other.maxY)
-        }
-    }
-
-    private struct Boundary {
-        let owner, change: Int
-        let bottom, top: Double
-
-        var minX: Double { min(bottom, top) }
-        var maxX: Double { max(bottom, top) }
-
-        func x(at t: Double) -> Double { bottom + (top - bottom) * t }
-    }
-
-    /// Return a disjoint partition of the cut into ordinary and interfering
-    /// faces. A nil result leaves the original caps in use.
-    static func triangulate(_ trapezoids: [Trapezoid], tolerance: Double, maximumVertices: Int,
-                            includesNormal: Bool = true) throws -> Result? {
-        var boundsByOwner = [Int: Bounds]()
-        for (index, trapezoid) in trapezoids.enumerated() {
-            if index.isMultiple(of: 768) { try Task.checkCancellation() }
-            let bounds = Bounds(trapezoid)
-            if boundsByOwner[trapezoid.owner] == nil { boundsByOwner[trapezoid.owner] = bounds }
-            else { boundsByOwner[trapezoid.owner]?.include(bounds) }
-        }
-        guard boundsByOwner.count > 1 else { return nil }
-
-        // Reject separate parts before intersecting their tessellated contours.
-        let boxes = boundsByOwner.sorted { $0.value.minX < $1.value.minX }
-        var activeBoxes = [(owner: Int, bounds: Bounds)]()
-        var candidates = Set<Int>()
-        for (index, box) in boxes.enumerated() {
-            if index.isMultiple(of: 128) { try Task.checkCancellation() }
-            activeBoxes.removeAll { $0.bounds.maxX - box.value.minX <= tolerance }
-            for previous in activeBoxes {
-                if min(previous.bounds.maxY, box.value.maxY) - max(previous.bounds.minY, box.value.minY) > tolerance {
-                    candidates.insert(previous.owner)
-                    candidates.insert(box.key)
+        let order = material.indices.sorted { material[$0].area.bottomLeft.y < material[$1].area.bottomLeft.y }
+        var overlapping = [Bool](repeating: false, count: material.count)
+        var active = [Box]()
+        for (count, index) in order.enumerated() {
+            if count.isMultiple(of: 128) { try Task.checkCancellation() }
+            limit.visits -= active.count
+            guard limit.visits >= 0 else { return nil }
+            let area = material[index].area, bottom = area.bottomLeft.y + tolerance
+            let box = Box(index: index, owner: material[index].owner, minX: min(area.bottomLeft.x, area.topLeft.x) + tolerance,
+                          maxX: max(area.bottomRight.x, area.topRight.x) - tolerance, top: area.topLeft.y)
+            var kept = 0
+            for place in active.indices {
+                let other = active[place]
+                guard other.top > bottom else { continue }
+                if other.minX < box.maxX, other.maxX > box.minX, other.owner != box.owner {
+                    overlapping[other.index] = true
+                    overlapping[index] = true
                 }
+                if kept != place { active[kept] = other }
+                kept += 1
             }
-            activeBoxes.append((box.key, box.value))
+            active.removeLast(active.count - kept)
+            active.append(box)
         }
-        guard !candidates.isEmpty else { return nil }
-
-        let spans = trapezoids.filter { candidates.contains($0.owner) }.sorted { $0.bottomY < $1.bottomY }
-        let ordinates = Set(spans.flatMap { [$0.bottomY, $0.topY] }).sorted()
-        var active = [Trapezoid]()
-        var next = 0
-        var result = Result()
-        // Bound the work of pathological crossing arrangements as well as the
-        // resulting mesh. This budget is shared by all bands in the section.
-        var workRemaining = maximumVertices * 8
-        for (index, bottom) in ordinates.dropLast().enumerated() {
-            if index.isMultiple(of: 128) { try Task.checkCancellation() }
-            let top = ordinates[index + 1]
-            active.removeAll { $0.topY <= bottom }
-            while next < spans.count, spans[next].bottomY <= bottom {
-                active.append(spans[next])
-                next += 1
-            }
-            if active.isEmpty { continue }
-            var boundaries = [Boundary]()
-            boundaries.reserveCapacity(active.count * 2)
-            for span in active {
-                let low = span.edges(at: bottom), high = span.edges(at: top)
-                boundaries.append(Boundary(owner: span.owner, change: 1, bottom: low.x, top: high.x))
-                boundaries.append(Boundary(owner: span.owner, change: -1, bottom: low.y, top: high.y))
-            }
-            workRemaining -= boundaries.count
-            guard workRemaining >= 0,
-                  let divisions = try crossings(of: boundaries, workRemaining: &workRemaining) else { return nil }
-            for (index, division) in zip(divisions, divisions.dropFirst()).enumerated() {
-                if index.isMultiple(of: 128) { try Task.checkCancellation() }
-                workRemaining -= boundaries.count
-                guard workRemaining >= 0 else { return nil }
-                let (lower, upper) = division
-                let middle = (lower + upper) * 0.5
-                let crossed = boundaries.sorted {
-                    let first = $0.x(at: middle), second = $1.x(at: middle)
-                    return first == second ? $0.change > $1.change : first < second
-                }
-                var covered = [Int: Int]()
-                var start: Boundary?
-                let lowerY = bottom + (top - bottom) * lower
-                let upperY = bottom + (top - bottom) * upper
-                for edge in crossed {
-                    let precedingCoverage = min(covered.count, 2)
-                    let count = (covered[edge.owner] ?? 0) + edge.change
-                    covered[edge.owner] = count == 0 ? nil : count
-                    let followingCoverage = min(covered.count, 2)
-                    guard precedingCoverage != followingCoverage else { continue }
-                    if let left = start, (precedingCoverage == 2 || includesNormal),
-                       edge.x(at: middle) - left.x(at: middle) > tolerance {
-                        guard result.normal.count + result.interfering.count + 6 <= maximumVertices else { return nil }
-                        let a = SIMD2(left.x(at: lower), lowerY), b = SIMD2(edge.x(at: lower), lowerY)
-                        let c = SIMD2(edge.x(at: upper), upperY), d = SIMD2(left.x(at: upper), upperY)
-                        if precedingCoverage == 2 { result.interfering.append(contentsOf: [a, b, c, a, c, d]) }
-                        else { result.normal.append(contentsOf: [a, b, c, a, c, d]) }
-                    }
-                    start = followingCoverage == 0 ? nil : edge
-                }
-            }
-        }
-        guard !result.interfering.isEmpty else { return nil }
-        guard includesNormal else { return result }
-        for (index, span) in trapezoids.enumerated() where !candidates.contains(span.owner) {
-            if index.isMultiple(of: 128) { try Task.checkCancellation() }
-            guard result.normal.count + result.interfering.count + 6 <= maximumVertices else { return nil }
-            let a = span.bottomLeft, b = span.bottomRight, c = span.topRight, d = span.topLeft
-            result.normal.append(contentsOf: [a, b, c, a, c, d])
-        }
-        return result
+        return material.indices.filter { overlapping[$0] }.map { material[$0] }
     }
 
-    /// Within one band the section edges are affine. Split at every crossing
-    /// before classifying horizontal intervals so sloping edges meet exactly.
-    private static func crossings(of boundaries: [Boundary], workRemaining: inout Int) throws -> [Double]? {
-        let byBottom = boundaries.sorted { $0.bottom == $1.bottom ? $0.top < $1.top : $0.bottom < $1.bottom }
-        if zip(byBottom, byBottom.dropFirst()).allSatisfy({ $0.top <= $1.top }) { return [0, 1] }
+    private struct Fill: CADSectionFill {
+        private var depths: [Int]
+        private var covering = 0
 
-        let byMinimum = boundaries.sorted { $0.minX < $1.minX }
-        var possible = [Boundary]()
-        var divisions: Set<Double> = [0, 1]
-        for edge in byMinimum {
-            possible.removeAll { $0.maxX <= edge.minX }
-            if workRemaining / 256 != (workRemaining - possible.count) / 256 { try Task.checkCancellation() }
-            workRemaining -= possible.count
-            guard workRemaining >= 0 else { return nil }
-            for other in possible {
-                let low = edge.bottom - other.bottom, high = edge.top - other.top
-                if (low < 0 && high > 0) || (low > 0 && high < 0) {
-                    divisions.insert(low / (low - high))
-                }
-            }
-            possible.append(edge)
+        init(owners: Int) { depths = Array(repeating: 0, count: owners) }
+
+        func covers(edges count: Int) -> Bool { true }
+        mutating func begin() {}
+        mutating func cross(_ edge: CADSectionSweep.Edge) -> Bool {
+            let depth = depths[edge.owner]
+            depths[edge.owner] = depth + edge.change
+            if depth == 0 { covering += 1 } else if depth + edge.change == 0 { covering -= 1 }
+            return covering >= 2
         }
-        return divisions.sorted()
     }
 }

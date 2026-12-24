@@ -540,8 +540,12 @@ final class CADSceneView: NSView {
             }
         ]
         if let section = presentedSectionArgument { metadata["sectionPlane"] = section }
+        if !marksSectionOverlaps { metadata["sectionOverlaps"] = Self.unmarkedSectionOverlaps }
         return metadata
     }
+
+    /// Tells an agent that a sectioned image cannot show its parts to be clear.
+    static let unmarkedSectionOverlaps = "Not marked: this section is too detailed for LAD to find where its parts overlap, so parts drawn without red hatching may still overlap. Section fewer parts at a time to see their overlaps."
 
     /// What the viewport shows now, for a request's record; nil without a design.
     func requestViewport() -> ProjectRequestViewport? {
@@ -607,6 +611,10 @@ final class CADSceneView: NSView {
     private(set) var gridSpacing: Double = 0
     var onGridSpacingChanged: ((Double) -> Void)? {
         didSet { onGridSpacingChanged?(gridSpacing) }
+    }
+    /// Reports each change of `marksSectionOverlaps`.
+    var onSectionOverlapsChanged: (() -> Void)? {
+        didSet { onSectionOverlapsChanged?() }
     }
     var onCameraOrientationChanged: ((SIMD3<Double>, SIMD3<Double>, SIMD3<Double>) -> Void)? {
         didSet { notifyCameraOrientation() }
@@ -952,10 +960,10 @@ final class CADSceneView: NSView {
         updateSectionManipulator()
     }
 
-    private func presentSection(_ plane: CADSectionPlane?, cap: SCNGeometry?, pose: SolidPose?) {
+    private func presentSection(_ plane: CADSectionPlane?, cap: CADViewportSectionCaps.Cap?, pose: SolidPose?) {
         let changed = presentedSectionPlane != plane
         let poseChanged = pose.map { $0.transforms != solidTransforms } ?? false
-        guard changed || poseChanged || sectionCaps.node.geometry !== cap else {
+        guard changed || poseChanged || sectionCaps.shown !== cap else {
             resumeCaptureWaitersIfReady()
             return
         }
@@ -970,7 +978,9 @@ final class CADSceneView: NSView {
         } else {
             clearHover()
         }
+        let marksOverlaps = marksSectionOverlaps
         sectionCaps.show(cap)
+        if marksSectionOverlaps != marksOverlaps { onSectionOverlapsChanged?() }
         updateCallouts()
         if changed {
             for node in edgeNode.childNodes {
@@ -988,6 +998,10 @@ final class CADSceneView: NSView {
         resumeCaptureWaitersIfReady()
         requestRedraw()
     }
+
+    /// Whether the cut on screen hatches every overlap of its parts. While
+    /// false, parts that look clear there may overlap.
+    var marksSectionOverlaps: Bool { sectionCaps.shown?.marksOverlaps ?? true }
 
     private func updateSectionPartOwners(_ parts: [PartNode]?) -> Bool {
         guard sectionParts != parts else { return false }

@@ -12,11 +12,13 @@ private final class WorkspaceViewportReference: ObservableObject {
     weak var window: NSWindow?
     private weak var cube: ViewportOrientationCube?
     @Published private(set) var gridSpacing: Double?
+    @Published private(set) var marksSectionOverlaps = true
 
     func bindViewport(_ view: CADSceneView) {
         guard self.view !== view else { return }
         self.view?.onCameraOrientationChanged = nil
         self.view?.onGridSpacingChanged = nil
+        self.view?.onSectionOverlapsChanged = nil
         self.view = view
         view.onCameraOrientationChanged = { [weak self] right, up, backward in
             self?.cube?.setOrientation(right: right, up: up, backward: backward)
@@ -28,6 +30,13 @@ private final class WorkspaceViewportReference: ObservableObject {
                 guard let self, let view, self.view === view,
                       self.gridSpacing != view.gridSpacing else { return }
                 self.gridSpacing = view.gridSpacing
+            }
+        }
+        view.onSectionOverlapsChanged = { [weak self, weak view] in
+            Task { @MainActor [weak self, weak view] in
+                guard let self, let view, self.view === view,
+                      self.marksSectionOverlaps != view.marksSectionOverlaps else { return }
+                self.marksSectionOverlaps = view.marksSectionOverlaps
             }
         }
     }
@@ -389,6 +398,14 @@ private struct WorkspaceViewer: View {
                                            help: "3D printing version", icon: PrinterIcon().frame(width: 19, height: 19))
                             viewportToggle($state.printLayoutView, label: "3D Printing Layout",
                                            help: "3D printing orientation and layout", icon: PrintLayoutIcon().frame(width: 19, height: 19))
+                        }
+                        if !viewportReference.marksSectionOverlaps {
+                            Text("Overlapping parts not marked")
+                                .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize()
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Palette.panel.opacity(0.93), in: RoundedRectangle(cornerRadius: 9))
+                                .help("This section is too detailed to show where parts overlap")
+                                .accessibilityIdentifier("sectionOverlapsNotice")
                         }
                     }
                     Spacer()

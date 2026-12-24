@@ -50,8 +50,28 @@ enum CADViewportSectionRendering {
         }
     }
 
-    static func hatch(_ material: SCNMaterial, linesOnly: Bool = false) {
+    /// Brings overlaps in front of the caps they lie on. Two triangulations of
+    /// one plane differ in depth by the rounding of their corners, 1/256 of a
+    /// pixel, times the plane's slope. Half a pixel exceeds that until the cut
+    /// is all but edge-on. Moving along the view ray keeps the drawn position.
+    private static let lifting = """
+    #pragma body
+    float4 cadView = scn_node.modelViewTransform * _geometry.position;
+    bool cadParallel = scn_frame.projectionTransform[3][3] > 0.5;
+    float cadPixel = 2.0 * (cadParallel ? 1.0 : abs(cadView.z)) * scn_frame.inverseResolution.y
+        / max(abs(scn_frame.projectionTransform[1][1]), 1e-8);
+    float cadLift = 0.5 * cadPixel + 2e-6 * abs(cadView.z);
+    if (cadParallel) {
+        cadView.z += cadLift;
+    } else {
+        cadView.xyz *= 1.0 - cadLift / max(abs(cadView.z), 1e-8);
+    }
+    _geometry.position = scn_node.inverseModelViewTransform * cadView;
+    """
+
+    static func hatch(_ material: SCNMaterial, linesOnly: Bool = false, lifted: Bool = false) {
         material.shaderModifiers = [.fragment: linesOnly ? hatchLines : hatching]
+        if lifted { material.shaderModifiers?[.geometry] = lifting }
     }
 
     static func setHatchAxis(_ axis: SIMD4<Float>, on material: SCNMaterial) {
@@ -86,10 +106,23 @@ enum CADViewportSectionRendering {
 /// only geometry, and its hatch axis is bound when it is shown.
 @MainActor
 final class CADViewportSectionCaps {
-    private struct Prepared {
-        let cap: SCNGeometry
-        let depth: SCNGeometry?
-        let hatchAxis: SIMD4<Float>
+    /// What one cut shows.
+    @MainActor
+    final class Cap {
+        /// Nil where the cut passes through no material.
+        let geometry: SCNGeometry?
+        /// Whether every overlap of parts in the cut is hatched. Otherwise
+        /// parts that look clear may overlap.
+        let marksOverlaps: Bool
+        fileprivate let depth: SCNGeometry?
+        fileprivate let hatchAxis: SIMD4<Float>
+
+        fileprivate init(geometry: SCNGeometry?, depth: SCNGeometry?, hatchAxis: SIMD4<Float>, marksOverlaps: Bool) {
+            self.geometry = geometry
+            self.depth = depth
+            self.hatchAxis = hatchAxis
+            self.marksOverlaps = marksOverlaps
+        }
     }
 
     private struct MaterialKey: Hashable {
@@ -105,7 +138,7 @@ final class CADViewportSectionCaps {
         let partOwners: [Int: Int]
         let wire: Bool
         let renderer: SCNRenderer?
-        let present: @MainActor (CADSectionPlane?, SCNGeometry?) -> Void
+        let present: @MainActor (CADSectionPlane?, Cap?) -> Void
     }
 
     let node = SCNNode()
@@ -114,7 +147,7 @@ final class CADViewportSectionCaps {
     private let depthNode = SCNNode()
     private let depthMaterial = SCNMaterial()
     private var capMaterials: [MaterialKey: SCNMaterial] = [:]
-    private var prepared: Prepared?
+    private(set) var shown: Cap?
     /// How far the depth copy sits behind the cap; see `CADTranslucency.depthRecess`.
     var depthRecess: Float = 0.01 {
         didSet {
@@ -139,14 +172,13 @@ final class CADViewportSectionCaps {
         CADTranslucency.recess(depthMaterial, by: depthRecess)
     }
 
-    /// Shows the cap this instance prepared most recently, or none.
-    func show(_ cap: SCNGeometry?) {
-        let shown = cap.flatMap { cap in prepared?.cap === cap ? prepared : nil }
-        if let shown {
-            for material in shown.cap.materials { CADViewportSectionRendering.setHatchAxis(shown.hatchAxis, on: material) }
+    func show(_ cap: Cap?) {
+        shown = cap
+        if let cap {
+            for material in cap.geometry?.materials ?? [] { CADViewportSectionRendering.setHatchAxis(cap.hatchAxis, on: material) }
         }
-        node.geometry = shown?.cap
-        depthNode.geometry = shown?.depth
+        node.geometry = cap?.geometry
+        depthNode.geometry = cap?.depth
     }
 
     deinit { task?.cancel() }
@@ -154,7 +186,7 @@ final class CADViewportSectionCaps {
     func update(plane: CADSectionPlane?, mesh: CADViewportPreparedMesh?, transforms: [Int: simd_double4x4],
                 hidden: Set<Int>, partOwners: [Int: Int] = [:], mode: ViewportDisplayMode, renderer: SCNRenderer?,
                 replacingInputs: Bool = false,
-                present: @escaping @MainActor (CADSectionPlane?, SCNGeometry?) -> Void) {
+                present: @escaping @MainActor (CADSectionPlane?, Cap?) -> Void) {
         if replacingInputs || plane == nil || mesh == nil {
             task?.cancel()
             task = nil
@@ -177,23 +209,20 @@ final class CADViewportSectionCaps {
         task = Task { [weak self] in
             let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
-            let geometry: SCNGeometry? = result.flatMap {
-                $0.positions.isEmpty && $0.interferencePositions.isEmpty ? nil : self?.geometry($0, wire: request.wire)
-            }
+            let geometry = result.flatMap { $0.vertexCount == 0 ? nil : self?.geometry($0, wire: request.wire) }
             let depth = geometry.flatMap { self?.depthCopy(of: $0) }
-            let ready: Bool
+            var ready = result != nil
             if let geometry, let renderer = request.renderer {
                 ready = await withCheckedContinuation { continuation in
                     renderer.prepare([geometry] + (depth.map { [$0] } ?? [])) { continuation.resume(returning: $0) }
                 }
-            } else {
-                ready = geometry != nil
             }
             guard !Task.isCancelled, let self else { return }
             self.task = nil
-            if let geometry, let result { self.prepared = Prepared(cap: geometry, depth: depth, hatchAxis: result.hatchAxis) }
             self.startNext()
-            request.present(request.plane, ready ? geometry : nil)
+            request.present(request.plane, Cap(geometry: ready ? geometry : nil, depth: ready ? depth : nil,
+                                               hatchAxis: result?.hatchAxis ?? .zero,
+                                               marksOverlaps: ready && result?.marksOverlaps == true))
         }
     }
 
@@ -219,32 +248,29 @@ final class CADViewportSectionCaps {
         material.isDoubleSided = true
         material.readsFromDepthBuffer = !wire
         material.writesToDepthBuffer = !wire
-        if interference || !wire { CADViewportSectionRendering.hatch(material, linesOnly: wire) }
+        if interference || !wire { CADViewportSectionRendering.hatch(material, linesOnly: wire, lifted: interference && !wire) }
         capMaterials[key] = material
         return material
     }
 
     private func geometry(_ cap: CADSectionCapMesh, wire: Bool) -> SCNGeometry {
-        let points = cap.interferencePositions.isEmpty ? cap.positions : cap.positions + cap.interferencePositions
-        let positions = points.withUnsafeBufferPointer { Data(buffer: $0) }
-        let vertices = SCNGeometrySource(data: positions, semantic: .vertex, vectorCount: points.count,
+        let vertices = SCNGeometrySource(data: cap.vertices, semantic: .vertex, vectorCount: cap.vertexCount,
                                         usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
                                         dataOffset: 0, dataStride: MemoryLayout<SIMD3<Float>>.stride)
+        func element(_ indices: Data, lines: Bool) -> SCNGeometryElement {
+            SCNGeometryElement(data: indices, primitiveType: lines ? .line : .triangles,
+                               primitiveCount: indices.count / MemoryLayout<UInt32>.size / (lines ? 2 : 3),
+                               bytesPerIndex: MemoryLayout<UInt32>.size)
+        }
         var elements = [SCNGeometryElement]()
         var materials = [SCNMaterial]()
-
-        func appendElement(_ range: Range<Int>, lines: Bool, interference: Bool) {
-            let indices = Array(UInt32(range.lowerBound)..<UInt32(range.upperBound)).withUnsafeBufferPointer { Data(buffer: $0) }
-            elements.append(SCNGeometryElement(data: indices, primitiveType: lines ? .line : .triangles,
-                                               primitiveCount: range.count / (lines ? 2 : 3), bytesPerIndex: MemoryLayout<UInt32>.size))
-            materials.append(material(interference: interference, wire: wire))
+        if !cap.materialIndices.isEmpty {
+            elements.append(element(cap.materialIndices, lines: wire))
+            materials.append(material(interference: false, wire: wire))
         }
-
-        if !cap.positions.isEmpty {
-            appendElement(0..<cap.positions.count, lines: wire, interference: false)
-        }
-        if !cap.interferencePositions.isEmpty {
-            appendElement(cap.positions.count..<points.count, lines: false, interference: true)
+        if !cap.overlapIndices.isEmpty {
+            elements.append(element(cap.overlapIndices, lines: false))
+            materials.append(material(interference: true, wire: wire))
         }
         let geometry = SCNGeometry(sources: [vertices], elements: elements)
         geometry.materials = materials
@@ -253,25 +279,34 @@ final class CADViewportSectionCaps {
 }
 
 struct CADSectionCapMesh: Sendable {
-    private(set) var positions = [SIMD3<Float>]()
-    private(set) var interferencePositions = [SIMD3<Float>]()
+    /// Drawing buffers, complete before they reach the main actor.
+    private(set) var vertices = Data()
+    /// Triangles of the cut through the parts, or its outlines as lines.
+    private(set) var materialIndices = Data()
+    /// Triangles where parts overlap, which lie on those of the parts.
+    private(set) var overlapIndices = Data()
+    /// Whether every overlap in the cut was found.
+    private(set) var marksOverlaps = false
     let hatchAxis: SIMD4<Float>
+    var vertexCount: Int { vertices.count / MemoryLayout<SIMD3<Float>>.stride }
 
-    private struct Segment {
-        let start: SIMD2<Double>
-        let end: SIMD2<Double>
+    /// Bounds the work and memory of one cut. A mesh of a million triangles,
+    /// the most LAD displays, stays within it unless edges cross without end,
+    /// as in fine gratings across each other.
+    private static let limit = CADSectionSweep.Limit(visits: 200_000_000, trapezoids: 600_000)
 
-        var minY: Double { min(start.y, end.y) }
-        var maxY: Double { max(start.y, end.y) }
-
-        func x(at y: Double) -> Double {
-            start.x + (end.x - start.x) * ((y - start.y) / (end.y - start.y))
+    private struct Contours: CADSectionFill {
+        private var inside = false
+        /// An incomplete contour (for example an open synthetic preview)
+        /// should never close over a cavity by guessing.
+        func covers(edges count: Int) -> Bool { count.isMultiple(of: 2) }
+        mutating func begin() { inside = false }
+        mutating func cross(_ edge: CADSectionSweep.Edge) -> Bool {
+            inside.toggle()
+            return inside
         }
     }
 
-    /// The cap plane sees each solid independently. Pairing intersections
-    /// across each slab fills material by odd/even coverage, including
-    /// concave sections, separate islands and holes in one solid.
     init(mesh: CADViewportPreparedMesh, plane: CADSectionPlane,
          transforms: [Int: simd_double4x4], hidden: Set<Int>, partOwners: [Int: Int], wire: Bool) throws {
         let span = Self.span(mesh.mesh.bounds)
@@ -280,14 +315,15 @@ struct CADSectionCapMesh: Sendable {
         // The fixed center keeps the pattern in place while the hub moves.
         hatchAxis = SIMD4(SIMD3<Float>(axis), Float(-simd_dot(axis, plane.center)))
         let coordinateTolerance = max(1e-12, span * 1e-10)
-        let maximumVertices = 600_000
         func snap(_ value: Double) -> Double {
             (value / coordinateTolerance).rounded() * coordinateTolerance
         }
         let worldPlane = SIMD4(plane.normal, -simd_dot(plane.normal, plane.origin))
-        // Plane coordinates are centered near the geometry to preserve precision.
-        let worldHorizontal = SIMD4(plane.horizontal, -simd_dot(plane.horizontal, plane.origin))
-        let worldVertical = SIMD4(plane.vertical, -simd_dot(plane.vertical, plane.origin))
+        let basis = Basis(plane: plane, bounds: mesh.mesh.bounds)
+        // Outlines have two corners for each line, areas four.
+        var corners = [SIMD3<Float>]()
+        let worldHorizontal = SIMD4(basis.horizontal, -simd_dot(basis.horizontal, basis.origin))
+        let worldVertical = SIMD4(basis.vertical, -simd_dot(basis.vertical, basis.origin))
 
         let sections = mesh.groups.sorted { $0.key < $1.key }.compactMap { solid, indices
             -> (solid: Int, indices: [Int32], transform: simd_double4x4, plane: SIMD4<Double>)? in
@@ -297,8 +333,10 @@ struct CADSectionCapMesh: Sendable {
             if let bounds = mesh.solidBounds[solid], !Self.intersects(bounds, plane: localPlane) { return nil }
             return (solid, indices, transform, localPlane)
         }
-        var trapezoids = [CADSectionInterference.Trapezoid]()
-        var collectInterference = Set(sections.map { partOwners[$0.solid] ?? $0.solid }).count > 1
+        let findsOverlaps = Set(sections.map { partOwners[$0.solid] ?? $0.solid }).count > 1
+        var material = [CADSectionInterference.Material]()
+        var isComplete = true
+        var limit = Self.limit
 
         for (solid, indices, transform, localPlane) in sections {
             try Task.checkCancellation()
@@ -321,7 +359,7 @@ struct CADSectionCapMesh: Sendable {
                 if db <= 0, da > 0 { return project(b + db / (db - da) * (a - b)) }
                 return nil
             }
-            var segments = [Segment]()
+            var segments = [(start: SIMD2<Double>, end: SIMD2<Double>)]()
             var retained = false
             for index in stride(from: 0, to: indices.count, by: 3) {
                 if index.isMultiple(of: 768) { try Task.checkCancellation() }
@@ -331,9 +369,9 @@ struct CADSectionCapMesh: Sendable {
                 guard min(da, db, dc) <= 0, max(da, db, dc) > 0 else { continue }
                 if let start = crossing(a, da, b, db) {
                     guard let end = crossing(b, db, c, dc) ?? crossing(c, dc, a, da), start != end else { continue }
-                    segments.append(Segment(start: start, end: end))
+                    segments.append((start, end))
                 } else if let start = crossing(b, db, c, dc), let end = crossing(c, dc, a, da), start != end {
-                    segments.append(Segment(start: start, end: end))
+                    segments.append((start, end))
                 }
             }
             guard retained else { continue }
@@ -341,75 +379,76 @@ struct CADSectionCapMesh: Sendable {
             if wire {
                 for (index, segment) in segments.enumerated() {
                     if index.isMultiple(of: 768) { try Task.checkCancellation() }
-                    guard positions.count + 2 <= maximumVertices else { return }
-                    append(segment.start, in: plane)
-                    append(segment.end, in: plane)
+                    corners.append(basis.world(segment.start))
+                    corners.append(basis.world(segment.end))
                 }
-                if !collectInterference { continue }
+                if !findsOverlaps || !isComplete { continue }
             }
-            let sides = segments.filter { $0.minY < $0.maxY }.sorted { $0.minY < $1.minY }
-            let ordinates = Set(sides.flatMap { [$0.minY, $0.maxY] }).sorted()
-            var active = [Segment]()
-            var start = 0
-            let solidStart = positions.count
-            var exceededBudget = false
-            for (index, y) in ordinates.dropLast().enumerated() {
-                if index.isMultiple(of: 128) { try Task.checkCancellation() }
-                let topY = ordinates[index + 1]
-                active.removeAll { $0.maxY <= y }
-                while start < sides.count, sides[start].minY <= y {
-                    active.append(sides[start])
-                    start += 1
-                }
-                // An incomplete contour (for example an open synthetic
-                // preview) should never close over a cavity by guessing.
-                guard active.count.isMultiple(of: 2) else { continue }
-                let midY = (y + topY) * 0.5
-                let crossed = active.map { (x: $0.x(at: midY), edge: $0) }.sorted { $0.x < $1.x }
-                for index in stride(from: 0, to: crossed.count, by: 2) {
-                    let left = crossed[index], right = crossed[index + 1]
-                    guard right.x - left.x > coordinateTolerance else { continue }
-                    if !wire, positions.count + 6 > maximumVertices {
-                        exceededBudget = true
-                        break
-                    }
-                    let a = SIMD2(left.edge.x(at: y), y), b = SIMD2(right.edge.x(at: y), y)
-                    let c = SIMD2(right.edge.x(at: topY), topY), d = SIMD2(left.edge.x(at: topY), topY)
-                    if !wire {
-                        for point in [a, b, c, a, c, d] { append(point, in: plane) }
-                    }
-                    if collectInterference {
-                        if trapezoids.count < maximumVertices / 6 {
-                            trapezoids.append(.init(owner: partOwners[solid] ?? solid, bottomLeft: a, bottomRight: b, topRight: c, topLeft: d))
-                        } else {
-                            // Ignore incomplete overlap candidates while retaining the ordinary wire contours.
-                            trapezoids.removeAll()
-                            collectInterference = false
-                        }
-                    }
-                }
-                if exceededBudget || (wire && !collectInterference) { break }
+            var edges = [CADSectionSweep.Edge]()
+            edges.reserveCapacity(segments.count)
+            for segment in segments where segment.start.y != segment.end.y {
+                edges.append(segment.start.y < segment.end.y ? .init(start: segment.start, end: segment.end)
+                             : .init(start: segment.end, end: segment.start))
             }
-            if exceededBudget {
-                positions.removeSubrange(solidStart...)
-                return
+            var contours = Contours()
+            guard let areas = try CADSectionSweep.trapezoids(between: edges, filling: &contours, tolerance: coordinateTolerance,
+                                                             limit: &limit) else {
+                isComplete = false
+                if wire { continue } else { break }
+            }
+            if !wire { for area in areas { corners.append(contentsOf: basis.corners(of: area)) } }
+            if findsOverlaps {
+                let owner = partOwners[solid] ?? solid
+                material.append(contentsOf: areas.map { .init(owner: owner, area: $0) })
             }
         }
-        let availableVertices = wire ? maximumVertices - positions.count : maximumVertices
-        if collectInterference, let overlap = try CADSectionInterference.triangulate(
-            trapezoids, tolerance: coordinateTolerance, maximumVertices: availableVertices, includesNormal: !wire
-        ) {
-            if !wire { positions = overlap.normal.map { Self.world($0, in: plane) } }
-            interferencePositions = overlap.interfering.map { Self.world($0, in: plane) }
+        let count = corners.count
+        materialIndices = wire ? Self.data(Array(0..<UInt32(count))) : Self.quads(0..<count)
+        if isComplete, findsOverlaps {
+            if let overlaps = try CADSectionInterference.overlaps(in: material, tolerance: coordinateTolerance, limit: Self.limit) {
+                for area in overlaps { corners.append(contentsOf: basis.corners(of: area)) }
+                overlapIndices = Self.quads(count..<corners.count)
+            } else {
+                isComplete = false
+            }
         }
+        marksOverlaps = isComplete
+        vertices = Self.data(corners)
     }
 
-    private mutating func append(_ uv: SIMD2<Double>, in plane: CADSectionPlane) {
-        positions.append(Self.world(uv, in: plane))
+    private static func data<T>(_ values: [T]) -> Data { values.withUnsafeBufferPointer { Data(buffer: $0) } }
+
+    private static func quads(_ corners: Range<Int>) -> Data {
+        var indices = [UInt32]()
+        indices.reserveCapacity(corners.count / 4 * 6)
+        for corner in stride(from: UInt32(corners.lowerBound), to: UInt32(corners.upperBound), by: 4) {
+            for offset: UInt32 in [0, 1, 2, 0, 2, 3] { indices.append(corner + offset) }
+        }
+        return data(indices)
     }
 
-    private static func world(_ uv: SIMD2<Double>, in plane: CADSectionPlane) -> SIMD3<Float> {
-        SIMD3<Float>(plane.origin + uv.x * plane.horizontal + uv.y * plane.vertical)
+    /// Coordinates in the cut that follow from the cut alone. The plane's own
+    /// can follow the camera that placed it, and what is found and drawn must not.
+    private struct Basis {
+        let origin, horizontal, vertical: SIMD3<Double>
+
+        init(plane: CADSectionPlane, bounds: [Double]) {
+            // Near the geometry, to preserve precision.
+            let center = bounds.count == 6 ? SIMD3(bounds[0] + bounds[3], bounds[1] + bounds[4], bounds[2] + bounds[5]) / 2 : plane.origin
+            origin = center - plane.normal * simd_dot(plane.normal, center - plane.origin)
+            let size = abs(plane.normal)
+            let up = size.z <= size.x && size.z <= size.y ? SIMD3(0.0, 0, 1) : size.y <= size.x ? SIMD3(0.0, 1, 0) : SIMD3(1.0, 0, 0)
+            horizontal = simd_normalize(simd_cross(up, plane.normal))
+            vertical = simd_cross(plane.normal, horizontal)
+        }
+
+        func world(_ uv: SIMD2<Double>) -> SIMD3<Float> {
+            SIMD3<Float>(origin + uv.x * horizontal + uv.y * vertical)
+        }
+
+        func corners(of area: CADSectionSweep.Trapezoid) -> [SIMD3<Float>] {
+            [world(area.bottomLeft), world(area.bottomRight), world(area.topRight), world(area.topLeft)]
+        }
     }
 
     private static func span(_ bounds: [Double]) -> Double {

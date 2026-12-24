@@ -264,15 +264,15 @@ final class ViewportSectionRenderingTests: XCTestCase {
         let latestReady = expectation(description: "Newest section cap prepared")
         var presented: [CADSectionPlane] = []
         func request(_ cut: CADSectionPlane) {
-            caps.update(plane: cut, mesh: mesh, transforms: [:], hidden: [], mode: .edges, renderer: nil) { plane, geometry in
-                guard let plane, let geometry else {
+            caps.update(plane: cut, mesh: mesh, transforms: [:], hidden: [], mode: .edges, renderer: nil) { plane, cap in
+                guard let plane, let geometry = cap?.geometry else {
                     XCTFail("Moving an intersecting cut must publish its matching cap.")
                     return
                 }
                 let offset = plane.value(for: .offset)
                 XCTAssertEqual(Double(geometry.boundingBox.min.x), offset, accuracy: 1e-6)
                 XCTAssertEqual(Double(geometry.boundingBox.max.x), offset, accuracy: 1e-6)
-                caps.node.geometry = geometry
+                caps.show(cap)
                 presented.append(plane)
                 if plane == initial { initialReady.fulfill() }
                 if plane == firstMove { XCTAssertTrue(caps.isPreparing) }
@@ -300,24 +300,25 @@ final class ViewportSectionRenderingTests: XCTestCase {
         let initial = try XCTUnwrap(CADSectionPlane(bounds: preview.bounds, toward: SIMD3(1, 0, 0)))
         let swung = try XCTUnwrap(initial.setting(30, for: .horizontal))
         let caps = CADViewportSectionCaps()
-        func cap(for plane: CADSectionPlane) async throws -> SCNGeometry {
-            let geometry = await withCheckedContinuation { (continuation: CheckedContinuation<SCNGeometry?, Never>) in
-                caps.update(plane: plane, mesh: mesh, transforms: [:], hidden: [], mode: .edges, renderer: nil) { _, geometry in
-                    continuation.resume(returning: geometry)
+        func prepare(_ plane: CADSectionPlane) async -> CADViewportSectionCaps.Cap? {
+            await withCheckedContinuation { continuation in
+                caps.update(plane: plane, mesh: mesh, transforms: [:], hidden: [], mode: .edges, renderer: nil) { _, cap in
+                    continuation.resume(returning: cap)
                 }
             }
-            return try XCTUnwrap(geometry)
         }
         func hatchAxis(of material: SCNMaterial) throws -> SCNVector4 {
             try XCTUnwrap((material.value(forKey: "cadSectionHatchAxis") as? NSValue)?.scnVector4Value)
         }
 
-        let first = try await cap(for: initial)
-        caps.show(first)
+        let initialCap = await prepare(initial)
+        caps.show(initialCap)
+        let first = try XCTUnwrap(initialCap?.geometry)
         XCTAssertEqual(first.materials.count, 2)
         let shown = try first.materials.map(hatchAxis)
         let depth = try XCTUnwrap(caps.node.childNodes.first?.geometry?.firstMaterial)
-        let second = try await cap(for: swung)
+        let swungCap = await prepare(swung)
+        let second = try XCTUnwrap(swungCap?.geometry)
         XCTAssertFalse(second === first)
         XCTAssertEqual(second.materials.count, first.materials.count)
         for (old, new) in zip(first.materials, second.materials) { XCTAssertIdentical(old, new) }
@@ -325,7 +326,7 @@ final class ViewportSectionRenderingTests: XCTestCase {
         for (material, axis) in zip(first.materials, shown) {
             XCTAssertTrue(SCNVector4EqualToVector4(try hatchAxis(of: material), axis))
         }
-        caps.show(second)
+        caps.show(swungCap)
         for (material, axis) in zip(second.materials, shown) {
             XCTAssertFalse(SCNVector4EqualToVector4(try hatchAxis(of: material), axis))
         }

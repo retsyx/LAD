@@ -2024,6 +2024,7 @@ final class CADAgentTools {
         // One frame per step as it arrives, through the real renderer.
         let tile = CADAgentContactSheet.tileSize(count: demonstration.steps.count)
         var frames = [(png: Data, label: String)]()
+        var sectionOverlaps = [Int: Any]()
         for (index, step) in demonstration.steps.enumerated() {
             let scene = try await demonstrationScene(staged, step: index, progress: 1, artifact: artifact)
             let captured = try await CADAgentRenderer.renderWithMetadata(preview: scene.exploded, display: .edges,
@@ -2031,6 +2032,7 @@ final class CADAgentTools {
                 height: tile.height, camera: scene.camera ?? CADAgentCamera(), sectionPlane: scene.section,
                 agentHighlight: scene.highlight, ghostedSolids: scene.ghostedSolids, fitsVisibleParts: false)
             try checkCancellation()
+            sectionOverlaps[index] = captured.metadata["sectionOverlaps"]
             frames.append((captured.png, "Step \(index)" + (step.caption.map { " · " + $0 } ?? "")))
         }
         let sheet = try CADAgentContactSheet.compose(frames, tileWidth: tile.width, tileHeight: tile.height)
@@ -2048,6 +2050,7 @@ final class CADAgentTools {
                                          "hold": step.hold, "applied": applied[index]]
             if let caption = step.caption { report["caption"] = caption }
             if let positions = step.jointPositions { report["jointPositions"] = positions }
+            if let overlaps = sectionOverlaps[index] { report["sectionOverlaps"] = overlaps }
             if let dimensions = step.dimensions, !dimensions.isEmpty {
                 report["dimensions"] = dimensions.map { dimension -> [String: Any] in
                     let ends = [dimension.from, dimension.to].map { $0.feature?.id.id ?? $0.part?.partID ?? "" }
