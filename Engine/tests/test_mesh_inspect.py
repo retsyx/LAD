@@ -10,6 +10,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import mesh_inspect
 from mesh_fit import fit
 from mesh_inspect import inspect
 from worker import _shape_measurements
@@ -231,6 +232,37 @@ class InspectTests(unittest.TestCase):
         record=grown["payload"]
         shrunk=inspect(c,self.revision,{"kind":"shrink","evidence_ref":record["id"],"distance":0},lambda _:record)
         self.assertEqual(shrunk["payload"]["source_selection"],record["source_selection"])
+
+    def test_region_boundaries_visit_only_their_own_edges(self):
+        # A sheet of 30 x 30 squares with holes, and fins that stand on some of its edges.
+        side=31;vertices=[[i,j,0] for i in range(side) for j in range(side)]+[[i,1.5,1] for i in range(side)]
+        squares=[(i,j) for i in range(side-1) for j in range(side-1) if (i*7+j*3)%11]
+        corners=lambda i,j:(i*side+j,(i+1)*side+j,(i+1)*side+j+1,i*side+j+1)
+        triangles=[[a,b,c] for i,j in squares for a,b,c,_ in (corners(i,j),)]+[[a,c,d] for i,j in squares for a,_,c,d in (corners(i,j),)]
+        triangles+=[[i*side,side*side+i,i*side+1] for i in range(0,side,3)]
+        selected=[tid for tid in range(len(triangles)) if (tid*tid*tid+5*tid)%13<3]
+        c=context(vertices,triangles);regions=inspect(c,self.revision,{"kind":"select","triangle_ids":selected})["payload"]["regions"]
+        # Every edge of the mesh in the order in which its triangles first name it.
+        uses={}
+        for tid,(a,b,c_) in enumerate(triangles):
+            for edge in ((a,b),(b,c_),(c_,a)):uses.setdefault(tuple(sorted(edge)),[]).append(tid)
+        self.assertGreater(len(regions),100)
+        for region in regions:
+            expected=[]
+            for edge,tids in uses.items():
+                owners=[tid for tid in tids if tid in region["triangle_ids"]]
+                if owners and not len(tids)==len(owners)==2:
+                    expected.append({"edge_vertices":list(edge),"triangle_ids":owners,"kind":{1:"source_boundary",2:"selection_boundary"}.get(len(tids),"nonmanifold")})
+            self.assertEqual(region["boundary"],expected)
+        self.assertEqual({edge["kind"] for region in regions for edge in region["boundary"]},{"source_boundary","selection_boundary","nonmanifold"})
+        # The work follows the size of the region, not that of the mesh.
+        class Counted(dict):
+            visited=0
+            def __getitem__(self,key):self.visited+=1;return super().__getitem__(key)
+            def items(self):self.visited+=len(self);return super().items()
+        analysis=mesh_inspect._analysis(c);edges=Counted(analysis["edges"])
+        for region in regions:mesh_inspect._boundary({**analysis,"edges":edges},set(region["triangle_ids"]))
+        self.assertLessEqual(edges.visited,2*3*len(selected))
 
     def test_nonmanifold_crossing_and_degenerate_geometry_are_reported(self):
         c=context([[0,0,0],[1,0,0],[0,1,0],[0,-1,0],[0,0,1],[2,0,0]],[[0,1,2],[1,0,3],[0,1,4],[0,1,5]])

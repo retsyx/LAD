@@ -33,8 +33,9 @@ def connected_components(indices, adjacency):
     """Sorted connected groups of indices, ordered by their smallest member."""
     remaining = set(int(index) for index in indices)
     groups = []
-    while remaining:
-        seed = min(remaining)
+    for seed in sorted(remaining):
+        if seed not in remaining:
+            continue
         remaining.remove(seed)
         stack, group = [seed], []
         while stack:

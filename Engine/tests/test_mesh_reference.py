@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -121,6 +122,11 @@ class SharedReferenceTests(unittest.TestCase):
             mesh_reference.canonical_digest(float("nan"))
         adjacency = {1: {4}, 2: set(), 4: {1, 7}, 7: {4, 9}, 9: {7}}
         self.assertEqual(mesh_reference.connected_components([9, 7, 4, 2, 1], adjacency), [[1, 4, 7, 9], [2]])
+        # Thousands of components take one pass, not a search for each.
+        alone = range(40_000, 0, -1)
+        started = time.process_time()
+        self.assertEqual(mesh_reference.connected_components(alone, dict.fromkeys(alone, ())), [[i] for i in range(1, 40_001)])
+        self.assertLess(time.process_time() - started, 1)
         faces = np.asarray([[[0., 0, 0], [2, 0, 0], [0, 2, 0]],
                             [[5., 0, 0], [5, 0, 0], [5, 0, 0]],
                             [[0., 0, 3], [2, 0, 3], [4, 0, 3]]])

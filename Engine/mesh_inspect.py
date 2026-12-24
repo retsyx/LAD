@@ -425,10 +425,14 @@ def _measure(analysis,selection):
 
 
 def _boundary(analysis,selection):
-    selected=set(selection);result=[]
-    for edge,uses in analysis["edges"].items():
-        owners=[tid for tid,_ in uses if tid in selected]
-        if owners and (len(uses)!=2 or len(owners)!=2):
+    edges,sides=analysis["edges"],analysis["triangle_edges"];result=[]
+    def order(edge):
+        first=edges[edge][0][0];return first,sides[first].index(edge)
+    # A selection can have thousands of regions, so only the edges of this one are
+    # visited, in the order in which the whole mesh lists them.
+    for edge in sorted({edge for tid in selection for edge in sides[tid]},key=order):
+        uses=edges[edge];owners=[tid for tid,_ in uses if tid in selection]
+        if len(uses)!=2 or len(owners)!=2:
             result.append({"edge_vertices":[int(analysis["representative_vertices"][v]) for v in edge],"triangle_ids":owners,
                            "kind":"nonmanifold" if len(uses)>2 else "source_boundary" if len(uses)==1 else "selection_boundary"})
     return result
