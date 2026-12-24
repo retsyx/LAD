@@ -267,7 +267,8 @@ checks. Unsupported enclosures, stale dependencies or exhausted budgets yield
 
 `lad_mesh_export_step(contextID, revisionID, comparisonID, path?)` requires a
 matching full accepted report. It validates solid STEP readback and compares the
-readback against the original source under the same allowance. An unaccepted
+readback against the original source under the same allowance. A refused export
+keeps no file and gives the reasons in `diagnostics`. An unaccepted
 reconstruction artifact cannot bypass this gate through `lad_export_step`.
 An explicit intermediate-delivery choice leaves this checked-export gate intact.
 

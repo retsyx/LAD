@@ -18,7 +18,9 @@ remainder enclosure for trigonometry (not libm sin/cos accuracy assumptions).
 The OCCT geometric coefficients and pcurves returned by the kernel are the
 engineering representation being verified.  Native representation validity and
 edge/pcurve consistency must be checked separately by the caller.  The report
-records this scope, including closure of UV endpoint roundoff-sized gaps.
+records this scope.  Where two curves of a trim end apart, within the tolerance
+of the corner they share, a straight segment closes the gap and its physical
+size is taken off the allowance.
 """
 from __future__ import annotations
 
@@ -272,10 +274,12 @@ class _Face:
         raise _Unsupported("Could not establish an interior surface witness")
 
     def _enclose_trims(self, face, trim_error):
+        from OCP.BRep import BRep_Tool
         from OCP.BRepTools import BRepTools_WireExplorer
         from OCP.BRepAdaptor import BRepAdaptor_Curve2d
         from OCP.TopAbs import TopAbs_REVERSED
 
+        self._eval_cache = {}
         self.loops = []
         boxes = []
         self.capsules = []
@@ -292,15 +296,22 @@ class _Face:
                     nodes.reverse()
                     segment_boxes.reverse()
                     capsules.reverse()
+                # The corner between this curve and the one before it.
+                corner = BRep_Tool.Pnt_s(explorer.CurrentVertex()).Coord()
+                edge_tolerance = BRep_Tool.Tolerance_s(edge)
+                tolerance = max(edge_tolerance, BRep_Tool.Tolerance_s(explorer.CurrentVertex()))
                 if points:
-                    self._join(points[-1], nodes[0], boxes)
+                    self._join(points[-1], nodes[0], corner, max(tolerance, previous_tolerance), boxes)
+                else:
+                    first_corner, first_tolerance = corner, tolerance
+                previous_tolerance = edge_tolerance
                 points.extend(nodes)
                 boxes.extend(segment_boxes)
                 self.capsules.extend(capsules)
                 explorer.Next()
             if len(points) < 2:
                 raise _Unsupported("A trim wire has no supported curve evidence")
-            self._join(points[-1], points[0], boxes)
+            self._join(points[-1], points[0], first_corner, max(first_tolerance, previous_tolerance), boxes)
             points.append(points[0])
             self.loops.append(np.array(points, dtype=float))
         if not boxes:
@@ -321,13 +332,19 @@ class _Face:
         # approximate metrics never enter an acceptance bound.
         self.metric = np.array([max(self.lu, 1e-30), max(self.lv, 1e-30)])
         self.boundary_tree = cKDTree(self.boundary_centers * self.metric)
-        self._eval_cache = {}
 
-    def _join(self, a, b, boxes):
-        scale = max(1.0, *(abs(x) for x in (*a, *b)))
+    def _join(self, a, b, corner, tolerance, boxes):
+        """Close the trim straight from the end of one curve to the start of
+        the next.  trim_padding carries the gap into both bounds."""
+        if a != b:
+            # The middle tells a gap from a whole turn around the surface,
+            # whose two ends are the same point in space.
+            middle = (a[0] * 0.5 + b[0] * 0.5, a[1] * 0.5 + b[1] * 0.5)
+            reach = max(_difference_upper(self.evaluate(uv), corner) for uv in (a, middle, b))
+            if reach > tolerance:
+                raise _Unsupported(f"The outline of a {self.kind} face is open: a gap between two of its curves reaches "
+                                   f"{reach:.3g} mm from their corner, which has a tolerance of {tolerance:.3g} mm")
         gap = _norm_upper((_I(a[0]) - b[0], _I(a[1]) - b[1]))
-        if gap > 512 * _EPS * scale:
-            raise _Unsupported("UV trim endpoints do not close to arithmetic precision")
         self.max_trim_closure = max(self.max_trim_closure, gap)
         radius = self.max_trim_endpoint_enclosure
         boxes.append([(_I(min(a[0], b[0])) - radius).lo,
@@ -797,7 +814,7 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
             "lower_bounds": "zero (no infeasibility claim from upper-bound failure)",
             "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "nonperiodic_bspline", "bezier"],
             "supported_trims": ["line", "circle", "ellipse", "nonperiodic_bspline", "bezier"],
-            "representation_assumption": "caller checks native BRep/pcurve validity; UV endpoint gaps may close only within 512 binary64 eps of UV coordinate scale",
+            "representation_assumption": "caller checks native BRep/pcurve validity; gaps between the curves of a trim close straight, only within the tolerance of the corner they share, and trim_endpoint_physical_padding takes them off the allowance",
         },
     }
     def failure(message, code="INSUFFICIENT_VERIFICATION"):
@@ -823,7 +840,7 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
         arithmetic_margin = _up(arithmetic_margin + trim_padding)
         working = _down(max_deviation - arithmetic_margin)
         if working <= 0:
-            return failure("Trim endpoint arithmetic padding exhausts the deviation allowance")
+            return failure(f"The gaps in the outlines of faces, up to {trim_padding:.3g} mm, use up the deviation allowance")
         mesh = _Mesh(triangles)
         serial = 0
         used = 0

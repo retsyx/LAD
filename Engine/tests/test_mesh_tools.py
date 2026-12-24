@@ -228,6 +228,63 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
             self.assertFalse(record["payload"]["commit_eligible"])
             self.assertIn("The boundary of solid[0] is broken",json.dumps(record["diagnostics"]))
 
+    def accepted_part(self,calls,program):
+        """The assets for exporting an accepted reconstruction of a program's own mesh."""
+        import cadquery as cq
+        scope={"cq":cq};exec(program,scope)
+        vertices,triangles=scope["result"].val().copy(mesh=False).tessellate(.03,.3)
+        policy={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"}}
+        _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.3},policyAsset=policy,
+                              sourceAsset={"vertices":[point.toTuple() for point in vertices],"triangles":[list(triangle) for triangle in triangles]})
+        context=opened["payload"]["context"]
+        _,edited,folder=calls.call("try_edit",contextAsset=context,revisionAsset=opened["payload"]["revision"],
+                                   editAsset={"kind":"body","operation":"program_replace"},programAsset=("import cadquery as cq\n"+program).encode())
+        revision={**{key:value for key,value in edited["payload"].items() if key not in ("quick_comparison","base_revision","commit_eligible","state")},"id":"r1"}
+        assets={"contextAsset":context,"revisionAsset":revision,"brepAsset":(folder/"model.brep").read_bytes()}
+        _,compared,_=calls.call("compare",options={"quality":"final"},**assets)
+        self.assertEqual(compared["payload"]["acceptance"],"pass",compared["payload"]["geometry"].get("verification_issues"))
+        return {**assets,"comparisonAsset":compared["payload"]}
+
+    def test_accepted_parts_that_are_not_boxes_export_a_checked_step(self):
+        import cadquery as cq
+        turned=".rotate((0,0,0),(1,2,3),37)\n"
+        for name,program in {"filleted":"result = cq.Workplane().box(8,6,4).edges('|Z').fillet(1)\n",
+                             "turned and filleted":"result = cq.Workplane().box(8,6,4).edges('|Z').fillet(1)"+turned,
+                             "slanted":"result = cq.Workplane().polyline([(0,0),(8.3,.7),(7.1,4.9),(-1.3,3.7)]).close().extrude(3)\n",
+                             "cut cone":"result = cq.Workplane(cq.Solid.makeCone(3,1.5,4)).cut(cq.Workplane().box(10,10,2).translate((0,0,4)).rotate((0,0,0),(1,0,0),12))\n"}.items():
+            with self.subTest(part=name),tempfile.TemporaryDirectory() as directory:
+                calls=WorkerCalls(directory)
+                assets=self.accepted_part(calls,program)
+                metadata,exported,folder=calls.call("export_step",**assets)
+                self.assertEqual(exported["status"],"ok",exported["diagnostics"])
+                self.assertTrue(metadata["step_available"])
+                self.assertEqual(exported["payload"]["step_sha256"],hashlib.sha256((folder/"export.step").read_bytes()).hexdigest())
+                scope={"cq":cq};exec(program,scope)
+                self.assertAlmostEqual(cq.importers.importStep(str(folder/"export.step")).val().Volume(),scope["result"].val().Volume(),places=4)
+
+    def test_a_refused_export_keeps_no_file_and_says_why(self):
+        import cadquery as cq
+        import mesh_bounds
+        import worker
+        def another_part(shape,path,cadquery,stats,colors=None):
+            worker.write_step([cq.Solid.makeBox(2,3,4.4)],path,cadquery)
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            assets=self.accepted_part(calls,"result = cq.Workplane().box(2,3,4,centered=False)\n")
+            for code,patch,reason in (
+                    ("STEP_READBACK_DIFFERS",mock.patch.object(worker,"write_verified_step",another_part),"observed_sharp_features"),
+                    ("STEP_READBACK_INCONCLUSIVE",mock.patch.object(mesh_bounds,"_Face",side_effect=mesh_bounds._Unsupported("This surface has no bound")),"This surface has no bound")):
+                with self.subTest(code=code),patch:
+                    metadata,refused,folder=calls.call("export_step",**assets)
+                    self.assertEqual(refused["status"],"partial")
+                    self.assertFalse(refused["payload"]["exported"])
+                    self.assertFalse(metadata["step_available"])
+                    self.assertEqual(list(folder.glob("*.step")),[])
+                    diagnostic,=metadata["diagnostics"]
+                    self.assertEqual(diagnostic["code"],code)
+                    self.assertIn(reason,diagnostic["message"])
+                    self.assertTrue(diagnostic["suggested_actions"])
+
     def test_script_worker_runs_mesh_tools_without_loading_itself_again(self):
         # Run as a script, the worker module is __main__. A mesh edit must use
         # that module's CAD pipeline rather than import worker.py again as a

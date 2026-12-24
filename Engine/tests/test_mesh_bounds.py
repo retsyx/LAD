@@ -235,6 +235,89 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
                     self.assertLess(u ** 2 + v ** 2, 25)
                     self.assertGreater((u - F(offset)) ** 2 + v ** 2, F(5 - width) ** 2)
 
+    def test_gaps_in_an_outline_come_off_the_allowance(self):
+        from OCP.BRep import BRep_Builder, BRep_Tool
+        from OCP.gp import gp_Vec2d
+        mesh, allowance = triangles(cq.Solid.makeBox(2, 3, 4)), .05
+        for across in (False, True):
+            for gap in (1e-9, 1e-5, 1e-3, .015, .02, .03, .06):
+                with self.subTest(across=across, gap=gap):
+                    # One edge's curve moves on its face, along itself or
+                    # sideways. That opens the outline by the gap at both of
+                    # its corners, and sideways also moves the face's side.
+                    box = cq.Solid.makeBox(2, 3, 4)
+                    face = box.Faces()[0]
+                    edge = face.Edges()[0]
+                    curve = BRep_Tool.CurveOnSurface_s(edge.wrapped, face.wrapped, 0., 0.)
+                    start, end = curve.Value(0.), curve.Value(1.)
+                    du, dv = (end.X() - start.X()) * gap, (end.Y() - start.Y()) * gap
+                    moved = curve.Translated(gp_Vec2d(-dv, du) if across else gp_Vec2d(du, dv))
+                    BRep_Builder().UpdateEdge(edge.wrapped, moved, face.wrapped, gap * 1.01)
+                    for vertex in edge.Vertices():
+                        BRep_Builder().UpdateVertex(vertex.wrapped, gap * 1.01)
+                    result = verification.verify(mesh, box, allowance, max_cells=2000)
+                    # The nominal faces are off by the gap, and where the
+                    # outline runs within the gap is unknown.
+                    self.assertEqual(result['accepted'], 3 * gap < allowance, result)
+                    if result['accepted']:
+                        report = result['report']
+                        self.assertGreaterEqual(
+                            report['error_verification_method']['trim_endpoint_physical_padding'], gap)
+                        self.assertGreaterEqual(report['result_to_source_deviation']['upper_bound'], 2 * gap)
+
+    def test_an_open_or_misordered_outline_is_refused(self):
+        from OCP.BRep import BRep_Builder, BRep_Tool
+        from OCP.TopoDS import TopoDS_Wire
+        from OCP.gp import gp_Vec2d
+
+        def outlined(face, wires):
+            copy = cq.Shape.cast(face.wrapped.EmptyCopied())
+            for edges in wires:
+                wire = TopoDS_Wire()
+                BRep_Builder().MakeWire(wire)
+                for edge in edges:
+                    BRep_Builder().Add(wire, edge)
+                BRep_Builder().Add(copy.wrapped, wire)
+            return copy
+        side = cq.Solid.makeBox(2, 3, 4).Faces()[0]
+        a, b, c, d = [edge.wrapped for edge in side.Edges()]
+        verification._Face(outlined(side, [[c, a, d, b]]), .05)
+        tube = next(face for face in cq.Solid.makeCylinder(5, 4).Faces() if face.geomType() == 'CYLINDER')
+        circles = [[edge.wrapped] for edge in tube.Edges() if edge.geomType() == 'CIRCLE']
+        broken = {'side missing': outlined(side, [[a, b, c]]), 'side reversed': outlined(side, [[a.Reversed(), b, c, d]]),
+                  'side twice': outlined(side, [[a, b, c, d, a]]),
+                  # Each circle ends where it starts, but a whole turn away in
+                  # the parameters: the outline lacks its seam.
+                  'no seam': outlined(tube, circles)}
+        edge = side.Edges()[0]
+        curve = BRep_Tool.CurveOnSurface_s(edge.wrapped, side.wrapped, 0., 0.)
+        BRep_Builder().UpdateEdge(edge.wrapped, curve.Translated(gp_Vec2d(1e-5, 0)), side.wrapped, 1e-7)
+        broken['gap beyond the tolerance'] = side
+        for name, face in broken.items():
+            # Not even an allowance far above the part's size admits it.
+            for allowance in (.05, 1000):
+                with self.subTest(outline=name, allowance=allowance):
+                    with self.assertRaisesRegex(verification._Unsupported, 'outline of a .* face is open'):
+                        verification._Face(face, allowance)
+
+    def test_outlines_read_back_from_step_are_closed(self):
+        import tempfile
+        block = cq.Workplane().box(40, 30, 20)
+        cone = cq.Workplane(cq.Solid.makeCone(12, 5, 25))
+        turned = {'slanted': cq.Workplane().polyline([(0, 0), (41.3, 3.7), (37.1, 22.9), (-5.3, 17.7)]).close().extrude(11),
+                  'filleted': block.edges().fillet(3), 'chamfered': block.edges().chamfer(2), 'cone': cone,
+                  'cut cone': cone.cut(cq.Workplane().box(40, 40, 10).translate((0, 0, 25)).rotate((0, 0, 0), (1, 0, 0), 12)),
+                  'torus': cq.Workplane(cq.Solid.makeTorus(20, 5)).intersect(cq.Workplane().box(80, 80, 5))}
+        with tempfile.TemporaryDirectory() as folder:
+            for name, part in turned.items():
+                for position, distance in (('near', 0), ('far', 9000)):
+                    with self.subTest(part=name, position=position):
+                        part = part.rotate((0, 0, 0), (1, 2, 3), 37).translate((distance, 0, distance))
+                        path = str(Path(folder) / f'{name}-{position}.step')
+                        cq.exporters.export(part, path)
+                        for face in cq.importers.importStep(path).val().Faces():
+                            self.assertLess(verification._Face(face, .03).trim_padding, 1e-6)
+
     def test_periodic_sphere_torus_and_cone_have_real_successes(self):
         shapes = [cq.Solid.makeSphere(1, angleDegrees1=-90, angleDegrees2=90),
                   cq.Solid.makeTorus(2, 0.5), cq.Solid.makeCone(1, 0.4, 2)]

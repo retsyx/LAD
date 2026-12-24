@@ -266,6 +266,22 @@ def _compact(value,depth=0):
     return value
 
 
+def _refused_export(context,verified):
+    """Why a STEP file did not pass its own comparison, and what can be done."""
+    checks=[*verified["validity_checks"],*verified["representation_checks"],
+            *(check for key in ("completion_obligations","active_invariants","constraints")
+              for check in verified["feature_checks"][key] if check.get("mandatory",True))]
+    reasons=[issue["explanation"] for issue in verified["geometry"].get("verification_issues",[])]
+    reasons+=[f"{check['kind']}: {check.get('reason') or check['status']}" for check in checks if check["status"]!="pass"]
+    differs=verified["acceptance"]=="fail"
+    code,outcome=("STEP_READBACK_DIFFERS","does not match the reference") if differs else (
+        "STEP_READBACK_INCONCLUSIVE",f"could not be proven to stay within {context['max_deviation']:g} mm of the reference")
+    actions=["Exporting the same revision again gives the same result. Its accepted comparison still holds, so the design can be delivered without this file.",
+             "To export, rebuild the feature named here in another way, then commit, compare and export the new revision."]
+    if not differs:actions.append("Where a budget ran out, open the reference again with a higher final_max_cells in its compare_policy.")
+    return diagnostic(code,f"No STEP file was kept: read back, it {outcome}. "+"; ".join(reasons),suggested_actions=actions)
+
+
 def execute(spec,directory,output,threads=1,*,worker):
     """Create immutable worker records; never advance the native branch tip.
 
@@ -379,14 +395,16 @@ def execute(spec,directory,output,threads=1,*,worker):
             shape=target["shape"];stats={};worker.validate_shape(shape,preview_stats=stats)
             colors=worker.export_solid_colors(read_json(directory,spec["colorsAsset"]) if spec.get("colorsAsset") else [],len(shape.Solids()))
             worker.write_verified_step(shape,output/"export.step",cq,stats,colors=colors)
-            restored=cq.importers.importStep(str(output/"export.step")).val()
+            # Every body of the file, with the edge tolerances STEP does not keep.
+            restored=worker.import_step(output/"export.step",cq,validate=False)
+            worker.apply_geometry_tolerance(restored,worker._greatest_tolerance(shape)+worker.GEOMETRY_TOLERANCE_MM)
             readback={**target,"shape":restored,"id":revision["id"]+"/step-readback","geometry_hash":None}
             verified=compare(context,readback,quality="final")
             accepted=verified.get("acceptance")=="pass"
+            if not accepted:(output/"export.step").unlink()
             result=envelope(context,{"exported":accepted,"revision_id":revision["id"],"source_geometry_hash":revision["geometry_hash"],
                                     "readback_comparison":verified,"step_sha256":hashlib.sha256((output/"export.step").read_bytes()).hexdigest() if accepted else None},
-                            "ok" if accepted else "partial")
-            if not accepted:(output/"export.step").unlink()
+                            "ok" if accepted else "partial",[] if accepted else [_refused_export(context,verified)])
         else:raise ValueError("Unknown iterative mesh operation")
     (output/"mesh-record.json").write_bytes(canonical(result))
     if script and native_preview:(output/"mesh-program.py").write_text(script)
