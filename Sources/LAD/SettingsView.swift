@@ -156,7 +156,35 @@ struct CodexModelMenu: View {
         AgentVendor.allCases.filter { availableAgents.contains($0) || $0 == vendor }
     }
 
+    /// Where the whole title has no room, the model's name stays longest.
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            menu(selectionTitle).fixedSize()
+            menu("\(modelTitle) · \(reasoningTitle)").fixedSize()
+            menu(modelTitle).fixedSize()
+            menu(modelTitle).fixedSize(horizontal: false, vertical: true)
+        }
+        // A menu that is not shown keeps the size of its former title.
+        .id(selectionTitle)
+        .popover(isPresented: $showsCustomModel) { customModelEditor }
+        .task(id: "\(vendor.rawValue)|\(codexPath)|\(claudePath)") {
+            await catalog.refresh(executable: state.executable)
+            state.normalizeCodexSelection()
+        }
+        .task(id: "\(codexPath)|\(claudePath)") {
+            availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors(defaults: .standard) }.value
+        }
+        .onChange(of: codexCatalog.models) { _, _ in state.normalizeCodexSelection() }
+        .onChange(of: claudeCatalog.models) { _, _ in state.normalizeCodexSelection() }
+        .onChange(of: catalog.configuredModelID) { _, _ in state.normalizeCodexSelection() }
+        .onChange(of: catalog.configuredReasoningEffort) { _, _ in state.normalizeCodexSelection() }
+        .onChange(of: catalog.isLoading) { _, loading in
+            if !loading { state.normalizeCodexSelection() }
+        }
+        .onChange(of: state.codexSettings) { _, _ in state.normalizeCodexSelection() }
+    }
+
+    private func menu(_ title: String) -> some View {
         Menu {
             if agentChoices.count > 1 {
                 Section("Agent") {
@@ -214,33 +242,15 @@ struct CodexModelMenu: View {
                 }.disabled(catalog.isLoading)
             }
         } label: {
-            Text(selectionTitle)
+            Text(title)
                 .foregroundStyle(Palette.accent)
-                .lineLimit(1).truncationMode(.middle)
+                .lineLimit(1)
                 .font(.system(size: 11)).padding(.vertical, 6)
-                .frame(maxWidth: 240, alignment: .trailing)
         }
         .menuStyle(.borderlessButton).menuIndicator(.visible)
-        .fixedSize(horizontal: true, vertical: true).layoutPriority(1)
         .accessibilityLabel(agentChoices.count > 1 ? "Agent, model and reasoning level" : "Model and reasoning level")
         .accessibilityValue(agentChoices.count > 1 ? "\(vendor.displayName), \(modelTitle), \(reasoningTitle)" : "\(modelTitle), \(reasoningTitle)")
         .help("\(selectionTitle). Applies to your next message.")
-        .popover(isPresented: $showsCustomModel) { customModelEditor }
-        .task(id: "\(vendor.rawValue)|\(codexPath)|\(claudePath)") {
-            await catalog.refresh(executable: state.executable)
-            state.normalizeCodexSelection()
-        }
-        .task(id: "\(codexPath)|\(claudePath)") {
-            availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors(defaults: .standard) }.value
-        }
-        .onChange(of: codexCatalog.models) { _, _ in state.normalizeCodexSelection() }
-        .onChange(of: claudeCatalog.models) { _, _ in state.normalizeCodexSelection() }
-        .onChange(of: catalog.configuredModelID) { _, _ in state.normalizeCodexSelection() }
-        .onChange(of: catalog.configuredReasoningEffort) { _, _ in state.normalizeCodexSelection() }
-        .onChange(of: catalog.isLoading) { _, loading in
-            if !loading { state.normalizeCodexSelection() }
-        }
-        .onChange(of: state.codexSettings) { _, _ in state.normalizeCodexSelection() }
     }
 
     private var selectionTitle: String {

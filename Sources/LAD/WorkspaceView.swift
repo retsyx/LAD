@@ -1051,18 +1051,18 @@ private struct WorkspaceComposer: View {
                             .help("Attach a screenshot")
                             .accessibilityLabel("Attach screenshot")
                     }
-                    Spacer(minLength: 0)
-                    reasoningSelector
+                    // The menu takes the room that the buttons leave.
+                    reasoningSelector.frame(maxWidth: .infinity, alignment: .trailing)
                     if state.isWorking {
                         Button { state.stopGeneration() } label: {
                             Image(systemName: "stop.fill").font(.system(size: 11)).frame(width: 20, height: 22)
-                        }.controlSize(.small).buttonStyle(.bordered).help("Stop current request").accessibilityLabel("Stop")
+                        }.controlSize(.small).buttonStyle(.bordered).fixedSize().help("Stop current request").accessibilityLabel("Stop")
                     }
                     Button(action: submitRequest) {
                         Image(systemName: state.editingQueuedRequestID == nil ? "arrow.up" : "checkmark")
                             .font(.system(size: 13, weight: .semibold)).frame(width: 20, height: 22)
                     }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderedProminent).fixedSize()
                         .disabled(!canSubmit)
                         .help("\(submissionLabel) (\(state.queuedRequests.isEmpty ? "Return or ⌘Return" : "Return"))")
                         .accessibilityLabel(submissionLabel)

@@ -17,8 +17,9 @@ final class PromptWorkspaceFixture {
     init() async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-prompt-\(UUID().uuidString)", isDirectory: true)
-        state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                         defaults: TestPreferences(codex: "/missing/codex").defaults)
+        let preferences = TestPreferences(codex: "/missing/codex").defaults
+        preferences.set("/missing/claude", forKey: ClaudeExecutable.preferenceKey)
+        state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python", defaults: preferences)
         state.newProject()
         window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1280, height: 800), styleMask: [.borderless],
                           backing: .buffered, defer: false)
@@ -86,7 +87,7 @@ final class PromptWorkspaceFixture {
     /// The design name is in the middle of the header.
     func clickName() throws { try click(NSPoint(x: host.bounds.midX, y: host.bounds.maxY - WindowHeaderChrome.height / 2)) }
 
-    private func click(_ location: NSPoint) throws {
+    func click(_ location: NSPoint) throws {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location,
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
