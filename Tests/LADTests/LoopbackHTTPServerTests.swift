@@ -58,7 +58,8 @@ final class LoopbackHTTPServerTests: XCTestCase {
             "POST http://localhost/mcp HTTP/1.1\r\nHost: localhost\r\n\r\n",
             "POST / HTTP/1.1\r\n\r\n",
             "POST / HTTP/1.0\r\nHost: localhost\r\n\r\n",
-            "POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n"
+            "POST / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 200-ok\r\nContent-Length: 1\r\n\r\n"
         ]
         for request in invalid {
             var parser = LoopbackHTTPParser(maximumBodyBytes: 100)
@@ -163,6 +164,49 @@ final class LoopbackHTTPServerTests: XCTestCase {
         XCTAssertFalse(handled)
     }
 
+    /// A client that announces its upload sends it only after "100 Continue".
+    @MainActor
+    func testAnnouncedUploadIsAskedForOnlyOnceItIsAdmitted() async throws {
+        let server = LoopbackHTTPServer(maximumBodyBytes: 100, transferTime: .milliseconds(300), admit: { head in
+            XCTAssertEqual(head.body.count, 0)
+            return head.target == "/refused" ? .error(401, "A credential is required.") : nil
+        }, handler: { request in LoopbackHTTPResponse(status: 200, body: request.body) })
+        let port = try await server.start()
+        defer { server.stop() }
+        func exchange(_ target: String, _ length: Int, _ body: String = "") async throws -> String {
+            let head = "POST \(target) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nExpect: 100-Continue\r\nContent-Length: \(length)\r\n\r\n"
+            return String(decoding: try await RawClient(port: port).exchange(Data((head + body).utf8)), as: UTF8.self)
+        }
+        let asked = "HTTP/1.1 100 Continue\r\n\r\n"
+        // The body never comes, so the time to send it runs out.
+        let silent = try await exchange("/upload", 100)
+        XCTAssertTrue(silent.hasPrefix(asked + "HTTP/1.1 408 "), silent)
+        let refused = try await exchange("/refused", 100)
+        XCTAssertTrue(refused.hasPrefix("HTTP/1.1 401 ") && refused.hasSuffix("{\"error\":\"A credential is required.\"}"), refused)
+        let oversized = try await exchange("/upload", 101)
+        XCTAssertTrue(oversized.hasPrefix("HTTP/1.1 413 ") && oversized.hasSuffix("{\"error\":\"A request can hold at most 100 bytes.\"}"), oversized)
+        // A client may also stop waiting to be asked.
+        let sent = try await exchange("/upload", 4, "body")
+        XCTAssertTrue(sent.hasPrefix("HTTP/1.1 200 ") && sent.hasSuffix("\r\n\r\nbody"), sent)
+    }
+
+    @MainActor
+    func testClientsThatWereAskedForAnUploadCountTowardTheConnectionLimit() async throws {
+        let server = LoopbackHTTPServer(admit: { _ in nil }, handler: { _ in LoopbackHTTPResponse(status: 200) })
+        let port = try await server.start()
+        defer { server.stop() }
+        let head = Data("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n".utf8)
+        let clients = (0..<16).map { _ in RawClient(port: port) }
+        for client in clients { try await client.send(head, awaiting: "HTTP/1.1 100 Continue\r\n\r\n") }
+        let refused = String(decoding: try await RawClient(port: port).exchange(Data()), as: UTF8.self)
+        XCTAssertTrue(refused.hasPrefix("HTTP/1.1 429 "), refused)
+        clients[0].close()
+        try await Task.sleep(for: .milliseconds(100))
+        let freed = String(decoding: try await RawClient(port: port).exchange(head + Data("x".utf8)), as: UTF8.self)
+        XCTAssertTrue(freed.hasPrefix("HTTP/1.1 200 "), freed)
+        clients.forEach { $0.close() }
+    }
+
     @MainActor
     func testDisconnectCancelsOnlyItsRunningHandler() async throws {
         let started = expectation(description: "Handler started")
@@ -208,6 +252,8 @@ final class LoopbackHTTPServerTests: XCTestCase {
         private var completion: CheckedContinuation<Data, Error>?
         private var timeout: Task<Void, Never>?
         private var response = Data()
+        /// The response that ends an exchange before the server closes it.
+        private var awaited: Data?
 
         init(port: UInt16) {
             connection = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
@@ -238,11 +284,20 @@ final class LoopbackHTTPServerTests: XCTestCase {
             }
         }
 
+        /// Sends `request` and keeps the connection open once `response` arrived.
+        func send(_ request: Data, awaiting response: String) async throws {
+            awaited = Data(response.utf8)
+            _ = try await exchange(request)
+        }
+
+        func close() { connection.cancel() }
+
         private func receive() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
                 Task { @MainActor in
                     guard let self else { return }
                     if let data { self.response.append(data) }
+                    if let awaited = self.awaited, self.response == awaited { self.finish(.success(self.response), closing: false); return }
                     if let error { self.finish(.failure(error)) }
                     else if complete { self.finish(.success(self.response)) }
                     else { self.receive() }
@@ -250,11 +305,11 @@ final class LoopbackHTTPServerTests: XCTestCase {
             }
         }
 
-        private func finish(_ result: Result<Data, Error>) {
+        private func finish(_ result: Result<Data, Error>, closing: Bool = true) {
             guard let continuation = completion else { return }
             completion = nil
             timeout?.cancel(); timeout = nil
-            connection.cancel()
+            if closing { connection.cancel() }
             continuation.resume(with: result)
         }
     }

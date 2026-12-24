@@ -20,6 +20,13 @@ struct LoopbackHTTPResponse {
         self.body = body
     }
 
+    static func error(_ status: Int, _ message: String) -> Self { json(status, ["error": message]) }
+
+    static func json(_ status: Int, _ value: [String: Any]) -> Self {
+        Self(status: status, headers: ["Content-Type": "application/json"],
+             body: (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8))
+    }
+
     fileprivate func encoded(omitBody: Bool = false) -> Data {
         let valid = (200...599).contains(status) && headers.allSatisfy { name, value in
             LoopbackHTTPParser.isToken(name) && value.utf8.allSatisfy { $0 == 9 || (32...126).contains($0) }
@@ -75,6 +82,8 @@ struct LoopbackHTTPResponse {
 struct LoopbackHTTPParser {
     struct Failure: Error {
         let status: Int
+        /// Told to the client, when a valid request can fail this way.
+        var reason: String?
     }
 
     static let maximumHeaderBytes = 16 * 1024
@@ -88,6 +97,8 @@ struct LoopbackHTTPParser {
     private var reservedBody = false
     private var contentLength = 0
     private(set) var head: LoopbackHTTPRequest?
+    /// The client holds the body back until it is told to send it.
+    var awaitsContinue: Bool { head?.headers["expect"] != nil && body.count < contentLength }
 
     init(maximumBodyBytes: Int) {
         self.maximumBodyBytes = max(0, maximumBodyBytes)
@@ -115,7 +126,10 @@ struct LoopbackHTTPParser {
         let parsed = try Self.parseHead(headBytes[..<separator.lowerBound])
         if let length = parsed.headers["content-length"] {
             guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }) else { throw Failure(status: 400) }
-            guard let value = Int(length), value <= maximumBodyBytes else { throw Failure(status: 413) }
+            guard let value = Int(length), value <= maximumBodyBytes else {
+                let limit = ByteCountFormatter.string(fromByteCount: Int64(maximumBodyBytes), countStyle: .memory)
+                throw Failure(status: 413, reason: "A request can hold at most \(limit).")
+            }
             contentLength = value
         }
         let remainder = headBytes[separator.upperBound...]
@@ -150,7 +164,7 @@ struct LoopbackHTTPParser {
         }
         guard let host = headers["host"], !host.isEmpty,
               headers["transfer-encoding"] == nil, headers["upgrade"] == nil else { throw Failure(status: 400) }
-        guard headers["expect"] == nil else { throw Failure(status: 417) }
+        guard (headers["expect"] ?? "100-continue").lowercased() == "100-continue" else { throw Failure(status: 417) }
         return LoopbackHTTPRequest(method: String(words[0]), target: String(words[1]), headers: headers, body: Data())
     }
 
@@ -170,6 +184,8 @@ final class LoopbackHTTPServer {
     typealias Handler = @MainActor (LoopbackHTTPRequest) async -> LoopbackHTTPResponse
 
     private let maximumBodyBytes: Int
+    /// How long a client may take to send its request, and to take the response.
+    private let transferTime: Duration
     private let admit: Admission?
     private let handler: Handler
     private var listener: NWListener?
@@ -178,8 +194,10 @@ final class LoopbackHTTPServer {
     private(set) var port: UInt16?
     private let maximumConnections = 16
 
-    init(maximumBodyBytes: Int = 64 * 1024 * 1024, admit: Admission? = nil, handler: @escaping Handler) {
+    init(maximumBodyBytes: Int = 64 * 1024 * 1024, transferTime: Duration = .seconds(30), admit: Admission? = nil,
+         handler: @escaping Handler) {
         self.maximumBodyBytes = max(0, maximumBodyBytes)
+        self.transferTime = transferTime
         self.admit = admit
         self.handler = handler
     }
@@ -258,7 +276,7 @@ final class LoopbackHTTPServer {
             connection.send(content: LoopbackHTTPResponse(status: 429).encoded(), completion: .contentProcessed { _ in connection.cancel() })
             return
         }
-        let session = Connection(connection, owner: self, maximumBodyBytes: maximumBodyBytes)
+        let session = Connection(connection, owner: self, maximumBodyBytes: maximumBodyBytes, transferTime: transferTime)
         connections[session.id] = session
         session.start()
     }
@@ -268,15 +286,17 @@ final class LoopbackHTTPServer {
         let id = UUID()
         private weak var owner: LoopbackHTTPServer?
         private let connection: NWConnection
+        private let transferTime: Duration
         private var parser: LoopbackHTTPParser
         private var admitted = false
         private var closed = false
         private var task: Task<Void, Never>?
         private var readDeadline: Task<Void, Never>?
 
-        init(_ connection: NWConnection, owner: LoopbackHTTPServer, maximumBodyBytes: Int) {
+        init(_ connection: NWConnection, owner: LoopbackHTTPServer, maximumBodyBytes: Int, transferTime: Duration) {
             self.connection = connection
             self.owner = owner
+            self.transferTime = transferTime
             parser = LoopbackHTTPParser(maximumBodyBytes: maximumBodyBytes)
         }
 
@@ -292,8 +312,8 @@ final class LoopbackHTTPServer {
                 }
             }
             connection.start(queue: .main)
-            readDeadline = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            readDeadline = Task { [weak self, transferTime] in
+                do { try await Task.sleep(for: transferTime) } catch { return }
                 self?.respond(LoopbackHTTPResponse(status: 408))
             }
             receive()
@@ -322,6 +342,9 @@ final class LoopbackHTTPServer {
                 if !admitted, let head = parser.head {
                     if let rejection = owner.admit?(head) { respond(rejection); return }
                     admitted = true
+                    if parser.awaitsContinue {
+                        connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+                    }
                 }
                 if let request = parser.request {
                     readDeadline?.cancel(); readDeadline = nil
@@ -339,7 +362,7 @@ final class LoopbackHTTPServer {
                 } else if complete || error != nil { close() }
                 else { receive() }
             } catch let failure as LoopbackHTTPParser.Failure {
-                respond(LoopbackHTTPResponse(status: failure.status))
+                respond(failure.reason.map { .error(failure.status, $0) } ?? LoopbackHTTPResponse(status: failure.status))
             } catch { respond(LoopbackHTTPResponse(status: 400)) }
         }
 
@@ -348,8 +371,8 @@ final class LoopbackHTTPServer {
             readDeadline?.cancel()
             // CAD execution has no elapsed-time limit. Once it finishes, a
             // client that stops reading must not retain a connection forever.
-            readDeadline = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            readDeadline = Task { [weak self, transferTime] in
+                do { try await Task.sleep(for: transferTime) } catch { return }
                 self?.close()
             }
             connection.send(content: response.encoded(omitBody: omitBody), completion: .contentProcessed { [weak self] _ in

@@ -777,10 +777,8 @@ final class ExternalAgentServer: ObservableObject {
         let bytes = (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
         return ["content": [["type": "text", "text": String(decoding: bytes, as: UTF8.self)]], "isError": isError]
     }
-    private static func json(_ status: Int, _ value: [String: Any]) -> LoopbackHTTPResponse {
-        LoopbackHTTPResponse(status: status, headers: ["Content-Type": "application/json"], body: (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8))
-    }
-    private static func httpError(_ status: Int, _ message: String) -> LoopbackHTTPResponse { json(status, ["error": message]) }
+    private static func json(_ status: Int, _ value: [String: Any]) -> LoopbackHTTPResponse { .json(status, value) }
+    private static func httpError(_ status: Int, _ message: String) -> LoopbackHTTPResponse { .error(status, message) }
     private static func rpcError(_ id: Any?, code: Int, message: String, status: Int = 200, data: [String: Any]? = nil, legacy: Bool = false) -> LoopbackHTTPResponse {
         var error: [String: Any] = ["code": code, "message": message]
         if let data { error["data"] = data }

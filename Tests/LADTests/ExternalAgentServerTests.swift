@@ -41,13 +41,78 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(copied["url"] as? String, fixture.server.endpoint)
         XCTAssertEqual(copied["headers"] as? [String: String], ["Authorization": "Bearer client-token"])
 
-        let guide = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../BUILDING.md").standardizedFileURL, encoding: .utf8)
-        let example = try XCTUnwrap(guide.components(separatedBy: "```json\n").dropFirst().first { $0.contains("mcpServers") }?
-            .components(separatedBy: "```").first)
-        let documented = try server(in: example)
+        let documented = try server(in: try documentedExample("json", containing: "mcpServers"))
         XCTAssertEqual(Set(documented.keys), Set(copied.keys))
         XCTAssertEqual(documented["type"] as? String, "http")
+    }
+
+    /// curl asks before it sends more than 1 MB, and gives up on a refusal.
+    @MainActor
+    func testDocumentedCommandUploadsLargeFilesAndShowsWhyOneIsRefused() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        let issued = try fixture.server.access.create(name: "Uploader", capabilities: [.build])
+        try await fixture.start()
+        let task = try await begin(fixture.server, state: state, client: issued.client)
+        let uploadURL = try XCTUnwrap(task["uploadURL"] as? String), taskID = try XCTUnwrap(task["taskID"] as? String)
+        let command = try documentedExample("sh", containing: "curl")
+        // Reports what curl sent, without changing the command.
+        try Data("write-out = \"\\n%{http_code} %{size_upload}\"\n".utf8).write(to: fixture.directory.appendingPathComponent(".curlrc"))
+        let file = fixture.directory.appendingPathComponent("candidate.py")
+        func upload(_ data: Data, to url: String, token: String) async throws -> (reply: [String: Any], status: Int, sent: Int, exit: Int32) {
+            try data.write(to: file)
+            let process = Process(), output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.currentDirectoryURL = fixture.directory
+            process.environment = ["PATH": "/usr/bin:/bin", "CURL_HOME": fixture.directory.path, "LAD_MCP_TOKEN": token, "LAD_UPLOAD_URL": url]
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try await withCheckedThrowingContinuation { (ended: CheckedContinuation<Void, Error>) in
+                process.terminationHandler = { _ in ended.resume() }
+                do { try process.run() } catch { process.terminationHandler = nil; ended.resume(throwing: error) }
+            }
+            let lines = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).components(separatedBy: "\n")
+            let counts = try XCTUnwrap(lines.last?.split(separator: " ").compactMap { Int($0) })
+            let reply = try JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any]
+            return (try XCTUnwrap(reply), try XCTUnwrap(counts.first), try XCTUnwrap(counts.last), process.terminationStatus)
+        }
+        let limit = ProjectAgentSession.maximumUploadBytes
+        var large = Data(count: 3_000_000)
+        for index in stride(from: 0, to: large.count, by: 4_096) { large[index] = UInt8(truncatingIfNeeded: index / 4_096) }
+        for data in [Data("result = cq.Solid.makeBox(2, 3, 4)\n".utf8), Data(count: 1_048_577), Data(count: limit), large] {
+            let accepted = try await upload(data, to: uploadURL, token: issued.token)
+            XCTAssertEqual(accepted.status, 201)
+            XCTAssertEqual(accepted.exit, 0)
+            XCTAssertEqual(accepted.sent, data.count)
+            XCTAssertEqual(accepted.reply["byteCount"] as? Int, data.count)
+        }
+        let uploads = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Agent-\(taskID)/uploads")
+        let stored = try FileManager.default.contentsOfDirectory(at: uploads, includingPropertiesForKeys: nil)
+        XCTAssertEqual(stored.count, 4)
+        XCTAssertTrue(try stored.contains { try Data(contentsOf: $0.appendingPathComponent("candidate.py")) == large })
+
+        let unknown = uploadURL.replacingOccurrences(of: taskID, with: UUID().uuidString)
+        for (data, url, token, status, reason) in [
+            (large, uploadURL, "wrong", 401, "A valid LAD client credential is required."),
+            (large, unknown, issued.token, 404, "The agent task or its design is no longer available."),
+            (Data(count: limit + 1), uploadURL, issued.token, 413, "A request can hold at most 64 MB.")
+        ] {
+            let refused = try await upload(data, to: url, token: token)
+            XCTAssertEqual(refused.status, status)
+            XCTAssertEqual(refused.reply["error"] as? String, reason)
+            XCTAssertEqual(refused.exit, 22, "curl reports the failure.")
+            XCTAssertEqual(refused.sent, 0, "A refused file is not even sent.")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: uploads.path).count, 4)
+    }
+
+    /// The example of BUILDING.md in a language that contains some text.
+    private func documentedExample(_ language: String, containing text: String) throws -> String {
+        let guide = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../BUILDING.md").standardizedFileURL, encoding: .utf8)
+        return try XCTUnwrap(guide.components(separatedBy: "```\(language)\n").dropFirst()
+            .compactMap { $0.components(separatedBy: "```").first }.first { $0.contains(text) })
     }
 
     @MainActor
