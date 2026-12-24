@@ -95,7 +95,6 @@ final class CodexVersionContextIntegrationTests: XCTestCase {
             ["name": "lad_version", "arguments": ["reference": "v3"]]], waitsForResume: true)
         defer { harness.remove() }
         let preferences = TestPreferences(codex: harness.codex.executable.path)
-        defer { preferences.remove() }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: harness.directory.appendingPathComponent("autosaves")), python: harness.python.path,
                              defaults: preferences.defaults)
         state.newProject()

@@ -141,18 +141,14 @@ final class AppStateRecentProjectTests: XCTestCase {
 
     private struct Fixture {
         let directory: URL
-        let domain: String
-        let defaults: UserDefaults
+        let defaults = TestPreferences().defaults
 
         init() throws {
-            domain = "LAD-recent-state-\(UUID())"
-            defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
-            directory = FileManager.default.temporaryDirectory.appendingPathComponent(domain, isDirectory: true)
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-recent-state-\(UUID())", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         }
 
         func cleanUp() {
-            defaults.removePersistentDomain(forName: domain)
             try? FileManager.default.removeItem(at: directory)
         }
     }

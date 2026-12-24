@@ -6,9 +6,7 @@ import XCTest
 final class STEPExportOptionsTests: XCTestCase {
     @MainActor
     func testOptionsPersistAcrossDialogsAndUseEachProjectFolderName() throws {
-        let suite = "LADSTEPExportOptionsTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let firstPanel = try panel(named: "Tentacle PCB Case.step")
         let first = STEPExportOptionsView(panel: firstPanel, projectName: "Tentacle PCB Case", defaults: defaults)
         XCTAssertFalse(first.for3DPrinting)
@@ -30,9 +28,7 @@ final class STEPExportOptionsTests: XCTestCase {
 
     @MainActor
     func testReturningToSTEPOutputRestoresFilenameAndKeepsPrintingPreference() throws {
-        let suite = "LADSTEPExportOptionsTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let savePanel = try panel(named: "My selected parts.step")
         let types = savePanel.allowedContentTypes
         let label = savePanel.nameFieldLabel

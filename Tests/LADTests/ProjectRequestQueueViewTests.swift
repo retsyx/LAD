@@ -39,7 +39,6 @@ final class ProjectRequestQueueViewTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -157,7 +156,6 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         defer {
             state.cancel()
             window.orderOut(nil); window.contentView = nil; window.close()
-            preferences.remove()
             codex.remove()
         }
         window.makeKeyAndOrderFront(nil)

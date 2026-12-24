@@ -764,8 +764,7 @@ final class ExternalAgentServerTests: XCTestCase {
     @MainActor
     private final class Fixture {
         let directory: URL
-        let suite: String
-        let defaults: UserDefaults
+        let defaults = TestPreferences().defaults
         let coordinator = ProjectWindowCoordinator()
         let server: ExternalAgentServer
         var states: [AppState] = []
@@ -774,8 +773,6 @@ final class ExternalAgentServerTests: XCTestCase {
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-external-server-test-\(UUID())", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            suite = "LAD.external-server-test.\(UUID())"
-            defaults = UserDefaults(suiteName: suite)!
             server = ExternalAgentServer(defaults: defaults, coordinator: coordinator)
         }
 
@@ -833,7 +830,6 @@ final class ExternalAgentServerTests: XCTestCase {
         func close() async {
             server.stop()
             for state in states { await state.prepareToQuit() }
-            defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: directory)
             ProjectPackage.clearSessionCache()
         }

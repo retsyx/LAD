@@ -230,7 +230,6 @@ final class CADAgentAttachImageToolTests: XCTestCase {
             let fixture = try AgentImageTurnFixture(status: status, image: picture)
             defer { fixture.remove() }
             let preferences = TestPreferences(codex: fixture.codex.executable.path)
-            defer { preferences.remove() }
             let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
             defer { await state.prepareToQuit() }
             state.newProject()
@@ -264,7 +263,6 @@ final class CADAgentAttachImageToolTests: XCTestCase {
             """)
         defer { fixture.remove() }
         let preferences = TestPreferences(codex: fixture.codex.executable.path)
-        defer { preferences.remove() }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         defer { await state.prepareToQuit() }
         state.newProject()

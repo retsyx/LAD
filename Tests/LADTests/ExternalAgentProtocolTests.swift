@@ -202,16 +202,13 @@ final class ExternalAgentProtocolTests: XCTestCase {
 
     @MainActor
     private final class Rig {
-        let suite = "LAD.ExternalAgentProtocolTests.\(UUID().uuidString)"
-        let defaults: UserDefaults
+        let defaults = TestPreferences().defaults
         let server: ExternalAgentServer
         let client: ExternalAgentClient
         init() throws {
-            defaults = UserDefaults(suiteName: suite)!
-            defaults.removePersistentDomain(forName: suite)
             server = ExternalAgentServer(defaults: defaults)
             client = try server.access.create(name: "Protocol test", capabilities: [.read, .build]).client
         }
-        func close() { server.stop(); defaults.removePersistentDomain(forName: suite) }
+        func close() { server.stop() }
     }
 }

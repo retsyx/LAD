@@ -463,7 +463,6 @@ final class TextSurfaceRenderTests: XCTestCase {
 
         func cleanUp() {
             state.cancel()
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

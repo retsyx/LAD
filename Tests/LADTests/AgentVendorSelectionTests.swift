@@ -27,7 +27,6 @@ final class AgentVendorSelectionTests: XCTestCase {
         let preferences = TestPreferences(), defaults = preferences.defaults
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-agent-\(UUID().uuidString)")
         defer {
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
         AgentVendorPreference.choose(.codex, defaults: defaults)
@@ -53,7 +52,6 @@ final class AgentVendorSelectionTests: XCTestCase {
 
     func testAnExplicitExecutableKeepsItsAgentAvailableEvenWhenItsFileIsMissing() {
         let preferences = TestPreferences()
-        defer { preferences.remove() }
         preferences.defaults.set("/nonexistent/LAD-test/claude", forKey: ClaudeExecutable.preferenceKey)
         XCTAssertFalse(AgentVendor.claude.isInstalled(defaults: preferences.defaults))
         XCTAssertTrue(AgentVendor.claude.isAvailable(defaults: preferences.defaults))

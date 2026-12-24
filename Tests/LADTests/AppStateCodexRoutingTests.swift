@@ -121,7 +121,6 @@ final class AppStateCodexRoutingTests: XCTestCase {
         }
 
         func cleanUp() {
-            preferences.remove()
             codex.remove()
         }
     }

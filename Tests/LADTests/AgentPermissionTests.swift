@@ -7,7 +7,6 @@ import XCTest
 final class AgentPermissionTests: XCTestCase {
     func testDefaultAndInvalidStoredPolicyAskAndSettingsPersistAcrossControllers() throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         XCTAssertEqual(fixture.controller.policy, .ask)
         fixture.controller.policy = .alwaysDeny
         XCTAssertEqual(fixture.defaults.string(forKey: AgentPermissionController.preferenceKey), "alwaysDeny")
@@ -18,7 +17,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testAlwaysPoliciesReturnWithoutPresenting() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         for policy in [AgentPermissionPolicy.alwaysAllow, .alwaysDeny] {
             fixture.controller.policy = policy
             let decision = try await fixture.controller.request(operation: "Example operation", reason: "Needed for the request", window: nil)
@@ -31,7 +29,6 @@ final class AgentPermissionTests: XCTestCase {
         for allowed in [false, true] {
             for remember in [false, true] {
                 let fixture = PermissionFixture()
-                defer { fixture.cleanUp() }
                 let task = Task { try await fixture.controller.request(operation: "Example operation", reason: "Needed for the request", window: nil) }
                 defer { task.cancel() }
                 try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -49,7 +46,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testRequestsArePresentedOneAtATimeInSubmissionOrder() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let first = Task { try await fixture.controller.request(operation: "First", reason: "First reason", window: nil) }
         defer { first.cancel() }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -68,7 +64,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testPolicyChangesResolveEveryPendingRequestAndIgnoreOldRememberCallback() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let first = Task { try await fixture.controller.request(operation: "First", reason: "First reason", window: nil) }
         defer { first.cancel() }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -86,7 +81,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testCancelActiveRequestAdvancesQueueAndLateResponseCannotGrant() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let first = Task { try await fixture.controller.request(operation: "First", reason: "First reason", window: nil) }
         defer { first.cancel() }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -106,7 +100,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testCancelQueuedRequestDoesNotDismissAnotherDesignsPrompt() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let first = Task { try await fixture.controller.request(operation: "First", reason: "First reason", window: nil) }
         defer { first.cancel() }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -123,7 +116,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testAlreadyCanceledRequestsNeverPresentOrUseAnAlwaysAllowPolicy() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         for policy in [AgentPermissionPolicy.ask, .alwaysAllow, .alwaysDeny] {
             fixture.controller.policy = policy
             let task = Task { try await fixture.controller.request(operation: "Canceled", reason: "Reason", window: nil) }
@@ -135,7 +127,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testCancellationWinsAgainstAnImmediateSettingsPolicyChange() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let task = Task { try await fixture.controller.request(operation: "Canceled", reason: "Reason", window: nil) }
         defer { task.cancel() }
         try await waitUntil { fixture.presenter.prompts.count == 1 }
@@ -150,7 +141,6 @@ final class AgentPermissionTests: XCTestCase {
     func testOwnerClosingCancelsOnlyItsRequestsAndDoesNotBorrowAnotherWindow() async throws {
         _ = NSApplication.shared
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         let owner = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         owner.isReleasedWhenClosed = false
@@ -180,7 +170,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testSynchronousPresentationAndCancellationCannotLeaveAStaleTokenOrPolicy() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         fixture.presenter.onPresent = { _, completion in completion(.decision(allowed: false, remember: false)) }
         for _ in 0..<2 {
             let decision = try await fixture.controller.request(operation: "Immediate", reason: "Immediate reason", window: nil)
@@ -200,7 +189,6 @@ final class AgentPermissionTests: XCTestCase {
 
     func testInvalidRequestsAndDismissalNeverRememberADecision() async throws {
         let fixture = PermissionFixture()
-        defer { fixture.cleanUp() }
         for operation in ["", String(repeating: "a", count: 8_193), "invalid\0operation"] {
             do {
                 _ = try await fixture.controller.request(operation: operation, reason: "Reason", window: nil)
@@ -234,18 +222,13 @@ final class AgentPermissionTests: XCTestCase {
 
 @MainActor
 private final class PermissionFixture {
-    let suite = "LAD-AgentPermissionTests-\(UUID())"
-    let defaults: UserDefaults
+    let defaults = TestPreferences().defaults
     let presenter = PermissionTestPresenter()
     let controller: AgentPermissionController
 
     init() {
-        defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
         controller = AgentPermissionController(defaults: defaults, presenter: presenter)
     }
-
-    func cleanUp() { defaults.removePersistentDomain(forName: suite) }
 }
 
 @MainActor

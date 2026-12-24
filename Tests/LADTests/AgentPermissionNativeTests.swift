@@ -8,8 +8,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testNativeSheetDisplaysRequestAndReturnsAllowAndDeny() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = try NativePermissionTestPreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let controller = AgentPermissionController(defaults: preferences.defaults)
         let owner = makeWindow(title: "Permission decision test")
         defer { owner.close() }
@@ -42,8 +41,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testNativeRememberChoicePersistsInInjectedPreferences() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = try NativePermissionTestPreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let originalGlobalPolicy = UserDefaults.standard.string(forKey: AgentPermissionController.preferenceKey)
         let controller = AgentPermissionController(defaults: preferences.defaults)
         let owner = makeWindow(title: "Remember permission test")
@@ -75,8 +73,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testTaskCancellationDismissesNativeSheetWithoutRemembering() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = try NativePermissionTestPreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let controller = AgentPermissionController(defaults: preferences.defaults)
         let owner = makeWindow(title: "Permission cancellation test")
         defer { owner.close() }
@@ -97,8 +94,7 @@ final class AgentPermissionNativeTests: XCTestCase {
     func testClosingFallbackPanelPreservesAnExistingOwnerSheetAndGrantsNothing() async throws {
         TestScreen.hold()
         try requireWindowServer()
-        let preferences = try NativePermissionTestPreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let controller = AgentPermissionController(defaults: preferences.defaults)
         let owner = makeWindow(title: "Permission fallback owner test")
         let occupied = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 120),
@@ -197,11 +193,4 @@ private final class NativePermissionProbe {
             catch { self?.result = .failure(error) }
         }
     }
-}
-
-private struct NativePermissionTestPreferences {
-    let name = "LAD.NativePermissionTests.\(UUID().uuidString)"
-    let defaults: UserDefaults
-    init() throws { defaults = try XCTUnwrap(UserDefaults(suiteName: name)) }
-    func remove() { defaults.removePersistentDomain(forName: name) }
 }

@@ -241,7 +241,7 @@ final class ProjectQuitSaveTests: XCTestCase {
         var originals: [URL] = []
         defer {
             for url in originals { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path) }
-            preferences.remove(); fixture.cleanUp()
+            fixture.cleanUp()
         }
         let recent = RecentProjects(defaults: preferences.defaults)
         func state() -> AppState {
@@ -292,7 +292,7 @@ final class ProjectQuitSaveTests: XCTestCase {
     func testADesignSavedAtQuitBeforeItsFirstVersionIsListedOnceItHasOne() async throws {
         let fixture = try Fixture(unavailable: true)
         let preferences = TestPreferences(codex: "/nonexistent/codex")
-        defer { preferences.remove(); fixture.cleanUp() }
+        defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: preferences.defaults)
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.saveDirectory), defaults: preferences.defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }

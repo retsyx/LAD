@@ -508,7 +508,6 @@ final class AppStateAssemblyGrabTests: XCTestCase {
         func cleanUp() {
             state.cancel()
             if let gate { Task { await gate.releaseAll() } }
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

@@ -153,7 +153,6 @@ final class SystemSleepPreventionTests: XCTestCase {
         }
 
         func cleanUp() {
-            preferences.remove()
             codex.remove()
         }
     }

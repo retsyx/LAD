@@ -211,7 +211,6 @@ final class CADAgentLibraryToolTests: XCTestCase {
         """)
         defer { codex.remove() }
         let preferences = TestPreferences(codex: codex.executable.path)
-        defer { preferences.remove() }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         state.newProject()
         state.prompt = "Remember that I want a black anodized finish."

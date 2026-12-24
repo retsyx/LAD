@@ -468,7 +468,6 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         func cleanUp() {
             state.cancel()
             engine.cancel()
-            preferences.remove()
             let paths = Set([preview.stepPath, state.mesh?.stepPath].compactMap { $0 })
             for path in paths where !path.hasPrefix(directory.path) {
                 try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())

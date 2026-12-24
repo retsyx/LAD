@@ -374,7 +374,6 @@ final class AppStateConversationReplyTests: XCTestCase {
         }
 
         func cleanUp() {
-            preferences.remove()
             codex.remove()
         }
     }

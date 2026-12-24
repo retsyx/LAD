@@ -863,7 +863,6 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
         """)
         let preferences = TestPreferences(codex: codex.executable.path)
         defer {
-            preferences.remove()
             codex.remove()
         }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")),

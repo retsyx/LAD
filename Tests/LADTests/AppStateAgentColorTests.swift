@@ -135,7 +135,6 @@ final class AppStateAgentColorTests: XCTestCase {
         let fixture = try AgentColorTurnFixture(status: "message", delay: 0.3)
         defer { fixture.remove() }
         let preferences = TestPreferences(codex: fixture.codex.executable.path)
-        defer { preferences.remove() }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         state.newProject()
         let source = ProjectRevision(model: .bracket, partLayout: fixture.layout, parts: fixture.layout.nodes,

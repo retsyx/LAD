@@ -1272,7 +1272,6 @@ final class AppStateNewerFileTests: XCTestCase {
                     window.orderOut(nil); window.contentView = nil; window.close()
                 }
                 for state in states { state.cancel(); state.newProject() }
-                preferences.remove()
                 codex?.remove()
                 try? FileManager.default.removeItem(at: root)
             }

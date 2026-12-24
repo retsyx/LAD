@@ -6,10 +6,9 @@ import XCTest
 final class ProjectWindowTests: XCTestCase {
     @MainActor
     func testRecentProjectRestoreCanOnlyBeClaimedOnce() throws {
-        let fixture = try DefaultsFixture()
-        defer { fixture.cleanUp() }
-        fixture.defaults.set(true, forKey: ProjectWindowCoordinator.openWindowsDefaultsKey)
-        let coordinator = ProjectWindowCoordinator(defaults: fixture.defaults)
+        let defaults = TestPreferences().defaults
+        defaults.set(true, forKey: ProjectWindowCoordinator.openWindowsDefaultsKey)
+        let coordinator = ProjectWindowCoordinator(defaults: defaults)
         XCTAssertTrue(coordinator.claimInitialRestore(forDefaultWindow: true))
         XCTAssertFalse(coordinator.claimInitialRestore(forDefaultWindow: true))
         coordinator.windowClosed(UUID())
@@ -18,28 +17,26 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     func testLaunchStartsNewDesignWhenNoDesignWindowsWereOpenAtQuit() throws {
-        let fixture = try DefaultsFixture()
-        defer { fixture.cleanUp() }
-        XCTAssertFalse(ProjectWindowCoordinator(defaults: fixture.defaults).claimInitialRestore(forDefaultWindow: true),
+        let defaults = TestPreferences().defaults
+        XCTAssertFalse(ProjectWindowCoordinator(defaults: defaults).claimInitialRestore(forDefaultWindow: true),
                        "A first launch has no open designs to restore.")
 
-        let running = ProjectWindowCoordinator(defaults: fixture.defaults)
+        let running = ProjectWindowCoordinator(defaults: defaults)
         let first = UUID(), second = UUID()
         running.register(AppState(), id: first, sourceURL: nil)
         running.register(AppState(), id: second, sourceURL: nil)
         running.windowClosed(first)
-        XCTAssertTrue(ProjectWindowCoordinator(defaults: fixture.defaults).claimInitialRestore(forDefaultWindow: true),
+        XCTAssertTrue(ProjectWindowCoordinator(defaults: defaults).claimInitialRestore(forDefaultWindow: true),
                       "An abnormal exit with a design open restores the last design.")
         running.windowClosed(second)
-        XCTAssertFalse(ProjectWindowCoordinator(defaults: fixture.defaults).claimInitialRestore(forDefaultWindow: true),
+        XCTAssertFalse(ProjectWindowCoordinator(defaults: defaults).claimInitialRestore(forDefaultWindow: true),
                        "Quitting with no design windows starts a new design.")
     }
 
     @MainActor
     func testQuittingWithDesignWindowsOpenRestoresOnlyIntoTheDefaultLaunchWindow() async throws {
-        let fixture = try DefaultsFixture()
-        defer { fixture.cleanUp() }
-        let running = ProjectWindowCoordinator(defaults: fixture.defaults, closeSession: { _ in },
+        let defaults = TestPreferences().defaults
+        let running = ProjectWindowCoordinator(defaults: defaults, closeSession: { _ in },
                                                saveUnsavedProject: { _ in true })
         let id = UUID()
         running.register(AppState(), id: id, sourceURL: nil)
@@ -48,8 +45,8 @@ final class ProjectWindowTests: XCTestCase {
         // A window closing during termination remains one of the designs open at quit.
         running.windowClosed(id)
 
-        XCTAssertTrue(ProjectWindowCoordinator(defaults: fixture.defaults).claimInitialRestore(forDefaultWindow: true))
-        let restored = ProjectWindowCoordinator(defaults: fixture.defaults)
+        XCTAssertTrue(ProjectWindowCoordinator(defaults: defaults).claimInitialRestore(forDefaultWindow: true))
+        let restored = ProjectWindowCoordinator(defaults: defaults)
         XCTAssertFalse(restored.claimInitialRestore(forDefaultWindow: false),
                        "A restored window keeps what it showed, including a new design.")
         XCTAssertFalse(restored.claimInitialRestore(forDefaultWindow: true),
@@ -849,16 +846,5 @@ final class ProjectWindowTests: XCTestCase {
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         return state
-    }
-
-    private struct DefaultsFixture {
-        let domain = "LAD-project-windows-\(UUID())"
-        let defaults: UserDefaults
-
-        init() throws {
-            defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
-        }
-
-        func cleanUp() { defaults.removePersistentDomain(forName: domain) }
     }
 }

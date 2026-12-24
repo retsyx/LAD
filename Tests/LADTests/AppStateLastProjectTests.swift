@@ -208,7 +208,6 @@ final class AppStateLastProjectTests: XCTestCase {
             for folder in [designs, elsewhere] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
             test.addTeardownBlock { @MainActor [self] in
                 for state in states { state.cancel(); state.newProject() }
-                preferences.remove()
                 try? FileManager.default.removeItem(at: root)
                 ProjectPackage.clearSessionCache()
             }

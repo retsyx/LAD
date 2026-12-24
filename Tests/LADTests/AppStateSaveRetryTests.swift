@@ -183,7 +183,6 @@ final class AppStateSaveRetryTests: XCTestCase {
             test.addTeardownBlock { @MainActor [self] in
                 try? setWritable(true)
                 state.cancel(); state.newProject()
-                preferences.remove()
                 try? FileManager.default.removeItem(at: root)
             }
             try await waitUntil("the design is open and saved") { !self.state.isWorking && !self.state.hasUnsavedChanges }

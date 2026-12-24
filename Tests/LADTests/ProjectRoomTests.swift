@@ -541,7 +541,6 @@ final class ProjectRoomTests: XCTestCase {
         func waitForWork(_ state: AppState) async throws { try await wait { !state.isWorking } }
 
         func cleanUp() {
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

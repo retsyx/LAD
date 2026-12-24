@@ -180,7 +180,7 @@ private struct RepairFixture {
     }
 
     func remove() {
-        codex.remove(); preferences.remove()
+        codex.remove()
         try? FileManager.default.removeItem(at: directory)
     }
 

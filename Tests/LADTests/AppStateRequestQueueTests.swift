@@ -529,7 +529,6 @@ final class AppStateRequestQueueTests: XCTestCase {
         }
 
         func cleanUp() {
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
         }
     }

@@ -113,9 +113,7 @@ final class PartMaterialTests: XCTestCase {
 
     @MainActor
     func testLibraryPersistsCustomMaterialsAndProtectsStandardOnes() throws {
-        let suite = "LAD-materials-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let library = PartMaterialLibrary(defaults: defaults)
         XCTAssertEqual(library.materials.count, PartMaterial.standard.count)
         XCTAssertEqual(library.materials, library.materials.sorted(by: PartMaterial.alphabetical))

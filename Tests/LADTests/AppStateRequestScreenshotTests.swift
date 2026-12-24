@@ -40,7 +40,6 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         """)
         defer { codex.remove() }
         let preferences = TestPreferences(codex: codex.executable.path)
-        defer { preferences.remove() }
 
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: preferences.defaults)
         defer { state.cancel() }

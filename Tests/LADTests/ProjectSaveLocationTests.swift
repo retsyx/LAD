@@ -5,12 +5,8 @@ import XCTest
 final class ProjectSaveLocationTests: XCTestCase {
     func testDefaultUsesDocumentsUntilICloudDriveExistsAndHonorsCustomFolder() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-save-location-\(UUID())")
-        let suite = "LAD-save-location-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: home)
-        }
+        let defaults = TestPreferences().defaults
+        defer { try? FileManager.default.removeItem(at: home) }
         XCTAssertEqual(ProjectSaveLocation.directory(defaults: defaults, home: home), home.appendingPathComponent("Documents/LAD", isDirectory: true))
         let cloud = ProjectSaveLocation.cloudDirectory(home: home)
         try FileManager.default.createDirectory(at: cloud.deletingLastPathComponent(), withIntermediateDirectories: true)

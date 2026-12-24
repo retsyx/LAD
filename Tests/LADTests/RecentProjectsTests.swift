@@ -5,9 +5,7 @@ import XCTest
 final class RecentProjectsTests: XCTestCase {
     @MainActor
     func testRecentOrderDeduplicationLimitAndPersistence() throws {
-        let suite = "LAD-recents-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let recent = RecentProjects(defaults: defaults, maximumCount: 3)
         let first = file("/tmp/LAD recent tests/Enclosure – מסך.LAD")
         let second = file("/tmp/LAD recent tests/Second.lad")
@@ -27,9 +25,7 @@ final class RecentProjectsTests: XCTestCase {
 
     @MainActor
     func testClearMenuPersistsWithoutReseedingFromLastSession() throws {
-        let suite = "LAD-recents-clear-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let lastSession = file("/tmp/Last design.lad")
         let first = RecentProjects(defaults: defaults, initialURL: lastSession)
         XCTAssertEqual(first.urls, [lastSession])
@@ -44,9 +40,7 @@ final class RecentProjectsTests: XCTestCase {
 
     @MainActor
     func testRenamingReplacesTheOldPathWithoutRemovingDifferentProjects() throws {
-        let suite = "LAD-recents-rename-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let recent = RecentProjects(defaults: defaults)
         let previous = file("/tmp/First folder/Case.lad")
         let other = file("/tmp/Second folder/Case.lad")
@@ -61,9 +55,7 @@ final class RecentProjectsTests: XCTestCase {
 
     @MainActor
     func testOnlyLocalLADReferencesAreRecordedAndFilesNeedNotExist() throws {
-        let suite = "LAD-recents-local-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let recent = RecentProjects(defaults: defaults)
         let reference = file("/tmp/LAD-does-not-exist-\(UUID())/Design.LAD")
         recent.record(reference)
@@ -76,9 +68,7 @@ final class RecentProjectsTests: XCTestCase {
 
     @MainActor
     func testSymlinkAliasesShareOneEntryWithoutReadingProjectContents() throws {
-        let suite = "LAD-recents-alias-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-recent-alias-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -95,9 +85,7 @@ final class RecentProjectsTests: XCTestCase {
 
     @MainActor
     func testStoredInvalidEntriesAreSanitizedAndAnExplicitEmptyListIsRespected() throws {
-        let suite = "LAD-recents-stored-\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = TestPreferences().defaults
         let valid = file("/tmp/Retained.lad")
         defaults.set([valid.path, valid.path, "/tmp/Invalid.txt", "https://example.com/Invalid.lad"],
                      forKey: RecentProjects.defaultsKey)

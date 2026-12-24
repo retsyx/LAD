@@ -258,7 +258,6 @@ final class AppStateRequestQueueIntegrationTests: XCTestCase {
         }
 
         func cleanUp() {
-            preferences.remove()
             codex.remove()
         }
     }

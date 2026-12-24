@@ -279,7 +279,6 @@ private struct RequestFixture {
     }
 
     func cleanUp() {
-        preferences.remove()
         codex.remove()
     }
 }

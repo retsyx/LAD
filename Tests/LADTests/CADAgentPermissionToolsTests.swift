@@ -188,15 +188,13 @@ final class CADAgentPermissionToolsTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let root: URL
-        let suite = "LAD.PermissionToolsTests.\(UUID().uuidString)"
-        let defaults: UserDefaults
+        let defaults = TestPreferences().defaults
         let presenter: PermissionToolsPresenter
         let controller: AgentPermissionController
 
         init() throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-permission-tools-\(UUID().uuidString)").resolvingSymlinksInPath()
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             presenter = PermissionToolsPresenter()
             controller = AgentPermissionController(defaults: defaults, presenter: presenter)
         }
@@ -208,7 +206,6 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         }
 
         func remove() {
-            defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
     }

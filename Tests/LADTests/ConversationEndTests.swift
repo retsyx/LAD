@@ -168,7 +168,6 @@ final class ConversationEndTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            preferences.remove()
             try? FileManager.default.removeItem(at: directory)
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
         }

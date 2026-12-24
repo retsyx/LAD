@@ -250,7 +250,6 @@ final class AppStateConflictVersionTests: XCTestCase {
                 if let sheet = window.attachedSheet { window.endSheet(sheet) }
                 window.orderOut(nil); window.contentView = nil; window.close()
                 for state in states { state.cancel(); state.newProject() }
-                preferences.remove()
                 try? FileManager.default.removeItem(at: root)
             }
         }

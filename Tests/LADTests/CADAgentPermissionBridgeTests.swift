@@ -7,8 +7,7 @@ import XCTest
 final class CADAgentPermissionBridgeTests: XCTestCase {
     @MainActor
     func testPermissionSchemaAndPolicyDecisionsRoundTripWithoutExecutingAnything() async throws {
-        let preferences = try PermissionBridgePreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
         let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
         controller.policy = .alwaysDeny
@@ -52,8 +51,7 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
 
     @MainActor
     func testNativeArgumentValidationRejectsCommandPayloadsBeforeAsking() async throws {
-        let preferences = try PermissionBridgePreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
         let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
         controller.policy = .ask
@@ -75,8 +73,7 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
 
     @MainActor
     func testRememberedUserDecisionAppliesToAnotherDesignBridge() async throws {
-        let preferences = try PermissionBridgePreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
         let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
         controller.policy = .ask
@@ -105,8 +102,7 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
 
     @MainActor
     func testStoppingOneDesignCancelsItsPromptAndAuditWithoutDenyingAnotherDesign() async throws {
-        let preferences = try PermissionBridgePreferences()
-        defer { preferences.remove() }
+        let preferences = TestPreferences()
         let presenter = PermissionBridgePresenter()
         let controller = AgentPermissionController(defaults: preferences.defaults, presenter: presenter)
         controller.policy = .ask
@@ -194,13 +190,6 @@ private final class PermissionBridgePresenter: AgentPermissionPresenting {
     }
 
     func respond(_ index: Int, with response: AgentPermissionPromptResponse) { entries[index].completion(response) }
-}
-
-private struct PermissionBridgePreferences {
-    let name = "LAD.PermissionBridgeTests.\(UUID().uuidString)"
-    let defaults: UserDefaults
-    init() throws { defaults = try XCTUnwrap(UserDefaults(suiteName: name)) }
-    func remove() { defaults.removePersistentDomain(forName: name) }
 }
 
 @MainActor

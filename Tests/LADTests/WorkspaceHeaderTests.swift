@@ -199,7 +199,6 @@ final class WorkspaceHeaderTests: XCTestCase {
             window.orderOut(nil)
             window.contentView = nil
             window.close()
-            preferences.remove()
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
             try? FileManager.default.removeItem(at: directory)
         }

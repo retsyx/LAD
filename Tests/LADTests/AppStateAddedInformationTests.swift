@@ -468,7 +468,6 @@ private struct AddedInformationFixture {
     }
 
     func remove() {
-        preferences.remove()
         try? FileManager.default.removeItem(at: directory)
     }
 
