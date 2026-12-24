@@ -220,6 +220,62 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: invalidRoot), original)
     }
 
+    func testWithNoDesignRecordedTheNewestThatCanBeReadOpens() async throws {
+        let root = try folder(), manager = FileManager.default
+        func save(_ name: String, age: TimeInterval, _ change: (URL) throws -> Void = { _ in }) throws {
+            let url = root.appendingPathComponent(name)
+            var project = makeProject()
+            project.projectID = UUID()
+            try ProjectStore.write(project, to: url)
+            try change(url)
+            try manager.setAttributes([.modificationDate: Date.now - age], ofItemAtPath: url.path)
+        }
+        try save("Older.lad", age: 600)
+        try save("Newest.lad", age: 500)
+        try save("Damaged.lad", age: 400) { try Data("{".utf8).write(to: $0.appendingPathComponent("project.json")) }
+        try save("Locked.lad", age: 300) { chmod($0.appendingPathComponent("project.json").path, 0) }
+        try save("Incomplete.lad", age: 200) { url in
+            let file = try XCTUnwrap(manager.contentsOfDirectory(at: url.appendingPathComponent("conversation"), includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix("messages-") })
+            try manager.removeItem(at: file)
+        }
+        try save("Closed.lad", age: 100) { chmod($0.path, 0) }
+        addTeardownBlock { chmod(root.appendingPathComponent("Closed.lad").path, 0o755) }
+
+        var restored = try await ProjectAutosaveStore(rootDirectory: root).restoreRecent(preferredURL: nil, projectID: nil)
+        XCTAssertEqual(restored?.url.lastPathComponent, "Newest.lad")
+        for name in ["Newest.lad", "Older.lad"] { try manager.removeItem(at: root.appendingPathComponent(name)) }
+        restored = try await ProjectAutosaveStore(rootDirectory: root).restoreRecent(preferredURL: nil, projectID: nil)
+        XCTAssertNil(restored, "A new design starts")
+        restored = try await ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("Missing/LAD")).restoreRecent(preferredURL: nil, projectID: nil)
+        XCTAssertNil(restored)
+        // A recorded design is never exchanged for another one.
+        do { _ = try await ProjectAutosaveStore(rootDirectory: root).restoreRecent(preferredURL: nil, projectID: UUID()); XCTFail("It isn't there") }
+        catch { XCTAssertTrue(error is ProjectUnavailable) }
+    }
+
+    /// As a design that iCloud is still delivering, whose reader waits.
+    func testADesignThatDoesNotArriveIsNotWaitedForForever() async throws {
+        let root = try folder(), store = ProjectAutosaveStore(rootDirectory: root, readingLimit: 0.3)
+        let readable = root.appendingPathComponent("Readable.lad"), arriving = root.appendingPathComponent("Arriving.lad")
+        try ProjectStore.write(makeProject(), to: readable)
+        try ProjectStore.write(makeProject(), to: arriving)
+        try FileManager.default.setAttributes([.modificationDate: Date.now - 600], ofItemAtPath: readable.path)
+        let isHeld = expectation(description: "The file is held"), arrives = DispatchSemaphore(value: 0)
+        let isFree = expectation(description: "The file is free")
+        DispatchQueue.global().async {
+            NSFileCoordinator().coordinate(writingItemAt: arriving, options: .forReplacing, error: nil) { _ in isHeld.fulfill(); arrives.wait() }
+            isFree.fulfill()
+        }
+        await fulfillment(of: [isHeld], timeout: 10)
+        let restored = Task { try await store.restoreRecent(preferredURL: nil, projectID: nil)?.url.lastPathComponent }
+        let limit = Task { try await Task.sleep(for: .seconds(20)); arrives.signal() }
+        let name = try await restored.value
+        limit.cancel(); arrives.signal()
+        await fulfillment(of: [isFree], timeout: 10)
+        XCTAssertEqual(name, "Readable.lad")
+    }
+
     func testExternalChangesToSameProjectAreNotSilentlyOverwritten() async throws {
         let root = try folder().appendingPathComponent("LAD", isDirectory: true)
         let store = ProjectAutosaveStore(rootDirectory: root)

@@ -61,6 +61,33 @@ final class AppStateLastProjectTests: XCTestCase {
         }
     }
 
+    /// As on a Mac that has shown no design yet.
+    func testTheFirstLaunchPassesOverADesignThatCannotBeRead() async throws {
+        for hasAnother in [true, false] {
+            let fixture = try Fixture(self), readable = fixture.designs.appendingPathComponent("Bracket.lad")
+            let damaged = fixture.designs.appendingPathComponent("Damaged.lad")
+            for url in hasAnother ? [readable, damaged] : [damaged] {
+                try ProjectStore.write(LADProject(messages: [ChatMessage(role: "user", content: "Make a bracket")], revisions: [],
+                                                  projectID: UUID(), projectName: "Bracket", draftPrompt: "In the last design"), to: url)
+            }
+            if hasAnother { try FileManager.default.setAttributes([.modificationDate: Date.now - 600], ofItemAtPath: readable.path) }
+            try Data("{".utf8).write(to: damaged.appendingPathComponent("project.json"))
+            let state = fixture.state()
+            state.start()
+            try await fixture.waitUntil("the launch is over") { !state.isWorking }
+            XCTAssertNil(state.error)
+            XCTAssertEqual(state.projectURL?.lastPathComponent, hasAnother ? "Bracket.lad" : nil)
+            XCTAssertEqual(state.prompt, hasAnother ? "In the last design" : "")
+            XCTAssertEqual(state.activity, "Ready")
+            XCTAssertEqual(try Data(contentsOf: damaged.appendingPathComponent("project.json")), Data("{".utf8))
+            guard hasAnother else { continue }
+            state.messages.append(ChatMessage(role: "user", content: "Make it wider")); state.showGrid.toggle()
+            try await fixture.waitUntil("the design is saved") { state.projectURL != nil && !state.hasUnsavedChanges }
+            let saved = try ProjectStore.read(from: try XCTUnwrap(state.projectURL), caching: false)
+            XCTAssertEqual(saved.messages.last?.content, "Make it wider")
+        }
+    }
+
     func testTheWarningTellsICloudDriveFromItsLADFolder() {
         let designs = ProjectSaveLocation.cloudDirectory(), copies = designs.deletingLastPathComponent()
         func warning(_ missing: URL, _ shown: URL) -> String? {

@@ -58,15 +58,20 @@ actor ProjectAutosaveStore {
     enum SaveStep { case checked, published }
     private nonisolated let didReach: (@Sendable (SaveStep, URL) -> Void)?
 
+    /// How long a design can take to arrive and be read while LAD looks for
+    /// any that it can open.
+    private nonisolated let readingLimit: TimeInterval
+
     /// `didReach` lets tests change the file in the middle of a save.
     init(rootDirectory: URL? = nil,
          defaultDirectoryProvider: @escaping @Sendable () -> URL = { ProjectSaveLocation.directory() },
-         conflictVersions: ProjectConflictVersions = .iCloud,
+         conflictVersions: ProjectConflictVersions = .iCloud, readingLimit: TimeInterval = 10,
          didReach: (@Sendable (SaveStep, URL) -> Void)? = nil) {
         self.didReach = didReach
         self.rootDirectory = rootDirectory?.standardizedFileURL
         self.defaultDirectoryProvider = defaultDirectoryProvider
         self.conflictVersions = conflictVersions
+        self.readingLimit = readingLimit
     }
 
     func write(project: LADProject, projectID: UUID, title: String, sequence: Int, preferredURL: URL? = nil,
@@ -186,13 +191,12 @@ actor ProjectAutosaveStore {
     /// `fileNumber` tells from copies of the design.
     /// Without a prior identity, the newest project in the default folder is the initial choice.
     func restoreRecent(preferredURL: URL?, projectID: UUID?, fileNumber: UInt64? = nil) throws -> RestoredProject? {
+        guard preferredURL != nil || projectID != nil else { return newestProject() }
         let preferredURL = preferredURL.map(ProjectFileOrigin.documentURL)
         func open(_ url: URL, mayBeCopy: Bool = false) throws -> RestoredProject? {
             let snapshot = try Self.readSnapshot(from: url)
             guard projectID == nil || snapshot.project.projectID == projectID else { return nil }
-            let documentURL = ProjectFileOrigin.documentURL(url)
-            if let id = snapshot.project.projectID { saved[id] = SavedFile(url: documentURL, sequence: -1, fingerprint: snapshot.fingerprint, origin: snapshot.project.fileOrigin!, sourceOrigin: snapshot.project.fileOrigin, managesFilename: isManaged(documentURL, directory: managedDirectory)) }
-            return RestoredProject(project: snapshot.project, url: documentURL, mayBeCopy: mayBeCopy)
+            return restored(snapshot, from: url, mayBeCopy: mayBeCopy)
         }
         var directories = [managedDirectory]
         if projectID != nil, let preferredURL {
@@ -212,34 +216,49 @@ actor ProjectAutosaveStore {
             "“\(Self.name(of: $0))” could not be found in \(ProjectSaveLocation.displayName(for: $0.deletingLastPathComponent())). Open its .lad file or start a new design."
         } ?? "The last LAD design could not be found. Open its .lad file or start a new design.")
         // Without its identity, any other file can be another design.
-        if preferredURL != nil, projectID == nil { throw missing }
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let projectID else { throw missing }
         for directory in directories {
             if directory == managedDirectory { try prepareDirectory(directory, creating: true) }
-            let candidates = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
-                .filter { $0.pathExtension.lowercased() == "lad" }
-                .sorted {
-                    let first = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    let second = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    return first > second
-                }
-            for url in candidates {
-                let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
-                do {
-                    // Compare identities from the manifest before loading a
-                    // complete history that would only be discarded.
-                    if let projectID, (try? ProjectStore.projectID(at: url)) != projectID { continue }
-                    if let restored = try open(url, mayBeCopy: preferredURL != nil) { return restored }
-                } catch {
-                    // A known identity must never be replaced by an unrelated
-                    // project merely because its own file cannot be read.
-                    if projectID == nil { throw error }
-                }
+            for url in try Self.designs(in: directory) {
+                // Compare identities from the manifest before loading a
+                // complete history that would only be discarded. A known
+                // identity must never be replaced by an unrelated project
+                // merely because its own file cannot be read.
+                guard (try? ProjectStore.projectID(at: url)) == projectID,
+                      let restored = try? open(url, mayBeCopy: preferredURL != nil) else { continue }
+                return restored
             }
         }
-        if projectID != nil { throw missing }
+        throw missing
+    }
+
+    /// The newest design in the default folder that is on this Mac and can be
+    /// read. Without one, a new design can start.
+    private func newestProject() -> RestoredProject? {
+        guard (try? prepareDirectory(managedDirectory, creating: true)) != nil else { return nil }
+        let deadline = Date.now + 2 * readingLimit
+        for url in (try? Self.designs(in: managedDirectory)) ?? [] where Date.now < deadline && Self.downloadingStatus(url) != .notDownloaded {
+            if let snapshot = try? Self.readSnapshot(from: url, within: readingLimit) { return restored(snapshot, from: url) }
+        }
         return nil
+    }
+
+    private func restored(_ snapshot: (project: LADProject, fingerprint: Fingerprint), from url: URL, mayBeCopy: Bool = false) -> RestoredProject {
+        let documentURL = ProjectFileOrigin.documentURL(url)
+        if let id = snapshot.project.projectID { saved[id] = SavedFile(url: documentURL, sequence: -1, fingerprint: snapshot.fingerprint, origin: snapshot.project.fileOrigin!, sourceOrigin: snapshot.project.fileOrigin, managesFilename: isManaged(documentURL, directory: managedDirectory)) }
+        return RestoredProject(project: snapshot.project, url: documentURL, mayBeCopy: mayBeCopy)
+    }
+
+    /// The designs in a folder, the last changed one first.
+    private nonisolated static func designs(in folder: URL) throws -> [URL] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+            .compactMap { url -> (url: URL, changed: Date)? in
+                guard url.pathExtension.lowercased() == "lad", let values = try? url.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isSymbolicLink != true else { return nil }
+                return (url, values.contentModificationDate ?? .distantPast)
+            }
+            .sorted { $0.changed > $1.changed }.map(\.url)
     }
 
     private nonisolated static func name(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
@@ -785,8 +804,24 @@ actor ProjectAutosaveStore {
         url.isFileURL && url.pathExtension.lowercased() == "lad"
     }
 
-    private nonisolated static func readSnapshot(from url: URL) throws -> (project: LADProject, fingerprint: Fingerprint) {
-        let coordinator = NSFileCoordinator(filePresenter: nil)
+    /// Reads a design unless that takes longer than `limit`, as while iCloud
+    /// is still delivering it.
+    private nonisolated static func readSnapshot(from url: URL, within limit: TimeInterval) throws -> (project: LADProject, fingerprint: Fingerprint) {
+        nonisolated(unsafe) let coordinator = NSFileCoordinator(filePresenter: nil)
+        let snapshot = OSAllocatedUnfairLock<(project: LADProject, fingerprint: Fingerprint)?>(initialState: nil), done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let read = try? readSnapshot(from: url, coordinator: coordinator)
+            snapshot.withLock { $0 = read }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + limit) == .success, let read = snapshot.withLock({ $0 }) else {
+            coordinator.cancel()
+            throw CocoaError(.fileReadUnknown)
+        }
+        return read
+    }
+
+    private nonisolated static func readSnapshot(from url: URL, coordinator: NSFileCoordinator = NSFileCoordinator(filePresenter: nil)) throws -> (project: LADProject, fingerprint: Fingerprint) {
         var coordinationError: NSError?
         var outcome: Result<(project: LADProject, fingerprint: Fingerprint), Error>?
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
