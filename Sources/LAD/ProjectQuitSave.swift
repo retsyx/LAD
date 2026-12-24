@@ -64,7 +64,7 @@ enum ProjectQuitSave {
         panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.nameFieldStringValue = "\(state.filenameStem).lad"
         panel.directoryURL = state.projectURL?.deletingLastPathComponent()
-        return SavePanelPresentation.runModal(panel) == .OK ? panel.url : nil
+        return state.chooseSaveTarget(in: panel) { SavePanelPresentation.runModal($0) == .OK ? $0.url : nil }
     }
 
     private static func showError(_ error: Error) {

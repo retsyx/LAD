@@ -361,6 +361,8 @@ final class AppState {
     }
     var onOpenProject: ((URL) -> Void)?
     var onRecentProjectChanged: ((URL, URL?) -> Void)?
+    /// Why the file at a place can't be replaced, when another window has it.
+    @ObservationIgnored var saveTargetRefusal: (URL) -> ProjectFileInUse? = { _ in nil }
     var onProjectAgentInvalidated: (() -> Void)?
     /// Advances with every change of the design that an agent's commit could undo or miss.
     private var agentStateGeneration: UInt64 = 0
@@ -1075,6 +1077,7 @@ final class AppState {
     func saveProjectForQuit(to url: URL) async throws {
         await finishAssemblyMotion(leaving: true)
         guard canSaveProject else { throw ProjectNotSavable() }
+        try checkSaveTarget(url)
         autosaveDebounceTask?.cancel(); autosaveDebounceTask = nil
         let sequence = autosaveSequence, sessionID = projectSessionID
         let snapshot = projectSnapshot(savedTo: url)
@@ -4050,7 +4053,7 @@ final class AppState {
         panel.nameFieldStringValue = "\(safeName(title)) copy.lad"
         let options = SaveNewOptionsView(copiesLibrary: saveNewCopiesLibrary)
         panel.accessoryView = options
-        let chosen = runSaveNewPanel(panel)
+        let chosen = chooseSaveTarget(in: panel, running: runSaveNewPanel)
         guard projectSessionID == sessionID else { return }
         // The design keeps the choice, whether or not it saves the new one.
         setSaveNewCopiesLibrary(options.copiesLibrary)
@@ -4060,6 +4063,7 @@ final class AppState {
         newProject.projectName = ProjectAutosaveStore.projectName(ofFileAt: target)
         Task {
             do {
+                try checkSaveTarget(target)
                 try await autosaveStore.writeCopy(newProject, to: target, preserving: sourceURL, projectID: sourceID)
                 onRecentProjectChanged?(target, nil)
                 onOpenProject?(target)
@@ -4094,7 +4098,8 @@ final class AppState {
         panel.title = "Save LAD design"
         panel.allowedContentTypes = [ProjectPackage.contentType]
         panel.nameFieldStringValue = "\(filenameStem).lad"
-        guard let target = runSaveAsPanel(panel) else { return }
+        guard let target = chooseSaveTarget(in: panel, running: runSaveAsPanel) else { return }
+        do { try checkSaveTarget(target) } catch { self.error = error.localizedDescription; return }
         let snapshot = projectSnapshot(savedTo: target), sessionID = projectSessionID
         startedSaves += 1
         saveStatus = "Saving…"
@@ -4113,6 +4118,18 @@ final class AppState {
                 }
             }
         }
+    }
+
+    /// Runs a panel that asks where to save the whole design. Its user can
+    /// choose again when the file there can't be replaced.
+    func chooseSaveTarget(in panel: NSSavePanel, running run: (NSSavePanel) -> URL?) -> URL? {
+        let presentation = SavePanelPresentation(panel: panel) { [weak self] in try self?.checkSaveTarget($0) }
+        return withExtendedLifetime(presentation) { run(panel) }
+    }
+
+    /// Checked again before writing: a window can open the file meanwhile.
+    private func checkSaveTarget(_ url: URL) throws {
+        if let refusal = saveTargetRefusal(url) { throw refusal }
     }
 
     private func openProject(_ url: URL, restoringProjectID: UUID?) {

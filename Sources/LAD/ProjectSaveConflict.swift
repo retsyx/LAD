@@ -59,6 +59,20 @@ struct ProjectNotSavable: LocalizedError {
     var errorDescription: String? { "This window has no design to save yet." }
 }
 
+/// LAD still holds the design in a file the user wants to replace. Its window
+/// would go on showing the old design, and could save it over the new one.
+struct ProjectFileInUse: LocalizedError, CustomNSError {
+    var name: String
+    /// Its last window closed, with changes that are not in the file yet.
+    var isClosing = false
+
+    var errorDescription: String? {
+        "“\(name)” \(isClosing ? "has not finished saving" : "is open in another window"). Choose another name or place."
+    }
+    /// Save panels run in another process, which gets only what is in here.
+    var errorUserInfo: [String: Any] { [NSLocalizedDescriptionKey: errorDescription ?? ""] }
+}
+
 /// The design a window showed last can't be found, or can't be reached for now.
 struct ProjectUnavailable: LocalizedError, Sendable {
     var errorDescription: String?

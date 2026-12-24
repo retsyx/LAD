@@ -309,6 +309,20 @@ final class ProjectWindowCoordinator: ObservableObject {
         return request.id
     }
 
+    /// Why a design can't replace the file at `url`: a window shows another
+    /// design from it or is about to, or a closed one still has to save there.
+    private func refusal(toSave state: AppState, over url: URL) -> ProjectFileInUse? {
+        let canonical = Self.canonicalURL(url), name = url.deletingPathExtension().lastPathComponent
+        guard state.projectURL.map(Self.canonicalURL) != canonical else { return nil }
+        if entries.values.contains(where: { $0.state !== state && matches(canonical, entry: $0, includingUnstarted: true) }) ||
+            pendingURLs[canonical] != nil {
+            return ProjectFileInUse(name: name)
+        }
+        guard let token = closingURLs[canonical], let closing = closeTasks[token], closing.state !== state,
+              Self.canonicalURL(closing.state.projectURL ?? canonical) == canonical else { return nil }
+        return ProjectFileInUse(name: name, isClosing: true)
+    }
+
     /// Opens designs from Finder, or dropped on the Dock icon, each once.
     func openExternalProjects(at urls: [URL]) {
         guard !isQuitting, !urls.isEmpty else { return }
@@ -584,6 +598,11 @@ final class ProjectWindowCoordinator: ObservableObject {
     }
 
     private func reopenUnsavedClosedProjects() {
+        // Those the user has saved meanwhile no longer need their files.
+        for (token, closing) in closeTasks where !closing.state.hasUnsavedChanges {
+            closeTasks.removeValue(forKey: token)
+            closingURLs = closingURLs.filter { $0.value != token }
+        }
         guard let onReopenProjectWindow else { return }
         for closing in closeTasks.values where closing.state.hasUnsavedChanges && !hasWindow(for: closing.state) {
             guard !reopeningStates.values.contains(where: { $0 === closing.state }) else { continue }
@@ -719,7 +738,10 @@ final class ProjectWindowCoordinator: ObservableObject {
 
     private func updateActiveStates() {
         let activeState = activeID.flatMap { entries[$0]?.state }
-        for state in uniqueStates() { state.setActiveProject(state === activeState) }
+        for state in uniqueStates() {
+            state.setActiveProject(state === activeState)
+            state.saveTargetRefusal = { [weak self, weak state] url in state.flatMap { self?.refusal(toSave: $0, over: url) } }
+        }
     }
 
     private func focus(_ id: UUID) {
@@ -732,16 +754,16 @@ final class ProjectWindowCoordinator: ObservableObject {
     private func entryID(matching url: URL, excluding excludedID: UUID? = nil, includingUnstarted: Bool = false) -> UUID? {
         focusOrder.reversed().first { id in
             guard id != excludedID, let entry = entries[id] else { return false }
-            if matches(url, entry: entry) { return true }
-            // Registration precedes start(), so an initial file reservation
-            // must also cover the interval before isWorking becomes true.
-            // A failed read has started already and remains retryable.
-            return includingUnstarted && entry.sourceURL == url && entry.state.projectURL == nil &&
-                !entry.state.hasStartedProjectSession
+            return matches(url, entry: entry, includingUnstarted: includingUnstarted)
         }
     }
 
-    private func matches(_ url: URL, entry: Entry) -> Bool {
+    private func matches(_ url: URL, entry: Entry, includingUnstarted: Bool = false) -> Bool {
+        // Registration precedes start(), so an initial file reservation
+        // must also cover the interval before isWorking becomes true.
+        // A failed read has started already and remains retryable.
+        if includingUnstarted, entry.sourceURL == url, entry.state.projectURL == nil,
+           !entry.state.hasStartedProjectSession { return true }
         if let current = entry.state.projectURL { return Self.canonicalURL(current) == url }
         if entry.inheritedAliases.contains(url) { return true }
         guard entry.sourceURL == url else { return false }

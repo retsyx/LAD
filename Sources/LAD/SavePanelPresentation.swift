@@ -6,13 +6,13 @@ import AppKit
 @MainActor
 final class SavePanelPresentation: NSObject, NSOpenSavePanelDelegate {
     private weak var panel: NSSavePanel?
+    private let validate: (URL) throws -> Void
     private var needsExpandedLayout = true
     private var wasExpanded = false
     private var updateScheduled = false
 
     static func runModal(_ panel: NSSavePanel) -> NSApplication.ModalResponse {
-        let presentation = SavePanelPresentation(panel: panel)
-        panel.delegate = presentation
+        let presentation = panel.delegate as? SavePanelPresentation ?? SavePanelPresentation(panel: panel)
         let notifications = NotificationCenter.default
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResizeNotification] {
             notifications.addObserver(presentation, selector: #selector(presentation.windowChanged(_:)), name: name, object: panel)
@@ -25,10 +25,16 @@ final class SavePanelPresentation: NSObject, NSOpenSavePanelDelegate {
         return panel.runModal()
     }
 
-    private init(panel: NSSavePanel) {
+    /// `validate` can refuse a place to save. The panel asks about replacing
+    /// a file first, then shows the refusal and stays open.
+    init(panel: NSSavePanel, validate: @escaping (URL) throws -> Void = { _ in }) {
         self.panel = panel
+        self.validate = validate
         super.init()
+        panel.delegate = self
     }
+
+    func panel(_ sender: Any, validate url: URL) throws { try validate(url) }
 
     func panel(_ sender: Any, willExpand expanding: Bool) {
         needsExpandedLayout = expanding
