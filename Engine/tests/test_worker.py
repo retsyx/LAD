@@ -217,7 +217,7 @@ class ValidationTests(unittest.TestCase):
 a = cq.Solid.makeSphere(1, angleDegrees1=-90, angleDegrees2=90)
 result = a.intersect(a.translate((50, 0, 0))).clean()
 """)
-        with self.assertRaisesRegex(ModelError, "only closed solids"):
+        with self.assertRaisesRegex(ModelError, "contains no solid"):
             build_shape(value, 2)
 
 

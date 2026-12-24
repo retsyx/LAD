@@ -113,6 +113,8 @@ MIN_BOUNDARY_GAP_MM = 0.1
 MAX_BOUNDARY_GAP_MM = 0.25
 CONTACT_REMEDY = ("If a hole reaches the side of its part or another hole there, leave a wall between them "
                   "or let the hole cut clearly through it.")
+# The name CadQuery gives a part without one.
+GENERATED_PART_NAME = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
 # DXF drawings approximate the curves DXF has no exact form for this closely.
@@ -519,6 +521,8 @@ def validate_shape(shape, preview_stats=None, exact=True):
     verification of the same native solid; the remaining checks still run.
     """
     from OCP.BRepCheck import BRepCheck_Analyzer, BRepCheck_Shell, BRepCheck_NoError
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
     if preview_stats is not None:
         preview_stats.clear()
     if shape.isNull():
@@ -527,9 +531,13 @@ def validate_shape(shape, preview_stats=None, exact=True):
         raise ModelError("Design must contain only closed solids; remove construction wires, faces and tools from result.")
     solids = _shape_entities(shape, "Solid")
     if not solids:
-        raise ModelError("operation produced no solid; check dimensions and overlapping inputs")
+        raise ModelError("The geometry contains no solid.")
     if len(solids) > 4_096:
         raise ModelError("geometry exceeds the 4,096 solid limit; simplify the design")
+    empty = next((index for index, solid in enumerate(solids)
+                  if not TopExp_Explorer(solid.wrapped, TopAbs_FACE).More()), None)
+    if empty is not None:
+        raise ModelError(f"solid[{empty}] has no faces: the operation that made it failed. Check the operation's inputs.")
     apply_geometry_tolerance(shape)
     face_count = len(_shape_entities(shape, "Face"))
     if exact and not _validated_replay.get():
@@ -748,12 +756,58 @@ def validate_boundary(shape, inputs=()):
 
 
 def _only_solids(shape):
-    if shape.ShapeType() in {"Solid", "CompSolid"}:
-        return True
+    """Whether a shape holds nothing but solids. It can have empty groups, or no solid at all."""
     if shape.ShapeType() == "Compound":
-        children = list(shape)
-        return bool(children) and all(_only_solids(child) for child in children)
-    return False
+        return all(map(_only_solids, shape))
+    return shape.ShapeType() in {"Solid", "CompSolid"}
+
+
+def _returned_solids(value, name, kinds, cq):
+    """The shape of a value a program returned, called `name` in messages, if it holds solids only.
+
+    `kinds` names what the value can be, for a message about any other.
+    """
+    if isinstance(value, cq.Workplane):
+        shapes = [item for item in value.vals() if isinstance(item, cq.Shape)]
+        if not shapes:
+            others = sorted({type(item).__name__ for item in value.vals()})
+            raise ModelError(f"{name} is a Workplane that holds {', '.join(others) or 'nothing'} instead of solids. "
+                             "Use the Workplane of the operation that makes the solid.")
+        value = shapes[0] if len(shapes) == 1 else cq.Compound.makeCompound(shapes)
+    if not isinstance(value, cq.Shape):
+        kind = "None" if value is None else type(value).__name__
+        raise ModelError(f"{name} must be a CadQuery {kinds}, not {kind}."
+                         + (" Put several parts in an Assembly." if isinstance(value, (list, tuple, dict, set)) else ""))
+    if not _only_solids(value):
+        raise ModelError(f"{name} must contain only closed solids; remove construction wires, faces and tools from it.")
+    if not _shape_entities(value, "Solid"):
+        raise ModelError(f"{name} contains no solid: the operation that made it produced none. A cut may have removed "
+                         "everything, or the shapes of an intersection may not overlap. Check their dimensions and positions.")
+    return value
+
+
+def program_result(result, cq):
+    """The solids that a program assigned to `result` as one shape, and their Assembly if it is one.
+
+    A group without parts beside others is fine, but a part without a solid
+    would go missing unnoticed.
+    """
+    from OCP.TopoDS import TopoDS_Shape
+    name = "Python design result"
+    if isinstance(result, TopoDS_Shape):
+        if result.IsNull():
+            raise ModelError(f"{name} is a null shape: the operation that made it failed. Check the operation's inputs.")
+        result = cq.Shape.cast(result)
+    if not isinstance(result, cq.Assembly):
+        return _returned_solids(result, name, "Shape, Workplane or Assembly", cq), None
+    parts = [node for _, node in result.traverse() if node.obj is not None]
+    if not parts:
+        raise ModelError(f"{name} is an Assembly without parts. Add at least one solid to it.")
+    for part in parts:
+        unnamed = re.fullmatch(GENERATED_PART_NAME, part.name.strip())
+        _returned_solids(part.obj, "An Assembly part without a name" if unnamed else f"Assembly part {part.name!r}",
+                         "Shape or Workplane", cq)
+    return result.toCompound(), result
 
 
 def _flat_outline(face):
@@ -976,7 +1030,7 @@ def assembly_parts(assembly, shape, print_down=None):
         name = node.name.strip()
         # CadQuery generates UUID names when none was supplied. Those change
         # on every execution and must not become labels or persistent IDs.
-        return "" if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", name) else name
+        return "" if re.fullmatch(GENERATED_PART_NAME, name) else name
 
     for _, node in assembly.traverse():
         name = supplied_name(node)
@@ -1103,6 +1157,9 @@ def compound_assembly_from_aliases(shape, namespace, cq):
         used_ids.add(candidate)
         return candidate
 
+    def filled(group):
+        return [child for child in group if _shape_entities(child, "Solid")]
+
     def make_node(child, path, label=None, identifier=None, keep_compound=False):
         nonlocal found_alias
         alias = alias_for(child)
@@ -1117,12 +1174,12 @@ def compound_assembly_from_aliases(shape, namespace, cq):
                            "legacy-group:" + json.dumps(path, separators=(",", ":"))), path)
         if child.ShapeType() == "Compound" and not keep_compound:
             node = cq.Assembly(name=name, metadata={"lad_id": part_id})
-            for index, nested in enumerate(child):
+            for index, nested in enumerate(filled(child)):
                 node.add(make_node(nested, path + [index]))
             return node
         return cq.Assembly(child, name=name, metadata={"lad_id": part_id})
 
-    children = list(shape)
+    children = filled(shape)
     child_names = [alias_for(child) for child in children]
     recognized = {name.lower(): index for index, name in enumerate(child_names) if name and name.lower() in preferred}
     case_indices = set()
@@ -1267,22 +1324,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
         raise ModelError(f"Python design{location}: {type(error).__name__}: {error}") from error
     if "result" not in namespace:
         raise ModelError("Python design must assign its final Shape, Workplane or Assembly to result.")
-    result = namespace["result"]
-    from OCP.TopoDS import TopoDS_Shape
-    if isinstance(result, TopoDS_Shape):
-        result = cq.Shape.cast(result)
-    assembly = result if isinstance(result, cq.Assembly) else None
-    if assembly is not None:
-        result = result.toCompound()
-    elif isinstance(result, cq.Workplane):
-        values = result.vals()
-        if not values or any(not isinstance(value, cq.Shape) for value in values):
-            raise ModelError("Python design result Workplane must contain solid CAD shapes.")
-        result = values[0] if len(values) == 1 else cq.Compound.makeCompound(values)
-    if not isinstance(result, cq.Shape):
-        raise ModelError("Python design result must be a CadQuery Shape, Workplane or Assembly.")
-    if not _only_solids(result):
-        raise ModelError("Python design result must contain only closed solids; remove construction wires, faces and tools from result.")
+    result, assembly = program_result(namespace["result"], cq)
     validate_shape(result, preview_stats=preview_stats, exact=exact)
     if checking:
         validate_boundary(result, inputs)

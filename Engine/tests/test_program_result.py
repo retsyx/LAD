@@ -94,6 +94,85 @@ result.add(cq.Solid.makeBox(3, 3, 3), name='Foot')
         self.assertEqual(design["solids"], 2)
         self.assertAlmostEqual(design["volume"], 2000, places=9)
 
+    def test_an_operation_that_leaves_nothing_says_so(self):
+        cube, larger = "cq.Workplane().box(5, 5, 5)", "cq.Workplane().box(9, 9, 9)"
+        for result in (f"{cube}.cut({larger})", f"{cube}.val().cut({larger}.val())",
+                       f"{cube}.intersect({cube}.translate((50, 0, 0)))",
+                       "cq.Compound.makeCompound([])", "cq.Compound.makeCompound([cq.Compound.makeCompound([])])"):
+            with self.subTest(result=result):
+                message = str(self.refusal(f"result = {result}"))
+                self.assertIn("Python design result contains no solid: the operation that made it produced none.", message)
+                self.assertNotIn("construction", message)
+
+    def test_a_value_that_cannot_hold_a_design_is_named(self):
+        for result, reason in (
+                ("None", "not None."), ("[cq.Solid.makeBox(1, 1, 1)]", "not list. Put several parts in an Assembly."),
+                ("cq.Sketch().rect(3, 4)", "not Sketch."),
+                ("cq.Workplane()", "holds nothing instead of solids."),
+                ("cq.Workplane().box(1, 1, 1).faces('>Z').workplane()", "holds nothing instead of solids."),
+                ("cq.Workplane().pushPoints([(1, 2), (3, 4)])", "holds Vector instead of solids."),
+                ("cq.Assembly()", "an Assembly without parts."),
+                ("cq.Assembly().add(cq.Assembly(name='A')).add(cq.Assembly(name='B'))", "an Assembly without parts."),
+                ("__import__('OCP.TopoDS').TopoDS.TopoDS_Solid()", "a null shape: the operation that made it failed.")):
+            with self.subTest(result=result):
+                message = str(self.refusal(f"result = {result}"))
+                self.assertTrue(message.startswith("Python design result "), message)
+                self.assertIn(reason, message)
+
+    def test_construction_geometry_is_still_refused_as_such(self):
+        for result in ("cq.Workplane().circle(4)", "cq.Solid.makeBox(1, 2, 3).Shells()[0]",
+                       "cq.Solid.makeBox(5, 5, 5).intersect(cq.Face.makePlane(3, 3, (2, 2, 2)))",
+                       "cq.Compound.makeCompound([cq.Solid.makeBox(1, 2, 3), cq.Edge.makeLine((0, 0, 0), (0, 0, 9))])"):
+            with self.subTest(result=result):
+                self.assertIn("must contain only closed solids; remove construction wires, faces and tools",
+                              str(self.refusal(f"result = {result}")))
+
+    def test_an_empty_group_beside_real_parts_is_harmless(self):
+        box, nothing = "cq.Solid.makeBox(1, 2, 3)", "cq.Assembly(name='Later')"
+        for result, parts in (
+                (f"cq.Assembly().add({nothing}).add({box}, name='Box')", [("Box", [0], [])]),
+                (f"cq.Assembly().add({box}, name='Box').add({nothing})", [("Box", [0], [])]),
+                (f"cq.Assembly().add(cq.Assembly(name='Case').add({nothing}).add({box}, name='Lid'))",
+                 [("Case", [], [("Lid", [0], [])])]),
+                (f"cq.Compound.makeCompound([cq.Compound.makeCompound([]), {box}])", [("Part 1", [0], [])]),
+                (f"cq.Compound.makeCompound([{box}, cq.Compound.makeCompound([cq.Compound.makeCompound([])])])",
+                 [("Part 1", [0], [])])):
+            with self.subTest(result=result):
+                design = self.build(f"result = {result}")
+                self.assertEqual(self.names(design["parts"]), parts)
+                self.assertAlmostEqual(design["volume"], 6, places=12)
+                self.assertAlmostEqual(design["area"], 22, places=12)
+
+    def test_an_empty_group_keeps_the_names_of_the_parts_beside_it(self):
+        design = self.build("""
+base = cq.Solid.makeBox(1, 2, 3)
+lid = base.translate((5, 0, 0))
+result = cq.Compound.makeCompound([base.cut(cq.Solid.makeBox(9, 9, 9)), base, lid])
+""")
+        self.assertEqual(self.names(design["parts"]), [("Base", [0], []), ("Lid", [1], [])])
+
+    def test_an_assembly_part_that_went_missing_is_named(self):
+        add = "result = cq.Assembly().add(cq.Assembly(name='Case').add({}, name='Lid')).add(cq.Solid.makeBox(1, 1, 1), name='Base')"
+        for part, reason in (("cq.Solid.makeBox(1, 1, 1).cut(cq.Solid.makeBox(2, 2, 2))", "contains no solid"),
+                             ("cq.Workplane().box(1, 1, 1).faces('>Z').workplane()", "is a Workplane that holds nothing"),
+                             ("cq.Workplane().circle(3)", "must contain only closed solids"),
+                             ("[cq.Solid.makeBox(1, 1, 1)]", "must be a CadQuery Shape or Workplane, not list.")):
+            with self.subTest(part=part):
+                self.assertIn(f"Assembly part 'Lid' {reason}", str(self.refusal(add.format(part))))
+        self.assertTrue(str(self.refusal(add.format("cq.Compound.makeCompound([])").replace(", name='Lid'", "")))
+                        .startswith("An Assembly part without a name contains no solid"))
+
+    def test_a_solid_without_faces_is_refused_as_such(self):
+        hollow = """
+from OCP.BRep import BRep_Builder
+from OCP.TopoDS import TopoDS_Solid
+empty = TopoDS_Solid()
+BRep_Builder().MakeSolid(empty)
+"""
+        self.assertIn("solid[0] has no faces", str(self.refusal(hollow + "result = empty")))
+        self.assertIn("solid[1] has no faces", str(self.refusal(
+            hollow + "result = cq.Compound.makeCompound([cq.Solid.makeBox(1, 2, 3), cq.Shape.cast(empty)])")))
+
 
 if __name__ == "__main__":
     unittest.main()
