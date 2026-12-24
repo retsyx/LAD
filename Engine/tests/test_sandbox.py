@@ -110,6 +110,51 @@ result = cq.Workplane('XY').box(1,2,3)
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 6)
 
+    def test_links_of_readable_folders_cannot_be_brought_in(self):
+        # Of the readable folders on the build folder's volume, the runtime's
+        # programs always include links.
+        programs = Path(sys.executable).resolve().parent
+        link = next(path for path in programs.iterdir() if path.is_symlink())
+        self.assertEqual(programs.stat().st_dev, os.stat(tempfile.gettempdir()).st_dev)
+        source = """
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+output = os.environ['LAD_MODEL_OUTPUT']
+os.chdir(output)
+programs, link = PROGRAMS
+assert os.listdir(programs) and os.readlink(link)
+CLONE_NOFOLLOW, COPYFILE_CLONE = 1, 1 << 24
+def checked(result):
+    if result:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+def clone():
+    checked(libc.clonefile(os.fsencode(programs), b'clone', 0))
+def clone_open_folder():
+    folder, here = os.open(programs, os.O_RDONLY), os.open('.', os.O_RDONLY)
+    checked(libc.fclonefileat(folder, here, b'open clone', 0))
+def clone_link():
+    checked(libc.clonefile(os.fsencode(link), b'cloned link', CLONE_NOFOLLOW))
+def hard_link():
+    os.link(link, 'hard link', follow_symlinks=False)
+allowed = []
+for action in clone, clone_open_folder, clone_link, hard_link:
+    try:
+        action()
+    except PermissionError:
+        pass
+    else:
+        allowed.append(action.__name__)
+links = [name for folder, folders, files in os.walk(output) for name in folders + files
+         if os.path.islink(os.path.join(folder, name))]
+assert not allowed and not links, f'The sandbox let a program {allowed} and bring in {links}'
+# A copy that would rather be a clone is still made.
+checked(libc.copyfile(b'request.json', b'copy', None, COPYFILE_CLONE))
+assert open('copy').read() == open('request.json').read()
+result = cq.Workplane('XY').box(1,2,3)
+"""
+        preview = self.build(source.replace("PROGRAMS", repr((str(programs), str(link)))))
+        self.assertAlmostEqual(preview["volume"], 6)
+
     def test_folders_only_the_data_volume_shows_are_denied(self):
         # Every Mac has some at that volume's root. Making one, or a link to it
         # as synthetic.conf does, takes an administrator.

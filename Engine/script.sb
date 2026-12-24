@@ -48,8 +48,10 @@
     (literal "/dev/urandom"))
 (allow file-write* (subpath (param "OUTPUT")) (literal "/dev/null"))
 ; LAD stages requests in OUTPUT while a long-lived process runs there, so no
-; path in it may lead outside it.
+; path in it may lead outside it. Cloning a folder copies the links in it, and
+; also what these rules hide in it. The C library copies where it cannot clone.
 (deny file-write-create (vnode-type SYMLINK))
+(deny file-clone)
 ; The worker leaves a FIFO in OUTPUT as it starts a design program. The program
 ; cannot take it back, so LAD knows that what followed may be the program's work.
 (deny file-write-unlink (vnode-type FIFO))
