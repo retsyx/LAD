@@ -30,6 +30,14 @@ for cube in cubes:
     BRep_Builder().Add(joined, cube.wrapped)
 """
 
+# A sheet that lies inside a cube.
+LOOSE = JOINED + """
+cube = cq.Solid.makeBox(20, 20, 20)
+sheet = cq.Face.makePlane(5, 5, (10, 10, 10))
+def divided(*shapes):
+    return fused(*shapes).Solids()[0]
+"""
+
 
 class ProgramResultTests(unittest.TestCase):
     def setUp(self):
@@ -172,6 +180,78 @@ BRep_Builder().MakeSolid(empty)
         self.assertIn("solid[0] has no faces", str(self.refusal(hollow + "result = empty")))
         self.assertIn("solid[1] has no faces", str(self.refusal(
             hollow + "result = cq.Compound.makeCompound([cq.Solid.makeBox(1, 2, 3), cq.Shape.cast(empty)])")))
+
+    def refused_faces(self, script):
+        error = self.refusal(LOOSE + script, verify_later=True)
+        self.assertEqual(error.diagnostic["stage"], "native_validation")
+        self.assertEqual({failure["status"] for failure in error.diagnostic["failures"]}, {"LooseFace"})
+        return str(error), error.diagnostic["failures"]
+
+    def test_a_face_left_inside_a_solid_is_named_before_the_design_displays(self):
+        for script, where in (
+                ("result = divided(cube, sheet)", [7.5, 7.5, 10, 12.5, 12.5, 10]),
+                ("result = cube.split(sheet)", [7.5, 7.5, 10, 12.5, 12.5, 10]),
+                ("result = cq.Workplane(cube).split(cq.Workplane(sheet))", [7.5, 7.5, 10, 12.5, 12.5, 10]),
+                # Half inside: it ends at a face of the solid.
+                ("result = divided(cube, sheet.translate((-10, 0, 0)))", [0, 7.5, 10, 2.5, 12.5, 10]),
+                ("result = divided(cube, cq.Solid.makeCylinder(3, 6, (10, 10, 5)).faces('%CYLINDER'))", [7, 7, 5, 13, 13, 11])):
+            with self.subTest(script=script):
+                message, failures = self.refused_faces(script)
+                self.assertIn("solid[0] has a face inside that bounds nothing: face[6]", message)
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["entity"], {"kind": "face", "index": 6, "owners": [{"solidIndex": 0, "localIndex": 6}]})
+                for value, expected in zip(failures[0]["bounds"], where, strict=True):
+                    self.assertAlmostEqual(value, expected, places=6)
+
+    def test_a_loose_face_names_the_solid_it_is_in(self):
+        message, failures = self.refused_faces("""
+result = cq.Compound.makeCompound([cq.Solid.makeBox(1, 1, 1).translate((-9, 0, 0)), divided(cube, sheet, sheet.translate((0, 0, 3)))])
+""")
+        self.assertIn("solid[1] has 2 faces inside that bound nothing: face[6]", message)
+        self.assertEqual([failure["entity"]["index"] for failure in failures], [12, 13])
+
+    def test_the_suggested_ways_out_of_a_loose_face_work(self):
+        without = self.build(LOOSE + "result = cq.Solid.makeSolid(cube.split(sheet).outerShell())")
+        self.assertEqual((without["solids"], without["faces"]), (1, 6))
+        self.assertAlmostEqual(without["area"], 2400, places=8)
+        halves = self.build(LOOSE + "result = cube.split(cq.Face.makePlane(50, 50, (10, 10, 10)))")
+        self.assertEqual(halves["solids"], 2)
+        self.assertAlmostEqual(halves["volume"], 8000, places=8)
+
+    def test_a_loose_face_too_small_for_step_verification_does_no_harm(self):
+        design = self.build(LOOSE + "result = divided(cube, cq.Face.makePlane(0.05, 0.05, (10, 10, 10)))")
+        self.assertEqual(design["faces"], 7)
+
+    def test_a_saved_design_is_not_checked_for_loose_faces(self):
+        self.build(LOOSE + "result = divided(cube, sheet)", checking=False, verify_later=True)
+
+    def test_loose_edges_and_vertices_do_no_harm(self):
+        for script in ("result = divided(cube, cq.Edge.makeLine((5, 5, 5), (9, 9, 9)))",
+                       "result = divided(cube, cq.Edge.makeCircle(3, (10, 10, 10)))",
+                       "result = divided(cube, cq.Vertex.makeVertex(5, 5, 5))",
+                       "result = divided(cube, cq.Vertex.makeVertex(5, 5, 20))",
+                       "result = divided(cube, cq.Vertex.makeVertex(5, 0, 20))"):
+            with self.subTest(script=script):
+                design = self.build(LOOSE + script)
+                self.assertEqual((design["solids"], design["faces"]), (1, 6))
+                self.assertAlmostEqual(design["volume"], 8000, places=8)
+                self.assertAlmostEqual(design["area"], 2400, places=8)
+
+    def test_outlines_drawn_on_a_face_divide_it(self):
+        for script, faces in (("result = cube.split(cq.Edge.makeCircle(3, (10, 10, 20)))", 7),
+                              ("result = cube.split(cq.Edge.makeLine((0, 5, 20), (20, 9, 20)))", 7),
+                              ("result = cq.Solid.makeCylinder(5, 20).split(cq.Edge.makeCircle(5, (0, 0, 10)))", 4)):
+            with self.subTest(script=script):
+                self.assertEqual(self.build(LOOSE + script)["faces"], faces)
+
+    def test_an_edge_that_ends_on_a_face_is_not_called_a_missing_wall(self):
+        for script, where in (("cube.split(cq.Edge.makeLine((5, 5, 20), (9, 9, 20)))", "[7, 7, 20]"),
+                              ("cube.split(cq.Edge.makeLine((0, 5, 20), (9, 9, 20)))", "[4.5, 7, 20]"),
+                              ("cq.Solid.makeCylinder(5, 20).split(cq.Edge.makeLine((0, 5, 5), (0, 5, 15)))", "[0, 5, 10]")):
+            with self.subTest(script=script):
+                message = str(self.refusal(LOOSE + f"result = {script}"))
+                self.assertIn(f"An edge lies on a face near {where} mm without dividing it", message)
+                self.assertNotIn("wall", message)
 
 
 if __name__ == "__main__":

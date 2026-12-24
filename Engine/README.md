@@ -501,6 +501,9 @@ Builds that check a design while it is made therefore measure where such edges
 and vertices really are, and refuse gaps above 0.1% of the solid's diagonal,
 within 0.1 and 0.25 mm. A great tolerance without a gap is accepted, and a
 design may be as loose as its imported parts. Saved designs display unchecked.
+The same builds refuse a solid with a face that bounds nothing, such as one left
+inside by a split: OpenCascade finds it valid, but STEP cannot hold it. Edges and
+vertices left in a solid are accepted.
 
 The final geometry must contain valid nonempty solids and finite positive
 volume and area. Geometry is limited to 4,096 solids and bounds

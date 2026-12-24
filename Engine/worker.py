@@ -755,6 +755,50 @@ def validate_boundary(shape, inputs=()):
                                       "tolerance": tolerance, "maxDeviation": distance, "maxDeviationPoint": point}]})
 
 
+def validate_faces(shape):
+    """Refuse solids with a face that bounds nothing, such as one left inside.
+
+    OpenCascade marks it INTERNAL or EXTERNAL and finds the solid valid. STEP
+    cannot hold it, so verification would only find another area. A face too
+    small for that does no harm, nor do edges and vertices that lie loose in a
+    solid or a face. Called for the same builds as `validate_boundary`.
+    """
+    import cadquery as cq
+    from OCP.TopAbs import TopAbs_EXTERNAL, TopAbs_FACE, TopAbs_INTERNAL
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    def indices(owner):
+        faces = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(owner.wrapped, TopAbs_FACE, faces)
+        return faces
+
+    for solid_index, solid in enumerate(_shape_entities(shape, "Solid")):
+        loose = [face for face in _faces(solid) if face.Orientation() in (TopAbs_INTERNAL, TopAbs_EXTERNAL)]
+        if not loose:
+            continue
+        area = _shape_measurements(solid)[0]
+        # What validate_step_roundtrip allows a part's area to change by.
+        if (sum(_shape_measurements(cq.Face(face))[0] for face in loose)
+                <= max(1e-6 * area, 4 * GEOMETRY_TOLERANCE_MM * math.sqrt(area / 6))):
+            continue
+        everywhere, own = indices(shape), indices(solid)
+        failures = [{"status": "LooseFace", "bounds": exact_bounds(cq.Face(face)),
+                     "entity": {"kind": "face", "index": everywhere.FindIndex(face) - 1,
+                                "owners": [{"solidIndex": solid_index, "localIndex": own.FindIndex(face) - 1}]}}
+                    for face in loose[:MAX_VALIDATION_FAILURES]]
+        raise ModelError(
+            f"solid[{solid_index}] has " + ("a face inside that bounds" if len(loose) == 1 else f"{len(loose)} faces inside that bound") +
+            " nothing: " + "; ".join(
+                f"face[{failure['entity']['owners'][0]['localIndex']}], bounds (mm): "
+                "[" + ", ".join(f"{round(value, 4) + 0:g}" for value in failure["bounds"]) + "]" for failure in failures[:4]) + ". "
+            "Splitting a solid with a face that ends inside it leaves one; so can cutting it with a tool that crosses "
+            "itself. Split with faces that pass right through the solid, and cut with separate tools that do not cross "
+            "themselves. If the solid has no cavities, cq.Solid.makeSolid(solid.outerShell()) also removes such faces.",
+            diagnostic={"stage": "native_validation", "geometryScope": _validation_scope.get(), "failures": failures,
+                        "omittedFailures": len(loose) - len(failures)})
+
+
 def _only_solids(shape):
     """Whether a shape holds nothing but solids. It can have empty groups, or no solid at all."""
     if shape.ShapeType() == "Compound":
@@ -810,25 +854,29 @@ def program_result(result, cq):
     return result.toCompound(), result
 
 
-def _flat_outline(face):
-    """A point in an outline of `face`, other than its only one, that has no
-    width: there, the face touches another one along a line."""
+def _flat_outline(face, solid):
+    """A point in an outline of a solid's `face`, other than its only one, that
+    has no width, and whether no other face has the outline's edges. Those lie
+    loose on the face, which is sound. Otherwise the face touches another one
+    along a line there."""
     from OCP.BRepAdaptor import BRepAdaptor_Curve2d, BRepAdaptor_Surface
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
-    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopExp import TopExp, TopExp_Explorer
     from OCP.TopoDS import TopoDS, TopoDS_Iterator
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
     from OCP.gp import gp_Pnt, gp_Vec
     if face.NbChildren() < 2:
         return None
     surface, outlines = BRepAdaptor_Surface(TopoDS.Face(face), False), TopoDS_Iterator(face)
     while outlines.More():
-        wire, area, length = outlines.Value(), 0.0, 0.0
+        wire, area, length, edges = outlines.Value(), 0.0, 0.0, []
         outlines.Next()
         point, across, along = None, gp_Vec(), gp_Vec()
         explorer = TopExp_Explorer(wire, TopAbs_EDGE)
         while explorer.More():
             edge = TopoDS.Edge(explorer.Current())
             explorer.Next()
+            edges.append(edge)
             curve = BRepAdaptor_Curve2d(edge, TopoDS.Face(face))
             first, last = curve.FirstParameter(), curve.LastParameter()
             path = [curve.Value(first + (last - first) * step / 16).Coord() for step in range(17)]
@@ -841,13 +889,16 @@ def _flat_outline(face):
             swept = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(path, path[1:])) / 2
             area += {TopAbs_FORWARD: swept, TopAbs_REVERSED: -swept}.get(edge.Orientation(), 0)  # Others lie inside.
         if point is not None and abs(area) <= length * GEOMETRY_TOLERANCE_MM / 2:
-            return point.Coord()
+            owners = TopTools_IndexedDataMapOfShapeListOfShape()
+            TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, owners)
+            return point.Coord(), all(owner.IsSame(face) for edge in edges for owner in owners.FindFromKey(edge))
     return None
 
 
 def _line_contact(solid):
-    """A point where a solid touches itself along a line, or None: on an edge
-    that more than two faces meet in, or in an outline without width."""
+    """A point where a solid touches itself along a line, on an edge that more
+    than two faces meet in or in an outline without width. Failing that, one on
+    a loose edge, as from `_flat_outline`, or None."""
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Curve
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
@@ -861,13 +912,18 @@ def _line_contact(solid):
         # A seam bounds its one face twice.
         if owners.FindFromIndex(index).Extent() > 2 and not BRep_Tool.Degenerated_s(edge):
             curve = BRepAdaptor_Curve(edge)
-            return curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2).Coord()
-    return next(filter(None, (_flat_outline(face.wrapped) for face in _shape_entities(solid, "Face"))), None)
+            return curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2).Coord(), False
+    found = [contact for face in _shape_entities(solid, "Face") if (contact := _flat_outline(face.wrapped, solid))]
+    return min(found, key=lambda contact: contact[1], default=None)
 
 
-def _line_contact_message(point):
-    return ("The solid touches itself along a line near [" + ", ".join(f"{round(value, 3) + 0:g}" for value in point) +
-            "] mm, so it has no wall there. " + CONTACT_REMEDY)
+def _line_contact_message(contact):
+    point, loose = contact
+    place = "near [" + ", ".join(f"{round(value, 3) + 0:g}" for value in point) + "] mm"
+    if loose:
+        return (f"An edge lies on a face {place} without dividing it, which LAD cannot display. Close it to an outline "
+                "or extend it across the whole face, so that it divides the face, or cut a groove instead.")
+    return f"The solid touches itself along a line {place}, so it has no wall there. " + CONTACT_REMEDY
 
 
 def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
@@ -902,7 +958,7 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
                              "stage": "step_readback", "geometryScope": "step_readback"}) from error
     before, after = expected["solidProperties"], actual["solidProperties"]
     if len(before) != len(after):
-        contact = next(filter(None, map(_line_contact, _shape_entities(shape, "Solid"))), None)
+        contact = next((found for found in map(_line_contact, _shape_entities(shape, "Solid")) if found and not found[1]), None)
         raise ModelError(f"Design failed STEP verification: expected {len(before)} closed solids, received {len(after)}."
                          + (f" {_line_contact_message(contact)}" if contact else ""),
                          diagnostic={"stage": "step_geometry_comparison", "geometryScope": "step_readback",
@@ -1325,6 +1381,8 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     if "result" not in namespace:
         raise ModelError("Python design must assign its final Shape, Workplane or Assembly to result.")
     result, assembly = program_result(namespace["result"], cq)
+    if checking:
+        validate_faces(result)
     validate_shape(result, preview_stats=preview_stats, exact=exact)
     if checking:
         validate_boundary(result, inputs)
@@ -7098,7 +7156,7 @@ def _preview_mesh(shape, solids, tolerance):
             group["failure"] = f"part {solid_index + 1}, face {local_index + 1}: {error}"
             group["feature"] = feature_id("face", solid_index, local_index)
             group["failed"][key], group["last"] = None, key
-            if contact := _flat_outline(face):
+            if contact := _flat_outline(face, solids[solid_index]):
                 raise exhausted(group, contact) from error  # No setting meshes it, and one might never end.
             # Accepted faces keep their meshes unless a later remesh replaces them.
             kept.update(passed)
