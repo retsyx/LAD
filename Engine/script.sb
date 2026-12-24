@@ -6,6 +6,13 @@
 ; libraries/fonts, bundled worker and the process's scratch directory (OUTPUT)
 ; are readable, and only OUTPUT is writable. Network and process-fork remain
 ; denied.
+;
+; /System/Volumes holds whole disks, the one with the user's files among them,
+; so of it only the folder with the system's shared libraries is readable.
+(define system-files
+    (require-any
+        (require-all (subpath "/System") (require-not (subpath "/System/Volumes")))
+        (subpath "/System/Volumes/Preboot/Cryptexes/OS")))
 ; Metadata is visible only for readable paths and their ancestors, so a program
 ; cannot learn the size or dates of other files.
 (allow file-read-metadata
@@ -13,6 +20,7 @@
     (path-ancestors (param "PYTHON_BASE"))
     (path-ancestors (param "WORKER"))
     (path-ancestors (param "OUTPUT"))
+    (path-ancestors "/System/Volumes/Preboot/Cryptexes/OS")
     (path-ancestors "/usr/lib")
     (path-ancestors "/usr/share")
     (path-ancestors "/Library/Fonts")
@@ -20,7 +28,7 @@
 (allow file-map-executable
     (subpath (param "RUNTIME"))
     (subpath (param "PYTHON_BASE"))
-    (subpath "/System")
+    system-files
     (subpath "/usr/lib")
     (subpath "/Library/Apple/System/Library"))
 (allow file-read*
@@ -30,7 +38,7 @@
     (subpath (param "PYTHON_BASE"))
     (subpath (param "WORKER"))
     (subpath (param "OUTPUT"))
-    (subpath "/System")
+    system-files
     (subpath "/usr/lib")
     (subpath "/usr/share")
     (subpath "/Library/Fonts")

@@ -2,6 +2,7 @@
 
 LAD_RUN_SANDBOX_TESTS=1 .build/cad-runtime/arm64/expanded/python/bin/python3 -m unittest discover -s Engine/tests -v
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,41 @@ result = cq.Workplane('XY').box(1,2,3)
 """
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 6)
+
+    def test_folders_only_the_data_volume_shows_are_denied(self):
+        # Every Mac has some at that volume's root. Making one, or a link to it
+        # as synthetic.conf does, takes an administrator.
+        volume, found = Path("/System/Volumes/Data"), []
+        for path in volume.iterdir():
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            place = fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")
+            os.close(descriptor)
+            # macOS names folders it also shows under / by their place there.
+            if place == os.fsencode(path):
+                found.append(str(path))
+        self.assertTrue(found)
+        source = """
+import os
+def read(path):
+    os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+os.listdir('/System/Volumes/Preboot/Cryptexes/OS')
+found, allowed = FOUND, []
+others = ['/System/Volumes', '/System/Volumes/Data', '/System/Volumes/Preboot', '/System/Volumes/VM']
+for action, paths in (read, others + found), (os.stat, found):
+    for path in paths:
+        try:
+            action(path)
+        except PermissionError:
+            pass
+        else:
+            allowed.append((action.__name__, path))
+assert not allowed, f'The sandbox let a program read {allowed}'
+result = cq.Workplane('XY').box(1,2,3)
+"""
+        self.assertAlmostEqual(self.build(source.replace("FOUND", repr(found)))["volume"], 6)
 
     def test_a_program_cannot_take_back_that_it_started(self):
         # LAD then no longer blames its own installation for a failure.
