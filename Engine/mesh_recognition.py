@@ -78,6 +78,9 @@ def _cylindrical_groups(candidates, tri, areas, adjacency, model, tolerance, min
         relative = tri[group]-np.asarray(model["origin"])
         angles = np.arctan2(relative@y,relative@x)
         turns = _facet_turns(angles)
+        # Any two edges of a flat face lie on many cylinders.
+        if _span(angles) < 1.05*turns.max():
+            continue
         typical = _typical_turn(turns,areas[group])
         # Chamfering a regular polygon leaves its corners on one circle, but they
         # alternate wide and narrow steps around every rim. A tessellated rim has
@@ -101,16 +104,6 @@ def _cylindrical_groups(candidates, tri, areas, adjacency, model, tolerance, min
         parts = connected_components(arcs,adjacency)
         result.extend(parts if parts and all(len(part) >= minimum for part in parts) else [group])
     return result
-
-
-def _labels(count, first, second):
-    """Number each of `count` things by the group its links join it to."""
-    return graph_components(coo_matrix((np.ones(len(first)),(first,second)),shape=(count,count)),directed=False)[1]
-
-
-def _members(labels):
-    """What carries each label."""
-    return np.split(np.argsort(labels,kind="stable"),np.cumsum(np.bincount(labels))[:-1])
 
 
 def _over_seams(parts, triangles, points, model, tolerance):
@@ -251,10 +244,14 @@ def _sphere_evidence(points, triangles, normals, areas, scale, adjacency):
     return result
 
 
-def _circle_consensus(points, *, maximum=5, seed=0):
-    """Several compact circles in a normalized 2D point set, without hulls."""
+def _circle_consensus(points, *, maximum=5, seed=0, trials=160):
+    """Several compact circles in a normalized 2D point set, without hulls.
+
+    Also tells how many trials the points left over had, or None if too few
+    are left for a circle.
+    """
     if len(points) < 8:
-        return []
+        return [],None
     values = np.unique(points,axis=0)
     values = values[np.linspace(0,len(values)-1,min(len(values),4000),dtype=int)]
     available = np.arange(len(values))
@@ -264,8 +261,8 @@ def _circle_consensus(points, *, maximum=5, seed=0):
     for _ in range(maximum):
         best = None
         if len(available) < 8:
-            break
-        for _trial in range(160):
+            return result,None
+        for _trial in range(trials):
             chosen = values[rng.choice(available,3,replace=False)]
             matrix = 2*(chosen[1:]-chosen[0])
             if abs(float(np.linalg.det(matrix))) < 1e-9:
@@ -279,73 +276,377 @@ def _circle_consensus(points, *, maximum=5, seed=0):
             if best is None or len(ids) > len(best[0]):
                 best = ids,center,radius
         if best is None or len(best[0]) < max(8,int(.015*len(values))):
-            break
+            return result,trials
         fit = _circle(values[best[0]])
         if fit is None:
-            break
+            return result,trials
         center,radius,_error = fit
         result.append((center,radius))
         available = available[np.abs(np.linalg.norm(values[available]-center,axis=1)-radius) > tolerance]
+    return result,0 if len(available) >= 8 else None
+
+
+def _pairs(adjacency, usable):
+    """Adjacent usable triangles, each pair once."""
+    pairs = [(first,second) for first in np.flatnonzero(usable).tolist() for second in adjacency[first] if first < second and usable[second]]
+    return np.asarray(pairs,int).reshape(-1,2).T
+
+
+def _labels(count, first, second):
+    """Number each of `count` things by the group its links join it to."""
+    return graph_components(coo_matrix((np.ones(len(first)),(first,second)),shape=(count,count)),directed=False)[1]
+
+
+def _members(labels, count=0):
+    """What carries each label, for at least `count` labels."""
+    return np.split(np.argsort(labels,kind="stable"),np.cumsum(np.bincount(labels,minlength=count))[:-1])
+
+
+def _peak(labels, values):
+    """The index of the greatest value with each label."""
+    order = np.argsort(values,kind="stable")
+    result = np.zeros(labels.max()+1,int)
+    result[labels[order]] = order
     return result
 
 
-def _cylinder_evidence(points, triangles, normals, areas, axes, scale, excluded, adjacency=None):
-    result = []
+def _bends(points, triangles, normals, pairs, scale):
+    """The flat strips a surface consists of, and the bends between them.
+
+    Returns each triangle's strip and, for each bend, its two strips, its ends
+    and how far the surface turns there.
+    """
+    tri = points[triangles]
+    first,second = pairs
+    shared = triangles[first][:,:,None] == triangles[second][:,None,:]
+    apex,opposite = np.argmin(shared.any(axis=2),axis=1),np.argmin(shared.any(axis=1),axis=1)
+    start,end = tri[first,(apex+1)%3],tri[first,(apex+2)%3]
+    depth = np.maximum(np.abs(np.sum((tri[second,opposite]-start)*normals[first],axis=1)),
+                       np.abs(np.sum((tri[first,apex]-start)*normals[second],axis=1)))
+    cosine = np.sum(normals[first]*normals[second],axis=1)
+    flat = (cosine > 0) & (depth <= scale*3e-7)
+    strip = _labels(len(triangles),first[flat],second[flat])
+    bent = ~flat & (cosine > math.cos(ROUND_TURN))
+    return strip,strip[pairs[:,bent]],start[bent],end[bent],np.arccos(np.minimum(cosine[bent],1))
+
+
+def _arcs(points, triangles, normals, areas, pairs, scale):
+    """Tessellated arcs of cylinders, each as (axis, triangles, corners).
+
+    Such an arc is a row of flat strips between parallel bends, and any four
+    bends in a row lie on one circle. Each arc is found from its own strips,
+    whatever adjoins it and however many others there are. Also returns those
+    that turn out to be part of a surface curved twice, a test for that, and the
+    triangles of rows that are long enough to tell that they hold no arc.
+    """
+    nothing = [],[],lambda tids,along:False,[np.zeros(0,int)]
+    if not pairs.shape[1]:
+        return nothing
+    strip,sides,start,end,turn = _bends(points,triangles,normals,pairs,scale)
+    count = len(turn)
+    if not count:
+        return nothing
+    normal = normals[_peak(strip,areas)]
+    middle,direction = (start+end)/2,end-start
+    length = np.linalg.norm(direction,axis=1)
+    direction = direction/length[:,None]
+    # Each bend as either strip sees it, in order of its angle within the strip.
+    # Angles start an eighth of a turn before the longest bend, so that those
+    # parallel to it do not fall on both ends of the range.
+    bend,side = np.tile(np.arange(count),2),sides.ravel()
+    along = direction[bend[_peak(side,length[bend])]][side]
+    across = np.cross(normal[side],along)
+    angle = (np.arctan2(np.sum(direction[bend]*across,axis=1),np.sum(direction[bend]*along,axis=1))+math.pi/4)%math.pi
+    order = np.lexsort((angle,side))
+    bend,side,angle = bend[order],side[order],angle[order]
+    family = np.cumsum(np.r_[0,(np.diff(side) != 0) | (np.diff(angle) > .002)])
+    # Parallel bends at one position across the strip are one line.
+    longest = bend[_peak(family,length[bend])]
+    position = np.sum((middle[bend]-middle[longest[family]])*np.cross(normal[side],direction[longest[family]]),axis=1)
+    order = np.lexsort((position,family))
+    bend,side,angle,family,position = bend[order],side[order],angle[order],family[order],position[order]
+    place = np.cumsum(np.r_[0,(np.diff(family) != 0) | (np.diff(position) > scale*2e-6)])
+    begin = np.r_[0,np.flatnonzero(np.diff(family))+1]
+    last = np.r_[begin[1:],len(family)]-1
+    # A face with edges in many directions has no parallel ones to speak of.
+    parallel = np.maximum.reduceat(angle,begin)-np.minimum.reduceat(angle,begin) < .004
+    kept = parallel[family]
+    line = np.unique(_labels(count+len(place),bend[kept],count+place[kept])[:count],return_inverse=True)[1]
+    lines,longest_bend = _members(line),_peak(line,length)
+    # A strip between exactly two lines is a chord.
+    chosen = np.flatnonzero(parallel & (place[last]-place[begin] == 1))
+    if not len(chosen):
+        return nothing
+    own_strip,axis,width = side[begin[chosen]],direction[longest[chosen]],(position[last]-position[begin])[chosen]
+    ends = line[np.stack((bend[begin[chosen]],bend[last[chosen]]))]
+    use = np.argsort(ends.ravel(),kind="stable")%len(chosen)
+    uses = np.bincount(ends.ravel(),minlength=len(lines))
+    offset = np.cumsum(uses)-uses
+    # Follow the chords over each line that joins two of them, as long as the
+    # line beyond is on the circle through the last three.
+    inner = np.flatnonzero((uses[ends] == 2).all(axis=0))
+    near,far = ends[:,inner]
+    def beyond(own):
+        other = use[offset[own]]+use[offset[own]+1]-inner
+        return middle[longest_bend[ends[0,other]+ends[1,other]-own]]
+    def seen(other):
+        relative = other-middle[longest_bend[near]]
+        return relative-np.sum(relative*axis[inner],axis=1)[:,None]*axis[inner]
+    a,b,c = seen(beyond(near)),seen(middle[longest_bend[far]]),seen(beyond(far))
+    square = lambda vectors:np.sum(vectors*vectors,axis=1)[:,None]
+    cross = np.cross(a,b)
+    with np.errstate(divide="ignore",invalid="ignore"):
+        center = np.cross(square(a)*b-square(b)*a,cross)/(2*square(cross))
+        error = np.abs(np.linalg.norm(c-center,axis=1)-np.linalg.norm(center,axis=1))
+        # Rounding of the other three moves their circle this much more here.
+        x,y = np.linalg.norm(a,axis=1),np.linalg.norm(b,axis=1)
+        z = y+np.linalg.norm(c-b,axis=1)
+        spread = 1+z*(z-y)/(x*(x+y))+(z+x)*(z-y)/(x*y)+z*(z+x)/(y*(x+y))
+        circular = error <= scale*3e-7*spread
+    arc = _labels(len(lines),near[circular],far[circular])
+    # A strip between two of the same width always has its bends on a circle
+    # with theirs. Three strips count as an arc if all are as wide, and may
+    # otherwise belong to one that goes on elsewhere.
+    size,uneven = np.bincount(arc),np.zeros(len(lines),bool)
+    chords = np.stack((np.linalg.norm(a,axis=1),np.linalg.norm(b,axis=1),np.linalg.norm(c-b,axis=1)))
+    uneven[arc[near[circular & (chords.max(axis=0) > 1.02*chords.min(axis=0))]]] = True
+    uneven &= np.pad(size,(0,len(lines)-len(size))) == 2
+    owner = arc[ends]
+    owner[(size[owner] < 2) | uneven[owner]] = -1
+    row = _labels(len(lines),*ends)[ends[0]]
+    searched = (np.bincount(row)[row] >= 4) & ~uneven[arc[ends]].any(axis=0)
+    tri,strips = points[triangles],_members(strip)
+    bounds = [bend[entries] for entries in _members(side,len(strips))]
+    def width(index, edge):
+        return np.ptp(tri[strips[index]].reshape(-1,3)@np.cross(normal[index],direction[edge]))
+    def continues(index, along):
+        """Whether the surface is as curved across the arc, from a strip to the next two.
+
+        None if the strips there do not tell.
+        """
+        result = None
+        for edge in bounds[index]:
+            if turn[edge] > math.radians(25) or abs(float(direction[edge]@along)) > .5:
+                continue
+            second = sides[0,edge]+sides[1,edge]-index
+            for beyond in bounds[second]:
+                if line[beyond] == line[edge] or abs(float(direction[beyond]@direction[edge])) < .9:
+                    continue
+                third = sides[0,beyond]+sides[1,beyond]-second
+                here = turn[edge]/(width(index,edge)+width(second,edge))
+                there = turn[beyond]/(width(second,edge)+width(third,beyond))
+                if max(here,there) < 1.25*min(here,there):
+                    return True
+                result = False
+        return result
+    def curved_twice(tids, along):
+        # A bent tube is a row of short cylinders, each turned a little from the
+        # next, and a torus has a narrow one around its axis as well.
+        votes = [continues(index,along) for index in np.unique(strip[tids])]
+        return votes.count(True) > max(votes.count(False),len(votes)/4)
+    result,twice = [],[]
+    for label in np.unique(owner[owner >= 0]).tolist():
+        own = np.flatnonzero((owner == label).any(axis=0))
+        bends = np.concatenate([lines[index] for index in np.unique(ends[:,own])])
+        vectors = direction[bends]*length[bends,None]
+        vectors[vectors@vectors[np.argmax(length[bends])] < 0] *= -1
+        along = _canonical_direction(vectors.sum(axis=0))
+        tids = np.concatenate([strips[index] for index in own_strip[own]])
+        curved = curved_twice(tids,along)
+        searched[own] = searched[own] & curved
+        (twice if curved else result).append((along,tids,np.r_[start[bends],end[bends]]))
+    return result,twice,curved_twice,[np.flatnonzero(np.isin(strip,own_strip[searched]))]
+
+
+def _refitted(corners, center, axis, radius):
+    """The cylinder closest to corners that lie near one, and their greatest distance from it."""
+    for _ in range(4):
+        x,y,axis = _frame(axis)
+        relative = corners-center
+        along,across = relative@axis,np.column_stack((relative@x,relative@y))
+        length = np.linalg.norm(across,axis=1)
+        toward = across/np.maximum(length,1e-30)[:,None]
+        # How a shift, a tilt and a larger radius change each distance.
+        reach = max(float(np.abs(along).max()),radius)
+        change = np.linalg.lstsq(np.column_stack((toward,toward*(along/reach)[:,None],np.ones(len(along)))),length-radius,rcond=None)[0]
+        center = center+x*change[0]+y*change[1]
+        axis = axis+(x*change[2]+y*change[3])/reach
+        axis = axis/np.linalg.norm(axis)
+        radius += float(change[4])
+    relative = corners-center
+    return center,axis,radius,float(np.abs(np.linalg.norm(relative-(relative@axis)[:,None]*axis,axis=1)-radius).max())
+
+
+def _whole_cylinder(support, center, axis, radius, tri, normals, adjacency, free, scale):
+    """Extend a cylinder over the triangles around it that lie on it as well.
+
+    Where its two rims are divided differently, triangles between them are not
+    parallel to the axis. A few strips also give the axis less exactly than all.
+    """
+    def extended(tolerance):
+        whole = fresh = support
+        while fresh:
+            near = np.asarray(sorted({other for tid in fresh for other in adjacency[tid] if free[other]}-whole),int)
+            relative = tri[near]-center
+            radial = relative-(relative@axis)[...,None]*axis
+            middle = radial.mean(axis=1)
+            joins = ((np.abs(np.linalg.norm(radial,axis=2)-radius).max(axis=1,initial=0) <= tolerance)
+                     & (np.abs(np.sum(middle*normals[near],axis=1)) > math.cos(math.radians(25))*np.linalg.norm(middle,axis=1)))
+            fresh = set(near[joins].tolist())
+            whole = whole|fresh
+        return whole
+    while len(whole := extended(scale*3e-6)) > len(support):
+        *fit,error = _refitted(np.unique(tri[sorted(whole)].reshape(-1,3),axis=0),center,axis,radius)
+        if error > scale*7e-7:
+            support = extended(scale*6e-7)
+            break
+        support,(center,axis,radius) = whole,fit
+    return np.asarray(sorted(support)),center,_canonical_direction(axis),radius
+
+
+def _cylinder_evidence(points, triangles, normals, areas, axes, scale, excluded, adjacency):
+    """Cylinders among the triangles, and where the search for more was cut short.
+
+    Each arc of flat strips is examined by itself, and then each smooth patch.
+    What those do not explain is searched along each axis for a few circles, at
+    random. Also returns the narrow bands around the axes of tori, which tell
+    where those are.
+    """
+    result, unsearched, bands = [], [], []
     tri = points[triangles]
     origin = (points.min(axis=0)+points.max(axis=0))/2
-    axes = list(axes)
-    if adjacency is not None:
-        smooth = [set() for _ in triangles]
-        for first,neighbors in enumerate(adjacency):
-            if excluded[first]:
-                continue
-            for second in neighbors:
-                if not excluded[second] and float(normals[first]@normals[second]) > math.cos(math.radians(25)):
-                    smooth[first].add(second)
-        patches = connected_components(np.flatnonzero(~excluded),smooth)
-        patches.sort(key=lambda tids:-float(areas[tids].sum()))
-        for tids in patches[:24]:
-            if len(tids) < 12:
-                continue
-            field = normals[tids]
-            values,vectors = np.linalg.eigh((field*areas[tids,None]).T@field)
-            if values[1] > 0 and values[0] < values[1]*1e-5 and values[1] > values[2]*.05:
-                axis = _canonical_direction(vectors[:,0])
-                if not any(abs(float(axis@old)) > 1-1e-8 for old in axes):
-                    axes.insert(0,axis)
-    for axis_index,axis in enumerate(axes):
-        possible = (np.abs(normals@axis) < .002) & (areas > 0) & ~excluded
-        ids = np.flatnonzero(possible)
-        if len(ids) < 16:
-            continue
-        # Average many native facet planes to remove float32 normal jitter.
-        covariance = (normals[ids]*areas[ids,None]).T@normals[ids]
-        _,vectors = np.linalg.eigh(covariance)
-        refined = _canonical_direction(vectors[:,0])
-        if abs(float(refined@axis)) > .9999:
-            axis = refined
+    free = (areas > 0) & ~excluded
+
+    def projected(axis, refine=True):
+        """The free triangles parallel to an axis, as seen along it."""
+        ids = np.flatnonzero((np.abs(normals@axis) < .002) & free)
+        if len(ids) and refine:
+            # Average many native facet planes to remove float32 normal jitter.
+            covariance = (normals[ids]*areas[ids,None]).T@normals[ids]
+            refined = _canonical_direction(np.linalg.eigh(covariance)[1][:,0])
+            if abs(float(refined@axis)) > .9999:
+                axis = refined
         x,y,axis = _frame(axis)
-        vertices = np.unique(tri[ids].reshape(-1,3),axis=0)
-        coordinates = np.column_stack(((vertices-origin)@x,(vertices-origin)@y))/scale
-        for circle,radius in _circle_consensus(coordinates,maximum=5,seed=axis_index+91):
-            centerline = origin+scale*(x*circle[0]+y*circle[1])
-            relative = tri-centerline
-            axial = relative@axis
-            radial = np.linalg.norm(relative-axial[:,:,None]*axis,axis=2)
-            error = np.abs(radial-radius*scale)
-            mask = possible & (np.max(error,axis=1) <= scale*6e-7)
-            support = np.flatnonzero(mask)
-            if len(support) < 16:
+        relative = tri[ids]-origin
+        return ids,np.stack((relative@x,relative@y),axis=-1)/scale,(x,y,axis)
+
+    def on_circle(view, circle, radius):
+        return np.max(np.abs(np.linalg.norm(view[1]-circle,axis=-1)-radius),axis=1) <= 6e-7
+
+    def fitted(view, arc):
+        """The arc's circle as seen along the view's axis, or None if that is not its axis."""
+        x,y,axis = view[2]
+        if abs(float(axis@arc[0])) < 1-2e-6:
+            return
+        relative = (arc[2]-origin)/scale
+        fit = _circle(np.column_stack((relative@x,relative@y)))
+        return fit[:2] if fit is not None and fit[2] <= 6e-7 else None
+
+    def accept(tids, center, axis, radius):
+        """Keep the cylinder that triangles lie on, unless they say too little for it."""
+        x,y,axis = _frame(axis)
+        relative = tri[tids]-center
+        # A tiny arc is retained as uncertainty, not a full-circle claim.
+        if (len(tids) < 16 or np.ptp(relative@axis) < scale*.001 or _span(np.arctan2(relative@y,relative@x)) < math.radians(20)
+                or curved_twice(tids,axis)):
+            return tids[:0]
+        support,center,axis,radius = _whole_cylinder(set(tids.tolist()),center,axis,radius,tri,normals,adjacency,free,scale)
+        result.append({"model":{"kind":"cylinder","origin":center.tolist(),"axis":axis.tolist(),"radius":radius},"triangle_ids":support.tolist()})
+        return support
+
+    def add(view, circle, radius):
+        x,y,axis = view[2]
+        return accept(view[0][on_circle(view,circle,radius)],origin+scale*(x*circle[0]+y*circle[1]),axis,float(radius*scale))
+
+    pairs = _pairs(adjacency,free)
+    waiting,twice,curved_twice,settled = _arcs(points,triangles,normals,areas,pairs,scale)
+    for axis,tids,corners in twice:
+        free[tids] = False
+        x,y,axis = _frame(axis)
+        relative = (corners-origin)/scale
+        fit,levels = _circle(np.column_stack((relative@x,relative@y))),relative@axis
+        if fit is not None and fit[2] <= 6e-7 and np.minimum(levels-levels.min(),levels.max()-levels).max() <= 3e-6:
+            bands.append({**_region(np.sort(tids).tolist(),tri,areas,"frame_hint"),
+                          "analytic_model":{"kind":"torus","center":(origin+scale*(x*fit[0][0]+y*fit[0][1])).tolist(),"axis":axis.tolist()}})
+    # A cylinder ground onto a torus closes the arcs around its tube.
+    for _,tids,_ in waiting:
+        free[tids] = True
+    waiting.sort(key=lambda arc:-float(areas[arc[1]].sum()))
+    found = []
+    while waiting:
+        for refine in (True,False):
+            view = projected(waiting[0][0],refine)
+            if fitted(view,waiting[0]) is not None:
+                break
+        following = []
+        for arc in waiting:
+            circle = fitted(view,arc)
+            if circle is None:
+                following.append(arc)
                 continue
-            low,high = float(axial[support].min()),float(axial[support].max())
-            if high-low < scale*.001:
+            settled.append(arc[1])
+            if free[arc[1]].any():
+                # The other arcs of the same cylinder make its circle more exact.
+                own = view[1][on_circle(view,*circle)].reshape(-1,2)
+                refit = _circle(own) if len(own) else None
+                free[add(view,*(circle if refit is None else refit[:2]))] = False
+        if len(following) == len(waiting):
+            following = following[1:]
+        else:
+            found.append(view[2][2])
+        waiting = following
+    first,second = pairs[:,free[pairs].all(axis=0)]
+    smooth = np.sum(normals[first]*normals[second],axis=1) > math.cos(math.radians(25))
+    patches = [tids for tids in _members(_labels(len(triangles),first[smooth],second[smooth])) if len(tids) >= 12]
+    patches.sort(key=lambda tids:-float(areas[tids].sum()))
+    for index,tids in enumerate(patches):
+        field = normals[tids]
+        values,vectors = np.linalg.eigh((field*areas[tids,None]).T@field)
+        if index < 24 and values[1] > 0 and values[0] < values[1]*1e-5 and values[1] > values[2]*.05:
+            found.append(_canonical_direction(vectors[:,0]))
+        # Between rims on curved faces no triangle need be parallel to the axis,
+        # but a wall by itself still tells its cylinder.
+        if len(tids) < 16 or values[0] > values[1]*.1:
+            continue
+        x,y,axis = _frame(vectors[:,0])
+        corners = np.unique(tri[tids].reshape(-1,3),axis=0)
+        center = corners.mean(axis=0)
+        fit = _circle(np.column_stack(((corners-center)@x,(corners-center)@y)))
+        if fit is None or len(corners) < 12:
+            continue
+        *model,error = _refitted(corners,center+x*fit[0][0]+y*fit[0][1],axis,fit[1])
+        if error <= scale*6e-7:
+            free[accept(tids,*model)] = False
+            settled.append(tids)
+    axes,settled = list(axes),np.concatenate(settled)
+    for axis in found[:24]:
+        if not any(abs(float(axis@old)) > 1-1e-8 for old in axes):
+            axes.insert(0,axis)
+    for axis_index,axis in enumerate(axes):
+        view = projected(axis)
+        if len(view[0]) < 16:
+            continue
+        circles,trials = _circle_consensus(view[1].reshape(-1,2),maximum=5,seed=axis_index+91)
+        explained = np.concatenate([view[0][:0]]+[add(view,*circle) for circle in circles])
+        if trials is not None:
+            unsearched.append((np.setdiff1d(view[0],np.union1d(explained,settled)),trials))
+    return result,unsearched,bands
+
+
+def _possibly_missed(regions, unsearched, normals):
+    """Triangles of unresolved walls that a search at random may have missed."""
+    missed = set()
+    for region in regions:
+        if region["surface_kind"] != "unresolved_curved":
+            continue
+        for ids,trials in unsearched:
+            own = np.intersect1d(region["triangle_ids"],ids)
+            if len(own) < 16 or 2*len(own) < len(region["triangle_ids"]) or np.abs(normals[own]@normals[own[0]]).min() > math.cos(math.radians(.06)):
                 continue
-            # A tiny arc is retained as uncertainty, not a full-circle claim.
-            angle_points = tri[support].reshape(-1,3)-centerline
-            if _span(np.arctan2(angle_points@y,angle_points@x)) < math.radians(20):
-                continue
-            result.append({"model":{"kind":"cylinder","origin":centerline.tolist(),"axis":axis.tolist(),"radius":float(radius*scale)},"triangle_ids":support.tolist()})
-    return result
+            # A trial draws three points. All must be this wall's to find it.
+            if (1-(len(own)/len(ids))**3)**trials > .01:
+                missed.update(own.tolist())
+    return sorted(missed)
 
 
 def _region(tids, tri, areas, kind, plane=None):
@@ -417,7 +718,8 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
     excluded = np.zeros(len(triangles),dtype=bool)
     for item in evidence:
         excluded[item["triangle_ids"]] = True
-    evidence.extend(_cylinder_evidence(points,triangles,normals,areas,axes,scale,excluded,adjacency) if len(triangles)>=32 else [])
+    cylinders,unsearched,bands = _cylinder_evidence(points,triangles,normals,areas,axes,scale,excluded,adjacency) if len(triangles)>=32 else ([],[],[])
+    evidence.extend(cylinders)
     evidence.sort(key=lambda item:-float(areas[item["triangle_ids"]].sum()))
     assigned = np.zeros(len(triangles),dtype=bool)
     regions = []
@@ -460,32 +762,40 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
     for tids in connected_components(np.flatnonzero(~assigned),residual_adjacency):
         regions.append(_region(tids,tri,areas,"unresolved_curved"))
     regions.sort(key=lambda entry:(-entry["area"],entry["id"]))
-    return regions
+    return regions,unsearched,bands
 
 
-def _frames(regions):
-    """Bound axis search before plane-pair enumeration, including facet grids."""
-    result=[]
+def _plane_directions(regions):
     planes=[]
     for region in sorted(regions,key=lambda r:-r.get("area",0.)):
         if not region.get("plane"):continue
         axis=_canonical_direction(region["plane"]["normal"])
         if not any(abs(float(axis@old))>1-1e-8 for old in planes):planes.append(axis)
         if len(planes)>=24:break
-    def append(axis,origin):
+    return planes
+
+
+def _frames(regions,around,planes=None):
+    """Bound axis search before plane-pair enumeration, including facet grids."""
+    result=[]
+    if planes is None:planes=_plane_directions(regions)
+    def append(axis,origin,maximum=18):
         axis=_canonical_direction(axis);origin=np.asarray(origin,float)
         origin=origin-axis*float(origin@axis)
-        if len(result)<18 and not any(abs(float(axis@old))>1-1e-8 and np.linalg.norm(origin-point)<1e-6 for old,point in result):
+        if len(result)<maximum and not any(abs(float(axis@old))>1-1e-8 and np.linalg.norm(origin-point)<1e-6 for old,point in result):
             result.append((axis,origin))
-    # Recognized cylinder axes are strongest. PCA/original-edge source hints
-    # must precede a forest of normals from planar torus tessellation strips.
-    for region in regions:
-        model=region.get("analytic_model",{})
-        if model.get("kind") in ("cylinder","cone","torus"):
-            axis=_canonical_direction(model["axis"])
-            for plane in planes:
-                if abs(float(plane@axis))>1-1e-8:axis=plane;break
-            append(axis,model.get("origin",model.get("center")))
+    def gap(region):
+        low,high=region["bounds"]["min"],region["bounds"]["max"]
+        return min((float(np.linalg.norm(np.maximum(0,np.maximum(np.subtract(low,other["bounds"]["max"]),np.subtract(other["bounds"]["min"],high))))) for other in around),default=0.)
+    # Recognized cylinder axes are strongest, those nearest to the regions in
+    # question first. PCA/original-edge source hints must precede a forest of
+    # normals from planar torus tessellation strips.
+    for region in sorted((region for region in regions if region.get("analytic_model",{}).get("kind") in ("cylinder","cone","torus")),key=gap):
+        model=region["analytic_model"]
+        axis=_canonical_direction(model["axis"])
+        for plane in planes:
+            if abs(float(plane@axis))>1-1e-8:axis=plane;break
+        append(axis,model.get("origin",model.get("center")),10)
     for region in regions:
         if region.get("axis_hint"):append(region["axis_hint"],region["axis_origin"])
     for normal in planes:append(normal,np.zeros(3))
@@ -539,8 +849,8 @@ def _torus_groups(candidates,tri,areas,adjacency,model,free,known,tolerance):
     return groups
 
 
-def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,frame_regions=None,cylindrical=()):
-    """Split unresolved regions into the tori and cylinders they contain.
+def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,frame_regions=None,cylindrical=(),toroidal=True):
+    """Split unresolved regions into the tori, if wanted, and cylinders they contain.
 
     `cylindrical` triangles already belong to a recognized cylinder. They join
     a torus that the other triangles determine, and never establish one. The
@@ -548,7 +858,8 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
     """
     tri = points[triangles]
     output = []
-    frames = _frames(regions if frame_regions is None else frame_regions)
+    frame_regions = regions if frame_regions is None else frame_regions
+    planes = _plane_directions(frame_regions)
     free = np.ones(len(triangles),dtype=bool)
     free[list(cylindrical)] = False
     tori = []
@@ -559,7 +870,7 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
         original = np.asarray(region["triangle_ids"],int)
         remaining = set(original.tolist())
         proposals = []
-        for index,(axis,origin) in enumerate(frames):
+        for index,(axis,origin) in enumerate(_frames(frame_regions,[region],planes)):
             vertices = np.unique(tri[original].reshape(-1,3),axis=0)-origin
             axial = vertices@axis
             radial = np.linalg.norm(vertices-axial[:,None]*axis,axis=1)
@@ -572,7 +883,7 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
                 model={"kind":"cylinder","origin":(centerline+axis*low).tolist(),"axis":axis.tolist(),"radius":radius,"height":high-low}
                 proposals.append((float(areas[original].sum()),original,model))
             q = np.column_stack((radial,axial))/scale
-            for center,radius in _circle_consensus(q,maximum=6,seed=index+611):
+            for center,radius in _circle_consensus(q,maximum=6,seed=index+611)[0] if toroidal else ():
                 if not .0001<radius<.5 or center[0]<=radius*1.01 or center[0]>2:
                     continue
                 center3 = origin+axis*center[1]*scale
@@ -613,11 +924,10 @@ def refine_torus_regions(points,triangles,normals,areas,adjacency,regions,scale,
 def helical_profile_evidence(points,triangles,normals,regions,scale):
     tri=points[triangles];middle=tri.mean(axis=1)
     flanks=[]
-    for axis,origin in _frames(regions):
+    unresolved=[region for region in regions if region.get("surface_kind")=="unresolved_curved" and len(region["triangle_ids"])>=40]
+    for axis,origin in _frames(regions,unresolved):
         x,y,axis=_frame(axis)
-        for region in regions:
-            if region.get("surface_kind")!="unresolved_curved" or len(region["triangle_ids"])<40:
-                continue
+        for region in unresolved:
             tids=np.asarray(region["triangle_ids"],int);normal=normals[tids]
             relative=middle[tids]-origin;denominator=normal@axis
             numerator=np.sum(normal*np.cross(axis,relative),axis=1)
@@ -762,14 +1072,16 @@ def _rounded_profile(rectangle):
 
 def rounded_extrusion_evidence(points,triangles,regions,scale):
     tri=points[triangles];features=[];seen=set();seeds=list(regions)
-    corner_groups={}
+    corner_groups=[]
     for region in regions:
         model=region.get("analytic_model",{})
         if model.get("kind")!="cylinder" or model["radius"]>scale*.05:continue
-        axis=np.asarray(model["axis"]);axis/=np.linalg.norm(axis)
-        key=tuple(np.round(np.r_[axis,model["radius"]/scale],4))
-        corner_groups.setdefault(key,[]).append(region)
-    for values in corner_groups.values():
+        axis,radius=_canonical_direction(model["axis"]),model["radius"]
+        for other,size,values in corner_groups:
+            if abs(float(axis@other))>1-5e-9 and abs(radius-size)<scale*1e-4:
+                values.append(region);break
+        else:corner_groups.append((axis,radius,[region]))
+    for _,_,values in corner_groups:
         if not 4<=len(values)<=12:continue
         tids=sorted({tid for region in values for tid in region["triangle_ids"]})
         local=tri[tids].reshape(-1,3)
@@ -896,13 +1208,13 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
     adjacency=[{mapping[neighbor] for neighbor in analysis["adjacency"][tid] if neighbor in mapping} for tid in selected]
     scale=analysis["scale"]
     axes=_axes(points,normals,areas)
-    regions=_coherent_regions(points,triangles,normals,areas,adjacency,axes,scale)
+    regions,unsearched,bands=_coherent_regions(points,triangles,normals,areas,adjacency,axes,scale)
     center=(points.min(axis=0)+points.max(axis=0))/2
-    hints=[{"id":"axis-hint-"+str(i),"axis_hint":axis.tolist(),"axis_origin":center.tolist(),"surface_kind":"frame_hint","triangle_ids":[],"area":0.} for i,axis in enumerate(axes)]
-    if "torus" in requested:
-        regions=refine_torus_regions(points,triangles,normals,areas,adjacency,regions+hints,scale)
+    hints=[{"id":"axis-hint-"+str(i),"axis_hint":axis.tolist(),"axis_origin":center.tolist(),"surface_kind":"frame_hint","triangle_ids":[],"area":0.} for i,axis in enumerate(axes)]+bands
+    if requested&{"torus","cylinder"}:
+        regions=refine_torus_regions(points,triangles,normals,areas,adjacency,regions+hints,scale,toroidal="torus" in requested)
         regions=[region for region in regions if region["surface_kind"]!="frame_hint"]
-        if not any(region["surface_kind"]=="torus" for region in regions):
+        if "torus" in requested and not any(region["surface_kind"]=="torus" for region in regions):
             # A regular torus grid can consist entirely of planar quad pairs.
             # Treat their union as an alternative search scope, not evidence
             # that each facet is an intentional planar design feature.
@@ -995,6 +1307,8 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
     for region in regions:
         original=[selected[i] for i in region["triangle_ids"]]
         summaries.append({"id":"recognized-region-"+canonical_digest([context["source_hash"],original])[:24],"triangle_ids":original,"surface_kind":region["surface_kind"],"area":region["area"],"bounds":region["bounds"],"provisional":True})
+    missed=_possibly_missed(regions,unsearched,normals) if "cylinder" in requested else []
+    if missed:diagnostics.append(diagnostic("BUDGET_EXHAUSTED","The search for cylinders stopped at its limit and may have missed some among these triangles; select one connected wall at a time and fit a cylinder to it",triangle_ids=[selected[i] for i in missed]))
     if unknown:diagnostics.append(diagnostic("UNRESOLVED_RECOGNITION_SCOPE","Requested recognizers leave source triangles without a geometric explanation",triangle_count=len(unknown)))
     return {"recognition_records":records,"recognized_regions":summaries,"recognition_unknown_triangle_ids":sorted(unknown),"recognition_diagnostics":diagnostics,
             "recognition_work":{"processed_triangle_count":len(selected),"triangle_budget":triangle_budget,"algorithm_version":VERSION,"bounded_sphere_passes":4,"sphere_trials_per_pass":320}}

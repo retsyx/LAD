@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import cadquery as cq
@@ -57,6 +58,28 @@ def turned_mesh(profile,count,size=1.):
         if second>1e-9:triangles.append(np.column_stack((a+there,b+there,b+here)))
     corners=moved(rings.reshape(-1,3),size)[np.concatenate(triangles)].reshape(-1,3)
     return {"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
+
+
+def drilled_plate(radii,count,pitch,blind=0.,height=5.):
+    """A closed square plate with a grid of holes, every other one `blind` deep if that is given."""
+    side=round(math.sqrt(len(radii)));angles=2*math.pi*np.arange(count)/count
+    ring=np.column_stack((np.cos(angles),np.sin(angles)));edge=ring/np.abs(ring).max(axis=1)[:,None]*pitch/2
+    result=[]
+    def band(center,first,low,second,high,kept=slice(None)):
+        a,b=(np.column_stack((np.broadcast_to(loop,ring.shape)+center,np.full(count,z))) for loop,z in ((first,low),(second,high)))
+        c,d=np.roll(a,-1,axis=0),np.roll(b,-1,axis=0)
+        result.append(np.concatenate((np.stack((a,c,b),axis=1)[kept],np.stack((c,d,b),axis=1)[kept])))
+    for index,radius in enumerate(radii):
+        cell=np.array([index%side,index//side]);center=cell*pitch;hole=ring*radius
+        border=(cell[None]==0)&np.isclose(edge,-pitch/2)|(cell[None]==side-1)&np.isclose(edge,pitch/2)
+        band(center,hole,height,edge,height)
+        band(center,edge,0.,edge,height,(border&np.roll(border,-1,axis=0)).any(axis=1))
+        low=height-blind if blind and index%2 else 0.
+        if low:band(center,np.zeros(2),low,hole,low);band(center,edge,0.,np.zeros(2),0.)
+        else:band(center,edge,0.,hole,0.)
+        band(center,hole,height,hole,low)
+    corners=np.concatenate(result);corners=corners[np.linalg.norm(np.cross(corners[:,1]-corners[:,0],corners[:,2]-corners[:,0]),axis=1)>1e-9]
+    return corners.reshape(-1,3)
 
 
 def screw_mesh(pitch=4.,rotation=None,translation=None):
@@ -233,6 +256,72 @@ class RecognitionTests(unittest.TestCase):
                     found=[record for key,record in self.surfaces(turned_mesh(profile,count,size)) if key[0]=="sphere"]
                     self.assertEqual([len(record["triangle_ids"]) for record in found],[triangles])
                     self.assertAlmostEqual(found[0]["geometry"]["radius"]/size/radius,1,places=4)
+
+    def test_every_hole_of_a_plate_is_found(self):
+        # (holes, segments, radii, distance between them, depth of every other one)
+        plates=[(1,16,[2],6,0),(9,16,[2],6,0),(9,8,[2,2.2,2.5],6,3),(25,16,[2],4.1,0),(25,64,[1.5,1.7,2],4.5,2),(49,8,[1.5,1.8,2.1],6,0),(196,8,[2],6,3)]
+        for number,count,radii,pitch,blind in plates:
+            radii=[radii[index%len(radii)] for index in range(number)]
+            expected=sorted((("cylinder",float(radius)),blind if blind and index%2 else 5) for index,radius in enumerate(radii))
+            corners=moved(drilled_plate(radii,count,pitch,blind))
+            mesh={"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
+            def holes(families):
+                result=inspect(context(mesh),{"id":"r0"},{"kind":"recognize","scope":"all","families":families})
+                self.assertNotIn("BUDGET_EXHAUSTED",[entry["code"] for entry in result["diagnostics"]])
+                return sorted(((record["family"],round(record["geometry"]["radius"],3)),round(record["observed_extent"]["axial_interval"][1],3))
+                              for record in result["payload"]["recognition_records"] if record["family"]!="plane")
+            with self.subTest(holes=number,segments=count):
+                if number<100:self.assertEqual(holes("auto"),expected)
+                # Each hole is settled by its own wall, not by a search at random.
+                with patch("mesh_recognition._circle_consensus",return_value=([],None)):self.assertEqual(holes(["cylinder"]),expected)
+                self.assertEqual(holes(["cylinder"]),expected)
+
+    def test_holes_are_found_within_the_region_a_query_names(self):
+        corners=drilled_plate([2.]*49,8,6);c=context({"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()})
+        walls=set(np.flatnonzero((np.abs(np.linalg.norm((corners[:,:2]+3)%6-3,axis=1).reshape(-1,3)-2)<1e-6).all(axis=1)
+                                 &(np.ptp(corners[:,2].reshape(-1,3),axis=1)>1)).tolist());self.assertEqual(len(walls),49*16)
+        for mode,top,number in (("inside",6,9),("intersects",2.5,9),("clip",6,9),("clip",2.5,0)):
+            box={"min":[-3,-3,-1],"max":[15,15,top],"mode":mode}
+            selected=inspect(c,{"id":"r0"},{"kind":"select","box":box})["payload"]
+            for region,resolver in (({"box":box},None),({"selection":{"evidence_ref":selected["id"]}},lambda _:selected)):
+                with self.subTest(mode=mode,top=top,region=list(region)):
+                    result=inspect(c,{"id":"r0"},{"kind":"recognize","families":["cylinder"],**region},resolver)["payload"]
+                    self.assertEqual(result["source_selection"],selected["source_selection"])
+                    scope={member["triangle_id"] for member in result["selection"]["source_members"]}
+                    found=[record["triangle_ids"] for record in result["recognition_records"]]
+                    self.assertEqual([len(ids) for ids in found],[16]*number)
+                    self.assertEqual({tid for ids in found for tid in ids},walls&scope if number else set())
+                    self.assertEqual(len(walls&scope),9*16)
+                    self.assertEqual(set(result["recognition_unknown_triangle_ids"]),scope-{tid for ids in found for tid in ids})
+
+    def test_a_wall_settles_its_cylinder_by_itself_between_curved_faces(self):
+        # Between the round faces of a tube no facet of a coarse hole need be
+        # parallel to the hole.
+        tube=cq.Workplane().circle(22).circle(18).extrude(20)
+        for index in range(10):
+            tube=tube.cut(cq.Workplane().transformed(rotate=(90,index*36,0),offset=(0,0,10)).circle(2).extrude(40))
+        found=self.surfaces(stl_mesh(tube.val(),.3,.6),["cylinder"])
+        self.assertEqual([key for key,_ in found],[("cylinder",2)]*10+[("cylinder",18),("cylinder",22)])
+
+    def test_a_search_that_stopped_at_its_limit_says_so(self):
+        # Three uneven strips between tangent faces do not settle a cylinder by
+        # themselves, and forty such fillets are too many for a search at random.
+        angles=np.array([0,.2,.6,.9]);arc=np.column_stack((np.cos(angles),np.sin(angles)))*2
+        profile=np.vstack((arc[0]-[0,3],arc,arc[-1]+4*np.array([-math.sin(.9),math.cos(.9)])))
+        corners=[]
+        for index in range(40):
+            rows=[np.column_stack((profile+[97.*(index%8)+index,89.*(index//8)],np.full(6,float(z)))) for z in range(4)]
+            for low,high in zip(rows,rows[1:]):
+                corners+=[*np.stack((low[:-1],low[1:],high[1:]),axis=1),*np.stack((low[:-1],high[1:],high[:-1]),axis=1)]
+        corners=moved(np.reshape(corners,(-1,3)))
+        result=inspect(context({"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}),
+                       {"id":"r0"},{"kind":"recognize","scope":"all","families":["cylinder"]})
+        found={tid for record in result["payload"]["recognition_records"] for tid in record["triangle_ids"]}
+        missed={tid for tid in range(len(corners)//3) if tid%5 in (1,2,3)}-found
+        limits=[entry for entry in result["diagnostics"] if entry["code"]=="BUDGET_EXHAUSTED"]
+        self.assertTrue(missed);self.assertEqual(len(limits),1)
+        self.assertEqual(missed-set(limits[0]["triangle_ids"]),set())
+        self.assertFalse(result["payload"]["completeness"]["complete"])
 
     def test_flats_cut_into_a_cylinder_are_not_part_of_it(self):
         shaft=cq.Workplane().circle(8).extrude(20)

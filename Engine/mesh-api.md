@@ -97,7 +97,9 @@ cones stay unknown here; select one and fit a `cone`.
 Each cylinder record is one connected wall, measured on its own triangles:
 opposed blind holes, coaxial bosses and facing half shells are separate records.
 Its `observed_extent` gives the `axial_interval` from the origin along the axis
-and the `angular_span`, in radians, that the wall covers.
+and the `angular_span`, in radians, that the wall covers. `BUDGET_EXHAUSTED` with
+`triangle_ids` names walls among which the search for cylinders stopped at its
+limit; select one at a time and fit a `cylinder`.
 `recognition_triangle_budget` defaults to 100,000 and may be raised to 1,000,000;
 it bounds the inspected original triangles without decimating them. Full records
 are under `recognition_records`, provisional partitions under `recognized_regions`,
