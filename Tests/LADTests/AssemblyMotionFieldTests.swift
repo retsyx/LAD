@@ -361,7 +361,7 @@ final class MotionWindow {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-motion-field-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory),
-                         thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
+                         thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences(codex: "/missing/codex").defaults)
         state.newProjectWithSubmittedRequest()
         state.revisions = try (0..<2).map { try Self.revision($0) }
         state.selectedRevisionID = state.revisions[0].id
