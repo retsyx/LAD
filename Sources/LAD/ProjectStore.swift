@@ -328,11 +328,11 @@ enum ProjectStore {
     }
 
     static func validatePartHierarchy(_ nodes: [PartNode], solidCount: Int) throws {
-        guard nodes.count <= 8_192, (0...4_096).contains(solidCount) else { throw invalid("The parts hierarchy is too large.") }
+        guard nodes.count <= PartNode.maximumCount, (0...4_096).contains(solidCount) else { throw invalid("The parts hierarchy is too large.") }
         var pending = nodes.map { ($0, 0) }, identifiers = Set<String>(), owners = Set<Int>(), count = 0
         while let (node, depth) = pending.popLast() {
             count += 1
-            guard count <= 8_192, depth <= PartNode.maximumDepth, validPartID(node.id), validPartName(node.name), node.isGroup || !node.solidIndices.isEmpty,
+            guard count <= PartNode.maximumCount, depth <= PartNode.maximumDepth, validPartID(node.id), validPartName(node.name), node.isGroup || !node.solidIndices.isEmpty,
                   identifiers.insert(node.id).inserted else { throw invalid("The parts hierarchy contains invalid or duplicate items.") }
             if let color = node.color, !color.isValid {
                 throw invalid("The saved parts hierarchy contains an invalid color.")
@@ -343,7 +343,7 @@ enum ProjectStore {
                 }
             }
             if let children = node.children {
-                guard count + pending.count + children.count <= 8_192 else { throw invalid("The parts hierarchy is too large.") }
+                guard count + pending.count + children.count <= PartNode.maximumCount else { throw invalid("The parts hierarchy is too large.") }
                 pending.append(contentsOf: children.map { ($0, depth + 1) })
             }
         }

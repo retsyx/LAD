@@ -224,20 +224,39 @@ struct PartLayout: Codable, Sendable, Equatable {
             parents[id] = Placement(parent: parent)
         }
 
-        // A new Codex placement can point back into a user-moved group. Break
-        // that cycle at an unlocked node so the user's move remains intact.
+        // A new Codex placement can point back into a user-moved group, or nest
+        // the user's folders too deeply. An item the user didn't place gives
+        // way: it leaves the cycle, or moves up out of enough folders.
+        func isPlacedByUser(_ id: String) -> Bool { protected.contains(id) && parents[id]?.parent == old[id]?.parent }
         for id in records.keys.sorted() {
             var path = [String]()
             var cursor: String? = id
             while let next = cursor {
                 if let start = path.firstIndex(of: next) {
-                    let cycle = Array(path[start...])
-                    let release = cycle.first(where: { !protected.contains($0) }) ?? next
-                    parents[release] = Placement(parent: nil)
+                    let release = path[start...].firstIndex { !isPlacedByUser($0) } ?? start
+                    parents[path[release]] = Placement(parent: nil)
+                    path.removeSubrange((release + 1)...)
                     break
                 }
                 path.append(next)
                 cursor = parents[next]?.parent
+            }
+            while path.count > PartNode.maximumDepth + 1 {
+                let raised = path.dropLast().firstIndex { !isPlacedByUser($0) } ?? 0
+                parents[path[raised]] = parents[path[raised + 1]]
+                path.remove(at: raised + 1)
+            }
+        }
+
+        // The user's folders can bring more items than a design holds. Folders
+        // without geometry of their own give way, the user's last.
+        let excess = records.count - PartNode.maximumCount
+        if excess > 0 {
+            let removable = records.values.filter { $0.node.solidIndices.isEmpty }.map(\.node.id)
+                .sorted { protected.contains($0) == protected.contains($1) ? $0 < $1 : !protected.contains($0) }
+            for id in removable.prefix(excess) { records[id] = nil }
+            for id in records.keys {
+                while let parent = parents[id]?.parent, records[parent] == nil { parents[id] = parents[parent] }
             }
         }
 
@@ -284,7 +303,8 @@ struct PartLayout: Codable, Sendable, Equatable {
                 guard var node = records[id]?.node else { return nil }
                 let children = rebuilt(id)
                 if node.isGroup || folders.contains(id) { node.children = children }
-                if children.isEmpty, !folders.contains(id), locks.contains(id), old[id]?.node.isGroup == false {
+                if children.isEmpty, !node.solidIndices.isEmpty, !folders.contains(id), locks.contains(id),
+                   old[id]?.node.isGroup == false {
                     node.children = nil
                 }
                 if let title = renamedNodes[id] { node.name = title }

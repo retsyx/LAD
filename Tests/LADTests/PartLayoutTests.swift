@@ -156,6 +156,111 @@ final class PartLayoutTests: XCTestCase {
         XCTAssertEqual(solids(updated), [2, 3])
     }
 
+    func testAMovedPartThatBecomesAFolderOfOtherMovedPartsGivesWay() throws {
+        var layout = PartLayout(nodes: [group("case", [part("arm", 0), part("pin", 1), part("cap", 2)])])
+        try layout.move(["arm", "pin", "cap"], toParent: nil)
+        let updated = layout.reconciled(with: [group("case", [group("arm", [part("pin", 0), part("cap", 1)])])])
+        XCTAssertEqual(updated.nodes, [part("pin", 0), part("cap", 1)])
+        XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(updated.nodes, solidCount: 2))
+
+        // The same after ungrouping their folder.
+        var ungrouped = PartLayout(nodes: [group("case", [part("arm", 0), part("pin", 1)])])
+        try ungrouped.ungroup("case")
+        XCTAssertEqual(ungrouped.reconciled(with: [group("case", [group("arm", [part("pin", 0)])])]).nodes, [part("pin", 0)])
+
+        // With a part of its own, the folder stays where the user moved it.
+        let grown = layout.reconciled(with: [group("case", [group("arm", [part("pin", 0), part("cap", 1), part("bolt", 2)])])])
+        XCTAssertEqual(grown.nodes, [group("arm", [part("bolt", 2)]), part("pin", 0), part("cap", 1)])
+        XCTAssertEqual(grown.movedNodeIDs, ["arm", "pin", "cap"])
+    }
+
+    func testAMovedPartStaysInTheUsersFolderWhenTheFolderAroundItMovesIntoThePart() throws {
+        var layout = PartLayout(nodes: [group("case", [part("lid", 0)]), part("clip", 1)])
+        let folder = try layout.createFolder(named: "Spares", parentID: "case")
+        try layout.move(["clip"], toParent: folder)
+        let updated = layout.reconciled(with: [group("clip", [part("case", 0), part("spring", 1)])])
+        XCTAssertEqual(find(folder, in: updated)?.children?.map(\.id), ["clip"])
+        XCTAssertEqual(updated.nodes.map(\.id), [folder])
+        XCTAssertEqual(solids(updated), [0, 1])
+    }
+
+    func testReconcileKeepsTheUsersFoldersWithinTheDeepestNesting() throws {
+        // Folders of the user's own, as deep as they go, around a part the
+        // new version divides.
+        var layout = PartLayout(nodes: [part("arm", 0)])
+        var folders = [String]()
+        for level in 1...PartNode.maximumDepth { folders.append(try layout.createFolder(named: "Level \(level)", parentID: folders.last)) }
+        try layout.move(["arm"], toParent: folders.last)
+        XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(layout.nodes, solidCount: 1))
+        let divided = layout.reconciled(with: [group("arm", [group("inner", [part("pin", 0)]), part("cap", 1)])])
+        XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(divided.nodes, solidCount: 2))
+        XCTAssertEqual(find(folders.last!, in: divided)?.children?.map(\.id), ["pin", "cap"])
+        XCTAssertEqual(divided.userFolderIDs, folders)
+
+        // The folder they are in moves deeper: it gives way, and the user's stay as they are.
+        var nested = PartLayout(nodes: [group("frame", [part("rail", 0)])])
+        let outer = try nested.createFolder(named: "Outer", parentID: "frame"), inner = try nested.createFolder(named: "Inner", parentID: outer)
+        try nested.move(["rail"], toParent: inner)
+        let deep = (0..<PartNode.maximumDepth - 1).reversed().reduce(group("frame", [part("rail", 0)])) { group("level \($1)", [$0]) }
+        let updated = nested.reconciled(with: [deep])
+        XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(updated.nodes, solidCount: 1))
+        XCTAssertEqual(find("frame", in: updated)?.children?.map(\.id), [outer])
+        XCTAssertEqual(find(outer, in: updated)?.children?.map(\.id), [inner])
+        XCTAssertEqual(find(inner, in: updated)?.children?.map(\.id), ["rail"])
+    }
+
+    func testReconcileKeepsWithinTheMostItems() throws {
+        // A version with as many items as a design holds, and a folder of the user's.
+        func version(_ solids: Int) -> [PartNode] { (0..<solids).map { group("folder \($0)", [part("part \($0)", $0)]) } }
+        var layout = PartLayout(nodes: version(2))
+        let folder = try layout.createFolder(named: "Printed")
+        try layout.move(["folder 1"], toParent: folder)
+        let updated = layout.reconciled(with: version(PartNode.maximumCount / 2))
+        XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(updated.nodes, solidCount: PartNode.maximumCount / 2))
+        XCTAssertEqual(find(folder, in: updated)?.children, [group("folder 1", [part("part 1", 1)])])
+    }
+
+    /// Small random trees and changes by the user, over several versions.
+    func testEveryReconciledLayoutIsValidAndKeepsTheUsersPlacements() throws {
+        var random = SeededGenerator(state: 77), checked = 0
+        for round in 0..<4_000 {
+            // Every fourth round nests nearly as deeply as a design can.
+            let deep = round % 4 == 3, names = (0..<(deep ? 40 : 7)).map { "item \($0)" }
+            var (nodes, count) = tree(of: names, deep: deep, using: &random)
+            guard (try? ProjectStore.validatePartHierarchy(nodes, solidCount: count)) != nil else { continue }
+            var layout = PartLayout(nodes: nodes)
+            for _ in 0..<3 {
+                for _ in 0..<Int.random(in: 0...5, using: &random) {
+                    var edited = layout
+                    let items = layout.nodes.flatMap(\.flattened)
+                    guard let item = items.randomElement(using: &random)?.id else { break }
+                    let folder = items.filter(\.isGroup).randomElement(using: &random)?.id
+                    switch Int.random(in: 0..<6, using: &random) {
+                    case 0: _ = try edited.createFolder(named: "Folder", parentID: Bool.random(using: &random) ? folder : nil)
+                    case 1: if let folder { try edited.ungroup(folder) }
+                    case 2: try edited.rename(item, to: "Renamed")
+                    default: try? edited.move([item], toParent: Bool.random(using: &random) ? folder : nil)
+                    }
+                    if (try? ProjectStore.validatePartHierarchy(edited.nodes, solidCount: count)) != nil { layout = edited }
+                }
+                (nodes, count) = tree(of: names, deep: deep, using: &random)
+                guard (try? ProjectStore.validatePartHierarchy(nodes, solidCount: count)) != nil else { break }
+                let released = Set(names.filter { _ in Int.random(in: 0..<8, using: &random) == 0 })
+                let updated = layout.reconciled(with: nodes, allowingPlacementChanges: released)
+                try ProjectStore.validatePartHierarchy(updated.nodes, solidCount: count)
+                let was = parents(in: layout.nodes), now = parents(in: updated.nodes)
+                let folders = Set(updated.nodes.flatMap(\.flattened).filter(\.isGroup).map(\.id) + [""])
+                for id in layout.movedNodeIDs where !released.contains(id) {
+                    guard let former = was[id], let current = now[id], folders.contains(former) else { continue }
+                    XCTAssertEqual(current, former, "\(id) in round \(round)")
+                    checked += 1
+                }
+                layout = updated
+            }
+        }
+        XCTAssertGreaterThan(checked, 3_000)
+    }
+
     func testUngroupPromotesChildrenAndDoesNotRecreateAnEmptyDefaultGroup() throws {
         let defaults = [part("other", 0), group("case", [part("base", 1), part("lid", 2)])]
         var layout = PartLayout(nodes: defaults)
@@ -251,6 +356,50 @@ final class PartLayoutTests: XCTestCase {
         var layout = PartLayout(nodes: [part("old/base", 0)])
         try layout.rename("old/base", to: "Named base")
         XCTAssertEqual(layout.remappingGenericParts(to: [part("different/part", 0)]), layout)
+    }
+
+    private struct SeededGenerator: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var value = state
+            value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+            return value ^ (value >> 31)
+        }
+    }
+
+    /// A program's parts, with some of these names, and how many solids they have.
+    private func tree(of names: [String], deep: Bool, using random: inout SeededGenerator) -> ([PartNode], Int) {
+        var parents = [String: String](), groups = [String](), solids = 0
+        let names = Array(names.shuffled(using: &random).prefix(Int.random(in: 1...names.count, using: &random)))
+        for name in names {
+            let nests = Int.random(in: 0..<20, using: &random) < (deep ? 19 : 10)
+            if nests { parents[name] = deep ? groups.last : groups.randomElement(using: &random) }
+            if Int.random(in: 0..<20, using: &random) < (deep ? 19 : 8) { groups.append(name) }
+        }
+        func children(of parent: String?) -> [PartNode] {
+            names.filter { parents[$0] == parent }.map { name in
+                let isGroup = groups.contains(name)
+                let own = isGroup ? Int.random(in: 0..<4, using: &random) / 3 : Int.random(in: 1...2, using: &random)
+                defer { solids += own }
+                return PartNode(id: name, name: name, solidIndices: Array(solids..<solids + own), children: isGroup ? [] : nil)
+            }.map { node in
+                var node = node
+                if node.isGroup { node.children = children(of: node.id) }
+                return node
+            }
+        }
+        let nodes = children(of: nil)
+        return (nodes, solids)
+    }
+
+    /// The folder each item is in, empty outside of any.
+    private func parents(in nodes: [PartNode], _ parent: String = "") -> [String: String] {
+        nodes.reduce(into: [:]) { result, node in
+            result[node.id] = parent
+            result.merge(parents(in: node.children ?? [], node.id)) { first, _ in first }
+        }
     }
 
     private func part(_ id: String, _ solid: Int) -> PartNode {

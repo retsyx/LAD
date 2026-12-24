@@ -57,6 +57,8 @@ extension ModelSpec {
 struct PartNode: Codable, Sendable, Identifiable, Equatable {
     /// Levels of folders a part can be inside.
     static let maximumDepth = 32
+    /// Parts and folders of a design.
+    static let maximumCount = 8_192
 
     var id: String
     var name: String
