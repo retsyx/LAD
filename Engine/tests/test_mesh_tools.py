@@ -251,6 +251,8 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
         for name,program in {"filleted":"result = cq.Workplane().box(8,6,4).edges('|Z').fillet(1)\n",
                              "turned and filleted":"result = cq.Workplane().box(8,6,4).edges('|Z').fillet(1)"+turned,
                              "slanted":"result = cq.Workplane().polyline([(0,0),(8.3,.7),(7.1,4.9),(-1.3,3.7)]).close().extrude(3)\n",
+                             # STEP reads the round mouth of a cross bore back as a periodic curve.
+                             "cross bore":"result = cq.Workplane().circle(3).extrude(6).cut(cq.Workplane('XZ',origin=(0,0,3)).circle(1).extrude(20,both=True))\n",
                              "cut cone":"result = cq.Workplane(cq.Solid.makeCone(3,1.5,4)).cut(cq.Workplane().box(10,10,2).translate((0,0,4)).rotate((0,0,0),(1,0,0),12))\n"}.items():
             with self.subTest(part=name),tempfile.TemporaryDirectory() as directory:
                 calls=WorkerCalls(directory)

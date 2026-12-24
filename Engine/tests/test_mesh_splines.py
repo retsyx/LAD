@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import cadquery as cq
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from mesh_bounds import _Face, verify
+from mesh_bounds import _Face, _Unsupported, verify
 from mesh_splines import SplineCurve2D
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRep import BRep_Tool
@@ -149,6 +149,83 @@ class SplineVerificationTests(unittest.TestCase):
         for key in ["source_to_result_deviation","result_to_source_deviation"]:
             self.assertEqual(result["report"][key]["verification"],"bounded")
             self.assertLessEqual(result["report"][key]["upper_bound"],.3)
+
+    def test_a_periodic_curve_is_enclosed_as_the_closed_curve_it_repeats(self):
+        places=[(0,0),(2,-1),(3,2),(1,4),(-2,3),(-1,1),(0,0)]
+        poles=TColgp_Array1OfPnt2d(1,7);weights=TColStd_Array1OfReal(1,7)
+        knots=TColStd_Array1OfReal(1,5);multiplicities=TColStd_Array1OfInteger(1,5)
+        for i,place in enumerate(places,1):
+            poles.SetValue(i,gp_Pnt2d(*place));weights.SetValue(i,[1,.7,1.2,.8,1.1,.9,1][i-1])
+        for i,(value,multiplicity) in enumerate([(0,4),(.2,1),(.55,1),(.7,1),(1,4)],1):
+            knots.SetValue(i,value);multiplicities.SetValue(i,multiplicity)
+        native=Geom2d_BSplineCurve(poles,weights,knots,multiplicities,3,False)
+        native.SetPeriodic()
+        self.assertTrue(native.IsPeriodic());self.assertEqual(native.NbPoles(),6)
+        curve=SplineCurve2D(native)
+        for t in [0,1e-9,*np.random.default_rng(12).uniform(0,1,40),1-1e-9,1]:
+            for interval,coordinate in zip(curve.evaluate(float(t)),native.Value(float(t)).Coord()):
+                self.assertLessEqual(interval.lo,coordinate+1e-15);self.assertGreaterEqual(interval.hi,coordinate-1e-15)
+        pieces=curve.segments(0,1,.001)
+        self.assertEqual((pieces[0][0],pieces[-1][1]),(0,1))
+        for a,b,remainder in pieces:
+            p,q=np.asarray(native.Value(a).Coord()),np.asarray(native.Value(b).Coord())
+            for fraction in (.1,.5,.8):
+                actual=np.asarray(native.Value(a+(b-a)*fraction).Coord())
+                self.assertLessEqual(np.linalg.norm(actual-((1-fraction)*p+fraction*q)),remainder+1e-13)
+        # Rounding beyond the seam is left out. A curve that goes on past it is refused.
+        pieces=curve.segments(-1e-13,1+1e-13,.001)
+        self.assertEqual((pieces[0][0],pieces[-1][1]),(0,1))
+        with self.assertRaisesRegex(_Unsupported,'crosses the seam'):curve.segments(.5,1.5,.001)
+
+    def test_a_periodic_surface_is_enclosed_across_its_seams(self):
+        from OCP.Geom import Geom_ToroidalSurface
+        from OCP.GeomConvert import GeomConvert
+        from OCP.gp import gp_Ax3
+        surface=GeomConvert.SurfaceToBSplineSurface_s(Geom_ToroidalSurface(gp_Ax3(),2,.5))
+        self.assertTrue(surface.IsUPeriodic() and surface.IsVPeriodic())
+        prepared=_Face(cq.Face(BRepBuilderAPI_MakeFace(surface,1e-9).Face()),.2)
+        u0,u1,v0,v1=prepared.spline.bounds
+        for u,v in [(0,0),(1,1),(0,.3),(.6,1),*np.random.default_rng(7).uniform(0,1,(20,2))]:
+            uv=u0+(u1-u0)*u,v0+(v1-v0)*v
+            point=prepared.evaluate(uv);x,y,z=(c.mid() for c in point)
+            # Every point is .5 from the circle of radius 2 along the ring.
+            self.assertAlmostEqual(np.hypot(np.hypot(x,y)-2,z),.5,places=12)
+            for interval,coordinate in zip(point,surface.Value(*uv).Coord()):
+                self.assertLess(interval.hi-interval.lo,1e-10);self.assertAlmostEqual(interval.mid(),coordinate,places=12)
+
+    def spline_tube(self,radius=5,past=0):
+        """A closed tube of height 4, one side of its seam moved by `past`."""
+        from OCP.BRep import BRep_Builder
+        from OCP.Geom import Geom_CylindricalSurface,Geom_RectangularTrimmedSurface
+        from OCP.GeomConvert import GeomConvert
+        from OCP.TopAbs import TopAbs_FORWARD
+        from OCP.TopoDS import TopoDS
+        from OCP.gp import gp_Ax3
+        surface=GeomConvert.SurfaceToBSplineSurface_s(Geom_RectangularTrimmedSurface(Geom_CylindricalSurface(gp_Ax3(),radius),0,4,False))
+        self.assertTrue(surface.IsUPeriodic())
+        face=cq.Face(BRepBuilderAPI_MakeFace(surface,1e-9).Face())
+        if past:
+            seam=next(edge for edge in face.Edges() if BRep_Tool.IsClosed_s(edge.wrapped,face.wrapped)).wrapped.Oriented(TopAbs_FORWARD)
+            sides=[BRep_Tool.CurveOnSurface_s(TopoDS.Edge_s(edge),face.wrapped,0.,0.) for edge in (seam,seam.Reversed())]
+            sides=[side.Translated(gp_Vec2d(past,0)) if side.Value(0.).X()>1 else side for side in sides]
+            BRep_Builder().UpdateEdge(TopoDS.Edge_s(seam),*sides,face.wrapped,2*radius*past)
+            for vertex in face.Vertices():BRep_Builder().UpdateVertex(vertex.wrapped,2*radius*past)
+        return face
+
+    def test_a_periodic_surface_passes_only_against_its_own_mesh(self):
+        corners=[(5*np.cos(a),5*np.sin(a)) for a in 2*np.pi*np.arange(24)/24]
+        reference=np.asarray([triangle for (a,b),(c,d) in zip(corners,corners[1:]+corners[:1])
+                              for triangle in (((a,b,0),(c,d,0),(c,d,4)),((a,b,0),(c,d,4),(a,b,4)))])
+        self.assertTrue(verify(reference,self.spline_tube(),.4)['accepted'])
+        self.assertFalse(verify(reference,self.spline_tube(5.45),.4,max_cells=1000)['accepted'])
+
+    def test_a_trim_past_the_seam_of_a_periodic_surface_comes_off_the_allowance(self):
+        # Beyond the seam the surface repeats while its enclosure runs on, each
+        # by at most the derivative. The seam's corners also open by as much.
+        past=1e-6;prepared=_Face(self.spline_tube(past=past),.1)
+        self.assertGreaterEqual(prepared.lu,5)
+        self.assertGreaterEqual(prepared.trim_padding,3*past*prepared.lu)
+        with self.assertRaisesRegex(_Unsupported,'crosses the seam'):_Face(self.spline_tube(past=1e-3),.1)
 
     def test_unknown_parametric_representation_still_fails_closed(self):
         shape=unsupported_extrusion()

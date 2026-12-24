@@ -4,9 +4,9 @@ This module does not establish topology/material equivalence.  Its reference is
 exactly the supplied triangle surface set.  It never treats a requested OCCT
 meshing deflection, optimizer convergence, or a sampled maximum as a bound.
 
-Supported surfaces: planes, cylinders, cones, spheres, tori, and nonperiodic
+Supported surfaces: planes, cylinders, cones, spheres, tori, and
 positive-weight B-spline/Bezier surfaces. Supported UV trims include lines,
-circles, ellipses and nonperiodic positive-weight B-spline/Bezier curves.
+circles, ellipses and positive-weight B-spline/Bezier curves.
 Unsupported representations fail closed. Each UV
 rectangle is either proved outside the trim, or retained in the verification
 cover.  A winding computation is used only outside conservative enclosures of
@@ -325,7 +325,8 @@ class _Face:
                        float(self.boxes[:, 1].min()),
                        float(self.boxes[:, 3].max()))
         self.lu, self.lv = self._first_derivative_bounds()
-        self.trim_padding = ((_I(self.max_trim_closure) + 2 * self.max_trim_endpoint_enclosure) *
+        past_seam = self.spline.past_seam(np.concatenate(self.loops)) if self.spline is not None else 0.0
+        self.trim_padding = ((_I(self.max_trim_closure) + 2 * self.max_trim_endpoint_enclosure + 2 * _I(past_seam)) *
                              (_I(self.lu) + self.lv)).hi
         self.boundary_centers = (self.boxes[:, :2] + self.boxes[:, 2:]) * 0.5
         # Scale UV axes to approximate physical units.  Selection only; these
@@ -809,11 +810,11 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=100000,
             "arithmetic": "IEEE-754 binary64 outward nextafter rounding; enclosed Taylor sin/cos; exact filtered orientation",
             "arithmetic_margin": arithmetic_margin,
             "reference": "original supplied triangle surface set",
-            "tested_result": "OCCT analytic or positive-weight nonperiodic spline support surfaces restricted by nominal UV trim wires",
+            "tested_result": "OCCT analytic or positive-weight spline support surfaces restricted by nominal UV trim wires",
             "topology_and_material_verified": False,
             "lower_bounds": "zero (no infeasibility claim from upper-bound failure)",
-            "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "nonperiodic_bspline", "bezier"],
-            "supported_trims": ["line", "circle", "ellipse", "nonperiodic_bspline", "bezier"],
+            "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "bezier"],
+            "supported_trims": ["line", "circle", "ellipse", "bspline", "bezier"],
             "representation_assumption": "caller checks native BRep/pcurve validity; gaps between the curves of a trim close straight, only within the tolerance of the corner they share, and trim_endpoint_physical_padding takes them off the allowance",
         },
     }

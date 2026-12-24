@@ -1,10 +1,12 @@
-"""Outward interval enclosures of native nonperiodic rational B-splines.
+"""Outward interval enclosures of native rational B-splines.
 
 The original OCCT poles, positive weights and expanded knots are the tested
 representation. No knot insertion, meshing deflection, or sampled fit is used
 as a geometric certificate. Interval de Boor evaluates homogeneous coordinates;
 derivative control nets and the rational quotient identities enclose first and
-second derivatives. C0 knot lines are explicit chart boundaries.
+second derivatives. C0 knot lines are explicit chart boundaries. A periodic
+spline whose seam is a full knot is the closed spline that repeats its first
+pole at the end, which STEP reading turns into the periodic form.
 """
 from __future__ import annotations
 
@@ -85,6 +87,14 @@ def _expanded(native):
     return [float(native.Value(i)) for i in range(native.Lower(),native.Upper()+1)]
 
 
+def _closed(knot, multiplicity, count, degree):
+    """The knots of a periodic spline as those of the same closed spline."""
+    if multiplicity(1) != degree or multiplicity(count) != degree:
+        raise _Unsupported('Periodic B-spline enclosure needs a full knot at its seam')
+    knots = [float(knot(i)) for i in range(1,count+1) for _ in range(multiplicity(i))]
+    return [knots[0],*knots,knots[-1]]
+
+
 def _validate_knots(knots, degree, count):
     if not 1 <= degree <= 16 or count < degree+1 or len(knots) != count+degree+1:
         raise _Unsupported('Unsupported B-spline degree/control/expanded-knot dimensions')
@@ -99,19 +109,21 @@ def _validate_knots(knots, degree, count):
 
 class SplineCurve2D:
     def __init__(self, curve, bezier=False):
-        if not bezier and curve.IsPeriodic():
-            raise _Unsupported('Periodic B-spline pcurve enclosure is unavailable')
+        self.periodic = not bezier and curve.IsPeriodic()
         self.degree = curve.Degree()
-        count = curve.NbPoles()
-        self.knots = [0.]*(self.degree+1)+[1.]*(self.degree+1) if bezier else _expanded(curve.KnotSequence())
+        poles = [*range(1,curve.NbPoles()+1),*[1]*self.periodic]
+        count = len(poles)
+        self.knots = ([0.]*(self.degree+1)+[1.]*(self.degree+1) if bezier else
+                      _closed(curve.Knot,curve.Multiplicity,curve.NbKnots(),self.degree) if self.periodic else
+                      _expanded(curve.KnotSequence()))
         _validate_knots(self.knots,self.degree,count)
         if count>8192:raise _Unsupported('B-spline pcurve pole budget exhausted')
         self.control = np.empty((count,3),dtype=object)
         weights=[]
-        for i in range(count):
-            weight = curve.Weight(i+1)
+        for i,pole in enumerate(poles):
+            weight = curve.Weight(pole)
             if not math.isfinite(weight) or weight<=0:raise _Unsupported('Pcurve weights must be finite and positive')
-            p = curve.Pole(i+1)
+            p = curve.Pole(pole)
             for j,value in enumerate(p.Coord()):self.control[i,j]=_finite_control(_I(value)*weight)
             self.control[i,2]=_I(weight)
             weights.append(weight)
@@ -149,6 +161,13 @@ class SplineCurve2D:
 
     def segments(self, first, last, target, maximum=8192):
         """Knot-aware intervals with a conservative chord interpolation error."""
+        if self.periodic:
+            # The enclosure ends at the seam. What rounding puts beyond it is
+            # left as a gap in the outline, which the face accounts for.
+            low,high=self.knots[self.degree],self.knots[len(self.control)]
+            if max(low-first,last-high)>1e-9*(high-low):
+                raise _Unsupported('A trim curve crosses the seam of its periodic B-spline')
+            first,last=max(first,low),min(last,high)
         roots=_pieces(self.knots,self.degree,len(self.control),first,last)
         todo=[(a,b) for a,b,_ in reversed(roots)];result=[]
         while todo:
@@ -167,23 +186,26 @@ class SplineCurve2D:
 
 class SplineSurface:
     def __init__(self, surface, transform, bezier=False):
-        if not bezier and (surface.IsUPeriodic() or surface.IsVPeriodic()):
-            raise _Unsupported('Periodic B-spline surface enclosure is unavailable')
         self.raw = surface
         self.degree=(surface.UDegree(),surface.VDegree())
-        count=(surface.NbUPoles(),surface.NbVPoles())
+        self.periodic=(False,False) if bezier else (surface.IsUPeriodic(),surface.IsVPeriodic())
+        poles=tuple([*range(1,n+1),*[1]*periodic] for n,periodic in zip((surface.NbUPoles(),surface.NbVPoles()),self.periodic))
+        count=tuple(map(len,poles))
         self.knots=([0.]*(self.degree[0]+1)+[1.]*(self.degree[0]+1),
                     [0.]*(self.degree[1]+1)+[1.]*(self.degree[1]+1)) if bezier else (
-                        _expanded(surface.UKnotSequence()),_expanded(surface.VKnotSequence()))
+                        _closed(surface.UKnot,surface.UMultiplicity,surface.NbUKnots(),self.degree[0]) if self.periodic[0]
+                        else _expanded(surface.UKnotSequence()),
+                        _closed(surface.VKnot,surface.VMultiplicity,surface.NbVKnots(),self.degree[1]) if self.periodic[1]
+                        else _expanded(surface.VKnotSequence()))
         for k,p,n in zip(self.knots,self.degree,count):_validate_knots(k,p,n)
         if count[0]*count[1]>65536:raise _Unsupported('B-spline surface pole budget exhausted')
         self.control=np.empty((*count,4),dtype=object)
         weights=[]
         for i in range(count[0]):
             for j in range(count[1]):
-                weight=surface.Weight(i+1,j+1)
+                weight=surface.Weight(poles[0][i],poles[1][j])
                 if not math.isfinite(weight) or weight<=0:raise _Unsupported('Surface weights must be finite and positive')
-                point=transform(surface.Pole(i+1,j+1).Coord(),True)
+                point=transform(surface.Pole(poles[0][i],poles[1][j]).Coord(),True)
                 for k,value in enumerate(point):self.control[i,j,k]=_finite_control(value*weight)
                 self.control[i,j,3]=_I(weight)
                 weights.append(weight)
@@ -245,6 +267,18 @@ class SplineSurface:
         u,v=uv;h=self._hull((0,0),(u,u,v,v))
         if h[-1].lo<=0:raise _Unsupported('Surface rational denominator enclosure crosses zero')
         return tuple(value/h[-1] for value in h[:-1])
+
+    def past_seam(self, points):
+        """How far rounding puts parameters beyond the seam of a periodic
+        direction, where the surface repeats but this enclosure runs on."""
+        farthest=0.
+        for axis,(low,high) in enumerate((self.bounds[:2],self.bounds[2:])):
+            if self.periodic[axis]:
+                past=max(low-float(points[:,axis].min()),float(points[:,axis].max())-high)
+                if past>1e-6*(high-low):
+                    raise _Unsupported('A face crosses the seam of its periodic B-spline surface')
+                farthest=max(farthest,past)
+        return farthest
 
     def project(self, points):
         from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
