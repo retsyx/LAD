@@ -358,6 +358,7 @@ final class AgentPermissionNativeTests: XCTestCase {
         var texts: [String]
         var textSizes: [NSSize]
         var request: String
+        /// With its scroll bar, whose width can change while a test runs.
         var requestSize: NSSize
         /// What VoiceOver reads for the request.
         var spokenRequest: String
@@ -370,8 +371,9 @@ final class AgentPermissionNativeTests: XCTestCase {
         let views = descendants(in: try XCTUnwrap(window.contentView)).filter { !$0.isHiddenOrHasHiddenAncestor }
         let texts = views.compactMap { $0 as? NSTextField }
         let request = try XCTUnwrap(views.compactMap { $0 as? NSTextView }.first, "The window does not show the request.")
+        let requestBox = try XCTUnwrap(request.enclosingScrollView)
         return Contents(texts: texts.map(\.stringValue), textSizes: texts.map(\.frame.size), request: request.string,
-                        requestSize: request.visibleRect.size,
+                        requestSize: requestBox.visibleRect.intersection(requestBox.bounds).size,
                         spokenRequest: "\(request.accessibilityLabel() ?? "") \(request.accessibilityValue() ?? "")",
                         buttons: views.compactMap { ($0 as? NSButton)?.title }.sorted(), defaultButton: window.defaultButtonCell?.title)
     }
