@@ -460,6 +460,16 @@ enum ProjectPackage {
         save.endPhase("validation")
 
         save.prepare(previous: previous)
+        let additions = save.additions
+        var published = false, refused = false
+        defer {
+            // Another version may be arriving with files that look the same, so
+            // only this version's own leftovers go, and only while it is here.
+            if let previous, let additions, !additions.isEmpty, !published, !refused,
+               (try? readFile("project.json", in: url, limit: maximumRootBytes)) == previous.rootData {
+                additions.finish(using: previous.files)
+            }
+        }
         let queue = try save.queue(portable.queuedRequests)
         let draftAttachments = try save.draftAttachments(portable.draftAttachments)
         let library = try save.library(portable.library)
@@ -522,8 +532,9 @@ enum ProjectPackage {
         for directory in save.directories.sorted(by: { $0.count > $1.count }) {
             try synchronizeDirectory(url.appendingPathComponent(directory))
         }
-        try beforePublication?()
+        do { try beforePublication?() } catch { refused = true; throw error }
         try writeAtomic(data, path: "project.json", in: url, directories: &save.directories)
+        published = true
         try synchronizeDirectory(url)
 
         var committed = portable
@@ -539,6 +550,7 @@ enum ProjectPackage {
                 if let target = try? safeURL(path, in: url) { try? manager.removeItem(at: target) }
             }
         }
+        additions?.finish(using: save.files)
         save.endPhase("publication")
         return data
     }
@@ -557,6 +569,7 @@ enum ProjectPackage {
         var files = Set<String>()
         var recordBytes = [String: Int]()
         var directories = Set<String>()
+        private(set) var additions: ProjectPackageAdditions?
         var metrics = WriteMetrics()
         private var phaseStart = ProcessInfo.processInfo.systemUptime
 
@@ -569,6 +582,8 @@ enum ProjectPackage {
             current = previous?.manifest.formatVersion == formatVersion
             old = previous?.sections ?? Sections()
             if !current { old.forgetFiles() }
+            // A first save that fails removes the whole package.
+            additions = (previous?.project.fileOrigin).map { ProjectPackageAdditions(to: url, version: $0.sha256) }
         }
 
         func endPhase(_ name: String) {
@@ -594,7 +609,7 @@ enum ProjectPackage {
             guard data.count <= maximumMetadataRecordBytes else { throw tooLargeToRead }
             let hash = SHA256.hexDigest(data)
             let path = "\(directory)/\(prefix)-\(hash).json"
-            try writeImmutable(data, path: path, in: url, verified: verified, directories: &directories)
+            try writeImmutable(data, path: path, in: url, verified: verified, directories: &directories, additions: additions)
             files.insert(path)
             recordBytes[path] = data.count
             return Reference(path: path, sha256: hash)
@@ -822,7 +837,7 @@ enum ProjectPackage {
                 } else {
                     let stored = try storedAsset(asset)
                     metrics.compressedAssets += 1
-                    try writeImmutable(stored.bytes, path: path, in: url, verified: verified, directories: &directories)
+                    try writeImmutable(stored.bytes, path: path, in: url, verified: verified, directories: &directories, additions: additions)
                     descriptors[hash] = AssetDescriptor(path: path, sha256: hash, byteCount: asset.byteCount,
                                                         storedByteCount: stored.bytes.count, codec: stored.codec)
                     changedBuckets.insert(String(hash.prefix(2)))
@@ -853,7 +868,7 @@ enum ProjectPackage {
             func retain(_ bytes: Data, _ reference: Thumbnail) -> (reference: Thumbnail, bytes: Data)? {
                 if (try? requireRegularFile(reference.path, in: url)) == nil {
                     guard (try? writeImmutable(bytes, path: reference.path, in: url, verified: verified,
-                                               directories: &directories)) != nil else { return nil }
+                                               directories: &directories, additions: additions)) != nil else { return nil }
                 }
                 files.insert(reference.path)
                 return (reference, bytes)
@@ -1241,7 +1256,7 @@ enum ProjectPackage {
         }
     }
 
-    private static func safeURL(_ path: String, in root: URL) throws -> URL {
+    static func safeURL(_ path: String, in root: URL) throws -> URL {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !path.isEmpty, !path.contains("\\"), components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
             throw invalid("A design package contains an invalid file path.")
@@ -1276,23 +1291,25 @@ enum ProjectPackage {
         return result
     }
 
-    private static func writeImmutable(_ data: Data, path: String, in root: URL, verified: Set<String>, directories: inout Set<String>) throws {
+    private static func writeImmutable(_ data: Data, path: String, in root: URL, verified: Set<String>, directories: inout Set<String>,
+                                       additions: ProjectPackageAdditions?) throws {
         let target = try safeURL(path, in: root)
-        if FileManager.default.fileExists(atPath: target.path) {
-            try requireRegularFile(path, in: root)
-            // An orphan from an interrupted save is not covered by the last
-            // verified manifest. Verify its exact stored bytes before adopting it.
-            if !verified.contains(path) {
-                guard try readFile(path, in: root, limit: data.count) == data else {
-                    throw invalid("An existing content-addressed file has conflicting bytes.")
-                }
-            }
-            return
+        if !FileManager.default.fileExists(atPath: target.path) {
+            do { return try writeAtomic(data, path: path, in: root, directories: &directories, additions: additions) }
+            catch let error as POSIXError where error.code == .EEXIST { /* A sync brought it meanwhile. */ }
         }
-        try writeAtomic(data, path: path, in: root, directories: &directories)
+        try requireRegularFile(path, in: root)
+        // An orphan from an interrupted save is not covered by the last
+        // verified manifest. Verify its exact stored bytes before adopting it.
+        if !verified.contains(path) {
+            guard try readFile(path, in: root, limit: data.count) == data else {
+                throw invalid("An existing content-addressed file has conflicting bytes.")
+            }
+        }
     }
 
-    private static func writeAtomic(_ data: Data, path: String, in root: URL, directories: inout Set<String>) throws {
+    private static func writeAtomic(_ data: Data, path: String, in root: URL, directories: inout Set<String>,
+                                    additions: ProjectPackageAdditions? = nil) throws {
         let target = root.appendingPathComponent(path, isDirectory: false)
         let parent = target.deletingLastPathComponent()
         // Each folder is made and checked once in a save.
@@ -1306,10 +1323,13 @@ enum ProjectPackage {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             _ = try safeURL(path, in: root)
         }
-        try data.write(to: target, options: .atomic)
-        let file = try FileHandle(forWritingTo: target)
-        defer { try? file.close() }
-        try file.synchronize()
+        if let additions { try additions.add(data, as: path) }
+        else {
+            try data.write(to: target, options: .atomic)
+            let file = try FileHandle(forWritingTo: target)
+            defer { try? file.close() }
+            try file.synchronize()
+        }
         var ancestor = parent
         while ancestor.path.hasPrefix(root.path), ancestor.path != root.path {
             directories.insert(String(ancestor.path.dropFirst(root.path.count + 1)))

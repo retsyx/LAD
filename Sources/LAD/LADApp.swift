@@ -11,6 +11,7 @@ struct LADApp: App {
         AgentSessionCache.shared = AgentSessionCache()
         AgentPermissionController.shared = AgentPermissionController(choices: AgentPermissionChoices(url: AgentPermissionChoices.defaultURL))
         ProjectActivityImageFolder.parent = ProjectActivityImageFolder.applicationSupport
+        ProjectPackageAdditions.folder = ProjectPackageAdditions.caches
     }
 
     var body: some Scene {
