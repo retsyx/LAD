@@ -800,6 +800,9 @@ final class EngineService {
                  solidTransforms: [Int: [Double]]? = nil, python: String, threads: Int) async throws -> CADMeasurementReport {
         let transforms = solidTransforms ?? preview.assemblyPose?.solidTransforms ?? [:]
         if !transforms.isEmpty {
+            // The worker takes each feature once.
+            var seen = Set<CADFeatureID>()
+            let features = features.filter { seen.insert($0).inserted }
             let exact = try await nativeMeasurement(preview, features: features, solids: solids,
                                                     transforms: transforms, python: python, threads: threads)
             guard let topology = exact.topology else { throw LADError.message("The CAD engine returned incomplete assembly measurements.") }
@@ -829,7 +832,12 @@ final class EngineService {
                             python: String, threads: Int) async throws -> CADTopology {
         let exact = try await nativeMeasurement(preview, features: features, solids: solids,
                                                 transforms: preview.assemblyPose?.solidTransforms ?? [:], python: python, threads: threads)
-        guard let topology = exact.topology else { throw LADError.message("The CAD engine returned incomplete assembly properties.") }
+        guard var topology = exact.topology else { throw LADError.message("The CAD engine returned incomplete assembly properties.") }
+        // A seam is one at every pose, and only the build looks for them.
+        let seams = Set((preview.topology?.vertices ?? []).filter { $0.seam == true }.map(\.id)
+                        + (preview.topology?.edges ?? []).filter { $0.seam == true }.map(\.id))
+        for index in topology.vertices.indices where seams.contains(topology.vertices[index].id) { topology.vertices[index].seam = true }
+        for index in topology.edges.indices where seams.contains(topology.edges[index].id) { topology.edges[index].seam = true }
         return topology
     }
 

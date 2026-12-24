@@ -150,6 +150,94 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
     }
 
     @MainActor
+    func testAPosedAssemblyReportsWhatItsBuildDoesInItsNewPlace() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly tool integration.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Every part but the first turns 45° about Y.
+        let program = """
+        parts=[cq.Solid.makeCylinder(2,5).translate((-20,0,0)),
+               cq.Solid.makeSphere(3,angleDegrees1=-90).translate((10,0,0)),cq.Solid.makeCylinder(2,5).translate((20,0,0)),
+               cq.Solid.makeCone(4,0,6).translate((30,0,0)),cq.Solid.makeTorus(5,1).translate((45,0,0)),
+               cq.Workplane().box(4,6,8).edges('|Z').fillet(1).val().translate((60,0,0)),
+               cq.Workplane().ellipse(5,3).extrude(4).val().translate((75,0,0))]
+        names=[f'part{index}' for index in range(len(parts))]
+        result=cq.Assembly(name='Mechanism',metadata={'lad_motion':{'grounded':names[:1],
+            'connectors':[{'id':name,'part':name,'origin':[0,0,0],'xAxis':[1,0,0],'zAxis':[0,1,0]} for name in names],
+            'joints':[{'id':'turn-'+name,'type':'revolute','parent':names[0],'child':name,'position':45} for name in names[1:]]}})
+        for name,part in zip(names,parts): result.add(part,name=name,metadata={'lad_id':name})
+        """
+        let model = ModelSpec(title: "Mechanism", summary: "Every seam", units: "mm", script: program)
+        let engine = EngineService()
+        let posed = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        XCTAssertEqual(posed.assemblyPose?.solidTransforms.keys.sorted(), Array(1...6))
+        var built = posed
+        built.assemblyPose = nil
+        let tools = try [built, posed].enumerated().map { index, preview in
+            let folder = root.appendingPathComponent("\(index)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            return try CADAgentTools(directory: folder, python: EngineService.defaultPython, threads: 2,
+                                     current: model, currentPreview: preview, engine: engine)
+        }
+        func items(_ arguments: [String: Any]) async throws -> [[[String: Any]]] {
+            var pages = [[[String: Any]]]()
+            for tools in tools {
+                let page = try content(try await tools.handle(name: "lad_inspect", arguments: arguments.merging(["limit": 500]) { $1 }))
+                XCTAssertEqual(page["hasMore"] as? Bool, false)
+                pages.append(try XCTUnwrap(page["items"] as? [[String: Any]]))
+            }
+            return pages
+        }
+        let k = sqrt(0.5)
+        func turned(_ vector: [Double], of solid: Int) -> [Double] {
+            solid == 0 ? vector : [(vector[0] + vector[2]) * k, vector[1], (vector[2] - vector[0]) * k]
+        }
+        let moving: Set = ["position", "center", "startPoint", "endPoint", "centroid", "normal", "axis", "direction"]
+        var seams = [String: [Int]]()
+        for kind in ["vertices", "edges", "faces", "parts"] {
+            let pages = try await items(["kind": kind])
+            XCTAssertEqual(pages[0].count, pages[1].count)
+            XCTAssertFalse(pages[0].isEmpty)
+            for (before, after) in zip(pages[0], pages[1]) {
+                let id = before["id"] as? [String: Any], label = "\(kind) \(id ?? [:])"
+                let solid = try XCTUnwrap(id?["solidIndex"] as? Int ?? before["solidIndex"] as? Int)
+                XCTAssertEqual(before.keys.sorted(), after.keys.sorted(), label)
+                for (key, value) in before where key != "bounds" {
+                    if let vector = value as? [Double], moving.contains(key) {
+                        assertVector(try XCTUnwrap(after[key] as? [Double]), turned(vector, of: solid))
+                    } else if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+                        XCTAssertEqual(try XCTUnwrap(after[key] as? Double), number.doubleValue, accuracy: 1e-9 * max(1, number.doubleValue), "\(label) \(key)")
+                    } else {
+                        XCTAssertEqual(value as? NSObject, after[key] as? NSObject, "\(label) \(key)")
+                    }
+                }
+                if after["seam"] as? Bool == true { seams[kind, default: []].append(solid) }
+            }
+            if kind == "parts" {
+                // A ball's bounds are its center and radius at every pose.
+                let ball = try XCTUnwrap(pages[1][1]["bounds"] as? [Double]), center = turned([10, 0, 0], of: 1)
+                assertVector(ball, center.map { $0 - 3 } + center.map { $0 + 3 })
+            }
+        }
+        // One seam each, but two on the torus, and where nothing else meets
+        // it, the seam's ends: a ball's poles, a cone's apex, a torus' corner.
+        XCTAssertEqual(seams, ["edges": [0, 1, 2, 3, 4, 4, 6], "vertices": [1, 1, 3, 4]])
+        // A filtered page, nearest first, keeps them too.
+        let near = try await items(["kind": "edges", "solidIndices": [2], "types": ["LINE"],
+                                    "near": ["point": turned([22, 0, 1], of: 2), "distance": 100]])
+        XCTAssertEqual(near[1].map { $0["seam"] as? Bool }, [true])
+
+        // Naming a feature twice measures it once, posed or not.
+        let edge: [String: Any] = ["kind": "edge", "solidIndex": 1, "localIndex": 0]
+        for tools in tools {
+            let report = try content(try await tools.handle(name: "lad_measure", arguments: ["features": [edge, edge]]))
+            XCTAssertEqual((report["features"] as? [[String: Any]])?.count, 1)
+        }
+    }
+
+    @MainActor
     func testRendersAndDemonstrationsKeepAClosedMechanismInItsConfiguration() async throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal is unavailable") }
         let root = try directory()
