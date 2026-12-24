@@ -127,6 +127,24 @@ class IterativeComparisonTests(unittest.TestCase):
         wrong=cq.Solid.makeBox(6,8,3);checks=check_requirements(context,target(wrong,context),[obligation])
         self.assertEqual(checks[0]['status'],'fail')
 
+    def test_a_bore_drawn_as_several_arcs_is_one_wall_unless_something_is_cut_out_of_it(self):
+        def cut(angles,low=0,high=10):
+            at=lambda degrees:cq.Vector(3*math.cos(math.radians(degrees)),3*math.sin(math.radians(degrees)),low)
+            ends=[*angles,angles[0]+360]
+            return cq.Solid.extrudeLinear(cq.Wire.assembleEdges([cq.Edge.makeThreePointArc(at(a),at((a+b)/2),at(b)) for a,b in zip(ends,ends[1:])]),[],cq.Vector(0,0,high-low))
+        plate=cq.Solid.makeBox(20,20,10,cq.Vector(-10,-10,0));bar=lambda *corner:cq.Solid.makeBox(4,2,30,cq.Vector(*corner))
+        twice=plate.cut(cut([0,180]));round_=plate.cut(cq.Solid.makeCylinder(3,10))
+        cases=[("two arcs",twice,"pass"),("uneven arcs",plate.cut(cut([10,40,190])),"pass"),("differently divided below and above",plate.cut(cut([0,180],0,4)).cut(cut([10,40,190],4,10)),"pass"),
+               ("keyway",round_.cut(bar(0,-1,-5)),"inconclusive"),("keyway beside two arcs",twice.cut(bar(0,-1,-5)),"inconclusive"),
+               ("notch at one end",round_.cut(bar(0,-1,8)),"inconclusive"),("half a wall",plate.cut(cut([0,180]).intersect(cq.Solid.makeBox(20,20,10,cq.Vector(-10,0,0)))),"inconclusive")]
+        for name,shape,expected in cases:
+            for rotated in (False,True):
+                with self.subTest(name=name,rotated=rotated):
+                    axis=cq.Vector(0,0,1)
+                    if rotated:shape,axis=[value.rotate(cq.Vector(),cq.Vector(1,2,3),40) for value in (shape,cq.Vertex.makeVertex(0,0,1))];axis=cq.Vector(*axis.toTuple())
+                    check,=check_requirements({},target(shape,{'source_hash':''}),[{'id':'bore','kind':'through_bore','origin':[0,0,0],'axis':list(axis.toTuple()),'radius':3,'axial_range':[0,10],'tolerance':1e-6}])
+                    self.assertEqual(check['status'],expected,check)
+
     def test_unbuilt_small_bore_does_not_block_base_but_fails_final_completion(self):
         base=cq.Solid.makeBox(6,8,3);drilled=base.cut(cq.Solid.makeCylinder(.05,3,cq.Vector(3,4,0)));context=context_for(drilled,.5)
         context['policy']['completion_obligations']=[{'id':'tiny-bore','kind':'bore','origin':[3,4,0],'axis':[0,0,1],'radius':.05,'through':True}]

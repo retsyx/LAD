@@ -422,7 +422,7 @@ class FitTests(unittest.TestCase):
         self.assertIn(result["status"],("ok","partial"),result)
         profile=next(x for x in result["payload"] if x["family"]=="profile")["members"][0]["geometry"]
         self.assertTrue(profile["loops"][0]["closed"])
-        self.assertTrue(all(segment["kind"]=="arc" for segment in profile["loops"][0]["segments"]))
+        self.assertEqual([segment["kind"] for segment in profile["loops"][0]["segments"]],["circle"])
         extrusion=next(x for x in result["payload"] if x["family"]=="extrusion")["members"][0]["geometry"]
         self.assertAlmostEqual(extrusion["observed_interval"][1]-extrusion["observed_interval"][0],6)
         self.assertNotIn("height",extrusion,"Observed section spacing is not an automatically inferred solid termination")

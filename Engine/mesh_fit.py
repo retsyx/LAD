@@ -512,9 +512,7 @@ def _fit_polycurve(points,closed,tolerance,allowance,coarse):
         if circle:
             center,radius=circle;away,between,turns=_chords(corners,center,radius)
             once=abs(abs(float(turns.sum()))-2*math.pi)<1e-6 and (np.all(turns>0) or np.all(turns<0))
-            if once and away<=reach and _drawn_round(turns,between,allowance,coarse,False):
-                positions=[center+radius*np.array([math.cos(i*math.pi/4),math.sin(i*math.pi/4)]) for i in range(8)]
-                return [{"kind":"arc","start":positions[2*i].tolist(),"mid":positions[(2*i+1)%8].tolist(),"end":positions[(2*i+2)%8].tolist()} for i in range(4)]
+            if once and away<=reach and _drawn_round(turns,between,allowance,coarse,False):return [{"kind":"circle","center":center.tolist(),"radius":radius}]
         # An outline that starts inside an arc divides it. Start after the longest side.
         corners=_started_at(corners,int(np.argmax(np.sum(np.diff(corners,axis=0)**2,axis=1)))+1)
     found=_fewest_segments(corners,closed,reach,allowance,coarse)
@@ -580,6 +578,8 @@ def _fewest_segments(corners,closed,reach,allowance,coarse):
 def _polycurve_distance(points,segments):
     result=np.full(len(points),np.inf)
     for segment in segments:
+        if segment["kind"]=="circle":
+            result=np.minimum(result,np.abs(np.linalg.norm(points-segment["center"],axis=1)-segment["radius"]));continue
         a,b=np.asarray(segment["start"]),np.asarray(segment["end"])
         if segment["kind"]=="line":distance=_segment_distance(points,a,b)
         else:

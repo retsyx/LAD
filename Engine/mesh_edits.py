@@ -240,6 +240,9 @@ def _lad_recon_wire(loop, plane):
         return cq.Wire.makePolygon([point(p) for p in loop['points']], close=True)
     edges = []
     for segment in loop['segments']:
+        if segment['kind'] == 'circle':
+            edges.append(cq.Edge.makeCircle(segment['radius'], point(segment['center']), plane.zDir))
+            continue
         a, b = point(segment['start']), point(segment['end'])
         if segment['kind'] == 'line':
             edges.append(cq.Edge.makeLine(a, b))
@@ -397,8 +400,10 @@ def _state(revision):
 
 def _keep_radii_positive(points, segments, state):
     """Refuse a revolution profile that crosses its axis; a radius below zero by rounding alone is zero."""
-    rounding = 1e-9 * max(abs(_resolved(v, state)) for p in points for v in p)
-    least = min(_resolved(p[0], state) for p in points)
+    circles = [[_resolved(v, state) for v in (*segment['center'], segment['radius'])]
+               for segment in segments if segment['kind'] == 'circle']
+    rounding = 1e-9 * max([abs(_resolved(v, state)) for p in points for v in p] + [abs(v) for circle in circles for v in circle])
+    least = min([_resolved(p[0], state) for p in points] + [x-radius for x, _, radius in circles])
     for segment in segments:
         if segment['kind'] == 'arc':
             (ax, ay), (mx, my), (bx, by) = [[_resolved(v, state) for v in segment[key]] for key in ('start', 'mid', 'end')]
@@ -450,18 +455,25 @@ def _profile(value, state, *, radial=False, allow_open=False):
                 _fail('INVALID_PROFILE', 'Profile requires bounded line/arc segments')
             normalized = []
             for segment in segments:
-                if not isinstance(segment, dict) or segment.get('kind') not in ('line', 'arc'):
-                    _fail('UNSUPPORTED_OPERATION', 'Only analytic line/arc profiles are supported')
+                if not isinstance(segment, dict) or segment.get('kind') not in ('line', 'arc', 'circle'):
+                    _fail('UNSUPPORTED_OPERATION', 'Only analytic line/arc/circle profiles are supported')
                 kind = segment['kind']
+                if kind == 'circle':
+                    if len(segments) != 1 or not loop['closed']:
+                        _fail('INVALID_PROFILE', 'A circle is a closed loop by itself', loop=index)
+                    normalized.append({'kind': kind, 'center': _vector(segment.get('center'), 'profile circle center', state, count=2),
+                                       'radius': _number(segment.get('radius'), 'profile circle radius', state, positive=True)})
+                    continue
                 item = {'kind': kind}
                 for key in ('start', 'end', *(['mid'] if kind == 'arc' else [])):
                     item[key] = _vector(segment.get(key), 'profile '+key, state, count=2)
                 normalized.append(item)
-            following = normalized[1:] + (normalized[:1] if loop['closed'] else [])
-            for a, b in zip(normalized, following):
+            chain = [segment for segment in normalized if segment['kind'] != 'circle']
+            following = chain[1:] + (chain[:1] if loop['closed'] else [])
+            for a, b in zip(chain, following):
                 if [_resolved(v, state) for v in a['end']] != [_resolved(v, state) for v in b['start']]:
                     _fail('INVALID_PROFILE', 'Profile segment endpoints do not close exactly')
-            points = [p for segment in normalized for p in (segment['start'], segment['end'], *([segment['mid']] if segment['kind'] == 'arc' else []))]
+            points = [p for segment in chain for p in (segment['start'], segment['end'], *([segment['mid']] if segment['kind'] == 'arc' else []))]
             item = {'closed': loop['closed'], 'segments': normalized}
         if radial:
             _keep_radii_positive(points, item.get('segments', []), state)

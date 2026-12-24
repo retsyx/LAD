@@ -9,6 +9,7 @@ import cadquery as cq
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from mesh_compare import compare,geometry_digest
 from mesh_edits import compile_edit
 from mesh_fit import fit
 from mesh_inspect import inspect
@@ -65,6 +66,13 @@ def walls(outlines,low=0.,high=10.):
         for i in range(count):
             a,b=first+i,first+(i+1)%count;triangles+=[[a,b,b+count],[a,b+count,a+count]]
     return np.asarray(vertices,float),np.asarray(triangles)
+
+
+def drilled_plate(outline,holes,pose,height=10.):
+    """A closed plate with holes, triangulated by the kernel from polygons."""
+    wire=lambda points:cq.Wire.makePolygon([cq.Vector(*p) for p in points],close=True)
+    vertices,triangles=cq.Solid.extrudeLinear(wire(outline),[wire(hole) for hole in holes],cq.Vector(0,0,height)).tessellate(1e-3)
+    return posed([v.toTuple() for v in vertices],pose),np.asarray(triangles)
 
 
 def turned(outline,count,phase=.3):
@@ -135,12 +143,12 @@ class OutlineFitTests(unittest.TestCase):
                         result,members,scale=self.outline(points,height,pose)
                         readings=[kinds(member["geometry"]["loops"][0]) for member in members]
                         # Fewer than seven sides are never round, and a circle within the allowance always is.
-                        expected=["l"*count] if count<7 else ["l"*count,"aaaa"] if count<=12 else ["aaaa"]
+                        expected=["l"*count] if count<7 else ["l"*count,"c"] if count<=12 else ["c"]
                         self.assertEqual(readings,expected)
                         if readings[0][0]=="l":
                             if height==5.03:self.assertAlmostEqual(built(members[0],extent={"mode":"depth","depth":2*scale}).Volume()/(2*scale**3*signed_area(points)),1,places=5)
                             self.assertLess(members[0]["fit_report"]["sampled_maximum"],1e-5*scale)
-                        if readings[-1]=="aaaa":
+                        if readings[-1]=="c":
                             # The report measures the sides, not only the corners.
                             self.assertAlmostEqual(members[-1]["fit_report"]["sampled_maximum"]/scale,away,delta=2e-3)
                             self.assertEqual(result["status"],"partial" if away>.05 else "ok")
@@ -185,7 +193,26 @@ class OutlineFitTests(unittest.TestCase):
         vertices,triangles=walls([regular(32,3)])
         context=reference(vertices,triangles,.03,fit_policy={"distance_tolerance":.001})
         result=fit(context,[sections(context,"as drawn",[5.03])],families=["profile"])
-        self.assertEqual((result["status"],kinds(result["payload"][0]["members"][0]["geometry"]["loops"][0])),("ok","aaaa"))
+        self.assertEqual((result["status"],kinds(result["payload"][0]["members"][0]["geometry"]["loops"][0])),("ok","c"))
+
+    def test_a_drilled_plate_is_rebuilt_with_one_wall_to_each_hole_and_passes_the_final_comparison(self):
+        # No quarter of these circles ends at a corner of the mesh.
+        centers=((-6,2),(7,-1));holes=[regular(26,3,center=centers[0]),regular(31,2,center=centers[1])]
+        for pose in ("as drawn","tilted STL"):
+            with self.subTest(pose=pose):
+                context=reference(*drilled_plate([[-15,-8],[15,-8],[15,8],[-15,8]],holes,pose),.05)
+                result=fit(context,[sections(context,pose,[5.03])],families=["profile"]);member=result["payload"][0]["members"][0]
+                self.assertEqual((result["status"],sorted(kinds(loop) for loop in member["geometry"]["loops"])),("ok",["c","c","llll"]))
+                rotation,shift,_,_=POSES[pose]
+                body=built(member,extent={"mode":"bounded","interval":[-5.03,4.97]},loop_roles=["outer" if kinds(loop)=="llll" else "hole" for loop in member["geometry"]["loops"]])
+                self.assertEqual(sum(face.geomType()=="CYLINDER" for face in body.Faces()),2)
+                self.assertAlmostEqual(body.Volume(),4800-130*math.pi,delta=.01)
+                context["policy"]={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"},"completion_obligations":[
+                    {"id":str(x),"kind":"through_bore","origin":(rotation@[x,y,0]+shift).tolist(),"axis":rotation[:,2].tolist(),"radius":radius,"tolerance":1e-4} for (x,y),radius in zip(centers,(3,2))]}
+                context["measure_shape"]=worker._shape_measurements
+                report=compare(context,{"id":"r1","shape":body,"geometry_hash":geometry_digest(body),"representation":{"status":"reconstructed_brep","method":"typed_cad_construction","source_hash":context["source_hash"]}},quality="final")
+                self.assertEqual([check["status"] for check in report["feature_checks"]["completion_obligations"]],["pass","pass"])
+                self.assertEqual(report["acceptance"],"pass",report)
 
     def test_shafts_and_cones_with_a_vertex_on_the_axis_have_straight_profiles(self):
         for name,outline in {"shaft":[[0,0],[5,0],[5,20],[0,20]],"cone":[[0,0],[7,0],[0,15]],"stepped":[[0,0],[7,0],[7,6],[4,6],[4,16],[2,16],[2,30],[0,30]]}.items():

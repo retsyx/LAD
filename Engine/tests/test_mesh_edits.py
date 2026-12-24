@@ -246,6 +246,29 @@ class ProgramEditTests(unittest.TestCase):
             compile_edit(CONTEXT, empty_revision(), edit)
         self.assertEqual(caught.exception.code, 'INSUFFICIENT_EVIDENCE')
 
+    def test_a_circle_is_one_loop_and_one_wall_in_extrusions_and_revolutions(self):
+        def circle(x, y, radius, **changes):
+            return {'closed': True, 'segments': [{'kind': 'circle', 'center': [x, y], 'radius': radius}], **changes}
+        def made(family, loops, **tool):
+            geometry = {'profile': {'loops': loops}, 'origin': [1, 2, 3], 'axis': [0, 0, 1]}
+            return compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create',
+                                                            'tool': {'family': family, 'geometry': geometry, **tool}})
+        depth = {'extent': {'mode': 'depth', 'depth': 3}}
+        plate = build(made('extrusion', square_profile()['loops'] + [circle(4, 5, 2), circle(8, 2, {'parameter': 'hole', 'value': 1})], **depth), step=True)
+        self.assertAlmostEqual(plate.Volume(), 300 - 15 * math.pi, places=7)
+        self.assertEqual(sorted(face.geomType() for face in plate.Faces()), ['CYLINDER'] * 2 + ['PLANE'] * 6)
+        tube = build(made('extrusion', [circle(4, 5, 2), circle(4, 5, 1)], **depth), step=True)
+        self.assertAlmostEqual(tube.Volume(), 9 * math.pi, places=7)
+        ring = build(made('revolution', [circle(7, 1, 2)], angle_degrees=360), step=True)
+        self.assertAlmostEqual(ring.Volume(), 2 * math.pi**2 * 7 * 4, places=6)
+        self.assertEqual([face.geomType() for face in ring.Faces()], ['TORUS'])
+        self.assertAlmostEqual(build(made('revolution', [circle(7, 1, 2), circle(7, 1, 1)], angle_degrees=90)).Volume(),
+                               2 * math.pi**2 * 7 * 3 / 4, places=6)
+        for family, loop in (('revolution', circle(1.5, 0, 2)), ('extrusion', circle(4, 5, 0)), ('extrusion', circle(4, 5, 2, closed=False)),
+                             ('extrusion', {'closed': True, 'segments': circle(4, 5, 2)['segments'] * 2})):
+            with self.assertRaises(EditError):
+                made(family, [loop], angle_degrees=360, **depth)
+
     def test_a_radius_below_zero_by_rounding_is_on_the_axis_and_a_profile_across_it_is_refused(self):
         def turned(loop):
             geometry = {'profile': {'loops': [{'closed': True, **loop}]}, 'origin': [3, 4, 5], 'axis': [0, 0, 1]}

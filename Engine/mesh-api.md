@@ -164,10 +164,12 @@ them when their native validity and comparison methods are supported. A small
 patch can legitimately return several families and weakly determined parameters.
 
 A profile's `sampled_maximum` is its greatest distance from the section's points
-and straight segments. The sides of a triangle, square, pentagon or hexagon are
-lines. More sides may be a coarsely meshed arc: when they leave the arc by more
-than the allowed deviation, the fit is `partial` and has a candidate with straight
-sides (up to 12) and one with arcs, marked `arcs_or_straight_sides`.
+and straight segments. A full circle is one segment,
+`{"kind":"circle","center":[x,y],"radius":r}`, alone in its closed loop. The sides
+of a triangle, square, pentagon or hexagon are lines. More sides may be a coarsely
+meshed arc: when they leave the arc by more than the allowed deviation, the fit is
+`partial` and has a candidate with straight sides (up to 12) and one with arcs,
+marked `arcs_or_straight_sides`.
 
 Constraints JSON is an array. A fixed constraint uses `kind:"fixed"`,
 `parameter`, `value`, and `member` or `evidence_ref` (the target is optional for

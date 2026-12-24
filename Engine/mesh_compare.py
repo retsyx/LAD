@@ -280,7 +280,8 @@ def _cylinder_requirement(shape,requirement):
     if scale==0:raise ValueError("Feature axis must be nonzero")
     axis=axis/scale;axis/=np.linalg.norm(axis);radius=float(requirement["radius"]);tolerance=float(requirement.get("tolerance",1e-6))
     if not math.isfinite(radius) or radius<=0 or not math.isfinite(tolerance) or tolerance<=0:raise ValueError("Feature radius/tolerance must be positive")
-    bore=requirement["kind"] in {"bore","through_bore"};matches=[];incomplete=[]
+    bore=requirement["kind"] in {"bore","through_bore"};patches=[];incomplete=[];turn=max(1e-7,tolerance/max(radius,1))
+    side=np.eye(3)[int(np.argmin(np.abs(axis)))];side-=axis*(side@axis);side/=np.linalg.norm(side);across=np.cross(axis,side)
     desired=requirement.get("axial_range")
     if desired is not None:
         desired=_numbers(desired,2)
@@ -294,21 +295,35 @@ def _cylinder_requirement(shape,requirement):
         sign=float(np.dot(face.normalAt(cq.Vector(*midpoint)).toTuple(),radial))
         if bore and sign>=0:continue
         interval=sorted([float((point+direction*v-origin)@axis) for v in (v0,v1)])
-        regular=len(face.Wires())==1 and abs((u1-u0)-2*math.pi)<=max(1e-7,tolerance/max(radius,1))
+        # A patch between two heights and two angles, with nothing cut out of it.
+        regular=len(face.Wires())==1
         for wire in face.Wires():
             explorer=BRepTools_WireExplorer(wire.wrapped,face.wrapped)
             while explorer.More():
                 curve=BRepAdaptor_Curve2d(explorer.Current(),face.wrapped)
                 if curve.GetType()!=GeomAbs_Line:regular=False
                 else:
-                    d=curve.Line().Direction();regular=regular and min(abs(d.X()),abs(d.Y()))<1e-8
+                    line=curve.Line();u,v=line.Location().Coord();d=line.Direction()
+                    regular=regular and (abs(d.X())<1e-8 and min(abs(u-u0),abs(u-u1))<=turn or abs(d.Y())<1e-8 and min(abs(v-v0),abs(v-v1))<=max(1e-7,tolerance))
                 explorer.Next()
         if not regular:incomplete.append(index+1);continue
-        matches.append({"face_index":index+1,"axial_range":interval,"radius":cylinder.Radius(),"inward":sign<0})
+        first,later=[math.atan2(q@across,q@side) for q in (np.asarray(adaptor.Value(u,v0).Coord())-origin for u in (u0,u0+min(1.,(u1-u0)/2)))]
+        patches.append((interval,(first if (later-first)%(2*math.pi)<math.pi else first-(u1-u0),u1-u0),{"face_index":index+1,"axial_range":interval,"radius":cylinder.Radius(),"inward":sign<0}))
+    def whole(arcs):
+        """Whether arcs (start, length) leave no gap: another one goes on where each ends."""
+        return bool(arcs) and all(any((start+length+turn-other)%(2*math.pi)<=span or span>=2*math.pi-turn for other,span in arcs) for start,length in arcs)
+    # One wall may be several patches side by side, such as the two arcs of a drawn circle.
+    heights=sorted({value for interval,_,_ in patches for value in interval});matches=[];walls=[]
+    for low,high in zip(heights,heights[1:]):
+        if high-low<=min(tolerance,1e-7):continue
+        around=[patch for patch in patches if patch[0][0]<=low and patch[0][1]>=high]
+        if whole([arc for _,arc,_ in around]):
+            walls.append([low,high]);matches+=[match for _,_,match in around if match not in matches]
+    incomplete+=[match["face_index"] for _,_,match in patches if match not in matches]
     if not matches:
         return _result_requirement(requirement,"inconclusive" if incomplete else "fail","Matching exposed cylindrical support has unsupported trims" if incomplete else "No compatible exposed inward bore wall" if bore else "No compatible exposed cylindrical wall",candidate_faces=incomplete)
-    intervals=sorted(m["axial_range"] for m in matches);merged=[]
-    for a,b in intervals:
+    merged=[]
+    for a,b in walls:
         if merged and a<=merged[-1][1]+tolerance:merged[-1][1]=max(merged[-1][1],b)
         else:merged.append([a,b])
     if desired is not None and not any(a<=desired[0]+tolerance and b>=desired[1]-tolerance for a,b in merged):return _result_requirement(requirement,"fail","Exposed cylindrical wall does not cover the required axial extent",observed_intervals=merged)
