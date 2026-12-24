@@ -100,11 +100,11 @@ def _vector(value, name, state, *, count=3, direction=False):
     return result
 
 
-def _frame_check(x, z, state):
+def _frame_check(x, z, state, message='Frame directions must be independent'):
     x, z = [[_resolved(v, state) for v in vector] for vector in (x, z)]
     cross = [x[1]*z[2]-x[2]*z[1], x[2]*z[0]-x[0]*z[2], x[0]*z[1]-x[1]*z[0]]
     if sum(v*v for v in cross) <= 1e-20 * sum(v*v for v in x) * sum(v*v for v in z):
-        _fail('INVALID_EDIT', 'Frame directions must be independent')
+        _fail('INVALID_EDIT', message)
 
 
 def _py(value):
@@ -265,7 +265,11 @@ def _lad_recon_revolve(profile, origin, axis, x_direction, angle):
     if not math.isfinite(angle) or not 0 < angle <= 360:
         raise ValueError('[INVALID_EDIT] Revolution angle must lie in (0,360]')
     direction = _lad_recon_axis(axis)
-    x = cq.Vector(*x_direction)
+    # The profile's second axis is the revolution axis only when its first one is perpendicular to it.
+    x = _lad_recon_axis(x_direction)
+    x = x-direction*x.dot(direction)
+    if x.Length <= 1e-10:
+        raise ValueError('[INVALID_EDIT] Revolution x_direction must not be parallel to its axis')
     plane = cq.Plane(origin=tuple(origin), xDir=x.toTuple(), normal=x.cross(direction).toTuple())
     wires = [_lad_recon_wire(loop, plane) for loop in profile['loops']]
     start = cq.Vector(*origin)
@@ -661,7 +665,11 @@ def _operand(tool, state, resolve_fit, target, operation):
         angle = _number(angle, 'revolution angle', state, positive=True)
         if _resolved(angle, state) > 360:
             _fail('INVALID_EDIT', 'Revolution angle must be at most 360 degrees')
-        expression = f'_lad_recon_revolve({_py(profile)}, {_py(vec("origin"))}, {_py(vec("axis", direction=True))}, {_py(vec("x_direction", [1, 0, 0], True))}, {_py(angle)})'
+        axis = vec('axis', direction=True)
+        near_x = abs(_resolved(axis[0], state)) > .9*math.hypot(*(_resolved(v, state) for v in axis))
+        x_direction = vec('x_direction', [0, 1, 0] if near_x else [1, 0, 0], True)
+        _frame_check(x_direction, axis, state, 'Revolution x_direction must not be parallel to its axis')
+        expression = f'_lad_recon_revolve({_py(profile)}, {_py(vec("origin"))}, {_py(axis)}, {_py(x_direction)}, {_py(angle)})'
     else:
         _fail('UNSUPPORTED_OPERATION', 'This fitted family has no implemented solid realization', family=family)
     def bindings_only(value):

@@ -269,6 +269,59 @@ class ProgramEditTests(unittest.TestCase):
             with self.assertRaises(EditError):
                 made(family, [loop], angle_degrees=360, **depth)
 
+    def test_a_revolution_starts_at_the_part_of_its_direction_perpendicular_to_the_axis(self):
+        def turned(axis, x_direction, angle, size=1):
+            loop = {'closed': True, 'points': [[2*size, 0], [5*size, 0], [5*size, 8*size], [2*size, 8*size]]}
+            geometry = {'profile': {'loops': [loop]}, 'origin': [1, 2, 3], 'axis': axis}
+            if x_direction is not None:
+                geometry['x_direction'] = x_direction
+            return compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create', 'tool': {
+                'family': 'revolution', 'geometry': geometry, 'angle_degrees': angle}})
+        leaning = [math.sin(math.radians(5)), 0, math.cos(math.radians(5))]
+        cases = [([0, 0, 1], None, [1, 0, 0]), (leaning, None, [1, 0, 0]), ([-3, 0, 1], None, [0, 1, 0]), ([2, 0, 0], None, [0, 1, 0]),
+                 ([0, 0, 1], [1, 0, .1], [1, 0, .1]), ([3, -4, 12], [5, 1, 1], [5, 1, 1]), ([3, -4, 12], [2, -4, 12], [2, -4, 12])]
+        for axis, given, start in cases:
+            length = math.hypot(*axis)
+            along = [v / length for v in axis]
+            lean = sum(a * b for a, b in zip(start, along))
+            first = [a - lean * b for a, b in zip(start, along)]
+            first = [v / math.hypot(*first) for v in first]
+            second = [along[1]*first[2]-along[2]*first[1], along[2]*first[0]-along[0]*first[2], along[0]*first[1]-along[1]*first[0]]
+            for angle, size in ((360, 1), (180, 1), (90, .01), (90, 100)):
+                with self.subTest(axis=axis, x_direction=given, angle=angle, size=size):
+                    shape, sweep = build(turned(axis, given, angle, size)), math.radians(angle)
+                    self.assertAlmostEqual(shape.Volume() / size**3 / (sweep / 2 * (25 - 4) * 8), 1, places=9)
+                    # The centre of an annular sector: 2(R^3-r^3)/3(R^2-r^2) sin(sweep)/sweep, and the same with 1-cos.
+                    reach = 2 * (125 - 8) / (3 * (25 - 4)) / sweep
+                    expected = [o + size * (4 * w + reach * math.sin(sweep) * u + reach * (1 - math.cos(sweep)) * v)
+                                for o, u, v, w in zip((1, 2, 3), first, second, along)]
+                    for got, value in zip(cq.Shape.centerOfMass(shape).toTuple(), expected):
+                        self.assertAlmostEqual((got - value) / size, 0, places=7)
+        with self.assertRaisesRegex(EditError, 'x_direction must not be parallel to its axis'):
+            turned([3, -4, 12], [-6, 8, -24], 360)
+        plan = turned([{'parameter': 'lean', 'value': 1}, 0, 1], [0, 0, 1], 360)
+        self.assertAlmostEqual(build(plan).Volume(), 168 * math.pi, places=7)
+        moved = {**plan, 'script': plan['script'].replace("{'lean': 1.0}", "{'lean': 0.0}").replace("{'lean': 1}", "{'lean': 0}")}
+        self.assertNotEqual(moved['script'], plan['script'])
+        with self.assertRaisesRegex(Exception, 'x_direction must not be parallel to its axis'):
+            build(moved)
+
+    def test_boxes_and_extrusions_use_the_part_of_their_direction_perpendicular_to_the_normal(self):
+        normal, given = [2, -3, 6], [1, 0, 0]
+        along = [v / 7 for v in normal]
+        first = [a - along[0] * b for a, b in zip(given, along)]
+        first = [v / math.hypot(*first) for v in first]
+        second = [along[1]*first[2]-along[2]*first[1], along[2]*first[0]-along[0]*first[2], along[0]*first[1]-along[1]*first[0]]
+        box = {'family': 'box', 'geometry': {'origin': [1, 2, 3], 'x_direction': given, 'z_direction': normal, 'size': [10, 10, 4]}}
+        block = {'family': 'extrusion', 'geometry': {**square_profile(), 'origin': [1, 2, 3], 'normal': normal, 'x_direction': given},
+                 'extent': {'mode': 'depth', 'depth': 4}}
+        for tool in (box, block):
+            with self.subTest(family=tool['family']):
+                shape = build(compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create', 'tool': tool}))
+                self.assertAlmostEqual(shape.Volume(), 400, places=7)
+                for got, o, u, v, w in zip(shape.Center().toTuple(), (1, 2, 3), first, second, along):
+                    self.assertAlmostEqual(got, o + 5*u + 5*v + 2*w, places=7)
+
     def test_a_radius_below_zero_by_rounding_is_on_the_axis_and_a_profile_across_it_is_refused(self):
         def turned(loop):
             geometry = {'profile': {'loops': [{'closed': True, **loop}]}, 'origin': [3, 4, 5], 'axis': [0, 0, 1]}
