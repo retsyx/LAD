@@ -59,20 +59,35 @@ final class CodexModelCatalog: ObservableObject {
         loadedExecutable == executable.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var job: AgentCatalogLookup?
-    private var generation = UUID()
+    /// The running lookup, which serves every window. Only a newer one ends it,
+    /// never a window that stops waiting for it.
+    private var lookup: (job: any AgentCatalogLookup, task: Task<Void, Never>)?
     private var loadedExecutable: String?
     private var loadedAt: Date?
 
+    /// Returns when the lookup that lists the models of `executable` ends, or
+    /// as soon as the caller is cancelled. `force` replaces a running lookup.
     func refresh(executable: String, force: Bool = false) async {
+        guard !Task.isCancelled else { return }
         let requested = executable.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !force, requested == loadedExecutable {
-            if isLoading { return }
+        if force || requested != loadedExecutable {
+            startLookup(requested)
+        } else if lookup == nil {
             if error == nil, !models.isEmpty, let loadedAt, Date().timeIntervalSince(loadedAt) < 300 { return }
+            startLookup(requested)
         }
-        job?.cancel()
-        let token = UUID()
-        generation = token
+        guard let task = lookup?.task else { return }
+        let ended = ResultHandoff<Void>()
+        try? await withTaskCancellationHandler {
+            Task { await task.value; ended.resume(with: .success(())) }
+            try await ended.value()
+        } onCancel: {
+            ended.resume(with: .failure(CancellationError()))
+        }
+    }
+
+    private func startLookup(_ requested: String) {
+        lookup?.job.cancel()
         isLoading = true
         error = nil
         if loadedExecutable != requested {
@@ -80,27 +95,25 @@ final class CodexModelCatalog: ObservableObject {
             loadedAt = nil
         }
         loadedExecutable = requested
-        let current: AgentCatalogLookup = vendor == .codex ? CodexCatalogJob(executable: requested)
+        let job: any AgentCatalogLookup = vendor == .codex ? CodexCatalogJob(executable: requested)
             : ClaudeCatalogJob(executable: requested)
-        job = current
-        defer {
-            if generation == token { isLoading = false; job = nil }
+        let task = Task {
+            let result: Result<AgentCatalogSnapshot, Error>
+            do { result = .success(try await job.run()) } catch { result = .failure(error) }
+            guard lookup?.job === job else { return }
+            switch result {
+            case .success(let snapshot):
+                models = snapshot.models
+                configuredModelID = snapshot.configuredModelID
+                configuredReasoningEffort = snapshot.configuredReasoningEffort
+                loadedAt = Date()
+            case .failure(let failure):
+                error = failure.localizedDescription
+            }
+            lookup = nil
+            isLoading = false
         }
-        do {
-            let snapshot = try await withTaskCancellationHandler {
-                try await current.run()
-            } onCancel: { current.cancel() }
-            guard generation == token, !Task.isCancelled else { return }
-            models = snapshot.models
-            configuredModelID = snapshot.configuredModelID
-            configuredReasoningEffort = snapshot.configuredReasoningEffort
-            loadedAt = Date()
-        } catch is CancellationError {
-            if generation == token { error = nil }
-        } catch {
-            guard generation == token else { return }
-            self.error = Task.isCancelled ? nil : error.localizedDescription
-        }
+        lookup = (job, task)
     }
 
     /// Decode the model/list result, independently of transport, for protocol

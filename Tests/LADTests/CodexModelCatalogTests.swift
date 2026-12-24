@@ -91,19 +91,21 @@ final class CodexModelCatalogTests: XCTestCase {
         XCTAssertFalse(catalog.isLoading)
     }
 
+    /// The hanging program's own child keeps its output open.
     @MainActor
-    func testCancellationStopsLookupWithoutWaitingForDescendantEOF() async throws {
+    func testChoosingAnotherProgramStopsLookupWithoutWaitingForDescendantEOF() async throws {
         let fake = try FakeCatalog(responses: [], configuration: nil, hang: true)
         defer { fake.remove() }
         let catalog = CodexModelCatalog()
         let task = Task { await catalog.refresh(executable: fake.executable.path) }
-        try await Task.sleep(nanoseconds: 100_000_000)
+        let deadline = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: fake.requests.path), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let start = Date()
-        task.cancel()
+        await catalog.refresh(executable: "/nonexistent/other-codex")
         await task.value
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
         XCTAssertFalse(catalog.isLoading)
-        XCTAssertNil(catalog.error)
+        XCTAssertEqual(catalog.error, "Install the ChatGPT desktop app or Codex CLI to load models.")
     }
 
     @MainActor
