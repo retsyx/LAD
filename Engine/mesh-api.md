@@ -88,11 +88,12 @@ corners, which lie on the true surface and possibly on others too.
 `triangle_centroid_maximum`, given for planes, spheres, cylinders, tori and
 concentric shells, is the deviation inside the triangles: expect the chord error
 of the tessellation, and distrust a record where it is much larger.
-Corners alone never establish a cylinder or torus. The sides of a square or
-hexagon, chamfered or not, and flats cut into a cylinder are planes. The rims of
-a bore, cone or straight round edge, or a few uneven bands around an axis, are
-not a torus. A regular polygon of seven or more sides cannot be told from a
-coarse cylinder.
+Corners alone never establish a cylinder, sphere or torus. The sides of a square
+or hexagon, chamfered or not, and flats cut into a cylinder are planes. The rims
+of a bore, cone or straight round edge, or a few uneven bands around an axis, are
+not a torus, and two rims are not a sphere. A regular polygon of seven or more
+sides cannot be told from a coarse cylinder. Chamfers, countersinks and other
+cones stay unknown here; select one and fit a `cone`.
 Each cylinder record is one connected wall, measured on its own triangles:
 opposed blind holes, coaxial bosses and facing half shells are separate records.
 Its `observed_extent` gives the `axial_interval` from the origin along the axis

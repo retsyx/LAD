@@ -38,6 +38,27 @@ def stl_mesh(shape,deflection=.1,angle=.3,turned=False):
     return {"vertices":corners.astype(float).tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
 
 
+def moved(points,size=1.):
+    """Points turned and shifted off every axis, in single precision."""
+    axis=np.array([1,2,3])/math.sqrt(14);cross=np.cross(np.eye(3),axis)
+    points=np.asarray(points)@(np.eye(3)+math.sin(.7)*cross+(1-math.cos(.7))*cross@cross)+np.array([13.7,-41.3,8.9])*size
+    return points.astype(np.float32).astype(float)
+
+
+def turned_mesh(profile,count,size=1.):
+    """The surface that a profile of (radius, height) describes around an axis, off every axis."""
+    angles=2*math.pi*np.arange(count)/count
+    rings=np.array([[[r*size*math.cos(a),r*size*math.sin(a),z*size] for a in angles] for r,z in profile])
+    here,there=np.arange(count),(np.arange(count)+1)%count
+    triangles=[]
+    for level,((first,_),(second,_)) in enumerate(zip(profile,profile[1:])):
+        a,b=level*count,(level+1)*count
+        if first>1e-9:triangles.append(np.column_stack((a+here,a+there,b+here)))
+        if second>1e-9:triangles.append(np.column_stack((a+there,b+there,b+here)))
+    corners=moved(rings.reshape(-1,3),size)[np.concatenate(triangles)].reshape(-1,3)
+    return {"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
+
+
 def screw_mesh(pitch=4.,rotation=None,translation=None):
     vertices=[];faces=[];count=128;period=abs(pitch)
     p0,p1,p2,p3=(period*.125,period*.375,period*.625,period*.875)
@@ -184,6 +205,34 @@ class RecognitionTests(unittest.TestCase):
                 corners=np.concatenate(patches).reshape(-1,3)
                 found=self.surfaces({"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()},["cylinder"])
                 self.assertEqual([round(record["observed_extent"]["axial_interval"][1],3) for _,record in found],lengths)
+
+    def test_chamfers_and_cones_are_not_spheres(self):
+        # Their two rings of corners always lie on a sphere.
+        shapes={"chamfered pin":[(0,0),(4,0),(5,1),(5,29),(4,30),(0,30)],"cone":[(8,0),(3,10)],"tip":[(8,0),(0,6)],
+                "two-ring band of a ball":[(20*math.cos(a),20*math.sin(a)) for a in (.1,.4)],
+                "countersunk washer":[(20,0),(20,8),(5,8),(2.5,5.5),(2.5,0),(20,0)],
+                # All of this pin's corners lie on one sphere.
+                "chamfered pin as long as it is wide":[(0,0),(3,0),(5,2),(5,8),(3,10),(0,10)]}
+        for name,profile in shapes.items():
+            for count in (32,128):
+                for size in (.02,40):
+                    with self.subTest(shape=name,count=count,size=size):
+                        found={key[0] for key,_ in self.surfaces(turned_mesh(profile,count,size))}
+                        self.assertFalse(found&{"sphere","torus","concentric_spherical_shell"},found)
+
+    def test_balls_domes_and_bands_are_spheres(self):
+        def arc(radius,low,high,rings):return [(radius*math.cos(a),radius*math.sin(a)) for a in np.linspace(low,high,rings)]
+        half=math.pi/2
+        shapes={"ball":(arc(10,-half,half,13),24,10,528),"coarse ball":(arc(10,-half,half,7),8,10,80),
+                "cap":([(0,0)]+arc(30,half-.5,half,6),32,30,288),"tip and two rings":(arc(30,half-.5,half,3),32,30,96),
+                "three-ring band":(arc(20,-.3,.4,3),48,20,192),"ball-ended pin":([(0,-20),(6,-20)]+arc(6,0,half,9),32,6,480),
+                "dome on a step":([(0,-9),(12,-9),(12,0)]+arc(9,0,half,7),32,9,352)}
+        for name,(profile,count,radius,triangles) in shapes.items():
+            for size in (.02,1,40):
+                with self.subTest(shape=name,size=size):
+                    found=[record for key,record in self.surfaces(turned_mesh(profile,count,size)) if key[0]=="sphere"]
+                    self.assertEqual([len(record["triangle_ids"]) for record in found],[triangles])
+                    self.assertAlmostEqual(found[0]["geometry"]["radius"]/size/radius,1,places=4)
 
     def test_flats_cut_into_a_cylinder_are_not_part_of_it(self):
         shaft=cq.Workplane().circle(8).extrude(20)

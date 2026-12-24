@@ -172,7 +172,34 @@ def _axes(points, normals, areas):
     return result[:15]
 
 
-def _sphere_evidence(points, triangles, normals, scale):
+def _determines_sphere(tri, areas, radius, tolerance):
+    """Whether facets with their corners on a sphere single out that sphere.
+
+    Two rings of vertices, such as the ends of a chamfer or a bore, lie on a
+    sphere, but on a cone or cylinder too. So does a ring around a single tip.
+    The four rings of a chamfered pin as long as it is wide lie on a sphere
+    alone, but facets that are long one way only do not tessellate one.
+    """
+    longest = np.linalg.norm(tri-np.roll(tri,-1,axis=1),axis=2).max(axis=1)
+    slender = (longest > .5*radius) & (longest**2 > 6*areas)
+    if 2*areas[slender].sum() > areas.sum():
+        return False
+    vertices = np.unique(tri.reshape(-1,3),axis=0)
+    relative = vertices-vertices.mean(axis=0)
+    if len(relative) < 9:
+        return False
+    _,sizes,axes = np.linalg.svd(relative,full_matrices=False)
+    sizes = sizes/math.sqrt(len(relative))
+    if sizes[2] <= tolerance:
+        return False
+    x,y,z = (relative@axes.T/sizes).T
+    terms = np.column_stack((x*x,y*y,z*z,x*y,y*z,z*x,x,y,z,np.ones(len(x))))
+    # The smallest of the ten singular values belongs to the sphere itself.
+    second = np.linalg.svd(terms,compute_uv=False)[8]/math.sqrt(len(relative))
+    return second*sizes[2] > 10*tolerance
+
+
+def _sphere_evidence(points, triangles, normals, areas, scale, adjacency):
     """Deterministic, bounded multi-sphere RANSAC on original vertex evidence."""
     unique = np.unique(points[triangles].reshape(-1,3),axis=0)
     if len(unique) < 12:
@@ -218,12 +245,7 @@ def _sphere_evidence(points, triangles, normals, scale):
         support = np.flatnonzero((np.max(vertex_error,axis=1) <= tolerance) & (np.abs(normal_dot) >= math.cos(math.radians(12))))
         if len(support) < 12:
             continue
-        covariance = normals[support].T@normals[support]
-        spectrum = np.linalg.eigvalsh(covariance)
-        if spectrum[0] <= spectrum[-1]*1e-7:
-            # Two cylindrical rings are cospherical. A rank-two normal field
-            # cannot identify that sphere; retain the evidence for cylinders
-            # instead of inventing spherical curvature between the rings.
+        if not any(_determines_sphere(all_tri[group],areas[group]/scale**2,radius,tolerance) for group in connected_components(support,adjacency)):
             continue
         result.append({"model":{"kind":"sphere","center":(origin+center*scale).tolist(),"radius":radius*scale},"triangle_ids":support.tolist()})
     return result
@@ -391,7 +413,7 @@ def _coherent_regions(points, triangles, normals, areas, adjacency, axes, scale)
                 stack.append(neighbor)
                 group.append(neighbor)
         plane_groups.append(sorted(group))
-    evidence = _sphere_evidence(points,triangles,normals,scale) if len(triangles)>=24 else []
+    evidence = _sphere_evidence(points,triangles,normals,areas,scale,adjacency) if len(triangles)>=24 else []
     excluded = np.zeros(len(triangles),dtype=bool)
     for item in evidence:
         excluded[item["triangle_ids"]] = True
