@@ -177,6 +177,10 @@ tolerance; otherwise `NOT_ONE_EXTRUSION` says by how much they leave it. With
 `allow_partial` it is returned all the same and the triangles that differ are in
 `unresolved_evidence`.
 
+A `revolution` is fitted to all of the selected surface, without sections. Triangles
+that do not turn about its axis, such as those of a flat, a keyway or an off-center
+hole, are reported in the same way as `NOT_ONE_REVOLUTION`.
+
 A revolution turns its profile, in radius and height coordinates, counterclockwise
 about `axis` by `angle_degrees`. It starts in the half plane of `x_direction`, of
 which only the part perpendicular to the axis counts. The default is `[1,0,0]`, or

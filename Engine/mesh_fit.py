@@ -593,80 +593,247 @@ def _polycurve_distance(points,segments):
     return result
 
 
-def _revolution(context,evidence,data,tolerance,allowance):
-    from mesh_inspect import _source_sections,_clip
-    analysis=_analysis(context);selection=_selection(evidence,context,None);points=data["points"]
-    center=np.average(points,axis=0,weights=data["weights"]);q=points-center
-    _,axes=np.linalg.eigh((q*data["weights"][:,None]).T@q)
-    _,normal_axes=np.linalg.eigh((data["normals"]*data["weights"][:,None]).T@data["normals"])
-    candidates=[normal_axes[:,0],*axes.T];best=None
-    for candidate_axis in candidates[:4]:
-        axis=_canonical(candidate_axis);x,y,_=_frame(axis);profiles=[];failed=False
-        for azimuth in (.117,.117+math.pi/3,.117+2*math.pi/3):
-            radial=x*math.cos(azimuth)+y*math.sin(azimuth);normal=np.cross(radial,axis)
-            section=_source_sections(analysis,selection,{"origin":center.tolist(),"normal":normal.tolist()})
-            if section["branches"] or section["coplanar_regions"]:failed=True;break
-            loops=[]
-            for curve in section["curves"]:
-                world=np.asarray(curve["points"]);uv=np.column_stack(((world-center)@radial,(world-center)@axis))
-                if curve["closed"]:
-                    polygon=uv[:-1].tolist() if np.linalg.norm(uv[0]-uv[-1])<1e-9 else uv.tolist()
-                    positive=_clip(polygon,lambda p:p[0])
-                    if positive:
-                        # Rounding leaves the ends of a part that reaches the axis just beside it.
-                        positive=np.asarray(positive);positive[positive[:,0]<tolerance*.01,0]=0
-                        loops.append((positive,True,bool(np.any(uv[:,0]<0))))
-                elif np.all(uv[:,0]>=-tolerance):loops.append((uv,False,False))
-            if not loops:failed=True;break
-            profiles.append((radial,loops))
-        if failed or len(profiles)!=3 or len({len(item[1]) for item in profiles})!=1:continue
-        readings=_fit_outlines([(coords,closed) for coords,closed,_ in profiles[0][1]],tolerance,allowance)
-        if not readings:continue
-        fitted,error=readings[0]
-        loops=[{"closed":closed,"segments":segments,"observed":True,"role":"unclassified","inferred_axis_closure":inferred}
-               for (_,closed,inferred),segments in zip(profiles[0][1],fitted)]
-        segments=[segment for loop in loops for segment in loop["segments"]]
-        radial_vector=q-(q@axis)[:,None]*axis;rho=np.linalg.norm(radial_vector,axis=1);axial=q@axis
-        observed=[np.column_stack((rho,axial))]+[coords for _,loops_ in profiles for coords,_closed,_inferred in loops_]
-        away=max(float(_polycurve_distance(coords,segments).max()) for coords in observed)
-        if away>tolerance:continue
-        error=max(error,away)
-        # Actual triangle angular coverage, rather than vertex span, determines
-        # observed azimuth intervals. The gap remains explicit in the geometry.
-        intervals=[]
-        for tid in selection:
-            face=analysis["faces"][tid]-center;radial=np.linalg.norm(face-(face@axis)[:,None]*axis,axis=1)
-            angles=np.mod(np.arctan2(face@y,face@x),2*math.pi)[radial>analysis["scale"]*1e-10]
-            if len(angles)<2:continue
-            angles=np.sort(angles);gaps=np.diff(np.r_[angles,angles[0]+2*math.pi]);cut=int(np.argmax(gaps));start=float(angles[(cut+1)%len(angles)]);span=2*math.pi-float(gaps[cut])
-            if start+span<=2*math.pi:intervals.append([start,start+span])
-            else:intervals.extend([[start,2*math.pi],[0,start+span-2*math.pi]])
-        merged=[]
-        for start,end in sorted(intervals):
-            if merged and start<=merged[-1][1]+1e-12:merged[-1][1]=max(merged[-1][1],end)
-            else:merged.append([start,end])
-        radial=profiles[0][0];normal=np.cross(radial,axis)
-        geometry={"kind":"revolution","origin":center.tolist(),"axis":axis.tolist(),"x_direction":radial.tolist(),
-                  "profile":{"kind":"profile","origin":center.tolist(),"normal":normal.tolist(),"x_direction":radial.tolist(),"loops":loops},
-                  "observed_angle_intervals":merged}
-        if best is None or error<best[1]:best=geometry,error,[]
-    return [best] if best else []
+def _leaving(segments,outlines,tolerance):
+    """Points of the (points, closed) outlines that segments were fitted to, how far a surface may stay away from each, and a function.
+
+    For other points, that function gives the distance from the segments and whether it is more than the tolerance,
+    and on an arc also more than the depth of the outlines' own chords.
+    """
+    loops=[_outline_corners(loop,closed,tolerance*.01) for loop,closed in outlines]
+    points=np.vstack([np.vstack((loop,(loop[1:]+loop[:-1])/2)) for loop in loops]);distances=np.array([_polycurve_distance(points,[segment]) for segment in segments]);nearest=distances.argmin(axis=0)
+    limits=[max(tolerance,float(distance[nearest==i].max(initial=0))+tolerance*.01) for i,distance in enumerate(distances)]
+    def away(points):
+        # Meshes repeat the same few places of a profile many times.
+        places,index=np.unique(np.round(points/(tolerance*1e-3)).astype(np.int64),axis=0,return_index=True,return_inverse=True)[1:];points=points[places]
+        distance=np.full(len(points),np.inf);outside=np.ones(len(points),bool)
+        for segment,limit in zip(segments,limits):
+            d=_polycurve_distance(points,[segment]);distance=np.minimum(distance,d);outside&=d>limit
+        index=index.reshape(-1);return distance[index],outside[index]
+    return points,np.where(distances<=np.asarray(limits)[:,None],np.asarray(limits)[:,None],tolerance).max(axis=0),away
 
 
-def _generated_candidates(family,evidence,tolerance,context,data,partial):
+def _turned(points,axis):
+    """Radius and height of points about an axis through the origin, and the directions that they lie in."""
+    height=points@axis;outward=points-height[...,None]*axis;radius=np.linalg.norm(outward,axis=-1)
+    return np.stack((radius,height),axis=-1),outward/np.maximum(radius,1e-300)[...,None]
+
+
+def _turning_axes(middles,normals,areas,size):
+    """Up to three axes that surface normals point at, best first, as (center, direction). Middles are relative to the surface's own."""
+    moments=np.cross(middles,normals);weighted=normals*areas[:,None]
+    # A normal at p meets the axis (c, a) when a.(p x n) + n.(c x a) is zero. First take c x a as unknown.
+    mixed=moments.T@weighted;square=moments.T@(moments*areas[:,None])-mixed@np.linalg.pinv(normals.T@weighted,rcond=1e-9,hermitian=True)@mixed.T
+    starts=np.vstack([np.linalg.eigh(matrix)[1].T for matrix in (square,normals.T@weighted,middles.T@(middles*areas[:,None]))]+[np.eye(3)]);found=[]
+    for axis in starts:
+        center=np.zeros(3);scale=.01
+        for _ in range(8):
+            x,y,axis=_frame(axis);arms=np.cross(middles-center,normals)/size;residual=arms@axis;weights=areas/(1+(residual/scale)**2);turned=np.cross(axis,normals)
+            columns=np.column_stack((turned@x,turned@y,arms@x,arms@y));step=np.linalg.pinv(columns.T@(columns*weights[:,None]),rcond=3e-4,hermitian=True)@-(columns.T@(weights*residual))
+            center=center+size*(step[0]*x+step[1]*y);axis=_unit(axis+step[2]*x+step[3]*y)
+            if np.linalg.norm(step)<1e-7:break
+        residual=np.cross(middles-center,normals)@axis/size;score=float(areas@(residual**2/(residual**2+scale**2)))
+        same=next((item for item in found if np.linalg.norm(np.cross(axis,item[2]))<1e-3 and np.linalg.norm(np.cross(center-item[1],axis))<1e-3*size),None)
+        if same:same[3]+=1
+        else:found.append([score,center,axis,1])
+    # Any line through its center is an axis of a sphere. Several starts agree on the one that a mesh of it has.
+    found.sort(key=lambda item:item[0]/item[3]);limit=10*found[0][0]/found[0][3]
+    return [(center,axis) for score,center,axis,count in found[:3] if score/count<=limit]
+
+
+def _meridian(analysis,selection,ids,faces,center,axis,radial,eps):
+    """The outlines of a turned surface in the half plane that starts at the axis, as (radius and height, closed, closed along the axis).
+
+    A chord between two corners of the mesh stands for the arc between them, so
+    a point on it has the radius that the arc has there. Parts of the outline that
+    end on the axis are joined along it wherever that runs through the solid.
+    """
+    from mesh_inspect import _source_sections
+    # Just beside the axis, the plane meets no corner of the mesh that lies on it.
+    normal=np.cross(radial,axis);height=(faces-center)@normal;near=ids[(height.min(axis=1)<=eps)&(height.max(axis=1)>=-eps)]
+    section=_source_sections(analysis,{tid:selection[tid] for tid in np.unique(near).tolist()},{"origin":(center+normal*eps*.05).tolist(),"normal":normal.tolist()})
+    if section["branches"] or section["coplanar_regions"]:return []
+    outlines=[];runs=[]
+    for curve in section["curves"]:
+        points=np.asarray(curve["points"])-center;used=curve["source_segments"];count=len(points)-1
+        if len(used)!=count:return []
+        corners=analysis["faces"][[segment["triangle_id"] for segment in used]]-center;ends=np.asarray([segment["barycentric_endpoints"] for segment in used])
+        places=ends@corners;drawn=ends@_turned(corners,axis)[0];pick=np.arange(count);first=np.linalg.norm(places-points[:-1,None],axis=2).argmin(axis=1)
+        flat=np.vstack((drawn[pick,first],drawn[-1:,1-first[-1]]));side=points@radial;level=points@axis
+        if curve["closed"]:
+            start=int(side[:-1].argmin())
+            if side[start]>eps:outlines.append((flat[:-1],True,False));continue
+            flat,side,level=(np.concatenate((value[start:-1],value[:start+1])) for value in (flat,side,level))
+        # Points beside the axis are on it, the nearest of them in a row. None stands for the far side.
+        items=[];nearest=math.inf
+        for i in range(len(side)):
+            if i and side[i]*side[i-1]<0 and min(abs(side[i]),abs(side[i-1]))>eps:
+                t=side[i-1]/(side[i-1]-side[i]);items.append((0.,float(level[i-1]+t*(level[i]-level[i-1]))))
+            if abs(side[i])>eps:items.append(tuple(flat[i].tolist()) if side[i]>0 else None);nearest=math.inf
+            elif abs(side[i])<nearest:items[len(items)-(nearest<math.inf):]=[(0.,float(level[i]))];nearest=abs(side[i])
+        run=[]
+        for item in items+[None]:
+            if item and item[0]>0:run.append(item);continue
+            if run and run[-1][0]>0:
+                run+=[item]*(item is not None);(runs if curve["closed"] else outlines).append(run if curve["closed"] else (np.asarray(run),False,False))
+            run=[item] if item else []
+    # Along the axis, the surface enters and leaves the solid in turn.
+    ends=sorted((run[end][1],index,end) for index,run in enumerate(runs) for end in (0,-1));partner={}
+    for a,b in zip(ends[::2],ends[1::2]):partner[a[1:]]=b[1:];partner[b[1:]]=a[1:]
+    remaining=set(range(len(runs)))
+    while remaining:
+        index,end=min(remaining),0;loop=[]
+        while index in remaining:
+            remaining.remove(index);loop+=runs[index] if end==0 else runs[index][::-1];index,end=partner[(index,-1 if end==0 else 0)]
+        outlines.append((np.asarray(loop),True,True))
+    return [outline for outline in outlines if len(outline[0])>1]
+
+
+def _settled_axis(meridian,faces,normals,areas,center,axis,tolerance):
+    """Move an axis until the corners of triangles, given in random order, keep to one meridian outline all around it."""
+    for _ in range(5):
+        x,y,axis=_frame(axis);radial=x*math.cos(.4)+y*math.sin(.4);loops=meridian(center,axis,radial)
+        if not loops:break
+        start=np.vstack([loop[:len(loop) if closed else -1] for loop,closed,_ in loops]);end=np.vstack([np.roll(loop,-1,axis=0)[:len(loop) if closed else -1] for loop,closed,_ in loops])
+        edge=end-start;length=np.linalg.norm(edge,axis=1);keep=(length>tolerance*1e-6)&(np.maximum(start[:,0],end[:,0])>0);start,edge,length=start[keep],edge[keep],length[keep]
+        across=np.column_stack((-edge[:,1],edge[:,0]))/length[:,None];count=max(200,2**20//len(start));some=faces[:count]-center
+        flat,outward=_turned(some,axis);middle=_turned(some.mean(axis=1),axis)[1];facing=np.column_stack((np.sum(normals[:count]*middle,axis=1),normals[:count]@axis))
+        flat=flat.reshape(-1,2);outward=outward.reshape(-1,3);weights=np.repeat(areas[:count],3);away=flat[:,None]-start;along=np.clip(np.sum(away*edge,axis=2)/length**2,0,1)
+        distance=np.linalg.norm(away-along[:,:,None]*edge,axis=2);distance[np.repeat(np.abs(facing@across.T)<.9,3,axis=0)]=np.inf;nearest=distance.argmin(axis=1)
+        good=np.isfinite(distance[np.arange(len(flat)),nearest]);nearest=nearest[good];flat=flat[good];outward=outward[good];weights=weights[good]
+        if len(flat)<8:break
+        n=across[nearest];residual=np.sum(n*(flat-start[nearest]),axis=1);lean=(n[:,1]*flat[:,0]-n[:,0]*flat[:,1])[:,None]
+        # The outline has the axis's own error at its azimuth: a shift and a lean of the profile.
+        columns=np.column_stack((-n[:,:1]*outward@np.column_stack((x,y)),lean*outward@np.column_stack((x,y)),n,n[:,0]*flat[:,1],n[:,1]*flat[:,0]))
+        scale=max(3*float(np.median(np.abs(residual))),tolerance*.1);root=np.sqrt(weights/(1+(residual/scale)**2))[:,None];sizes=np.maximum(np.linalg.norm(columns*root,axis=0),1e-300)
+        step=(np.linalg.lstsq(columns*root/sizes,-residual*root[:,0],rcond=1e-6)[0]/sizes)[:4];center=center+step[0]*x+step[1]*y;axis=_unit(axis+step[2]*x+step[3]*y)
+        if np.linalg.norm(step[:2])+np.linalg.norm(step[2:])*np.abs(flat).max()<tolerance*1e-4:break
+    return center,axis
+
+
+def _trued(loops,slack):
+    """Fitted loops of (radius, height) whose lines are exactly level or parallel to the axis, and arcs centered on it, where they are within slack of that.
+
+    The kernel turns anything else into a cone or a torus that is almost a plane, a cylinder or a ball, and often into an invalid solid.
+    """
+    result=[]
+    for loop in copy.deepcopy(loops):
+        result.append(loop)
+        if loop[0]["kind"]=="circle":continue
+        joints=[segment["start"] for segment in loop]+[loop[-1]["end"]]*(loop[-1]["end"]!=loop[0]["start"]);ends=[(i,(i+1)%len(joints)) for i in range(len(loop))]
+        for k in (0,1):
+            groups=[{i} for i in range(len(joints))]
+            for segment,(i,j) in zip(loop,ends):
+                a,b=joints[i],joints[j]
+                if segment["kind"]=="line" and abs(a[k]-b[k])<=slack and abs(a[k]-b[k])<abs(a[1-k]-b[1-k]):
+                    for member in (both:=groups[i]|groups[j]):groups[member]=both
+            values=[[joints[i][k] for i in group] for group in groups]
+            for joint,value in zip(joints,values):joint[k]=0. if k==0 and 0 in value else sum(value)/len(value)
+        for segment,(i,j) in zip(loop,ends):
+            a,b=(np.asarray(joints[k]) for k in (i,j));segment["start"],segment["end"]=a.tolist(),b.tolist()
+            circle=_round(np.array([a,segment["mid"],b])) if segment["kind"]=="arc" else None
+            if circle is None or abs(circle[0][0])>slack or a[1]==b[1]:continue
+            center=np.array([0.,float(b@b-a@a)/(2*(b[1]-a[1]))]);toward=np.asarray(segment["mid"])-center;mid=center+toward*np.linalg.norm(a-center)/np.linalg.norm(toward)
+            if np.linalg.norm(mid-segment["mid"])<=slack:segment["mid"]=mid.tolist()
+    return result
+
+
+def _angles_covered(faces,axis,x,y,eps):
+    """The angles about the axis that triangles span, merged and in order."""
+    flat,_=_turned(faces,axis);angle=np.mod(np.arctan2(faces@y,faces@x),2*math.pi);on=flat[:,:,0]<=eps;usable=(~on).sum(axis=1)>=2
+    angle=angle[usable];on=on[usable];angle=np.sort(np.where(on,np.take_along_axis(angle,np.argmin(on,axis=1)[:,None],axis=1),angle),axis=1)
+    gaps=np.diff(np.column_stack((angle,angle[:,0]+2*math.pi)),axis=1);cut=gaps.argmax(axis=1);rows=np.arange(len(angle));start=angle[rows,(cut+1)%3];end=start+2*math.pi-gaps[rows,cut]
+    over=end>2*math.pi;spans=np.vstack((np.column_stack((start,np.minimum(end,2*math.pi))),np.column_stack((np.zeros(over.sum()),end[over]-2*math.pi))));spans=spans[np.argsort(spans[:,0])];merged=[]
+    if len(spans):
+        reach=np.maximum.accumulate(spans[:,1]);breaks=np.flatnonzero(spans[1:,0]>reach[:-1]+1e-9)
+        merged=[[float(spans[a,0]),float(reach[b])] for a,b in zip([0,*(breaks+1)],[*breaks,len(spans)-1])]
+    return merged
+
+
+def _revolution(context,evidence,tolerance,allowance,partial):
+    """Readings of the selected surface as one that is turned about an axis, each with the depth of coarse chords; and what leaves it."""
+    analysis=_analysis(context);selection=_selection(evidence,context,None);ids,faces,whole=_selected_triangles(analysis,selection)
+    across=np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0]);areas=np.linalg.norm(across,axis=1)/2;chosen=np.flatnonzero(areas>1e-12*areas.max(initial=0))
+    if len(chosen)<4:return [],None
+    middle=areas@faces.mean(axis=1)/areas.sum();size=float(np.linalg.norm(np.ptp(faces.reshape(-1,3),axis=0)));eps=tolerance*.01;best=None
+    chosen=np.random.default_rng(0).permutation(chosen)[:5000]
+    some=faces[chosen];normals=across[chosen]/(2*areas[chosen,None]);weights=areas[chosen]/areas[chosen].sum()
+    meridian=lambda center,axis,radial:_meridian(analysis,selection,ids,faces,center,axis,radial,eps)
+    for center,axis in _turning_axes(some.mean(axis=1)-middle,normals,weights,size):
+        center,axis=_settled_axis(meridian,some,normals,weights,center+middle,axis,tolerance)
+        axis=_unit(np.where(np.abs(axis)*size<eps*.1,0,axis));axis=_canonical(axis);x,y,_=_frame(axis);center=center+axis*((middle-center)@axis)
+        covered=_angles_covered(faces-center,axis,x,y,eps)
+        if not covered:continue
+        spans=np.array(covered);widths=np.cumsum(spans[:,1]-spans[:,0]);sections=[]
+        for share in (.117,.454,.783):
+            i=int(np.searchsorted(widths,share*widths[-1]));angle=spans[i,1]-(widths[i]-share*widths[-1]);radial=x*math.cos(angle)+y*math.sin(angle)
+            outlines=meridian(center,axis,radial)
+            if outlines:sections.append((radial,outlines))
+        if len(sections)<2:continue
+        near=_turned(some[:1000]-center,axis)[0].reshape(-1,2)
+        for radial,outlines in sections:
+            # A few triangles show whether this outline can be that of most of the surface.
+            off=(_outline_distance(near,[loop for loop,_,_ in outlines]).reshape(-1,3)>2*tolerance).any(axis=1);agreed=[]
+            if weights[:1000]@off>.6*weights[:1000].sum():continue
+            for fitted,error in _fit_outlines([(loop,closed) for loop,closed,_ in outlines],tolerance,allowance):
+                fitted=_trued(fitted,tolerance*.1);segments=[segment for loop in fitted for segment in loop];others=[other for _,other in sections if other is not outlines]
+                reach,depth,wrong,distance,flush,apart=_turned_deviation(segments,outlines,others,faces-center,whole,axis,tolerance,allowance)
+                share=float(areas[wrong].sum()/areas.sum());mismatch=None
+                if share:mismatch=f"About the best axis found, {int(wrong.sum())} triangles with {share:.2%} of the area leave the turned outline by up to {float(distance[wrong].max()):.3g} mm, more than the {tolerance:.3g} mm allowed."+" Their corners lie on it: this is a flat, or a coarse part of the mesh."*bool(flush[wrong].all())
+                elif apart:mismatch=f"About the best axis found, the outline at one angle is up to {apart:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
+                loops=[{"closed":closed,"segments":loop,"observed":True,"role":"unclassified","inferred_axis_closure":inferred} for (_,closed,inferred),loop in zip(outlines,fitted)]
+                geometry={"kind":"revolution","origin":center.tolist(),"axis":axis.tolist(),"x_direction":radial.tolist(),
+                          "profile":{"kind":"profile","origin":center.tolist(),"normal":np.cross(radial,axis).tolist(),"x_direction":radial.tolist(),"loops":loops},"observed_angle_intervals":covered}
+                differing=[{"triangle_id":int(tid),"distance":float(value),"category":"revolution_surface_check"} for tid,value in zip(ids[wrong],distance[wrong])]
+                reading=((geometry,max(error,reach),differing),max(depth,error if error>allowance else 0.))
+                if not mismatch:agreed.append(reading)
+                elif best is None or (share,apart)<best[0]:best=(share,apart),reading,mismatch
+            if agreed:return agreed,None
+    # An axis that most of the surface does not turn about says nothing.
+    if not best or best[0][0]>.5:return [],None
+    return [best[1]] if partial else [],best[2]+" Fit a selection of turned surfaces only. fit_policy allow_partial accepts the revolution and lists the triangles that differ."
+
+
+def _turned_deviation(segments,outlines,others,faces,whole,axis,tolerance,allowance):
+    """How far a surface leaves a turned profile.
+
+    Gives the greatest distance, the depth of coarse chords, which triangles are not part of the turned surface,
+    the distance of each, whether its corners are on that surface, and how far other outlines are off.
+    """
+    drawn=lambda outlines:[np.vstack((loop,loop[:1])) if closed else loop for loop,closed,_ in outlines]
+    points,allowed,away=_leaving(segments,[(loop,closed) for loop,closed,_ in outlines],tolerance);flat,outward=_turned(faces,axis);following=np.roll(flat,-1,axis=1);depth=apart=0.
+    corners,_=away(flat.reshape(-1,2));corners=corners.reshape(-1,3);halves=(flat+following)/2;actual,_=_turned((faces+np.roll(faces,-1,axis=1))/2,axis)
+    sides,outside=(value.reshape(-1,3) for value in away(actual.reshape(-1,2)));outside&=sides>allowance;bent=away(halves.reshape(-1,2))[1].reshape(-1,3)
+    # A side runs below the turned surface by the depth of a chord. A deeper one than allowed must be like the other chords there.
+    deep=outside&~bent
+    if deep.any():
+        from scipy.spatial import cKDTree
+        turn=np.arccos(np.clip(np.sum(outward*np.roll(outward,-1,axis=1),axis=2),-1,1));ring=(np.abs(flat-following).max(axis=2)<=tolerance)&(flat[:,:,0]>tolerance)&(turn>1e-6)
+        if ring.sum()>=4:
+            usual=np.median(turn[ring][cKDTree(halves[ring]).query(halves[deep],k=min(12,int(ring.sum())))[1]],axis=1);even=turn[deep]<=np.minimum(ROUND_TURN,1.25*usual)
+            depth=float(sides[deep][even].max(initial=0));outside[deep]=~even
+    wrong=(corners>np.where(whole,tolerance,allowance)[:,None])|outside;distance=np.maximum(corners,sides).max(axis=1);reach=float(distance.max())
+    for other in others:
+        other_points=np.vstack(drawn(other));far,out=away(other_points);reach=max(reach,float(far.max()));apart=max(apart,float(far[out].max(initial=0)))
+        # Outlines of a part of the surface can end at different places.
+        if all(closed for _,closed,_ in outlines+other):missing=_outline_distance(points,drawn(other));apart=max(apart,float(missing[missing>allowed].max(initial=0)))
+    return reach,depth,wrong.any(axis=1),distance,(corners<=tolerance).all(axis=1),apart
+
+
+def _generated_candidates(family,evidence,tolerance,context,partial):
     """Each reading of the evidence as this family: its geometry, greatest deviation, ambiguities and differing triangles; and diagnostics."""
     allowance=max(tolerance,float(context.get("max_deviation",0)))
-    found=_revolution(context,evidence,data,tolerance,allowance) if family=="revolution" else _profiles_from_sections(evidence,tolerance,allowance)
-    found=[(reading,reading[1]>allowance) for reading in found];notes=[]
-    if any(doubtful for _,doubtful in found):
-        notes=[diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The mesh runs straight up to {max(error for (_,error,_),_ in found):.3g} mm from the arcs of a returned {family}, more than the {allowance:.3g} mm allowed. A coarsely meshed round shape and one with straight sides look the same. "
+    if family=="revolution":found,mismatch=_revolution(context,evidence,tolerance,allowance,partial)
+    else:found=[(reading,reading[1] if reading[1]>allowance else 0.) for reading in _profiles_from_sections(evidence,tolerance,allowance)]
+    notes=[];deepest=max((depth for _,depth in found),default=0)
+    if deepest:
+        notes=[diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The mesh runs straight up to {deepest:.3g} mm from the arcs of a returned {family}, more than the {allowance:.3g} mm allowed. A coarsely meshed round shape and one with straight sides look the same. "
                           "Use the arcs only where the design is known to be round; no part made with them can agree with this mesh.",evidence_refs=[evidence.get("id")])]
     if family=="extrusion":
-        checked=[(*_extrusion(context,evidence,geometry,error,tolerance),doubtful) for (geometry,error,_),doubtful in found]
-        found=[(reading,doubtful) for reading,mismatch,doubtful in checked if reading and (partial or not mismatch)]
-        mismatch=next((text for _,text,_ in checked if text),None)
-        if mismatch and (partial or not found):notes.append(diagnostic("NOT_ONE_EXTRUSION",mismatch,evidence_refs=[evidence.get("id")]))
-    return [(geometry,error,["unobserved_extents"]+["arcs_or_straight_sides"]*doubtful,differing) for (geometry,error,differing),doubtful in found],notes
+        checked=[(*_extrusion(context,evidence,geometry,error,tolerance),depth) for (geometry,error,_),depth in found]
+        found=[(reading,depth) for reading,mismatch,depth in checked if reading and (partial or not mismatch)]
+        mismatch=next((text for _,text,_ in checked if text),None) if partial or not found else None
+    if family!="profile" and mismatch:notes.append(diagnostic("NOT_ONE_"+family.upper(),mismatch,evidence_refs=[evidence.get("id")]))
+    return [(geometry,error,["unobserved_extents"]+["arcs_or_straight_sides"]*(depth>0),differing) for (geometry,error,differing),depth in found],notes
 
 
 def _outline_distance(points,outlines):
@@ -690,23 +857,14 @@ def _extrusion(context,evidence,geometry,error,tolerance):
     between=lambda loops:np.vstack([np.vstack((loop,(loop+np.roll(loop,-1,axis=0))/2)) for loop in loops])
     segments=[segment for loop in geometry["loops"] for segment in loop["segments"]]
     # Corners stay within the tolerance. Between them the surface may leave an arc by as much as the first section's chords do.
-    slack=tolerance*.01;corners_of=lambda loops:[_outline_corners(loop,True,slack)[:-1] for loop in loops]
-    first=between(corners_of(outlines[0]));distances=np.array([_polycurve_distance(first,[segment]) for segment in segments]);nearest=distances.argmin(axis=0)
-    limits=[max(tolerance,float(distance[nearest==i].max(initial=0))+slack) for i,distance in enumerate(distances)]
-    def away(points):
-        """Distance of points from the profile, and whether that is more than it may be."""
-        distance=np.full(len(points),np.inf);outside=np.ones(len(points),bool)
-        for segment,limit in zip(segments,limits):
-            d=_polycurve_distance(points,[segment]);distance=np.minimum(distance,d);outside&=d>limit
-        return distance,outside
-    allowed=np.where(distances<=np.asarray(limits)[:,None],np.asarray(limits)[:,None],tolerance).max(axis=0);worst=slope=0.;mismatch=None
+    first,allowed,away=_leaving(segments,[(loop,True) for loop in outlines[0]],tolerance);worst=slope=0.;mismatch=None
     for level,loops in zip(levels[1:],outlines[1:]):
         distance,outside=away(between(loops));missing=_outline_distance(first,loops);error=max(error,float(distance.max()))
-        corners=away(np.vstack(corners_of(loops)))[0];worst=max([worst,*distance[outside],*missing[missing>allowed],*corners[corners>tolerance]])
+        corners=away(np.vstack([_outline_corners(loop,True,tolerance*.01) for loop in loops]))[0];worst=max([worst,*distance[outside],*missing[missing>allowed],*corners[corners>tolerance]])
         if level!=levels[0]:slope=max(slope,float(max(_outline_distance(between(loops),outlines[0]).max(),missing.max())/abs(level-levels[0])))
     if worst:mismatch=f"The outline at one section is up to {worst:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
     # Equal outlines say nothing about what lies between them.
-    ids,faces,whole=_selected_triangles(context,evidence);height=(faces-origin)@normal;flat=(faces-origin)@frame;differing={}
+    ids,faces,whole=_selected_triangles(_analysis(context),_selection(evidence,context,None));height=(faces-origin)@normal;flat=(faces-origin)@frame;differing={}
     def check(chosen,limit=None):
         """Note the chosen triangles that leave the profile at a corner, a side or the middle."""
         corners=flat[chosen];points=np.concatenate((corners,(corners+np.roll(corners,-1,axis=1))/2,corners.mean(axis=1,keepdims=True)),axis=1)
@@ -729,10 +887,10 @@ def _extrusion(context,evidence,geometry,error,tolerance):
     return ({"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[low,high]},error,unresolved),mismatch
 
 
-def _selected_triangles(context,evidence):
+def _selected_triangles(analysis,selection):
     """Corners of the selected triangles and of the pieces of clipped ones, with their source triangle IDs and whether they are whole."""
-    analysis=_analysis(context);whole=[];ids=[];pieces=[]
-    for tid,parts in _selection(evidence,context,None).items():
+    whole=[];ids=[];pieces=[]
+    for tid,parts in selection.items():
         for part in parts:
             if len(part)==3 and np.array_equal(part,np.eye(3)):whole.append(tid);continue
             corners=np.asarray(part,float)@analysis["faces"][tid]
@@ -1123,12 +1281,12 @@ def fit(context,evidence_records,families="auto",constraints=()):
             for family in family_order:
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
-                    generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,data,partial);diagnostics.extend(notes)
+                    generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,partial);diagnostics.extend(notes)
                     for index,(geometry,error,ambiguity,differing) in enumerate(generated):
                         fits.append({"id":"member-"+canonical_digest([identity,family]+[index]*(index>0))[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
                                      "observed_extent":{"classification":"observed_sections","terminal_faces_observed":False},"inferred_extent":{"closure":"none_inferred","end_caps":"unresolved"},
                                      "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity},"unresolved_evidence":differing})
-                    if family=="revolution" and not generated:diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
+                    if family=="revolution" and not generated and not notes:diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
                 fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,partial)
                 if fitted is None:continue

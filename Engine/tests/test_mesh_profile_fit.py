@@ -322,15 +322,97 @@ class ExtrusionFitTests(unittest.TestCase):
 class RevolutionFitTests(unittest.TestCase):
     def test_bodies_that_reach_the_axis_can_be_built_from_their_fits(self):
         rng=np.random.default_rng(5)
-        outlines=[[[0,0],[5,0],[5,20],[0,20]],[[0,0],[7,0],[0,15]],[[0,0],[9,0],[9,12],[7,12],[7,2],[0,2]]]
+        outlines=[[[0,0],[5,0],[5,20],[0,20]],[[0,0],[7,0],[0,15]],[[0,0],[9,0],[9,12],[7,12],[7,2],[0,2]],[[0,0],[7,0],[7,6],[4,6],[4,16],[0,16]]]
         for case in range(24):
-            outline=outlines[case%3];vertices,triangles=turned(outline,48,phase=rng.uniform(0,1))
+            outline=outlines[case%4];vertices,triangles=turned(outline,48,phase=rng.uniform(0,1))
             rotation=turned_about(rng.normal(size=3),rng.uniform(0,3)) if case>=4 else np.eye(3);points=vertices@rotation.T+(rng.uniform(-50,50,3) if case>=4 else 0)
             context=reference(points.astype(np.float32).astype(float) if case%2 else points,triangles,.05)
             with self.subTest(case=case):
                 member=fit(context,[everything(context)],families=["revolution"])["payload"][0]["members"][0]
                 self.assertEqual(min(p[0] for loop in member["geometry"]["profile"]["loops"] for segment in loop["segments"] for p in (segment["start"],segment["end"])),0)
-                self.assertAlmostEqual(built(member,angle_degrees=360).Volume()/turned_volume(outline),1,delta=.006)
+                self.assertAlmostEqual(built(member,angle_degrees=360).Volume()/turned_volume(outline),1,places=5)
+
+    def setUp(self):self.rng=np.random.default_rng(3)
+
+    def fitted(self,vertices,triangles,allowed=.05,choose=None,**options):
+        """The fit of a part in a random pose with coordinates rounded as in an STL file, and its rotation, shift and vertices."""
+        rotation=turned_about(self.rng.normal(size=3),self.rng.uniform(0,3));shift=self.rng.uniform(-2,2,3)*np.ptp(vertices,axis=0).max()
+        context=reference((vertices@rotation.T+shift).astype(np.float32).astype(float),triangles,allowed,**options)
+        evidence=everything(context) if choose is None else inspect(context,{"id":"r0"},{"kind":"select","triangle_ids":[int(i) for i in choose]})["payload"]
+        return fit(context,[evidence],families=["revolution"]),rotation,shift,context["vertices"]
+
+    def meshed(self,part):
+        vertices,triangles=part.val().tessellate(.01,.15)
+        return np.array([v.toTuple() for v in vertices]),np.array(triangles)
+
+    def check(self,found,volume,size=1.,faces=None):
+        """One reading about the true axis that rebuilds a part with this volume and these kinds of faces; gives its outlines."""
+        result,rotation,shift,vertices=found;self.assertEqual((result["status"],len(result["payload"])),("ok",1))
+        member=result["payload"][0]["members"][0];geometry=member["geometry"];axis=rotation@[0,0,1]
+        self.assertLess(np.linalg.norm(np.cross(geometry["axis"],axis)),1e-4);self.assertLess(np.linalg.norm(np.cross(np.asarray(geometry["origin"])-shift,axis))/size,1e-3)
+        self.assertLessEqual(member["fit_report"]["sampled_maximum"],.05*size);loops=geometry["profile"]["loops"]
+        wide=[max(p[0] for segment in loop["segments"] for p in ([segment["start"],segment["end"]] if "start" in segment else [segment["center"]])) for loop in loops]
+        body=built(member,angle_degrees=360,**({"loop_roles":["outer" if w==max(wide) else "hole" for w in wide]} if len(loops)>1 else {}))
+        self.assertTrue(body.isValid());self.assertAlmostEqual(body.Volume()/size**3/volume,1,delta=1e-4)
+        if faces:self.assertEqual({face.geomType() for face in body.Faces()},faces)
+        box=body.BoundingBox()
+        for got,value in zip((box.xmin,box.ymin,box.zmin,box.xmax,box.ymax,box.zmax),(*vertices.min(axis=0),*vertices.max(axis=0))):self.assertAlmostEqual((got-value)/size,0,delta=.06)
+        return sorted("".join(sorted(kinds(loop))) for loop in loops)
+
+    def test_turned_parts_are_found_in_any_pose_and_rebuilt_exactly(self):
+        pi=math.pi;edge=math.sqrt(30**2-12**2)-24
+        flat={"flanged bush":[[3,0],[9,0],[9,2],[5,2],[5,18],[3,18]],"stepped shaft":[[0,0],[8,0],[8,6],[4,6],[4,15],[2,15],[2,30],[0,30]],"washer":[[4,0],[12,0],[12,1],[4,1]],
+              "tapered bush":[[3,0],[9,0],[4,20],[3,20]],"cup":[[0,0],[9,0],[9,14],[7.5,14],[7.5,2],[0,2]]}
+        parts={name:(outline,"l"*len(outline),turned_volume(outline)) for name,outline in flat.items()}
+        parts.update({"domed knob":([[0,-3],[3,-3],[3,4]]+arc((0,4),5,0,pi/2,24)[:-1]+[[0,9]],"allll",pi*9*7+2/3*pi*125),
+                      "lens":([[0,0]]+[[12,0]]+arc((0,-24),30,math.asin((edge+24)/30),pi/2,16)[:-1]+[[0,6]],"alll",pi*144*edge+pi*(6-edge)**2*(90-6+edge)/3),
+                      "grooved roller":([[0,0],[10,0]]+arc((10,15),3,-pi/2,-3*pi/2,24)+[[10,30],[0,30]],"alllll",pi*3000-2*pi*(10-4/pi)*4.5*pi),
+                      "ring":(regular(48,3,center=(14,0)),"c",2*pi**2*14*9),"ball":([[0,-6]]+arc((0,0),6,-pi/2,pi/2,32)[1:-1]+[[0,6]],"al",4/3*pi*216)})
+        faces={"tapered bush":{"CONE","CYLINDER","PLANE"},"domed knob":{"SPHERE","CYLINDER","PLANE"},"lens":{"SPHERE","CYLINDER","PLANE"},"grooved roller":{"TORUS","CYLINDER","PLANE"},"ring":{"TORUS"},"ball":{"SPHERE"}}
+        for name,(outline,shape,volume) in parts.items():
+            for count,size in ((60,1.),(64,.05),(56,20.)):
+                with self.subTest(name=name,count=count,size=size):
+                    vertices,triangles=turned((np.asarray(outline)*size).tolist(),count)
+                    self.assertEqual(self.check(self.fitted(vertices,triangles,.05*size),volume,size,faces.get(name,{"CYLINDER","PLANE"})),[shape])
+
+    def test_the_uneven_meshes_of_a_cad_kernel_and_hollows_on_the_axis_make_no_difference(self):
+        shaft=cq.Workplane("XY").circle(8).extrude(30);above=lambda height:cq.Workplane("XY").workplane(offset=height)
+        for name,part,shapes in (("blind bore",shaft.cut(above(10).circle(3).extrude(30)),["llllll"]),("cone",cq.Workplane(obj=cq.Solid.makeCone(9,2,20)),["llll"]),("ring",cq.Workplane(obj=cq.Solid.makeTorus(12,3)),["c"]),
+                                 ("ball inside",shaft.cut(above(15).sphere(5)),["alllll"]),("two hollows",shaft.cut(above(8).sphere(4)).cut(above(20).circle(3).extrude(5)),["alllllllll"]),
+                                 ("hollow around the axis",shaft.cut(above(10).circle(6).circle(3).extrude(8)),["llll","llll"])):
+            with self.subTest(name=name):
+                self.assertEqual(self.check(self.fitted(*self.meshed(part)),part.val().Volume()),shapes)
+
+    def test_parts_that_do_not_turn_about_one_axis_are_refused_or_partial(self):
+        shaft=cq.Workplane("XY").circle(8).extrude(30);bush=shaft.cut(cq.Workplane("XY").circle(3).extrude(30));beside=lambda x:cq.Workplane("XY").center(x,0)
+        spoiled={"flat":shaft.cut(beside(12).rect(10,40).extrude(40)),"narrow flat":shaft.cut(beside(12.85).rect(10,40).extrude(40)),"keyway":bush.cut(beside(8).rect(3,2).extrude(40)),
+                 "hole beside the axis":bush.cut(beside(5.5).circle(1).extrude(40)),"cross hole":shaft.cut(cq.Workplane("XZ").center(0,15).circle(2).extrude(20,both=True)),
+                 "boss":shaft.union(cq.Workplane("XZ").center(0,10).circle(2).extrude(10)),"hexagonal head":shaft.union(cq.Workplane("XY").workplane(offset=-6).polygon(6,26).extrude(6))}
+        for name,part in spoiled.items():
+            with self.subTest(name=name):
+                vertices,triangles=self.meshed(part);result,*_=self.fitted(vertices,triangles)
+                self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"]]),("no_result",["NOT_ONE_REVOLUTION","NO_ACCEPTABLE_FIT"]))
+                result,*_=self.fitted(vertices,triangles,fit_policy={"allow_partial":True});self.assertEqual(result["status"],"partial")
+                listed={item["triangle_id"] for item in result["payload"][0]["unresolved_evidence"]}
+                if name in ("flat","narrow flat"):self.assertEqual(listed,set(np.flatnonzero(np.ptp(vertices[triangles][:,:,0],axis=1)+np.abs(vertices[triangles][:,0,0]-(7 if name=="flat" else 7.85))<1e-6)))
+        for name,part in {"cube":cq.Workplane("XY").box(10,10,10),"oval":cq.Workplane("XY").ellipse(9,8.6).extrude(12),"hexagon":cq.Workplane("XY").polygon(6,12).extrude(10),"slot":cq.Workplane("XY").slot2D(20,8).extrude(6)}.items():
+            with self.subTest(name=name):self.assertEqual(self.fitted(*self.meshed(part))[0]["status"],"no_result")
+
+    def test_a_coarse_round_part_and_one_with_even_sides_are_told_apart_by_the_reader(self):
+        for count in (8,12,16):
+            with self.subTest(count=count):
+                result,*_=self.fitted(*turned([[0,0],[8,0],[8,10],[0,10]],count));member=result["payload"][0]["members"][0]
+                self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"]]),("partial",["ARCS_OR_STRAIGHT_SIDES"]))
+                self.assertAlmostEqual(member["fit_report"]["sampled_maximum"],8*(1-math.cos(math.pi/count)),places=4);self.assertIn("arcs_or_straight_sides",member["conditioning_report"]["ambiguous_parameters"])
+
+    def test_a_part_of_a_turned_surface_reports_the_angles_it_covers(self):
+        outline=[[3,0],[8,0],[8,4],[5,4],[5,20],[3,20]];vertices,triangles=turned(outline,72,phase=0);middle=vertices[triangles].mean(axis=1);angle=np.degrees(np.arctan2(middle[:,1],middle[:,0]))
+        for name,chosen,covered in (("130 degrees",np.abs(angle)<65,130),("bore",np.abs(np.hypot(middle[:,0],middle[:,1])-3)<.05,360)):
+            with self.subTest(name=name):
+                result,rotation,shift,_=self.fitted(vertices,triangles,choose=np.flatnonzero(chosen));geometry=result["payload"][0]["members"][0]["geometry"]
+                self.assertEqual(result["status"],"ok");self.assertLess(np.linalg.norm(np.cross(geometry["axis"],rotation@[0,0,1])),1e-4)
+                self.assertAlmostEqual(math.degrees(sum(b-a for a,b in geometry["observed_angle_intervals"])),covered,places=2)
+
 
 
 if __name__=="__main__":unittest.main()
