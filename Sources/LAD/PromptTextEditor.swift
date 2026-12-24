@@ -148,7 +148,7 @@ struct PromptTextEditor: NSViewRepresentable {
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let editor = scroll.documentView as? PromptTextView else { return }
-        editor.onFocus = nil; editor.onBlur = nil
+        editor.onFocus = nil; editor.onBlur = nil; editor.onCompose = nil
         editor.onAttachFiles = nil; editor.onAttachImages = nil
         editor.onSubmit = nil; editor.onDispatchNextQueuedRequest = nil
         editor.delegate = nil
@@ -158,16 +158,10 @@ struct PromptTextEditor: NSViewRepresentable {
     private func configure(_ editor: PromptTextView, coordinator: Coordinator) {
         coordinator.writeText = { text = $0 }
         editor.onFocus = onFocus; editor.onBlur = onBlur
+        editor.onCompose = { [weak coordinator] in coordinator?.readText() }
         editor.onAttachFiles = onAttachFiles; editor.onAttachImages = onAttachImages
         editor.onSubmit = onSubmit; editor.onDispatchNextQueuedRequest = onDispatchNextQueuedRequest
-        if editor.string != text {
-            let range = editor.selectedRange()
-            editor.string = text
-            let count = (text as NSString).length
-            let location = min(range.location == NSNotFound ? count : range.location, count)
-            editor.setSelectedRange(NSRange(location: location, length: min(range.length, count - location)))
-            editor.undoManager?.removeAllActions()
-        }
+        if editor.enteredText != text { coordinator.replaceText(of: editor, with: text) }
         coordinator.wantsFocus = isFocused
         coordinator.focusIfRequested()
     }
@@ -178,6 +172,7 @@ struct PromptTextEditor: NSViewRepresentable {
         var writeText: ((String) -> Void)?
         var wantsFocus = false
         private var focusScheduled = false
+        private var replacesText = false
         /// The window undoes a focused text view with the manager its
         /// delegate supplies, keeping typing apart from the window's own
         /// manager, which logs the viewport's part visibility changes.
@@ -185,9 +180,25 @@ struct PromptTextEditor: NSViewRepresentable {
 
         func undoManager(for view: NSTextView) -> UndoManager? { textUndoManager }
 
-        func textDidChange(_ notification: Notification) {
-            guard let editor = notification.object as? NSTextView else { return }
-            writeText?(editor.string)
+        func textDidChange(_ notification: Notification) { readText() }
+
+        func readText() {
+            guard !replacesText, let editor else { return }
+            writeText?(editor.enteredText)
+        }
+
+        /// The app changed the prompt, as by sending it. An input method told
+        /// to discard what it composes can still commit it, so that goes first.
+        func replaceText(of editor: PromptTextView, with text: String) {
+            replacesText = true
+            defer { replacesText = false }
+            if editor.hasMarkedText() { editor.inputContext?.discardMarkedText() }
+            let range = editor.selectedRange()
+            editor.string = text
+            let count = (text as NSString).length
+            let location = min(range.location == NSNotFound ? count : range.location, count)
+            editor.setSelectedRange(NSRange(location: location, length: min(range.length, count - location)))
+            editor.undoManager?.removeAllActions()
         }
 
         func focusIfRequested() {
@@ -208,13 +219,36 @@ struct PromptTextEditor: NSViewRepresentable {
 final class PromptTextView: NSTextView {
     var onFocus: (() -> Void)?
     var onBlur: (() -> Void)?
+    var onCompose: (() -> Void)?
     var onAttachFiles: (([URL]) -> Void)?
     var onAttachImages: (([PromptImagePayload]) -> Void)?
     var onSubmit: (() -> Void)?
     var onDispatchNextQueuedRequest: (() -> Void)?
 
+    /// Marked text is what an input method composes, or a completion macOS
+    /// proposes behind the typed text.
+    private var marksCompletion = false
+    private var isComposing: Bool { hasMarkedText() && !marksCompletion }
+
+    /// The text with what is being composed, without a proposed completion.
+    var enteredText: String {
+        guard hasMarkedText(), marksCompletion else { return string }
+        return (string as NSString).replacingCharacters(in: markedRange(), with: "")
+    }
+
+    /// AppKit reports a change of the text only once it is committed.
+    override func setMarkedText(_ text: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let marked = text as? NSAttributedString ?? NSAttributedString()
+        marksCompletion = marked.length > 0 && marked.attribute(Self.completion, at: 0, effectiveRange: nil) != nil
+        super.setMarkedText(text, selectedRange: selectedRange, replacementRange: replacementRange)
+        onCompose?()
+    }
+
+    /// How AppKit tells its proposed completions from composed text.
+    private static let completion = NSAttributedString.Key("NSTextCompletion")
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self, !hasMarkedText(), isReturn(event),
+        if window?.firstResponder === self, !isComposing, isReturn(event),
            requestModifiers(event) == .command {
             onDispatchNextQueuedRequest?()
             return true
@@ -225,7 +259,7 @@ final class PromptTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         // Let the input method confirm composed text before interpreting a
         // Return as a request action.
-        if !hasMarkedText(), isReturn(event) {
+        if !isComposing, isReturn(event) {
             switch requestModifiers(event) {
             case []:
                 onSubmit?()
