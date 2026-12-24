@@ -327,18 +327,12 @@ final class AppStateNewerFileTests: XCTestCase {
 
     func testARequestWaitsWhileANewerVersionIsOnItsWayToTheWindow() async throws {
         let fixture = try await Fixture(self)
-        let state = fixture.state, id = state.projectDocumentID
+        let state = fixture.state
+        // Nothing here gives up the main actor before the request is made, so
+        // the window can't have heard of the version that was read.
         try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        XCTAssertTrue(fixture.readsNewerFile())
         state.prompt = "Asked here"
-        state.checkForNewerFile()
-        // Stay on the main actor while the check reads the file, so that its
-        // result still has to reach the window when the request is made.
-        for _ in 0..<20 where state.messages.count == 1 {
-            await Task.yield()
-            let end = Date().addingTimeInterval(0.1)
-            while Date() < end, fixture.store.hasUncheckedFile(projectID: id) { usleep(500) }
-            if !fixture.store.hasUncheckedFile(projectID: id) { break }
-        }
         state.submit()
         XCTAssertFalse(state.hasRequestInProgress)
         try await fixture.waitUntil("the newer version shows") { state.messages.last?.content == "Asked elsewhere" }
