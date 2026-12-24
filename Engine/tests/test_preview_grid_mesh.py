@@ -2,6 +2,7 @@
 import math
 from pathlib import Path
 import sys
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -90,6 +91,21 @@ def ring(uperiodic, vperiodic, rational):
     (uknots, umultiplicities), (vknots, vmultiplicities) = knots(rows, uperiodic), knots(columns, vperiodic)
     return Geom_BSplineSurface(poles, weights, uknots, vknots, umultiplicities, vmultiplicities, degree, degree,
                                uperiodic, vperiodic)
+
+
+def scanned_tile(size, x=0.0):
+    """A gently waved square of 100 mm whose bicubic B-spline surface has `size` poles a side."""
+    poles, knots = TColgp_Array2OfPnt(1, size, 1, size), TColStd_Array1OfReal(1, size - 2)
+    multiplicities, step = TColStd_Array1OfInteger(1, size - 2), 100 / (size - 1)
+    for row in range(size):
+        for column in range(size):
+            poles.SetValue(row + 1, column + 1, gp_Pnt(x + step * row, step * column, 5 * math.sin(0.05 * step * row + 1)
+                                                       * math.cos(0.04 * step * column + 1)))
+    for index in range(size - 2):
+        knots.SetValue(index + 1, index)
+        multiplicities.SetValue(index + 1, 1 if 0 < index < size - 3 else 4)
+    return cq.Face(BRepBuilderAPI_MakeFace(Geom_BSplineSurface(poles, knots, knots, multiplicities, multiplicities, 3, 3),
+                                           1e-6).Face())
 
 
 def native_mesh(shape, deflection):
@@ -269,6 +285,56 @@ class PreviewGridMeshTests(unittest.TestCase):
         self.assertTrue(structured)
         self.assertEqual(meshed, [("first", 0.15), (DELABELLA, 0.16), (WATSON, 0.15)],
                          "Watson at the first angle differs from the grids' first mesh.")
+
+    def test_planning_grids_takes_memory_for_one_face_at_a_time(self):
+        def peak(tiles):
+            shape = cq.Compound.makeCompound([scanned_tile(60, 120.0 * index) for index in range(tiles)])
+            grids, peaks = worker._preview_grid_meshes, []
+
+            def measured(*arguments):
+                tracemalloc.start()
+                try:
+                    return grids(*arguments)
+                finally:
+                    peaks.append(tracemalloc.get_traced_memory()[1])
+                    tracemalloc.stop()
+            with (mock.patch.object(worker, "_preview_grid_meshes", measured),
+                  mock.patch.multiple(worker, PREVIEW_GRID_MIN_NODES=0, PREVIEW_GRID_MIN_BOUNDARY_NODES=0)):
+                self.assertEqual(len(native_mesh(shape, 0.1).structured), tiles)
+            return peaks[0]
+        self.assertLess(peak(6), 1.5 * peak(1))
+
+    def test_many_points_on_a_surface_of_many_poles_are_checked_in_blocks(self):
+        native = BRepAdaptor_Surface(scanned_tile(120).wrapped)
+        spline = worker._PreviewSpline(native.BSpline())
+        u, v = np.random.default_rng(4).uniform(0, 117, (2, 30_000))
+        tracemalloc.start()
+        try:
+            derivatives = spline.checked(u, v, 1)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 120e6)  # All points at once take 300 MB.
+        point, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        for index in range(0, len(u), 997):
+            native.D1(u[index], v[index], point, along_u, along_v)
+            for key, value in (((0, 0), point), ((1, 0), along_u), ((0, 1), along_v)):
+                np.testing.assert_allclose(derivatives[key][index], value.Coord(), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(spline.checked(u, v), derivatives[0, 0], rtol=1e-12, atol=1e-12)
+
+    def test_a_surface_of_very_many_spans_is_planned_from_fewer_samples_of_each(self):
+        face = scanned_tile(60)
+        spline, bounds = worker._PreviewSpline(BRepAdaptor_Surface(face.wrapped).BSpline()), (0.0, 57.0, 0.0, 57.0)
+        us, vs, _ = worker._preview_grid_samples(spline, bounds)
+        self.assertEqual((len(us), len(vs)), (4 * 57 + 1, 4 * 57 + 1))
+        for limit, each in ((30_000, 3), (20_000, 2), (4_000, 1), (100, 1)):
+            with mock.patch.object(worker, "MAX_PREVIEW_GRID_SAMPLES", limit):
+                us, vs, samples = worker._preview_grid_samples(spline, bounds)
+                self.assertEqual((len(us), len(vs)), (each * 57 + 1, each * 57 + 1))
+                self.assertEqual(samples[0, 0].shape, (len(us), len(vs), 3))
+                np.testing.assert_array_equal(us[::each], np.arange(58))
+                with mock.patch.multiple(worker, PREVIEW_GRID_MIN_NODES=0, PREVIEW_GRID_MIN_BOUNDARY_NODES=0):
+                    self.assertEqual(len(native_mesh(face.copy(), 0.1).structured), 1)
 
     def test_faces_trimmed_off_their_parameter_rectangles_are_left_to_watson(self):
         # An inclined cut trims every side by a general curve.

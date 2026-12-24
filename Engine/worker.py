@@ -46,6 +46,7 @@ MAX_PREVIEW_SHADING_PROJECTIONS = 512
 MAX_PREVIEW_SHADING_NODES = 8_192
 MAX_PREVIEW_SHADING_PASSES = 4
 MAX_PREVIEW_GRID_NODES = 200_000
+MAX_PREVIEW_GRID_SAMPLES = 250_000
 MAX_PREVIEW_PLANE_PASSES = 10_000
 MAX_PREVIEW_PLANE_DIVISIONS = 8
 MAX_PREVIEW_CROSSING_PAIRS = 500_000
@@ -6052,6 +6053,10 @@ class _PreviewSpline:
         columns = len(self.vknots) - self.vdegree - 1
         if columns <= 4 * (self.vdegree + 1):
             return self.points(u, v, order)
+        block = max(1, 1_000_000 // columns)  # Points whose curves of poles take 32 MB.
+        if len(u) > block:
+            parts = [self.checked(u[start:start + block], v[start:start + block], order) for start in range(0, len(u), block)]
+            return {key: np.concatenate([part[key] for part in parts]) for key in parts[0]} if order else np.concatenate(parts)
         ubasis = self.ubasis(u, order)
         first, vbasis = _preview_spline_basis(self.vknots, self.vdegree, v, order, compact=True)
         flat = np.arange(len(u)) * columns + first
@@ -6113,16 +6118,25 @@ def _preview_grid_refine(lines, factors, reach=2):
 
 def _preview_grid_samples(spline, bounds):
     """Parameters sampling a face's parameter rectangle, a few per knot span,
-    and the surface's derivatives up to second order on their tensor grid."""
+    and the surface's derivatives up to second order on their tensor grid.
+
+    A sample takes about 500 bytes while the grid is planned, so a surface of
+    very many spans takes fewer in each, but at least one: its features are as
+    small as its spans.
+    """
     import numpy as np
     u0, u1, v0, v1 = bounds
-    parameters = []
+    spans, steps = [], []
     for knots, degree, low, high in ((spline.uknots, spline.udegree, u0, u1), (spline.vknots, spline.vdegree, v0, v1)):
         margin = 1e-9 * (high - low)  # Knots closer to an end add only a sliver.
         breaks = np.concatenate(([low], np.unique(knots[(knots > low + margin) & (knots < high - margin)]), [high]))
-        steps = np.linspace(0.0, 1.0, max(4, degree + 1) + 1)[:-1]
-        parameters.append(np.append((breaks[:-1, None] + np.diff(breaks)[:, None] * steps).ravel(), high))
-    us, vs = parameters
+        spans.append(breaks)
+        steps.append(max(4, degree + 1))
+    excess = math.sqrt(math.prod((len(breaks) - 1) * step for breaks, step in zip(spans, steps)) / MAX_PREVIEW_GRID_SAMPLES)
+    if excess > 1:
+        steps = [max(1, int(step / excess)) for step in steps]
+    us, vs = (np.append((breaks[:-1, None] + np.diff(breaks)[:, None] * np.linspace(0.0, 1.0, step + 1)[:-1]).ravel(),
+                        breaks[-1]) for breaks, step in zip(spans, steps))
     return us, vs, spline.grid(spline.ubasis(us, 2), spline.vbasis(vs, 2))
 
 
@@ -6766,8 +6780,9 @@ def _preview_grid_meshes(faces, angle):
             candidates.append(index)
 
     def plan(index):
-        """How to mesh the face at `index`: its spline, its parameter samples
-        and, for a grid, its planned lines; None to leave it to Watson."""
+        """How to mesh the face at `index`: its spline and, for strips, its
+        parameter samples or, for a grid, its planned lines; None to leave it
+        to Watson."""
         face = faces[index]
         bounds = _preview_grid_bounds(face)
         if bounds is None:
@@ -6779,9 +6794,9 @@ def _preview_grid_meshes(faces, angle):
             return spline, samples, None
         lines = _preview_grid_plan(samples, 0.9 * PREVIEW_GRID_DEFLECTION * face.GetDeflection(),
                                    PREVIEW_GRID_ANGLE * angle, PREVIEW_GRID_SHADING)
-        if (len(lines[0]) - 2) * (len(lines[1]) - 2) < PREVIEW_GRID_MIN_NODES:
+        if not PREVIEW_GRID_MIN_NODES <= (len(lines[0]) - 2) * (len(lines[1]) - 2) <= MAX_PREVIEW_GRID_NODES:
             return None
-        return spline, samples, lines
+        return spline, None, lines
 
     def mesh(index, spline, samples, lines):
         """The boundary and mesh of the face at `index`, or None."""
