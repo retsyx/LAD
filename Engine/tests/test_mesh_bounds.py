@@ -38,6 +38,62 @@ def cylinder_reference(radius=1.0, height=2.0, count=24):
     return np.array(out)
 
 
+def block_reference(xs, ys, zs, solid):
+    """Closed surface of the grid blocks whose centres solid() accepts."""
+    axes = [np.array(values, dtype=float) for values in (xs, ys, zs)]
+    filled = {index for index in np.ndindex(*(len(values) - 1 for values in axes))
+              if solid(*((values[i] + values[i + 1]) / 2 for values, i in zip(axes, index)))}
+    out = []
+    for index in filled:
+        for axis in range(3):
+            for side in (0, 1):
+                beside = list(index)
+                beside[axis] += 2 * side - 1
+                if tuple(beside) in filled:
+                    continue
+                corners = []
+                for step in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                    at = list(index)
+                    at[axis] += side
+                    at[(axis + 1) % 3] += step[0]
+                    at[(axis + 2) % 3] += step[1]
+                    corners.append([values[i] for values, i in zip(axes, at)])
+                if not side:
+                    corners.reverse()
+                out.extend([corners[:3], [corners[0], corners[2], corners[3]]])
+    return np.array(out)
+
+
+def trimmed_face(surface, wires):
+    """A face from closed outlines drawn in the surface's parameters: lists of
+    corners, or a circle as (centre, radius), reversed when it is a hole."""
+    from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace,
+                                    BRepBuilderAPI_MakeWire)
+    from OCP.BRepLib import BRepLib
+    from OCP.GCE2d import GCE2d_MakeSegment
+    from OCP.Geom2d import Geom2d_Circle
+    from OCP.gp import gp_Ax2d, gp_Dir2d, gp_Pnt2d
+    built = []
+    for outline in wires:
+        wire = BRepBuilderAPI_MakeWire()
+        if isinstance(outline, list):
+            curves = [GCE2d_MakeSegment(gp_Pnt2d(*a), gp_Pnt2d(*b)).Value()
+                      for a, b in zip(outline, outline[1:] + outline[:1])]
+        else:
+            curves = [Geom2d_Circle(gp_Ax2d(gp_Pnt2d(*outline[0]), gp_Dir2d(1, 0)), outline[1])]
+            if built:
+                curves[0].Reverse()
+        for curve in curves:
+            wire.Add(BRepBuilderAPI_MakeEdge(curve, surface).Edge())
+        built.append(wire.Wire())
+    maker = BRepBuilderAPI_MakeFace(surface, built[0], True)
+    for hole in built[1:]:
+        maker.Add(hole)
+    face = maker.Face()
+    BRepLib.BuildCurves3d_s(face)
+    return cq.Face(face)
+
+
 class ConservativeMeshVerificationTests(unittest.TestCase):
     def assert_bounded_success(self, mesh, shape, tolerance, max_cells=30000):
         result = verification.verify(mesh, shape, tolerance, max_cells=max_cells)
@@ -101,6 +157,83 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
         filled = cq.Workplane('XY').box(3, 3, 1).val()
         result = verification.verify(triangles(plate), filled, 0.04, max_cells=600)
         self.assertFalse(result['accepted'])
+
+    def test_thin_rims_and_legs_pass_only_where_the_reconstruction_is_right(self):
+        size, wall, height = 9, .3, 2
+        steps = [0, wall, size - wall, size]
+        box = block_reference(steps, steps, [0, wall, height],
+                              lambda x, y, z: z < wall or not (wall < x < size - wall and wall < y < size - wall))
+        angle = block_reference([0, wall, size], [0, wall, size], [0, height],
+                                lambda x, y, z: x < wall or y < wall)
+
+        def open_box(moved=0, lowered=0):
+            return cq.Workplane().box(size, size, height - lowered, centered=False).cut(
+                cq.Workplane().box(size - 2 * wall - moved, size - 2 * wall, height, centered=False)
+                .translate((wall + moved, wall, wall))).val()
+
+        def section(leg=wall):
+            return cq.Workplane().polyline([(0, 0), (size, 0), (size, leg), (wall, leg), (wall, size),
+                                            (0, size)]).close().extrude(height).val()
+        allowance, off = .2, .22
+        for name, mesh, right, wrong in (('box', box, open_box(), (open_box(moved=off), open_box(lowered=off))),
+                                         ('angle', angle, section(), (section(wall + off),))):
+            with self.subTest(shape=name):
+                report = self.assert_bounded_success(mesh, right, allowance)['report']
+                cells = sum(report[key]['processed_cells'] for key in
+                            ('source_to_result_deviation', 'result_to_source_deviation'))
+                for changed in wrong:
+                    self.assertFalse(verification.verify(mesh, changed, allowance, max_cells=cells)['accepted'])
+
+    def test_a_point_is_found_inside_faces_of_any_kind_and_thinness(self):
+        from fractions import Fraction as F
+        from OCP.Geom import (Geom_BezierSurface, Geom_ConicalSurface, Geom_CylindricalSurface, Geom_Plane,
+                              Geom_SphericalSurface, Geom_ToroidalSurface)
+        from OCP.TColgp import TColgp_Array2OfPnt
+        from OCP.gp import gp_Ax3, gp_Dir, gp_Pnt
+        place = gp_Ax3(gp_Pnt(3, -2, 1), gp_Dir(1, 2, 3))
+        poles = TColgp_Array2OfPnt(1, 3, 1, 3)
+        for i in range(3):
+            for j in range(3):
+                poles.SetValue(i + 1, j + 1, gp_Pnt(20 * i, 20 * j, 5 * (i * j % 3)))
+        # The part of each surface's parameters to fill. Some cross the seam
+        # or touch the pole, and a radius of 1e5 makes one parameter's step
+        # 100000 times the other's.
+        surfaces = {'plane': (Geom_Plane(place), (-50, 50, 0, 60)),
+                    'narrow plane': (Geom_Plane(place), (0, 100, 0, .1)),
+                    'cylinder': (Geom_CylindricalSurface(place, 30), (1, 3, 0, 60)),
+                    'cylinder over its seam': (Geom_CylindricalSurface(place, 30), (6, 8, 0, 60)),
+                    'large cylinder': (Geom_CylindricalSurface(place, 1e5), (1, 1.001, 0, 100)),
+                    'cone': (Geom_ConicalSurface(place, .3, 20), (1, 3, -60, 0)),
+                    'sphere to its pole': (Geom_SphericalSurface(place, 20), (1, 3, .3, math.pi / 2)),
+                    'torus': (Geom_ToroidalSurface(place, 30, 4), (5, 7, 5, 7)),
+                    'spline': (Geom_BezierSurface(poles), (0, 1, 0, 1))}
+        for name, (surface, (u0, u1, v0, v1)) in surfaces.items():
+            for thickness in (.05, .01, 1e-4):
+                du, dv = (u1 - u0) * thickness, (v1 - v0) * thickness
+                for hollow in (False, True):
+                    a, b, c, d = u0 + du, u1 - du, v0 + dv, v1 - dv
+                    if hollow:
+                        wires = [[(u0, v0), (u1, v0), (u1, v1), (u0, v1)], [(a, c), (a, d), (b, d), (b, c)]]
+                    else:
+                        wires = [[(u0, v0), (u1, v0), (u1, c), (a, c), (a, v1), (u0, v1)]]
+                    face = trimmed_face(surface, wires)
+                    for oriented in (face, cq.Face(face.wrapped.Reversed())):
+                        with self.subTest(surface=name, thickness=thickness, hollow=hollow):
+                            u, v = map(F, verification._Face(oriented, .1).seed)
+                            self.assertTrue(F(u0) < u < F(u1) and F(v0) < v < F(v1))
+                            self.assertTrue(u < F(a) or v < F(c) or hollow and (u > F(b) or v > F(d)))
+
+    def test_a_point_is_found_in_a_ring_narrower_than_its_outline_is_drawn(self):
+        from fractions import Fraction as F
+        from OCP.Geom import Geom_Plane
+        from OCP.gp import gp_Ax3
+        for width in (.2, .001, .0001):
+            for offset in (0, width / 2):
+                with self.subTest(width=width, offset=offset):
+                    face = trimmed_face(Geom_Plane(gp_Ax3()), [((0, 0), 5), ((offset, 0), 5 - width)])
+                    u, v = map(F, verification._Face(face, .1).seed)
+                    self.assertLess(u ** 2 + v ** 2, 25)
+                    self.assertGreater((u - F(offset)) ** 2 + v ** 2, F(5 - width) ** 2)
 
     def test_periodic_sphere_torus_and_cone_have_real_successes(self):
         shapes = [cq.Solid.makeSphere(1, angleDegrees1=-90, angleDegrees2=90),

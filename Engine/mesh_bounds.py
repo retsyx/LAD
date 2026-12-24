@@ -194,13 +194,11 @@ class _Unsupported(ValueError):
 class _Face:
     def __init__(self, face, delta):
         from OCP.BRep import BRep_Tool
-        from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
-        from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+        from OCP.BRepTools import BRepTools
         from OCP.GeomAdaptor import GeomAdaptor_Surface
         from OCP.GeomAbs import (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
                                  GeomAbs_Sphere, GeomAbs_Torus, GeomAbs_BSplineSurface,
                                  GeomAbs_BezierSurface)
-        from OCP.TopAbs import TopAbs_REVERSED
         from OCP.TopLoc import TopLoc_Location
 
         location = TopLoc_Location()
@@ -264,6 +262,20 @@ class _Face:
             raise _Unsupported("Periodic face parameter exceeds arithmetic enclosure range")
         self.lu, self.lv = self._first_derivative_bounds()
         self.delta = delta
+        # A face narrower than the enclosures of its curved trims has no
+        # provable interior point until they are drawn closer.
+        for refinement in (1, 16, 256):
+            self._enclose_trims(face, delta * .015 / refinement)
+            self.seed = self._find_seed()
+            if self.seed is not None:
+                return
+        raise _Unsupported("Could not establish an interior surface witness")
+
+    def _enclose_trims(self, face, trim_error):
+        from OCP.BRepTools import BRepTools_WireExplorer
+        from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+        from OCP.TopAbs import TopAbs_REVERSED
+
         self.loops = []
         boxes = []
         self.capsules = []
@@ -275,7 +287,7 @@ class _Face:
             while explorer.More():
                 edge = explorer.Current()
                 curve = BRepAdaptor_Curve2d(edge, face.wrapped)
-                nodes, segment_boxes, capsules = self._curve_segments(curve)
+                nodes, segment_boxes, capsules = self._curve_segments(curve, trim_error)
                 if edge.Orientation() == TopAbs_REVERSED:
                     nodes.reverse()
                     segment_boxes.reverse()
@@ -310,7 +322,6 @@ class _Face:
         self.metric = np.array([max(self.lu, 1e-30), max(self.lv, 1e-30)])
         self.boundary_tree = cKDTree(self.boundary_centers * self.metric)
         self._eval_cache = {}
-        self.seed = self._find_seed()
 
     def _join(self, a, b, boxes):
         scale = max(1.0, *(abs(x) for x in (*a, *b)))
@@ -325,7 +336,7 @@ class _Face:
                       (_I(max(a[1], b[1])) + radius).hi])
         self.capsules.append((a, b, radius))
 
-    def _curve_segments(self, curve):
+    def _curve_segments(self, curve, trim_error):
         from OCP.GeomAbs import (GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse,
                                  GeomAbs_BSplineCurve, GeomAbs_BezierCurve)
         first, last = curve.FirstParameter(), curve.LastParameter()
@@ -336,7 +347,7 @@ class _Face:
             from mesh_splines import SplineCurve2D
             native = curve.BSpline() if kind == GeomAbs_BSplineCurve else curve.Bezier()
             spline = SplineCurve2D(native,kind==GeomAbs_BezierCurve)
-            target = self.delta*.015/max(self.lu+self.lv,1e-30)
+            target = trim_error/max(self.lu+self.lv,1e-30)
             pieces = spline.segments(first,last,target)
             nodes,boxes,capsules = [],[],[]
             for a,b,remainder in pieces:
@@ -374,7 +385,7 @@ class _Face:
                 s, co = _trig_range(a, b)
                 return _affine(c, (x, co * ra), (y, s * rb))
             second_derivative = ra * _I(_norm_upper(x)) + rb * _I(_norm_upper(y))
-            target_uv_error = self.delta * 0.015 / (self.lu + self.lv)
+            target_uv_error = trim_error / (self.lu + self.lv)
             # Bound interpolation of an arc by a chord, not its arclength.
             # Thus work grows as sqrt(radius/deviation), rather than
             # radius/deviation, for ordinary circular trims.
@@ -467,7 +478,33 @@ class _Face:
                 for v in np.linspace(v0, v1, n + 2)[1:-1]:
                     if self.classify((u, u, v, v)) == "inside":
                         return (float(u), float(v))
-        raise _Unsupported("Could not establish an interior surface witness")
+        for u, v in self._points_between_trims():
+            if self.classify((u, u, v, v)) == "inside":
+                return (u, v)
+        return None
+
+    def _points_between_trims(self):
+        """Points on lines of constant v, each midway between two trims.
+
+        No trim node lies strictly between consecutive node levels, so the
+        lines halfway between levels cross every part of the face, however
+        thin.  The tallest gaps between levels and the widest stretches come
+        first.  Candidates only; classify() decides.
+        """
+        a = np.concatenate([loop[:-1] for loop in self.loops])
+        b = np.concatenate([loop[1:] for loop in self.loops])
+        levels = np.unique(a[:, 1])
+        for index in np.argsort(levels[:-1] - levels[1:], kind="stable"):
+            v = float(levels[index] * 0.5 + levels[index + 1] * 0.5)
+            crossed = np.flatnonzero((a[:, 1] <= v) != (b[:, 1] <= v))
+            start, end = a[crossed], b[crossed]
+            u = start[:, 0] + (v - start[:, 1]) / (end[:, 1] - start[:, 1]) * (end[:, 0] - start[:, 0])
+            order = np.argsort(u, kind="stable")
+            u = u[order]
+            winding = np.cumsum(np.where(end[:, 1] > start[:, 1], 1, -1)[order])
+            for i in np.argsort(u[:-1] - u[1:], kind="stable"):
+                if winding[i]:
+                    yield float(u[i] * 0.5 + u[i + 1] * 0.5), v
 
     def _first_derivative_bounds(self):
         if self.spline is not None:
