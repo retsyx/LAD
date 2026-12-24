@@ -1016,6 +1016,12 @@ final class AppState {
         await autosaveStore.releaseCachedProjects()
     }
 
+    /// Whether `flushForReplacement` would find something to finish or save.
+    var needsFlush: Bool {
+        hasUnsavedChanges || hasRequestInProgress || isGrabbingAssembly || isSolvingAssembly || jointPositionEdit != nil ||
+            isReadingPromptAttachments || !preparingQueuedRequestIDs.isEmpty
+    }
+
     private func flushProject() async throws {
         await finishAssemblyMotion()
         guard canSaveProject else { return }

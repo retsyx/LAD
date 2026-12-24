@@ -381,9 +381,14 @@ final class ProjectWindowCoordinator: ObservableObject {
         return true
     }
 
+    /// How many saves in a row a design leaving its window gets while it
+    /// keeps changing.
+    private static let savesBeforeStaying = 10
+
     /// Open a dropped design in its receiving window, asking first if that
     /// stops a request in progress. Keep the old document intact until the
-    /// incoming package validates and the outgoing save succeeds.
+    /// incoming package validates and the outgoing save succeeds. One that
+    /// is being worked on stays, and the dropped design opens in another window.
     func replaceProject(at url: URL, in id: UUID) {
         guard let project = projectStoppedByOpening(url, in: id) else {
             startReplacing(with: url, in: id)
@@ -393,11 +398,11 @@ final class ProjectWindowCoordinator: ObservableObject {
         Task { [self] in
             let confirmed = await confirmOpen(url, project, windows[id]?.window)
             confirmingOpens.remove(id)
-            if confirmed { startReplacing(with: url, in: id) }
+            if confirmed { startReplacing(with: url, in: id, stoppingRequest: true) }
         }
     }
 
-    private func startReplacing(with url: URL, in id: UUID) {
+    private func startReplacing(with url: URL, in id: UUID, stoppingRequest: Bool = false) {
         guard !isQuitting, let entry = entries[id] else { return }
         let canonical = Self.canonicalURL(url)
         let previous = cancelReplacement(in: id)
@@ -420,19 +425,20 @@ final class ProjectWindowCoordinator: ObservableObject {
         }
         let token = UUID()
         reserve(canonical, for: id, token: token)
-        let session = entry.session
+        let session = entry.session, outgoing = session.state
         let task = Task { [self] in
             // A superseded flush may ignore cancellation while coordinating a
             // disk write. Finish it before another transition can save this state.
             await previous?.task.value
             defer {
                 finishReplacement(token, in: id)
-                // Saving it to be replaced may have brought in a newer file.
-                if session.state === entry.state { entry.state.continueShowing() }
+                // Saving it to be replaced ended its work, and may have
+                // brought in a newer file.
+                if hasWindow(for: outgoing) { outgoing.continueShowing() }
             }
             guard replacementIsCurrent(token, in: id, session: session) else { return }
-            let outgoing = session.state, name = url.deletingPathExtension().lastPathComponent
-            let target: ReplacementTarget
+            let name = url.deletingPathExtension().lastPathComponent
+            var target: ReplacementTarget
             do { target = try await replacementTarget(at: canonical, in: id, token: token) }
             catch {
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
@@ -440,47 +446,56 @@ final class ProjectWindowCoordinator: ObservableObject {
                 return
             }
             guard replacementIsCurrent(token, in: id, session: session) else { return }
-            if !hasOtherWindow(for: outgoing, excluding: id) {
-                do { try await flushProject(outgoing) }
-                catch {
-                    guard replacementIsCurrent(token, in: id, session: session) else { return }
-                    outgoing.error = "“\(name)” was not opened because “\(outgoing.projectDisplayName)” in this window could not be saved. \(error.localizedDescription)"
-                    return
+
+            // Either design can change during a wait. The switch follows in
+            // the turn that finds nothing left to wait for.
+            var saves = 0, finishedClosings: Set<UUID> = []
+            while true {
+                if let (closingToken, closing) = closing(of: target), finishedClosings.insert(closingToken).inserted {
+                    // Its other window closed meanwhile. Await that save
+                    // before sharing the document again.
+                    await closing.task.value
+                    if case .package(let project, let url) = target {
+                        let destination = Self.canonicalURL(closing.state.projectURL ?? url)
+                        target = hasLoadedProject(closing.state) ? .open(closing.state, destination) : .package(project, destination)
+                    }
+                } else {
+                    // Its other windows go on with the design.
+                    if hasOtherWindow(for: outgoing, excluding: id) { break }
+                    let stays = outgoing.hasRequestInProgress && !(stoppingRequest && saves == 0)
+                    if saves > 0, !stays, !outgoing.needsFlush { break }
+                    if stays || saves == Self.savesBeforeStaying {
+                        clearReservations(token: token)
+                        if let onReopenProjectWindow { openProject(at: source(of: target), createWindow: onReopenProjectWindow) }
+                        return
+                    }
+                    do { try await flushProject(outgoing) }
+                    catch {
+                        guard replacementIsCurrent(token, in: id, session: session) else { return }
+                        outgoing.error = "“\(name)” was not opened because “\(outgoing.projectDisplayName)” in this window could not be saved. \(error.localizedDescription)"
+                        return
+                    }
+                    saves += 1
                 }
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
             }
 
-            let incoming: AppState
-            var source: URL
+            let incoming: AppState, source = source(of: target)
             switch target {
-            case .open(let state, let url):
-                // Its other window may have closed during the outgoing
-                // flush. Await that save before sharing the document again.
-                if let closing = closeTasks.values.first(where: { $0.state === state }) {
-                    await closing.task.value
-                }
-                guard replacementIsCurrent(token, in: id, session: session) else { return }
+            case .open(let state, _):
                 incoming = state
-                source = hasWindow(for: state) ? url : Self.canonicalURL(state.projectURL ?? url)
-            case .package(let project, let url):
-                source = url
+            case .package(let project, _):
                 // Two simultaneous drops must converge on a single writer.
-                if let existing = entryID(matching: url), let state = entries[existing]?.state {
+                if let existing = entryID(matching: source), let state = entries[existing]?.state {
                     // Another window may still be reading this package. Use
                     // our validated snapshot to finish that same document,
                     // canceling its stale read instead of sharing empty state.
-                    if !hasLoadedProject(state) { loadExistingProject(state, project, url) }
+                    if !hasLoadedProject(state) { loadExistingProject(state, project, source) }
                     incoming = state
-                } else if let closingToken = closingURLs[url], let closing = closeTasks[closingToken] {
-                    await closing.task.value
-                    guard replacementIsCurrent(token, in: id, session: session) else { return }
-                    source = Self.canonicalURL(closing.state.projectURL ?? url)
-                    incoming = hasLoadedProject(closing.state) ? closing.state : loadProject(project, source)
                 } else {
-                    incoming = loadProject(project, url)
+                    incoming = loadProject(project, source)
                 }
             }
-            guard replacementIsCurrent(token, in: id, session: session) else { return }
             var aliases = Set<URL>()
             for other in entries.values where other.state === incoming {
                 aliases.formUnion(other.inheritedAliases)
@@ -492,7 +507,7 @@ final class ProjectWindowCoordinator: ObservableObject {
             if !hasWindow(for: outgoing) { outgoing.setActiveProject(false) }
             focus(id)
         }
-        let replacement = Replacement(token: token, state: entry.state, task: task)
+        let replacement = Replacement(token: token, state: outgoing, task: task)
         replacements[id] = replacement
         replacementTasks[token] = replacement
     }
@@ -684,6 +699,23 @@ final class ProjectWindowCoordinator: ObservableObject {
             if hasLoadedProject(state) { return .open(state, url) }
         }
         return .package(try await readProject(url), url)
+    }
+
+    /// The closing whose save the design to open has to wait for.
+    private func closing(of target: ReplacementTarget) -> (UUID, ClosingSession)? {
+        switch target {
+        case .open(let state, _): return closeTasks.first { $0.value.state === state }.map { ($0.key, $0.value) }
+        case .package(_, let url):
+            guard entryID(matching: url) == nil, let token = closingURLs[url] else { return nil }
+            return closeTasks[token].map { (token, $0) }
+        }
+    }
+
+    private func source(of target: ReplacementTarget) -> URL {
+        switch target {
+        case .open(let state, let url): return hasWindow(for: state) ? url : Self.canonicalURL(state.projectURL ?? url)
+        case .package(_, let url): return url
+        }
     }
 
     private func replacementIsCurrent(_ token: UUID, in id: UUID, session: ProjectWindowSession) -> Bool {

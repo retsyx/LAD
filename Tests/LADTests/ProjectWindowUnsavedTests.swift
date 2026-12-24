@@ -207,7 +207,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let oldURL = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Retained old name.lad")
         let newURL = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Retained new name.lad")
         incoming.projectURL = oldURL
-        let receiver = ProjectWindowSession(state: fixture.state())
+        let receiver = ProjectWindowSession()
         let closed = expectation(description: "Failed closing save completed")
         var saves = 0
         let coordinator = ProjectWindowCoordinator(closeSession: {
