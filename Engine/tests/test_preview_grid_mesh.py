@@ -12,19 +12,18 @@ from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_NurbsConvert
 from OCP.Geom import Geom_BSplineSurface
-from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_ProjectPointOnSurf
+from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_ProjectPointOnCurve, GeomAPI_ProjectPointOnSurf
 from OCP.GeomAbs import GeomAbs_SurfaceType
 from OCP.IMeshTools import IMeshTools_Context, IMeshTools_MeshAlgoType, IMeshTools_Parameters
 from OCP.Poly import Poly_Triangle
 from OCP.TColgp import TColgp_Array2OfPnt
-from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal, TColStd_Array2OfReal
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.TopoDS import TopoDS
-from OCP.ShapeAnalysis import ShapeAnalysis_Surface
-from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+from OCP.gp import gp_Pnt, gp_Vec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import worker
@@ -65,6 +64,32 @@ def surface(poles):
         knots.SetValue(index, value)
         multiplicities.SetValue(index, 4)
     return Geom_BSplineSurface(grid, knots, knots, multiplicities, multiplicities, 3, 3)
+
+
+def ring(uperiodic, vperiodic, rational):
+    """A bent tube whose bicubic B-spline surface closes on itself around its
+    section, along its bend or both, over the parameters 2 to 5."""
+    rows, columns, degree = 14, 26, 3
+    poles, weights = TColgp_Array2OfPnt(1, rows, 1, columns), TColStd_Array2OfReal(1, rows, 1, columns)
+    for row in range(rows):
+        for column in range(columns):
+            section, bend = 2 * math.pi * row / rows, 2 * math.pi * column / columns
+            size = 9 + math.cos(2 * section)
+            radius = 40 + (size + 0.6 * math.sin(3 * bend)) * math.cos(section)
+            poles.SetValue(row + 1, column + 1, gp_Pnt(radius * math.cos(bend), radius * math.sin(bend),
+                                                       size * math.sin(section)))
+            weights.SetValue(row + 1, column + 1, 1 + 0.3 * math.cos(section) * math.sin(bend) if rational else 1.0)
+
+    def knots(count, periodic):
+        spans = count if periodic else count - degree
+        values, multiplicities = TColStd_Array1OfReal(1, spans + 1), TColStd_Array1OfInteger(1, spans + 1)
+        for index in range(spans + 1):
+            values.SetValue(index + 1, 2 + 3 * index / spans)
+            multiplicities.SetValue(index + 1, 1 if periodic or 0 < index < spans else degree + 1)
+        return values, multiplicities
+    (uknots, umultiplicities), (vknots, vmultiplicities) = knots(rows, uperiodic), knots(columns, vperiodic)
+    return Geom_BSplineSurface(poles, weights, uknots, vknots, umultiplicities, vmultiplicities, degree, degree,
+                               uperiodic, vperiodic)
 
 
 def native_mesh(shape, deflection):
@@ -112,6 +137,57 @@ class PreviewGridMeshTests(unittest.TestCase):
                                                    atol=1e-9 * max(1.0, np.abs(value.Coord()).max()))
             np.testing.assert_allclose(spline.points(us[:5], vs), grid[0, 0][range(5), range(5)], rtol=1e-12,
                                        atol=1e-12)
+
+    def test_faces_across_the_seams_of_periodic_surfaces_lie_on_them(self):
+        # Parameter ranges inside the period 2 to 5, ending or starting on its
+        # seam, across it, one period from elsewhere and periods away.
+        ranges = [(2.3, 3.8), (3.5, 5), (5, 6.5), (4.2, 5.9), (2.9, 5.9), (-8.3, -6.2), (13.1, 15)]
+        for uperiodic, vperiodic, rational in ((True, False, False), (False, True, True), (True, True, False),
+                                               (True, True, True)):
+            native = ring(uperiodic, vperiodic, rational)
+            boxes = ([(*span, 2.4, 4.1) for span in ranges] if not vperiodic
+                     else [(2.4, 4.1, *span) for span in ranges] if not uperiodic
+                     else [(*span, *other) for span, other in zip(ranges, ranges[3:] + ranges[:3])])
+            for box in boxes:
+                with self.subTest(periodic=(uperiodic, vperiodic), rational=rational, box=box):
+                    face = cq.Face(BRepBuilderAPI_MakeFace(native, *box, 1e-6).Face())
+                    with mock.patch.multiple(worker, PREVIEW_GRID_MIN_NODES=0, PREVIEW_GRID_MIN_BOUNDARY_NODES=0):
+                        self.assertEqual(len(native_mesh(face, 0.1).structured), 1)
+                    poly = BRep_Tool.Triangulation_s(face.wrapped, TopLoc_Location())
+                    uv = np.array([poly.UVNode(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+                    xyz = np.array([poly.Node(index).Coord() for index in range(1, poly.NbNodes() + 1)])
+                    cells = np.array([poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1)]) - 1
+                    exact = BRepAdaptor_Surface(face.wrapped)
+                    np.testing.assert_allclose(xyz[::7], [exact.Value(*node).Coord() for node in uv[::7].tolist()],
+                                               atol=1e-9)
+                    point, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+                    for cell in cells[::29]:
+                        exact.D1(*uv[cell].mean(axis=0).tolist(), point, along_u, along_v)
+                        normal = np.cross(along_u.Coord(), along_v.Coord())
+                        a, b, c = xyz[cell]
+                        self.assertLessEqual(np.linalg.norm(xyz[cell].mean(axis=0) - point.Coord()), 0.1)
+                        facet = np.cross(b - a, c - a)
+                        self.assertGreater(facet @ normal, 0.9 * np.linalg.norm(facet) * np.linalg.norm(normal))
+
+    def test_half_a_bent_rod_cut_along_its_seam_side_is_lit_as_round(self):
+        # The circle's seam lies in the middle of the kept half.
+        path = cq.Workplane("YZ").spline([(54 * (1 - math.cos(z / 114)), z) for z in np.linspace(0, 228 * math.pi, 17)])
+        rod = cq.Workplane("XY").circle(48).sweep(path)
+        half = rod.intersect(cq.Workplane("XY").box(200, 400, 1600, centered=(False, True, True))).val()
+        preview = worker.make_preview(half)
+        faces = [index for index, face in enumerate(half.Faces()) if face.geomType() == "BSPLINE"]
+        self.assertEqual(len(faces), 1)
+        nodes = np.unique(preview["triangles"][np.asarray(preview["triangleFaces"]) == faces[0]])
+        self.assertGreater(len(nodes), 1000)
+        # The rod's surface faces away from the nearest point of its path.
+        nodes = nodes[np.abs(preview["vertices"][nodes, 2] - 114 * math.pi) < 350]
+        curve, centre = BRep_Tool.Curve_s(path.val().wrapped, 0.0, 1.0), GeomAPI_ProjectPointOnCurve()
+        centre.Init(curve, curve.FirstParameter(), curve.LastParameter())
+        for position, normal in zip(preview["vertices"][nodes[::7]], preview["normals"][nodes[::7]]):
+            centre.Perform(gp_Pnt(*map(float, position)))
+            outward = position - centre.NearestPoint().Coord()
+            self.assertAlmostEqual(np.linalg.norm(outward), 48, delta=0.01)
+            self.assertGreater(normal @ outward / np.linalg.norm(outward), math.cos(math.radians(0.5)))
 
     def test_structured_faces_keep_every_edge_discretization_and_the_deflection(self):
         shape, deflection = vase(), 0.08
@@ -225,7 +301,22 @@ class PreviewGridMeshTests(unittest.TestCase):
         self.assertTrue(worker._preview_grid_sheared(worker._preview_grid_samples(sheared, bounds)))
 
     def test_a_sheared_seamed_face_is_meshed_in_strips_along_its_rows(self):
-        band, deflection = helical_band(), 0.1
+        band = helical_band()
+        self.check_strips(band)
+        # The seam's two polygons, at both u sides, share its discretization node for node.
+        seams = [nodes for edge, nodes in edge_polygons(band) if BRep_Tool.IsClosed_s(edge, band.wrapped)]
+        self.assertEqual(len(seams), 2)
+        self.assertEqual(seams[0], seams[1])
+
+    def test_strips_cross_the_seam_of_the_surface_they_follow(self):
+        surface = BRepAdaptor_Surface(helical_band().wrapped).BSpline()
+        self.assertTrue(surface.IsUPeriodic())
+        u0, u1, v0, v1 = surface.Bounds()
+        moved = 0.37 * (u1 - u0)
+        self.check_strips(cq.Face(BRepBuilderAPI_MakeFace(surface, u0 + moved, u1 + moved, v0, v1, 1e-6).Face()))
+
+    def check_strips(self, band):
+        deflection = 0.1
         self.assertAlmostEqual(band.Area(), 2 * math.pi * 30 * 24, delta=5)
         native = native_mesh(band, deflection)
         self.assertEqual(len(native.structured), 1)
@@ -236,19 +327,13 @@ class PreviewGridMeshTests(unittest.TestCase):
         cells = np.array([poly.Triangle(index).Get() for index in range(1, poly.NbTriangles() + 1)]) - 1
         first, second = uv[cells[:, 1]] - uv[cells[:, 0]], uv[cells[:, 2]] - uv[cells[:, 0]]
         self.assertTrue((first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0] > 0).all())
-        # The seam's two polygons, at both u sides, share its discretization node for node.
-        polygons = edge_polygons(band)
-        seams = [nodes for edge, nodes in polygons if BRep_Tool.IsClosed_s(edge, band.wrapped)]
-        self.assertEqual(len(seams), 2)
-        self.assertEqual(seams[0], seams[1])
         # Triangles are not slivers along the sheared chart: none is far longer than the strip rows allow.
         lengths = np.linalg.norm(xyz[cells] - xyz[cells[:, [1, 2, 0]]], axis=-1)
         self.assertLess(np.percentile(lengths.max(axis=1), 99), 10)
-        # Projections start from the triangles' UV centroids.
-        analysis = ShapeAnalysis_Surface(BRep_Tool.Surface_s(band.wrapped))
-        for centroid, start in zip(xyz[cells[::11]].mean(axis=1), uv[cells[::11]].mean(axis=1)):
-            analysis.NextValueOfUV(gp_Pnt2d(*start), gp_Pnt(*centroid), 1e-9, -1)
-            self.assertLessEqual(analysis.Gap(), deflection)
+        # Nodes lie on the surface at their parameters, and triangles near the band's cylinder.
+        exact = BRepAdaptor_Surface(band.wrapped)
+        np.testing.assert_allclose(xyz[::11], [exact.Value(*node).Coord() for node in uv[::11].tolist()], atol=1e-9)
+        self.assertLessEqual(np.abs(np.linalg.norm(xyz[cells].mean(axis=1)[:, :2], axis=1) - 30).max(), deflection)
 
 
 if __name__ == "__main__":

@@ -5895,10 +5895,14 @@ class _PreviewSpline:
     of u, flat knot sequences and degrees. Values agree with the native
     surface's to rounding; the mesh's boundary nodes are the native edge
     discretization's own, so no shared node depends on this rounding.
+
+    The non-periodic form of a periodic surface covers one period, from its
+    first knot. With `bounds`, a face's (u0, u1, v0, v1), it covers every
+    period the face reaches; without, parameters must lie in the first.
     """
     __slots__ = ("poles", "uknots", "vknots", "udegree", "vdegree")
 
-    def __init__(self, surface):
+    def __init__(self, surface, bounds=None):
         import numpy as np
         from OCP.gp import gp_Pnt
         copy = surface.Copy()
@@ -5919,6 +5923,29 @@ class _PreviewSpline:
                                                 dtype=float, count=sequence.Length())
                                     for sequence in (copy.UKnotSequence(), copy.VKnotSequence()))
         self.udegree, self.vdegree = copy.UDegree(), copy.VDegree()
+        if bounds is not None and surface.IsUPeriodic():
+            row, self.uknots = self._reach(self.uknots, self.udegree, surface.NbUPoles(), *bounds[:2])
+            self.poles = self.poles[row]
+        if bounds is not None and surface.IsVPeriodic():
+            column, self.vknots = self._reach(self.vknots, self.vdegree, surface.NbVPoles(), *bounds[2:])
+            self.poles = self.poles.reshape(-1, columns, 4)[:, column].reshape(len(self.poles), -1)
+
+    @staticmethod
+    def _reach(knots, degree, count, low, high):
+        """The indices of the poles, and the flat knots, of as many periods of
+        a direction with `count` poles in each as reach from `low` to `high`,
+        given the flat knots of its first period."""
+        import numpy as np
+        size = len(knots) - degree - 1
+        first, period = knots[degree], knots[size] - knots[degree]
+        # A face ending on a seam does not reach past it by rounding.
+        start = math.floor((low - first) / period + 1e-9)
+        end = max(start + 1, math.ceil((high - first) / period - 1e-9))
+        if (start, end) == (0, 1):
+            return slice(None), knots
+        # Poles repeat, and knots advance by the period, every `count` indices.
+        turns, index = np.divmod(np.arange(start * count, end * count + size - count + degree + 1), count)
+        return index[:-degree - 1], knots[index] + turns * period
 
     def ubasis(self, parameters, order=0):
         return _preview_spline_basis(self.uknots, self.udegree, parameters, order)
@@ -6746,7 +6773,7 @@ def _preview_grid_meshes(faces, angle):
         if bounds is None:
             return None
         # Plan before reading every boundary node: most faces are declined.
-        spline = _PreviewSpline(face.GetSurface().BSpline())
+        spline = _PreviewSpline(face.GetSurface().BSpline(), bounds)
         samples = _preview_grid_samples(spline, bounds)
         if _preview_grid_sheared(samples):
             return spline, samples, None
