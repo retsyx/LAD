@@ -296,9 +296,10 @@ struct ProjectDemonstrationDock: View {
         .accessibilityValue(title)
     }
 
+    /// A single step's title and stop, below its caption when it has one.
     @ViewBuilder
     private func liveControls(_ display: ProjectDemonstrationDisplay) -> some View {
-        HStack(spacing: 9) {
+        let controls = HStack(spacing: 9) {
             Circle().fill(Palette.agent).frame(width: 9, height: 9)
                 .background(Circle().fill(Palette.agent.opacity(0.22)).frame(width: 15, height: 15))
                 .accessibilityHidden(true)
@@ -310,12 +311,17 @@ struct ProjectDemonstrationDock: View {
             stopButton
         }
         .fixedSize()
-        .padding(.leading, 11).padding(.trailing, 6)
-        .frame(height: 30)
-        .background(Palette.panel.opacity(0.95), in: Self.pill)
-        .overlay(Self.pill.strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Demonstration")
+        if let caption = display.frame.caption {
+            panel(caption: caption) { controls }
+        } else {
+            controls
+                .padding(.leading, 11).padding(.trailing, 6)
+                .frame(height: 30)
+                .background(Palette.panel.opacity(0.95), in: Self.pill)
+                .overlay(Self.pill.strokeBorder(Palette.agent.opacity(0.75), lineWidth: 1))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Demonstration")
+        }
     }
 
     /// Caption, previous, play, next, one segment per step, the step count,
@@ -325,15 +331,7 @@ struct ProjectDemonstrationDock: View {
         let count = demonstration.steps.count
         let step = display.frame.step
         let ended = display.isAtEnd && !display.isPlaying
-        return VStack(spacing: 9) {
-            Text(display.frame.caption ?? "")
-                .font(.system(size: 13)).foregroundStyle(Color(white: 0.95))
-                .multilineTextAlignment(.center).lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, minHeight: 18)
-                .padding(.horizontal, 6)
-                .accessibilityLabel("Caption")
-                .accessibilityValue(display.frame.caption ?? "")
+        return panel(caption: display.frame.caption ?? "") {
             HStack(spacing: 4) {
                 transportButton("backward.end.fill", label: "Previous step") { state.stepDemonstration(by: -1) }
                 Button { state.toggleDemonstrationPlayback() } label: {
@@ -393,13 +391,29 @@ struct ProjectDemonstrationDock: View {
                 stopButton
             }
         }
+    }
+
+    /// A step's caption over the demonstration's controls, as wide as they
+    /// need up to a limit.
+    private func panel<Controls: View>(caption: String, @ViewBuilder controls: () -> Controls) -> some View {
+        VStack(spacing: 9) {
+            Text(caption)
+                .font(.system(size: 13)).foregroundStyle(Color(white: 0.95))
+                .multilineTextAlignment(.center).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 18)
+                .padding(.horizontal, 6)
+                .accessibilityLabel("Caption")
+                .accessibilityValue(caption)
+            controls()
+        }
         .padding(.horizontal, 12).padding(.top, 11).padding(.bottom, 9)
-        .frame(maxWidth: 620)
         .background(Color(red: 0.094, green: 0.106, blue: 0.125).opacity(0.96), in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Palette.agent.opacity(0.6), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 15, y: 10)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Demonstration")
+        .frame(maxWidth: 620)
     }
 
     private func transportButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
