@@ -116,6 +116,93 @@ final class TextSurfaceRenderTests: XCTestCase {
         try assertBackgrounds(of: view, in: window, [(sentinel.background, .red), (sentinel.found, NSColor(Palette.accent))])
     }
 
+    /// Selected and found text shows across its own letters and no others
+    /// where text runs from right to left, also when it mixes directions, so
+    /// that text in one piece shows in several stretches of a line.
+    func testHighlightsCoverTheirTextInEitherDirection() throws {
+        // At 110 points, lines of this end in a word, a digit and a letter that
+        // run left to right, each before a space that hangs.
+        let hanging = "הזזנו את Hinge לדלת הציר ב־ 5 מילימטר أيضا عليكم x السلام עליכם"
+        // The stretches are counted on each line by hand.
+        let cases: [(text: String, part: String, width: CGFloat, stretches: [Int])] = [
+            ("הציר החדש מוכן", "החדש", 300, [1]),
+            ("הציר החדש מוכן", "הציר החדש מוכן", 300, [1]),
+            ("السلام عليكم ورحمة", "عليكم", 300, [1]),
+            ("بَيْتٌ كَبِيرٌ جَدِيدٌ", "كَبِيرٌ", 300, [1]),
+            ("Hinge ציר לדלת 25 mm wide", "nge צי", 300, [2]),
+            ("Hinge ציר לדלת 25 mm wide", "25 mm", 300, [2]),
+            ("Hinge ציר לדלת 25 mm wide", "inge", 300, [1]),
+            ("הציר abc 123 לדלת", "123 לד", 300, [2]),
+            ("הציר abc 123 לדלת", "abc 12", 300, [1]),
+            ("The new lid is הציר החדש שהוספנו לדלת and more", "lid is הציר החדש שהוספנו לדלת and", 130, [1, 1, 1]),
+            ("The הציר החדש is now outside לדלת too", "החדש is now outside לד", 130, [2, 2]),
+            (hanging, hanging, 110, [1, 1, 1, 1]),
+            (hanging, "את H", 110, [2, 0, 0, 0]),
+            (hanging, " לדלת הציר ב־ 5", 110, [0, 1, 0, 0])
+        ]
+        for alignment in [NSTextAlignment.natural, .right] {
+            // On the right, a space that ends a line has a place of its own.
+            for (string, part, width, stretches) in cases where alignment == .natural || !part.hasPrefix(" ") {
+                let range = (string as NSString).range(of: part), all = NSRange(location: 0, length: (string as NSString).length)
+                /// The text with letters only where told.
+                func text(_ shown: [NSRange]) -> NSAttributedString {
+                    let style = NSMutableParagraphStyle()
+                    style.alignment = alignment
+                    let text = NSMutableAttributedString(string: string, attributes: [
+                        .font: ConversationText.font, .foregroundColor: NSColor.clear, .paragraphStyle: style
+                    ])
+                    for range in shown { text.addAttribute(.foregroundColor, value: NSColor.white, range: range) }
+                    return text
+                }
+                let before = NSRange(location: 0, length: range.location)
+                let after = NSRange(location: NSMaxRange(range), length: all.length - NSMaxRange(range))
+                for library in [false, true] {
+                    func surface(_ text: NSAttributedString, found: [NSRange] = []) throws -> (window: NSWindow, view: NSTextView) {
+                        guard library else { return try message(text, width: width, highlights: found, current: found.first) }
+                        let (window, view) = reader(text, size: NSSize(width: width + 40, height: 160))
+                        view.highlight(found, current: found.first)
+                        return (window, view)
+                    }
+                    let clear = try surface(text([])), own = try surface(text([range])), others = try surface(text([before, after]))
+                    let found = try surface(text([]), found: [range]), selected = try surface(text([]))
+                    defer { for surface in [clear, own, others, found, selected] { surface.window.close() } }
+                    selected.view.setSelectedRange(range)
+                    let manager = try XCTUnwrap(clear.view.layoutManager), backdrop = try XCTUnwrap(clear.window.contentView)
+                    var lines: [NSRect] = []
+                    manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) { line, _, _, _, _ in
+                        lines.append(clear.view.convert(line.offsetBy(dx: 0, dy: clear.view.textContainerOrigin.y), to: backdrop))
+                    }
+                    for scale: CGFloat in [1, 2] {
+                        let blank = try render(backdrop, scale: scale)
+                        /// The columns something shows in on each line.
+                        func columns(_ window: NSWindow, by tolerance: Int, inset: CGFloat = 0) throws -> [Set<Int>] {
+                            let points = try render(try XCTUnwrap(window.contentView), scale: scale).points(differingFrom: blank, by: tolerance)
+                            return lines.map { line in
+                                let rows = blank.pixels(of: line.insetBy(dx: 0, dy: inset), in: backdrop)
+                                return Set(points.filter { rows.minY < $0.y && $0.y < rows.maxY }.map { Int($0.x) })
+                            }
+                        }
+                        // Tails of letters can reach into the line below.
+                        let own = try columns(own.window, by: 60, inset: 3), others = try columns(others.window, by: 60, inset: 3)
+                        for (kind, window) in [("found", found.window), ("selected", selected.window)] {
+                            let name = "\(kind) “\(part)” in “\(string)”, \(library ? "library" : "conversation") at \(scale)x, alignment \(alignment.rawValue)"
+                            let shown = try columns(window, by: 4)
+                            XCTAssertEqual(shown.map { columns in columns.filter { !columns.contains($0 - 1) }.count }, stretches, name)
+                            for line in lines.indices {
+                                // Letters reach a little past their own width.
+                                let near = Int(1.5 * scale)
+                                let missed = own[line].filter { column in !shown[line].contains { abs($0 - column) <= near } }
+                                XCTAssertTrue(missed.isEmpty, "\(name): letters without a highlight at \(missed.sorted())")
+                                let wrong = others[line].filter { column in (column - near...column + near).allSatisfy(shown[line].contains) }
+                                XCTAssertTrue(wrong.isEmpty, "\(name): other letters highlighted at \(wrong.sorted())")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Text nested or tabulated past what a pane has room for still shows, at
     /// the narrowest pane.
     func testDeeplyNestedAndWideTextShows() throws {

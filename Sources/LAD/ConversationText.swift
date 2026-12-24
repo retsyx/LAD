@@ -289,17 +289,26 @@ class ConversationLayoutManager: NSLayoutManager {
         context?.shouldAntialias = true
         defer { context?.shouldAntialias = antialiased }
         color.setFill()
+        // Asking where text shows writes over the rectangles passed here.
+        let filled = Array(UnsafeBufferPointer(start: rectArray, count: rectCount))
         let highlights = highlightRects(for: charRange).map { $0.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y) }
-        assert(Self.highlights(highlights, lieWithin: UnsafeBufferPointer(start: rectArray, count: rectCount)),
+        assert(Self.highlights(highlights, lieWithin: filled),
                "A highlight lies outside the area AppKit fills for its text.")
         for rect in highlights { rect.fill(using: .sourceOver) }
     }
 
     /// Whether each highlight lies within the rectangles AppKit fills for the
-    /// same text, to within a point of rounding.
-    static func highlights(_ highlights: [NSRect], lieWithin filled: UnsafeBufferPointer<NSRect>) -> Bool {
-        highlights.allSatisfy { highlight in
-            highlight.isEmpty || filled.contains { $0.insetBy(dx: -1, dy: -1).contains(highlight) }
+    /// same text, to within a point of rounding. AppKit fills no width for a
+    /// letter on its own where the spaces that end its line hang.
+    static func highlights(_ highlights: [NSRect], lieWithin filled: [NSRect]) -> Bool {
+        let filled = filled.sorted { $0.minX < $1.minX }
+        return highlights.allSatisfy { highlight in
+            // Text in both directions can fill several rectangles side by side.
+            var reached = highlight.minX
+            for area in filled where area.minY - 1 <= highlight.minY && highlight.maxY <= area.maxY + 1 && area.minX - 1 <= reached {
+                reached = max(reached, area.width == 0 && area.minX >= highlight.minX - 1 ? highlight.maxX : area.maxX + 1)
+            }
+            return highlight.isEmpty || highlight.maxX <= reached
         }
     }
 
@@ -308,7 +317,7 @@ class ConversationLayoutManager: NSLayoutManager {
         let text = storage.string as NSString
         let glyphs = glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
         var rects: [NSRect] = []
-        enumerateLineFragments(forGlyphRange: glyphs) { fragment, used, _, lineGlyphs, _ in
+        enumerateLineFragments(forGlyphRange: glyphs) { fragment, used, container, lineGlyphs, _ in
             var range = NSIntersectionRange(lineGlyphs, glyphs)
             while range.length > 0 {
                 let character = text.character(at: self.characterIndexForGlyph(at: NSMaxRange(range) - 1))
@@ -322,12 +331,68 @@ class ConversationLayoutManager: NSLayoutManager {
                 ascent = max(ascent, font.ascender)
                 descent = max(descent, -font.descender)
             }
-            let start = self.location(forGlyphAt: range.location)
-            let end = NSMaxRange(range) < NSMaxRange(lineGlyphs) ? fragment.minX + self.location(forGlyphAt: NSMaxRange(range)).x : used.maxX
-            let baseline = fragment.minY + start.y
-            rects.append(NSRect(x: fragment.minX + start.x, y: baseline - ascent, width: max(0, end - fragment.minX - start.x),
-                                height: ascent + descent))
+            let baseline = fragment.minY + self.location(forGlyphAt: range.location).y
+            rects += self.stretches(of: range, in: characters, line: lineGlyphs, fragment: fragment, used: used, container: container).map {
+                NSRect(x: $0.left, y: baseline - ascent, width: max(0, $0.right - $0.left), height: ascent + descent)
+            }
         }
         return rects
+    }
+
+    /// Where glyphs of a line show across it. Those of text in both directions
+    /// can show in several places, and in another order than they are read.
+    private func stretches(of glyphs: NSRange, in characters: NSRange, line: NSRange, fragment: NSRect, used: NSRect,
+                           container: NSTextContainer) -> [(left: CGFloat, right: CGFloat)] {
+        // How deep each glyph is in text of the other direction: even where it
+        // runs to the right, and 0 only in a paragraph that does so too.
+        // Glyphs in a row at one level show side by side.
+        var levels = [UInt8](repeating: 0, count: line.length)
+        getGlyphs(in: line, glyphs: nil, properties: nil, characterIndexes: nil, bidiLevels: &levels)
+        let text = textStorage?.string as NSString? ?? "", lineEnd = NSMaxRange(line)
+        func left(_ glyph: Int) -> CGFloat { fragment.minX + location(forGlyphAt: glyph).x }
+        func isVisible(_ glyph: Int) -> Bool {
+            guard let character = Unicode.Scalar(text.character(at: characterIndexForGlyph(at: glyph))) else { return true }
+            return !character.properties.isWhitespace && !character.properties.isDefaultIgnorableCodePoint
+        }
+        var end = NSMaxRange(glyphs)
+        if levels.contains(where: { $0 > 0 }), let last = (line.location..<lineEnd).last(where: isVisible) {
+            // Spaces that end a line of right-to-left text can hang where its
+            // leftmost letter shows, without a place of their own.
+            let leftmost = (line.location...last).lazy.map(left).min()
+            while end > max(glyphs.location, last + 1), left(end - 1) == leftmost { end -= 1 }
+        }
+        var stretches: [(left: CGFloat, right: CGFloat)] = [], start = glyphs.location
+        while start < end {
+            let level = levels[start - line.location]
+            let next = (start..<end).first { levels[$0 - line.location] != level } ?? end
+            if level == 0, next == lineEnd || levels[next - line.location] == 0 {
+                stretches.append((left(start), next == lineEnd ? used.maxX : left(next)))
+            } else {
+                // By characters, as Arabic letters can share a glyph.
+                let run = characterRange(forGlyphRange: NSRange(location: start, length: next - start), actualGlyphRange: nil)
+                let own = NSIntersectionRange(run, characters)
+                var count = 0
+                let areas = rectArray(forCharacterRange: own, withinSelectedCharacterRange: NSRange(location: NSNotFound, length: 0),
+                                      in: container, rectCount: &count)
+                let shown = UnsafeBufferPointer(start: areas, count: count).map { (left: $0.minX, right: $0.maxX) }
+                if shown.allSatisfy({ $0.left == $0.right }), isVisible(start), own == run {
+                    // AppKit finds no width for a leftmost letter on its own
+                    // where spaces hang. It reaches to what shows beside it.
+                    let beside = (line.location..<lineEnd).lazy.filter { $0 < start || $0 >= next }.map(left).filter { $0 > left(start) }.min()
+                    stretches.append((left(start), beside ?? used.maxX))
+                } else {
+                    stretches += shown
+                }
+            }
+            start = next
+        }
+        // Stretches that touch show as one, without a seam.
+        return stretches.sorted { $0.left < $1.left }.reduce(into: []) { joined, stretch in
+            if let last = joined.last, stretch.left <= last.right + 0.01 {
+                joined[joined.count - 1].right = max(last.right, stretch.right)
+            } else {
+                joined.append(stretch)
+            }
+        }
     }
 }
