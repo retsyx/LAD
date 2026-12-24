@@ -6335,7 +6335,8 @@ class _PreviewNativeMesh:
     the faces Delabella and the grids meshed, and `planes` the planes with
     many trim nodes, whichever meshed them. A `retry` meshes every face with
     the triangulator of its parameters, as BRepMesh_IncrementalMesh does,
-    except the planes that triangulator would or might take long on.
+    except the planes that triangulator would or might take long on and, for
+    Delabella, the extrusions.
     """
 
     def __del__(self):
@@ -6398,8 +6399,10 @@ class _PreviewNativeMesh:
         for index in planar + structured:
             faces[index].SetStatus(IMeshData_Reused)
         if retry:
-            # Delabella might not finish on a plane NumPy could not mesh.
-            slow = [index for index in dense if index not in planar] if delabella else []
+            # Delabella might not finish on a plane NumPy could not mesh. The
+            # extrusions around a patch keep their meshes.
+            slow = [index for index in dense if index not in planar] + [
+                index for index in self.extrusions() if not faces[index].IsSet(IMeshData_Reused)] if delabella else []
         # Each pass skips the other's faces as if their meshes were reused.
         for index in slow:
             faces[index].SetStatus(IMeshData_Reused)
@@ -6422,6 +6425,12 @@ class _PreviewNativeMesh:
             faces[index].UnsetStatus(IMeshData_Reused)
         self.planes = [faces[index].GetFace() for index in planes]
         self.structured = [faces[index].GetFace() for index in structured]
+
+    def extrusions(self):
+        """The indices of the model's faces that Delabella leaves without triangles."""
+        from OCP.GeomAbs import GeomAbs_SurfaceType
+        extrusion = int(GeomAbs_SurfaceType.GeomAbs_SurfaceOfExtrusion)
+        return [index for index, kind in enumerate(_preview_surface_kinds(self._faces)) if kind == extrusion]
 
     def IsDone(self):
         return True  # As BRepMesh_IncrementalMesh, which reports failures per face.
@@ -6487,7 +6496,7 @@ def _preview_mesh(shape, solids, tolerance):
         if algorithm == mixed:
             return _PreviewNativeMesh(target, parameters)
         parameters.MeshAlgo = algorithm
-        return (_PreviewNativeMesh(target, parameters, retry=True) if perforated
+        return (_PreviewNativeMesh(target, parameters, retry=True) if perforated or extruded and algorithm == delabella
                 else BRepMesh_IncrementalMesh(target, parameters))
 
     def compound(shapes):
@@ -6651,6 +6660,7 @@ def _preview_mesh(shape, solids, tolerance):
                                         for solid_index in group["solids"]
                                         for local_index, (face, edges) in enumerate(faces[solid_index])], [0, 0])
     pending = [group for group in groups if not candidate(group, mesher, prefetched=prefetched)]
+    extruded = bool(pending and mesher.extrusions())
     for group in pending:
         if not any(faces[solid_index][local_index][0].IsPartner(other)
                    for other in mesher.delabella + mesher.structured for solid_index, local_index in group["failed"]):

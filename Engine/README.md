@@ -524,8 +524,9 @@ from them, so the patch meets them without cracks; faces outside it keep their
 accepted meshes and are not audited again. If healing still changes a shared
 edge, the face's group is remeshed whole: the solids sharing native faces or edges
 (located instances and split solids). Other groups keep their first mesh. The
-independent Delabella triangulator is tried at the original angle before a finer
-boundary angle, which multiplies the triangles of long curved trims. No face may
+independent Delabella triangulator, with Watson for extrusions, is tried at the
+original angle before a finer boundary angle, which multiplies the triangles of
+long curved trims. No face may
 stay coarser than the setting that passes, so a finer angle or deflection remeshes
 the whole group, but a finer angle only once the failed face passes it alone, with
 the edges its patch would give it. A face whose first mesh used Delabella then

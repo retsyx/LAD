@@ -80,11 +80,11 @@ class PreviewMeshRetryTests(unittest.TestCase):
             return read(face, poly, location, *triangulation)
 
         def capture(mesher, algorithm=None):
-            def mesh(native, parameters):
+            def mesh(native, parameters, retry=False):
                 meshed.append((len(worker._shape_entities(cq.Shape.cast(native), "Solid")),
-                               algorithm or parameters.MeshAlgo, parameters.Angle, parameters.Deflection,
-                               len(worker._shape_entities(cq.Shape.cast(native), "Face"))))
-                result = mesher(native, parameters)
+                               parameters.MeshAlgo if retry else algorithm or parameters.MeshAlgo, parameters.Angle,
+                               parameters.Deflection, len(worker._shape_entities(cq.Shape.cast(native), "Face"))))
+                result = mesher(native, parameters, retry=True) if retry else mesher(native, parameters)
                 # Reversed winding faces the exact surface normals: a genuinely
                 # inward candidate for both batch acceptance and per-face audit.
                 for face in worker._shape_entities(cq.Shape.cast(native), "Face"):
@@ -181,6 +181,30 @@ class PreviewMeshRetryTests(unittest.TestCase):
         self.assert_one_discretization_per_edge(shape)
         self.assertEqual(len(preview["topology"]["faces"]), 10)
         self.assertEqual(set(preview["triangleFaces"]), set(range(10)))
+
+    def test_a_delabella_retry_leaves_extrusions_to_watson(self):
+        # Delabella gives a side extruded from an ellipse, spline or text no triangles.
+        for failed, patch in (("bottom", 3), ("boss", 4)):
+            with self.subTest(failed=failed):
+                shape = cq.Workplane().ellipse(12, 7).extrude(4).union(
+                    cq.Workplane(origin=(0, 0, 4)).circle(3).extrude(3)).val()
+                kinds = {face.geomType(): face for face in worker._shape_entities(shape, "Face")}
+                side, bottom = kinds["EXTRUSION"], next(face for face in worker._shape_entities(shape, "Face")
+                                                        if abs(face.Center().z) < 1e-6)
+                failing = bottom if failed == "bottom" else kinds["CYLINDER"]
+                sides = []
+
+                def fails(face):
+                    sides.append(BRep_Tool.Triangulation_s(side.wrapped, TopLoc_Location()))
+                    return face.isSame(failing)
+
+                preview, audited, meshed = self.preview_failing_once(shape, fails)
+                self.assertEqual([attempt[:3] + attempt[4:] for attempt in meshed],
+                                 [(0, FIRST, 0.15, 5), (0, DELABELLA, 0.16, patch)])
+                self.assertEqual(sides[0] is BRep_Tool.Triangulation_s(side.wrapped, TopLoc_Location()), failed == "boss",
+                                 "The side is remeshed with the bottom, and only lends its trim to the plate's top.")
+                self.assert_one_discretization_per_edge(shape)
+                self.assertEqual(set(preview["triangleFaces"]), set(range(5)))
 
     def test_a_retry_reads_the_failed_face_as_the_array_passes_do(self):
         shape = bossed_bar()

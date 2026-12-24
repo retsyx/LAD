@@ -228,6 +228,14 @@ class PreviewTrimmedSurfaceTests(unittest.TestCase):
                 self.assertEqual(preview['parts'], parts)
                 self.assert_complete_native_coverage(shape, preview)
 
+    def test_ball_that_needs_several_retries_beside_an_elliptical_hole_is_complete(self):
+        # The ball folds at the first settings, and each retry remeshes the hole's extruded side with it.
+        ball = cq.Solid.makeSphere(20, angleDegrees1=-90, angleDegrees2=90).cut(
+            cq.Solid.makeBox(80, 80, 80, cq.Vector(-40, -40, -96)))
+        shape = ball.cut(cq.Workplane('YZ').center(-4, 10).ellipse(4, 2).extrude(40).val())
+        self.assertIn('EXTRUSION', [face.geomType() for face in shape.Faces()])
+        self.assert_complete_native_coverage(shape, worker.make_preview(shape))
+
     def test_inward_native_candidates_fail_with_a_scoped_face_diagnostic(self):
         shape = cq.Solid.makeBox(2, 3, 4)
 
