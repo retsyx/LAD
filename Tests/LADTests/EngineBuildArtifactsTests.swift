@@ -130,6 +130,24 @@ final class EngineBuildArtifactsTests: XCTestCase {
         XCTAssertEqual(info.st_mode & 0o777, 0o500)
     }
 
+    /// LAD can quit during a removal. What is left then must still have its
+    /// marker, or no later cleanup removes it.
+    func testARemovalDeletesTheMarkerLast() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for _ in 0..<20 {
+            var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+            let folder = try XCTUnwrap(owner?.folder)
+            for number in 0..<200 { try Data().write(to: folder.appendingPathComponent("file-\(number)")) }
+            let marker = folder.appendingPathComponent(".lad-build-lease").path
+            XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+            owner = nil
+            let deadline = ContinuousClock.now + .seconds(20)
+            while access(marker, F_OK) == 0, ContinuousClock.now < deadline {}
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [], [])
+        }
+    }
+
     func testUnmarkedAndSymlinkedDirectoriesArePreserved() throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

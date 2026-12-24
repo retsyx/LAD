@@ -83,10 +83,12 @@ final class EngineBuildArtifacts: @unchecked Sendable {
     /// Once a build's results are decoded, its request, staged inputs, logs,
     /// worker scratch files and result JSON are never read again. Only the
     /// named native outputs stay for export and measurement.
-    func discardAll(except retained: Set<String>) {
+    func discardAll(except retained: Set<String>) { Self.removeContents(of: folder, except: retained) }
+
+    private static func removeContents(of folder: URL, except retained: Set<String> = []) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
-        for name in names where name != Self.leaseName && !retained.contains(name) {
-            Self.remove(folder.appendingPathComponent(name))
+        for name in names where name != leaseName && !retained.contains(name) {
+            remove(folder.appendingPathComponent(name))
         }
     }
 
@@ -171,6 +173,9 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         var current = stat()
         guard Darwin.lstat(folder.path, &current) == 0,
               current.st_dev == directoryInfo.st_dev, current.st_ino == directoryInfo.st_ino else { return false }
+        // The marker goes last: a removal cut short, as when LAD quits, is
+        // finished by the next cleanup, which skips folders without one.
+        removeContents(of: folder)
         return remove(folder)
     }
 }
