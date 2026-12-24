@@ -9,21 +9,42 @@ enum ProjectArchive {
     static let formatVersion = 4
     private static let maximumAssetBytes = ProjectStore.maximumFileBytes
 
+    /// What an asset key stands for. An activity image's bytes stay in its file.
+    enum Asset: Equatable {
+        case data(Data), image(ProjectActivityImage)
+
+        var byteCount: Int {
+            switch self {
+            case .data(let data): return data.count
+            case .image(let image): return image.byteCount
+            }
+        }
+
+        func data() throws -> Data {
+            switch self {
+            case .data(let data): return data
+            case .image(let image): return try image.data()
+            }
+        }
+    }
+
     struct Snapshot {
         var metadata: Data
-        var assets: [String: Data]
+        var assets: [String: Asset]
     }
 
     /// Separate metadata from exact asset bytes without ever base64-encoding them.
     static func split(_ project: LADProject) throws -> Snapshot {
-        var archive = try document(project)
-        let assets = archive.assets
-        archive.assets = [:]
-        return Snapshot(metadata: try encoder().encode(archive), assets: assets)
+        var writer = AssetWriter()
+        let archive = try document(project, writer: &writer)
+        return Snapshot(metadata: try encoder().encode(archive), assets: writer.assets)
     }
 
     static func encode(_ project: LADProject) throws -> Data {
-        let data = try encoder().encode(document(project))
+        var writer = AssetWriter()
+        var archive = try document(project, writer: &writer)
+        archive.assets = try writer.assets.mapValues { try $0.data() }
+        let data = try encoder().encode(archive)
         guard data.count <= ProjectStore.maximumFileBytes else {
             throw invalid("File exceeds the 1,024 MB design limit.")
         }
@@ -36,8 +57,8 @@ enum ProjectArchive {
         return encoder
     }
 
-    private static func document(_ project: LADProject) throws -> Document {
-        var writer = AssetWriter()
+    /// The design without its assets, which go to the writer.
+    private static func document(_ project: LADProject, writer: inout AssetWriter) throws -> Document {
         let messages = try project.messages.map { try ArchivedMessage($0, writer: &writer) }
         let revisions = try project.revisions.map { try ArchivedRevision($0, writer: &writer) }
         let taskAudits = try project.taskAudits?.map { try ArchivedTaskAudit($0, writer: &writer) }
@@ -55,7 +76,7 @@ enum ProjectArchive {
                                library: library, libraryExpandedFolderIDs: project.libraryExpandedFolderIDs,
                                saveNewCopiesLibrary: project.saveNewCopiesLibrary, taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
-                               draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: writer.assets)
+                               draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: [:])
         return archive
     }
 
@@ -68,8 +89,9 @@ enum ProjectArchive {
 
     /// Restores the application model with the archive's history limits, asset
     /// roles and reference checks. Package readers have already verified each
-    /// asset's bytes against its hash.
-    static func restore(_ archive: Document, verifiedAssets: Bool = false) throws -> LADProject {
+    /// asset's bytes against its hash, and pass the images only activity shows
+    /// without their bytes.
+    static func restore(_ archive: Document, images: [String: ProjectActivityImage] = [:], verifiedAssets: Bool = false) throws -> LADProject {
         guard archive.formatVersion == formatVersion else {
             throw invalid("Unsupported format version \(archive.formatVersion).")
         }
@@ -89,14 +111,14 @@ enum ProjectArchive {
                 events += task.events.count
             }
         }
-        var reader = try AssetReader(assets: archive.assets, verified: verifiedAssets)
+        var reader = try AssetReader(assets: archive.assets, images: images, verified: verifiedAssets)
         let messages = try archive.messages.map { try $0.restored(reader: &reader) }
         let revisions = try archive.revisions.map { try $0.restored(reader: &reader) }
         let taskAudits = try archive.taskAudits?.map { try $0.restored(reader: &reader) }
         let queuedRequests = try archive.queuedRequests?.map { try $0.restored(reader: &reader) }
         let draftAttachments = try archive.draftAttachments?.map { try $0.restored(reader: &reader) }
         let library = try archive.library?.map { try $0.restored(reader: &reader) }
-        guard reader.usedAssets.count == archive.assets.count else {
+        guard reader.usedAssets.count == archive.assets.count + images.count else {
             throw invalid("The design contains an unreferenced file asset.")
         }
         // The application uses its existing in-memory model. The disk format
@@ -190,6 +212,9 @@ enum ProjectArchive {
             events = try task.events.map { try ArchivedActivityEvent($0, writer: &writer) }
         }
 
+        /// The assets an open design has in memory.
+        var textAssetKeys: [String] { task.assetKeys + events.flatMap(\.textAssetKeys) }
+
         private enum CodingKeys: String, CodingKey { case events }
 
         init(from decoder: Decoder) throws {
@@ -267,15 +292,15 @@ enum ProjectArchive {
             else { inputAsset = try event.input.map { try writer.store(Data($0.utf8), role: .activity) } }
             if let old, old.event.output == event.output { outputAsset = old.record.outputAsset }
             else { outputAsset = try event.output.map { try writer.store(Data($0.utf8), role: .activity) } }
-            if let old, old.event.imageData == event.imageData { imageAsset = old.record.imageAsset }
-            else { imageAsset = try event.imageData.map { try writer.store($0, role: .activityImage) } }
+            if let old, old.event.image == event.image { imageAsset = old.record.imageAsset }
+            else { imageAsset = try event.image.map { try writer.store($0) } }
             if let old, old.event.files == event.files { files = old.record.files }
             else { files = try event.files?.map { try ArchivedActivityFile($0, writer: &writer) } }
         }
 
-        var assetKeys: [String] {
-            [inputAsset, outputAsset, imageAsset].compactMap { $0 } + (files?.map(\.dataAsset) ?? [])
-        }
+        var assetKeys: [String] { textAssetKeys + (imageAsset.map { [$0] } ?? []) }
+        /// The assets an open design has in memory.
+        var textAssetKeys: [String] { [inputAsset, outputAsset].compactMap { $0 } + (files?.map(\.dataAsset) ?? []) }
 
         private enum CodingKeys: String, CodingKey {
             case id, date, category, title, status, inputAsset, outputAsset, imageAsset, durationSeconds, files
@@ -302,7 +327,7 @@ enum ProjectArchive {
                                  output: try outputAsset.map { try reader.text($0, role: .activity) },
                                  durationSeconds: durationSeconds,
                                  files: try files?.map { try $0.restored(reader: &reader) },
-                                 imageData: try imageAsset.map { try reader.data($0, role: .activityImage) })
+                                 image: try imageAsset.map { try reader.image($0) })
         }
     }
 
@@ -658,29 +683,40 @@ enum ProjectArchive {
     }
 
     struct AssetWriter {
-        var assets: [String: Data] = [:]
+        var assets: [String: Asset] = [:]
         private var totalAssetBytes = 0
 
         mutating func store(_ bytes: Data, role: AssetRole) throws -> String {
             try validateSize(bytes.count, role: role)
             let key = SHA256.hexDigest(bytes)
-            if let existing = assets[key] {
-                guard existing == bytes else { throw invalid("File assets have conflicting integrity hashes.") }
-            } else {
-                try addBytes(bytes.count, to: &totalAssetBytes, limit: maximumAssetBytes)
-                assets[key] = bytes
+            if case .data(let existing) = assets[key], existing != bytes {
+                throw invalid("File assets have conflicting integrity hashes.")
             }
+            try add(.data(bytes), key: key)
             return key
+        }
+
+        mutating func store(_ image: ProjectActivityImage) throws -> String {
+            try validateSize(image.byteCount, role: .activityImage)
+            if assets[image.sha256] == nil { try add(.image(image), key: image.sha256) }
+            return image.sha256
+        }
+
+        private mutating func add(_ asset: Asset, key: String) throws {
+            if assets[key] == nil { try addBytes(asset.byteCount, to: &totalAssetBytes, limit: maximumAssetBytes) }
+            assets[key] = asset
         }
     }
 
     struct AssetReader {
         var assets: [String: Data]
+        var images: [String: ProjectActivityImage]
         var usedAssets: Set<String> = []
         private var decodedText: [String: String] = [:]
 
-        init(assets: [String: Data], verified: Bool = false) throws {
+        init(assets: [String: Data], images: [String: ProjectActivityImage] = [:], verified: Bool = false) throws {
             var total = 0
+            for image in images.values { try addBytes(image.byteCount, to: &total, limit: maximumAssetBytes) }
             for (key, bytes) in assets {
                 try addBytes(bytes.count, to: &total, limit: maximumAssetBytes)
                 guard validKey(key), verified || SHA256.hexDigest(bytes) == key else {
@@ -688,6 +724,20 @@ enum ProjectArchive {
                 }
             }
             self.assets = assets
+            self.images = images
+        }
+
+        /// An activity image. One that something else in the design needs too
+        /// is in memory anyway, and shares it.
+        mutating func image(_ key: String) throws -> ProjectActivityImage {
+            if let image = images[key] {
+                try validateSize(image.byteCount, role: .activityImage)
+                usedAssets.insert(key)
+                return image
+            }
+            let image = ProjectActivityImage(try data(key, role: .activityImage))
+            images[key] = image
+            return image
         }
 
         mutating func data(_ key: String, role: AssetRole) throws -> Data {

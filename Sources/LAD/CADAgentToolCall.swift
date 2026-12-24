@@ -70,7 +70,7 @@ struct CADAgentToolCall {
             onActivity(ProjectActivityEvent(id: id, date: started, category: "tool", title: name,
                 status: result.isError ? "failed" : "completed", input: input, output: CADAgentBridge.json(result.envelope),
                 durationSeconds: Date().timeIntervalSince(started), files: files.isEmpty ? nil : files,
-                imageData: result.isError ? nil : result.image?.data))
+                image: result.isError ? nil : result.image.map { ProjectActivityImage($0.data) }))
             return result
         } catch {
             let canceled = error is CancellationError

@@ -154,7 +154,7 @@ final class ProjectDevelopmentMigrationTests: XCTestCase {
                     item.tasks = project.taskAudits?.count ?? 0
                     item.events = project.taskAudits?.reduce(0) { $0 + $1.events.count } ?? 0
                     item.assets = expected.assets.count
-                    item.assetBytes = expected.assets.values.reduce(0) { $0 + $1.count }
+                    item.assetBytes = expected.assets.values.reduce(0) { $0 + $1.byteCount }
                     let existingOutput = manager.fileExists(atPath: output.path)
                     if existingOutput {
                         guard previous?.sourceSHA256 == item.sourceSHA256,

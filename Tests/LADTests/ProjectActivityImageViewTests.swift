@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ImageIO
 import SwiftUI
 import XCTest
@@ -15,7 +16,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
         let key = ProjectActivityImageKey(taskID: taskID, eventID: event.id)
         let red = try ImageAttachmentTestImage.png(.red, width: 400, height: 300)
         let blue = try ImageAttachmentTestImage.png(.blue, width: 400, height: 300)
-        images.store(red, for: key)
+        images.store(ProjectActivityImage(red), for: key)
 
         let collapsed = fixture(ProjectActivityEventView(event: event, taskID: taskID, images: images))
         XCTAssertEqual(try matchingPixels(.red, in: bitmap(collapsed)), 0,
@@ -30,10 +31,10 @@ final class ProjectActivityImageViewTests: XCTestCase {
 
         // The same event string in another task must never replace this row's
         // image. Tool IDs are task-scoped, including repair attempts.
-        images.store(blue, for: ProjectActivityImageKey(taskID: UUID(), eventID: event.id))
+        images.store(ProjectActivityImage(blue), for: ProjectActivityImageKey(taskID: UUID(), eventID: event.id))
         XCTAssertGreaterThan(try matchingPixels(.red, in: bitmap(expanded)), 1_000)
         XCTAssertEqual(try matchingPixels(.blue, in: bitmap(expanded)), 0)
-        images.store(blue, for: key)
+        images.store(ProjectActivityImage(blue), for: key)
         try await waitForColor(.blue, in: expanded)
         let final = try bitmap(expanded)
         XCTAssertGreaterThan(try matchingPixels(.blue, in: final), 1_000)
@@ -52,7 +53,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
         let event = ProjectActivityEvent(id: "project:tool:screenshot", category: "tool", title: "lad_screenshot",
             status: "completed", output: "{\"content\":[{\"type\":\"image_path\",\"path\":\"/temporary/view.png\"}]}")
         let png = try ImageAttachmentTestImage.png(.green, width: 320, height: 180)
-        images.store(png, for: ProjectActivityImageKey(taskID: taskID, eventID: event.id))
+        images.store(ProjectActivityImage(png), for: ProjectActivityImageKey(taskID: taskID, eventID: event.id))
         let hosted = fixture(ProjectActivityEventView(event: event, taskID: taskID, images: images, initiallyExpanded: true))
         defer { close(hosted) }
         try await waitForColor(.green, in: hosted)
@@ -71,7 +72,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
         defer { images.reset() }
         let png = try ImageAttachmentTestImage.png(.red, width: 400, height: 300)
         var event = renderEvent()
-        event.imageData = png
+        event.image = ProjectActivityImage(png)
         XCTAssertTrue(images.images.isEmpty, "A reopened design has no session images.")
         let hosted = fixture(ProjectActivityEventView(event: event, taskID: UUID(), images: images, initiallyExpanded: true))
         defer { close(hosted) }
@@ -80,6 +81,41 @@ final class ProjectActivityImageViewTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(3)
         while opened.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(try opened.first.map { try Data(contentsOf: $0) }, png)
+    }
+
+    @MainActor
+    func testASavedImageThatCannotBeReadShowsAsAMissingOne() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-unreadable-image-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { ProjectPackage.clearSessionCache(); try? FileManager.default.removeItem(at: folder) }
+        let png = try ImageAttachmentTestImage.png(.red, width: 400, height: 300), url = folder.appendingPathComponent("Design.lad")
+        var missing = renderEvent(), saved = missing
+        saved.image = ProjectActivityImage(png)
+        try ProjectStore.write(LADProject(messages: [], revisions: [], selectedRevisionID: nil, projectID: UUID(), taskAudits: [
+            ProjectTaskAudit(status: "completed", events: [saved],
+                             externalClient: ProjectExternalAgentIdentity(clientID: "helper", name: "Helper"), request: "Render")
+        ]), to: url)
+        func opened() throws -> ProjectActivityEvent {
+            ProjectPackage.clearSessionCache()
+            return try XCTUnwrap(ProjectStore.read(from: url).taskAudits?.first?.events.first)
+        }
+        let readable = fixture(ProjectActivityEventView(event: try opened(), taskID: UUID(), images: ProjectActivityImages(), initiallyExpanded: true))
+        try await waitForColor(.red, in: readable)
+        close(readable)
+
+        let hash = SHA256.hexDigest(png)
+        try Data(repeating: 0, count: png.count).write(to: url.appendingPathComponent("assets/sha256/\(hash.prefix(2))/\(hash)"))
+        let damaged = try opened()
+        XCTAssertNotNil(damaged.image)
+        missing.date = damaged.date
+        let shown = try [damaged, missing].map { event in
+            let hosted = fixture(ProjectActivityEventView(event: event, taskID: UUID(), images: ProjectActivityImages(), initiallyExpanded: true))
+            defer { close(hosted) }
+            return try normalizedPixels(bitmap(hosted)).bytes
+        }
+        XCTAssertEqual(shown[0], shown[1])
     }
 
     @MainActor
@@ -98,7 +134,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
             let event = ProjectActivityEvent(id: "project:server:thread:view", category: "tool", title: "imageView",
                 status: "completed", output: "{\"type\":\"imageView\",\"id\":\"view\",\"path\":\"/removed/large.jpg\"}")
             let key = ProjectActivityImageKey(taskID: taskID, eventID: event.id)
-            images.store(original, for: key)
+            images.store(ProjectActivityImage(original), for: key)
             let hosted = fixture(ProjectActivityEventView(event: event, taskID: taskID, images: images, initiallyExpanded: true))
             defer { close(hosted) }
             try await waitForColor(.red, in: hosted)
@@ -134,7 +170,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
             let taskID = UUID()
             let event = ProjectActivityEvent(id: "project:\(title):original", category: "tool", title: title,
                 status: "completed", output: "{\"path\":\"/removed/original.jpg\",\"type\":\"image_path\"}")
-            images.store(original, for: ProjectActivityImageKey(taskID: taskID, eventID: event.id))
+            images.store(ProjectActivityImage(original), for: ProjectActivityImageKey(taskID: taskID, eventID: event.id))
             let hosted = fixture(ProjectActivityEventView(event: event, taskID: taskID, images: images, initiallyExpanded: true))
             defer { close(hosted) }
             try await waitForColor(.red, in: hosted)

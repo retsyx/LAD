@@ -2,8 +2,8 @@ import AppKit
 import ImageIO
 import SwiftUI
 
-/// The original bytes stay in the session cache. Only expanded results create
-/// a bounded display bitmap, independently of the original image dimensions.
+/// Only expanded results read their image, and hold a bounded display bitmap,
+/// independently of the original image dimensions.
 struct ProjectActivityImagePreview: View {
     var reference: ProjectActivityImageReference
     var images: ProjectActivityImages
@@ -34,9 +34,9 @@ struct ProjectActivityImagePreview: View {
         .accessibilityIdentifier("projectActivityImage-\(reference.id.uuidString)")
         .task(id: reference.id) {
             image = nil; failed = false
-            let data = reference.data
+            let original = reference.image
             let decoded = await Task.detached(priority: .userInitiated) {
-                ProjectActivityImageDecoder.preview(data)
+                (try? original.data()).flatMap(ProjectActivityImageDecoder.preview)
             }.value
             guard !Task.isCancelled else { return }
             if let decoded { image = NSImage(cgImage: decoded, size: .zero) }

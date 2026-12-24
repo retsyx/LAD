@@ -68,7 +68,7 @@ final class ProjectAssetCatalogTests: XCTestCase {
         let snapshot = try ProjectArchive.split(design)
         XCTAssertGreaterThan(snapshot.assets.count, 32_768)
         var document = try JSONDecoder().decode(ProjectArchive.Document.self, from: snapshot.metadata)
-        document.assets = snapshot.assets
+        document.assets = try snapshot.assets.mapValues { try $0.data() }
         XCTAssertEqual(try ProjectArchive.restore(document).taskAudits, design.taskAudits)
     }
 

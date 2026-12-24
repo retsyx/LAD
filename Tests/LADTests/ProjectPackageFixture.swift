@@ -87,7 +87,7 @@ enum ProjectPackageFixture {
             ProjectActivityEvent(id: "change-1", date: date(3), category: "file_change", title: "candidate.py", status: "completed",
                                  files: [ProjectActivityFile(name: "candidate.py", path: "/tmp/task/candidate.py", data: Data(model.script.utf8))]),
             ProjectActivityEvent(id: "render-1", date: date(4), category: "tool", title: "lad_render", status: "completed",
-                                 output: "{\"zoom\":0.1}", durationSeconds: 0.30000000000000004, imageData: png),
+                                 output: "{\"zoom\":0.1}", durationSeconds: 0.30000000000000004, image: ProjectActivityImage(png)),
             ProjectActivityEvent(id: "command-1", date: date(5), category: "command", title: "ls", status: "failed",
                                  input: "ls", output: "", durationSeconds: 0)
         ], additionalUserMessageIDs: [messages[3].id])

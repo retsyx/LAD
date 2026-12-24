@@ -46,10 +46,10 @@ final class ProjectActivityStore: ObservableObject {
     func record(_ incoming: ProjectActivityEvent, taskID: UUID? = nil) {
         guard let id = taskID ?? activeTaskID, let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         var event = ProjectStore.savable(incoming)
-        event.imageData = nil
-        if event.category == "tool", event.status == "completed", let image = incoming.imageData {
+        event.image = nil
+        if event.category == "tool", event.status == "completed", let image = incoming.image {
             if ProjectActivityEvent.savedImageTools.contains(event.title) {
-                if ProjectActivityEvent.isSavedImage(image) { event.imageData = image }
+                if image.isSavable { event.image = image }
             } else if event.title == "imageView" {
                 images.store(image, for: ProjectActivityImageKey(taskID: id, eventID: event.id))
             }
@@ -60,8 +60,8 @@ final class ProjectActivityStore: ObservableObject {
             if event.input == nil { event.input = previous.input }
             if event.output == nil { event.output = previous.output }
             if event.files == nil { event.files = previous.files }
-            if event.imageData == nil, event.category == "tool",
-               ProjectActivityEvent.savedImageTools.contains(event.title) { event.imageData = previous.imageData }
+            if event.image == nil, event.category == "tool",
+               ProjectActivityEvent.savedImageTools.contains(event.title) { event.image = previous.image }
             guard previous != event else { return }
             tasks[index].events[item] = event
             keepWithinRoom(item, ofTask: index)
@@ -70,6 +70,7 @@ final class ProjectActivityStore: ObservableObject {
             tasks[index].events.append(event)
             keepWithinRoom(tasks[index].events.count - 1, ofTask: index)
         }
+        event.image?.moveToFile()
         onChange?()
         scheduleSave()
     }
@@ -84,8 +85,8 @@ final class ProjectActivityStore: ObservableObject {
         files.add(tasks[index].events[item])
         guard files.bytes > uncountedRoom else { uncountedRoom -= files.bytes; return }
         var room = fileRoom()
-        if room < 0, tasks[index].events[item].imageData != nil || tasks[index].events[item].files != nil {
-            tasks[index].events[item].imageData = nil
+        if room < 0, tasks[index].events[item].image != nil || tasks[index].events[item].files != nil {
+            tasks[index].events[item].image = nil
             tasks[index].events[item].files = nil
             let note = "The design is full, so LAD did not keep this step’s image or files."
             tasks[index].events[item].output = tasks[index].events[item].output.map { $0 + "\n\n" + note } ?? note

@@ -158,7 +158,7 @@ struct ProjectStoredFiles {
     mutating func add(_ event: ProjectActivityEvent) {
         add(event.input)
         add(event.output)
-        add(event.imageData)
+        if let image = event.image { add(image.sha256, image.byteCount) }
         for file in event.files ?? [] { add(file.data) }
     }
 

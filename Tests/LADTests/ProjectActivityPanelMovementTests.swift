@@ -34,7 +34,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
         // activity host during consecutive native moves. Expanded image drawing
         // is verified separately by ProjectActivityImageViewTests; it does not
         // depend on accessibility publication in this movement fixture.
-        fixture.state.activityImages.store(wide,
+        fixture.state.activityImages.store(ProjectActivityImage(wide),
             for: ProjectActivityImageKey(taskID: fixture.task.id, eventID: fixture.render.id))
         try await fixture.settle()
 
@@ -44,7 +44,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
             fixture.state.messages[0].content = index.isMultiple(of: 2)
                 ? "Review the rendered view"
                 : String(repeating: "Review the selected geometry and retain every existing detail. ", count: 60)
-            fixture.state.activityImages.store(index.isMultiple(of: 2) ? wide : tall,
+            fixture.state.activityImages.store(ProjectActivityImage(index.isMultiple(of: 2) ? wide : tall),
                 for: ProjectActivityImageKey(taskID: fixture.task.id, eventID: fixture.render.id))
             try await fixture.settle()
             assertRect(panel.frame, equals: requested)
@@ -155,8 +155,8 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
 
         for index in 0..<4 {
             fixture.state.messages[0].content = String(repeating: "Updated audit request ", count: (index + 1) * 35)
-            fixture.state.activityImages.store(try ImageAttachmentTestImage.png(index.isMultiple(of: 2) ? .red : .green,
-                width: index.isMultiple(of: 2) ? 600 : 200, height: index.isMultiple(of: 2) ? 160 : 400),
+            fixture.state.activityImages.store(try ProjectActivityImage(ImageAttachmentTestImage.png(index.isMultiple(of: 2) ? .red : .green,
+                width: index.isMultiple(of: 2) ? 600 : 200, height: index.isMultiple(of: 2) ? 160 : 400)),
                 for: ProjectActivityImageKey(taskID: fixture.task.id, eventID: fixture.render.id))
             try await fixture.settle()
             XCTAssertEqual(panel.contentMinSize, minimum, "SwiftUI content must not overwrite native minimum size.")

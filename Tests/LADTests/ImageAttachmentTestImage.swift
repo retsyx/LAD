@@ -2,6 +2,16 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
+@testable import LAD
+
+// The exact bytes of images that LAD keeps in files.
+extension ProjectActivityEvent {
+    var imageData: Data? { try? image?.data() }
+}
+
+extension ProjectActivityImageReference {
+    var data: Data? { try? image.data() }
+}
 
 enum ImageAttachmentTestImage {
     /// A HEIC photo as a turned phone saves it: 64 x 32 pixels, red on the left

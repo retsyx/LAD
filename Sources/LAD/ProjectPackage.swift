@@ -334,7 +334,7 @@ enum ProjectPackage {
         var project: LADProject
         var manifest: Manifest
         var rootData: Data
-        var assets: [String: Data]
+        var assets: [String: ProjectArchive.Asset]
         var files: Set<String>
         /// The size of each record file.
         var recordBytes: [String: Int]
@@ -464,7 +464,7 @@ enum ProjectPackage {
         let draftAttachments = try save.draftAttachments(portable.draftAttachments)
         let library = try save.library(portable.library)
         let revisions: Reference, conversation: Reference, activity: Reference, catalog: Reference
-        let assets: [String: Data]
+        let assets: [String: ProjectArchive.Asset]
         if let previous, save.current, !historyChanged,
            sameQueuedAttachments(portable.queuedRequests, previous.project.queuedRequests),
            portable.draftAttachments == previous.project.draftAttachments, portable.library == previous.project.library,
@@ -792,38 +792,38 @@ enum ProjectPackage {
         /// the previous commit or newly stored bytes.
         func assets(queue: [ProjectArchive.ArchivedQueuedRequest]?,
                     draftAttachments: [ProjectArchive.ArchivedAttachment]?,
-                    library: [ProjectArchive.ArchivedLibraryItem]?) throws -> [String: Data] {
+                    library: [ProjectArchive.ArchivedLibraryItem]?) throws -> [String: ProjectArchive.Asset] {
             var required = sections.assetKeys
             for request in queue ?? [] { required.formUnion(request.assetKeys) }
             for attachment in draftAttachments ?? [] { required.insert(attachment.contentAsset) }
             for item in library ?? [] { required.formUnion(item.assetKeys) }
-            var assets = [String: Data](), total = 0
+            var assets = [String: ProjectArchive.Asset](), total = 0
             for key in required {
-                guard let bytes = writer.assets[key] ?? previous?.assets[key] else {
+                guard let asset = writer.assets[key] ?? previous?.assets[key] else {
                     throw invalid("A saved asset reference is missing.")
                 }
-                guard bytes.count <= ProjectStore.maximumFileBytes - total else {
+                guard asset.byteCount <= ProjectStore.maximumFileBytes - total else {
                     throw invalid("Saved assets exceed the design size limit.")
                 }
-                total += bytes.count
-                assets[key] = bytes
+                total += asset.byteCount
+                assets[key] = asset
             }
             return assets
         }
 
-        func catalog(_ assets: [String: Data]) throws -> Reference {
+        func catalog(_ assets: [String: ProjectArchive.Asset]) throws -> Reference {
             var descriptors = [String: AssetDescriptor](), changedBuckets = Set<String>()
-            for (hash, bytes) in assets {
+            for (hash, asset) in assets {
                 let path = assetPath(hash)
-                if let descriptor = old.catalog[hash], descriptor.byteCount == bytes.count, descriptor.path == path {
+                if let descriptor = old.catalog[hash], descriptor.byteCount == asset.byteCount, descriptor.path == path {
                     // These exact bytes already belong to the verified committed
                     // session. A transcript append need not stat every CAD input.
                     descriptors[hash] = descriptor
                 } else {
-                    let stored = try compressedAsset(bytes)
+                    let stored = try storedAsset(asset)
                     metrics.compressedAssets += 1
                     try writeImmutable(stored.bytes, path: path, in: url, verified: verified, directories: &directories)
-                    descriptors[hash] = AssetDescriptor(path: path, sha256: hash, byteCount: bytes.count,
+                    descriptors[hash] = AssetDescriptor(path: path, sha256: hash, byteCount: asset.byteCount,
                                                         storedByteCount: stored.bytes.count, codec: stored.codec)
                     changedBuckets.insert(String(hash.prefix(2)))
                 }
@@ -1000,7 +1000,15 @@ enum ProjectPackage {
             }
             descriptors = merged
         }
-        var assets = [String: Data](), total = 0
+        // The images that only activity shows stay on disk, in files that a
+        // session of this design may already have.
+        let shown = Set(tasks.flatMap(\.events).compactMap(\.imageAsset)).subtracting(
+            revisions.flatMap(\.recipe.assetKeys) + messages.records.flatMap(\.assetKeys) + tasks.flatMap(\.textAssetKeys)
+                + (manifest.queuedRequests ?? []).flatMap(\.assetKeys) + (manifest.draftAttachments ?? []).map(\.contentAsset)
+                + (manifest.library ?? []).flatMap(\.assetKeys))
+        let known = shown.isEmpty ? [:] : cachedSession(sessionKey(url))?.assets ?? [:]
+        var bytes = [String: Data](), images = [String: ProjectActivityImage](), total = 0
+        var folders = [String: URL](), copied = [ProjectActivityImage.Saved]()
         for (hash, descriptor) in descriptors {
             guard validHash(hash), descriptor.sha256 == hash, descriptor.path == assetPath(hash),
                   (0...ProjectStore.maximumFileBytes).contains(descriptor.byteCount),
@@ -1009,13 +1017,27 @@ enum ProjectPackage {
             }
             guard descriptor.byteCount <= ProjectStore.maximumFileBytes - total else { throw invalid("Saved assets exceed the design size limit.") }
             total += descriptor.byteCount
-            let stored = try readFile(descriptor.path, in: url, limit: descriptor.storedByteCount)
-            guard stored.count == descriptor.storedByteCount else { throw invalid("A saved asset has an inconsistent size.") }
-            let bytes = try expandedAsset(stored, codec: descriptor.codec, byteCount: descriptor.byteCount)
-            guard SHA256.hexDigest(bytes) == hash else { throw invalid("A saved file asset failed its integrity check.") }
-            assets[hash] = bytes
+            let file = try assetFile(descriptor, in: url, folders: &folders)
             reader.files.insert(descriptor.path)
+            if shown.contains(hash) {
+                guard descriptor.codec == "zlib" || descriptor.codec == "raw" && descriptor.storedByteCount == descriptor.byteCount else {
+                    throw invalid("A saved asset has an unsupported encoding.")
+                }
+                if case .image(let image) = known[hash], image.isAvailable { images[hash] = image }
+                else {
+                    copied.append(.init(sha256: hash, byteCount: descriptor.byteCount, codec: descriptor.codec,
+                                        storedByteCount: descriptor.storedByteCount, file: file))
+                }
+            } else {
+                let stored = try Data(contentsOf: file)
+                guard stored.count == descriptor.storedByteCount else { throw invalid("A saved asset has an inconsistent size.") }
+                let expanded = try expandedAsset(stored, codec: descriptor.codec, byteCount: descriptor.byteCount)
+                guard SHA256.hexDigest(expanded) == hash else { throw invalid("A saved file asset failed its integrity check.") }
+                bytes[hash] = expanded
+            }
         }
+        for image in try ProjectActivityImage.copies(of: copied) { images[image.sha256] = image }
+        let assets = bytes.mapValues(ProjectArchive.Asset.data).merging(images.mapValues(ProjectArchive.Asset.image)) { $1 }
         sections.catalog = descriptors
 
         let document = ProjectArchive.Document(
@@ -1029,8 +1051,8 @@ enum ProjectPackage {
             library: manifest.library, libraryExpandedFolderIDs: manifest.libraryExpandedFolderIDs,
             saveNewCopiesLibrary: manifest.saveNewCopiesLibrary, taskAudits: tasks.isEmpty ? nil : tasks,
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
-            draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: assets)
-        var project = try ProjectArchive.restore(document, verifiedAssets: true)
+            draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: bytes)
+        var project = try ProjectArchive.restore(document, images: images, verifiedAssets: true)
         try ProjectStore.validate(project)
         project.fileOrigin = ProjectFileOrigin(url: url, data: data)
         // Canonical record bytes rebuild a chunk once one of its records changes.
@@ -1120,6 +1142,28 @@ enum ProjectPackage {
 
     // MARK: - Files
 
+    private static func storedAsset(_ asset: ProjectArchive.Asset) throws -> ProjectActivityImage.Stored {
+        switch asset {
+        case .data(let bytes): return try compressedAsset(bytes)
+        case .image(let image): return try image.stored()
+        }
+    }
+
+    /// An asset's file, checked against its record. Each folder is checked
+    /// once for all the assets in it.
+    private static func assetFile(_ descriptor: AssetDescriptor, in url: URL, folders: inout [String: URL]) throws -> URL {
+        let path = descriptor.path as NSString, parent = path.deletingLastPathComponent
+        let folder = try folders[parent] ?? safeURL(parent, in: url)
+        folders[parent] = folder
+        let file = folder.appendingPathComponent(path.lastPathComponent, isDirectory: false)
+        var information = stat()
+        guard lstat(file.path, &information) == 0, information.st_mode & S_IFMT == S_IFREG else {
+            throw invalid("A required design file is unavailable.")
+        }
+        guard information.st_size == descriptor.storedByteCount else { throw invalid("A saved asset has an inconsistent size.") }
+        return file
+    }
+
     private static func compressedAsset(_ data: Data) throws -> (bytes: Data, codec: String) {
         guard data.count >= 1_024, !alreadyCompressed(data) else { return (data, "raw") }
         var capacity = compressBound(uLong(data.count))
@@ -1147,7 +1191,7 @@ enum ProjectPackage {
         return head[4..<8].elementsEqual("ftyp".utf8) || (starts(Array("RIFF".utf8)) && head[8..<12].elementsEqual("WEBP".utf8))
     }
 
-    private static func expandedAsset(_ data: Data, codec: String, byteCount: Int) throws -> Data {
+    static func expandedAsset(_ data: Data, codec: String, byteCount: Int) throws -> Data {
         if codec == "raw" {
             guard data.count == byteCount else { throw invalid("A saved asset has an inconsistent size.") }
             return data
@@ -1249,10 +1293,19 @@ enum ProjectPackage {
     }
 
     private static func writeAtomic(_ data: Data, path: String, in root: URL, directories: inout Set<String>) throws {
-        let target = try safeURL(path, in: root)
+        let target = root.appendingPathComponent(path, isDirectory: false)
         let parent = target.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        _ = try safeURL(path, in: root)
+        // Each folder is made and checked once in a save.
+        if directories.contains((path as NSString).deletingLastPathComponent) {
+            var information = stat()
+            guard lstat(target.path, &information) != 0 || information.st_mode & S_IFMT != S_IFLNK else {
+                throw invalid("Design package contents cannot be symbolic links.")
+            }
+        } else {
+            _ = try safeURL(path, in: root)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            _ = try safeURL(path, in: root)
+        }
         try data.write(to: target, options: .atomic)
         let file = try FileHandle(forWritingTo: target)
         defer { try? file.close() }

@@ -35,8 +35,8 @@ final class AppStateActivityImageTests: XCTestCase {
         XCTAssertEqual(savedImage(state, task: taskID, event: projectID), red)
         XCTAssertEqual(savedImage(state, task: taskID, event: repairID), blue,
                        "Project and repair attempts may reuse native tool IDs without sharing their images.")
-        XCTAssertEqual(state.activityImages.reference(for: projectKey, savedImage: red)?.data, red)
-        XCTAssertEqual(state.activityImages.reference(for: repairKey, savedImage: blue)?.data, blue)
+        XCTAssertEqual(state.activityImages.reference(for: projectKey, savedImage: ProjectActivityImage(red))?.data, red)
+        XCTAssertEqual(state.activityImages.reference(for: repairKey, savedImage: ProjectActivityImage(blue))?.data, blue)
         XCTAssertEqual(state.taskAudits.first?.events.count, 3)
 
         state.recordTaskEvent(event(projectID, output: "Metadata-only completion update"))
@@ -137,16 +137,16 @@ final class AppStateActivityImageTests: XCTestCase {
         let asset = url.appendingPathComponent("assets/sha256/\(hash.prefix(2))/\(hash)")
         XCTAssertTrue(FileManager.default.fileExists(atPath: asset.path), "Renders are stored as package assets.")
         let snapshot = try ProjectArchive.split(saved)
-        XCTAssertEqual(snapshot.assets.values.filter { $0 == png }.count, 1, "Identical renders are stored once.")
-        XCTAssertFalse(snapshot.assets.values.contains(viewed), "Images an agent only viewed stay out of the design.")
+        XCTAssertEqual(try snapshot.assets.values.filter { try $0.data() == png }.count, 1, "Identical renders are stored once.")
+        XCTAssertFalse(try snapshot.assets.values.contains { try $0.data() == viewed }, "Images an agent only viewed stay out of the design.")
         XCTAssertFalse(String(decoding: snapshot.metadata, as: UTF8.self).contains(png.base64EncodedString()))
 
         let reopened = fixture.state("reopened")
-        reopened.activityImages.store(viewed, for: key)
+        reopened.activityImages.store(ProjectActivityImage(viewed), for: key)
         reopened.loadProject(saved, from: url)
         XCTAssertTrue(reopened.activityImages.images.isEmpty, "Loading a design must discard any previous design's session images.")
         XCTAssertEqual(reopened.taskAudits, saved.taskAudits)
-        XCTAssertEqual(reopened.activityImages.reference(for: key, savedImage: savedImage(reopened, task: taskID, event: eventID))?.data, png)
+        XCTAssertEqual(reopened.activityImages.reference(for: key, savedImage: savedImage(reopened, task: taskID, event: eventID).map(ProjectActivityImage.init))?.data, png)
         await reopened.prepareToQuit()
     }
 
@@ -179,7 +179,7 @@ final class AppStateActivityImageTests: XCTestCase {
     private func event(_ id: String, title: String = "lad_render", status: String = "completed",
                        output: String = "Rendered view metadata", image: Data? = nil) -> ProjectActivityEvent {
         ProjectActivityEvent(id: id, category: "tool", title: title, status: status,
-                             input: "{\"view\":\"top\"}", output: output, imageData: image)
+                             input: "{\"view\":\"top\"}", output: output, image: image.map(ProjectActivityImage.init))
     }
 
     private struct Fixture {

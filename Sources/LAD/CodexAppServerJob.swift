@@ -630,7 +630,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         case "imageView":
             onActivity(ProjectActivityEvent(id: "server:\(thread):\(id)", category: "tool", title: originalKind,
                 status: completed ? "completed" : "running", output: CodexActivity.json(CodexActivity.sanitize(source)),
-                imageData: completed ? activityImageData(source["path"] as? String) : nil))
+                image: completed ? activityImageData(source["path"] as? String).map(ProjectActivityImage.init) : nil))
             return
         case "collabAgentToolCall", "dynamicToolCall", "sleep", "subAgentActivity":
             onActivity(ProjectActivityEvent(id: "server:\(thread):\(id)", category: "tool", title: source["tool"] as? String ?? originalKind,

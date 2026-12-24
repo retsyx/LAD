@@ -10,6 +10,7 @@ struct LADApp: App {
         CADGeometryCache.viewport = CADGeometryCache()
         AgentSessionCache.shared = AgentSessionCache()
         AgentPermissionController.shared = AgentPermissionController(choices: AgentPermissionChoices(url: AgentPermissionChoices.defaultURL))
+        ProjectActivityImageFolder.parent = ProjectActivityImageFolder.applicationSupport
     }
 
     var body: some Scene {

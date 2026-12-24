@@ -12,16 +12,16 @@ final class ProjectActivityImagesTests: XCTestCase {
         let first = ProjectActivityImageKey(taskID: UUID(), eventID: "project:tool:shared")
         let repair = ProjectActivityImageKey(taskID: first.taskID, eventID: "repair:tool:shared")
         let other = ProjectActivityImageKey(taskID: UUID(), eventID: first.eventID)
-        images.store(red, for: first)
+        images.store(ProjectActivityImage(red), for: first)
         let identity = try XCTUnwrap(images.images[first]?.id)
-        images.store(red, for: first)
+        images.store(ProjectActivityImage(red), for: first)
         XCTAssertEqual(images.images[first]?.id, identity)
-        images.store(blue, for: repair)
-        images.store(blue, for: other)
+        images.store(ProjectActivityImage(blue), for: repair)
+        images.store(ProjectActivityImage(blue), for: other)
         XCTAssertEqual(images.images[first]?.data, red)
         XCTAssertEqual(images.images[repair]?.data, blue)
         XCTAssertEqual(images.images[other]?.data, blue)
-        images.store(blue, for: first)
+        images.store(ProjectActivityImage(blue), for: first)
         XCTAssertNotEqual(images.images[first]?.id, identity, "A replacement image must trigger a new decode.")
         XCTAssertEqual(images.images[repair]?.data, blue)
     }
@@ -33,17 +33,17 @@ final class ProjectActivityImagesTests: XCTestCase {
         let task = UUID()
         let keys = (0..<3).map { ProjectActivityImageKey(taskID: task, eventID: "tool:\($0)") }
         let countBounded = ProjectActivityImages(maximumImages: 2)
-        for key in keys { countBounded.store(red, for: key) }
+        for key in keys { countBounded.store(ProjectActivityImage(red), for: key) }
         XCTAssertNil(countBounded.images[keys[0]])
         XCTAssertEqual(countBounded.images.count, 2)
         let byteBounded = ProjectActivityImages(maximumBytes: red.count + 1)
-        byteBounded.store(red, for: keys[0])
-        byteBounded.store(blue, for: keys[1])
+        byteBounded.store(ProjectActivityImage(red), for: keys[0])
+        byteBounded.store(ProjectActivityImage(blue), for: keys[1])
         XCTAssertNil(byteBounded.images[keys[0]])
         XCTAssertEqual(byteBounded.images[keys[1]]?.data, blue)
         byteBounded.reset()
         XCTAssertTrue(byteBounded.images.isEmpty)
-        byteBounded.store(Data("not a PNG".utf8), for: keys[2])
+        byteBounded.store(ProjectActivityImage(Data("not a PNG".utf8)), for: keys[2])
         XCTAssertTrue(byteBounded.images.isEmpty)
     }
 
@@ -52,12 +52,12 @@ final class ProjectActivityImagesTests: XCTestCase {
         let image = try jpeg(orientation: 6)
         let images = ProjectActivityImages()
         let key = ProjectActivityImageKey(taskID: UUID(), eventID: "image-view")
-        images.store(image, for: key)
+        images.store(ProjectActivityImage(image), for: key)
         let reference = try XCTUnwrap(images.images[key])
         XCTAssertEqual(reference.data, image)
         XCTAssertTrue(["jpg", "jpeg"].contains(reference.fileExtension))
         XCTAssertEqual(reference.pixelSize, CGSize(width: 10, height: 20))
-        images.store(Data(repeating: 0, count: 32 * 1024 * 1024 + 1), for: key)
+        images.store(ProjectActivityImage(Data(repeating: 0, count: 32 * 1024 * 1024 + 1)), for: key)
         XCTAssertEqual(images.images[key]?.id, reference.id, "Rejected bytes must not replace an existing image.")
     }
 
@@ -74,7 +74,7 @@ final class ProjectActivityImagesTests: XCTestCase {
             return true
         })
         let key = ProjectActivityImageKey(taskID: UUID(), eventID: "image-view")
-        images.store(try Data(contentsOf: original), for: key)
+        images.store(try ProjectActivityImage(Data(contentsOf: original)), for: key)
         try FileManager.default.removeItem(at: original)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty,
                       "Storing a collapsed result must not create an export.")
@@ -105,11 +105,11 @@ final class ProjectActivityImagesTests: XCTestCase {
         let task = UUID()
         let first = ProjectActivityImageKey(taskID: task, eventID: "first")
         let second = ProjectActivityImageKey(taskID: task, eventID: "second")
-        images.store(try ImageAttachmentTestImage.png(.red), for: first)
+        images.store(try ProjectActivityImage(ImageAttachmentTestImage.png(.red)), for: first)
         let removed = try XCTUnwrap(images.images[first])
         try await images.open(removed)
         let exported = try XCTUnwrap(opened.first)
-        images.store(try ImageAttachmentTestImage.png(.blue), for: second)
+        images.store(try ProjectActivityImage(ImageAttachmentTestImage.png(.blue)), for: second)
         try await waitForRemoval(exported)
         do {
             try await images.open(removed)
@@ -129,7 +129,7 @@ final class ProjectActivityImagesTests: XCTestCase {
             return false
         })
         let key = ProjectActivityImageKey(taskID: UUID(), eventID: "render")
-        images.store(try ImageAttachmentTestImage.png(.red), for: key)
+        images.store(try ProjectActivityImage(ImageAttachmentTestImage.png(.red)), for: key)
         let reference = try XCTUnwrap(images.images[key])
         do {
             try await images.open(reference)

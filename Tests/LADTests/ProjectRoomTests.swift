@@ -261,7 +261,7 @@ final class ProjectRoomTests: XCTestCase {
         func record(_ id: String, output: String = "{}", image: Int = 0) throws -> ProjectActivityEvent {
             activity.record(ProjectActivityEvent(id: id, category: "tool", title: "lad_render", status: "completed", output: output,
                                                  files: image > 0 ? [ProjectActivityFile(name: "\(id).py", path: "\(id).py", data: Data(id.utf8))] : nil,
-                                                 imageData: image > 0 ? Self.png(id, bytes: image) : nil))
+                                                 image: image > 0 ? ProjectActivityImage(Self.png(id, bytes: image)) : nil))
             return try XCTUnwrap(activity.tasks.first?.events.last { $0.id == id })
         }
         XCTAssertNotNil(try record("first", image: 60_000).imageData)
@@ -331,7 +331,7 @@ final class ProjectRoomTests: XCTestCase {
         let task = try XCTUnwrap(state.projectActivity.activeTaskID)
         for index in 0..<90 {
             state.recordTaskEvent(ProjectActivityEvent(id: "render-\(index)", category: "tool", title: "lad_render", status: "completed",
-                output: #"{"image_path": "render-\#(index).png"}"#, imageData: Self.png("\(index)", bytes: 1_000_000)), taskID: task)
+                output: #"{"image_path": "render-\#(index).png"}"#, image: ProjectActivityImage(Self.png("\(index)", bytes: 1_000_000))), taskID: task)
         }
         try await fixture.waitForWork(state)
         await state.prepareToQuit()
@@ -343,7 +343,7 @@ final class ProjectRoomTests: XCTestCase {
         XCTAssertEqual(events.count, 90)
         let images = events.compactMap(\.imageData)
         XCTAssertEqual(images.count, 48, "Activity leaves room for the request's result.")
-        XCTAssertLessThanOrEqual(try ProjectArchive.split(saved).assets.values.reduce(0) { $0 + $1.count },
+        XCTAssertLessThanOrEqual(try ProjectArchive.split(saved).assets.values.reduce(0) { $0 + $1.byteCount },
                                  state.maximumFileBytes - ProjectRoom.resultFileBytes)
         XCTAssertEqual(events.last?.output, "{\"image_path\": \"render-89.png\"}\n\nThe design is full, so LAD did not keep this step’s image or files.")
     }
@@ -438,7 +438,7 @@ final class ProjectRoomTests: XCTestCase {
             return files.bytes
         }
         func event(_ output: String? = nil, image: Data? = nil) -> ProjectActivityEvent {
-            ProjectActivityEvent(id: "a", category: "tool", title: "lad_render", status: "completed", output: output, imageData: image)
+            ProjectActivityEvent(id: "a", category: "tool", title: "lad_render", status: "completed", output: output, image: image.map(ProjectActivityImage.init))
         }
         let start = String(repeating: "a", count: 100), long = start + "1" + start, other = start + "2" + start
         XCTAssertEqual(bytes { $0.add(event(long)); $0.add(event(long)) }, 201)
@@ -473,7 +473,7 @@ final class ProjectRoomTests: XCTestCase {
         task.externalClient = ProjectExternalAgentIdentity(clientID: "test", name: "Test")
         task.request = "An outside request"
         task.events = [ProjectActivityEvent(id: "1", category: "tool", title: "lad_render", status: "completed", input: "in", output: "out",
-                                            files: [ProjectActivityFile(name: "model.py", path: "model.py", data: Data("width = 4".utf8))], imageData: Self.png("own", bytes: 4_000))]
+                                            files: [ProjectActivityFile(name: "model.py", path: "model.py", data: Data("width = 4".utf8))], image: ProjectActivityImage(Self.png("own", bytes: 4_000)))]
         project.taskAudits = [task]
         var library = ProjectLibrary()
         try library.addDocument(named: "Note.txt", data: Data("Anodize black".utf8), in: nil, by: .user)
@@ -486,7 +486,7 @@ final class ProjectRoomTests: XCTestCase {
         for revision in project.revisions { files.add(revision.model) }
         for task in project.taskAudits ?? [] { files.add(task) }
         for item in project.library ?? [] { files.add(item) }
-        let stored = try ProjectArchive.split(project).assets.values.reduce(0) { $0 + $1.count }
+        let stored = try ProjectArchive.split(project).assets.values.reduce(0) { $0 + $1.byteCount }
         XCTAssertGreaterThan(stored, 9_000)
         XCTAssertGreaterThanOrEqual(files.bytes, stored)
         XCTAssertLessThan(files.bytes, stored + 100)

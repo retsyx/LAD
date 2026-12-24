@@ -13,7 +13,7 @@ struct ProjectActivityImageKey: Hashable, Sendable {
 
 struct ProjectActivityImageReference: Identifiable, Sendable {
     var id = UUID()
-    var data: Data
+    var image: ProjectActivityImage
     var fileExtension: String
     var pixelSize: CGSize
 
@@ -21,9 +21,9 @@ struct ProjectActivityImageReference: Identifiable, Sendable {
 
 /// Presents activity images. Saved render and screenshot PNGs belong to their
 /// events; images an agent only viewed stay in a bounded session cache after
-/// its private task directory is removed. Original encoded bytes are retained;
-/// views downsample expanded rows without replacing the full-resolution image
-/// used by external viewers.
+/// its private task directory is removed. Neither holds an image in memory:
+/// views read and downsample the images of expanded rows, and external viewers
+/// get the original encoded bytes.
 @MainActor
 final class ProjectActivityImages: ObservableObject {
     @Published private(set) var images: [ProjectActivityImageKey: ProjectActivityImageReference] = [:]
@@ -46,18 +46,19 @@ final class ProjectActivityImages: ObservableObject {
         self.files = ProjectActivityImageFiles(in: temporaryDirectory)
     }
 
-    func store(_ data: Data, for key: ProjectActivityImageKey) {
-        guard images[key]?.data != data, data.count <= 32 * 1024 * 1024,
-              let reference = Self.reference(for: data) else { return }
+    func store(_ image: ProjectActivityImage, for key: ProjectActivityImageKey) {
+        guard images[key]?.image != image, image.byteCount <= 32 * 1024 * 1024,
+              let reference = Self.reference(for: image) else { return }
+        image.moveToFile()
         var retained = images
         var removedIDs = retained[key].map { [$0.id] } ?? []
         order.removeAll { $0 == key }
         order.append(key)
         retained[key] = reference
-        var bytes = retained.values.reduce(0) { $0 + $1.data.count }
+        var bytes = retained.values.reduce(0) { $0 + $1.image.byteCount }
         while order.count > maximumImages || (order.count > 1 && bytes > maximumBytes) {
             if let removed = retained.removeValue(forKey: order.removeFirst()) {
-                bytes -= removed.data.count
+                bytes -= removed.image.byteCount
                 removedIDs.append(removed.id)
             }
         }
@@ -67,9 +68,9 @@ final class ProjectActivityImages: ObservableObject {
     }
 
     /// The image for one activity row: its saved PNG, otherwise a session image.
-    func reference(for key: ProjectActivityImageKey, savedImage: Data?) -> ProjectActivityImageReference? {
+    func reference(for key: ProjectActivityImageKey, savedImage: ProjectActivityImage?) -> ProjectActivityImageReference? {
         guard let savedImage else { return images[key] }
-        if let existing = saved[key], existing.data == savedImage { return existing }
+        if let existing = saved[key], existing.image == savedImage { return existing }
         guard let reference = Self.reference(for: savedImage) else { return nil }
         saved[key] = reference
         return reference
@@ -99,8 +100,8 @@ final class ProjectActivityImages: ObservableObject {
         images.values.contains { $0.id == reference.id } || saved.values.contains { $0.id == reference.id }
     }
 
-    private static func reference(for data: Data) -> ProjectActivityImageReference? {
-        guard let source = CGImageSourceCreateWithData(data as CFData,
+    private static func reference(for image: ProjectActivityImage) -> ProjectActivityImageReference? {
+        guard let data = try? image.data(), let source = CGImageSourceCreateWithData(data as CFData,
                 [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0,
               let identifier = CGImageSourceGetType(source) as String?,
@@ -117,7 +118,7 @@ final class ProjectActivityImages: ObservableObject {
            (5...8).contains(orientation.intValue) {
             size = CGSize(width: size.height, height: size.width)
         }
-        return ProjectActivityImageReference(data: data, fileExtension: suffix, pixelSize: size)
+        return ProjectActivityImageReference(image: image, fileExtension: suffix, pixelSize: size)
     }
 }
 
@@ -147,7 +148,7 @@ private actor ProjectActivityImageFiles {
         }
         let url = directory.appendingPathComponent("Image-\(reference.id.uuidString).\(reference.fileExtension)")
         // Recreate exact original bytes if an external viewer edited its copy.
-        try reference.data.write(to: url, options: .atomic)
+        try reference.image.data().write(to: url, options: .atomic)
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         exports[reference.id] = url
         return url
