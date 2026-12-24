@@ -125,6 +125,47 @@ class FitTests(unittest.TestCase):
                         shape=worker.build_shape({"title":"Observed","summary":"Observed extent","units":"mm","script":plan["script"]})
                         self.assertLess(abs(shape.Volume()/volume-1),.002)
 
+    def test_a_tilted_flat_face_is_fitted_with_the_default_families(self):
+        outline=[[0,0],[30,0],[30,6],[6,6],[6,25],[0,25]];plane=lambda points:[[x,y,0] for x,y in points]
+        faces={"two triangles":(plane([[0,0],[20,0],[20,30],[0,30]]),[[0,1,2],[0,2,3]]),
+               "divided":grid([[[x,y,0] for x in range(0,25,6)] for y in range(0,25,6)],False),
+               "L":(plane(outline),[[0,1,2],[0,2,3],[0,3,4],[0,4,5]]),"disc":(arc(8,0,40),[[0,i,i+1] for i in range(1,39)])}
+        for name,(points,triangles) in faces.items():
+            for noise in (0,.004):
+                for seed in range(4):
+                    with self.subTest(face=name,noise=noise,seed=seed):
+                        rough=np.asarray(points,float)+np.random.default_rng(seed).normal(size=(len(points),3))*noise
+                        c=ctx(*as_stl((rough,triangles),seed));e=evidence(c)
+                        self.assertNotEqual(fit(c,[e])["status"],"error")
+                        found=fit(c,[e],families=["plane","cone"])["payload"]
+                        self.assertIn("plane",[candidate["family"] for candidate in found])
+
+    def test_cones_are_found_from_almost_cylindrical_to_almost_flat(self):
+        for angle in (.05,1,45,80,84,85,87,89,89.7):
+            a=math.radians(angle);rings=[(10-t*math.sin(a),t*math.cos(a)) for t in (0,2,4)]
+            for name,mesh in (("whole",grid([arc(r,z,48) for r,z in rings])),("quarter",grid([arc(r,z,12,0,90) for r,z in rings],False))):
+                with self.subTest(half_angle=angle,part=name):
+                    c=ctx(*as_stl(mesh,3));result=fit(c,[evidence(c)],families=["cone"]);self.assertTrue(result["payload"],result)
+                    self.assertAlmostEqual(math.degrees(result["payload"][0]["members"][0]["geometry"]["half_angle"]),angle,places=2)
+
+    def test_a_failure_of_one_family_is_reported_and_leaves_the_others(self):
+        import mesh_fit
+        from unittest import mock
+        optimize=mesh_fit._optimize_primitive;c=ctx(*as_stl(cylinder_wall(),1));e=evidence(c)
+        def failing(*families):
+            def solve(geometry,*arguments):
+                if geometry["kind"] in families:raise ValueError("no convergence")
+                return optimize(geometry,*arguments)
+            return mock.patch.object(mesh_fit,"_optimize_primitive",solve)
+        with failing("cone"):result=fit(c,[e])
+        self.assertIn("cylinder",[candidate["family"] for candidate in result["payload"]])
+        self.assertTrue(any(d["code"]=="NUMERICAL_FAILURE" and "cone" in d["message"] for d in result["diagnostics"]))
+        with failing("cone","cylinder"):nothing=fit(c,[e],families=["cone","cylinder"])
+        self.assertEqual(nothing["status"],"no_result")
+        self.assertEqual(sum(d["code"]=="NUMERICAL_FAILURE" for d in nothing["diagnostics"]),2)
+        with failing("cone"):wrong=fit(c,[e],constraints=[{"kind":"fixed"}])
+        self.assertEqual(wrong["status"],"error")
+
     def test_sphere_alternative_and_small_cap_identifiability(self):
         import cadquery as cq
         shape=cq.Solid.makeSphere(5,angleDegrees1=-90,angleDegrees2=90);vertices,triangles=shape.tessellate(.1,.3)

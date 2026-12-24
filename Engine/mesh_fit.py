@@ -19,6 +19,8 @@ from mesh_reference import canonical_digest
 VERSION="iterative-fit-1"
 SUPPORTED={"plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution"}
 RECOGNIZED={"torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"}
+# The slope of a cone .06 degrees from a plane, the flattest one tried.
+FLATTEST_CONE=1000.
 
 
 def _unit(vector):
@@ -143,7 +145,7 @@ def _primitive_starts(family,data,origin,scale):
         if family=="cone":
             z=(points-point)@axis;rho=np.linalg.norm((points-point)-z[:,None]*axis,axis=1)
             slope,intercept=np.linalg.lstsq(np.column_stack((z,np.ones(len(z))))*np.sqrt(weights)[:,None],rho*np.sqrt(weights),rcond=None)[0]
-            if intercept<=0:continue
+            if intercept<=0 or abs(slope)>=FLATTEST_CONE:continue
             geometry.update(radius=float(intercept*scale),slope=float(slope),half_angle=abs(math.atan(float(slope))))
         result.append(geometry)
     return result[:6]
@@ -165,7 +167,7 @@ def _optimize_primitive(geometry,data,length_scale):
             item.update(axis=a.tolist(),origin=c.tolist(),radius=float(v[4]*length_scale))
             if kind=="cone":item.update(slope=float(v[5]),half_angle=abs(math.atan(float(v[5]))))
             return item
-        low=[-2,-2,-np.inf,-np.inf,1e-10]+([-10] if kind=="cone" else []);high=[2,2,np.inf,np.inf,np.inf]+([10] if kind=="cone" else [])
+        low=[-2,-2,-np.inf,-np.inf,1e-10]+([-FLATTEST_CONE] if kind=="cone" else []);high=[2,2,np.inf,np.inf,np.inf]+([FLATTEST_CONE] if kind=="cone" else [])
     answer=least_squares(lambda v:_residual(unpack(v),points)*weights/length_scale,start,bounds=(low,high),max_nfev=100,x_scale="jac",loss="soft_l1",f_scale=1e-4)
     singular=np.linalg.svd(answer.jac,compute_uv=False)
     ratio=float(singular[-1]/singular[0]) if len(singular) and singular[0]>0 else 0.
@@ -222,6 +224,27 @@ def _stats(geometry,data):
             "triangle_interior_sampled_maximum":float(check.max()) if len(check) else None,"sample_count":len(residual),"diagnostic_sample_count":len(check),
             "guarantee":"sampled","method":"area-aware original/clipped vertices or scan interiors; independent original triangle centroids",
             "residual_samples":[{**p,"distance":float(r)} for p,r in zip(data["provenance"],residual)]}
+
+
+def _fit_primitive(family,data,center,scale,tolerance,policy):
+    best=failure=None
+    for geometry in _primitive_starts(family,data,center,scale):
+        try:geometry,solver=_optimize_primitive(geometry,data,scale)
+        except (ValueError,np.linalg.LinAlgError) as error:failure=error;continue
+        report=_stats(geometry,data);score=report["area_weighted_rms"]
+        if best is None or score<best[0]:best=(score,geometry,solver,report)
+    if best is None:
+        if failure:raise failure
+        return None
+    score,geometry,solver,report=best
+    if report["source_vertex_or_fit_sample_maximum"]>tolerance and not policy.get("allow_partial",False):return None
+    ambiguity=[];extent=_extent(geometry,data)
+    if solver.get("condition_ratio",1)<1e-5:ambiguity.append("poor_parameter_identifiability")
+    if family=="cylinder" and extent.get("angular_span",0)<math.pi/3:ambiguity.append("radius_and_axis_weakly_determined_on_short_arc")
+    if family=="sphere":
+        span=extent.get("direction_span_singular_values",[0,0,0])
+        if len(span)<3 or span[-1]<max(span[0],1e-30)*.05:ambiguity.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
+    return geometry,extent,report,solver,ambiguity
 
 
 def _profile_from_sections(evidence,tolerance):
@@ -617,11 +640,16 @@ def fit(context,evidence_records,families="auto",constraints=()):
             data["resolution"]=max(tolerance/100,float(np.abs(data["verification_points"]).max())*2**-21)
             center=np.average(data["points"],axis=0,weights=data["weights"]);scale=max(float(np.linalg.norm(np.ptp(data["points"],axis=0))),analysis["scale"]*1e-6)
             fits=[]
+            def attempt(nothing,function,family,*arguments):
+                """One family's fit. The others can still explain the evidence if its arithmetic fails."""
+                try:return function(family,*arguments)
+                except (ValueError,np.linalg.LinAlgError) as error:
+                    diagnostics.append(diagnostic("NUMERICAL_FAILURE",f"The {family} fit failed, so it was not ruled out: {error}",evidence_refs=[identity]));return nothing
             family_order=[name for name in ("plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution") if name in requested]
             for family in family_order:
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
-                    generated=_generated_candidate(family,record,tolerance,context,data)
+                    generated=attempt(None,_generated_candidate,family,record,tolerance,context,data)
                     if generated:
                         geometry,error=generated
                         fits.append({"id":"member-"+canonical_digest([identity,family])[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
@@ -629,20 +657,9 @@ def fit(context,evidence_records,families="auto",constraints=()):
                                      "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":["unobserved_extents"]}})
                     elif family=="revolution":diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
-                best=None
-                for geometry in _primitive_starts(family,data,center,scale):
-                    geometry,solver=_optimize_primitive(geometry,data,scale);report=_stats(geometry,data)
-                    score=report["area_weighted_rms"]
-                    if best is None or score<best[0]:best=(score,geometry,solver,report)
-                if best is None:continue
-                score,geometry,solver,report=best
-                if report["source_vertex_or_fit_sample_maximum"]>tolerance and not policy.get("allow_partial",False):continue
-                ambiguity=[];extent=_extent(geometry,data)
-                if solver.get("condition_ratio",1)<1e-5:ambiguity.append("poor_parameter_identifiability")
-                if family=="cylinder" and extent.get("angular_span",0)<math.pi/3:ambiguity.append("radius_and_axis_weakly_determined_on_short_arc")
-                if family=="sphere":
-                    span=extent.get("direction_span_singular_values",[0,0,0])
-                    if len(span)<3 or span[-1]<max(span[0],1e-30)*.05:ambiguity.append("small_cap_or_ring_does_not_identify_sphere_uniquely")
+                fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,policy)
+                if fitted is None:continue
+                geometry,extent,report,solver,ambiguity=fitted
                 fits.append({"id":"member-"+canonical_digest([identity,family])[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
                              "observed_extent":extent,"inferred_extent":{"support_surface":"unbounded_continuation","terminal_faces":"unresolved","material_role":"unknown"},
                              "fit_report":report,"conditioning_report":{"solver":solver,"ambiguous_parameters":ambiguity}})
