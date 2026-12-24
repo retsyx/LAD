@@ -110,6 +110,12 @@ final class CodexActivityTests: XCTestCase {
         let search = try XCTUnwrap(event(id: "search", kind: "webSearch", completed: true, fields: ["query": "CadQuery surface API"], starts: &starts))
         XCTAssertEqual(search.category, "web_search")
         XCTAssertEqual(search.input, "CadQuery surface API")
+        XCTAssertEqual(search.title, "Web search")
+        let page = try XCTUnwrap(event(id: "page", kind: "webSearch", completed: true, fields: ["query": "https://example.com/spec",
+            "action": ["type": "openPage", "url": "https://example.com/spec"]], starts: &starts))
+        XCTAssertEqual([page.category, page.title, page.input], ["web_search", "Web page", "https://example.com/spec"])
+        let claude = ClaudeCodeJob.describeTool(name: "WebFetch", input: ["url": "https://example.com/spec", "prompt": "Summarize"])
+        XCTAssertEqual([claude.category, claude.title, claude.input], [page.category, page.title, page.input], "Both agents' records read alike.")
         let plan = try XCTUnwrap(event(id: "plan", kind: "plan", fields: ["items": [["text": "Validate the solid", "completed": false]]], starts: &starts))
         XCTAssertEqual(plan.category, "plan")
         XCTAssertTrue(try XCTUnwrap(plan.output).contains("Validate the solid"))

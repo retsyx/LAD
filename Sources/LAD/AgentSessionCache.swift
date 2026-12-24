@@ -23,11 +23,12 @@ final class AgentSessionCache {
         /// The workspace folder's name in the cache directory.
         var workspace: String
         var lastUsed: Date
-        /// The conversation's own `unreceivedAfter`, `failedRequests` and
-        /// `guidance`.
+        /// The conversation's own `unreceivedAfter`, `failedRequests`,
+        /// `guidance` and `webPages`.
         var unreceivedAfter: UUID?
         var failedRequests: Int?
         var guidance: String?
+        var webPages: [String]?
     }
 
     /// The app enables its cache once at launch, before any design opens.
@@ -82,6 +83,7 @@ final class AgentSessionCache {
             conversation.unreceivedAfter = entry.unreceivedAfter
             conversation.failedRequests = entry.failedRequests ?? 0
             conversation.guidance = entry.guidance
+            conversation.webPages = entry.webPages ?? []
             return conversation
         }
         entries.remove(at: index)
@@ -98,7 +100,8 @@ final class AgentSessionCache {
         entries.insert(Entry(key: key, vendor: conversation.vendor, sessionID: sessionID, workspace: workspace, lastUsed: now(),
                              unreceivedAfter: conversation.unreceivedAfter,
                              failedRequests: conversation.failedRequests == 0 ? nil : conversation.failedRequests,
-                             guidance: conversation.guidance), at: 0)
+                             guidance: conversation.guidance,
+                             webPages: conversation.webPages.isEmpty ? nil : conversation.webPages), at: 0)
         conversation.keepsWorkspace = true
         _ = prune()
         save()

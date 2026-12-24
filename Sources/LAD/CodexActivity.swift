@@ -32,8 +32,10 @@ enum CodexActivity {
             category = "file_change"; title = "Workspace file changes"
             input = item["changes"].map { json(sanitize($0)) }; output = nil
         case "webSearch":
-            category = "web_search"; title = "Web search"
-            input = item["query"] as? String
+            // Codex searches the web and reads its pages with one tool.
+            let page = (item["action"] as? [String: Any])?["url"] as? String
+            category = "web_search"; title = page == nil ? "Web search" : "Web page"
+            input = page ?? item["query"] as? String
             output = json(sanitize(item))
         case "plan":
             category = "plan"; title = "Task plan"

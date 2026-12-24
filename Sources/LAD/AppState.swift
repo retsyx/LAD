@@ -1756,7 +1756,7 @@ final class AppState {
                                                   demonstrations: codex.demonstrations)
                     earlierLibraryDocuments = codex.responseLibraryDocuments
                     let earlierAdditions = additionalMessageIDs.count
-                    let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                    let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, repairing: true, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
                                                      python: runtime, threads: cores, engine: engine, viewport: viewportView,

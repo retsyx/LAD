@@ -405,19 +405,22 @@ final class ClaudeCodeJobTests: XCTestCase {
         let job = fixture.job(capture: capture)
         defer { job.cancel() }
         let task = Task { try await job.run(input: Data("initial".utf8)) }
-        try await waitUntil { capture.events.filter { $0.title == "Network access denied" }.count == 2 }
+        try await waitUntil { capture.events.contains { $0.title == "Web page" } }
         job.grantNetworkAccess(for: "Install an optional mesh helper")
         _ = try await job.steer(text: "Continue with the approved installation")
         let answers = try await answers(AgentTaskResponse(data: task.value, additions: 0))
         XCTAssertEqual(answers.map { $0["behavior"] as? String }, ["deny", "deny", "allow", "allow", "deny"],
                        "Hosts and fetches need an allowed decision; other prompts stay declined")
-        for refused in answers.prefix(2) {
-            XCTAssertTrue((refused["message"] as? String ?? "").contains("Call lad_request_permission"), "The agent is told how to ask.")
-        }
+        let refusals = answers.prefix(2).map { $0["message"] as? String ?? "" }
+        XCTAssertTrue(refusals[0].contains("Call lad_request_permission"), "The agent is told how to ask.")
+        XCTAssertFalse(refusals[1].contains("permission"), "A page is found with a search instead: \(refusals[1])")
         XCTAssertEqual((answers[3]["updatedInput"] as? [String: String])?["url"], "https://example.com/doc")
         let allowed = capture.events.filter { $0.title == "Network access" && $0.status == "completed" }.compactMap(\.input)
-        XCTAssertEqual(allowed, ["files.pythonhosted.org", "https://example.com/doc"])
-        XCTAssertEqual(capture.events.filter { $0.title == "Network access denied" }.map(\.input), ["pypi.org", "https://example.com/early"])
+        XCTAssertEqual(allowed, ["files.pythonhosted.org"])
+        XCTAssertEqual(capture.events.filter { $0.title == "Network access denied" }.map(\.input), ["pypi.org"])
+        let pages = capture.events.filter { $0.title == "Web page" }
+        XCTAssertEqual(pages.map(\.input), ["https://example.com/early", "https://example.com/doc"])
+        XCTAssertEqual(pages.map(\.status), ["failed", "completed"])
     }
 
     func testPermissionPromptsAreDeclinedInsteadOfWaitingForAPerson() async throws {

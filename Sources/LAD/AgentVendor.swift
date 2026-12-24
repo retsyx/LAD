@@ -140,6 +140,15 @@ protocol AgentTaskJob: AnyObject, Sendable {
     /// Task sandboxes start without network access. An allowed permission
     /// decision enables it for the rest of the task.
     func grantNetworkAccess(for operation: String)
+    /// The web pages that searches found, as far as LAD decides what the agent
+    /// reads. Codex reads the pages it asks for from its service's own copies.
+    var foundWebPages: [String] { get }
+    func addWebPages(namedIn text: String)
+}
+
+extension AgentTaskJob {
+    var foundWebPages: [String] { [] }
+    func addWebPages(namedIn text: String) {}
 }
 
 extension CodexAppServerJob: AgentTaskJob {}
@@ -189,6 +198,8 @@ final class AgentConversation: @unchecked Sendable {
     /// The digest of the guidance the session received last (`AgentGuidance`);
     /// nil when it is not known.
     var guidance: String?
+    /// The pages that its web searches found (`AgentWebPages`).
+    var webPages: [String] = []
 
     init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor

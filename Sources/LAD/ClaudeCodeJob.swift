@@ -15,11 +15,12 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     /// File edits are accepted only inside the task workspace, and Bash runs in
     /// the CLI's OS sandbox with writes limited to that workspace. LAD
-    /// pre-allows no host: each network connection and web fetch asks LAD, which
-    /// allows it only after an allowed permission decision in this task. The CLI
-    /// itself lets through hosts that the user's Claude Code settings allow and
-    /// fetches from the documentation sites it lists. LAD declines anything else
-    /// that would prompt.
+    /// pre-allows no host: each network connection of a command and each web
+    /// page asks LAD. It allows connections only after an allowed permission
+    /// decision in this task, and until then only the pages in `AgentWebPages`.
+    /// The CLI itself lets through hosts and pages that the user's Claude Code
+    /// settings allow, and the documentation sites it lists. LAD declines
+    /// anything else that would prompt.
     /// Without `--permission-prompt-tool` the CLI refuses fetches instead of
     /// asking. With it, the CLI also offers questions and plan mode, which LAD
     /// cannot answer: a task that entered plan mode could not write files again.
@@ -80,6 +81,10 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         var title: String
         var input: String?
         var started: Date
+        /// What a web search looked for.
+        var query: String?
+        /// The tool reads a page in `AgentWebPages`.
+        var readsKnownPage = false
     }
 
     private let process = Process()
@@ -109,6 +114,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var replayedSteers = Set<String>()
     private var lifecycleSupported = false
     private var networkGranted = false
+    private var webPages: AgentWebPages
     private var publishedAvailability = false
     private var nextControlID = 1
     private let onProgress: @Sendable (String) -> Void
@@ -129,6 +135,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private static let maximumFinalBytes = 4_000_000
 
     init(executable: URL, arguments: [String], directory: URL, resuming: Bool = false,
+         webPages: AgentWebPages = AgentWebPages(),
          onProgress: @escaping @Sendable (String) -> Void,
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
@@ -136,6 +143,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
          onEarlierResponse: @escaping @Sendable () -> Void = {},
          environment overrides: [String: String]) {
         self.resuming = resuming
+        self.webPages = webPages
         self.onProgress = onProgress
         self.onMessage = onMessage
         self.onActivity = onActivity
@@ -169,6 +177,15 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     var earlierResponses: [AgentTaskResponse] {
         lock.lock(); defer { lock.unlock() }
         return completedResponses
+    }
+
+    var foundWebPages: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return webPages.found
+    }
+
+    func addWebPages(namedIn text: String) {
+        lock.lock(); webPages.addNamed(in: text); lock.unlock()
     }
 
     /// Image references are part of the text: Claude views the staged files
@@ -484,7 +501,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                 // The LAD bridge records native tool calls with exact results.
                 guard !name.hasPrefix("mcp__lad__") else { continue }
                 let description = Self.describeTool(name: name, input: block["input"] ?? [:])
-                let tool = ToolUse(category: description.category, title: description.title, input: description.input, started: Date())
+                var tool = ToolUse(category: description.category, title: description.title, input: description.input, started: Date())
+                if name == "WebSearch" { tool.query = (block["input"] as? [String: Any])?["query"] as? String }
                 toolUses["claude:\(id)"] = tool
                 onActivity(ProjectActivityEvent(id: "claude:\(id)", date: tool.started, category: tool.category,
                                                 title: tool.title, status: "running", input: tool.input))
@@ -511,10 +529,18 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
               let content = message["content"] as? [[String: Any]] else { return }
         for block in content where block["type"] as? String == "tool_result" {
             guard let id = block["tool_use_id"] as? String, let tool = toolUses.removeValue(forKey: "claude:\(id)") else { continue }
+            if block["is_error"] as? Bool != true { noteWebPages(tool, result: object["tool_use_result"], text: Self.resultText(block["content"])) }
             onActivity(ProjectActivityEvent(id: "claude:\(id)", date: tool.started, category: tool.category, title: tool.title,
                 status: block["is_error"] as? Bool == true ? "failed" : "completed", input: tool.input,
                 output: Self.resultText(block["content"]), durationSeconds: Date().timeIntervalSince(tool.started)))
         }
+    }
+
+    private func noteWebPages(_ tool: ToolUse, result: Any?, text: String?) {
+        let addresses = if let query = tool.query { AgentWebPages.searchResults(result, text: text, query: query) }
+            else if tool.readsKnownPage { [AgentWebPages.redirect(result)].compactMap { $0 } } else { [String]() }
+        guard !addresses.isEmpty else { return }
+        lock.lock(); webPages.addFound(addresses); lock.unlock()
     }
 
     private func handleLifecycle(_ object: [String: Any]) {
@@ -610,6 +636,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             return ("file_change", title, CodexActivity.json(CodexActivity.sanitize(values)))
         case "WebSearch":
             return ("web_search", "Web search", values["query"] as? String ?? CodexActivity.json(CodexActivity.sanitize(values)))
+        case "WebFetch":
+            return ("web_search", "Web page", values["url"] as? String ?? CodexActivity.json(CodexActivity.sanitize(values)))
         case "TodoWrite":
             return ("plan", "Task plan", CodexActivity.json(CodexActivity.sanitize(values)))
         default:
@@ -641,9 +669,31 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         let response: [String: Any]
         let tool = request["tool_name"] as? String ?? subtype
         let input = request["input"] as? [String: Any] ?? [:]
-        if subtype == "can_use_tool", tool == "SandboxNetworkAccess" || tool == "WebFetch" {
+        if subtype == "can_use_tool", tool == "WebFetch" {
+            let url = input["url"] as? String ?? ""
+            let use = "claude:\(request["tool_use_id"] as? String ?? "")"
+            lock.lock(); let known = webPages.address(for: url), granted = networkGranted; lock.unlock()
+            var allowed = input
+            if let known {
+                // The address LAD knows is the one to read, however the agent wrote it.
+                allowed["url"] = known
+                toolUses[use]?.readsKnownPage = true
+            }
+            if known != nil || granted {
+                response = ["subtype": "success", "request_id": id, "response": ["behavior": "allow", "updatedInput": allowed]]
+            } else {
+                response = ["subtype": "success", "request_id": id, "response": [
+                    "behavior": "deny",
+                    "message": "LAD opens only web pages that a web search found or the user named. Find this page with WebSearch, then read it at the address in the search results."]]
+            }
+            // The tool call in the activity record tells how it ended.
+            if toolUses[use] == nil {
+                onActivity(ProjectActivityEvent(id: "server:request:\(id)", category: "web_search", title: "Web page",
+                    status: known != nil || granted ? "completed" : "failed", input: url))
+            }
+        } else if subtype == "can_use_tool", tool == "SandboxNetworkAccess" {
             lock.lock(); let granted = networkGranted; lock.unlock()
-            let target = input["host"] as? String ?? input["url"] as? String ?? tool
+            let target = input["host"] as? String ?? tool
             if granted {
                 response = ["subtype": "success", "request_id": id, "response": ["behavior": "allow", "updatedInput": input]]
                 onActivity(ProjectActivityEvent(id: "server:request:\(id)", category: "tool", title: "Network access",

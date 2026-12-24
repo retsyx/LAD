@@ -156,6 +156,8 @@ final class CodexService {
         vendor: AgentVendor = .codex,
         project: AgentConversationKey? = nil,
         prompt: String,
+        /// The prompt is LAD's own, with text the user did not write.
+        repairing: Bool = false,
         current: ModelSpec?,
         history: [ChatMessage],
         attachments: [SourceAttachment] = [],
@@ -210,6 +212,8 @@ final class CodexService {
         let continuing = try conversation ?? project.flatMap { sessions?.conversation(for: $0, vendor: vendor) }
             ?? newConversation(vendor)
         conversation = continuing
+
+        let userTexts = history.filter { $0.role == "user" }.map(\.content) + (repairing ? [] : [prompt])
 
         // How the latest attempt's agent ended a request it took in.
         var agentOutcome: TaskOutcome?
@@ -407,6 +411,7 @@ final class CodexService {
                 case .claude:
                     job = ClaudeCodeJob(executable: executableURL, arguments: correcting ? try arguments(resuming: sessionID) : firstArguments,
                         directory: directory, resuming: sessionID != nil,
+                        webPages: AgentWebPages(found: conversation.webPages, namedIn: userTexts + addedInformation.map(\.prompt)),
                         onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
                         onSteeringAvailability: onSteeringAvailability, onEarlierResponse: onEarlierResponse,
                         environment: taskEnvironment)
@@ -568,6 +573,7 @@ final class CodexService {
     private func record(_ job: AgentTaskJob, guidance: AgentGuidance, in conversation: AgentConversation, project: AgentConversationKey?,
                         outcome: TaskOutcome) {
         if let id = job.conversationID { conversation.sessionID = id }
+        if !job.foundWebPages.isEmpty { conversation.webPages = job.foundWebPages }
         if job.receivedRequest {
             conversation.unreceivedAfter = nil
             conversation.guidance = guidance.digest
@@ -759,6 +765,7 @@ final class CodexService {
                                          requestView: requestView, requestViewModel: requestViewModel)
         }.value
         guard activeJob === job else { throw CancellationError() }
+        job.addWebPages(namedIn: prompt)
         let turn = try await job.steer(text: request.text, imagePaths: request.images)
         addedInformation.append(AddedInformation(prompt: prompt, attachments: attachments, requestView: requestView,
                                                  requestViewModel: requestViewModel))
