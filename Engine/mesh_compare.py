@@ -504,7 +504,7 @@ def _protected_checks(source,shape,context,deadline=None):
     except OutOfPairs:return {**check,"status":"inconclusive","reason":"More mesh and CAD edges lie near each other than feature_pair_budget allows"}
 
 
-def _representation(context,target):
+def _representation(context,source,shape,target):
     record=target.get("representation",{})
     if record.get("status") in {"faceted","triangle_wrapping","rejected"}:return {"kind":"reconstructed_representation","status":"fail","reason":"Faceted source wrapping is not a reconstructed CAD deliverable"}
     if record.get("source_hash") not in (None,context["source_hash"]):return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Representation provenance belongs to a different source"}
@@ -514,45 +514,79 @@ def _representation(context,target):
         forbidden={"triangle_mesh","mesh_to_brep","per_triangle_faces","faceted_import","triangle_spline_wrapping"}
         if any(isinstance(op,dict) and (op.get("kind") in forbidden or op.get("operation") in forbidden or op.get("per_triangle") is True) for op in operations):return {"kind":"reconstructed_representation","status":"fail","reason":"Construction provenance repeats source triangles"}
         return {"kind":"reconstructed_representation","status":"pass","method":"host typed compact CAD construction provenance","operations":operations}
-    if record.get("status")=="reconstructed_brep" and method=="authored_program":return _authored_representation(context,target.get("authored_program"))
+    if record.get("status")=="reconstructed_brep" and method=="authored_program":return _authored_representation(context,source,shape,target.get("authored_program"))
     return {"kind":"reconstructed_representation","status":"inconclusive","reason":"Reconstructed regional construction provenance is unavailable or unsupported"}
 
 
-# Any mention of these builds a face, shell or solid directly, so naming one
-# without calling it is enough to hand it to a loop or map.
-_DIRECT_CONSTRUCTION={"makePlane","makeFace","makeShell","makeSolid","makeFromWires","makePolygon","BRep_Builder","BRepBuilderAPI_MakeFace","Read_s","importStep","importBrep"}
-# These also have harmless uses, such as Solid in Solid.makeBox.
-_DIRECT_CONSTRUCTION_CALLS={"Face","Solid","Shell","Compound","solid","add","Add"}
-_DYNAMIC_LOOKUP={"exec","eval","getattr","globals","locals","vars","builtins","importlib","__import__","__builtins__","__dict__","__getattribute__"}
-_COMPACT_CONSTRUCTION={"box","cylinder","sphere","cone","torus","extrude","revolve","loft","sweep","hole","cut","union","intersect","fillet","chamfer","makeBox","makeCylinder","makeSphere","makeCone","makeTorus"}
+def _repeated_facets(source,shape,allowance):
+    """The CAD faces that repeat flat facets of the source, not the surface or profile behind them.
+
+    Their corners are vertices of the source. They split a flat area into
+    triangles, or lie amid others like them, each meeting three or more at a
+    shallow angle, as the chords of a round surface do. The sides of a prism or
+    pyramid over any polygon do neither.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve,BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_Line,GeomAbs_Plane
+    from OCP.TopoDS import TopoDS,TopoDS_Iterator
+    from scipy.spatial import cKDTree
+    outlines=[]
+    for index,face in enumerate(shape.Faces()):
+        wires=TopoDS_Iterator(face.wrapped)
+        if not wires.More():continue
+        wire=TopoDS.Wire(wires.Value());wires.Next()
+        if wires.More():continue
+        walk,corners,straight=BRepTools_WireExplorer(wire,face.wrapped),[],True
+        while walk.More():
+            straight=straight and BRepAdaptor_Curve(walk.Current()).GetType()==GeomAbs_Line
+            corners.append(BRep_Tool.Pnt_s(walk.CurrentVertex()).Coord());walk.Next()
+        flat=straight and BRepAdaptor_Surface(face.wrapped,False).GetType()==GeomAbs_Plane
+        if len(corners)==3 or len(corners)>3 and flat:outlines.append((index,flat,np.asarray(corners)))
+    if len(outlines)<_REPEATED_FACETS:return []
+    gaps,vertices=cKDTree(source.unique).query(np.concatenate([corners for _,_,corners in outlines]))
+    triangles=None;sides={};first=0
+    for number,(_,flat,corners) in enumerate(outlines):
+        found=slice(first,first+len(corners));first=found.stop;ids=vertices[found].tolist()
+        if gaps[found].max()>allowance or len(set(ids))<len(ids):continue
+        if not flat:
+            # A curved patch as small as one facet is that facet in disguise.
+            if triangles is None:triangles={tuple(sorted(row)) for row in source.indexed.tolist()}
+            if tuple(sorted(ids)) not in triangles:continue
+        offsets=corners-corners.mean(axis=0);along=np.roll(corners,-1,axis=0)-corners
+        inward=np.cross(np.cross(offsets,np.roll(offsets,-1,axis=0)).sum(axis=0),along);length=np.linalg.norm(inward,axis=1)
+        if not length.all():continue
+        for a,b,direction in zip(ids,ids[1:]+ids[:1],inward/length[:,None]):sides.setdefault((min(a,b),max(a,b)),[]).append((number,direction))
+    shallow=np.zeros(len(outlines),dtype=int);split=np.zeros(len(outlines),dtype=bool)
+    for uses in sides.values():
+        if len(uses)!=2:continue
+        (one,a),(other,b)=uses;turn=float(-a@b)
+        if turn>=math.cos(math.radians(30)):shallow[[one,other]]+=1
+        if turn>=math.cos(math.radians(1)) and len(outlines[one][2])==len(outlines[other][2])==3:split[[one,other]]=True
+    return [(outlines[number][0]+1,outlines[number][2].mean(axis=0).tolist()) for number in np.flatnonzero(split|(shallow>=3)).tolist()]
 
 
-def _authored_representation(context,program):
-    """Judge the caller's own source, without the helpers LAD runs it with."""
+# Fewer can be a detail that is flat by itself. A box from triangles has 12.
+_REPEATED_FACETS=6
+
+
+def _authored_representation(context,source,shape,program):
+    """Judge an authored program by the faces it builds, however it builds them."""
     import ast
     def result(status,**details):return {"kind":"reconstructed_representation","status":status,**details}
     try:tree=ast.parse(program or "")
     except (SyntaxError,ValueError):return result("inconclusive",reason="The authored program is not valid Python")
-    names,called,modules=set(),set(),set()
-    for node in ast.walk(tree):
-        if isinstance(node,ast.Name):names.add(node.id)
-        elif isinstance(node,ast.Attribute):names.add(node.attr)
-        elif isinstance(node,ast.Import):modules.update(alias.name for alias in node.names)
-        elif isinstance(node,ast.ImportFrom):
-            modules.add(node.module or "");names.update(alias.name for alias in node.names)
-            called.update(alias.name for alias in node.names if alias.name=="solid")
-        if isinstance(node,ast.Call):called.add(getattr(node.func,"attr",getattr(node.func,"id","")))
+    if not tree.body:return result("inconclusive",reason="The authored program is unavailable")
     # LAD's helpers accept polygon loops, and replacing one would change what
     # later typed edits build. Their names therefore belong to LAD alone.
-    if "_lad_recon" in ast.dump(tree):return result("inconclusive",reason="Authored source uses LAD's generated _lad_recon helpers; write the program with CadQuery operations only")
-    direct=sorted(names&_DIRECT_CONSTRUCTION|called&_DIRECT_CONSTRUCTION_CALLS)
-    if direct:return result("inconclusive",reason="Low-level authored face construction needs explicit meaningful regional provenance: "+", ".join(direct))
-    if "occ_impl" in names or any(module.split(".")[0]=="OCP" or "occ_impl" in module.split(".") for module in modules):
-        return result("inconclusive",reason="Direct native authored construction requires regional provenance audit")
-    dynamic=sorted(names&_DYNAMIC_LOOKUP|modules&_DYNAMIC_LOOKUP)
-    if dynamic:return result("inconclusive",reason="Authored construction cannot be audited through dynamic lookup: "+", ".join(dynamic))
-    if called&_COMPACT_CONSTRUCTION:return result("pass",method="authored compact primitive/profile program audit",source_hash=context["source_hash"])
-    return result("inconclusive",reason="Reconstructed regional construction provenance is unavailable or unsupported")
+    if "_lad_recon" in ast.dump(tree):return result("inconclusive",reason="Authored source uses LAD's generated _lad_recon helpers; write the program with CadQuery and OCP only")
+    repeated=_repeated_facets(source,shape,float(context["max_deviation"]))
+    if len(repeated)>=_REPEATED_FACETS:
+        place=", ".join(f"{value:.6g}" for value in repeated[0][1])
+        return result("inconclusive",repeated_facet_count=len(repeated),repeated_facets=[{"cad_face_index":index,"location":location} for index,location in repeated[:50]],
+                      reason=f"{len(repeated)} of the result's {len(shape.Faces())} faces repeat flat facets of the reference, one of them at ({place}). Build the surface or profile that the facets approximate instead, or if the design itself has these flat faces, build it with typed edits from an empty revision")
+    return result("pass",method="corners and folds of the faces that the authored program builds",source_hash=context["source_hash"])
 
 
 def _requirements(context,target,key):
@@ -690,7 +724,7 @@ def compare(context,target,scope="all",quality="preview",*,resolve_evidence=None
                 "triangle_ids":sorted({r["triangle_id"] for r in rows}),
                 "minimum_distance":min(r["distance"] for r in rows),
                 "maximum_distance":max(r["distance"] for r in rows),"complete":False,"guarantee":"sampled"})
-    validity=_native_checks(shape,False);representation=_representation(context,target) if faces else {"kind":"reconstructed_representation","status":"not_evaluated","reason":"No current CAD boundary"}
+    validity=_native_checks(shape,False);representation=_representation(context,source,shape,target) if faces else {"kind":"reconstructed_representation","status":"not_evaluated","reason":"No current CAD boundary"}
     completion=check_requirements(context,target,_requirements(context,target,"completion_obligations"));invariants=check_requirements(context,target,_requirements(context,target,"active_invariants"));constraints=check_requirements(context,target,_requirements(context,target,"constraints"))
     feature_checks={"completion_obligations":completion,"active_invariants":invariants,"constraints":constraints,"observed_features":{"status":"not_evaluated","reason":"Protected source topology is a final-only computation"}}
     material={"available":False,"assumptions":policy.get("reference_interpretation",{"material":"unknown"}),"estimates_or_bounds":None,"ambiguous_regions":[],"reason":"Unsigned surface distances are supplied; signed material differences are not computed"}

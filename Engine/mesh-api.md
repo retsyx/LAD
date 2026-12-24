@@ -286,11 +286,13 @@ the solid of each of `body_ids`. Omit both for one body, `body-main`, in
 `result`. Never inline program source in tool
 arguments or import generated BREP/STEP/meshes. Complete program snapshots are
 the replay truth; native geometry and previews are temporary task data.
-LAD adds its own `_lad_recon_*` helpers around the supplied source, and the
-representation audit judges the supplied source alone. Source that uses those
-helpers, imports OCP, looks names up dynamically, or builds faces, shells and
-polygon wires directly stays `inconclusive`: its preview can be inspected but
-not committed.
+LAD adds its own `_lad_recon_*` helpers around the supplied source. Source that
+mentions them stays `inconclusive`: its preview can be inspected but not
+committed. So does a result with six or more faces that repeat flat facets of the
+reference, whichever calls build them: triangles that split a flat area, or facets
+that follow a curved one. Build the surface or profile that they approximate. A
+design that really has many such flat faces, like a cut gem, can be committed when
+typed edits build it from an empty revision.
 
 Operations do not silently reduce radii, heal geometry or increase tolerances to
 make a preview pass.

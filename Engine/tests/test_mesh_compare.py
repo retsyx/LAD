@@ -155,47 +155,98 @@ class IterativeComparisonTests(unittest.TestCase):
         final=compare(context,target(base,context),quality='final')
         self.assertEqual(final['acceptance'],'fail')
 
-    def test_authored_triangle_loop_and_circular_facet_replay_are_not_approved(self):
-        box=cq.Solid.makeBox(2,3,4);context=context_for(box)
-        item=target(box,context,authored_program='import cadquery as cq\nfaces=[]\nfor triangle in triangles:\n    faces.append(cq.Face.makeFromWires(cq.Wire.makePolygon(triangle,close=True)))\n')
-        item['representation']['method']='authored_program'
-        self.assertNotEqual(compare(context,item,quality='final')['acceptance'],'pass')
+    def audited(self,program,reference=None,**values):
+        """The audit of a program and the comparison of what it builds, with its own mesh unless another is given."""
+        space={'triangles':np.reshape(reference['vertices'],(-1,3,3)).tolist() if reference else None};exec(program,space);result=space['result']
+        shape=result.toCompound() if isinstance(result,cq.Assembly) else result.val() if isinstance(result,cq.Workplane) else result
+        context=reference or context_for(shape);item=target(shape,context,authored_program=program);item['representation']['method']='authored_program'
+        report=compare(context,item,**values);return report['representation_checks'][0],report
+
+    def test_circular_facet_replay_is_not_approved(self):
         context=cylinder_reference();ring=[[math.cos(2*math.pi*i/24),math.sin(2*math.pi*i/24)] for i in range(24)]
         faceted=cq.Workplane('XY').polyline(ring).close().extrude(2).val()
         result=compare(context,target(faceted,context),quality='final')
         self.assertNotEqual(result['acceptance'],'pass')
         self.assertEqual(next(c for c in result['representation_checks'] if c['kind']=='circular_tessellation_replay')['status'],'inconclusive')
 
-    def test_representation_audit_reads_the_authored_source_and_not_the_generated_program(self):
-        box=cq.Solid.makeBox(2,3,4);context=context_for(box)
-        def status(authored):
-            item=target(box,context,authored_program=authored,script='helper = [cq.Wire.makePolygon(p) for p in loops]\n')
-            item['representation']['method']='authored_program'
+    def test_ordinary_programs_pass_the_audit_whatever_calls_they_make(self):
+        faces="result=cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*v[i]) for i in f],close=True)) for f in loops]))\n"
+        for name,program in {
+            'primitives':"body=cq.Workplane('XY').rect(2,3).extrude(4)\nfor x in (0,.5): body=body.cut(cq.Solid.makeCylinder(.1,4,cq.Vector(x,0,0)))\nresult=body\n",
+            'assembly':"result=cq.Assembly().add(cq.Workplane().box(9,5,2)).add(cq.Workplane().circle(1).extrude(2),loc=cq.Location(cq.Vector(0,0,4)))\n",
+            'set':"seen=set();result=cq.Workplane().box(9,5,2)\nfor x in (-2,2,2):\n    if x not in seen: result=result.cut(cq.Workplane().center(x,0).circle(.5).extrude(3,both=True))\n    seen.add(x)\n",
+            'workplane add':"result=cq.Workplane().add(cq.Workplane().box(9,5,2).val()).union(cq.Workplane().circle(1).extrude(3))\n",
+            'sketch':"result=cq.Workplane().placeSketch(cq.Sketch().rect(9,5).vertices().fillet(1).reset().push([(2,0)]).circle(1,mode='s')).extrude(2)\n",
+            'OCP':"from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\nresult=cq.Shape.cast(BRepPrimAPI_MakeBox(2.,3.,4.).Shape())\n",
+            'solid constructor':"result=cq.Solid.extrudeLinear(cq.Wire.makePolygon([(0,0,0),(9,0,0),(9,2,0),(2,2,0),(2,5,0),(0,5,0)],close=True),[],cq.Vector(0,0,3))\n",
+            'looked up':"result=getattr(cq.Workplane(),'box')(2,3,4)\n",
+            'gear':"import math\nresult=cq.Workplane().polyline([((9+(i%4>1))*math.cos(math.pi*i/48),(9+(i%4>1))*math.sin(math.pi*i/48)) for i in range(96)]).close().extrude(3)\n",
+            'pyramid':"result=cq.Workplane().polygon(8,10).extrude(2,taper=60)\n",
+            # Real flat faces may well be built one by one.
+            'gusset':"v=[(0,0,0),(9,0,0),(0,8,0),(0,0,3),(9,0,3),(0,8,3)];loops=[(0,2,1),(3,4,5),(0,1,4,3),(1,2,5,4),(2,0,3,5)]\n"+faces,
+            'tetrahedron':"v=[(0,0,0),(9,0,0),(0,8,0),(2,2,7)];loops=[(0,2,1),(0,1,3),(1,2,3),(2,0,3)]\n"+faces}.items():
+            with self.subTest(name):
+                audit,_=self.audited("import cadquery as cq\n"+program);self.assertEqual(audit['status'],'pass',audit)
+
+    def test_a_copy_of_the_facets_is_noticed_however_the_program_makes_it(self):
+        def soup(points,triangles):
+            vertices=np.asarray(points,np.float32).astype(float)[np.asarray(triangles)].reshape(-1,3);digest=hashlib.sha256(vertices.tobytes()).hexdigest()
+            return {**cylinder_reference(),'id':'context-'+digest[:16],'source_hash':digest,'vertices':vertices.tolist(),'triangles':np.arange(len(vertices)).reshape(-1,3).tolist()}
+        def turned(points):
+            # Neither the axes nor the origin mean anything to the audit.
+            axis=np.asarray([1,2,3])/math.sqrt(14);points=np.asarray(points,float);angle=.7
+            return points*math.cos(angle)+np.cross(axis,points)*math.sin(angle)+np.outer(points@axis,axis)*(1-math.cos(angle))+[31.7,-12.3,55.1]
+        corners=[(x,y,z) for z in (0,4) for x,y in ((0,0),(2,0),(2,3),(0,3))];sides=[(0,3,2,1),(4,5,6,7),*((i,(i+1)%4,(i+1)%4+4,i+4) for i in range(4))]
+        box=soup(turned(corners),[t for a,b,c,d in sides for t in ((a,b,c),(a,c,d))])
+        # A ball of 16 x 8 patches, whose four-sided ones are flat.
+        ball=[(0,0,-5),*((5*math.sin(math.pi*j/8)*math.cos(math.pi*i/8),5*math.sin(math.pi*j/8)*math.sin(math.pi*i/8),-5*math.cos(math.pi*j/8)) for j in range(1,8) for i in range(16)),(0,0,5)]
+        at=lambda j,i:1+16*(j-1)+i%16
+        patches=[t for i in range(16) for t in ((0,at(1,i+1),at(1,i)),(113,at(7,i),at(7,i+1)),*(t for j in range(1,7) for t in ((at(j,i),at(j,i+1),at(j+1,i+1)),(at(j,i),at(j+1,i+1),at(j+1,i)))))]
+        ball=soup(turned(ball),patches)
+        loop="import cadquery as cq\nfaces=[]\nfor t in triangles: faces.append(cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*p) for p in t],close=True)))\n"
+        solid="result=cq.Solid.makeSolid(cq.Shell.makeShell(faces))\n"
+        native="""import cadquery as cq
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakePolygon as Polygon,BRepBuilderAPI_MakeFace as Face,BRepBuilderAPI_Sewing as Sew
+from OCP.gp import gp_Pnt
+sew=Sew(2e-3)
+for t in triangles:
+    p=Polygon()
+    for q in t: p.Add(gp_Pnt(*(round(c,3) for c in q)))
+    p.Close();sew.Add(Face(p.Wire()).Face())
+sew.Perform();result=cq.Solid.makeSolid(cq.Shape.cast(sew.SewedShape()))
+"""
+        pieces="""import cadquery as cq
+middle=cq.Vector(*[sum(p[k] for t in triangles for p in t)/len(triangles)/3 for k in range(3)]);parts=[]
+for t in triangles:
+    v=[*(cq.Vector(*p) for p in t),middle]
+    parts.append(cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon([v[i] for i in f],close=True)) for f in ((0,1,2),(1,0,3),(2,1,3),(0,2,3))])))
+result=parts[0].fuse(*parts[1:])
+"""
+        curved="""import cadquery as cq
+faces=[]
+for t in triangles:
+    v=[cq.Vector(*p) for p in t];faces.append(cq.Face.makeNSidedSurface([cq.Edge.makeSpline([a,(a+b)*.5,b]) for a,b in zip(v,v[1:]+v[:1])],[]))
+"""
+        for name,program,reference,count in (('triangles',loop+solid,box,12),('triangles of a ball',loop+solid,ball,224),('OCP, rounded',native,ball,224),('looked up',loop.replace('cq.Face.makeFromWires',"getattr(cq.Face,'make'+'FromWires')")+solid,box,12),
+                                             ('func',"import cadquery as cq\nfrom cadquery.func import face,polygon,shell,solid as body\nresult=body(shell(*[face(polygon(*t)) for t in triangles]))\n",ball,224),
+                                             ('merged into patches',loop+solid+"result=result.clean()\n",ball,80),('a piece for each',pieces,box,12),('spline triangles',curved+solid,ball,224)):
+            with self.subTest(name):
+                audit,_=self.audited(program,reference);self.assertEqual(audit['status'],'inconclusive',audit)
+                self.assertGreaterEqual(audit['repeated_facet_count'],count);self.assertIn('repeat flat facets of the reference',audit['reason'])
+        self.assertNotEqual(self.audited(loop+solid,box,quality='final')[1]['acceptance'],'pass')
+
+    def test_an_audited_program_exists_and_leaves_the_names_of_lad_alone(self):
+        shape=cq.Solid.makeBox(2,3,4);context=context_for(shape);body="import cadquery as cq\nresult=cq.Workplane().box(2,3,4)\n"
+        def audit(authored):
+            item=target(shape,context,authored_program=authored,script=body);item['representation']['method']='authored_program'
             return compare(context,item)['representation_checks'][0]
-        for source in ("result = cq.Workplane('XY').box(2, 3, 4)\n",
-                       "body = cq.Workplane('XY').rect(2, 3).extrude(4)\nfor x in (0, 1):\n    body = body.cut(cq.Solid.makeCylinder(.1, 4, cq.Vector(x, 0, 0)))\nresult = body\n",
-                       "solid = cq.Workplane('XY').rect(2, 3).workplane(offset=4).rect(1, 2).loft()\nresult = solid.shell(-.1).edges('|Z').chamfer(.1)\n"):
-            self.assertEqual(status(source)['status'],'pass',source)
-        facets="tris = [((0, 0, 0), (1, 0, 0), (0, 1, 0))]\nbase = cq.Workplane('XY').box(1, 1, 1)\n"
-        for source in ("result = cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon(t)) for t in tris]))\n",
-                       "make, faces = cq.Face.makeFromWires, []\nfor t in tris: faces.append(make(edges(t)))\nresult = sew(faces)\n",
-                       "result = sew(map(cq.Wire.makePolygon, tris))\n",
-                       "from cadquery.func import face, polygon, shell, solid as body\nresult = body(shell(*[face(polygon(*t)) for t in tris]))\n",
-                       "result = cq.func.solid(cq.func.shell(*[cq.func.face(cq.func.polygon(*t)) for t in tris]))\n",
-                       "from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing as Sew\nresult = Sew()\n",
-                       "import OCP.BRepBuilderAPI as api\nresult = api.BRepBuilderAPI_Sewing()\n",
-                       "result = cq.occ_impl.shapes.BRepBuilderAPI_Sewing()\n",
-                       "result = getattr(cq.Solid, 'make' + 'Solid')(tris)\n",
-                       "exec('result = cq.Solid.make' + 'Solid(tris)')\n",
-                       # LAD's own helpers turn point loops into faces as well.
-                       "result = [_lad_recon_extrude({'loops': [{'points': t}]}, (0, 0, 1), {'mode': 'depth', 'depth': 1}) for t in tris]\n",
-                       "wire = _lad_recon_wire\nresult = sew(wire({'points': t}, cq.Plane.XY()) for t in tris)\n",
-                       "result = globals()['_lad_recon_wire']({'points': tris[0]}, cq.Plane.XY())\n",
-                       "def _lad_recon_box(*size): return replay(tris)\n"):
-            check=status(facets+source)
-            self.assertEqual(check['status'],'inconclusive',source)
-        self.assertIn('makePolygon',status(facets+'wire = cq.Wire.makePolygon(tris[0])\n')['reason'])
-        for missing in (None,'','def broken(:\n'):self.assertEqual(status(missing)['status'],'inconclusive')
+        self.assertEqual(audit(body)['status'],'pass')
+        for missing in (None,'','# nothing\n','def broken(:\n'):
+            with self.subTest(missing=missing):self.assertEqual(audit(missing)['status'],'inconclusive')
+        # Later typed edits would build with a helper that the program replaced.
+        for source in ("def _lad_recon_box(*size): return None\n","wire=_lad_recon_wire\n","wire=globals()['_lad_recon_wire']\n"):
+            with self.subTest(source=source):
+                check=audit(body+source);self.assertEqual(check['status'],'inconclusive');self.assertIn('_lad_recon',check['reason'])
 
     def test_genuine_small_polyhedral_profile_can_pass(self):
         shape=cq.Workplane('XY').polyline([[0,0],[3,0],[1,2]]).close().extrude(2).val();context=context_for(shape)

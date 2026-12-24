@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -283,8 +284,14 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertEqual(second["authored_program"],half.decode())
             preview,_=attempt(second,{"kind":"body","operation":"update_parameters","values":{"top":1}},brep=taller)
             self.assertTrue(preview["commit_eligible"],preview["representation_checks"])
-            # So does a complete replacement, which discards the earlier source.
-            preview,whole=attempt(second,replace,b"import cadquery as cq\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n",taller)
+            # So does a complete replacement, which discards the earlier source
+            # and may use all of CadQuery and OCP.
+            preview,whole=attempt(second,replace,b"""import cadquery as cq
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+lower = cq.Shape.cast(BRepPrimAPI_MakeBox(2., 3., 1.).Shape())
+upper = cq.Solid.extrudeLinear(cq.Wire.makePolygon([(0, 0, 1), (2, 0, 1), (2, 3, 1), (0, 3, 1)], close=True), [], cq.Vector(0, 0, 3))
+result = cq.Assembly().add(cq.Workplane().add(lower).union(cq.Workplane().add(upper)))
+""",taller)
             third=commit(preview,"r3")
             self.assertEqual(accepted(third,whole),"pass")
             faces=("import cadquery as cq\nv = %r\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n"%box_mesh()["vertices"]
@@ -294,6 +301,30 @@ class IterativeMeshToolTests(unittest.TestCase):
                 self.assertEqual(preview["representation_checks"][0]["status"],"inconclusive")
                 self.assertFalse(preview["commit_eligible"])
                 self.assertEqual(accepted({**preview,"id":"p4"},facets),"inconclusive")
+
+    def test_a_design_of_many_flat_faces_is_committed_through_typed_edits(self):
+        """Three prisms with 16 sides leave 42 faces, which look like the facets of a ball."""
+        outline=[[5*math.cos(math.pi*(i+.5)/8),5*math.sin(math.pi*(i+.5)/8)] for i in range(16)]
+        frames=([0,0,1],[1,0,0]),([1,0,0],[0,1,0]),([0,1,0],[0,0,1])
+        program="import cadquery as cq\nresult = None\nfor normal, x in %r:\n    plane = cq.Plane([-6*v for v in normal], x, normal)\n    prism = cq.Workplane(plane).polyline(%r).close().extrude(12)\n    result = result.intersect(prism) if result else prism\n"%(frames,outline)
+        built={};exec(program,built);points,triangles=built["result"].val().copy(mesh=False).tessellate(.1,.5)
+        mesh={"vertices":[point.toTuple() for point in points],"triangles":[list(row) for row in triangles]}
+        typed={"operation":"group","edits":[{"kind":"body","operation":"intersect" if index else "create","target_body":"body-main",
+            "tool":{"family":"extrusion","extent":{"mode":"depth","depth":12},"geometry":{"origin":[-6*v for v in normal],"normal":normal,"x_direction":x,
+            "loops":[{"points":outline,"closed":True}]}}} for index,(normal,x) in enumerate(frames)]}
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=mesh,
+                                  policyAsset={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"}})
+            context,empty=opened["payload"]["context"],opened["payload"]["revision"]
+            _,record,_=calls.call("try_edit",contextAsset=context,revisionAsset=empty,editAsset={"kind":"body","operation":"program_replace"},programAsset=program.encode())
+            self.assertFalse(record["payload"]["commit_eligible"])
+            self.assertIn("build it with typed edits",record["payload"]["representation_checks"][0]["reason"])
+            _,record,folder=calls.call("try_edit",contextAsset=context,revisionAsset=empty,editAsset=typed);preview=record["payload"]
+            self.assertTrue(preview["commit_eligible"],preview["representation_checks"])
+            revision={**{key:value for key,value in preview.items() if key not in ("quick_comparison","base_revision","commit_eligible","state")},"id":"r1"}
+            _,compared,_=calls.call("compare",options={"quality":"final"},contextAsset=context,revisionAsset=revision,brepAsset=(folder/"model.brep").read_bytes())
+            self.assertEqual(compared["payload"]["acceptance"],"pass",compared["payload"]["representation_checks"])
 
     def test_an_edit_whose_edges_miss_their_faces_is_not_eligible(self):
         program=b"""from OCP.BRep import BRep_Builder, BRep_Tool
