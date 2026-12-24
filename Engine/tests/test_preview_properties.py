@@ -6,7 +6,7 @@ import unittest
 
 import cadquery as cq
 import numpy as np
-from OCP.BRep import BRep_Builder
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -65,8 +65,11 @@ class PreviewPropertyTests(unittest.TestCase):
                         metadata = face_metadata(candidate.wrapped, owner, local)
                         self.assertEqual(metadata["area"], candidate.Area())
                         self.assert_point_equal(metadata["center"], candidate.Center().toTuple())
-                        self.assertAlmostEqual(metadata["perimeter"], sum(
-                            chord_length(edge) for wire in candidate.Wires() for edge in wire), places=7)
+                        # Only a seam is on a face twice, and it bounds nothing.
+                        edges = [edge for wire in candidate.Wires() for edge in wire if not BRep_Tool.Degenerated_s(edge.wrapped)]
+                        lengths = [chord_length(edge) for edge in edges if sum(edge.isSame(other) for other in edges) == 1]
+                        self.assertEqual("perimeter" in metadata, bool(lengths))
+                        self.assertAlmostEqual(metadata.get("perimeter", 0), sum(lengths), places=7)
                         self.assertEqual(metadata["id"], {"kind": "face", "solidIndex": owner, "localIndex": local})
                         self.assertEqual(metadata["type"], candidate.geomType())
                         if metadata["type"] == "PLANE":
@@ -192,6 +195,92 @@ class LengthTests(unittest.TestCase):
         marked = face([*outline(first), line])
         self.assertEqual(len(cq.Face(marked).Edges()), 5)
         self.assertAlmostEqual(face_metadata(marked, 0, 0)["perimeter"], 14)
+
+
+class SeamPerimeterTests(unittest.TestCase):
+    """A smooth seam bounds nothing, wherever it is and whatever else does. A
+    face that meets itself at an angle is bounded there on both sides."""
+
+    def assert_perimeters(self, shape, kind, expected):
+        """The perimeters of a shape's faces of a type, None for a face
+        without one, alone, moved, reversed and in a preview."""
+        located = shape.moved(cq.Location((12, -7, 4), (1, 2, 0), 37))
+        reversed_faces = [cq.Face(face.wrapped.Reversed()) for face in shape.Faces()]
+        for name, faces in (("alone", shape.Faces()), ("located", located.Faces()), ("reversed", reversed_faces)):
+            described = [face_metadata(face.wrapped, 0, 0) for face in faces]
+            with self.subTest(path=name):
+                self.check(described, kind, expected)
+        # Located instances share what the first one's description reads.
+        preview = worker.make_preview(cq.Compound.makeCompound([shape, shape.moved(cq.Location((90, 0, 0)))]))
+        with self.subTest(path="preview"):
+            self.check(preview["topology"]["faces"], kind, expected * 2)
+
+    def check(self, described, kind, expected):
+        actual = [item.get("perimeter") for item in described if item["type"] == kind]
+        self.assertEqual([value is None for value in actual], [value is None for value in expected])
+        for value, reference in zip(actual, expected):
+            if reference is not None:
+                self.assertAlmostEqual(value, reference, places=6)
+
+    @staticmethod
+    def drilled_rim(radius, drill):
+        """The length of a hole's rim on a cylinder that it enters squarely."""
+        angles = 2 * math.pi * np.arange(2_000) / 2_000
+        across = drill * np.cos(angles)
+        depth = across * drill * np.sin(angles) / np.sqrt(radius**2 - across**2)
+        return np.hypot(drill, depth).mean() * 2 * math.pi
+
+    def test_complete_round_faces(self):
+        plate = cq.Workplane().box(40, 40, 10).faces(">Z").workplane().hole(10).val()
+        self.assert_perimeters(plate, "CYLINDER", [20 * math.pi])
+        self.assert_perimeters(cq.Solid.makeCone(6, 2, 5), "CONE", [16 * math.pi])
+        self.assert_perimeters(cq.Solid.makeCone(6, 0, 5), "CONE", [12 * math.pi])
+        self.assert_perimeters(cq.Solid.makeSphere(3, angleDegrees1=-90, angleDegrees2=90), "SPHERE", [None])
+        self.assert_perimeters(cq.Solid.makeTorus(5, 1), "TORUS", [None])
+        self.assert_perimeters(cq.Workplane().ellipse(20, 5).extrude(8).val(), "EXTRUSION", [2 * ellipse_length(20, 5)])
+        self.assert_perimeters(cq.Solid.makeCylinder(4, 9).toNURBS().Solids()[0], "BSPLINE", [16 * math.pi, 8 * math.pi, 8 * math.pi])
+
+    def test_faces_that_meet_themselves(self):
+        # The closed outline bends by this much at its ends.
+        points = [(0, 0), (-8, 2.4), (-14, 0), (-8, -2.4), (0, 0)]
+        for degrees, creased in ((120, True), (1.05, True), (0.95, False), (0, False)):
+            turn = math.radians(degrees) / 2
+            outline = cq.Edge.makeSpline([cq.Vector(*point) for point in points], tangents=[
+                cq.Vector(-math.sin(turn), math.cos(turn)), cq.Vector(math.sin(turn), math.cos(turn))])
+            around = chord_length(outline)
+            for name, height, shape, kind in (
+                    ("extruded", 20, cq.Solid.extrudeLinear(cq.Wire.assembleEdges([outline]), [], cq.Vector(0, 0, 20)), "EXTRUSION"),
+                    ("lofted", 20, cq.Solid.makeLoft([cq.Wire.assembleEdges([edge]) for edge in (
+                        outline, outline.translate(cq.Vector(0, 0, 20)))], True), None)):
+                with self.subTest(degrees=degrees, shape=name):
+                    kind = kind or next(face.geomType() for face in shape.Faces() if face.geomType() != "PLANE")
+                    self.assert_perimeters(shape, kind, [2 * around + 2 * height * creased])
+                    seams = [edge.get("seam") for edge in worker.make_preview(shape)["topology"]["edges"] if not edge["closed"]]
+                    self.assertEqual(seams, [None if creased else True])
+
+    def test_round_faces_with_holes_across_and_beside_the_seam(self):
+        rims = 2 * 2 * math.pi * 12
+        for name, turn, count in (("beside", 90, 1), ("across", 0, 1), ("both", 0, 2)):
+            drill = cq.Workplane("YZ").circle(3).extrude(20, both=count == 2).rotate((0, 0, 0), (0, 0, 1), turn)
+            post = cq.Workplane().circle(12).extrude(15, both=True).cut(drill).val()
+            with self.subTest(holes=name):
+                wall = next(face for face in post.Faces() if abs(face_metadata(face.wrapped, 0, 0).get("radius", 0) - 12) < 1e-9)
+                self.assertAlmostEqual(face_metadata(wall.wrapped, 0, 0)["perimeter"],
+                                       rims + count * self.drilled_rim(12, 3), places=4)
+
+    def test_partial_faces_that_end_at_the_seam(self):
+        # Halves of one cylinder's surface, split where its seam is.
+        shape = cq.Workplane().circle(5).extrude(8).val()
+        cutter = cq.Face.makePlane(40, 40, cq.Vector(), cq.Vector(0, 1, 0))
+        halves = shape.split(cutter).Solids()
+        self.assertEqual(len(halves), 2)
+        walls = [face for half in halves for face in half.Faces() if face.geomType() == "CYLINDER"]
+        self.assertTrue(all(any(BRep_Tool.IsClosed_s(edge.wrapped, wall.wrapped) for edge in wall.Edges()) for wall in walls),
+                        "The halves must keep their edges on the closed surface's seam.")
+        for half in halves:
+            self.assert_perimeters(half, "CYLINDER", [10 * math.pi + 16])
+        quarter = cq.Workplane().moveTo(5, 0).circle(2).extrude(3).intersect(cq.Workplane().rect(5, 5).extrude(3).translate((7.5, 2.5, 0))).val()
+        self.assert_perimeters(quarter, "CYLINDER", [2 * math.pi + 6])
 
 
 class SplineMeasurementTests(unittest.TestCase):

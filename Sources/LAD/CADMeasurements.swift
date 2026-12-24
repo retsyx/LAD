@@ -56,6 +56,8 @@ struct CADFace: Codable, Sendable {
     var radius: Double? = nil
     var majorRadius: Double? = nil
     var minorRadius: Double? = nil
+    /// Length of the edges around the face, without hidden seams. A face without
+    /// any, such as a whole sphere, has none.
     var perimeter: Double? = nil
     var diameter: Double? = nil
     var semiAngleDegrees: Double? = nil
@@ -303,9 +305,8 @@ enum CADMeasurements {
         let selectedFaces = features.filter { $0.kind == .face }.compactMap { topology.face(for: $0) }
         if selectedFaces.count > 1 {
             add("faces:totalArea", "Total face area", [selectedFaces.reduce(0) { $0 + $1.area }], .area)
-            if selectedFaces.allSatisfy({ $0.perimeter != nil }) {
-                add("faces:totalPerimeter", "Total face perimeter", [selectedFaces.reduce(0) { $0 + $1.perimeter! }], .length)
-            }
+            let perimeters = selectedFaces.compactMap(\.perimeter)
+            if !perimeters.isEmpty { add("faces:totalPerimeter", "Total face perimeter", [perimeters.reduce(0, +)], .length) }
         }
         var closestPoints: [[Double]]?, closestFeatures: [CADFeatureID?]?
         if features.count == 2, solids.isEmpty, features.allSatisfy({ $0.kind == .vertex }) {

@@ -19,6 +19,7 @@ final class EngineMeasurementTests: XCTestCase {
         let topology = try XCTUnwrap(preview.topology)
         try CADMeasurements.validateTopology(preview)
         let face = try XCTUnwrap(topology.faces.first { $0.id.solidIndex == 0 && $0.type == "SPHERE" })
+        XCTAssertNil(face.perimeter, "A whole sphere has no boundary")
         let vertex = try XCTUnwrap(topology.vertices.first { $0.id.solidIndex == 1 && $0.position == [10, 0, 0] })
         let report = try await service.measure(preview, features: [face.id, vertex.id], solids: [], python: EngineService.defaultPython, threads: 4)
         XCTAssertEqual(try XCTUnwrap(report.metrics.first { $0.id == "pair:distance" }?.values.first), 8, accuracy: 1e-9)

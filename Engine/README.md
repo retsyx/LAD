@@ -133,7 +133,10 @@ hands its statistics directly to the matching preview through a consumed,
 build-local object; no measurements are cached on mutable shapes or retained
 across builds. Edge lengths are integrated to 1e-8 mm, where CadQuery's
 `Length()` applies one fixed rule that misses flat ellipses and sharply bent
-splines, and a face's perimeter is the sum of its edges' lengths.
+splines, and a face's perimeter is the sum of its edges' lengths. A seam that
+the preview hides (`_smooth_seam`) bounds nothing, so it does not count, and a
+whole sphere or torus has no perimeter. One that it shows, because the face
+meets itself there at an angle, counts for both sides.
 
 Without `--defer-step`, the standalone CLI still writes `model.step` and
 `result.json`. The preview JSON contains six bounding-box coordinates, volume

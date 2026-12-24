@@ -44,6 +44,26 @@ final class CADMeasurementTests: XCTestCase {
         XCTAssertFalse(faces.metrics.contains { $0.id == "face:0:1:normal" }, "A curved face must not claim a constant plane normal")
     }
 
+    func testAFaceWithoutABoundaryHasNoPerimeter() throws {
+        // What the engine reports for a whole sphere.
+        let sphere = try JSONDecoder().decode(CADFace.self, from: Data("""
+            {"id": {"kind": "face", "solidIndex": 0, "localIndex": 1}, "type": "SPHERE", "area": 36, "center": [0, 0, 0], "radius": 2, "diameter": 4}
+            """.utf8))
+        var mesh = preview()
+        mesh.topology?.faces[1] = sphere
+        XCTAssertNoThrow(try CADMeasurements.validateTopology(mesh))
+        let alone = try CADMeasurements.report(mesh, features: [id(.face, 1)], solids: [])
+        XCTAssertEqual(try values(alone, "face:0:1:area"), [36])
+        XCTAssertFalse(alone.metrics.contains { $0.label.localizedCaseInsensitiveContains("perimeter") })
+        let both = try CADMeasurements.report(mesh, features: [id(.face, 0), id(.face, 1)], solids: [])
+        XCTAssertEqual(try values(both, "faces:totalPerimeter"), [14])
+        mesh.topology?.faces[0] = sphere
+        mesh.topology?.faces[0].id.localIndex = 0
+        let round = try CADMeasurements.report(mesh, features: [id(.face, 0), id(.face, 1)], solids: [])
+        XCTAssertEqual(try values(round, "faces:totalArea"), [72])
+        XCTAssertFalse(round.metrics.contains { $0.label.localizedCaseInsensitiveContains("perimeter") })
+    }
+
     func testSelectedPartTotalsUseOriginalCoordinatesAndVolumeWeightedCentroid() throws {
         var mesh = preview()
         mesh.solids = 2

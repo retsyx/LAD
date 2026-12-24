@@ -1888,21 +1888,26 @@ def _topology_describers():
             item.update(center=list(BRepAdaptor_Curve(edge).Ellipse().Location().Coord()), axis=list(item["axis"]))
         return item
 
-    def face_edges(face, edges=None):
-        """The length and curve type value of each edge a face's wires run
-        along, as often as they do, leaving out edges inside the face. A
-        degenerate edge has no length or type.
+    def face_edges(face, kind, edges=None):
+        """The length and curve type value of each edge that bounds a face of
+        type `kind`, as often as its wires run along it.
 
-        `edges` is None or a solid's edge map's FindIndex with a list of these
-        values by map index, measured where None. A solid's faces share their
-        edges, so each is measured once.
+        Edges inside the face, degenerate edges and a seam that is a
+        `_smooth_seam` bound nothing. A wire runs along a seam on both sides,
+        so a crease there counts twice. A face that ends at its closed
+        surface's seam has it as an ordinary edge, on one side.
+
+        `edges` is None or a solid's edge map's FindIndex with lists of these
+        values and of whether an edge is a smooth seam, by map index, read
+        where None. A solid's faces share their edges, so each is measured
+        once. A degenerate edge has the type None.
         """
         if edges is None:
             listed = TopTools_IndexedMapOfShape()
             TopExp.MapShapes_s(face, TopAbs_EDGE, listed)
-            edges = listed.FindIndex, [None] * (listed.Extent() + 1)
-        find, measures = edges
-        wires, values = TopTools_IndexedMapOfShape(), []
+            edges = listed.FindIndex, *([None] * (listed.Extent() + 1) for _ in range(2))
+        find, measures, seams = edges
+        wires, indices, seen, hidden = TopTools_IndexedMapOfShape(), [], set(), set()
         TopExp.MapShapes_s(face, TopAbs_WIRE, wires)
         for position in range(1, wires.Extent() + 1):
             data = ShapeExtend_WireData(TopoDS.Wire_s(wires.FindKey(position)))
@@ -1911,8 +1916,16 @@ def _topology_describers():
                 if measures[index] is None:
                     curve = None if BRep_Tool.Degenerated_s(edge) else BRepAdaptor_Curve(edge)
                     measures[index] = (0.0, None) if curve is None else (curve_length(curve), curve.GetType().value)
-                values.append(measures[index])
-        return values
+                if measures[index][1] is None:
+                    continue
+                if index in seen:
+                    if seams[index] is None:
+                        seams[index] = BRep_Tool.IsClosed_s(edge, face) and _smooth_seam(face, edge, kind)
+                    if seams[index]:
+                        hidden.add(index)
+                seen.add(index)
+                indices.append(index)
+        return [measures[index] for index in indices if index not in hidden]
 
     def describe_face(face, solid_index, local_index, measured=None, edges=None, edge_kinds=None):
         """Describe a native face with the values of CadQuery's Face methods.
@@ -1924,8 +1937,9 @@ def _topology_describers():
         measuring the face's UV bounds. Its analytic surfaces do not depend on
         them either. The perimeter adds up the lengths of `face_edges`, since
         OpenCascade's composite curve of a wire can leave some out where the
-        wire meets itself. Where `edge_kinds` is a list, their curve type
-        values are appended to it.
+        wire meets itself; a face without any, such as a whole sphere, has no
+        perimeter. Where `edge_kinds` is a list, their curve type values are
+        appended to it.
         """
         if measured is None:
             measured = _shape_measurements(Face(face))
@@ -1935,10 +1949,11 @@ def _topology_describers():
             # An adaptor of a face without a surface reports this type too;
             # adapting the missing surface raises.
             kind = GeomAdaptor_Surface(BRep_Tool.Surface_s(face, TopLoc_Location())).GetType().value
-        lengths = face_edges(face, edges)
+        lengths = face_edges(face, face_types[kind], edges)
         item = {"id": feature_id("face", solid_index, local_index), "type": face_types[kind],
-                "area": measured[0], "center": list(measured[1]),
-                "perimeter": sum(length for length, _ in lengths)}
+                "area": measured[0], "center": list(measured[1])}
+        if lengths:
+            item["perimeter"] = sum(length for length, _ in lengths)
         if edge_kinds is not None:
             edge_kinds += (kind for _, kind in lengths)
         if item["type"] == "PLANE":
@@ -2593,6 +2608,12 @@ def _preview_creased(face, edge):
             if min(map(gp_Vec.Magnitude, normals)) > 1e-300 and normals[0].Angle(normals[1]) > PREVIEW_SMOOTH_SEAM_ANGLE:
                 return True
     return False
+
+
+def _smooth_seam(face, edge, kind):
+    """Whether a face of type `kind` that is closed at `edge` is smooth there,
+    so that a preview hides the edge and the face's perimeter leaves it out."""
+    return kind in PREVIEW_SMOOTH_SEAM_TYPES or not _preview_creased(face, edge)
 
 
 def _preview_seam_vertices(solid, vertices, edges, seams):
@@ -8155,7 +8176,7 @@ def make_preview(shape, preview_stats=None):
             if key is not None:
                 instances[key] = instance
         seam_candidates, find_index = [], edge_map.FindIndex
-        face_edges = find_index, lengths
+        face_edges = find_index, lengths, instance.seams
         # Keep the native face order and node positions, including separate
         # boundaries for hard lighting normals and the original stroke nodes.
         for local_index, chunk in enumerate(mesh[solid_index]):
@@ -8202,8 +8223,7 @@ def make_preview(shape, preview_stats=None):
                 if seam is None:
                     seam = instance.seams[index]
                     if seam is None:
-                        seam = instance.seams[index] = closed(edge, face) and (
-                            item["type"] in PREVIEW_SMOOTH_SEAM_TYPES or not _preview_creased(face, edge))
+                        seam = instance.seams[index] = closed(edge, face) and _smooth_seam(face, edge, item["type"])
                     seams[index] = seam
                     listed[index] = edge
                     if seam:
