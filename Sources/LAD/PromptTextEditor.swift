@@ -183,11 +183,19 @@ struct PromptTextEditor: NSViewRepresentable {
         /// manager, which logs the viewport's part visibility changes.
         private let textUndoManager = UndoManager()
 
+        override init() {
+            super.init()
+            // AppKit doesn't report that Undo or Redo changed the text.
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                NotificationCenter.default.addObserver(self, selector: #selector(readText), name: name, object: textUndoManager)
+            }
+        }
+
         func undoManager(for view: NSTextView) -> UndoManager? { textUndoManager }
 
         func textDidChange(_ notification: Notification) { readText() }
 
-        func readText() {
+        @objc func readText() {
             guard !replacesText, let editor else { return }
             writeText?(editor.enteredText)
         }
