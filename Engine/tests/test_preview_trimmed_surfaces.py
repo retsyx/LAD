@@ -12,9 +12,12 @@ import numpy as np
 import OCP.BRepMesh as worker_mesh
 from scipy.spatial import cKDTree
 from OCP.BRep import BRep_Tool
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
 from OCP.BRepGProp import BRepGProp_Face
-from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_ProjectPointOnSurf
 from OCP.Poly import Poly_Triangulation, Poly_Triangle
+from OCP.TColgp import TColgp_Array2OfPnt
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Pnt, gp_Vec
@@ -276,6 +279,34 @@ class PreviewTrimmedSurfaceTests(unittest.TestCase):
     def test_text_engraved_over_the_pole_of_a_ball_is_complete(self):
         ball = cq.Workplane('XY').sphere(20).cut(cq.Workplane('XY', origin=(0, 0, 18)).text('LAD', 8, 10)).val()
         self.assert_encloses(worker.make_preview(ball), ball.Volume(), .06)
+
+    def test_egg_crate_plate_keeps_only_folds_too_narrow_to_see(self):
+        # Steep waves in both directions leave slivers that fold at every
+        # native setting and however often they are split.
+        size, wave, height, thickness, steps = 60, 30, 9, 2, 24
+        poles = TColgp_Array2OfPnt(1, steps + 1, 1, steps + 1)
+        for i in range(steps + 1):
+            for j in range(steps + 1):
+                x, y = size * i / steps, size * j / steps
+                poles.SetValue(i + 1, j + 1, gp_Pnt(
+                    x, y, height * math.sin(2 * math.pi * x / wave) * math.sin(2 * math.pi * y / wave)))
+        surface = GeomAPI_PointsToBSplineSurface()
+        surface.Interpolate(poles)
+        plate = cq.Shape.cast(BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(surface.Surface(), 1e-6).Face(),
+                                                    gp_Vec(0, 0, -thickness)).Shape())
+        preview = worker.make_preview(plate)
+        # Every vertical line through the plate meets it over `thickness`.
+        self.assert_encloses(preview, size * size * thickness, .01)
+        points, normals = np.asarray(preview['vertices']), np.asarray(preview['normals'])
+        triangles = np.asarray(preview['triangles'])
+        corners = points[triangles]
+        planes = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        areas = np.linalg.norm(planes, axis=1)
+        inward = (areas > 1e-9) & ((planes * normals[triangles].sum(axis=1)).sum(axis=1) < 0)
+        longest = np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2).max(axis=1)
+        deflection = math.dist(points.min(axis=0), points.max(axis=0)) / 1000
+        self.assertLess((areas[inward] / longest[inward]).max(initial=0), deflection)
+        self.assertLess(areas[inward].sum(), areas.sum() / 1000)
 
     def test_inward_native_candidates_fail_with_a_scoped_face_diagnostic(self):
         shape = cq.Solid.makeBox(2, 3, 4)

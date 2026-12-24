@@ -129,6 +129,92 @@ class PreviewSurfaceRefinementTests(unittest.TestCase):
                                 self.assertGreater(projection.NbPoints(), 0)
                                 self.assertLessEqual(projection.LowerDistance(), tolerance * 1.001)
 
+    def sloping_ridge(self, half, depth, rise, offset):
+        """The sheet z = rise (1 - (x / half)^2) - 1.5 y above the rectangle |x| <= half, 0 <= y <= depth.
+
+        Its trim y = 0 is one native segment, a chord `rise` below the crest,
+        and its one inner node lies on the crest `offset` inside that trim.
+        The cell between them winds forward in UV, but on this slope it faces
+        inward. No interior diagonal or midpoint can change that.
+        """
+        poles = TColgp_Array2OfPnt(1, 3, 1, 2)
+        for u, (x, z) in enumerate([(-half, 0), (0, 2 * rise), (half, 0)], 1):
+            for v, y in enumerate((0, depth), 1):
+                poles.SetValue(u, v, gp_Pnt(x, y, z - 1.5 * y))
+        surface = Geom_BezierSurface(poles)
+        face = cq.Face(BRepBuilderAPI_MakeFace(surface, 1e-9).Face())
+        poly = Poly_Triangulation(5, 4, True)
+        for index, (u, v) in enumerate([(0, 0), (1, 0), (1, 1), (0, 1), (.5, offset / depth)], 1):
+            poly.SetNode(index, surface.Value(u, v))
+            poly.SetUVNode(index, gp_Pnt2d(u, v))
+        triangles = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+        for index, triangle in enumerate(triangles, 1):
+            poly.SetTriangle(index, Poly_Triangle(*(node + 1 for node in triangle)))
+        points = [list(poly.Node(index).Coord()) for index in range(1, 6)]
+        normals = worker._preview_face_normals(face.wrapped, poly, TopLoc_Location()).tolist()
+        dots, _ = worker._preview_cell_orientation(np.asarray(points), np.asarray(normals), np.asarray(triangles))
+        self.assertEqual((dots < 0).tolist(), [True, False, False, False])
+        # The distance of (0, offset, rise - 1.5 offset) from the x axis.
+        return (face, poly, points, normals, triangles, {(0, 1), (1, 2), (2, 3), (0, 3)},
+                math.hypot(offset, rise - 1.5 * offset))
+
+    def test_repair_leaves_only_folds_narrower_than_the_deflection_of_their_face(self):
+        # The faces are 147.4 mm and 1.474 mm across, which display alone at
+        # 0.1474 mm and at the least deflection, 0.005 mm.
+        for half, offset, rise, tolerance, limit, accepted in [
+                (50, .01, .160, .25, .1474, True), (50, .01, .165, .25, .1474, False), (50, .01, .230, .25, .1474, False),
+                (50, .01, .095, .10, .1, True), (50, .01, .120, .10, .1, False),
+                (.5, .0001, .0049, .25, .005, True), (.5, .0001, .0054, .25, .005, False), (.5, .001, .2, .25, .005, False)]:
+            with self.subTest(half=half, rise=rise, tolerance=tolerance):
+                face, poly, points, normals, triangles, boundary, width = self.sloping_ridge(half, 1.2 * half, rise, offset)
+                self.assertEqual(width <= limit, accepted)
+                before = self.snapshot(poly, points, normals)
+
+                def refine(repair):
+                    return worker._preview_refine_face(face.wrapped, poly, TopLoc_Location(), points, normals,
+                                                       triangles, boundary, tolerance, repair)
+                if accepted:
+                    self.assertEqual(refine(True), triangles)
+                else:
+                    with self.assertRaises(worker._PreviewMeshError):
+                        refine(True)
+                # Only a repair of a natively fitted mesh leaves a fold.
+                with self.assertRaises(worker._PreviewMeshError):
+                    refine(False)
+                self.assertEqual(self.snapshot(poly, points, normals), before)
+
+    def test_repair_never_leaves_reversed_native_parameter_winding(self):
+        face, poly, points, normals, triangles, boundary, _ = self.sloping_ridge(50, 60, .1, .01)
+        with self.assertRaisesRegex(worker._PreviewMeshError, "reversed"):
+            worker._preview_refine_face(face.wrapped, poly, TopLoc_Location(), points, normals,
+                                        [triangle[::-1] for triangle in triangles], boundary, .25, True)
+
+    def test_fold_width_spans_every_cell_joined_by_an_edge(self):
+        def strips(columns, rows, length, width):
+            """A sheet of rows of thin rectangles, each split into two cells."""
+            cells = []
+            for row in range(rows):
+                for column in range(columns):
+                    a = row * (columns + 1) + column
+                    b, c, d = a + 1, a + columns + 2, a + columns + 1
+                    cells += [[a, b, c], [a, c, d]]
+            xyz = np.asarray([[column * length, row * width, 0]
+                              for row in range(rows + 1) for column in range(columns + 1)], dtype=float)
+            turned = np.asarray(cq.Location((3, -5, 8), (1, 2, 3), 40).toTuple()[0]) + xyz @ np.linalg.qr(
+                np.array([[2., 1, 0], [1, 3, 1], [0, 1, 4]]))[0]
+            return turned, cells
+
+        width = worker._preview_fold_width
+        xyz, cells = strips(1, 1, 30, .1)
+        self.assertAlmostEqual(width(xyz, cells), .1, delta=1e-3)
+        self.assertAlmostEqual(width(*strips(20, 1, 1.5, .1)), .1, delta=1e-3, msg="A long thin fold stays thin.")
+        self.assertAlmostEqual(width(*strips(1, 12, 30, .1)), 1.2, delta=.05, msg="Slivers side by side make a wide fold.")
+        self.assertGreaterEqual(width(*strips(10, 10, .1, .1)), 1, "So do small cells.")
+        # Two folds that share no edge count each on its own.
+        wide, others = strips(1, 3, 30, .1)
+        apart = np.concatenate((xyz, wide + [0, 0, 50]))
+        self.assertAlmostEqual(width(apart, cells + [[node + len(xyz) for node in cell] for cell in others]), .3, delta=.01)
+
 
 if __name__ == '__main__':
     unittest.main()

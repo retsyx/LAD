@@ -3021,8 +3021,40 @@ def _preview_cell_orientation(xyz, exact, cells, edges=None):
     return dots, lengths
 
 
+def _preview_deflection(size):
+    """The display deflection, in millimetres, of geometry `size` across."""
+    return max(0.005, min(0.25, size / 1000))
+
+
+def _preview_fold_width(xyz, cells):
+    """The widest of the folds that inward `cells` form, each a set joined by
+    its edges: its extent across its own principal direction.
+
+    No disc inside a fold is wider, so neither many slivers side by side nor
+    a patch of small cells passes for a narrow fold.
+    """
+    import numpy as np
+    parents, owners, folds, widest = list(range(len(cells))), {}, {}, 0.0
+
+    def root(index):
+        while parents[index] != index:
+            index = parents[index]
+        return index
+    for index, cell in enumerate(cells):
+        for a, b in zip(cell, cell[1:] + cell[:1]):
+            parents[root(index)] = root(owners.setdefault((min(a, b), max(a, b)), index))
+    for index, cell in enumerate(cells):
+        folds.setdefault(root(index), set()).update(cell)
+    for nodes in folds.values():
+        offsets = xyz[list(nodes)]
+        offsets = offsets - offsets.mean(axis=0)
+        across = np.linalg.eigh(offsets.T @ offsets)[1][:, :2]
+        widest = max(widest, math.hypot(*np.ptp(offsets @ across, axis=0)))
+    return widest
+
+
 def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary, tolerance, uv_nodes=None,
-                                native_uv=None, projector=None):
+                                native_uv=None, projector=None, fold_limit=0):
     """Improve folded native cells without moving or adding mesh nodes.
 
     A sheared surface chart can give Delaunay-in-UV a physically long diagonal.
@@ -3031,6 +3063,8 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     shortens the physical diagonal, and improves the worst surface orientation.
     `native_uv` holds the triangulation's own UV nodes where already read;
     `projector` may be the face's `_SurfaceProjector` from earlier audits.
+    Folds up to `fold_limit` wide are accepted; the caller has checked that
+    their cells wind forward in UV and lie on the surface.
     """
     import numpy as np
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -3121,6 +3155,10 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
                     orientation_cache[cache_key] = dots[index]
         return dots, lengths
 
+    def remain(cells, dots, lengths):
+        inward = (lengths > 1e-12) & (dots < threshold)
+        return np.any(inward) and not (fold_limit and _preview_fold_width(xyz, cells[inward].tolist()) <= fold_limit)
+
     dots, lengths = raw_audit(indices)
     suspects = (lengths > 1e-12) & (dots < threshold)
     if not np.any(suspects):
@@ -3129,8 +3167,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     # healthy mesh. A grossly folded candidate must not trigger thousands of
     # per-cell native surface projections before its bounded metric repair.
     if np.count_nonzero(suspects) <= MAX_PREVIEW_EXACT_ORIENTATION_CELLS:
-        precise_dots, precise_lengths = audit(indices)
-        if not np.any((precise_lengths > 1e-12) & (precise_dots < threshold)):
+        if not remain(indices, *audit(indices)):
             return triangles
     if BRepAdaptor_Surface(face, False).GetType() not in (GeomAbs_SurfaceType.GeomAbs_BSplineSurface,
                                                           GeomAbs_SurfaceType.GeomAbs_BezierSurface):
@@ -3148,8 +3185,7 @@ def _preview_retriangulate_face(face, poly, points, normals, triangles, boundary
     if np.any((lengths > 1e-12) & (signed(indices) <= 0)):
         raise _PreviewMeshError("the triangulation contains inward surface triangles with reversed UV winding")
     indices = _preview_metric_triangles(xyz, exact, uv, indices, boundary(), sign)
-    dots, lengths = audit(indices)
-    if np.any((lengths > 1e-12) & (dots < threshold)):
+    if remain(indices, *audit(indices)):
         raise _PreviewMeshError("inward surface triangles remain after bounded metric triangulation", folded=True)
     return indices.tolist()
 
@@ -3198,7 +3234,10 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     move an existing node or change a native boundary segment. All work stays
     private until both orientation and surface fidelity have been established.
     To `repair` a mesh that the native mesher already fitted to the surface,
-    only its inward cells and those with new nodes need that check.
+    only its inward cells and those with new nodes need that check. On
+    steep, wavy surfaces some slivers fold however often they are split. The
+    cells around such a fold cover it, so where every cell lies on the
+    surface, a fold too narrow to see is harmless.
     """
     import numpy as np
     from OCP.BRep import BRep_Tool
@@ -3242,6 +3281,8 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
     # Leave room for curvature between the finite lattice samples. The denser
     # independent regression checks use the full requested display deflection.
     fidelity_limit = tolerance * 0.9
+    # A fold may be no wider than the deflection that would display its face alone.
+    fold_limit = min(tolerance, _preview_deflection(np.linalg.norm(np.ptp(xyz, axis=0)))) if repair else 0
     weights = np.asarray([[first / 4, second / 4, (4 - first - second) / 4]
                           for first in range(5) for second in range(5 - first)])
     if BRepAdaptor_Surface(face, False).GetType() == GeomAbs_SurfaceType.GeomAbs_Plane:
@@ -3398,7 +3439,7 @@ def _preview_refine_face(face, poly, location, points, normals, triangles, bound
             try:
                 checked = _preview_retriangulate_face(
                     face, poly, candidate_points, candidate_normals, indices.tolist(),
-                    lambda: native_boundary, tolerance, uv_nodes=uv)
+                    lambda: native_boundary, tolerance, uv_nodes=uv, fold_limit=fold_limit)
             except _PreviewMeshError:
                 pass
             else:
@@ -7902,7 +7943,7 @@ def make_preview(shape, preview_stats=None):
     solid_bounds, bounds = ((prepared["solidBounds"], prepared["bounds"]) if prepared is not None
                             else _preview_bounds(solids))
     diagonal = math.sqrt(sum((bounds[axis + 3] - bounds[axis]) ** 2 for axis in range(3)))
-    tolerance = max(0.005, min(0.25, diagonal / 1000))
+    tolerance = _preview_deflection(diagonal)
     if prepared is not None and prepared["faces"] >= PREVIEW_JSON_PARALLEL_FACES:
         _preview_json_pool()  # Start the interpreters that will encode the topology while meshing.
     mesh = _preview_mesh(shape, solids, tolerance)

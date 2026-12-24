@@ -536,8 +536,12 @@ tries Watson alone at the original angle.
 
 Some faces fold at every one of these settings: spheres and cones trimmed close
 to their pole or apex, and strongly twisted or waved splines. As a last attempt
-the group is meshed as at first, and only the faces that still fold are refined on
-their exact surface, by splitting the inward facets' interior edges.
+the group is meshed as at first, and only the faces that still fold are refined
+on their exact surface, by splitting the inward facets' interior edges. On
+steep, wavy surfaces a few slivers fold however often they are split. Such a
+fold is accepted if every repaired cell lies on the surface and the fold is no
+wider than the deflection that would display its face alone; the cells around it
+cover it.
 
 ## CAD programs
 
