@@ -617,7 +617,8 @@ OpenCascade.
 The result may be a CadQuery Shape, a Workplane containing shapes, a CadQuery
 Assembly, or a raw `OCP.TopoDS.TopoDS_Shape`. Assemblies convert to compounds
 with their child and root locations applied and their named hierarchy retained
-in preview metadata; disconnected bodies remain separately selectable. The final result must contain valid closed solids with
+in preview metadata; disconnected bodies remain separately selectable, and so do the
+solids of a CompSolid, which share faces. The final result must contain valid closed solids with
 nonzero finite volume. Construction wires and sheet faces can be used while
 modeling, but must be converted to solids or excluded from `result` before STEP
 export. The same 4,096-solid, bounds and preview limits apply. STL/OBJ imports have

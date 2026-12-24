@@ -2646,29 +2646,26 @@ def _shape_area(shape, surfaces):
 
 
 def _shape_volume(shape, solids, surfaces, properties):
-    """Shape.Volume(), reusing the volume integral of a design's one solid.
+    """A design's volume, reusing the volume integral of its one solid.
 
     BRepGProp integrates every face occurrence about the mean of the shape's
     vertex occurrences, and its volume is the running sum of those face
     integrals, so the design's volume is a part's only when both explore the
-    same occurrences: a solid, or a compound whose only face occurrences are
-    one occurrence of one solid, which its explorer descends into as the
-    solid's own does. Integrals about another mean differ in rounding, so a
-    design of several parts is integrated again. CadQuery measures a
-    compound by its first non-compound leaf, which must be that solid. Where
-    any face `_has_spans`, the volume is the sum of the parts' instead.
+    same occurrences: a solid, or a group whose only face occurrences are one
+    occurrence of one solid, which its explorer descends into as the solid's
+    own does. Integrals about another mean differ in rounding, so a design of
+    several parts is integrated again, as Shape.Volume() does; that has no
+    integral for a CompSolid. Where any face `_has_spans`, the volume is the
+    sum of the parts' instead.
     """
     occurrences = _face_occurrences(shape)
     if any(integrals for _, _, _, (integrals, _) in surfaces):
         if occurrences != sum(len(areas) for _, _, areas, _ in surfaces):
             return _shape_measurements(shape, volume=True)[0]
         return sum(part["volume"] for part in properties)
-    if len(solids) != 1 or occurrences != len(surfaces[0][2]):
-        return shape.Volume()
-    leaf = shape
-    while leaf.ShapeType() == "Compound":
-        leaf = next(iter(leaf))
-    return properties[0]["volume"] if leaf.ShapeType() == "Solid" else shape.Volume()
+    if len(solids) == 1 and occurrences == len(surfaces[0][2]):
+        return properties[0]["volume"]
+    return _shape_measurements(shape, volume=True, spanned=({}, None))[0]
 
 
 def face_metadata(face, solid_index, local_index):

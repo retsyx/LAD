@@ -77,10 +77,11 @@ class PreviewValidatedStatsTests(unittest.TestCase):
         nested = cq.Compound.makeCompound([
             cq.Compound.makeCompound([located]).located(cq.Location((-4, 7, 1), (0, 1, 1), 41))])
         several = cq.Compound.makeCompound([solid, located])
-        for shape, integrals in ((solid, 0), (located, 0), (nested, 0), (several, 1)):
+        from OCP.BRepGProp import BRepGProp
+        for shape, integrals in ((solid, 1), (located, 1), (nested, 1), (several, 3)):
             expected = shape.Volume()
             stats = {}
-            with patch.object(cq.Shape, "Volume", autospec=True, side_effect=cq.Shape.Volume) as measured:
+            with patch.object(BRepGProp, "VolumeProperties_s", side_effect=BRepGProp.VolumeProperties_s) as measured:
                 worker.validate_shape(shape, preview_stats=stats)
             self.assertEqual(stats["volume"], expected, "The design volume must be the native integral bit for bit.")
             self.assertEqual(measured.call_count, integrals,
