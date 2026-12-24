@@ -528,9 +528,9 @@ enum ProjectLibraryPolicy {
     }
 
     static func validateName(_ name: String) throws {
-        guard !name.isEmpty, name == name.trimmingCharacters(in: .whitespacesAndNewlines),
-              name.utf8.count <= maximumNameBytes, !name.hasPrefix("."), !name.contains("/"), !name.contains(":"),
-              name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }) else {
+        guard !NameText.isBlank(name), name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+              name.utf8.count <= maximumNameBytes, name.unicodeScalars.first != ".",
+              !NameText.contains(["/", ":"], in: name), !NameText.holdsRefusedCharacters(name) else {
             throw LADError.message("“\(name)” is not a valid library name. Use a name without “/” or “:” that doesn't start with a period.")
         }
     }

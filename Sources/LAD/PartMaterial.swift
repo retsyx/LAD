@@ -23,11 +23,9 @@ struct PartMaterial: Codable, Sendable, Equatable, Hashable {
     }
 
     static func validatedName(_ entered: String) throws -> String {
-        guard entered.unicodeScalars.allSatisfy({
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
-        }) else { throw LADError.message("Material names cannot contain line breaks or control characters.") }
+        guard !NameText.holdsRefusedCharacters(entered) else { throw LADError.message("Material names cannot contain line breaks or control characters.") }
         let name = entered.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { throw LADError.message("Enter a material name.") }
+        guard !NameText.isBlank(name) else { throw LADError.message("Enter a material name.") }
         guard name.utf8.count <= maximumNameBytes else { throw LADError.message("The material name is too long.") }
         return name
     }

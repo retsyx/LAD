@@ -135,7 +135,9 @@ final class PartNamingTests: XCTestCase {
         revision.partLayout = layout
         revision.partColors = [hindi: PartColor(red: 1, green: 0, blue: 0)]
         revision.jointPositions = [hinge: 45]
-        let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
+        revision.name = persian
+        var project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
+        project.projectName = persian
         let file = root.appendingPathComponent("\(persian).lad")
         try ProjectStore.write(project, to: file)
         let opened = try XCTUnwrap(ProjectStore.read(from: file).revisions.first)
@@ -143,6 +145,8 @@ final class PartNamingTests: XCTestCase {
         XCTAssertEqual(opened.partLayout, layout)
         XCTAssertEqual(opened.partColors?[hindi], PartColor(red: 1, green: 0, blue: 0))
         XCTAssertEqual(opened.jointPositions, [hinge: 45])
+        XCTAssertEqual(opened.name, persian)
         XCTAssertEqual(opened.model.sourceName, "\(persian).step")
+        XCTAssertEqual(try ProjectStore.read(from: file).projectName, persian)
     }
 }

@@ -4,9 +4,7 @@ import Foundation
 /// punctuation, since "2.5 mm" is not "25 mm".
 enum SuggestedFilename {
     /// What no filename holds.
-    static let unsafe = CharacterSet.controlCharacters.subtracting(joiners).union(CharacterSet(charactersIn: "/:"))
-    /// They count as control characters, but hold an emoji or a word together.
-    private static let joiners = CharacterSet(charactersIn: "\u{200C}\u{200D}").union(CharacterSet(charactersIn: "\u{E0020}"..."\u{E007F}"))
+    static let unsafe = NameText.refused.union(CharacterSet(charactersIn: "/:"))
 
     /// A name as a filename without its extension, also when the name itself
     /// ends in one, as in an imported "Lid.step".
@@ -23,6 +21,6 @@ enum SuggestedFilename {
         // Leave room for a collision suffix and extension within APFS's limit.
         while !stem.isEmpty, stem.utf8.count + suffix.utf8.count > 220 { stem.removeLast() }
         stem = stem.trimmingCharacters(in: edges)
-        return (stem.isEmpty ? fallback : stem) + suffix
+        return (NameText.isBlank(stem) ? fallback : stem) + suffix
     }
 }

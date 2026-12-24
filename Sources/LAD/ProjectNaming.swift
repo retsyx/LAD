@@ -24,10 +24,9 @@ enum ProjectNaming {
     }
 
     private static func validateBase(_ name: String) throws {
-        guard !name.isEmpty else { throw invalid("Enter a design name.") }
-        guard !name.hasPrefix(".") else { throw invalid("Design names cannot begin with a period.") }
-        guard !name.contains("/"), !name.contains(":"),
-              name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        guard !NameText.isBlank(name) else { throw invalid("Enter a design name.") }
+        guard name.unicodeScalars.first != "." else { throw invalid("Design names cannot begin with a period.") }
+        guard !NameText.contains(["/", ":"], in: name), !NameText.holdsRefusedCharacters(name) else {
             throw invalid("Design names cannot contain a slash, colon, or control character.")
         }
         // Leave room for the .lad extension and an automatic collision suffix.

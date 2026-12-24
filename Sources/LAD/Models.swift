@@ -275,14 +275,12 @@ enum ProjectRevisionNaming {
     static func displayName(_ name: String?, position: Int) -> String { name ?? "v\(position + 1)" }
 
     static func userName(_ entered: String) throws -> String? {
-        guard entered.unicodeScalars.allSatisfy({
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
-        }) else { throw LADError.message("Version names cannot contain line breaks or control characters.") }
+        guard !NameText.holdsRefusedCharacters(entered) else { throw LADError.message("Version names cannot contain line breaks or control characters.") }
         let name = entered.trimmingCharacters(in: .whitespacesAndNewlines)
         guard name.utf8.count <= maximumNameBytes else {
             throw LADError.message("The version name is too long.")
         }
-        return name.isEmpty ? nil : name
+        return NameText.isBlank(name) ? nil : name
     }
 
     static func validateSavedName(_ name: String) throws {

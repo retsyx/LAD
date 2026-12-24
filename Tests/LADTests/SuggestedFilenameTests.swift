@@ -10,6 +10,8 @@ final class SuggestedFilenameTests: XCTestCase {
             ("Lid.STEP", "Lid"), ("Lid.stp", "Lid"), ("Plate.dxf", "Plate"), ("Case.lad", "Case"), ("Lid.step 2", "Lid.step 2"),
             // Joined emoji stay one, as does a flag made of tags.
             ("👩‍🔧 jig 🏴󠁧󠁢󠁳󠁣󠁴󠁿", "👩‍🔧 jig 🏴󠁧󠁢󠁳󠁣󠁴󠁿"), ("نمی\u{200C}خواهم", "نمی\u{200C}خواهم"),
+            // Direction marks order a name that ends in punctuation.
+            ("בורג (M3)\u{200F}", "בורג (M3)\u{200F}"), ("\u{200F}", "Design"), ("Lid\u{2028}Top", "Lid Top"),
         ] {
             XCTAssertEqual(Array(SuggestedFilename.stem(name).utf8), Array(expected.utf8), "\(name): \(SuggestedFilename.stem(name))")
         }
