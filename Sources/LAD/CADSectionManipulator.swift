@@ -242,6 +242,8 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
             invalidateHandles()
         }
         updateEditorPosition()
+        // The design can limit the cut an open field shows.
+        if let edit, !edit.typed { showReadout(plane.value(for: edit.handle)) }
         if layoutChanged {
             if let window, window.isKeyWindow, NSEvent.pressedMouseButtons == 0 {
                 updateHover(at: window.mouseLocationOutsideOfEventStream)
@@ -479,7 +481,6 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         }
         guard let next = edit.startingPlane.setting(value + change, for: edit.handle), next != plane else { return }
         onChange(next)
-        setReadout(next.value(for: edit.handle))
     }
 
     private func beginMovingHub(from point: SIMD2<Double>) {
@@ -518,10 +519,11 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
             .precision(.fractionLength(1...3)))
     }
 
-    private func setReadout(_ value: Double) {
-        let text = display(value)
+    private func showReadout(_ value: Double) {
+        let text = display(value), fieldEditor = valueField.currentEditor() as? NSTextView
+        guard text != fieldEditor?.string ?? valueField.stringValue else { return }
         settingReadout = true
-        if let fieldEditor = valueField.currentEditor() as? NSTextView {
+        if let fieldEditor {
             fieldEditor.string = text
             fieldEditor.selectAll(nil)
         } else {

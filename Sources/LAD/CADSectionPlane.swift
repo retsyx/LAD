@@ -134,6 +134,31 @@ struct CADSectionPlane: Equatable, Sendable {
         return plane.equation.w.isFinite ? plane : nil
     }
 
+    /// How far from the middle of a design a hub is in reach, over the design's
+    /// radius. `CameraRig.fit` shows a little more, from every side.
+    private static let reach = 1.05
+
+    /// Brings the hub to the nearest point of this plane in reach of the
+    /// design with `bounds`. The cut stays the same, except that a plane which
+    /// passes the design by comes back to where it just clears it.
+    func inReach(of bounds: [Double]) -> CADSectionPlane {
+        guard bounds.count == 6 else { return self }
+        let low = SIMD3(bounds[0], bounds[1], bounds[2]), high = SIMD3(bounds[3], bounds[4], bounds[5])
+        let middle = (low + high) / 2, reach = Self.reach * simd_length(high - low) / 2
+        let tolerance = 1e-9 * reach
+        guard reach.isFinite, reach > 0, simd_distance(origin, middle) > reach + tolerance else { return self }
+        var plane = self
+        let distance = signedDistance(to: middle)
+        if abs(distance) > reach + tolerance {
+            guard let nearer = setting(offset + distance - copysign(reach, distance), for: .offset) else { return self }
+            plane = nearer
+        }
+        let depth = plane.signedDistance(to: middle), foot = middle - depth * normal, aside = plane.origin - foot
+        let radius = max(reach * reach - depth * depth, 0).squareRoot(), length = simd_length(aside)
+        guard length > radius + tolerance else { return plane }
+        return plane.movingHub(to: foot + radius / length * aside) ?? plane
+    }
+
     /// Whether both planes make the same cut, wherever their hubs lie.
     func sharesCut(with other: CADSectionPlane) -> Bool {
         center == other.center && initialNormal == other.initialNormal && initialHorizontal == other.initialHorizontal

@@ -355,6 +355,9 @@ final class CADSceneView: NSView {
     private(set) var sectionPlane: CADSectionPlane?
     private var presentedSectionPlane: CADSectionPlane?
     private var retainedSectionPlane: CADSectionPlane?
+    /// The user's cut as they left it. `sectionPlane` has its hub in reach of
+    /// the design, which grows and shrinks as its parts move.
+    private var chosenSectionPlane: CADSectionPlane?
     private var sectionMesh: CADViewportPreparedMesh?
     private var sectionParts: [PartNode]?
     private var sectionPartOwners = [Int: Int]()
@@ -846,6 +849,10 @@ final class CADSceneView: NSView {
         if sectionPlane == nil {
             openSectionIfRequested()
         } else if requestedPoseChanged || visibilityChanged || sectionStyleChanged || sectionOwnersChanged {
+            if requestedPoseChanged, !holdsSection, let chosenSectionPlane {
+                sectionPlane = chosenSectionPlane.inReach(of: fittingBounds)
+                updateSectionManipulator()
+            }
             updateSectionCaps(replacingInputs: visibilityChanged || sectionStyleChanged || sectionOwnersChanged)
         }
         if meshChanged || poseChanged || styleChanged || featuresChanged || gridChanged { requestRedraw() }
@@ -860,8 +867,9 @@ final class CADSceneView: NSView {
         guard sectionEnabled, hasModel, sectionPlane == nil else { return }
         let faces = selectedFeatures.filter { $0.kind == .face }
         let selectedPlane = faces.count == 1 ? sectionPlane(for: faces[0]) : nil
-        setSectionPlane(selectedPlane ?? retainedSectionPlane
-                        ?? CADSectionPlane(bounds: meshBounds, toward: rig.backward, cameraRight: rig.right))
+        guard let plane = selectedPlane ?? retainedSectionPlane
+            ?? CADSectionPlane(bounds: meshBounds, toward: rig.backward, cameraRight: rig.right) else { return }
+        chooseSection(plane)
     }
 
     private func sectionPlane(for id: CADFeatureID) -> CADSectionPlane? {
@@ -897,7 +905,8 @@ final class CADSceneView: NSView {
             holdsSection = false
             let held = heldSectionPlane
             heldSectionPlane = nil
-            setSectionPlane(sectionEnabled && !meshChanged ? held : nil, retaining: false)
+            if sectionEnabled, !meshChanged, let held { chooseSection(held, retaining: false) }
+            else { setSectionPlane(nil) }
             updateSectionManipulator()
         }
         if meshChanged || !sectionEnabled { setSectionPlane(nil) }
@@ -967,7 +976,15 @@ final class CADSceneView: NSView {
     /// The camera shown now, including a demonstration's.
     var cameraRig: CameraRig { rig }
 
+    /// Shows a cut of the user's with its handles in reach.
+    private func chooseSection(_ plane: CADSectionPlane, retaining: Bool = true) {
+        setSectionPlane(plane.inReach(of: fittingBounds), retaining: false)
+        chosenSectionPlane = plane
+        if retaining { retainedSectionPlane = plane }
+    }
+
     private func setSectionPlane(_ plane: CADSectionPlane?, retaining: Bool = true) {
+        chosenSectionPlane = nil
         guard sectionPlane != plane else { return }
         let previous = sectionPlane
         sectionPlane = plane
@@ -1066,7 +1083,10 @@ final class CADSceneView: NSView {
                 self?.cancelAssemblyGrab()
                 self?.cancelCameraTransition()
                 self?.clearPointerFeedback()
-            }, onChange: { [weak self] plane in self?.setSectionPlane(plane) })
+            }, onChange: { [weak self] plane in
+                guard let self else { return }
+                chooseSection(plane.inReach(of: fittingBounds))
+            })
             manipulator.frame = bounds
             manipulator.autoresizingMask = [.width, .height]
             addSubview(manipulator)
@@ -2882,7 +2902,7 @@ final class CADSceneView: NSView {
               let plane = sectionPlane(for: target.face) else { return }
         sectionManipulator?.cancelInteraction()
         sectionEnabled = true
-        setSectionPlane(plane)
+        chooseSection(plane)
         onSectionFromFace?()
     }
     @objc private func menuExportFaceDXF(_ sender: NSMenuItem) {
