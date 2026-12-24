@@ -136,7 +136,7 @@ NATIVE_OPERATIONS = {"runtime", "export", "dxf", "measure", "clearance", "print_
 # Fields every native operation accepts beside its own (see read_brep).
 NATIVE_SOURCE_FIELDS = {"brepAsset", "nativeIdentity", "validatedNative"}
 
-ROOT_KEYS = {"title", "summary", "units", "script"}
+ROOT_KEYS = {"units", "script"}
 
 
 class ModelError(ValueError):
@@ -227,18 +227,15 @@ def step_precision(direction):
 def validate_spec(spec):
     """Validate the complete request before importing or calling the CAD kernel."""
     if (not isinstance(spec, dict) or not ROOT_KEYS <= set(spec)
-            or set(spec) - ROOT_KEYS - {"sourceAsset", "sourceValidatedBREP", "inputAssets", "print", "validateInputs",
-                                        "checking"}):
-        raise ModelError("Design must contain title, summary, units and a complete Python script.")
+            or set(spec) - ROOT_KEYS - {"title", "summary", "sourceAsset", "sourceValidatedBREP", "inputAssets", "print",
+                                        "validateInputs", "checking"}):
+        raise ModelError("Design must contain units and a complete Python script.")
     if "print" in spec and spec["print"] is not True:
         raise ModelError("The 3D printing build option must be true when present.")
     if "validateInputs" in spec and spec["validateInputs"] is not True:
         raise ModelError("The input validation build option must be true when present.")
     if "checking" in spec and spec["checking"] is not True:
         raise ModelError("The design checking build option must be true when present.")
-    for name, maximum in (("title", 160), ("summary", 6000)):
-        if not isinstance(spec[name], str) or not 1 <= len(spec[name]) <= maximum:
-            raise ModelError(f"{name} must be a nonempty string of at most {maximum} characters.")
     if spec["units"] != "mm":
         raise ModelError("Only millimeters (units: mm) are supported.")
     script = spec["script"]
@@ -258,7 +255,7 @@ def validate_spec(spec):
                 or set(asset) - {"id", "name", "format", "path", "validatedBREP"}
                 or not isinstance(asset["id"], str) or not 1 <= len(asset["id"]) <= 1024
                 or any(ord(char) < 32 for char in asset["id"]) or asset["id"] in seen
-                or not isinstance(asset["name"], str) or not 1 <= len(asset["name"]) <= 255
+                or not isinstance(asset["name"], str)
                 or not isinstance(asset["format"], str) or asset["format"] not in {"step", "stp", "brep", "stl", "obj"}
                 or asset["path"] != f"input-{index:03d}.{asset['format']}"
                 or asset.get("validatedBREP", f"input-{index:03d}{VALIDATED_COPY_SUFFIX}")

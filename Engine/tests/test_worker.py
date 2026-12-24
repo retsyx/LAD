@@ -181,17 +181,18 @@ class ValidationTests(unittest.TestCase):
             value = script_spec(source)
             self.assertIs(validate_spec(value), value)
 
-    def test_rejects_missing_metadata_unsupported_units_and_extra_protocol_fields(self):
+    def test_a_title_and_summary_never_refuse_a_program(self):
+        # The app limits them, in characters as a reader counts them. An accent
+        # or a joiner counts there with the letter or emoji it belongs to.
+        program = {"units": "mm", "script": "result = cq.Workplane('XY').box(1,2,3)"}
+        for value in (program, {**program, "title": "\u0928\u093f" * 160, "summary": "\U0001F468\u200D\U0001F469\u200D\U0001F467" * 6000}):
+            self.assertIs(validate_spec(value), value)
+
+    def test_rejects_unsupported_units_and_extra_protocol_fields(self):
         valid = script_spec("result = cq.Workplane('XY').box(1,2,3)")
-        invalid = [None, [], "not a request"]
-        for field in ("title", "summary", "units"):
-            value = dict(valid)
-            del value[field]
-            invalid.append(value)
-        for field, content in (("title", ""), ("title", "x" * 161), ("title", 17),
-                               ("summary", ""), ("summary", "x" * 6001),
-                               ("units", "in"), ("units", None)):
-            invalid.append({**valid, field: content})
+        invalid = [None, [], "not a request", {key: value for key, value in valid.items() if key != "units"}]
+        for units in ("in", None):
+            invalid.append({**valid, "units": units})
         # Construction requests expose one complete program, without a second
         # operation protocol or arbitrary executable metadata.
         for field, content in (("nodes", []), ("result", "result"),

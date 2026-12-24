@@ -9,38 +9,38 @@ final class EngineWorkerRequestTests: XCTestCase {
     private let pose = AssemblySolidTransform(solid: 1, matrix: [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
 
     func testBuildRequestsCarryOnlyTheProgramAndStagedInputs() throws {
-        let plain = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        let plain = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
                                               sourceAsset: nil, inputAssets: [])
-        XCTAssertEqual(try object(plain), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n"])
-        let imported = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        XCTAssertEqual(try object(plain), ["units": "mm", "script": "result = 1\n"])
+        let imported = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
             sourceAsset: "source.step",
             inputAssets: [.init(id: "asset-1", name: "part.stl", format: "stl", path: "input-000.stl")])
         XCTAssertEqual(try object(imported), [
-            "title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n", "sourceAsset": "source.step",
+            "units": "mm", "script": "result = 1\n", "sourceAsset": "source.step",
             "inputAssets": [["id": "asset-1", "name": "part.stl", "format": "stl", "path": "input-000.stl"]]
         ])
-        let copied = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        let copied = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
             sourceAsset: "source.step",
             inputAssets: [.init(id: "asset-1", name: "part.stl", format: "stl", path: "input-000.stl",
                                 validatedBREP: "input-000.validated.brep")],
             sourceValidatedBREP: "source.validated.brep")
         XCTAssertEqual(try object(copied), [
-            "title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n", "sourceAsset": "source.step",
+            "units": "mm", "script": "result = 1\n", "sourceAsset": "source.step",
             "sourceValidatedBREP": "source.validated.brep",
             "inputAssets": [["id": "asset-1", "name": "part.stl", "format": "stl", "path": "input-000.stl",
                              "validatedBREP": "input-000.validated.brep"]]
         ])
-        let printing = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        let printing = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
                                                  sourceAsset: nil, inputAssets: [], print: true)
-        XCTAssertEqual(try object(printing), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n",
+        XCTAssertEqual(try object(printing), ["units": "mm", "script": "result = 1\n",
                                               "print": true])
-        let importing = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        let importing = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
                                                   sourceAsset: nil, inputAssets: [], validateInputs: true)
-        XCTAssertEqual(try object(importing), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n",
+        XCTAssertEqual(try object(importing), ["units": "mm", "script": "result = 1\n",
                                                "validateInputs": true])
-        let checking = EngineWorkerRequest.build(title: "Box", summary: "A box.", units: "mm", script: "result = 1\n",
+        let checking = EngineWorkerRequest.build(units: "mm", script: "result = 1\n",
                                                  sourceAsset: nil, inputAssets: [], checking: true)
-        XCTAssertEqual(try object(checking), ["title": "Box", "summary": "A box.", "units": "mm", "script": "result = 1\n",
+        XCTAssertEqual(try object(checking), ["units": "mm", "script": "result = 1\n",
                                               "checking": true])
         XCTAssertEqual(try object(.runtime), ["operation": "runtime"])
     }

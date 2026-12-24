@@ -341,10 +341,10 @@ retain generic per-solid fallback labels. Explicit named Assemblies remain the
 preferred hierarchy contract.
 
 All dimensions are in millimeters, angles in degrees. A design request contains
-`title`, `summary`, `units` (`"mm"`), and a required nonempty `script`. The private
+`units` (`"mm"`) and a required nonempty `script`. The private
 `sourceAsset` and `inputAssets` fields may accompany these construction fields. The native
-app retains source names and hierarchy intent as document metadata and strips
-them before the worker request.
+app retains the title, summary, source names and hierarchy intent as document metadata
+and strips them before the worker request. The worker ignores a `title` and `summary`.
 
 `inputAssets` is a list of `{id,name,format,path}` records with fixed numbered
 private filenames such as `input-000.step`. The worker loads these shapes as

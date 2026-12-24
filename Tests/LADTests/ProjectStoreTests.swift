@@ -328,6 +328,21 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertFalse(restored.revisions[0].model.script.isEmpty)
     }
 
+    func testAModelThatCannotBeSavedSaysWhichValueIsWrong() {
+        let changes: [(String, (inout ModelSpec) -> Void)] = [
+            ("A design needs a title of at most 160 characters.", { $0.title = "" }),
+            ("A design needs a title of at most 160 characters.", { $0.title = String(repeating: "n", count: 161) }),
+            ("A design needs a summary of at most 6,000 characters.", { $0.summary = String(repeating: "n", count: 6_001) }),
+            ("A design's units must be millimeters.", { $0.units = "in" })]
+        for (reason, change) in changes {
+            var model = ModelSpec.bracket
+            change(&model)
+            XCTAssertThrowsError(try ProjectStore.validateModel(model)) {
+                XCTAssertEqual($0.localizedDescription, "Invalid LAD design. \(reason)")
+            }
+        }
+    }
+
     func testRejectsInvalidCadQueryProgramDefinitions() throws {
         func model(_ script: String) -> ModelSpec {
             ModelSpec(title: "Program", summary: "Test program", units: "mm", script: script)

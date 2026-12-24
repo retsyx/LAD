@@ -355,7 +355,7 @@ final class CADAgentTools {
         guard let disclosure = try finalDeliveryDisclosure(for: model) else { return model }
         var result = model
         let combined = disclosure + "\n\n" + model.summary
-        result.summary = combined.utf8.count <= 6_000 ? combined : disclosure
+        result.summary = combined.count <= 6_000 ? combined : disclosure
         return result
     }
 

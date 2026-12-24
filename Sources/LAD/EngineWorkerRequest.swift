@@ -44,8 +44,8 @@ enum EngineWorkerRequest: Encodable, Sendable {
     /// does; a design's saved inputs are trusted. `checking` runs the
     /// program's design checks (`lad.checking`), as builds checking a design
     /// while it is made do; displaying a saved design skips them.
-    case build(title: String, summary: String, units: String, script: String, sourceAsset: String?, inputAssets: [InputAsset],
-               print: Bool = false, sourceValidatedBREP: String? = nil, validateInputs: Bool = false, checking: Bool = false)
+    case build(units: String, script: String, sourceAsset: String?, inputAssets: [InputAsset], print: Bool = false,
+               sourceValidatedBREP: String? = nil, validateInputs: Bool = false, checking: Bool = false)
     case runtime
     case export(NativeSource, Export)
     /// One planar face as a 2D DXF drawing, seen from outside its solid.
@@ -73,7 +73,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
     }
 
     private enum Key: String, CodingKey {
-        case operation, title, summary, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, checking,
+        case operation, units, script, sourceAsset, sourceValidatedBREP, inputAssets, print, validateInputs, checking,
              brepAsset,
              nativeIdentity, validatedNative,
              solidIndices, solidTransforms, solidColors, individualParts, names, feature, features, pairs, poses, printDown,
@@ -89,9 +89,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
             try values.encode(source.validated, forKey: .validatedNative)
         }
         switch self {
-        case let .build(title, summary, units, script, sourceAsset, inputAssets, print, sourceValidatedBREP, validateInputs, checking):
-            try values.encode(title, forKey: .title)
-            try values.encode(summary, forKey: .summary)
+        case let .build(units, script, sourceAsset, inputAssets, print, sourceValidatedBREP, validateInputs, checking):
             try values.encode(units, forKey: .units)
             try values.encode(script, forKey: .script)
             try values.encodeIfPresent(sourceAsset, forKey: .sourceAsset)

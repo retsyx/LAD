@@ -215,6 +215,11 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertTrue(disclosure.contains("Upper two millimeters"))
         let retained = try tools.resolvingFinalDelivery(in: firstModel)
         XCTAssertTrue(retained.summary.hasPrefix("Intermediate reconstruction"))
+        var described = firstModel
+        described.summary = String(repeating: "\u{928}\u{93F}", count: 5_000)
+        XCTAssertTrue(try tools.resolvingFinalDelivery(in: described).summary.hasSuffix(described.summary), "10,000 letters and signs are 5,000 characters.")
+        described.summary = String(repeating: "\u{928}\u{93F}", count: 6_000)
+        XCTAssertEqual(try tools.resolvingFinalDelivery(in: described).summary, disclosure)
         XCTAssertEqual(tools.validatedPreview(for: retained)?.brepPath, tools.validatedPreview(for: firstModel)?.brepPath)
         let retainedRevision = ProjectRevision(model: retained)
         let saved = LADProject(messages: [], revisions: [retainedRevision], selectedRevisionID: retainedRevision.id)

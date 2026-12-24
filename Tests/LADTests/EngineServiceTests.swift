@@ -346,6 +346,22 @@ final class EngineServiceTests: XCTestCase {
         XCTAssertEqual(imported.solids, 1)
     }
 
+    /// The app counts characters as their reader does, so a vowel sign or the
+    /// parts of a joined emoji add nothing to a title.
+    @MainActor
+    func testADesignLADSavesBuildsWhateverItsTitleSummaryAndInputNamesHold() async throws {
+        try requireRuntime()
+        let tetrahedron = "v 0 0 0\nv 6 0 0\nv 0 6 0\nv 0 0 6\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        let spec = ModelSpec(title: String(repeating: "\u{928}\u{93F}", count: 160),
+                             summary: String(repeating: "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", count: 6_000),
+                             units: "mm", script: "result = imported_assets['external']",
+                             inputAssets: [CADInputAsset(id: "external", name: String(repeating: "n", count: 252) + ".obj",
+                                                         format: "obj", data: Data(tetrahedron.utf8))])
+        XCTAssertNoThrow(try ProjectStore.validateModel(spec))
+        let mesh = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        XCTAssertEqual(mesh.volume, 36, accuracy: 1e-9)
+    }
+
     @MainActor
     func testPreviewRejectsCurveDefectAboveNumericalTolerance() async throws {
         try requireRuntime()

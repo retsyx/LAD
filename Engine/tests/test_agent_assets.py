@@ -324,6 +324,9 @@ class AgentAssetTests(unittest.TestCase):
         for changed in [{'path': '../cube.obj'}, {'format': 'exe'}, {'format': []}, {'id': ''}, {'name': 1}]:
             with self.subTest(changed=changed), self.assertRaises(ModelError):
                 validate_spec(spec({**valid, **changed}))
+        # The longest name and ID the app saves: 256 and 1,024 bytes.
+        value = spec({**valid, 'name': 'n' * 252 + '.obj', 'id': '\u200d' + 'i' * 1021})
+        self.assertIs(validate_spec(value), value)
         value = spec(valid)
         value['inputAssets'] *= 2
         with self.assertRaises(ModelError):

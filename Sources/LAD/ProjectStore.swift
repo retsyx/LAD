@@ -364,11 +364,11 @@ enum ProjectStore {
         if let ids = model.reorganizePartIDs {
             guard ids.count <= 8_192, ids.allSatisfy(validPartID) else { throw invalid("The design contains invalid parts layout changes.") }
         }
-        guard !model.title.isEmpty, model.title.count <= 160,
-              !model.summary.isEmpty, model.summary.count <= 6_000,
-              model.units == "mm" else {
-            throw invalid("A design contains invalid title, summary or units.")
+        guard !model.title.isEmpty, model.title.count <= 160 else { throw invalid("A design needs a title of at most 160 characters.") }
+        guard !model.summary.isEmpty, model.summary.count <= 6_000 else {
+            throw invalid("A design needs a summary of at most 6,000 characters.")
         }
+        guard model.units == "mm" else { throw invalid("A design's units must be millimeters.") }
         if let source = model.sourceSTEP, source.isEmpty || source.count > maximumSTEPBytes {
             throw invalid("Embedded STEP asset is empty or exceeds 512 MB.")
         }

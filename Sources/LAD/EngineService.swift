@@ -476,8 +476,7 @@ final class EngineService {
                                     validatedBREP: copy(asset.data, asset.format, stem)))
             }
         }
-        return .build(title: spec.title, summary: spec.summary, units: spec.units, script: spec.script,
-                      sourceAsset: sourceAsset, inputAssets: staged, print: print,
+        return .build(units: spec.units, script: spec.script, sourceAsset: sourceAsset, inputAssets: staged, print: print,
                       sourceValidatedBREP: sourceCopy, validateInputs: validateInputs, checking: checking)
     }
 
