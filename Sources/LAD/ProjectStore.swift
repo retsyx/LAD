@@ -269,12 +269,16 @@ enum ProjectStore {
         try validatePreviewStructure(mesh)
         let span = (0..<3).map { mesh.bounds[$0 + 3] - mesh.bounds[$0] }.max() ?? 0
         let tolerance = max(0.0001, span * 0.000001)
+        // The engine rounds coordinates to Float, by more than this tolerance
+        // far from the origin. Rounding keeps their order, so limits rounded
+        // alike contain every rounded point of the design and nothing more.
+        let lower = (0..<3).map { Float(mesh.bounds[$0] - tolerance) }
+        let upper = (0..<3).map { Float(mesh.bounds[$0 + 3] + tolerance) }
         // Coordinates are packed xyz; the axis is the position within each triple.
         func inBounds(_ points: [Float]) -> Bool {
             for (index, value) in points.enumerated() {
-                let axis = index % 3, coordinate = Double(value)
-                guard validCoordinate(coordinate), coordinate >= mesh.bounds[axis] - tolerance,
-                      coordinate <= mesh.bounds[axis + 3] + tolerance else { return false }
+                let axis = index % 3
+                guard validCoordinate(Double(value)), value >= lower[axis], value <= upper[axis] else { return false }
             }
             return true
         }

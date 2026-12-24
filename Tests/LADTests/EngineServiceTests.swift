@@ -328,6 +328,25 @@ final class EngineServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testASmallPartFarFromTheOriginBuildsAndImports() async throws {
+        try requireRuntime()
+        // Float32 display coordinates round outward here by 0.0001 to 0.00022 mm.
+        let program = """
+        part = cq.Workplane('XY').box(20, 12, 5).edges('|Z').fillet(2).faces('>Z').workplane().hole(4)
+        result = part.translate((8100.000268, -3000.000134, 0))
+        """
+        let spec = ModelSpec(title: "Vehicle bracket", summary: "A bracket kept in vehicle coordinates.", units: "mm", script: program)
+        let engine = EngineService()
+        let mesh = try await engine.build(spec, python: EngineService.defaultPython, threads: 2)
+        for (actual, expected) in zip(mesh.bounds, [8090.000268, -3006.000134, -2.5, 8110.000268, -2994.000134, 2.5]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-6)
+        }
+        let step = try Data(contentsOf: URL(fileURLWithPath: mesh.stepPath))
+        let imported = try await engine.previewSTEP(step, parts: mesh.parts, python: EngineService.defaultPython, threads: 2)
+        XCTAssertEqual(imported.solids, 1)
+    }
+
+    @MainActor
     func testPreviewRejectsCurveDefectAboveNumericalTolerance() async throws {
         try requireRuntime()
         let program = """

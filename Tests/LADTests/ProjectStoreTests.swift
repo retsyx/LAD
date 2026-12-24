@@ -222,6 +222,39 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertThrowsError(try ProjectStore.validatePreview(excessive))
     }
 
+    func testPreviewAcceptsFarCoordinatesOnlyAsFarAsFloatRoundsThem() throws {
+        // Floats between 2048 and 4096 are 2^-12 mm apart. These bounds lie
+        // just over half a step outside one, so they round outward by more
+        // than the 0.0001 mm a preview may leave its bounds by.
+        let step = exp2(-12.0)
+        for axis in 0..<3 {
+            for sign in [-1.0, 1.0] {
+                var mesh = preview()
+                let near = 3000 + 0.45 * step, far = 3001 + 0.55 * step
+                mesh.bounds[axis] = sign < 0 ? -far : near
+                mesh.bounds[axis + 3] = sign < 0 ? -near : far
+                for index in 0..<4 {
+                    mesh.positions[index * 3 + axis] = Float(sign * (index.isMultiple(of: 2) ? near : far))
+                }
+                for index in 0..<4 {
+                    mesh.edgePoints[index * 3 + axis] = Float(sign * (index.isMultiple(of: 2) ? near : far))
+                }
+                XCTAssertEqual(abs(mesh.positions[axis]), 3000, "The near side rounds outward.")
+                XCTAssertEqual(Double(abs(mesh.positions[3 + axis])), 3001 + step, "The far side rounds outward.")
+                XCTAssertNoThrow(try ProjectStore.validatePreview(mesh), "axis \(axis) sign \(sign)")
+
+                for (index, value) in [(0, 3000 - step), (1, 3001 + 2 * step)] {
+                    var beyond = mesh
+                    beyond.positions[index * 3 + axis] = Float(sign * value)
+                    XCTAssertThrowsError(try ProjectStore.validatePreview(beyond), "vertex \(sign * value) on axis \(axis)")
+                    beyond = mesh
+                    beyond.edgePoints[index * 3 + axis] = Float(sign * value)
+                    XCTAssertThrowsError(try ProjectStore.validatePreview(beyond), "edge point \(sign * value) on axis \(axis)")
+                }
+            }
+        }
+    }
+
     func testPreviewAcceptsMoreThanTwentyThousandNativeFaces() throws {
         var mesh = preview()
         mesh.faces = 56_156
