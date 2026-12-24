@@ -394,7 +394,7 @@ struct CADSectionCapMesh: Sendable {
             guard let areas = try CADSectionSweep.trapezoids(between: edges, filling: &contours, tolerance: coordinateTolerance,
                                                              limit: &limit) else {
                 isComplete = false
-                if wire { continue } else { break }
+                continue
             }
             if !wire { for area in areas { corners.append(contentsOf: basis.corners(of: area)) } }
             if findsOverlaps {

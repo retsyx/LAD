@@ -123,13 +123,17 @@ struct SectionTestParts {
     /// hundreds of thousands of times, more than LAD divides a section by.
     static func gratings(bars: Int = 300) -> SectionTestParts {
         var design = SectionTestParts()
+        for grating in gratingOutlines(bars: bars) { design.add(grating) }
+        return design
+    }
+
+    static func gratingOutlines(bars: Int) -> [[[Point]]] {
         let width = Double(bars) * 4
-        for slant in [width, -width] {
-            design.add((0..<bars).map { index in
+        return [width, -width].map { slant in
+            (0..<bars).map { index in
                 let start = Double(index) * 4 + (slant < 0 ? width : 0)
                 return [Point(start, 0), Point(start + 2, 0), Point(start + 2 + slant, width), Point(start + slant, width)]
-            })
+            }
         }
-        return design
     }
 }

@@ -149,6 +149,18 @@ final class CADSectionInterferenceTests: XCTestCase {
         }
     }
 
+    func testAPartTooDetailedToDivideLeavesTheOthersTheirCuts() throws {
+        let bars = 300, outline = Parts.rectangle(Point(-40, 0), Point(-10, 20))
+        for tooDetailedFirst in [true, false] {
+            var parts = Parts()
+            let gratings = Parts.gratingOutlines(bars: bars).flatMap { $0 }
+            for part in tooDetailedFirst ? [gratings, [outline]] : [[outline], gratings] { parts.add(part) }
+            let cap = try cut(parts)
+            XCTAssertFalse(cap.marksOverlaps)
+            XCTAssertEqual(cap.materialArea, Parts.area(outline), accuracy: 1e-3)
+        }
+    }
+
     private var ample: CADSectionSweep.Limit { .init(visits: 1_000_000, trapezoids: 1_000) }
 
     private func prepared(_ parts: SectionTestParts) throws -> CADViewportPreparedMesh {
