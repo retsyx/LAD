@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 from functools import cache, cached_property
 import hashlib
-from itertools import accumulate, chain, filterfalse, repeat
+from itertools import accumulate, chain, filterfalse, product, repeat
 import json
 import math
 from operator import length_hint
@@ -10024,7 +10024,8 @@ def clearance_brep(spec, asset_directory, cq, threads):
 
     Each pose is a sparse list of rigid world-space deltas, as in measurement.
     A zero distance includes the common volume, which separates surface contact
-    from interference. Nothing is meshed, serialized or rebuilt.
+    from interference; it is None where the Boolean fails or loses some of it.
+    Nothing is meshed, serialized or rebuilt.
     """
     if not {"operation", "brepAsset", "pairs", "poses"} <= set(spec) or set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "pairs", "poses"}:
         raise ModelError("The clearance request contains unsupported fields.")
@@ -10078,7 +10079,9 @@ def clearance_brep(spec, asset_directory, cq, threads):
                 volume = None
                 if common.IsDone():
                     overlap = _shape_measurements(cq.Shape.cast(common.Shape()), volume=True)[0]
-                    if math.isfinite(overlap):
+                    # A lost overlap can also leave an inside-out solid.
+                    if overlap >= -CONTACT_DISTANCE and math.isfinite(overlap) and not lost_overlap(
+                            common, overlap, *([posed[index] for index in side] for side in (first, second)), cq):
                         volume = max(0.0, overlap)
                 item["overlapVolume"] = volume
                 if common.IsDone() and volume is not None and volume > CONTACT_DISTANCE:
@@ -10105,6 +10108,171 @@ def common_shape(first, second):
     common.SetNonDestructive(True)
     common.Build()
     return common
+
+
+class _PartSide:
+    """The solids of one side of a clearance pair, for `lost_overlap`."""
+
+    def __init__(self, solids):
+        import numpy as np
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.Bnd import Bnd_Box
+        from OCP.Geom import Geom_Plane
+        from OCP.TopAbs import TopAbs_REVERSED
+        from OCP.TopLoc import TopLoc_Location
+        self.solids, self.surfaces, planes = [], [], []
+        for solid in solids:
+            box = Bnd_Box()
+            BRepBndLib.Add_s(solid.wrapped, box, False)
+            self.solids.append((solid, box, BRepClass3d_SolidClassifier(solid.wrapped)))
+            for face in _faces(solid):
+                location, sign = TopLoc_Location(), -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
+                surface = BRep_Tool.Surface_s(face, location)
+                if isinstance(surface, Geom_Plane):
+                    frame = surface.Pln().Position().Transformed(location.Transformation())
+                    normal = frame.XDirection().Crossed(frame.YDirection())
+                    planes.append([sign * value for value in normal.Coord()] + list(frame.Location().Coord()))
+                else:
+                    self.surfaces.append((face, surface, location, sign))
+        self.planes = np.array(planes).reshape(-1, 6)
+
+    def holder(self, point):
+        """The solid that a point is inside, deeper than the geometry
+        tolerance, or None."""
+        from OCP.TopAbs import TopAbs_IN
+        from OCP.gp import gp_Pnt
+        point = gp_Pnt(*point)
+        for solid, box, classifier in self.solids:
+            if not box.IsOut(point):
+                classifier.Perform(point, GEOMETRY_TOLERANCE_MM)
+                if classifier.State() == TopAbs_IN:
+                    return solid
+        return None
+
+    def points_inside(self):
+        """Points just inside a few places of each curved face."""
+        import numpy as np
+        from OCP.BRepTools import BRepTools
+        from OCP.gp import gp_Pnt, gp_Vec
+        point, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        for face, surface, location, sign in self.surfaces:
+            first_u, last_u, first_v, last_v = BRepTools.UVBounds_s(face)
+            for u, v in product((0.2, 0.5, 0.8), repeat=2):
+                surface.D1(first_u + u * (last_u - first_u), first_v + v * (last_v - first_v), point, along_u, along_v)
+                normal = along_u.Crossed(along_v)
+                if normal.Magnitude() > 1e-12:
+                    placement = location.Transformation()
+                    yield (np.array(point.Transformed(placement).Coord())
+                           - 2 * GEOMETRY_TOLERANCE_MM * sign * np.array(normal.Transformed(placement).Normalized().Coord()))
+
+    def normals(self, edge, parameter, point, tolerance):
+        """The outward normals of the faces that a point of an edge lies on.
+
+        Flat faces count wherever their plane passes through the point.
+        """
+        import numpy as np
+        from OCP.BRep import BRep_Tool
+        from OCP.gp import gp_Pnt, gp_Vec
+        directions, origins = self.planes[:, :3], self.planes[:, 3:]
+        normals = list(directions[np.abs(((point - origins) * directions).sum(axis=1)) <= tolerance])
+        position, along_u, along_v = gp_Pnt(), gp_Vec(), gp_Vec()
+        for _, surface, location, sign in self.surfaces:
+            trace = BRep_Tool.CurveOnSurface_s(edge, surface, location, 0.0, 0.0)
+            if trace is None:
+                continue
+            surface.D1(*trace.Value(parameter).Coord(), position, along_u, along_v)
+            normal = along_u.Crossed(along_v).Transformed(location.Transformation())
+            if normal.Magnitude() > 1e-12:
+                normals.append(sign * np.array(normal.Normalized().Coord()))
+        return normals
+
+
+def _behind_nearest_face(solid, point, cq):
+    """Whether a point that a classifier finds inside a solid is behind the
+    nearest face. The classifier's ray can miss a freeform face."""
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape, BRepExtrema_SupportType
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.TopoDS import TopoDS
+    from OCP.gp import gp_Pnt, gp_Vec
+    nearest = BRepExtrema_DistShapeShape(cq.Vertex.makeVertex(*point).wrapped, cq.Compound.makeCompound(solid.Shells()).wrapped)
+    if nearest.SupportTypeShape2(1) != BRepExtrema_SupportType.BRepExtrema_IsInFace:
+        return True
+    place, normal = gp_Pnt(), gp_Vec()
+    BRepGProp_Face(TopoDS.Face_s(nearest.SupportOnShape2(1))).Normal(*nearest.ParOnFaceS2(1), place, normal)
+    return gp_Vec(gp_Pnt(*point), place).Dot(normal) > 0
+
+
+def lost_overlap(common, volume, first, second, cq):
+    """Whether two lists of solids overlap where their Boolean common shape,
+    of the given volume, has nothing.
+
+    OpenCascade sometimes leaves out a common solid, or all there are, without
+    an error, though it found the curves in which the parts' faces cross. Such
+    a curve is an edge of the common shape if there is common material beside
+    it. So this looks for a point inside both parts beside each curve that is
+    not an edge. The faces meeting there divide its surroundings into sectors,
+    each wholly inside or outside a part, and a sector inside both lies behind
+    a face of each.
+
+    It can also take curved faces that nearly match, such as those of a part
+    pressed into its own pocket, for the same face. It finds no curves then,
+    so where there is no common volume, this also looks just behind a few
+    places of each curved face of one side. An overlap about as deep as the
+    geometry tolerance is contact.
+    """
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    from OCP.gp import gp_Pnt, gp_Vec
+    kept, crossings = TopTools_IndexedMapOfShape(), common.SectionEdges()
+    TopExp.MapShapes_s(common.Shape(), TopAbs_EDGE, kept)
+    # Stop at the native list's size: its iterator ends by raising.
+    lost = [TopoDS.Edge_s(edge) for _, edge in zip(range(crossings.Extent()), crossings) if not kept.Contains(edge)]
+    if not lost and volume > CONTACT_DISTANCE:
+        return False
+    sides = [_PartSide(solids) for solids in (first, second)]
+
+    def overlap(point):
+        holders = [side.holder(point) for side in sides]
+        return None not in holders and all(_behind_nearest_face(solid, point, cq) for solid in holders)
+    if volume <= CONTACT_DISTANCE:
+        # Faces that match are on both sides, so the simpler one will do.
+        side, other = sorted(sides, key=lambda side: len(side.surfaces))
+        if any(other.holder(point) is not None and overlap(point) for point in side.points_inside()):
+            return True
+    for edge in lost:
+        curve, position, tangent = BRepAdaptor_Curve(edge), gp_Pnt(), gp_Vec()
+        parameter = (curve.FirstParameter() + curve.LastParameter()) / 2
+        curve.D1(parameter, position, tangent)
+        if tangent.Magnitude() < 1e-12:
+            continue
+        point, axis = np.array(position.Coord()), np.array(tangent.Normalized().Coord())
+        tolerance = GEOMETRY_TOLERANCE_MM + BRep_Tool.Tolerance_s(edge)
+        normals = [side.normals(edge, parameter, point, tolerance) for side in sides]
+        across = np.cross(axis, np.eye(3)[np.abs(axis).argmin()])
+        across /= np.linalg.norm(across)
+        frame = np.array([across, np.cross(axis, across)])
+        # Each face leaves the edge at right angles to its normal, on either side.
+        angles = sorted((math.atan2(*(frame @ np.cross(axis, normal))[::-1]) + turn) % math.tau
+                        for normal in normals[0] + normals[1] for turn in (0, math.pi))
+        for start, end in zip(angles, angles[1:] + [angle + math.tau for angle in angles[:1]]):
+            half = (end - start) / 2
+            direction = np.array([math.cos(start + half), math.sin(start + half)]) @ frame
+            if any(min((direction @ normal for normal in side), default=0) >= 0 for side in normals):
+                continue
+            # Near the edge, but deep enough in a narrow sector.
+            reach = 2 * tolerance / math.sin(min(half, math.pi / 2)) if half else math.inf
+            if reach < 1:
+                inside = point + reach * direction
+                if overlap(inside) and _PartSide(_shape_entities(cq.Shape.cast(common.Shape()), "Solid")).holder(inside) is None:
+                    return True
+    return False
 
 
 MAX_INTERFERENCE_FACES = 64
