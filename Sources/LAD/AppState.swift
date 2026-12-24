@@ -2890,11 +2890,13 @@ final class AppState {
     }
 
     /// The user moved the camera. A demonstration showing its own camera
-    /// pauses there, leaving the camera to the user until Play.
+    /// pauses there, leaving the camera to the user until Play. A single
+    /// step has no Play: it leaves the camera to the user for good, and
+    /// everything else still arrives.
     func demonstrationCameraInput() {
         guard let display = demonstrationDisplay, display.demonstration.scripts(.camera) else { return }
         demonstrationDisplay?.leftScriptedCamera = true
-        pauseDemonstration()
+        if display.demonstration.steps.count > 1 { pauseDemonstration() }
     }
 
     /// Keep This View: the shown camera, section and pose become the user's,
