@@ -246,6 +246,30 @@ class ProgramEditTests(unittest.TestCase):
             compile_edit(CONTEXT, empty_revision(), edit)
         self.assertEqual(caught.exception.code, 'INSUFFICIENT_EVIDENCE')
 
+    def test_a_radius_below_zero_by_rounding_is_on_the_axis_and_a_profile_across_it_is_refused(self):
+        def turned(loop):
+            geometry = {'profile': {'loops': [{'closed': True, **loop}]}, 'origin': [3, 4, 5], 'axis': [0, 0, 1]}
+            return compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create', 'tool': {
+                'family': 'revolution', 'geometry': geometry, 'angle_degrees': 360}})
+        shaft = [[-4e-16, 0], [2, 0], [2, 7], [-1e-15, 7]]
+        self.assertAlmostEqual(build(turned({'points': shaft}), step=True).Volume(), 28 * math.pi, places=7)
+        lines = [{'kind': 'line', 'start': a, 'end': b} for a, b in zip(shaft, shaft[1:] + shaft[:1])]
+        self.assertAlmostEqual(build(turned({'segments': lines})).Volume(), 28 * math.pi, places=7)
+        ball = [{'kind': 'arc', 'start': [-3e-16, -2], 'mid': [2, 0], 'end': [-3e-16, 2]},
+                {'kind': 'line', 'start': [-3e-16, 2], 'end': [-3e-16, -2]}]
+        self.assertAlmostEqual(build(turned({'segments': ball})).Volume(), 32 * math.pi / 3, places=7)
+        # A circle about (1, 0) with radius 1.5: this arc's three points lie at
+        # positive radii and the arc between them does not.
+        a, b, c = [[1 + 1.5 * math.cos(math.radians(t)), 1.5 * math.sin(math.radians(t))] for t in (100, 125, 250)]
+        d, e, f = [[1 + 1.5 * math.cos(math.radians(t)), 1.5 * math.sin(math.radians(t))] for t in (-100, 0, 100)]
+        for loop in ({'points': [[-1e-3, 0], [2, 0], [2, 7]]},
+                     {'segments': [{'kind': 'arc', 'start': a, 'mid': b, 'end': c}, {'kind': 'line', 'start': c, 'end': a}]}):
+            with self.assertRaises(EditError) as caught:
+                turned(loop)
+            self.assertEqual((caught.exception.code, str(caught.exception)),
+                             ('INVALID_PROFILE', 'Revolution profile cannot cross the axis'))
+        turned({'segments': [{'kind': 'arc', 'start': d, 'mid': e, 'end': f}, {'kind': 'line', 'start': f, 'end': d}]})
+
     def test_sphere_and_cone_apex_realizations_are_native_solids(self):
         sphere = compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create',
                               'tool': {'family': 'sphere', 'geometry': {'center': [1, 2, 3], 'radius': 2}}})

@@ -395,6 +395,29 @@ def _state(revision):
             'authored_program': raw.get('authored_program')}
 
 
+def _keep_radii_positive(points, segments, state):
+    """Refuse a revolution profile that crosses its axis; a radius below zero by rounding alone is zero."""
+    rounding = 1e-9 * max(abs(_resolved(v, state)) for p in points for v in p)
+    least = min(_resolved(p[0], state) for p in points)
+    for segment in segments:
+        if segment['kind'] == 'arc':
+            (ax, ay), (mx, my), (bx, by) = [[_resolved(v, state) for v in segment[key]] for key in ('start', 'mid', 'end')]
+            mx, my, bx, by = mx-ax, my-ay, bx-ax, by-ay
+            side = bx*my-by*mx
+            if side:
+                # The arc's circle, and whether the arc contains its point nearest the axis.
+                x = ((bx*bx+by*by)*my-(mx*mx+my*my)*by) / (2*side)
+                y = ((mx*mx+my*my)*bx-(bx*bx+by*by)*mx) / (2*side)
+                near = x-math.hypot(x, y)
+                if (bx*y-by*near) * side > 0:
+                    least = min(least, ax+near)
+    if least < -rounding:
+        _fail('INVALID_PROFILE', 'Revolution profile cannot cross the axis')
+    for point in points:
+        if not isinstance(point[0], dict) and point[0] < 0:
+            point[0] = 0.0
+
+
 def _profile(value, state, *, radial=False, allow_open=False):
     if not isinstance(value, dict):
         _fail('INVALID_PROFILE', 'A profile requires an explicit frame and closed loops')
@@ -440,8 +463,8 @@ def _profile(value, state, *, radial=False, allow_open=False):
                     _fail('INVALID_PROFILE', 'Profile segment endpoints do not close exactly')
             points = [p for segment in normalized for p in (segment['start'], segment['end'], *([segment['mid']] if segment['kind'] == 'arc' else []))]
             item = {'closed': loop['closed'], 'segments': normalized}
-        if radial and any(_resolved(p[0], state) < 0 for p in points):
-            _fail('INVALID_PROFILE', 'Revolution profile cannot cross the axis')
+        if radial:
+            _keep_radii_positive(points, item.get('segments', []), state)
         if 'role' in loop:
             item['role'] = loop['role']
         result['loops'].append(item)

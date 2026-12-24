@@ -52,6 +52,11 @@ def signed_area(points):
     return float((x*np.roll(y,-1)-y*np.roll(x,-1)).sum()/2)
 
 
+def turned_volume(outline):
+    a=np.asarray(outline,float);b=np.roll(a,-1,axis=0)
+    return abs(math.pi/3*float(np.sum((a[:,0]*b[:,1]-b[:,0]*a[:,1])*(a[:,0]+b[:,0]))))
+
+
 def walls(outlines,low=0.,high=10.):
     """The side walls that sweep closed outlines from one height to another, two triangles to each side."""
     vertices=[];triangles=[]
@@ -193,6 +198,21 @@ class OutlineFitTests(unittest.TestCase):
                     loop,=result["payload"][0]["members"][0]["geometry"]["profile"]["loops"]
                     self.assertEqual(kinds(loop),"l"*len(outline))
                     self.assertGreater(min(p[0] for segment in loop["segments"] for p in (segment["start"],segment["end"])),-1e-9*scale)
+
+
+
+class RevolutionFitTests(unittest.TestCase):
+    def test_bodies_that_reach_the_axis_can_be_built_from_their_fits(self):
+        rng=np.random.default_rng(5)
+        outlines=[[[0,0],[5,0],[5,20],[0,20]],[[0,0],[7,0],[0,15]],[[0,0],[9,0],[9,12],[7,12],[7,2],[0,2]]]
+        for case in range(24):
+            outline=outlines[case%3];vertices,triangles=turned(outline,48,phase=rng.uniform(0,1))
+            rotation=turned_about(rng.normal(size=3),rng.uniform(0,3)) if case>=4 else np.eye(3);points=vertices@rotation.T+(rng.uniform(-50,50,3) if case>=4 else 0)
+            context=reference(points.astype(np.float32).astype(float) if case%2 else points,triangles,.05)
+            with self.subTest(case=case):
+                member=fit(context,[everything(context)],families=["revolution"])["payload"][0]["members"][0]
+                self.assertEqual(min(p[0] for loop in member["geometry"]["profile"]["loops"] for segment in loop["segments"] for p in (segment["start"],segment["end"])),0)
+                self.assertAlmostEqual(built(member,angle_degrees=360).Volume()/turned_volume(outline),1,delta=.006)
 
 
 if __name__=="__main__":unittest.main()

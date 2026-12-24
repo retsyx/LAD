@@ -612,7 +612,10 @@ def _revolution(context,evidence,data,tolerance,allowance):
                 if curve["closed"]:
                     polygon=uv[:-1].tolist() if np.linalg.norm(uv[0]-uv[-1])<1e-9 else uv.tolist()
                     positive=_clip(polygon,lambda p:p[0])
-                    if positive:loops.append((np.asarray(positive),True,bool(np.any(uv[:,0]<0))))
+                    if positive:
+                        # Rounding leaves the ends of a part that reaches the axis just beside it.
+                        positive=np.asarray(positive);positive[positive[:,0]<tolerance*.01,0]=0
+                        loops.append((positive,True,bool(np.any(uv[:,0]<0))))
                 elif np.all(uv[:,0]>=-tolerance):loops.append((uv,False,False))
             if not loops:failed=True;break
             profiles.append((radial,loops))
