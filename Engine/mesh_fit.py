@@ -14,6 +14,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from mesh_inspect import EvidenceError,_analysis,_selection,_frame,diagnostic
+from mesh_recognition import ROUND_TURN
 from mesh_reference import angular_interval,canonical_digest
 
 VERSION="iterative-fit-1"
@@ -400,80 +401,191 @@ def _explains(support,partial):
     return support[2] is not None and (partial or bool(support[0].all()))
 
 
-def _profile_from_sections(evidence,tolerance):
+def _profiles_from_sections(evidence,tolerance,allowance):
+    """The first section's outline, once for each reading of it, with the greatest deviation."""
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source")]
-    if not sections:return None
     section=next((s for s in sections if s.get("curves")),None)
-    if section is None or section.get("branches"):return None
+    if section is None or section.get("branches"):return []
     origin=np.asarray(section["plane"]["origin"]);normal=_unit(section["plane"]["normal"]);x=_unit(section["frame"]["x_direction"]);y=np.cross(normal,x)
-    loops=[];maximum=0.
+    outlines=[]
     for curve in section["curves"]:
         p=np.asarray(curve["points"],float);q=np.column_stack(((p-origin)@x,(p-origin)@y));closed=bool(curve.get("closed"))
         if closed and np.linalg.norm(q[0]-q[-1])<1e-10:q=q[:-1]
-        if len(q)<2:return None
-        segments,error=_fit_polycurve(q,closed,tolerance)
-        if not segments:return None
-        maximum=max(maximum,error);loops.append({"closed":closed,"segments":segments,"observed":True,"inferred_closing_segment":False})
-    if not loops:return None
-    # Nesting is an observed planar relationship; loops remain individually
-    # addressable and are not silently filled into an arbitrary sketch.
-    for i,loop in enumerate(loops):loop["role"]="outer" if i==0 else "unclassified_nested_or_disconnected"
-    return {"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},maximum
+        if len(q)<2:return []
+        outlines.append((q,closed))
+    result=[]
+    for fitted,error in _fit_outlines(outlines,tolerance,allowance):
+        # Nesting is an observed planar relationship; loops remain individually
+        # addressable and are not silently filled into an arbitrary sketch.
+        loops=[{"closed":closed,"segments":segments,"observed":True,"inferred_closing_segment":False,"role":"unclassified_nested_or_disconnected" if i else "outer"}
+               for i,((_,closed),segments) in enumerate(zip(outlines,fitted))]
+        result.append(({"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},error))
+    return result
 
 
-def _fit_polycurve(points,closed,tolerance):
-    points=np.asarray(points,float)
+def _fit_outlines(outlines,tolerance,allowance):
+    """Line and arc segments for (points, closed) outlines, with their greatest deviation.
+
+    A coarsely meshed circle and a regular polygon have the same section. When
+    its straight segments leave the arcs by more than the allowance, both
+    readings are given: straight sides, as the mesh has them, and then arcs.
+    """
+    result=[]
+    for coarse in (True,False):
+        fitted=[_fit_polycurve(points,closed,tolerance,allowance,coarse) for points,closed in outlines]
+        if not all(fitted):continue
+        error=0.
+        for (points,closed),segments in zip(outlines,fitted):
+            ends=np.vstack((points,points[:1])) if closed else points
+            error=max(error,float(_polycurve_distance(np.vstack((ends,(ends[1:]+ends[:-1])/2)),segments).max()))
+        result.insert(0,(fitted,error))
+        if error<=allowance:break
+    return result
+
+
+def _outline_corners(points,closed,slack):
+    """The points where an outline turns.
+
+    A plane also cuts the diagonals of flat walls, and every triangle around a
+    vertex that it touches. Those points say nothing about the outline's shape.
+    """
     if closed:
-        circle=_circle(points)
+        points=np.roll(points,-int(np.argmax(np.sum((points-points.mean(axis=0))**2,axis=1))),axis=0)
+        points=np.vstack((points,points[:1]));middle=int(np.argmax(np.sum((points-points[0])**2,axis=1)))
+        spans=[(0,middle),(middle,len(points)-1)]
+    else:spans=[(0,len(points)-1)]
+    kept={index for span in spans for index in span}
+    while spans:
+        start,end=spans.pop()
+        if end-start<2:continue
+        distance=_segment_distance(points[start+1:end],points[start],points[end]);worst=int(np.argmax(distance))
+        if distance[worst]>slack:
+            worst+=start+1;kept.add(worst);spans+=[(start,worst),(worst,end)]
+    # A split can fall inside a straight side whose ends are equally far off.
+    kept=sorted(kept);corners=[kept[0]]
+    for index,following in zip(kept[1:],kept[2:]):
+        if _segment_distance(points[corners[-1]:following+1],points[corners[-1]],points[following]).max()>slack:corners.append(index)
+    return points[corners+[kept[-1]]]
+
+
+def _segment_distance(points,start,end):
+    edge=end-start;length=float(edge@edge)
+    if length<=0:return np.linalg.norm(points-start,axis=1)
+    t=np.clip((points-start)@edge/length,0,1);return np.linalg.norm(points-start-t[:,None]*edge,axis=1)
+
+
+def _round(points):
+    """Center and radius of the circle nearest to plane points, or None."""
+    middle=points.mean(axis=0);q=points-middle;square=np.sum(q*q,axis=1);(a,b),(_,c)=q.T@q;u,v=square@q;determinant=a*c-b*b
+    if determinant<=1e-20*(a+c)**2:return None
+    center=np.array([c*u-b*v,a*v-b*u])/(2*determinant);return middle+center,math.sqrt(float(square.mean()+center@center))
+
+
+def _chords(corners,center,radius):
+    """The greatest distance of corners from a circle and of the chords between them, and each chord's turn."""
+    q=corners-center;edges=np.diff(corners,axis=0)
+    turns=np.arctan2(q[:-1,0]*q[1:,1]-q[:-1,1]*q[1:,0],np.sum(q[:-1]*q[1:],axis=1))
+    t=np.clip(-np.sum(q[:-1]*edges,axis=1)/np.maximum(np.sum(edges*edges,axis=1),1e-300),0,1)
+    between=np.abs(np.linalg.norm(q[:-1]+t[:,None]*edges,axis=1)-radius)
+    return float(np.abs(np.linalg.norm(q,axis=1)-radius).max()),float(between.max()),turns
+
+
+def _drawn_round(turns,between,allowance,coarse,tangent):
+    """Whether chords with these turns are how a mesh draws an arc.
+
+    Corners alone never establish one: those of a square lie on a circle, and so
+    do those of a round part with a flat. Within the allowance an arc and its
+    chords are the same. A coarser mesh still draws an arc with equal chords, and
+    one that rounds a corner starts and ends tangent to its neighbors.
+    """
+    turns=np.abs(turns);widest=float(turns.max())
+    if widest>ROUND_TURN:return False
+    if between<=allowance:return tangent or len(turns)>=3
+    return coarse and (tangent or len(turns)>=4) and widest<=1.25*float(np.median(turns))
+
+
+def _fit_polycurve(points,closed,tolerance,allowance,coarse):
+    slack=tolerance*.01;reach=tolerance-slack;corners=_outline_corners(np.asarray(points,float),closed,slack)
+    if closed:
+        if len(corners)<4:return None
+        circle=_round(corners[:-1])
         if circle:
-            center,radius=circle;error=float(np.max(np.abs(np.linalg.norm(points-center,axis=1)-radius)))
-            if error<=tolerance and len(points)>=5:
+            center,radius=circle;away,between,turns=_chords(corners,center,radius)
+            once=abs(abs(float(turns.sum()))-2*math.pi)<1e-6 and (np.all(turns>0) or np.all(turns<0))
+            if once and away<=reach and _drawn_round(turns,between,allowance,coarse,False):
                 positions=[center+radius*np.array([math.cos(i*math.pi/4),math.sin(i*math.pi/4)]) for i in range(8)]
-                return [{"kind":"arc","start":positions[2*i].tolist(),"mid":positions[(2*i+1)%8].tolist(),"end":positions[(2*i+2)%8].tolist()} for i in range(4)],error
-        points=np.vstack((points,points[0]))
-    # Search breakpoints are bounded; every proposed span is checked against
-    # every original section point between its endpoints.
-    candidates=np.unique(np.r_[0,len(points)-1,np.linspace(0,len(points)-1,min(len(points),128),dtype=int)])
-    best={0:(0.,[],0.)}
-    for j in range(1,len(candidates)):
-        end=int(candidates[j]);winner=None
-        for i in range(j):
-            if i not in best:continue
-            start=int(candidates[i]);span=points[start:end+1];direction=span[-1]-span[0];length=float(direction@direction)
-            if length>0:
-                t=np.clip((span-span[0])@direction/length,0,1);error=float(np.max(np.linalg.norm(span-span[0]-t[:,None]*direction,axis=1)))
-                if error<=tolerance:
-                    segment={"kind":"line","start":span[0].tolist(),"end":span[-1].tolist()};score=best[i][0]+2+error/max(tolerance,1e-30)*.1
-                    if winner is None or score<winner[0]:winner=(score,best[i][1]+[segment],max(best[i][2],error))
-            if len(span)>=5:
-                fit=_circle(span)
-                if fit:
-                    center,radius=fit;angles=np.unwrap(np.arctan2(span[:,1]-center[1],span[:,0]-center[0]));travel=np.diff(angles)
-                    error=float(np.max(np.abs(np.linalg.norm(span-center,axis=1)-radius)))
-                    if error<=tolerance and .1<abs(angles[-1]-angles[0])<2*math.pi and (np.all(travel>=-1e-8) or np.all(travel<=1e-8)):
-                        mid=center+radius*np.array([math.cos((angles[0]+angles[-1])/2),math.sin((angles[0]+angles[-1])/2)])
-                        segment={"kind":"arc","start":span[0].tolist(),"mid":mid.tolist(),"end":span[-1].tolist()};score=best[i][0]+3+error/max(tolerance,1e-30)*.1
-                        if winner is None or score<winner[0]:winner=(score,best[i][1]+[segment],max(best[i][2],error))
-        if winner and len(winner[1])<=24:best[j]=winner
-    result=best.get(len(candidates)-1)
-    if not result:return None,None
+                return [{"kind":"arc","start":positions[2*i].tolist(),"mid":positions[(2*i+1)%8].tolist(),"end":positions[(2*i+2)%8].tolist()} for i in range(4)]
+        # An outline that starts inside an arc divides it. Start after the longest side.
+        corners=_started_at(corners,int(np.argmax(np.sum(np.diff(corners,axis=0)**2,axis=1)))+1)
+    found=_fewest_segments(corners,closed,reach,allowance,coarse)
+    arc=next((segment for segment in found[1] if segment["kind"]=="arc"),None) if closed and found else None
+    if arc:
+        # That side may be a chord too, but one end of this arc is a true end.
+        joint=arc["end"] if arc is not found[1][-1] else arc["start"]
+        again=_fewest_segments(_started_at(corners,int(np.flatnonzero(np.all(corners==joint,axis=1))[0])),closed,reach,allowance,coarse)
+        if again and again[0]<found[0]:found=again
     # Long chains of tiny straight chords are not a smooth profile fallback.
-    if len(result[1])>12 and all(segment["kind"]=="line" for segment in result[1]):return None,None
-    return result[1],result[2]
+    if not found or len(found[1])>12 and all(segment["kind"]=="line" for segment in found[1]):return None
+    return found[1]
+
+
+def _started_at(corners,index):
+    return np.vstack((corners[index:-1],corners[:index+1]))
+
+
+def _fewest_segments(corners,closed,reach,allowance,coarse):
+    """The cheapest chain of lines and arcs through some of the corners, all others being within reach."""
+    last=len(corners)-1;edges=np.diff(corners,axis=0);before=np.roll(edges,1,axis=0)
+    turn=np.arctan2(before[:,0]*edges[:,1]-before[:,1]*edges[:,0],np.sum(before*edges,axis=1))
+    turn=np.append(turn,turn[0]);joins=np.ones(last+1,bool)
+    if last>=128:
+        # An outline bends evenly except where one segment meets the next.
+        lengths=np.linalg.norm(edges,axis=1);bend=2*turn[:-1]/(lengths+np.roll(lengths,1));change=np.abs(np.roll(bend,-1)-np.roll(bend,1))
+        joins[:]=False;joins[np.argsort(-change,kind="stable")[:64]]=True;joins[np.linspace(0,last,64,dtype=int)]=True
+    best={0:(0.,[])}
+    for start in range(last):
+        if start not in best or len(best[start][1])>=24:continue
+        score,chain=best[start];ahead=corners[start+1:]-corners[start];far=np.linalg.norm(ahead,axis=1)
+        def offer(end,cost,error,segment):
+            total=score+cost+.1*error/reach
+            if end not in best or total<best[end][0]:best[end]=(total,chain+[segment])
+        # Lines from here within reach of every corner passed lie in one shrinking sector.
+        outside=far>reach;angles=np.arctan2(ahead[:,1],ahead[:,0]);base=angles[int(np.argmax(outside))]
+        angles=np.remainder(angles-base+math.pi,2*math.pi)-math.pi;half=np.where(outside,np.arcsin(np.minimum(reach/np.maximum(far,1e-300),1)),4.)
+        closing=np.maximum.accumulate(angles-half)>np.minimum.accumulate(angles+half)
+        for end in (start+1+np.flatnonzero(joins[start+1:]&~closing)).tolist():
+            error=float(_segment_distance(corners[start:end+1],corners[start],corners[end]).max())
+            if error<=reach and far[end-start-1]>0:offer(end,2,error,{"kind":"line","start":corners[start].tolist(),"end":corners[end].tolist()})
+        for end in range(start+2,last+1):
+            if not joins[end] or far[end-start-1]<=.01*reach:continue
+            span=corners[start:end+1];circle=_round(span)
+            if circle is None:continue
+            center,radius=circle;away,_,turns=_chords(span,center,radius)
+            # No circle comes near a longer span when none comes near this one.
+            if away>10*reach:break
+            angle=float(turns.sum())/2;side=math.copysign(1,angle)
+            if np.any(side*turns<=0) or abs(angle)>=math.pi:continue
+            first=(span[0]-center)*radius/np.linalg.norm(span[0]-center)
+            mid=center+[first[0]*math.cos(angle)-first[1]*math.sin(angle),first[0]*math.sin(angle)+first[1]*math.cos(angle)]
+            # The arc that is built passes through these three points.
+            circle=_round(np.array([span[0],mid,span[-1]]))
+            if circle is None:continue
+            away,between,turns=_chords(span,*circle);half=np.abs(turns[[0,-1]])/2
+            tangent=(closed or start>0 and end<last) and bool(np.all(np.abs(side*turn[[start,end]]-half)<=half/2))
+            if away<=reach and _drawn_round(turns,between,allowance,coarse,tangent):
+                offer(end,3,min(max(away,between),reach),{"kind":"arc","start":span[0].tolist(),"mid":mid.tolist(),"end":span[-1].tolist()})
+    return best.get(last)
 
 
 def _polycurve_distance(points,segments):
     result=np.full(len(points),np.inf)
     for segment in segments:
         a,b=np.asarray(segment["start"]),np.asarray(segment["end"])
-        if segment["kind"]=="line":
-            edge=b-a;length=float(edge@edge)
-            if length<=0:continue
-            t=np.clip((points-a)@edge/length,0,1);distance=np.linalg.norm(points-a-t[:,None]*edge,axis=1)
+        if segment["kind"]=="line":distance=_segment_distance(points,a,b)
         else:
-            mid=np.asarray(segment["mid"]);fit=_circle(np.asarray([a,mid,b]))
-            if fit is None:continue
-            center,radius=fit;angles=np.unwrap(np.arctan2(np.asarray([a,mid,b])[:,1]-center[1],np.asarray([a,mid,b])[:,0]-center[0]))
+            mid=np.asarray(segment["mid"]);circle=_round(np.asarray([a,mid,b]))
+            if circle is None:continue
+            center,radius=circle;angles=np.unwrap(np.arctan2(np.asarray([a,mid,b])[:,1]-center[1],np.asarray([a,mid,b])[:,0]-center[0]))
             theta=np.arctan2(points[:,1]-center[1],points[:,0]-center[0]);theta+=np.round(((angles[0]+angles[-1])/2-theta)/(2*math.pi))*2*math.pi
             inside=(theta>=min(angles[0],angles[-1]))&(theta<=max(angles[0],angles[-1]))
             distance=np.where(inside,np.abs(np.linalg.norm(points-center,axis=1)-radius),np.minimum(np.linalg.norm(points-a,axis=1),np.linalg.norm(points-b,axis=1)))
@@ -481,7 +593,7 @@ def _polycurve_distance(points,segments):
     return result
 
 
-def _revolution(context,evidence,data,tolerance):
+def _revolution(context,evidence,data,tolerance,allowance):
     from mesh_inspect import _source_sections,_clip
     analysis=_analysis(context);selection=_selection(evidence,context,None);points=data["points"]
     center=np.average(points,axis=0,weights=data["weights"]);q=points-center
@@ -505,19 +617,17 @@ def _revolution(context,evidence,data,tolerance):
             if not loops:failed=True;break
             profiles.append((radial,loops))
         if failed or len(profiles)!=3 or len({len(item[1]) for item in profiles})!=1:continue
-        loops=[];error=0.
-        for coords,closed,inferred in profiles[0][1]:
-            segments,fit_error=_fit_polycurve(coords,closed,tolerance)
-            if not segments:failed=True;break
-            loops.append({"closed":closed,"segments":segments,"observed":True,"role":"unclassified","inferred_axis_closure":inferred})
-            error=max(error,fit_error)
-        if failed:continue
+        readings=_fit_outlines([(coords,closed) for coords,closed,_ in profiles[0][1]],tolerance,allowance)
+        if not readings:continue
+        fitted,error=readings[0]
+        loops=[{"closed":closed,"segments":segments,"observed":True,"role":"unclassified","inferred_axis_closure":inferred}
+               for (_,closed,inferred),segments in zip(profiles[0][1],fitted)]
         segments=[segment for loop in loops for segment in loop["segments"]]
-        for _,observed in profiles[1:]:
-            for coords,_closed,_inferred in observed:error=max(error,float(_polycurve_distance(coords,segments).max()))
         radial_vector=q-(q@axis)[:,None]*axis;rho=np.linalg.norm(radial_vector,axis=1);axial=q@axis
-        error=max(error,float(_polycurve_distance(np.column_stack((rho,axial)),segments).max()))
-        if error>tolerance:continue
+        observed=[np.column_stack((rho,axial))]+[coords for _,loops_ in profiles for coords,_closed,_inferred in loops_]
+        away=max(float(_polycurve_distance(coords,segments).max()) for coords in observed)
+        if away>tolerance:continue
+        error=max(error,away)
         # Actual triangle angular coverage, rather than vertex span, determines
         # observed azimuth intervals. The gap remains explicit in the geometry.
         intervals=[]
@@ -537,32 +647,37 @@ def _revolution(context,evidence,data,tolerance):
                   "profile":{"kind":"profile","origin":center.tolist(),"normal":normal.tolist(),"x_direction":radial.tolist(),"loops":loops},
                   "observed_angle_intervals":merged}
         if best is None or error<best[1]:best=geometry,error
-    return best
+    return [best] if best else []
 
 
-def _generated_candidate(family,evidence,tolerance,context=None,data=None):
-    if family=="revolution":return _revolution(context,evidence,data,tolerance)
-    profile=_profile_from_sections(evidence,tolerance)
-    if profile is None:return None
-    geometry,error=profile
-    if family=="profile":return geometry,error
+def _generated_candidates(family,evidence,tolerance,context,data):
+    """Each reading of the evidence as this family: its geometry, greatest deviation and ambiguities, and diagnostics."""
+    allowance=max(tolerance,float(context.get("max_deviation",0)))
+    found=_revolution(context,evidence,data,tolerance,allowance) if family=="revolution" else _profiles_from_sections(evidence,tolerance,allowance)
+    coarse=[error>allowance for _,error in found];notes=[]
+    if any(coarse):
+        notes=[diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The mesh runs straight up to {max(error for _,error in found):.3g} mm from the arcs of a returned {family}, more than the {allowance:.3g} mm allowed. A coarsely meshed round shape and one with straight sides look the same. "
+                          "Use the arcs only where the design is known to be round; no part made with them can agree with this mesh.",evidence_refs=[evidence.get("id")])]
+    if family=="extrusion":found=[_extrusion(evidence,*profile,tolerance) for profile in found]
+    return [(*reading,["unobserved_extents"]+["arcs_or_straight_sides"]*doubtful) for reading,doubtful in zip(found,coarse) if reading],notes
+
+
+def _extrusion(evidence,geometry,error,tolerance):
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source") and s.get("curves")]
-    if family=="extrusion":
-        if len(sections)<2 or any(not loop["closed"] for loop in geometry["loops"]):return None
-        normal=_unit(geometry["normal"]);origin=np.asarray(geometry["origin"]);x=_unit(geometry["x_direction"]);y=np.cross(normal,x)
-        first=np.concatenate([np.asarray(curve["points"]) for curve in sections[0]["curves"]]);reference=np.column_stack(((first-origin)@x,(first-origin)@y));interval=[]
-        from scipy.spatial import cKDTree
-        for section in sections:
-            if abs(float(_unit(section["plane"]["normal"])@normal))<1-1e-7 or len(section["curves"])!=len(sections[0]["curves"]):return None
-            points=np.concatenate([np.asarray(curve["points"]) for curve in section["curves"]]);q=np.column_stack(((points-origin)@x,(points-origin)@y))
-            # This is a conservative planning screen of sampled traces; detailed
-            # profile-to-segment checks are reported separately, never certified.
-            mismatch=max(float(cKDTree(reference).query(q)[0].max()),float(cKDTree(q).query(reference)[0].max()))
-            if mismatch>max(tolerance*4,np.linalg.norm(np.ptp(reference,axis=0))*.02):return None
-            error=max(error,mismatch);interval.append(float((np.asarray(section["plane"]["origin"])-origin)@normal))
-        if max(interval)-min(interval)<=tolerance:return None
-        return {"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[min(interval),max(interval)]},error
-    return None
+    if len(sections)<2 or any(not loop["closed"] for loop in geometry["loops"]):return None
+    normal=_unit(geometry["normal"]);origin=np.asarray(geometry["origin"]);x=_unit(geometry["x_direction"]);y=np.cross(normal,x)
+    first=np.concatenate([np.asarray(curve["points"]) for curve in sections[0]["curves"]]);reference=np.column_stack(((first-origin)@x,(first-origin)@y));interval=[]
+    from scipy.spatial import cKDTree
+    for section in sections:
+        if abs(float(_unit(section["plane"]["normal"])@normal))<1-1e-7 or len(section["curves"])!=len(sections[0]["curves"]):return None
+        points=np.concatenate([np.asarray(curve["points"]) for curve in section["curves"]]);q=np.column_stack(((points-origin)@x,(points-origin)@y))
+        # This is a conservative planning screen of sampled traces; detailed
+        # profile-to-segment checks are reported separately, never certified.
+        mismatch=max(float(cKDTree(reference).query(q)[0].max()),float(cKDTree(q).query(reference)[0].max()))
+        if mismatch>max(tolerance*4,np.linalg.norm(np.ptp(reference,axis=0))*.02):return None
+        error=max(error,mismatch);interval.append(float((np.asarray(section["plane"]["origin"])-origin)@normal))
+    if max(interval)-min(interval)<=tolerance:return None
+    return {"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[min(interval),max(interval)]},error
 
 
 def _references(constraint):
@@ -948,13 +1063,12 @@ def fit(context,evidence_records,families="auto",constraints=()):
             for family in family_order:
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
-                    generated=attempt(None,_generated_candidate,family,record,tolerance,context,data)
-                    if generated:
-                        geometry,error=generated
-                        fits.append({"id":"member-"+canonical_digest([identity,family])[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
+                    generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,data);diagnostics.extend(notes)
+                    for index,(geometry,error,ambiguity) in enumerate(generated):
+                        fits.append({"id":"member-"+canonical_digest([identity,family]+[index]*(index>0))[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
                                      "observed_extent":{"classification":"observed_sections","terminal_faces_observed":False},"inferred_extent":{"closure":"none_inferred","end_caps":"unresolved"},
-                                     "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":["unobserved_extents"]}})
-                    elif family=="revolution":diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
+                                     "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity}})
+                    if family=="revolution" and not generated:diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
                 fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,partial)
                 if fitted is None:continue

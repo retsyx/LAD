@@ -1,0 +1,198 @@
+"""Outlines, extrusions and revolutions read from sections of a mesh, and the bodies built from them."""
+import copy
+import math
+from pathlib import Path
+import sys
+import unittest
+
+import cadquery as cq
+import numpy as np
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from mesh_edits import compile_edit
+from mesh_fit import fit
+from mesh_inspect import inspect
+import worker
+
+
+def turned_about(axis,angle):
+    a=np.asarray(axis,float)/np.linalg.norm(axis);k=np.array([[0,-a[2],a[1]],[a[2],0,-a[0]],[-a[1],a[0],0]])
+    return np.eye(3)+math.sin(angle)*k+(1-math.cos(angle))*k@k
+
+
+# (rotation, shift, scale, whether coordinates are rounded as in an STL file)
+POSES={"as drawn":(np.eye(3),np.zeros(3),1.,False),"tilted STL":(turned_about([1,2,3],.8),np.array([31.7,-12.3,55.1]),1.,True),
+       "small":(turned_about([3,-1,2],2.1),np.array([.3,.1,-.2]),.05,True),"large":(turned_about([-1,1,1],1.3),np.array([310.,-120.,55.]),20.,True)}
+
+
+def arc(center,radius,start,end,count):
+    return [[center[0]+radius*math.cos(start+(end-start)*i/count),center[1]+radius*math.sin(start+(end-start)*i/count)] for i in range(count+1)]
+
+
+def distinct(points):
+    result=[p for p,q in zip(points,points[-1:]+points[:-1]) if math.dist(p,q)>1e-9]
+    return result
+
+
+def regular(count,radius,phase=.2,center=(0,0)):
+    return arc(center,radius,phase,phase+2*math.pi,count)[:-1]
+
+
+def rounded(width,height,radius,chords):
+    x,y=width/2-radius,height/2-radius
+    return distinct([p for center,start in (((x,-y),-math.pi/2),((x,y),0),((-x,y),math.pi/2),((-x,-y),math.pi)) for p in arc(center,radius,start,start+math.pi/2,chords)])
+
+
+def slot(length,radius,chords):
+    return distinct(arc((length/2,0),radius,-math.pi/2,math.pi/2,chords)+arc((-length/2,0),radius,math.pi/2,3*math.pi/2,chords))
+
+
+def signed_area(points):
+    x,y=np.asarray(points,float).T
+    return float((x*np.roll(y,-1)-y*np.roll(x,-1)).sum()/2)
+
+
+def walls(outlines,low=0.,high=10.):
+    """The side walls that sweep closed outlines from one height to another, two triangles to each side."""
+    vertices=[];triangles=[]
+    for outline in outlines:
+        first,count=len(vertices),len(outline);vertices+=[[x,y,z] for z in (low,high) for x,y in outline]
+        for i in range(count):
+            a,b=first+i,first+(i+1)%count;triangles+=[[a,b,b+count],[a,b+count,a+count]]
+    return np.asarray(vertices,float),np.asarray(triangles)
+
+
+def turned(outline,count,phase=.3):
+    """The closed surface that a (radius, height) outline sweeps; points on the axis become one vertex each."""
+    vertices=[];rows=[];triangles=[]
+    for radius,height in outline:
+        ring=[(radius*math.cos(phase+2*math.pi*i/count),radius*math.sin(phase+2*math.pi*i/count),height) for i in range(count if radius else 1)]
+        rows.append([len(vertices)+i%len(ring) for i in range(count+1)]);vertices+=ring
+    for low,high in zip(rows,rows[1:]+rows[:1]):
+        for i in range(count):
+            triangles+=[t for t in ([low[i],low[i+1],high[i+1]],[low[i],high[i+1],high[i]]) if len(set(t))==3]
+    return np.asarray(vertices,float),np.asarray(triangles)
+
+
+def posed(vertices,pose):
+    rotation,shift,scale,single=POSES[pose];moved=scale*np.asarray(vertices)@rotation.T+shift
+    return moved.astype(np.float32).astype(float) if single else moved
+
+
+def reference(vertices,triangles,allowed,**options):
+    return {"id":"source","source_hash":"immutable-source","vertices":vertices,"triangles":triangles,"units":"mm","max_deviation":allowed,"source_kind":"unknown",**options}
+
+
+def sections(context,pose,heights,**query):
+    rotation,shift,scale,_=POSES[pose]
+    planes=[{"origin":(scale*rotation@[0,0,z]+shift).tolist(),"normal":rotation[:,2].tolist()} for z in heights]
+    result=inspect(context,{"id":"r0"},{"kind":"section","planes":planes,**query})
+    if result["status"] not in ("ok","partial"):raise AssertionError(result)
+    return result["payload"]
+
+
+def everything(context):
+    return inspect(context,{"id":"r0"},{"kind":"select","scope":"all"})["payload"]
+
+
+def kinds(loop):return "".join(segment["kind"][0] for segment in loop["segments"])
+
+
+def arc_radius(segment):
+    a,b,c=(math.dist(segment[p],segment[q]) for p,q in (("start","mid"),("mid","end"),("end","start")))
+    s=(a+b+c)/2
+    return a*b*c/(4*math.sqrt(max(s*(s-a)*(s-b)*(s-c),1e-300)))
+
+
+def built(member,**choices):
+    """The body that the edit compiler makes from a fitted member."""
+    candidate={"id":"fit","members":[copy.deepcopy(member)],"evidence_ids":[]}
+    if member["family"]=="profile":choices.setdefault("realization","extrusion")
+    plan=compile_edit({"id":"source","units":"mm"},{"id":"r0","script":None,"state":{"body_ids":[]}},
+                      {"kind":"body","operation":"create","tool":{"fit_candidate":"fit",**choices}},lambda *_:candidate)
+    return worker.build_shape({"title":"Fitted body","summary":"Body of a fitted section","units":"mm","script":plan["script"]})
+
+
+class OutlineFitTests(unittest.TestCase):
+    HEIGHTS=(.01,5.03)
+
+    def outline(self,points,height,pose,allowed=.05,holes=()):
+        scale=POSES[pose][2];vertices,triangles=walls([points,*holes]);context=reference(posed(vertices,pose),triangles,allowed*scale)
+        result=fit(context,[sections(context,pose,[height])],families=["profile"])
+        return result,[candidate["members"][0] for candidate in result["payload"]],scale
+
+    def test_the_sides_of_regular_polygons_are_not_replaced_by_the_circle_through_their_corners(self):
+        for count in range(3,25):
+            points=regular(count,5);away=5*(1-math.cos(math.pi/count))
+            for pose in POSES:
+                for height in (0.,.01,5.03) if pose=="as drawn" else (.01,5.03):
+                    with self.subTest(count=count,pose=pose,height=height):
+                        result,members,scale=self.outline(points,height,pose)
+                        readings=[kinds(member["geometry"]["loops"][0]) for member in members]
+                        # Fewer than seven sides are never round, and a circle within the allowance always is.
+                        expected=["l"*count] if count<7 else ["l"*count,"aaaa"] if count<=12 else ["aaaa"]
+                        self.assertEqual(readings,expected)
+                        if readings[0][0]=="l":
+                            if height==5.03:self.assertAlmostEqual(built(members[0],extent={"mode":"depth","depth":2*scale}).Volume()/(2*scale**3*signed_area(points)),1,places=5)
+                            self.assertLess(members[0]["fit_report"]["sampled_maximum"],1e-5*scale)
+                        if readings[-1]=="aaaa":
+                            # The report measures the sides, not only the corners.
+                            self.assertAlmostEqual(members[-1]["fit_report"]["sampled_maximum"]/scale,away,delta=2e-3)
+                            self.assertEqual(result["status"],"partial" if away>.05 else "ok")
+                            self.assertEqual("arcs_or_straight_sides" in members[-1]["conditioning_report"]["ambiguous_parameters"],away>.05)
+                            self.assertEqual([d["code"] for d in result["diagnostics"]],["ARCS_OR_STRAIGHT_SIDES"] if away>.05 else [])
+
+    def test_straight_outlines_are_exact_however_close_to_a_corner_the_section_cuts_a_triangle(self):
+        star=[[r*math.cos(math.pi*i/5),r*math.sin(math.pi*i/5)] for i in range(10) for r in [8 if i%2==0 else 3.5]]
+        for name,points in {"rectangle":[[0,0],[20,0],[20,12],[0,12]],"L":[[0,0],[20,0],[20,5],[5,5],[5,14],[0,14]],"star":star,
+                            "chamfered":[[1,0],[19,0],[20,1],[20,11],[19,12],[1,12],[0,11],[0,1]]}.items():
+            for pose in POSES:
+                for height in self.HEIGHTS:
+                    with self.subTest(name=name,pose=pose,height=height):
+                        result,(member,),scale=self.outline(points,height,pose,allowed=.2)
+                        self.assertEqual((result["status"],kinds(member["geometry"]["loops"][0])),("ok","l"*len(points)))
+                        if height==.01:self.assertAlmostEqual(built(member,extent={"mode":"depth","depth":scale}).Volume()/scale**3/signed_area(points),1,places=5)
+
+    def test_arcs_keep_their_radius_and_end_where_the_outline_turns_straight(self):
+        flat=arc((0,0),6,.8,2*math.pi-.8,40)
+        for name,points,turns,lines,radius in (("rounded rectangle",rounded(20,12,2,4),4,4,2),("one more chord",rounded(20,12,2,5),4,4,2),("three chords",rounded(20,12,1,3),4,4,1),
+                                               ("two chords",rounded(20,12,.6,2),4,4,.6),("slot",slot(12,4,16),2,2,4),("finely meshed slot",slot(12,4,120),2,2,4),("flat on a round",flat,1,1,6)):
+            for pose in POSES:
+                for height in self.HEIGHTS:
+                    with self.subTest(name=name,pose=pose,height=height):
+                        result,(member,),scale=self.outline(points,height,pose);segments=member["geometry"]["loops"][0]["segments"]
+                        self.assertEqual((result["status"],sorted(kinds(member["geometry"]["loops"][0]))),("ok",["a"]*turns+["l"]*lines))
+                        for segment in segments:
+                            if segment["kind"]=="arc":self.assertAlmostEqual(arc_radius(segment)/scale,radius,delta=2e-3)
+
+    def test_a_flat_on_a_round_part_is_reported_and_coarse_slots_are_read_both_ways(self):
+        for pose in POSES:
+            with self.subTest(pose=pose):
+                # Every corner of a round bar with a flat lies on its circle.
+                result,(member,),scale=self.outline(arc((0,0),6,.4,2*math.pi-.4,60),5.03,pose)
+                self.assertEqual((result["status"],sorted(kinds(member["geometry"]["loops"][0]))),("ok",["a","l"]))
+                result,members,scale=self.outline(slot(12,4,4),5.03,pose)
+                self.assertEqual([sorted(kinds(member["geometry"]["loops"][0])) for member in members],[["l"]*10,["a","a","l","l"]])
+                self.assertAlmostEqual(members[1]["fit_report"]["sampled_maximum"]/scale,4*(1-math.cos(math.pi/8)),places=4)
+                self.assertEqual(result["status"],"partial")
+
+    def test_a_tight_fit_tolerance_still_accepts_chords_within_the_source_allowance(self):
+        vertices,triangles=walls([regular(32,3)])
+        context=reference(vertices,triangles,.03,fit_policy={"distance_tolerance":.001})
+        result=fit(context,[sections(context,"as drawn",[5.03])],families=["profile"])
+        self.assertEqual((result["status"],kinds(result["payload"][0]["members"][0]["geometry"]["loops"][0])),("ok","aaaa"))
+
+    def test_shafts_and_cones_with_a_vertex_on_the_axis_have_straight_profiles(self):
+        for name,outline in {"shaft":[[0,0],[5,0],[5,20],[0,20]],"cone":[[0,0],[7,0],[0,15]],"stepped":[[0,0],[7,0],[7,6],[4,6],[4,16],[2,16],[2,30],[0,30]]}.items():
+            vertices,triangles=turned(outline,48)
+            for pose in POSES:
+                with self.subTest(name=name,pose=pose):
+                    scale=POSES[pose][2];context=reference(posed(vertices,pose),triangles,.05*scale)
+                    result=fit(context,[everything(context)],families=["revolution"])
+                    self.assertTrue(result["payload"],result["diagnostics"])
+                    loop,=result["payload"][0]["members"][0]["geometry"]["profile"]["loops"]
+                    self.assertEqual(kinds(loop),"l"*len(outline))
+                    self.assertGreater(min(p[0] for segment in loop["segments"] for p in (segment["start"],segment["end"])),-1e-9*scale)
+
+
+if __name__=="__main__":unittest.main()
