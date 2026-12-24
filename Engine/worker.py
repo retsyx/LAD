@@ -451,6 +451,8 @@ def geometry_validation_error(shape, analyzer):
         lines.append("Input geometry: " + json.dumps(input_asset, ensure_ascii=False, sort_keys=True))
     if scope == "step_readback":
         lines.append("STEP readback indices must not be used as selections in the original design.")
+    elif scope == "native_candidate":
+        lines.append("Merging faces and edges after a Boolean can cause this; if one made this geometry, try it with clean=False.")
     for failure in failures:
         line = f"{failure['status']}: {label(failure['entity'])}"
         if failure.get("context"):
@@ -624,6 +626,39 @@ def _boundary_gap(solid, allowed=0.0):
     return widest
 
 
+@contextmanager
+def sound_clean_steps(cq):
+    """Leave a solid as it is where CadQuery's clean step would break it.
+
+    Booleans and extrusions merge the faces they split by default. Merging
+    sphere faces whose seam crosses the cap that remains leaves edges some
+    millimetres off (see _boundary_gap). The faces stay split there; every
+    other clean step gives the same result as before.
+    """
+    import cadquery.func as functions
+    from cadquery.occ_impl import shapes
+    from OCP.ShapeFix import ShapeFix_ShapeTolerance
+
+    def guarded(clean):
+        def sound(shape):
+            tolerance = _greatest_tolerance(shape)
+            cleaned = clean(shape)
+            if _greatest_tolerance(cleaned) <= tolerance or _boundary_gap(cleaned, tolerance) is None:
+                return cleaned
+            # Cleaning raised the tolerances of the edges both solids share.
+            ShapeFix_ShapeTolerance().LimitTolerance(shape.wrapped, 0.0, tolerance)
+            return cq.Shape.cast(shape.wrapped)
+        return sound
+
+    method, function = cq.Shape.clean, shapes.clean
+    cq.Shape.clean, shapes.clean = guarded(method), guarded(function)
+    functions.clean = shapes.clean
+    try:
+        yield
+    finally:
+        cq.Shape.clean, shapes.clean, functions.clean = method, function, function
+
+
 def validate_boundary(shape, inputs=()):
     """Reject solids whose edges really miss their faces (see _boundary_gap).
 
@@ -651,7 +686,7 @@ def validate_boundary(shape, inputs=()):
             f"near [" + ", ".join(f"{value:.6g}" for value in point) + "] mm. "
             "The operation that made this edge failed, although OpenCascade reports the solid as valid. "
             "For a shell, try another thickness, hollowing in the other direction, or cutting an offset body instead; "
-            "for a fillet, another radius; for a Boolean, clean=False.",
+            "for a fillet, another radius; for a Boolean, parts that overlap clearly rather than nearly touch.",
             diagnostic={"stage": "native_validation", "geometryScope": _validation_scope.get(), "omittedFailures": 0,
                         "failures": [{"status": "BoundaryGap",
                                       "entity": {"kind": "edge", "index": edges.FindIndex(edge) - 1,
@@ -1102,7 +1137,8 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     try:
         # Without this file's own `from __future__` imports.
         compiled = compile(script, "<LAD model>", "exec", dont_inherit=True)
-        exec(compiled, namespace, namespace)
+        with sound_clean_steps(cq):
+            exec(compiled, namespace, namespace)
     except BaseException as error:
         # Keep SyntaxError/traceback line numbers useful to the Codex repair
         # loop, including SystemExit, which should never terminate the worker.
@@ -9983,7 +10019,7 @@ def runtime_info(cq):
 # those checks change or when anything changes the geometry they validated:
 # program execution, input import, tolerance handling, assembly and motion
 # adaptation, or STEP export and readback. Other worker edits keep receipts.
-VALIDATION_RULES_VERSION = 1
+VALIDATION_RULES_VERSION = 2
 
 
 def validation_hash(spec, directory, cq):

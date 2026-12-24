@@ -569,6 +569,13 @@ result = cq.Assembly(rounded, name="body")
 result.add(loft, name="loft", loc=cq.Location((30, 0, 0)))
 ```
 
+CadQuery cleans the result of a Boolean or extrusion by default, merging faces
+it split. OpenCascade breaks some solids there, such as a block with a ball's
+dimple in its -X side. While a program runs, the worker measures a cleaned solid
+whose tolerances grew, and keeps the uncleaned one if its boundary has a gap
+(see above); every other clean step is CadQuery's own. Merged spline edges can
+still fail the exact checks, whose error then suggests `clean=False`.
+
 The result may be a CadQuery Shape, a Workplane containing shapes, a CadQuery
 Assembly, or a raw `OCP.TopoDS.TopoDS_Shape`. Assemblies convert to compounds
 with their child and root locations applied and their named hierarchy retained
