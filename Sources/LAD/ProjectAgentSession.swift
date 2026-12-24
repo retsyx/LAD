@@ -10,8 +10,8 @@ struct ProjectAgentCandidate {
 }
 
 /// A native tool result for an external client. Its metadata names task files
-/// by opaque IDs, never workspace paths, and `files` describes every file
-/// handle the task has issued.
+/// by opaque IDs, never workspace paths, and `files` describes those files. The
+/// session's `issuedFiles` describes all the task has issued.
 struct ProjectAgentToolResult {
     let result: CADAgentToolResult
     let files: [[String: Any]]
@@ -28,6 +28,8 @@ final class ProjectAgentSession {
 
     private struct File {
         let id: String
+        /// Its place among the files the task has issued.
+        let number: Int
         let path: String
         let name: String
         let byteCount: Int
@@ -205,8 +207,11 @@ final class ProjectAgentSession {
                 return (native, snapshots)
             }, checkAvailable: { try checkAvailable() })
         let result = try CADAgentToolResult(metadata: externalized(native.metadata), image: native.image, isError: native.isError)
-        return ProjectAgentToolResult(result: result, files: files.values.sorted { $0.id < $1.id }.map(descriptor))
+        return ProjectAgentToolResult(result: result, files: descriptors(fileIDs(in: result.metadata)))
     }
+
+    /// Every file handle the task has issued, oldest first.
+    var issuedFiles: [[String: Any]] { descriptors(Set(files.keys)) }
 
     func cancel() {
         guard !isCancelled else { return }
@@ -277,7 +282,7 @@ final class ProjectAgentSession {
     private func externalized(_ value: Any) throws -> Any {
         if let object = value as? [String: Any] {
             var transformed: [String: Any] = [:]
-            for (key, child) in object {
+            for (key, child) in object.sorted(by: { $0.key < $1.key }) {
                 if key == "workspace" || key == "pythonExecutable" { continue }
                 if key == "externalTools" {
                     transformed[key] = "External tools are user-managed. Request a current allowed decision from lad_request_permission before each new optional download or dependency installation. The permission tool executes nothing. Use an isolated temporary environment for approved client-side work and upload required original reference files. Never modify LAD's shared CAD runtime or original inputs. Final CAD programs must replay using bundled dependencies and explicitly registered original references only. Generated design geometry must remain in the complete replayable program."
@@ -301,7 +306,7 @@ final class ProjectAgentSession {
         // without loading a large export into the UI process again.
         let byteCount = try workspace.fileSize(url.path, maximumBytes: Self.maximumFileBytes, allowEmpty: true)
         try checkStorage(adding: byteCount)
-        let file = File(id: identity, path: url.path, name: url.lastPathComponent, byteCount: byteCount, uploaded: uploaded,
+        let file = File(id: identity, number: files.count, path: url.path, name: url.lastPathComponent, byteCount: byteCount, uploaded: uploaded,
                         contentDigest: contentDigest)
         files[file.id] = file; fileIDsByPath[file.path] = file.id; storedBytes += file.byteCount
         return file
@@ -312,6 +317,18 @@ final class ProjectAgentSession {
             throw LADError.message("This file ID is unavailable in the chosen task. Upload or look up the file first.")
         }
         return file
+    }
+
+    /// The task files an external result names.
+    private func fileIDs(in value: Any) -> Set<String> {
+        if let object = value as? [String: Any] { return object.values.reduce(into: []) { $0.formUnion(fileIDs(in: $1)) } }
+        if let list = value as? [Any] { return list.reduce(into: []) { $0.formUnion(fileIDs(in: $1)) } }
+        if let id = value as? String, files[id] != nil { return [id] }
+        return []
+    }
+
+    private func descriptors(_ ids: Set<String>) -> [[String: Any]] {
+        ids.compactMap { files[$0] }.sorted { $0.number < $1.number }.map(descriptor)
     }
 
     private func descriptor(_ file: File) -> [String: Any] {

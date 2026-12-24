@@ -515,9 +515,13 @@ final class ExternalAgentServer: ObservableObject {
                 throw error
             }
         case "lad_task_status", "lad_task_cancel", "lad_task_end":
-            try only(arguments, ["taskID"])
+            try only(arguments, name == "lad_task_status" ? ["taskID", "includeFiles"] : ["taskID"])
             let id = try uuid("taskID", arguments), task = try authorizedTask(id, client: current)
-            if name == "lad_task_status" { return Self.toolResult(taskInfo(task)) }
+            if name == "lad_task_status" {
+                var info = taskInfo(task)
+                if arguments["includeFiles"] as? Bool == true { info["files"] = downloads(task.session.issuedFiles, taskID: id) }
+                return Self.toolResult(info)
+            }
             endTask(id, status: name == "lad_task_cancel" ? "canceled" : "completed")
             return Self.toolResult(["taskID": id.uuidString, "status": name == "lad_task_cancel" ? "canceled" : "ended"])
         case "lad_commit":
@@ -720,15 +724,19 @@ final class ExternalAgentServer: ObservableObject {
     }
     private var baseURL: String { endpoint.map { String($0.dropLast(4)) } ?? "" }
     private func downloadURL(taskID: UUID, fileID: String) -> String { baseURL + "/tasks/\(taskID.uuidString)/files/\(fileID)" }
-    /// The MCP form of a native tool result: its text and image, then every
-    /// task file handle with its download URL. It has no structured content:
-    /// clients show their agent that instead of the text and image.
-    private func mcpResult(_ output: ProjectAgentToolResult, taskID: UUID) -> [String: Any] {
-        let files = output.files.map { item -> [String: Any] in
+    private func downloads(_ files: [[String: Any]], taskID: UUID) -> [[String: Any]] {
+        files.map { item in
             var item = item
             if let id = item["fileID"] as? String { item["downloadURL"] = downloadURL(taskID: taskID, fileID: id) }
             return item
         }
+    }
+    /// The MCP form of a native tool result: its text and image, then the task
+    /// files it names with their download URLs. Listing all the task's files
+    /// each time would fill the agent's context. It has no structured content:
+    /// clients show their agent that instead of the text and image.
+    private func mcpResult(_ output: ProjectAgentToolResult, taskID: UUID) -> [String: Any] {
+        let files = downloads(output.files, taskID: taskID)
         var content: [[String: Any]] = [["type": "text", "text": output.result.text]]
         if let image = output.result.image {
             content.append(["type": "image", "mimeType": "image/png", "data": image.data.base64EncodedString()])
@@ -857,7 +865,7 @@ final class ExternalAgentServer: ObservableObject {
             tool("lad_project_create", "Open a new independent empty design window. Connecting alone never creates a design or starts CAD.", capability: .manageProjects),
             tool("lad_project_open", "Ask the user to choose a LAD design in a native open dialog; list designs afterward to obtain its projectID and stateToken.", capability: .manageProjects),
             tool("lad_task_begin", "Begin an isolated task against an explicitly chosen design snapshot. When several open designs have the projectID, also pass the stateToken lad_projects lists for the intended one. Provide a concise initiating request and actual model/effort when known. Returns taskID, the design's name, expectedStateToken and authenticated binary uploadURL.", ["projectID": string, "stateToken": string, "request": string, "model": string, "reasoningEffort": string], ["projectID", "request"]),
-            tool("lad_task_status", "Read a task's operation and save status.", task, ["taskID"], readOnly: true),
+            tool("lad_task_status", "Read a task's operation and save status. A CAD tool result lists only the files it names; set includeFiles to list every file of the task with its download URL, oldest first.", ["taskID": string, "includeFiles": ["type": "boolean"]], ["taskID"], readOnly: true),
             tool("lad_task_cancel", "Cancel only this external task and release its temporary files; committed revisions remain saved.", task, ["taskID"]),
             tool("lad_task_end", "Finish an external task and release its temporary files; committed revisions remain saved.", task, ["taskID"]),
             tool("lad_commit", "Atomically publish an exact validated candidate as a new design version. Reject stale state; reuse idempotencyKey for a retry of the same task/artifact. Returns revision identity and separate disk persistence status. Failed saving leaves the accepted revision and receipt available to retry.", ["taskID": string, "artifactID": string, "expectedStateToken": string, "idempotencyKey": string], ["taskID", "artifactID", "expectedStateToken", "idempotencyKey"], capability: .commit)

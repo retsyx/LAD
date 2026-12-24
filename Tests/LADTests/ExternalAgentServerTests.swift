@@ -667,6 +667,69 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertNotEqual(replay.brepPath, state.mesh?.brepPath, "Reopening must replay the portable program independently of the task's native cache.")
     }
 
+    /// A long task issues hundreds of files. Repeating them all with every
+    /// result would fill the agent's context.
+    @MainActor
+    func testResultsListOnlyTheFilesTheyNameAndTheTaskListsThemAll() async throws {
+        let fixture = try makeFixture()
+        let native = fixture.directory.appendingPathComponent("native.brep")
+        try Data("DBRep_DrawableShape\n".utf8).write(to: native)
+        let state = try fixture.addProject()
+        var box = candidate().preview
+        box.brepPath = native.path
+        let snapshot = state.agentSnapshot(), earlier = UUID()
+        try state.beginExternalAgentAudit(id: earlier, client: ProjectExternalAgentIdentity(clientID: "earlier", name: "Earlier"), request: "Create a box")
+        _ = try state.commitExternalAgent(ProjectAgentCandidate(model: candidate().model, preview: box, colorChanges: []), taskID: earlier,
+                                          artifactID: "box", expectedStateToken: snapshot.stateToken, key: "box", snapshot: snapshot)
+        let issued = try fixture.server.access.create(name: "Long task", capabilities: [.build])
+        try await fixture.start()
+        let http = URLSession(configuration: .ephemeral)
+        defer { http.invalidateAndCancel() }
+        let begun = try await begin(fixture.server, state: state, client: issued.client)
+        let taskID = try XCTUnwrap(begun["taskID"] as? String), uploadURL = try XCTUnwrap(begun["uploadURL"] as? String)
+        func call(_ name: String, _ arguments: [String: Any] = [:]) async throws -> [String: Any] {
+            try await fixture.server.call(name: name, arguments: arguments.merging(["taskID": taskID]) { $1 }, client: issued.client)
+        }
+        func files(_ result: [String: Any]) throws -> [[String: Any]] {
+            let text = try XCTUnwrap((result["content"] as? [[String: Any]])?.last?["text"] as? String)
+            return try XCTUnwrap((JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])?["files"] as? [[String: Any]])
+        }
+        func size(_ result: [String: Any]) throws -> Int { try JSONSerialization.data(withJSONObject: result, options: .withoutEscapingSlashes).count }
+
+        let programID = try await uploadProgram(candidate().model.script, task: begun, token: issued.token)
+        let first = try await call("lad_inspect")
+        var named: [[String]] = [[programID]]
+        // The program is the design's own, so its geometry needs no CAD engine.
+        for number in 1...50 {
+            let built = try await call("lad_build", ["programID": programID, "title": "Variant \(number)"])
+            let values = try metadata(built), listed = try files(built).compactMap { $0["fileID"] as? String }
+            XCTAssertEqual(Set(listed), Set([values["programID"], values["metadataPath"]].compactMap { $0 as? String }))
+            XCTAssertEqual(listed.count, 2)
+            XCTAssertTrue(Set(listed).isDisjoint(with: named.joined()), "Each build issues its own files.")
+            named.append(listed)
+        }
+        let last = try await call("lad_inspect")
+        XCTAssertEqual(try size(last), try size(first), "The same call costs the same late in a task.")
+        XCTAssertEqual(try files(last).compactMap { $0["fileID"] as? String }, try files(first).compactMap { $0["fileID"] as? String },
+                       "A result also lists files that earlier results named.")
+
+        let status = try await call("lad_task_status")
+        XCTAssertNil(try metadata(status)["files"])
+        let all = try files(try await call("lad_task_status", ["includeFiles": true]))
+        XCTAssertEqual(all.count, 103)
+        let inspected = try files(first).compactMap { $0["fileID"] as? String }
+        XCTAssertEqual(all.compactMap { $0["fileID"] as? String }, ([[programID], inspected] + named.dropFirst()).flatMap { $0 }, "Oldest first")
+        for file in all {
+            let id = try XCTUnwrap(file["fileID"] as? String), url = try XCTUnwrap(file["downloadURL"] as? String)
+            XCTAssertEqual(url, uploadURL + "/" + id)
+            var download = URLRequest(url: try XCTUnwrap(URL(string: url)))
+            download.setValue("Bearer \(issued.token)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await http.data(for: download)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            if file["name"] as? String == "program.py" { XCTAssertEqual(String(decoding: data, as: UTF8.self), candidate().model.script) }
+        }
+    }
+
     @MainActor
     func testACallMayTakeLongAndLeavingItEndsOnlyThatCall() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
