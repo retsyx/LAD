@@ -203,8 +203,7 @@ struct CodexFileContext: Sendable {
             var stagedPaths: [String: String] = [:]
             var stagedBytes = 0
             func stage(_ image: SourceAttachment) throws -> String {
-                let ext = image.fileExtension == "png" ? "png" : "jpg"
-                let url = folder.appendingPathComponent("image-\(image.sha256).\(ext)")
+                let url = folder.appendingPathComponent("image-\(image.sha256).\(image.fileExtension)")
                 try write(image.data, to: url)
                 stagedBytes += image.byteCount
                 stagedPaths[image.sha256] = url.path

@@ -149,8 +149,7 @@ final class PromptImagePreviewFile: @unchecked Sendable {
         try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         self.directory = directory
         let digest = SHA256.hexDigest(data)
-        let ext = attachment.fileExtension == "jpg" || attachment.fileExtension == "jpeg" ? "jpg" : "png"
-        url = directory.appendingPathComponent("\(digest).\(ext)")
+        url = directory.appendingPathComponent("\(digest).\(attachment.fileExtension)")
         do {
             try data.write(to: url, options: .atomic)
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)

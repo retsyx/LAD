@@ -23,10 +23,11 @@ enum PromptAttachmentInput: Sendable {
 }
 
 enum PromptAttachmentPasteboard {
+    /// Best first: an uncompressed copy is used only when it is all there is.
     static let imageTypes: [NSPasteboard.PasteboardType] = [
-        .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"),
+        .png, NSPasteboard.PasteboardType("public.jpeg"),
         NSPasteboard.PasteboardType("public.heic"), NSPasteboard.PasteboardType("public.heif"),
-        NSPasteboard.PasteboardType("com.compuserve.gif"), NSPasteboard.PasteboardType("com.microsoft.bmp")
+        NSPasteboard.PasteboardType("com.compuserve.gif"), .tiff, NSPasteboard.PasteboardType("com.microsoft.bmp")
     ]
     static let draggedTypes: [NSPasteboard.PasteboardType] = [.fileURL] + imageTypes
 

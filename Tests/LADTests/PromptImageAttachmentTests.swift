@@ -150,6 +150,57 @@ final class PromptImageAttachmentTests: XCTestCase {
     }
 
     @MainActor
+    func testAPastedPhotoIsPreferredToItsUncompressedCopy() throws {
+        let photo = ImageAttachmentTestImage.rotatedHEIC
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let item = NSPasteboardItem()
+        item.setData(Data("an uncompressed copy".utf8), forType: .tiff)
+        item.setData(photo, forType: NSPasteboard.PasteboardType("public.heic"))
+        XCTAssertTrue(board.writeObjects([item]))
+        let images = try XCTUnwrap(PromptAttachmentPasteboard.images(from: board))
+        XCTAssertEqual(images.map(\.data), [photo])
+        XCTAssertEqual(try PromptAttachmentInput.images(images).attachments().map(\.data), [photo])
+    }
+
+    @MainActor
+    func testAPreviewFileIsNamedAfterItsFormat() throws {
+        for (data, ext) in [(ImageAttachmentTestImage.rotatedHEIC, "heic"), (try png(.systemBlue), "png")] {
+            let preview = try PromptImagePreviewFile(attachment: SourceImport.imageAttachment(data: data))
+            XCTAssertEqual(preview.url.pathExtension, ext, "Quick Look goes by the name.")
+            XCTAssertEqual(try Data(contentsOf: preview.url), data)
+        }
+    }
+
+    @MainActor
+    func testARotatedPhotoIsUprightOnItsCard() async throws {
+        let photo = try SourceImport.imageAttachment(data: ImageAttachmentTestImage.rotatedHEIC, name: "Portrait.heic")
+        let host = NSHostingView(rootView: CardStrip(state: CardFixture(images: [photo])))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 160, height: 160), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        // The 112 pt card is centered 74 pt from the left edge.
+        func color(_ bitmap: NSBitmapImageRep, y: CGFloat) -> NSColor? {
+            let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+            return bitmap.colorAt(x: Int(74 * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        var above: NSColor?, below: NSColor?
+        repeat {
+            try await Task.sleep(for: .milliseconds(20))
+            let rendered = try bitmap(host)
+            above = color(rendered, y: 45); below = color(rendered, y: 115)
+        } while (above?.redComponent ?? 0) < 0.7 && ContinuousClock.now < deadline
+        XCTAssertGreaterThan(try XCTUnwrap(above).redComponent, 0.7)
+        XCTAssertLessThan(try XCTUnwrap(above).blueComponent, 0.35)
+        XCTAssertGreaterThan(try XCTUnwrap(below).blueComponent, 0.7)
+        XCTAssertLessThan(try XCTUnwrap(below).redComponent, 0.35)
+    }
+
+    @MainActor
     func testPreviewExtractionUsesArchiveBytesAndCleansItsPrivateFile() throws {
         let image = try SourceImport.imageAttachment(data: png(.systemBlue), name: "Reference", path: "/no-longer-existing/reference.png")
         var preview: PromptImagePreviewFile? = try PromptImagePreviewFile(attachment: image)

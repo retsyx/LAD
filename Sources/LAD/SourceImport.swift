@@ -51,6 +51,9 @@ enum SourceImport {
     static let maximumFiles = 4
     static let maximumImages = 10
     static let maximumImageFileBytes = 20 * 1_048_576
+    /// What a TIFF or BMP may take before it becomes a PNG: the most pixels an
+    /// image may have, uncompressed.
+    static let maximumUncompressedImageFileBytes = 256 * 1_048_576
     static let maximumImageTotalBytes = 64 * 1_048_576
     static let maximumAttachmentCount = maximumFiles + maximumImages
     static let maximumNameBytes = 1_024
@@ -65,23 +68,30 @@ enum SourceImport {
         // never enumerate a dropped folder or read any of its contents.
         var directory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue { return false }
-        return supportedImageExtensions.contains(url.pathExtension.lowercased()) ||
-            UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+        return isImageExtension(url.pathExtension)
     }
 
-    /// Keep only formats accepted as local Codex image inputs. Native image
-    /// formats, animation and orientation metadata become an upright PNG.
-    /// No image payload is converted into prompt text.
+    private static func isImageExtension(_ ext: String) -> Bool {
+        supportedImageExtensions.contains(ext.lowercased()) || UTType(filenameExtension: ext)?.conforms(to: .image) == true
+    }
+
+    /// Keeps the image's exact bytes, whatever its format or orientation, and
+    /// names it after the format they hold. TIFF and BMP are usually
+    /// uncompressed, so they become an upright PNG. No image payload is
+    /// converted into prompt text.
     static func imageAttachment(data: Data, name: String = "Pasted image", path: String? = nil) throws -> SourceAttachment {
         let info = try imageSource(data)
-        let upright = info.orientation == 1
-        let preserve = upright && CGImageSourceGetCount(info.source) == 1 &&
-            (info.type == UTType.png.identifier || info.type == UTType.jpeg.identifier)
         let bytes: Data
         let ext: String
-        if preserve {
+        if info.type != .tiff, info.type != .bmp {
+            guard data.count <= maximumImageFileBytes else {
+                throw LADError.message("Choose an image no larger than 20 MiB.")
+            }
+            guard let suffix = info.type == .jpeg ? "jpg" : info.type.preferredFilenameExtension else {
+                throw LADError.message("The image's format is not supported.")
+            }
             bytes = data
-            ext = info.type == UTType.jpeg.identifier ? "jpg" : "png"
+            ext = suffix
             // Decode a bounded thumbnail as well as reading the header, so a
             // damaged payload cannot become a seemingly valid attachment.
             guard thumbnail(info.source, maximumDimension: 256) != nil else {
@@ -102,7 +112,7 @@ enum SourceImport {
             bytes = encoded as Data
             ext = "png"
             guard bytes.count <= maximumImageFileBytes else {
-                throw LADError.message("The prepared image exceeds the 20 MiB image limit.")
+                throw LADError.message("This image is larger than 20 MiB as a PNG. Attach it as a JPEG or HEIC file instead.")
             }
         }
         let id = UUID()
@@ -145,7 +155,7 @@ enum SourceImport {
             }
             if attachment.isImage {
                 guard attachment.content.isEmpty, attachment.byteCount > 0, attachment.byteCount <= maximumImageFileBytes,
-                      ["png", "jpg", "jpeg"].contains(attachment.fileExtension) else {
+                      isImageExtension(attachment.fileExtension) else {
                     throw LADError.message("An attached image is empty, invalid, or exceeds the 20 MiB image limit.")
                 }
             } else {
@@ -156,13 +166,13 @@ enum SourceImport {
         }
     }
 
-    private static func imageSource(_ data: Data) throws -> (source: CGImageSource, type: String, width: Int, height: Int, orientation: Int) {
-        guard !data.isEmpty, data.count <= maximumImageFileBytes else {
+    private static func imageSource(_ data: Data) throws -> (source: CGImageSource, type: UTType, width: Int, height: Int) {
+        guard !data.isEmpty, data.count <= maximumUncompressedImageFileBytes else {
             throw LADError.message("Choose an image no larger than 20 MiB.")
         }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source),
-              UTType(sourceType as String)?.conforms(to: .image) == true,
+              let type = UTType(sourceType as String), type.conforms(to: .image),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
@@ -172,7 +182,7 @@ enum SourceImport {
         }
         let orientation = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue ?? 1
         guard (1...8).contains(orientation) else { throw LADError.message("The image has invalid orientation metadata.") }
-        return (source, sourceType as String, width, height, orientation)
+        return (source, type, width, height)
     }
 
     private static func thumbnail(_ source: CGImageSource, maximumDimension: Int) -> CGImage? {
@@ -240,7 +250,9 @@ enum SourceImport {
         var attachments: [SourceAttachment] = []
         for url in unique {
             if isImageURL(url) {
-                let data = try readRegularFile(url, maximumBytes: maximumImageFileBytes, kind: "image")
+                let uncompressed = ["tif", "tiff", "bmp"].contains(url.pathExtension.lowercased())
+                let data = try readRegularFile(url, maximumBytes: uncompressed ? maximumUncompressedImageFileBytes : maximumImageFileBytes,
+                                               kind: "image")
                 let attachment: SourceAttachment
                 do { attachment = try imageAttachment(data: data, name: url.lastPathComponent, path: url.path) }
                 catch { throw failure(error.localizedDescription, path: url.path) }

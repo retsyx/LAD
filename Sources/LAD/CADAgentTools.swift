@@ -2148,6 +2148,9 @@ final class CADAgentTools {
         var image = try await withTaskCancellationHandler(operation: { try await reading.value }, onCancel: { reading.cancel() })
         try checkCancellation()
         image.name = Self.imageName(title: title, extension: image.fileExtension)
+        guard image.name.utf8.count <= SourceImport.maximumNameBytes else {
+            throw LADError.message("The image title is too long; use a shorter one.")
+        }
         // Another call may have changed the attached images during the read.
         let index = attached()
         let others = attachedImages.enumerated().filter { $0.offset != index }.map(\.element)
@@ -2252,18 +2255,14 @@ final class CADAgentTools {
         }
     }
 
-    /// The title and the image's "png" or "jpg" extension make its saved
-    /// name, which must keep that extension and fit the attachment name limit.
+    /// The title and the image's extension make its saved name, which must
+    /// keep that extension.
     private func imageTitle(_ values: [String: Any]) throws -> String {
         let title = (values["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !title.isEmpty, title.count <= Self.maximumImageTitleLength, ProjectDemonstration.isOneLine(title) else {
             throw LADError.message("An attached image needs a one-line title of at most \(Self.maximumImageTitleLength) characters.")
         }
-        let name = Self.imageName(title: title, extension: "png")
-        guard name.utf8.count <= SourceImport.maximumNameBytes else {
-            throw LADError.message("The image title is too long; use a shorter one.")
-        }
-        guard (name as NSString).pathExtension == "png" else {
+        guard (Self.imageName(title: title, extension: "png") as NSString).pathExtension == "png" else {
             throw LADError.message("An image title can't end with “/”, and what follows its last “/” can't be only dots.")
         }
         return title

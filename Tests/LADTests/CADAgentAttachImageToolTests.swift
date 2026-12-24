@@ -44,7 +44,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
     }
 
     @MainActor
-    func testOtherImageFormatsArriveAsPNG() async throws {
+    func testAnAttachedImageIsNamedAfterItsFormat() async throws {
         let fixture = try AttachImageFixture()
         defer { fixture.remove() }
         let tools = try fixture.tools()
@@ -53,7 +53,18 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         let attached = try XCTUnwrap(tools.responseImages().first)
         XCTAssertEqual(attached.name, "Cam profile v1.2.png")
         XCTAssertEqual(attached.fileExtension, "png")
-        try SourceImport.validateAttachments([attached])
+        let photo = try fixture.write(ImageAttachmentTestImage.rotatedHEIC, "photo.heic")
+        _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": photo.path, "title": "Worn hinge"])
+        XCTAssertEqual(tools.responseImages().last?.name, "Worn hinge.heic")
+        try SourceImport.validateAttachments(tools.responseImages())
+
+        // One emoji is 18 bytes: after 56 of them and 12 letters, ".png" ends at the limit and ".heic" passes it.
+        let title = String(repeating: "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", count: 56) + String(repeating: "T", count: 12)
+        XCTAssertEqual(title.utf8.count + 4, SourceImport.maximumNameBytes)
+        do {
+            _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": photo.path, "title": title])
+            XCTFail("The design cannot save this name.")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("too long"), error.localizedDescription) }
     }
 
     @MainActor
@@ -288,7 +299,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         let illustration = try SourceImport.imageAttachment(data: try image(red: 240), name: "Lid clearance.png")
         let history = [ChatMessage(role: "user", content: "Make this.", attachments: [reference]),
                        ChatMessage(role: "assistant", content: "Here is the gap.", attachments: [illustration], phase: "response")]
-        let current = try SourceImport.imageAttachment(data: try image(red: 90), name: "Now.png")
+        let current = try SourceImport.imageAttachment(data: ImageAttachmentTestImage.rotatedHEIC, name: "Now.heic")
         let files = try CodexFileContext.prepare(current: nil, history: history, attachments: [current], directory: directory)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -296,6 +307,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
                                           from: Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(files.imageManifestPath))))
         XCTAssertEqual(manifest.map(\.attachmentID), [current.id, reference.id, illustration.id])
         XCTAssertEqual(manifest.map(\.messageRole), ["user", "user", "assistant"], "The request's own images are the user's.")
+        XCTAssertEqual(manifest.map { ($0.file.readPath as NSString?)?.pathExtension }, ["heic", "png", "png"])
     }
 
     private func image(red: UInt8, type: UTType = .png) throws -> Data {

@@ -40,23 +40,58 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode([SourceAttachment].self, from: JSONEncoder().encode(images)), images)
     }
 
-    func testNativeAndRotatedImagesBecomeUprightPortablePNGs() throws {
-        let native = try SourceImport.imageAttachment(data: imageData(type: .tiff), name: "Native.tiff")
-        XCTAssertEqual(native.fileExtension, "png")
-        XCTAssertTrue(native.path.hasPrefix("clipboard://"))
-        XCTAssertTrue(native.content.isEmpty)
-        let nativeProperties = try properties(native.data)
-        XCTAssertEqual(nativeProperties.width, 40)
-        XCTAssertEqual(nativeProperties.height, 20)
-        XCTAssertEqual(nativeProperties.type, UTType.png.identifier)
+    func testPhotosKeepTheirExactBytesWhateverTheirFormatOrRotation() throws {
+        let directory = try temporaryDirectory()
+        let photos: [(name: String, data: Data, saved: String)] = [
+            ("Portrait.HEIC", ImageAttachmentTestImage.rotatedHEIC, "Portrait.heic"),
+            ("Turned.jpeg", try imageData(type: .jpeg, orientation: 6), "Turned.jpg"),
+            ("Drawing.gif", try imageData(type: .gif), "Drawing.gif"),
+            ("Misnamed.png", try imageData(type: .jpeg), "Misnamed.jpg")
+        ]
+        let urls = try photos.map { photo in
+            let url = directory.appendingPathComponent(photo.name)
+            try photo.data.write(to: url)
+            return url
+        }
+        let images = try SourceImport.load(urls: urls)
+        XCTAssertEqual(images.map(\.data), photos.map(\.data))
+        XCTAssertEqual(images.map(\.name), photos.map(\.saved), "A name follows the format the bytes hold.")
+        let project = LADProject(messages: [ChatMessage(role: "user", content: "Use these", attachments: images)],
+                                 revisions: [], selectedRevisionID: nil)
+        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages.first?.attachments, images)
+    }
 
-        let rotated = try SourceImport.imageAttachment(data: imageData(type: .jpeg, orientation: 6), name: "Portrait.jpg")
-        let rotatedProperties = try properties(rotated.data)
-        XCTAssertEqual(rotated.fileExtension, "png")
-        XCTAssertEqual(rotatedProperties.width, 20, "EXIF rotation must become actual upright image pixels.")
-        XCTAssertEqual(rotatedProperties.height, 40)
-        XCTAssertEqual(rotatedProperties.orientation, 1)
-        try SourceImport.validateAttachments([native, rotated])
+    func testTIFFAndBMPBecomeUprightPNGs() throws {
+        for (type, name) in [(UTType.tiff, "Scan.tiff"), (.bmp, "Scan.bmp")] {
+            let image = try SourceImport.imageAttachment(data: imageData(type: type), name: name)
+            XCTAssertEqual(image.name, "Scan.png")
+            XCTAssertTrue(image.path.hasPrefix("clipboard://"))
+            XCTAssertTrue(image.content.isEmpty)
+            let values = try properties(image.data)
+            XCTAssertEqual(values.type, UTType.png.identifier)
+            XCTAssertEqual([values.width, values.height], [40, 20])
+            try SourceImport.validateAttachments([image])
+        }
+        let rotated = try properties(SourceImport.imageAttachment(data: imageData(type: .tiff, orientation: 6)).data)
+        XCTAssertEqual([rotated.width, rotated.height, rotated.orientation], [20, 40, 1])
+    }
+
+    func testTheSizeLimitAppliesToWhatIsSaved() throws {
+        // 3000 x 2400 uncompressed pixels take 28 MB, and next to nothing as a PNG when they are all alike.
+        let directory = try temporaryDirectory()
+        let plain = try largeTIFF(noise: false)
+        XCTAssertGreaterThan(plain.count, SourceImport.maximumImageFileBytes)
+        let url = directory.appendingPathComponent("Plain.tiff")
+        try plain.write(to: url)
+        let image = try XCTUnwrap(SourceImport.load(urls: [url]).first)
+        XCTAssertEqual(image.name, "Plain.png")
+        XCTAssertLessThan(image.byteCount, SourceImport.maximumFileBytes)
+
+        XCTAssertThrowsError(try SourceImport.imageAttachment(data: largeTIFF(noise: true))) { error in
+            XCTAssertTrue(error.localizedDescription.contains("JPEG or HEIC"), error.localizedDescription)
+        }
+        let photo = try imageData(type: .jpeg) + Data(count: SourceImport.maximumImageFileBytes)
+        XCTAssertThrowsError(try SourceImport.imageAttachment(data: photo))
     }
 
     func testImagesHaveTheirOwnBudgetAlongsideFourTextSources() throws {
@@ -102,7 +137,7 @@ final class ImageAttachmentStorageTests: XCTestCase {
         image.content = "Hidden alternate text payload"
         XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
         image = try SourceImport.imageAttachment(data: imageData(type: .png))
-        image.name = "Wrong.gif"
+        image.name = "Wrong.txt"
         XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
     }
 
@@ -202,6 +237,22 @@ final class ImageAttachmentStorageTests: XCTestCase {
         let bytes = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, type.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return bytes as Data
+    }
+
+    private func largeTIFF(noise: Bool) throws -> Data {
+        let width = 3_000, height = 2_400
+        var pixels = [UInt8](repeating: 128, count: width * height * 4)
+        if noise { arc4random_buf(&pixels, pixels.count) }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider,
+            decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let bytes = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.tiff.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return bytes as Data
     }
