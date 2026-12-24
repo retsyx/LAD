@@ -191,7 +191,7 @@ enum ProjectStore {
         try validateModel(revision.model)
         if let positions = revision.jointPositions {
             guard positions.count <= 8_192, positions.allSatisfy({
-                validPartID($0.key) && $0.value.isFinite && abs($0.value) <= 1e9
+                PartNaming.isID($0.key) && $0.value.isFinite && abs($0.value) <= 1e9
             }) else { throw invalid("The saved assembly positions are invalid.") }
         }
         if let preview = revision.preview { try validatePreviewStructure(preview) }
@@ -207,8 +207,8 @@ enum ProjectStore {
                   layout.collapsedNodeIDs.count <= 8_192,
                   Set(layout.collapsedNodeIDs).count == layout.collapsedNodeIDs.count,
                   layout.collapsedNodeIDs.allSatisfy({ folderIDs.contains($0) }),
-                  layout.movedNodeIDs.allSatisfy(validPartID), layout.userFolderIDs.allSatisfy(validPartID),
-                  layout.renamedNodes.allSatisfy({ validPartID($0.key) && validPartName($0.value) }) else {
+                  layout.movedNodeIDs.allSatisfy(PartNaming.isID), layout.userFolderIDs.allSatisfy(PartNaming.isID),
+                  layout.renamedNodes.allSatisfy({ PartNaming.isID($0.key) && PartNaming.isName($0.value) }) else {
                 throw invalid("The saved parts layout contains invalid edit metadata.")
             }
         }
@@ -333,7 +333,8 @@ enum ProjectStore {
         var pending = nodes.map { ($0, 0) }, identifiers = Set<String>(), owners = Set<Int>(), count = 0
         while let (node, depth) = pending.popLast() {
             count += 1
-            guard count <= PartNode.maximumCount, depth <= PartNode.maximumDepth, validPartID(node.id), validPartName(node.name), node.isGroup || !node.solidIndices.isEmpty,
+            guard count <= PartNode.maximumCount, depth <= PartNode.maximumDepth,
+                  PartNaming.isID(node.id), PartNaming.isName(node.name), node.isGroup || !node.solidIndices.isEmpty,
                   identifiers.insert(node.id).inserted else { throw invalid("The parts hierarchy contains invalid or duplicate items.") }
             if let color = node.color, !color.isValid {
                 throw invalid("The saved parts hierarchy contains an invalid color.")
@@ -351,18 +352,9 @@ enum ProjectStore {
         guard owners == Set(0..<solidCount) else { throw invalid("The parts hierarchy must include every solid.") }
     }
 
-    private static func validPartID(_ id: String) -> Bool {
-        !id.isEmpty && id.utf8.count <= 1_024 && id.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
-    }
-
-    private static func validPartName(_ name: String) -> Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.count <= 160 &&
-            name.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
-    }
-
     static func validateModel(_ model: ModelSpec) throws {
         if let ids = model.reorganizePartIDs {
-            guard ids.count <= 8_192, ids.allSatisfy(validPartID) else { throw invalid("The design contains invalid parts layout changes.") }
+            guard ids.count <= 8_192, ids.allSatisfy(PartNaming.isID) else { throw invalid("The design contains invalid parts layout changes.") }
         }
         guard !model.title.isEmpty, model.title.count <= 160 else { throw invalid("A design needs a title of at most 160 characters.") }
         guard !model.summary.isEmpty, model.summary.count <= 6_000 else {
@@ -374,10 +366,7 @@ enum ProjectStore {
         }
         if let assets = model.inputAssets { try validateInputAssets(assets) }
         if let name = model.sourceName {
-            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  name.utf8.count <= 256, name != ".", name != "..",
-                  !name.contains("/"), !name.contains("\\"),
-                  name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            guard NameText.isFilename(name, maximumBytes: 256) else {
                 throw invalid("A design source name must be a filename of at most 256 UTF-8 bytes, without a directory path or control characters.")
             }
         }
@@ -395,11 +384,8 @@ enum ProjectStore {
         }
         var total = 0
         for asset in assets {
-            guard validPartID(asset.id), CADInputAsset.supportedFormats.contains(asset.format),
-                  !asset.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  asset.name.utf8.count <= 256, asset.name != ".", asset.name != "..",
-                  !asset.name.contains("/"), !asset.name.contains("\\"),
-                  asset.name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+            guard PartNaming.isID(asset.id), CADInputAsset.supportedFormats.contains(asset.format),
+                  NameText.isFilename(asset.name, maximumBytes: 256),
                   !asset.data.isEmpty, asset.data.count <= maximumSTEPBytes,
                   asset.data.count <= maximumFileBytes - total else {
                 throw invalid("An imported design input has an invalid ID, filename, format, or size.")
@@ -414,7 +400,7 @@ enum ProjectStore {
     static func savable(_ event: ProjectActivityEvent) -> ProjectActivityEvent {
         var event = event
         // Updates of an event carry the same ID and must still find it.
-        if !validPartID(event.id) { event.id = SHA256.hexDigest(Data(event.id.utf8)) }
+        if !PartNaming.isID(event.id) { event.id = SHA256.hexDigest(Data(event.id.utf8)) }
         if !event.date.timeIntervalSinceReferenceDate.isFinite { event.date = Date() }
         event.title = beginning(of: event.title.replacingOccurrences(of: "\0", with: ""), bytes: maximumActivityTitleBytes)
         if event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -495,7 +481,7 @@ enum ProjectStore {
             if task.events == oldTasks[task.id]?.events { continue }
             let oldEvents = Dictionary(uniqueKeysWithValues: (oldTasks[task.id]?.events ?? []).map { ($0.id, $0) })
             for event in task.events where oldEvents[event.id] != event {
-                guard validPartID(event.id), categories.contains(event.category), statuses.contains(event.status),
+                guard PartNaming.isID(event.id), categories.contains(event.category), statuses.contains(event.status),
                       !event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       event.title.utf8.count <= maximumActivityTitleBytes, !event.title.contains("\0"),
                       event.date.timeIntervalSinceReferenceDate.isFinite,
@@ -534,13 +520,10 @@ enum ProjectStore {
     }
 
     private static func validateActivityFileRecord(_ file: ProjectActivityFile) throws {
-        guard !file.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              file.name.utf8.count <= 256, file.name != ".", file.name != "..",
-              !file.name.contains("/"), !file.name.contains("\\"),
-              file.name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+        guard NameText.isFilename(file.name, maximumBytes: 256),
               !file.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               file.path.utf8.count <= 4_096,
-              file.path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              !NameText.holdsRefusedCharacters(file.path),
               ProjectActivityFile.supportedExtensions.contains((file.name as NSString).pathExtension.lowercased()),
               file.data.count <= ProjectActivityFile.maximumBytes else { throw invalidActivityFile }
     }

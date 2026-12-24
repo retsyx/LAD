@@ -1,0 +1,58 @@
+{
+  "about": "What names and IDs of parts and joints can hold, for the worker (test_part_names.py) and the app (PartNamingTests.swift). A name has at most 160 characters, an ID at most 1,024 bytes of UTF-8, both in Unicode's composed form (NFC). The characters are those of Unicode 16.0's categories Cc, Cf, Zl and Zp (DerivedGeneralCategory.txt).",
+  "refusedCharacters": ["0000..001F", "007F..009F", "00AD", "0600..0605", "06DD", "070F", "0890..0891", "08E2", "180E", "200B", "2028..202E", "2060..2064", "2066..206F", "FEFF", "FFF9..FFFB", "110BD", "110CD", "13430..1343F", "1BCA0..1BCA3", "1D173..1D17A", "E0001"],
+  "acceptedCharacters": ["061C", "200C..200F", "E0020..E007F"],
+  "names": {
+    "accepted": [
+      {"text": "Lid"},
+      {"text": "\u0646\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"},
+      {"text": "\u0915\u094d\u200d\u0937"},
+      {"text": "\ud83d\udc69\u200d\ud83d\udd27 jig"},
+      {"text": "\ud83c\udff4\udb40\udc67\udb40\udc62\udb40\udc73\udb40\udc63\udb40\udc74\udb40\udc7f"},
+      {"text": "\u200f\u05d1\u05d5\u05e8\u05d2 (M3)"},
+      {"text": "n", "repeat": 160},
+      {"text": "\ud83e\udde9", "repeat": 160},
+      {"text": "\u0928\u093f", "repeat": 80},
+      {"text": "e\u0301", "repeat": 160}
+    ],
+    "refused": [
+      {"text": ""},
+      {"text": "   "},
+      {"text": "\u200d"},
+      {"text": "\u00a0\u200f"},
+      {"text": "Lid\nTop"},
+      {"text": "Lid\tTop"},
+      {"text": "Lid\u0000"},
+      {"text": "Lid\u202epoT"},
+      {"text": "\ufeffLid"},
+      {"text": "Lid\u200bTop"},
+      {"text": "Lid\u2028Top"},
+      {"text": "Lid\u2029Top"},
+      {"text": "n", "repeat": 161},
+      {"text": "\u0928\u093f", "repeat": 81},
+      {"text": "e\u0301", "repeat": 161}
+    ]
+  },
+  "ids": {
+    "accepted": [
+      {"text": "a"},
+      {"text": "name:\u0646\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"},
+      {"text": "n", "repeat": 1024},
+      {"text": "\u00e9", "repeat": 512},
+      {"text": "e\u0301", "repeat": 512},
+      {"text": "\ud83e\udde9", "repeat": 256}
+    ],
+    "refused": [
+      {"text": ""},
+      {"text": " "},
+      {"text": "\u200d"},
+      {"text": "a\nb"},
+      {"text": "a\u202eb"},
+      {"text": "a\u2028b"},
+      {"text": "n", "repeat": 1025},
+      {"text": "\u00e9", "repeat": 513},
+      {"text": "e\u0301", "repeat": 513},
+      {"text": "\ud83e\udde9", "repeat": 257}
+    ]
+  }
+}

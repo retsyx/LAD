@@ -147,6 +147,7 @@ class STEPNameTests(unittest.TestCase):
         import cadquery as cq
         names = ['Lid', 'Lid', 'a/b', "'", "''", 'end \'', '\\', 'a\\', '\\X2\\0041\\X0\\', '\\S\\a', '\\N\\', '"q"', '$', '*',
                  '#12', ';ENDSEC;', '/* c */', 'é', '漢字', 'שלום עולם', '👨‍👩‍👧', 'line\u2028sep', 'nel\x85x', 'tab\tnew\nline',
+                 'نمی\u200cخواهم', 'क\u094d\u200dष', '\u200fבורג (M3)', '🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f',
                  '\ud7ff\ue000\uffff', 'LAD-3', "'LAD-4'", 'Part 1', 'Parts', '',
                  'x' * 400, 'é' * 400, 'aé' * 200, "'" * 400, '\\' * 400, '😀' * 400]
         tree = folder('Étagère «A»', *(part(name, index) for index, name in enumerate(names)))

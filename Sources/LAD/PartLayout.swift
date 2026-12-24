@@ -6,6 +6,8 @@ enum PartLayoutError: LocalizedError, Equatable {
     case invalidGroup(String)
     case recursiveMove
     case emptyName
+    case refusedCharacters
+    case longName
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +16,8 @@ enum PartLayoutError: LocalizedError, Equatable {
         case .invalidGroup: return "Choose a folder to ungroup."
         case .recursiveMove: return "A folder cannot be moved into itself or one of its subfolders."
         case .emptyName: return "Enter a name."
+        case .refusedCharacters: return "Names cannot contain line breaks or control characters."
+        case .longName: return "The name is too long."
         }
     }
 }
@@ -358,7 +362,9 @@ struct PartLayout: Codable, Sendable, Equatable {
 
     private func normalizedName(_ name: String) throws -> String {
         let result = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !result.isEmpty else { throw PartLayoutError.emptyName }
+        guard !NameText.isBlank(result) else { throw PartLayoutError.emptyName }
+        guard !NameText.holdsRefusedCharacters(result) else { throw PartLayoutError.refusedCharacters }
+        guard !PartNaming.isTooLong(result) else { throw PartLayoutError.longName }
         return result
     }
 

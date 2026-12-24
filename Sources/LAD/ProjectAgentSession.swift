@@ -379,9 +379,7 @@ final class ProjectAgentSession {
     }
 
     private static func filename(_ name: String) throws -> String {
-        guard !name.isEmpty, name.utf8.count <= 255, name != ".", name != "..",
-              !name.contains("/"), !name.contains("\\"),
-              name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        guard NameText.isFilename(name, maximumBytes: 255) else {
             throw LADError.message("Provide a filename without directories or control characters.")
         }
         return name

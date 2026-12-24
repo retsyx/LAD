@@ -351,7 +351,7 @@ final class CodexService {
                     try ProjectRoom(revisions: versions.versions.count).requireVersion()
                     let reorganizePartIDs = design.reorganizePartIDs?.isEmpty == true ? nil : design.reorganizePartIDs
                     if let ids = reorganizePartIDs {
-                        guard ids.count <= 8_192, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 && $0.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } }) else {
+                        guard ids.count <= 8_192, ids.allSatisfy(PartNaming.isID) else {
                             throw CodexError.invalidModel("The requested parts layout changes are invalid.")
                         }
                     }

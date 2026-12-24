@@ -246,8 +246,7 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         }
         func invalid() -> LADError { .message("The saved request view is invalid.") }
         func text(_ value: String, maximum: Int = 1_024) -> Bool {
-            !value.isEmpty && value.utf8.count <= maximum &&
-                value.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            !value.isEmpty && value.utf8.count <= maximum && !NameText.holdsRefusedCharacters(value)
         }
         func path(_ values: [String]) -> Bool {
             !values.isEmpty && values.count <= 64 && values.allSatisfy { text($0) }

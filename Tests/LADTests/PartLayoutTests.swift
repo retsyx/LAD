@@ -2,6 +2,27 @@ import XCTest
 @testable import LAD
 
 final class PartLayoutTests: XCTestCase {
+    func testANameThatCannotBeSavedIsRefusedWithItsReason() throws {
+        let nodes = [PartNode(id: "body", name: "Body", solidIndices: [0])]
+        for (name, reason) in [("", "Enter a name."), (" \u{200D} ", "Enter a name."),
+                               ("Lid\nTop", "Names cannot contain line breaks or control characters."),
+                               ("Lid\u{202E}poT", "Names cannot contain line breaks or control characters."),
+                               (String(repeating: "n", count: 161), "The name is too long.")] {
+            var layout = PartLayout(nodes: nodes)
+            for edit in [{ try layout.rename("body", to: name) }, { _ = try layout.createFolder(named: name) }] {
+                XCTAssertThrowsError(try edit(), name.debugDescription) { XCTAssertEqual($0.localizedDescription, reason) }
+            }
+            XCTAssertEqual(layout, PartLayout(nodes: nodes))
+        }
+        for name in ["نمی\u{200C}خواهم", "क\u{94D}\u{200D}ष", "👩\u{200D}🔧 jig", String(repeating: "e\u{301}", count: 160)] {
+            var layout = PartLayout(nodes: nodes)
+            try layout.rename("body", to: name)
+            try layout.createFolder(named: name)
+            XCTAssertEqual(layout.nodes.map(\.name), [name, name])
+            XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(layout.nodes, solidCount: 1))
+        }
+    }
+
     func testNestedFolderExpansionIsIndependentAndSurvivesMovesAndRenames() throws {
         var layout = PartLayout(nodes: [group("case", [group("inner", [part("base", 0)])]), group("pcb", [part("board", 1)])])
         try layout.setExpanded(false, for: "inner")

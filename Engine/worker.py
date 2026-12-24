@@ -26,7 +26,8 @@ import sys
 import time
 import types
 
-from assembly_motion import AssemblyMotionError, assembly_numbers, transformed_solids, validate_motion
+from assembly_motion import (MAX_ID_BYTES, MAX_PART_DEPTH, MAX_PARTS, AssemblyMotionError, assembly_id, assembly_name,
+                             assembly_numbers, quoted, transformed_solids, validate_motion)
 
 MAX_TRIANGLES = 1_000_000
 MAX_VERTICES = 1_000_000
@@ -841,6 +842,7 @@ def program_result(result, cq):
         result = cq.Shape.cast(result)
     if not isinstance(result, cq.Assembly):
         return _returned_solids(result, name, "Shape, Workplane or Assembly", cq), None
+    refuse_deep_nesting(result)
     parts = [node for _, node in result.traverse() if node.obj is not None]
     if not parts:
         raise ModelError(f"{name} is an Assembly without parts. Add at least one solid to it.")
@@ -1064,6 +1066,25 @@ def print_down_direction(value):
     return [item / length for item in direction]
 
 
+def refuse_deep_nesting(assembly):
+    """Refuse an assembly with a part inside more subassemblies than the app
+    shows, before CadQuery, which reads each level inside the last, runs out
+    of stack. validate_parts checks the exact depth of the parts made of it."""
+    pending = [(assembly, 0)]
+    while pending:
+        node, depth = pending.pop()
+        # The unnamed root of an assembly is no part's folder.
+        if node.shapes and depth - 1 > MAX_PART_DEPTH:
+            raise nested_too_deeply(node.name)
+        if depth < sys.getrecursionlimit():
+            pending.extend((child, depth + 1) for child in node.children)
+
+
+def nested_too_deeply(name):
+    return ModelError(f"The assembly part {quoted(name)} is nested too deeply; a part can be inside at most "
+                      f"{MAX_PART_DEPTH} subassemblies.")
+
+
 def assembly_parts(assembly, shape, print_down=None):
     """Keep named assembly structure mapped to the exported solid ordering.
 
@@ -1074,6 +1095,7 @@ def assembly_parts(assembly, shape, print_down=None):
     inherited like colors and recorded per solid in `print_down`.
     """
     import cadquery as cq
+    import unicodedata
     solids = _shape_entities(shape, "Solid")
     by_hash = {}
     for index, solid in enumerate(solids):
@@ -1082,7 +1104,7 @@ def assembly_parts(assembly, shape, print_down=None):
     name_counts, explicit_ids = {}, set()
 
     def supplied_name(node):
-        name = node.name.strip()
+        name = unicodedata.normalize("NFC", node.name.strip())
         # CadQuery generates UUID names when none was supplied. Those change
         # on every execution and must not become labels or persistent IDs.
         return "" if re.fullmatch(GENERATED_PART_NAME, name) else name
@@ -1095,19 +1117,27 @@ def assembly_parts(assembly, shape, print_down=None):
         if identity is not None:
             if not isinstance(identity, str) or not identity.strip():
                 raise ModelError("Assembly metadata lad_id must be a nonempty string.")
+            identity = unicodedata.normalize("NFC", identity)
             if identity in explicit_ids:
                 raise ModelError(f"Assembly metadata lad_id must be unique: {identity!r}.")
             explicit_ids.add(identity)
     generated_ids = set(explicit_ids)
 
     def generated_id(candidate):
-        # Explicit IDs are used verbatim so user-created folder IDs can be
+        # Explicit IDs stay as they are so user-created folder IDs can be
         # reused in new model programs. Keep generated fallback namespaces
         # from colliding with any such user-supplied identity.
-        while candidate in generated_ids:
+        while (identity := fitted_id(candidate)) in generated_ids:
             candidate = f"generated:{candidate}"
-        generated_ids.add(candidate)
-        return candidate
+        generated_ids.add(identity)
+        return identity
+
+    def fitted_id(candidate):
+        # The names of many levels can make an ID longer than an ID can be.
+        data = candidate.encode("utf-8", "surrogatepass")
+        if len(data) <= MAX_ID_BYTES:
+            return candidate
+        return f"{candidate.partition(':')[0]}:{hashlib.sha256(data).hexdigest()}"
 
     def visit(node, parent_location, path, parent_color=None, parent_down=None):
         location = parent_location * node.loc
@@ -1116,7 +1146,7 @@ def assembly_parts(assembly, shape, print_down=None):
                 if node.metadata.get("lad_print_down") is not None else parent_down)
         name = supplied_name(node)
         if node.metadata.get("lad_id") is not None:
-            identity = node.metadata["lad_id"]
+            identity = unicodedata.normalize("NFC", node.metadata["lad_id"])
         elif node is assembly:
             identity = generated_id("root")
         elif name and name_counts[name] == 1:
@@ -1170,8 +1200,8 @@ def assembly_parts(assembly, shape, print_down=None):
         raise ModelError("Assembly parts do not cover every solid in the final design.")
     # A default empty Assembly is just a container for its named children.
     if root and not supplied_name(assembly) and not assembly.shapes and not assembly.metadata.get("lad_id"):
-        return root["children"]
-    return [root] if root else []
+        return validate_parts(root["children"], len(solids))
+    return validate_parts([root] if root else [], len(solids))
 
 
 def compound_assembly_from_aliases(shape, namespace, cq):
@@ -8774,39 +8804,46 @@ def write_preview_result(preview, output):
 
 
 def validate_parts(parts, solid_count):
-    """Check semantic ownership independently of disposable tessellation data."""
-    if not isinstance(parts, list) or len(parts) > 8192:
-        raise ModelError("The saved parts hierarchy is invalid or too large.")
+    """Check semantic ownership independently of disposable tessellation data.
+
+    The app refuses the same parts (ProjectStore.validatePartHierarchy), but
+    only after the whole build, and cannot tell the program's author why.
+    """
+    if not isinstance(parts, list):
+        raise ModelError("The parts hierarchy is invalid.")
     pending = [(part, 0) for part in parts]
     identifiers, owners, count = set(), set(), 0
     while pending:
         part, depth = pending.pop()
         count += 1
         if (not isinstance(part, dict) or not {"id", "name", "solidIndices"} <= set(part)
-                or set(part) - {"id", "name", "solidIndices", "children", "color"} or count > 8192 or depth > 32):
-            raise ModelError("The saved parts hierarchy contains invalid items.")
-        identity, name = part["id"], part["name"]
-        if (not isinstance(identity, str) or not identity or len(identity.encode("utf-8")) > 1024
-                or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in identity)
-                or identity in identifiers or not isinstance(name, str) or not name.strip() or len(name) > 160
-                or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)):
-            raise ModelError("The saved parts hierarchy contains invalid or duplicate identities.")
+                or set(part) - {"id", "name", "solidIndices", "children", "color"}):
+            raise ModelError("The parts hierarchy contains invalid items.")
+        try:
+            name = assembly_name(part["name"], "part name")
+            identity = assembly_id(part["id"], "lad_id", f" of {quoted(name)}")
+        except AssemblyMotionError as error:
+            raise ModelError(str(error)) from error
+        if depth > MAX_PART_DEPTH:
+            raise nested_too_deeply(name)
+        if identity in identifiers:
+            raise ModelError(f"The parts hierarchy contains the ID {quoted(identity)} twice.")
         identifiers.add(identity)
         if part.get("color") is not None:
             validate_part_color(part["color"])
         indices, children = part["solidIndices"], part.get("children")
         if (not isinstance(indices, list) or (children is not None and not isinstance(children, list))
                 or (children is None and not indices)):
-            raise ModelError("The saved parts hierarchy contains invalid ownership.")
+            raise ModelError("The parts hierarchy contains invalid ownership.")
         for index in indices:
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < solid_count or index in owners:
-                raise ModelError("Each saved solid must belong to exactly one part.")
+                raise ModelError("Each solid must belong to exactly one part.")
             owners.add(index)
         pending.extend((child, depth + 1) for child in children or [])
-        if count + len(pending) > 8192:
-            raise ModelError("The saved parts hierarchy is too large.")
+        if count + len(pending) > MAX_PARTS:
+            raise ModelError(f"The design has more than {MAX_PARTS:,} parts and subassemblies.")
     if owners != set(range(solid_count)):
-        raise ModelError("The saved parts hierarchy must include every solid.")
+        raise ModelError("The parts hierarchy must include every solid.")
     return parts
 
 

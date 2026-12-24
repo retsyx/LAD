@@ -1478,7 +1478,7 @@ final class CADAgentTools {
             return nil
         }
         guard let value = value as? String, !value.isEmpty, value.utf8.count <= 8_192,
-              value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+              !NameText.holdsRefusedCharacters(value) else {
             throw LADError.message("The LAD tool argument ‘\(key)’ must be nonempty text.")
         }
         return value
@@ -2687,8 +2687,7 @@ final class CADAgentTools {
         }
         var result = [String: Double]()
         for (id, raw) in positions {
-            guard !id.isEmpty, id.utf8.count <= 1024,
-                  !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+            guard PartNaming.isID(id),
                   let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
                   value.doubleValue.isFinite, abs(value.doubleValue) <= 1e9 else {
                 throw LADError.message("Assembly jointPositions must map joint IDs to finite numeric positions.")
@@ -2724,7 +2723,7 @@ struct CADAgentWorkspace: Sendable {
     }
 
     func url(_ path: String) throws -> URL {
-        guard !path.isEmpty, path.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        guard !path.isEmpty, !NameText.holdsRefusedCharacters(path) else {
             throw LADError.message("Use a valid file path inside the task workspace.")
         }
         var url = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)).standardizedFileURL

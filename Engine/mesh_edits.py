@@ -15,6 +15,7 @@ import inspect
 import math
 import sys
 
+from assembly_motion import MAX_NAME_CHARACTERS, TEXT_FORMATS
 from mesh_compare import REQUIREMENT_KEYS
 
 
@@ -88,10 +89,10 @@ def _only(value, prefix, owner, keys, also=()):
             _fail('INVALID_EDIT', f'{prefix}{key}: {owner} has no "{key}"; it takes ' + ', '.join(keys))
 
 
-def _identity(value, name):
-    if (not isinstance(value, str) or not 1 <= len(value) <= 200 or
-            any(not character.isprintable() for character in value)):
-        _need(name, 'a name of 1 to 200 printable characters', value)
+def _identity(value, name, maximum=200):
+    if (not isinstance(value, str) or not 1 <= len(value) <= maximum or
+            any(not character.isprintable() and character not in TEXT_FORMATS for character in value)):
+        _need(name, f'a name of 1 to {maximum} printable characters', value)
     return value
 
 
@@ -987,7 +988,8 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 ids = operation.get('body_ids', ['body-main'])
                 if not isinstance(ids, list) or not ids or len(ids) > 256:
                     _need('body_ids', 'a list of 1 to 256 body IDs', ids)
-                ids = [_identity(value, f'body_ids[{position}]') for position, value in enumerate(ids)]
+                # A body's ID is also the name of its part.
+                ids = [_identity(value, f'body_ids[{position}]', MAX_NAME_CHARACTERS) for position, value in enumerate(ids)]
                 if len(set(ids)) != len(ids):
                     _fail('AMBIGUOUS_ENTITY', 'body_ids must not name a body twice')
                 program = _custom_program(operation.get('program'), ids, operation.get('body_bindings'), state)
@@ -1017,7 +1019,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 normalized.append({'kind': kind, 'operation': action, 'values': copy.deepcopy(values)})
                 continue
             target = operation.get('target_body', operation.get('body_id', 'body-main' if action == 'create' else None))
-            target = _identity(target, 'target_body')
+            target = _identity(target, 'target_body', MAX_NAME_CHARACTERS)
             if action == 'create':
                 if target in state['body_ids']:
                     _fail('AMBIGUOUS_ENTITY', f'target_body {target!r} exists already; give another')

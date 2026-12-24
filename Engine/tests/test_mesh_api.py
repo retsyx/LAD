@@ -394,6 +394,8 @@ class RefusalTests(unittest.TestCase):
             (changed(replace, ('body_bindings', 'pin')), 'body_bindings must be an object that gives the Python variable of each body in body_ids: plate, pin'),
             (changed(replace, ('body_bindings', 'pin'), 'a.b'), 'body_bindings.pin must be the name of a Python variable'),
             (changed(replace, ('body_ids',), ['pin', 'pin']), 'body_ids must not name a body twice'),
+            (changed(replace, ('body_ids',), ['b' * 161]), 'body_ids[0] must be a name of 1 to 160 printable characters'),
+            (changed(box, ('target_body',), 'b' * 161), 'target_body must be a name of 1 to 160 printable characters'),
             ({'operation': 'group', 'edits': [{'kind': 'body', 'operation': 'program_replace'}]}, 'operation 0: program_replace: program_replace takes the file at programPath only outside a group'),
             (changed(cut, ('tool', 'extent', 'mode'), 'depth'), 'operation 0: cut: tool.extent.depth is missing', plate),
             (changed(cut, ('target_body',)), 'operation 0: cut: target_body is missing', plate),

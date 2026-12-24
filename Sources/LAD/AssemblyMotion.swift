@@ -674,15 +674,13 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
     }
 
     private func graph(parts: [PartNode]) throws -> Graph {
-        func visible(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
-        func validID(_ id: String) -> Bool { visible(id) && id.utf8.count <= 1024 }
         guard connectors.count <= 1024, joints.count <= 256, grounded.count <= 4096,
               Set(connectors.map(\.id)).count == connectors.count,
               Set(joints.map(\.id)).count == joints.count,
               Set(grounded).count == grounded.count,
-              connectors.allSatisfy({ validID($0.id) && validID($0.part) }),
-              joints.allSatisfy({ validID($0.id) && visible($0.name) && $0.name.unicodeScalars.count <= 160 }),
-              grounded.allSatisfy(validID) else {
+              connectors.allSatisfy({ PartNaming.isID($0.id) && PartNaming.isID($0.part) }),
+              joints.allSatisfy({ PartNaming.isID($0.id) && PartNaming.isName($0.name) }),
+              grounded.allSatisfy(PartNaming.isID) else {
             throw LADError.message("The design has invalid or duplicate assembly connectors or joints.")
         }
         let flattened = parts.flatMap(\.flattened)
@@ -775,7 +773,7 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
     private func couplingLaws() throws -> (laws: [CouplingLaw], drivers: [Int: Int], roots: [Int]) {
         let byID = Dictionary(uniqueKeysWithValues: joints.enumerated().map { ($0.element.id, $0.offset) })
         guard couplings.count <= 256, Set(couplings.map(\.id)).count == couplings.count,
-              couplings.allSatisfy({ !$0.id.isEmpty && $0.id.utf8.count <= 1024 }) else {
+              couplings.allSatisfy({ PartNaming.isID($0.id) }) else {
             throw LADError.message("The design has invalid or duplicate assembly couplings.")
         }
         var drivers = [Int: Int](), unordered = [CouplingLaw](), totalSamples = 0

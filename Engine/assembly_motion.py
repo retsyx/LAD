@@ -7,6 +7,7 @@ import bisect
 from decimal import Decimal
 import math
 import numbers
+import unicodedata
 
 
 MAX_CONNECTORS = 1024
@@ -14,7 +15,16 @@ MAX_JOINTS = 256
 MAX_COUPLINGS = 256
 MAX_COUPLING_SAMPLES = 4096
 MAX_TOTAL_COUPLING_SAMPLES = 65536
+# Of the parts of a design, moving or not, as the app counts them.
 MAX_PARTS = 8192
+MAX_PART_DEPTH = 32
+MAX_NAME_CHARACTERS = 160
+MAX_ID_BYTES = 1024
+# Names and IDs hold no control or format characters, which could hide in a
+# name, reorder it or break its line. Ordinary text needs these few: the
+# joiners of Persian and Indic words and of emoji, direction marks, and the
+# tags of some flags.
+TEXT_FORMATS = frozenset("\u200c\u200d\u200e\u200f\u061c") | frozenset(map(chr, range(0xE0020, 0xE0080)))
 MAX_GROUNDED = 4096
 AXIS_TOLERANCE = 1e-6
 # How far past a limit rounding can place a joint that is at it, in degrees or
@@ -30,18 +40,51 @@ def _fail(message):
     raise AssemblyMotionError(message)
 
 
-def _identifier(value, label):
-    if (not isinstance(value, str) or not value.strip()
-            or len(value.encode("utf-8")) > 1024
-            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)):
-        _fail(f"The assembly {label} must be a nonempty identifier.")
-    return value
-
-
 def _kind(value):
     """What a value is, for a message about it."""
     shape = getattr(value, "shape", None)
     return f"an array of shape {shape}" if isinstance(shape, tuple) and shape else type(value).__name__
+
+
+def quoted(text):
+    """The beginning of a text, for a message about it."""
+    return repr(text if len(text) <= 48 else text[:47] + "…")
+
+
+def _text(value, label, owner):
+    """The rule for the characters of names and IDs, which the app shares
+    (PartNaming.swift). Both sides are tested against tests/part-name-cases.json.
+
+    Swift takes canonically equivalent strings for equal, so the text gets the
+    one form (NFC) in which Python does too.
+    """
+    if not isinstance(value, str):
+        _fail(f"The assembly {label}{owner} must be text, not {_kind(value)}.")
+    text = unicodedata.normalize("NFC", value)
+    refused = next((char for char in text if char not in TEXT_FORMATS
+                    and unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp")), None)
+    if refused is not None:
+        name = unicodedata.name(refused, "")
+        _fail(f"The assembly {label} {quoted(text)}{owner} must be one line of visible text, without the character "
+              f"U+{ord(refused):04X}{name and f' ({name})'}.")
+    if all(char.isspace() or char in TEXT_FORMATS for char in text):
+        _fail(f"The assembly {label} {quoted(text)}{owner} must have visible characters.")
+    return text
+
+
+def assembly_name(value, label):
+    text = _text(value, label, "")
+    if len(text) > MAX_NAME_CHARACTERS:
+        _fail(f"The assembly {label} {quoted(text)} has {len(text):,} characters; the limit is {MAX_NAME_CHARACTERS}.")
+    return text
+
+
+def assembly_id(value, label, owner=""):
+    text = _text(value, label, owner)
+    size = len(text.encode("utf-8"))
+    if size > MAX_ID_BYTES:
+        _fail(f"The assembly {label} {quoted(text)}{owner} takes {size:,} bytes; the limit is {MAX_ID_BYTES:,}.")
+    return text
 
 
 def assembly_number(value, label):
@@ -129,14 +172,13 @@ def validate_motion(definition, parts):
         if count > MAX_PARTS:
             _fail("The moving assembly contains too many parts.")
         if part.get("children") is None and len(part.get("solidIndices", [])) == 1:
-            physical.add(part["id"])
+            physical.add(unicodedata.normalize("NFC", part["id"]))
         pending.extend(part.get("children") or [])
     grounded = definition["grounded"]
     if not isinstance(grounded, (list, tuple)) or len(grounded) > MAX_GROUNDED:
         _fail("The moving assembly grounded-part list is invalid or too large.")
-    anchors = set()
+    grounded, anchors = [assembly_id(part, "grounded part") for part in grounded], set()
     for part in grounded:
-        _identifier(part, "grounded part")
         if part not in physical or part in anchors:
             _fail("Grounded assembly parts must be distinct physical part IDs.")
         anchors.add(part)
@@ -150,8 +192,8 @@ def validate_motion(definition, parts):
                 or not {"id", "part", "origin"} <= set(connector)
                 or set(connector) - {"id", "part", "origin", "xAxis", "zAxis"}):
             _fail("Each assembly connector requires an ID, a physical part and a coordinate frame.")
-        identity = _identifier(connector["id"], "connector ID")
-        part = _identifier(connector["part"], "connector part")
+        identity = assembly_id(connector["id"], "connector ID")
+        part = assembly_id(connector["part"], "connector part")
         if identity in frames or part not in physical:
             _fail("Assembly connector IDs must be unique and reference physical parts.")
         origin = assembly_numbers(connector["origin"], 3, "connector origin")
@@ -179,19 +221,16 @@ def validate_motion(definition, parts):
         if (not isinstance(joint, dict) or not {"id", "type", "parent", "child"} <= set(joint)
                 or set(joint) - {"id", "name", "type", "parent", "child", "position", "limits"}):
             _fail("Each assembly joint requires an ID, type and two connectors.")
-        identity = _identifier(joint["id"], "joint ID")
+        identity = assembly_id(joint["id"], "joint ID")
         if identity in joint_ids:
             _fail("Assembly joint IDs must be unique.")
         joint_ids.add(identity)
-        name = joint.get("name", identity)
-        if (not isinstance(name, str) or not name.strip() or len(name) > 160
-                or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)):
-            _fail("Assembly joint names must contain between 1 and 160 visible characters.")
+        name = assembly_name(joint.get("name", identity), "joint name")
         kind = joint["type"]
         if kind not in ("fixed", "revolute", "slider"):
             _fail("Assembly joints support fixed, revolute and slider motion.")
-        parent = _identifier(joint["parent"], "parent connector")
-        child = _identifier(joint["child"], "child connector")
+        parent = assembly_id(joint["parent"], "parent connector")
+        child = assembly_id(joint["child"], "child connector")
         if parent not in frames or child not in frames:
             _fail("Assembly joints must reference existing connectors.")
         a, b = frames[parent]["part"], frames[child]["part"]
@@ -234,7 +273,7 @@ def validate_motion(definition, parts):
         if not component.intersection(anchors):
             _fail("Every moving assembly component requires a grounded physical part.")
         visited.update(component)
-    return {"grounded": list(grounded), "connectors": normalized_connectors, "joints": normalized_joints,
+    return {"grounded": grounded, "connectors": normalized_connectors, "joints": normalized_joints,
             "couplings": normalized_couplings}
 
 
@@ -281,12 +320,12 @@ def _validate_couplings(couplings, authored_joints, joints):
             _fail("Assembly couplings support linear and table relations.")
         if set(coupling) - {"id", "type", "driver", "follower"} - fields:
             _fail("The assembly coupling contains unsupported fields.")
-        identity = _identifier(coupling["id"], "coupling ID")
+        identity = assembly_id(coupling["id"], "coupling ID")
         if identity in identities:
             _fail("Assembly coupling IDs must be unique.")
         identities.add(identity)
-        driver = _identifier(coupling["driver"], "coupling driver")
-        follower = _identifier(coupling["follower"], "coupling follower")
+        driver = assembly_id(coupling["driver"], "coupling driver")
+        follower = assembly_id(coupling["follower"], "coupling follower")
         if driver not in by_id or follower not in by_id or driver == follower:
             _fail("Assembly couplings must relate two different existing joints.")
         if by_id[driver]["type"] == "fixed" or by_id[follower]["type"] == "fixed":
@@ -347,7 +386,7 @@ def _validate_couplings(couplings, authored_joints, joints):
             seen.add(current)
             current = driver_of[current]
 
-    authored = {joint["id"]: joint for joint in authored_joints}
+    authored = {joint["id"]: source for joint, source in zip(joints, authored_joints)}
     by_follower = {coupling["follower"]: coupling for coupling in normalized_couplings}
     resolved = {}
 

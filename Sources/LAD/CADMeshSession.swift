@@ -612,7 +612,7 @@ final class CADMeshSession {
     }
     private func text(_ key: String, _ values: [String: Any]) throws -> String {
         guard let value = values[key] as? String, !value.isEmpty, value.utf8.count <= 8192,
-              value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { throw LADError.message("Supply a valid reconstruction argument for \(key).") }
+              !NameText.holdsRefusedCharacters(value) else { throw LADError.message("Supply a valid reconstruction argument for \(key).") }
         return value
     }
     private func strings(_ key: String, _ values: [String: Any]) throws -> [String] {

@@ -172,10 +172,10 @@ selectable generic body nodes. Non-Assembly results use Part 1, Part 2, etc.
 
 For persistent identities, assign a unique string `metadata={"lad_id":"..."}`
 to each Assembly node and retain it across refinements and folder changes.
-These are emitted verbatim as the part IDs, including existing user-created
-folder IDs. Without explicit metadata, a globally unique
-supplied node name becomes `name:<name>`; duplicate names use a qualified
-`path:` ID excluding the outer root, and the outer container uses `root`.
+These become the part IDs, including existing user-created folder IDs. Without
+explicit metadata, a globally unique supplied node name becomes `name:<name>`;
+duplicate names use a qualified `path:` ID excluding the outer root, and the
+outer container uses `root`.
 CadQuery-generated UUID names are treated as unnamed. Generic bodies inside a
 named compound use a `body:` ID based on that folder's ID and local body ordinal;
 unnamed non-Assembly bodies use `solid/<index>`. Explicit IDs therefore preserve
@@ -183,6 +183,17 @@ custom placements through renames, reordering and reparenting; generic body
 identity is limited by the source solid ordering. A generated ID that collides
 with an explicit ID receives a `generated:` prefix. Repeated explicit IDs are
 rejected instead of silently assigning the user's layout to the wrong part.
+
+A part or joint name has at most 160 characters, and an ID at most 1,024 bytes
+of UTF-8. Both hold one line of visible text: no control or format characters
+but joiners, direction marks and the tags of flag emoji. A part can be inside at
+most 32 subassemblies, and a design has at most 8,192 parts and subassemblies.
+The worker checks this where it reads the assembly, and its errors name the
+part; the app holds what it saves to the same rule (`PartNaming.swift`). Both
+are tested against `tests/part-name-cases.json`. Names and IDs are put in
+Unicode's composed form (NFC), since Swift takes canonically equivalent strings
+for equal. A generated ID that would be too long ends in its SHA-256 digest
+instead.
 
 Moving assemblies attach a `lad_motion` dictionary to the final root
 `cq.Assembly.metadata`. Its `grounded` array contains physical leaf part IDs;
