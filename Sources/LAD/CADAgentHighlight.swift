@@ -104,6 +104,10 @@ enum CADAgentCallout {
         /// The dimension's ends in pixels with a bottom-left origin.
         var start: CGPoint
         var end: CGPoint
+        /// False where the line leaves the image on its way past the camera,
+        /// rather than ending there.
+        var marksStart = true
+        var marksEnd = true
     }
 
     /// Screen points from the anchor to the bubble's center.
@@ -154,8 +158,8 @@ enum CADAgentCallout {
         for dimension in dimensions {
             let text = label(dimension.text)
             stroke(dimension.start, dimension.end)
-            dot(dimension.start)
-            dot(dimension.end)
+            if dimension.marksStart { dot(dimension.start) }
+            if dimension.marksEnd { dot(dimension.end) }
             let middle = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: (dimension.start.y + dimension.end.y) / 2)
             let length = hypot(dimension.end.x - dimension.start.x, dimension.end.y - dimension.start.y)
             if length >= text.width + 16 * scale {
@@ -185,6 +189,31 @@ enum CADAgentCallout {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         draw(placements, dimensions: dimensions, in: context, scale: scale)
         return context.makeImage()
+    }
+}
+
+extension CADAgentCallout.DimensionPlacement {
+    /// The dimension between two points of the world. A line to an end behind
+    /// the camera is still seen: it is cut to the part the image shows.
+    init?(text: String, from: SIMD3<Double>, to: SIMD3<Double>, projection: AssemblyGrabProjection) {
+        guard projection.worldToClip.count == 16 else { return nil }
+        if let start = projection.screen(from), let end = projection.screen(to) {
+            self.init(text: text, start: CGPoint(x: start.x, y: start.y), end: CGPoint(x: end.x, y: end.y))
+            return
+        }
+        let first = projection.clip(from), last = projection.clip(to)
+        var visible = (from: 0.0, to: 1.0)
+        // What the image shows lies within ±W of both axes, and so ahead of the eye.
+        for (a, b) in [(first.w + first.x, last.w + last.x), (first.w - first.x, last.w - last.x),
+                       (first.w + first.y, last.w + last.y), (first.w - first.y, last.w - last.y)] {
+            if a < 0, b < 0 { return nil }
+            if a < 0 { visible.from = max(visible.from, a / (a - b)) }
+            if b < 0 { visible.to = min(visible.to, a / (a - b)) }
+        }
+        guard visible.from < visible.to, let start = projection.screen(from + (to - from) * visible.from),
+              let end = projection.screen(from + (to - from) * visible.to) else { return nil }
+        self.init(text: text, start: CGPoint(x: start.x, y: start.y), end: CGPoint(x: end.x, y: end.y),
+                  marksStart: visible.from == 0, marksEnd: visible.to == 1)
     }
 }
 

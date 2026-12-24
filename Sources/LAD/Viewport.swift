@@ -1712,15 +1712,15 @@ final class CADSceneView: NSView {
     func agentDimensionPlacements(width: Double, height: Double) -> [CADAgentCallout.DimensionPlacement] {
         guard !agentHighlight.dimensions.isEmpty, hasModel,
               let projection = assemblyGrabProjection(viewportSize: CGSize(width: width, height: height)) else { return [] }
-        func screen(_ point: SIMD3<Double>, solid: Int) -> CGPoint? {
+        func world(_ point: SIMD3<Double>, solid: Int) -> SIMD3<Double>? {
             guard !hiddenSolids.contains(solid) else { return nil }
             let placed = (solidMatrices[solid] ?? matrix_identity_double4x4) * SIMD4(point, 1)
-            return projection.screen(SIMD3(placed.x, placed.y, placed.z)).map { CGPoint(x: $0.x, y: $0.y) }
+            return SIMD3(placed.x, placed.y, placed.z)
         }
         return agentHighlight.dimensions.compactMap { dimension in
-            guard let start = screen(dimension.from, solid: dimension.fromSolid),
-                  let end = screen(dimension.to, solid: dimension.toSolid) else { return nil }
-            return CADAgentCallout.DimensionPlacement(text: dimension.text, start: start, end: end)
+            guard let from = world(dimension.from, solid: dimension.fromSolid),
+                  let to = world(dimension.to, solid: dimension.toSolid) else { return nil }
+            return CADAgentCallout.DimensionPlacement(text: dimension.text, from: from, to: to, projection: projection)
         }
     }
 
@@ -2924,35 +2924,46 @@ final class CADSceneView: NSView {
             let transformed = solidMatrices[solid].map { $0 * original } ?? original
             return SIMD3(transformed.x, transformed.y, transformed.z)
         }
-        func projected(_ world: SIMD3<Double>, id: CADFeatureID) -> ViewportFeaturePicking.Vertex? {
+        func projected(_ world: SIMD3<Double>, id: CADFeatureID) -> ViewportFeaturePicking.Vertex {
             let (screen, depth) = projection.project(world)
-            guard depth > 0, screen.x.isFinite, screen.y.isFinite else { return nil }
             return .init(id: id, world: world, screen: screen, depth: depth)
+        }
+        // Closer to the eye than anything drawn, yet far enough from it that
+        // an edge cut there has its end at a place on screen.
+        let nearest = max(rig.radius, rig.distance) * 1e-6
+        /// The part of a segment in front of the eye. An edge that runs past
+        /// the camera is drawn as far as that, however far behind it ends.
+        func segment(_ start: ViewportFeaturePicking.Vertex, _ end: ViewportFeaturePicking.Vertex) -> ViewportFeaturePicking.Edge? {
+            guard min(start.depth, end.depth) < nearest else { return .init(id: start.id, start: start, end: end) }
+            guard max(start.depth, end.depth) > nearest else { return nil }
+            let fraction = (nearest - start.depth) / (end.depth - start.depth)
+            var cut = projected(start.world + (end.world - start.world) * fraction, id: start.id)
+            // Far from the origin the point can round to the eye's own depth.
+            guard cut.depth > 0 else { return nil }
+            cut.depth = nearest
+            return .init(id: start.id, start: start.depth < nearest ? cut : start, end: end.depth < nearest ? cut : end)
         }
         let vertices = topology.vertices.compactMap { vertex -> ViewportFeaturePicking.Vertex? in
             guard vertex.seam != true, !hiddenSolids.contains(vertex.id.solidIndex),
                   let world = worldPoint(vertex.position, solid: vertex.id.solidIndex),
                   plane?.contains(world) != false else { return nil }
-            return projected(world, id: vertex.id)
+            let vertex = projected(world, id: vertex.id)
+            return vertex.depth > 0 && vertex.screen.x.isFinite && vertex.screen.y.isFinite ? vertex : nil
         }
         var edges = [ViewportFeaturePicking.Edge]()
         edges.reserveCapacity(topology.edges.count * 4)
         for edge in topology.edges where !hiddenSolids.contains(edge.id.solidIndex) {
             var previous: ViewportFeaturePicking.Vertex?
             for point in edge.polyline {
-                let current = worldPoint(point, solid: edge.id.solidIndex).flatMap { projected($0, id: edge.id) }
-                if let start = previous, let end = current {
-                    if let plane {
-                        if let segment = plane.clippedSegment(from: start.world, to: end.world),
-                           let clippedStart = segment.from == start.world ? start : projected(segment.from, id: edge.id),
-                           let clippedEnd = segment.to == end.world ? end : projected(segment.to, id: edge.id) {
-                            edges.append(.init(id: edge.id, start: clippedStart, end: clippedEnd))
-                        }
-                    } else {
-                        edges.append(.init(id: edge.id, start: start, end: end))
-                    }
+                let current = worldPoint(point, solid: edge.id.solidIndex).map { projected($0, id: edge.id) }
+                defer { previous = current }
+                guard var start = previous, var end = current else { continue }
+                if let plane {
+                    guard let kept = plane.clippedSegment(from: start.world, to: end.world) else { continue }
+                    if kept.from != start.world { start = projected(kept.from, id: edge.id) }
+                    if kept.to != end.world { end = projected(kept.to, id: edge.id) }
                 }
-                previous = current
+                if let ahead = segment(start, end) { edges.append(ahead) }
             }
         }
         return ProjectedFeatures(vertices: vertices, edges: edges)

@@ -204,6 +204,47 @@ final class ViewportAgentHighlightTests: XCTestCase {
         XCTAssertGreaterThan(changed, 20, "The value must be drawn in the render.")
     }
 
+    /// From close up a dimension's far end can be behind the camera. The rest
+    /// of its line is still in view, with its value on the part that shows.
+    @MainActor
+    func testADimensionThatRunsPastTheCameraKeepsItsVisiblePart() async throws {
+        let preview = twoPlates()
+        let dimension = CADAgentHighlight.Dimension(text: "Gap 4 mm", fromSolid: 0, from: SIMD3(-2, 0, 0),
+                                                    toSolid: 1, to: SIMD3(2, 0, 0))
+        // Level with the line, beside it, and looking along it past its first end.
+        let eye = SIMD3(0.0, 1, 0), target = SIMD3(-4.0, 0, 0)
+        for reversed in [false, true] {
+            let shown = reversed ? CADAgentHighlight.Dimension(text: dimension.text, fromSolid: 1, from: dimension.to,
+                                                               toSolid: 0, to: dimension.from) : dimension
+            let view = try await makeView(preview: preview)
+            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        agentHighlight: CADAgentHighlight(dimensions: [shown]))
+            try view.configureAgentView(named: "top", camera: CADAgentCamera(position: [eye.x, eye.y, eye.z],
+                                                                             target: [target.x, target.y, target.z]))
+            let placement = try XCTUnwrap(view.agentDimensionPlacements(width: 400, height: 300).first)
+            // The sight line is (-4, -1, 0)/√17. The near end is at depth
+            // 9/√17, 2/√17 to the left of it; the line leaves the image
+            // where that ratio reaches the half width.
+            let halfWidth = tan(19 * Double.pi / 180) * 4 / 3
+            let end = CGPoint(x: 200 - 200 * (2.0 / 9) / halfWidth, y: 150)
+            let (near, far) = reversed ? (placement.end, placement.start) : (placement.start, placement.end)
+            XCTAssertEqual(near.x, end.x, accuracy: 0.01)
+            XCTAssertEqual(near.y, end.y, accuracy: 0.01)
+            XCTAssertEqual(far.x, 0, accuracy: 0.01)
+            XCTAssertEqual(far.y, 150, accuracy: 0.01)
+            XCTAssertEqual(placement.marksStart, !reversed)
+            XCTAssertEqual(placement.marksEnd, reversed, "The line does not end where it leaves the image.")
+        }
+        let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        let drawn = NSBitmapImageRep(cgImage: try XCTUnwrap(CADAgentCallout.drawing([], dimensions: [
+            .init(text: "8 mm", start: CGPoint(x: 100, y: 50), end: CGPoint(x: 300, y: 50), marksEnd: false)
+        ], scale: 1, over: try XCTUnwrap(image?.cgImage))))
+        // Just above the line, within a dot's radius.
+        XCTAssertGreaterThan(try XCTUnwrap(drawn.colorAt(x: 100, y: 100 - 1 - 51)).alphaComponent, 0.5)
+        XCTAssertLessThan(try XCTUnwrap(drawn.colorAt(x: 300, y: 100 - 1 - 51)).alphaComponent, 0.5)
+    }
+
     @MainActor
     func testAgentLayerLiesBeneathTheSelectedLayer() throws {
         let scene = SCNScene()
