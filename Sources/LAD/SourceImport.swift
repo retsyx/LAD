@@ -33,6 +33,8 @@ struct SourceReference: Sendable {
 }
 
 extension ProjectQueuedRequest {
+    var sourceReferences: [SourceReference] { SourceImport.references(in: content, captured: capturedSources) }
+
     /// The path of the attachment holding the file a reference names. The one
     /// recorded when the file was read counts even where the reference names
     /// another file now, or none.
@@ -194,37 +196,90 @@ enum SourceImport {
         ] as CFDictionary)
     }
 
-    /// Extract only explicitly named local source paths, each spelling once.
-    /// The path ends at its source extension, which also permits unquoted paths
-    /// containing spaces. No directory enumeration, nested import resolution or
-    /// shell is involved.
-    static func references(in prompt: String) -> [SourceReference] {
+    /// The local source files a prompt names, each spelling once.
+    ///
+    /// A path starts with `/`, `~/` or `file://`, but not inside a word
+    /// ("and/or", "mm/s") or a relative path ("./part.py"), and ends on the
+    /// same line, at the first source extension that makes it an existing file.
+    /// The spaces in it need no quotes, so where there is no such file, the text
+    /// may just as well be prose, such as "M3 / M4 as in part.py" or a folder
+    /// and a later file name. It is then a path, to be reported as missing, only
+    /// if it is quoted, has no spaces, or has them only in a folder that exists.
+    ///
+    /// `captured` holds the spellings already read, on this Mac or another one.
+    /// No directory enumeration, nested import resolution or shell is involved.
+    static func references(in prompt: String, captured: [String: String]? = nil) -> [SourceReference] {
         let source = prompt as NSString
-        let range = NSRange(location: 0, length: source.length)
-        let remotePattern = #"\b(?!file://)[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>“”‘’]+"#
-        let remoteRanges = (try? NSRegularExpression(pattern: remotePattern, options: [.caseInsensitive]))?
-            .matches(in: prompt, range: range).map(\.range) ?? []
-        let pattern = #"(?<![\p{L}\p{N}_/])(?:file://|~/|/)[^\r\n\"'`<>“”‘’]*?\.(?:kicad_pcb|scad|json|txt|py|fs)(?=$|[\s\"'`.,;:!?)\]}>“”‘’])"#
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let whole = NSRange(location: 0, length: source.length)
+        let remote = remoteAddress.matches(in: prompt, range: whole).reduce(into: IndexSet()) { $0.insert(integersIn: Range($1.range)!) }
+        let ends = pathEnd.matches(in: prompt, range: whole).map { NSMaxRange($0.range) }
         var result: [SourceReference] = []
         var seen = Set<String>()
-        for match in expression.matches(in: prompt, range: range) {
-            guard !remoteRanges.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
-            let candidate = source.substring(with: match.range)
-            guard seen.insert(candidate).inserted else { continue }
-            let url: URL
-            if candidate.lowercased().hasPrefix("file://") {
-                // URLComponents handles percent-encoded spaces as well as
-                // human-written file:/// paths containing literal spaces.
-                guard let parsed = URL(string: candidate), parsed.isFileURL else { continue }
-                url = parsed.standardizedFileURL
-            } else {
-                let path = (candidate as NSString).expandingTildeInPath
-                url = URL(fileURLWithPath: path).standardizedFileURL
+        var position = 0, nextEnd = 0
+        for start in pathStart.matches(in: prompt, range: whole).map(\.range) where start.location >= position {
+            while nextEnd < ends.count, ends[nextEnd] <= NSMaxRange(start) { nextEnd += 1 }
+            // No path is longer, even one of percent-encoded characters.
+            let limit = min(source.length, start.location + 3 * Int(PATH_MAX))
+            guard nextEnd < ends.count, ends[nextEnd] <= limit else { continue }
+            let lineEnd = source.rangeOfCharacter(from: pathBreaks, range: NSRange(location: start.location, length: limit - start.location))
+            let last = lineEnd.location == NSNotFound ? limit : lineEnd.location
+            // A path seldom holds one more extension, let alone eight.
+            let candidates = ends[nextEnd...].prefix(8).prefix { $0 <= last }.compactMap { end -> (range: NSRange, reference: SourceReference)? in
+                let range = NSRange(location: start.location, length: end - start.location)
+                guard !remote.intersects(integersIn: Range(range)!) else { return nil }
+                return reference(source.substring(with: range)).map { (range, $0) }
             }
-            result.append(SourceReference(text: candidate, url: url))
+            guard let named = candidates.first(where: { captured?[$0.reference.text] != nil })
+                    ?? candidates.first(where: { isFile($0.reference.url) })
+                    ?? candidates.first(where: { isClearlyPath($0.reference, at: $0.range, in: source) }) else { continue }
+            position = NSMaxRange(named.range)
+            if seen.insert(named.reference.text).inserted { result.append(named.reference) }
         }
         return result
+    }
+
+    private static let remoteAddress = try! NSRegularExpression(
+        pattern: #"\b(?!file://)[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>“”‘’]+"#, options: .caseInsensitive)
+    private static let pathStart = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_/])(?:file://|~/|(?<!(?<![\p{L}\p{N}_.)\]}”’])\.{1,2})/)"#, options: .caseInsensitive)
+    /// A source extension that no more of the file's name follows. The text of
+    /// scripts written without spaces can come right after it.
+    private static let pathEnd = try! NSRegularExpression(
+        pattern: #"\.(?:kicad_pcb|scad|json|txt|py|fs)(?![A-Za-z0-9_/\\~@$%^=-])"#, options: .caseInsensitive)
+    private static let quotes = CharacterSet(charactersIn: "\"'`“”‘’")
+    private static let pathBreaks = quotes.union(CharacterSet(charactersIn: "\r\n<>"))
+
+    private static func reference(_ text: String) -> SourceReference? {
+        guard text.lowercased().hasPrefix("file://") else {
+            return SourceReference(text: text, url: URL(fileURLWithPath: (text as NSString).expandingTildeInPath).standardizedFileURL)
+        }
+        // This handles percent-encoded spaces as well as human-written file:///
+        // paths containing literal spaces.
+        guard let url = URL(string: text), url.isFileURL else { return nil }
+        return SourceReference(text: text, url: url.standardizedFileURL)
+    }
+
+    private static func isFile(_ url: URL) -> Bool {
+        var info = stat()
+        return stat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Whether text that names no existing file still can only be a path.
+    private static func isClearlyPath(_ reference: SourceReference, at range: NSRange, in prompt: NSString) -> Bool {
+        func character(_ index: Int) -> Unicode.Scalar? {
+            prompt.length > index && index >= 0 ? Unicode.Scalar(prompt.character(at: index)) : nil
+        }
+        let before = character(range.location - 1), after = character(NSMaxRange(range))
+        if let before, let after, quotes.contains(before), quotes.contains(after) { return true }
+        // What precedes the slash can belong to it, as in "+/-", "${HOME}/a.py"
+        // and "**/a.py", and more of the name can follow, as in "a.py.bak".
+        if let before, "+-*~.…)]}>$%&@#\\^".unicodeScalars.contains(before) { return false }
+        if after == ".", let next = character(NSMaxRange(range) + 1), CharacterSet.alphanumerics.contains(next) { return false }
+        guard reference.text.contains(where: \.isWhitespace) else { return true }
+        let folder = reference.url.deletingLastPathComponent()
+        var isDirectory: ObjCBool = false
+        return !reference.url.lastPathComponent.contains(where: \.isWhitespace)
+            && FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
     /// Call from a background task: file I/O and hashing may take time. Every

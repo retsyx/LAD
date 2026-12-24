@@ -1246,7 +1246,7 @@ final class AppState {
         normalizeCodexSelection()
         let latest = queuedRequests[index]
         let initialAttachmentPaths = Set(queuedEditorInitialAttachments.map(\.path))
-        let referencedPaths = Set(SourceImport.references(in: prompt).compactMap(latest.capturedPath))
+        let referencedPaths = Set(SourceImport.references(in: prompt, captured: latest.capturedSources).compactMap(latest.capturedPath))
         // Source capture can finish after editing begins. Retain those exact
         // snapshots for unchanged references instead of rereading their files.
         let lateAttachments = (latest.attachments ?? []).filter {
@@ -1462,14 +1462,14 @@ final class AppState {
     }
 
     private func unpreparedSources(for request: ProjectQueuedRequest) -> [SourceReference] {
-        SourceImport.references(in: request.content).filter { request.capturedPath(of: $0) == nil }
+        request.sourceReferences.filter { request.capturedPath(of: $0) == nil }
     }
 
     /// Records which attachment holds each file the request names, while this
     /// Mac can still tell, and returns the references whose files are unread.
     private static func recordCapturedSources(of request: inout ProjectQueuedRequest) -> [SourceReference] {
         var captured = [String: String](), missing = [SourceReference]()
-        for reference in SourceImport.references(in: request.content) {
+        for reference in request.sourceReferences {
             if let path = request.capturedPath(of: reference) { captured[reference.text] = path } else { missing.append(reference) }
         }
         request.capturedSources = captured.isEmpty ? nil : captured

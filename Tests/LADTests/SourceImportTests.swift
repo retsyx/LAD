@@ -12,13 +12,87 @@ final class SourceImportTests: XCTestCase {
     }
 
     func testExtractsFileURLsTildeAndDeduplicatesWithoutReading() {
-        let prompt = "Import file:///tmp/My%20Part.fs and /tmp/My Part.fs; also ~/Designs/case.fs. Keep /tmp/My Part.fs's holes."
+        let prompt = "Import file:///tmp/My%20Part.fs and \"/tmp/My Part.fs\"; also ~/Designs/case.fs. Keep \"/tmp/My Part.fs\"'s holes."
         let references = SourceImport.references(in: prompt)
         XCTAssertEqual(references.map(\.text), ["file:///tmp/My%20Part.fs", "/tmp/My Part.fs", "~/Designs/case.fs"])
         XCTAssertEqual(references.map(\.url.path), ["/tmp/My Part.fs", "/tmp/My Part.fs",
                                                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Designs/case.fs").path])
         XCTAssertTrue(SourceImport.references(in: "https://example.com/design.fs onshape/std/common.fs /tmp/design.fsx").isEmpty)
         XCTAssertTrue(SourceImport.references(in: "https://example.com/-/part.fs").isEmpty)
+    }
+
+    /// `D` stands for a folder with the files below.
+    func testFindsTheFilesARequestNamesAmongOtherSlashes() throws {
+        let directory = try temporaryDirectory()
+        for path in ["part.py", "loads.json", "My Parts/old bracket.py", "My Parts/v2.json files/rib.scad", "notes.py.txt", "lib.py/gear.py", "部品/板.json"] {
+            let file = directory.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("width = 23\n".utf8).write(to: file)
+        }
+        let requests: [(String, [String])] = [
+            // Slashes of measurements, choices, dates and units.
+            ("Hold +/- 0.2 mm and import D/loads.json", ["D/loads.json"]),
+            ("Hold +/-0.2 mm (45°/90°, 1/4\" / 6 mm) as in D/loads.json", ["D/loads.json"]),
+            ("Use M3 / M4 screws and 3/8 or 1 /2 in holes with D/part.py", ["D/part.py"]),
+            ("On 12/24/2026 or 24 / 12, cut and/or drill at 5 mm/s or N / mm^2 per D/loads.json", ["D/loads.json"]),
+            ("Use M3 / M4 screws, like part.py", []),
+            ("Hold +/- 0.2 mm on what loads.json lists", []),
+            // Relative paths and patterns.
+            ("Run ./file.py and ../lib/file.py, then read D/loads.json", ["D/loads.json"]),
+            ("Run ./file.py", []), ("Run (../file.py) or parts/file.py", []),
+            ("Keep ${HOME}/file.py and parts/**/file.py out", []),
+            // Web addresses.
+            ("See https://example.com/a/loads.json and D/loads.json", ["D/loads.json"]),
+            ("M3 / M4 per https://example.com/-/loads.json and D/part.py", ["D/part.py"]),
+            // Spaces in a path.
+            ("Merge D/My Parts/old bracket.py and D/part.py", ["D/My Parts/old bracket.py", "D/part.py"]),
+            ("Merge D/My Parts/v2.json files/rib.scad", ["D/My Parts/v2.json files/rib.scad"]),
+            ("Merge \"D/My Parts/old bracket.py\" and 'D/part.py'", ["D/My Parts/old bracket.py", "D/part.py"]),
+            ("Merge file://D/My%20Parts/old%20bracket.py", ["file://D/My%20Parts/old%20bracket.py"]),
+            // A folder is no part of a file name after it.
+            ("The parts in D/My Parts go with D/part.py", ["D/part.py"]),
+            ("Save the results in D/new and D/My Parts/, as loads.json does", []),
+            // What follows and precedes a path.
+            ("Import D/part.py.", ["D/part.py"]), ("D/part.py, D/loads.json; done", ["D/part.py", "D/loads.json"]),
+            ("Import D/part.py.Then widen it", ["D/part.py"]), ("D/part.py\nD/loads.json", ["D/part.py", "D/loads.json"]),
+            ("(D/part.py) [the loads](D/loads.json)", ["D/part.py", "D/loads.json"]),
+            ("<D/part.py> `D/loads.json`", ["D/part.py", "D/loads.json"]), ("**D/part.py**", ["D/part.py"]),
+            ("1.D/part.py 2)D/loads.json", ["D/part.py", "D/loads.json"]),
+            ("source=D/part.py|loads:D/loads.json", ["D/part.py", "D/loads.json"]),
+            ("Join D/part.py+D/loads.json", ["D/part.py", "D/loads.json"]), ("D/part.py(the old one)", ["D/part.py"]),
+            ("Import D/lib.py/gear.py and D/notes.py.txt", ["D/lib.py/gear.py", "D/notes.py.txt"]),
+            // Scripts written without spaces.
+            ("「D/部品/板.json」とD、D/part.pyを比べて", ["D/部品/板.json", "D/part.py"]),
+            ("请导入：D/part.py、D/loads.json。公差 +/- 0.2 mm", ["D/part.py", "D/loads.json"]),
+            ("Возьми D/part.py и/или D/loads.json", ["D/part.py", "D/loads.json"]),
+            // Missing files the user can only have meant as files.
+            ("Hold +/- 0.2 mm and import D/missing.json", ["D/missing.json"]),
+            ("Import \"D/My Parts/no such part.py\" and D/My Parts/missing.py", ["D/My Parts/no such part.py", "D/My Parts/missing.py"]),
+            ("Import (D/none/missing.py), D/missing.json.", ["D/none/missing.py", "D/missing.json"]),
+            ("Import ~/LAD-missing/part.py", ["~/LAD-missing/part.py"]),
+            ("Import file://D/My%20missing.py", ["file://D/My%20missing.py"])
+        ]
+        let folder = directory.path + "/"
+        for (request, expected) in requests {
+            let references = SourceImport.references(in: request.replacingOccurrences(of: "D/", with: folder))
+            XCTAssertEqual(references.map { $0.text.replacingOccurrences(of: folder, with: "D/") }, expected, request)
+        }
+    }
+
+    /// On another Mac, or once the file is gone, the text alone doesn't tell.
+    func testRecognizesASpellingAlreadyRead() {
+        let request = "Hold +/- 0.2 mm and widen /Users/another-account/My Parts/old bracket.py, please"
+        XCTAssertTrue(SourceImport.references(in: request).isEmpty)
+        let path = "/Users/another-account/My Parts/old bracket.py"
+        XCTAssertEqual(SourceImport.references(in: request, captured: [path: path]).map(\.text), [path])
+    }
+
+    func testFindingFilesInALongLineOfSlashesTakesNoTime() {
+        for text in ["a / b ", "/x.py ", "https://example.com/-/a.json ", "/"] {
+            let line = String(repeating: text, count: 200_000 / text.utf8.count), start = Date()
+            _ = SourceImport.references(in: line)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 5, text)
+        }
     }
 
     func testLoadsExactUTF8TextAndStableHashAndCodableSnapshot() throws {

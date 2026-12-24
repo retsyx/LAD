@@ -354,6 +354,39 @@ final class AppStateRequestQueueTests: XCTestCase {
         await restored.prepareToQuit()
     }
 
+    /// Without quotes, only its existing file tells a name with spaces from
+    /// the text around it, and that file can be gone later.
+    @MainActor
+    func testAFileNamedAmongMeasurementsIsReadOnceAndKeptWithTheRequest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let source = fixture.directory.appendingPathComponent("My old bracket.py")
+        try Data("width = 23\n".utf8).write(to: source)
+        let state = fixture.state()
+        state.isWorking = true
+        state.prompt = "Hold +/- 0.2 mm, use M3 / M4 screws and widen \(source.path) by 2 mm"
+        state.submit()
+        try await waitForSources(state)
+        XCTAssertNil(state.error)
+        XCTAssertFalse(state.queuePaused)
+        XCTAssertEqual(state.queuedRequests.first?.attachments?.map(\.content), ["width = 23\n"])
+        try FileManager.default.removeItem(at: source)
+
+        let id = try XCTUnwrap(state.queuedRequests.first?.id), captured = state.queuedRequests.first?.capturedSources
+        XCTAssertEqual(captured?.keys.map { $0 }, [source.path])
+        state.beginEditingQueuedRequest(id: id)
+        state.prompt += " more"
+        XCTAssertTrue(state.commitEditingQueuedRequest())
+        XCTAssertEqual(state.queuedRequests.first?.capturedSources, captured)
+        XCTAssertTrue(state.preparingQueuedRequestIDs.isEmpty)
+        state.isWorking = false
+        state.resumeQueue()
+        try await waitForWork(state)
+        XCTAssertEqual(state.error, CodexExecutable.setupMessage, "The request goes to the agent.")
+        XCTAssertEqual(state.messages.first { $0.role == "user" }?.attachments?.map(\.content), ["width = 23\n"])
+        await state.prepareToQuit()
+    }
+
     /// `~` names another folder on another account, where the file is missing
     /// or a different one.
     @MainActor
