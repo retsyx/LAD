@@ -19,6 +19,32 @@ def cylinder_wall(radius=3,height=10,count=32,origin=(0,0,0),top_radius=None):
     return vertices,triangles
 
 
+def grid(rows,closed=True):
+    """The triangles between successive rows of as many points, and the points."""
+    count=len(rows[0]);steps=range(count if closed else count-1);triangles=[]
+    for k in range(len(rows)-1):
+        for i in steps:
+            a,b=count*k+i,count*k+(i+1)%count
+            triangles.extend([[a,b,b+count],[a,b+count,a+count]])
+    return [p for row in rows for p in row],triangles
+
+
+def arc(radius,z,count,first=0,degrees=360):
+    """Points a step apart on a circle about z; an open arc includes both ends."""
+    return [[radius*math.cos(math.radians(first+degrees*i/count)),radius*math.sin(math.radians(first+degrees*i/count)),z] for i in range(count+(degrees<360))]
+
+
+def as_stl(mesh,seed=None,scale=1,offset=20):
+    """Separate triangles in single precision, as an STL has them, turned and moved unless seed is None."""
+    points=np.asarray(mesh[0],float)[np.asarray(mesh[1])]*scale
+    if seed is not None:
+        random=np.random.default_rng(seed);turn,_=np.linalg.qr(random.normal(size=(3,3)))
+        if np.linalg.det(turn)<0:turn[:,0]*=-1
+        points=random.permutation(points)@turn.T+random.uniform(-1,1,3)*offset*scale
+    points=points.reshape(-1,3).astype(np.float32).astype(float)
+    return points,np.arange(len(points)).reshape(-1,3)
+
+
 def ctx(vertices,triangles,**options):
     return {"id":"source-context","source_hash":"immutable-source", "vertices":vertices,"triangles":triangles,"units":"mm","max_deviation":.03,"source_kind":"cad_tessellation",**options}
 
@@ -47,6 +73,57 @@ class FitTests(unittest.TestCase):
         self.assertAlmostEqual(abs(geometry["slope"]),.2,places=5)
         member=result["payload"][0]["members"][0];interval=member["observed_extent"]["axial_interval"]
         self.assertTrue(np.allclose(sorted(geometry["radius"]+geometry["slope"]*np.asarray(interval)),[2,4],atol=1e-5))
+
+    def test_extents_are_those_of_the_selected_surface_for_every_kind_of_source(self):
+        # Rings of a decimated scan are far apart, those of a dense one exceed the sample budget.
+        walls={"two rings":(grid([arc(5,z,48) for z in (0,10)]),"cylinder",10,360),
+               "dense":(grid([arc(5,z,96) for z in np.linspace(0,10,16)]),"cylinder",10,360),
+               "arc across the start of the circle":(grid([arc(5,z,24,100,170) for z in (0,10)],False),"cylinder",10,170),
+               "broken wall":(grid([arc(5,z,40,-150,300) for z in (0,10)],False),"cylinder",10,300),
+               "cone":(grid([arc(5,0,48),arc(3,4,48)]),"cone",4,360)}
+        for source in ("unknown","scan"):
+            for name,(mesh,family,length,degrees) in walls.items():
+                for seed,scale in ((None,1),(1,1),(2,.05),(3,30)):
+                    with self.subTest(source=source,wall=name,scale=scale,seed=seed):
+                        points,triangles=as_stl(mesh,seed,scale)
+                        c=ctx(points,triangles,max_deviation=.05*scale,source_kind=source)
+                        result=fit(c,[evidence(c)],families=[family]);self.assertTrue(result["payload"],result)
+                        member=result["payload"][0]["members"][0];extent=member["observed_extent"]
+                        low,high=extent["axial_interval"];self.assertAlmostEqual((high-low)/scale,length,places=4)
+                        self.assertEqual(extent["bounds"],{"min":points.min(axis=0).tolist(),"max":points.max(axis=0).tolist()})
+                        start,end=extent["angular_interval"]
+                        for value in (end-start,extent["angular_span"],2*math.pi-extent["unsupported_angular_gap"]):
+                            self.assertAlmostEqual(math.degrees(value),degrees,places=3)
+                        # The interval counts from the reported direction and holds every point.
+                        axis=np.asarray(member["geometry"]["axis"]);x=np.asarray(extent["angular_zero_direction"]);q=points-member["geometry"]["origin"]
+                        beyond=(np.arctan2(q@np.cross(axis,x),q@x)-start+1e-4)%(2*math.pi)
+                        self.assertLess(beyond.max(),end-start+2e-4)
+
+    def test_extents_of_a_clipped_selection_end_at_the_cut(self):
+        points,triangles=grid([arc(5,z,96) for z in (0,10)])
+        for source in ("unknown","scan"):
+            c=ctx(points,triangles,source_kind=source)
+            e=evidence(c,{"kind":"select","box":{"min":[-9,-9,2],"max":[9,9,5.5],"mode":"clip"}})
+            result=fit(c,[e],families=["cylinder"]);self.assertTrue(result["payload"],result)
+            extent=result["payload"][0]["members"][0]["observed_extent"];low,high=extent["axial_interval"]
+            self.assertAlmostEqual(high-low,3.5,places=6);self.assertAlmostEqual(extent["angular_span"],2*math.pi,places=6)
+
+    def test_an_edit_with_the_observed_extent_builds_the_selection(self):
+        from mesh_edits import compile_edit
+        import worker
+        # The pointed cone's tip lands on either side of the fitted apex.
+        parts=[(grid([arc(5,z,96) for z in (0,2,10)]),"cylinder",250*math.pi,(None,1))]
+        parts+=[(grid([arc(5,0,96),arc(2.5,4,96),arc(0,8,96)]),"cone",200*math.pi/3,(None,1,2,3))]
+        for mesh,family,volume,seeds in parts:
+            for source in ("unknown","scan"):
+                for seed in seeds:
+                    with self.subTest(family=family,source=source,seed=seed):
+                        c=ctx(*as_stl(mesh,seed),source_kind=source);result=fit(c,[evidence(c)],families=[family])
+                        self.assertTrue(result["payload"],result);candidate=result["payload"][0]
+                        edit={"kind":"body","operation":"create","body_id":"body-main","tool":{"fit_candidate":candidate["id"],"extent":{"mode":"observed"}}}
+                        plan=compile_edit(c,{"id":"r0","script":None,"state":{"body_ids":[]}},edit,lambda *_:candidate)
+                        shape=worker.build_shape({"title":"Observed","summary":"Observed extent","units":"mm","script":plan["script"]})
+                        self.assertLess(abs(shape.Volume()/volume-1),.002)
 
     def test_sphere_alternative_and_small_cap_identifiability(self):
         import cadquery as cq

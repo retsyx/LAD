@@ -201,7 +201,8 @@ def _lad_recon_cylinder(origin, axis, radius, extent, target=None):
 
 def _lad_recon_cone(origin, axis, radius, slope, extent, target=None):
     low, high = _lad_recon_interval(origin, axis, extent, target)
-    r0, r1 = radius+slope*low, radius+slope*high
+    # At the apex the sum is a rounding error, which the kernel refuses.
+    r0, r1 = (0. if abs(r) <= 1e-7 else r for r in (radius+slope*low, radius+slope*high))
     if min(r0, r1) < 0 or max(r0, r1) <= 0:
         raise ValueError('[INVALID_EDIT] Cone extent crosses an unsupported nappe/apex')
     direction = _lad_recon_axis(axis)

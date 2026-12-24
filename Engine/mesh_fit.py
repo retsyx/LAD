@@ -46,7 +46,7 @@ def _circle(points,weights=None):
 
 def _samples(context,evidence,maximum):
     analysis=_analysis(context);selection=_selection(evidence,context,None)
-    points=[];weights=[];provenance=[];diagnostics=[];normals=[];verification=[];verification_ids=[]
+    points=[];weights=[];provenance=[];diagnostics=[];normals=[];verification=[];verification_ids=[];segments=[]
     for tid,parts in selection.items():
         for polygon in parts:
             bary=np.asarray(polygon,float);vertices=bary@analysis["faces"][tid]
@@ -67,6 +67,7 @@ def _samples(context,evidence,maximum):
             for curve in section.get("curves",[]):
                 vertices=np.asarray(curve.get("points",[]),float)
                 if len(vertices)<2:continue
+                for a,b in zip(vertices,vertices[1:]):segments.extend((a,b,(a+b)/2))
                 for i,p in enumerate(vertices):
                     length=float(np.linalg.norm(vertices[min(i+1,len(vertices)-1)]-vertices[max(0,i-1)]))/2
                     points.append(p);weights.append(max(length,1e-20));normals.append(np.zeros(3))
@@ -74,6 +75,8 @@ def _samples(context,evidence,maximum):
     if not points:raise EvidenceError("INSUFFICIENT_EVIDENCE","Evidence contains no source points or usable source sections")
     points=np.asarray(points,float);weights=np.asarray(weights,float);normals=np.asarray(normals,float)
     full_points=np.asarray(verification,float) if verification else points.copy()
+    # Every selected piece of a triangle, or every segment of a section with its middle.
+    faces=np.asarray(verification or segments,float).reshape(-1,3,3)
     # Area-aware deterministic sampling; all source IDs remain in the evidence
     # and the independent diagnostic pass, including downweighted observations.
     if len(points)>maximum:
@@ -82,7 +85,7 @@ def _samples(context,evidence,maximum):
         points=points[indices];weights=weights[indices];normals=normals[indices];provenance=[provenance[i] for i in indices]
     weights/=max(float(weights.sum()),1e-300)
     return {"points":points,"weights":weights,"normals":normals,"provenance":provenance,"diagnostic":diagnostics,"triangle_ids":sorted(selection),
-            "verification_points":full_points,"verification_triangle_ids":verification_ids}
+            "verification_points":full_points,"verification_triangle_ids":verification_ids,"faces":faces}
 
 
 def _residual(geometry,points):
@@ -169,14 +172,40 @@ def _optimize_primitive(geometry,data,length_scale):
     return unpack(answer.x),{"iterations":int(answer.nfev),"converged":bool(answer.success),"condition_ratio":ratio,"message":str(answer.message)}
 
 
+def _azimuths(geometry,points,resolution):
+    """Azimuths about a surface's axis, undefined for points on the axis."""
+    x,y,_=_frame(geometry["axis"]);q=points-np.asarray(geometry["origin"]);u,v=q@x,q@y
+    return np.where(np.hypot(u,v)>resolution,np.arctan2(v,u),np.nan)
+
+
+def _angular_interval(azimuths):
+    """The least interval containing the arc of every face, given its corners' azimuths.
+
+    The corners alone would leave a gap of one face in a full circle.
+    """
+    turn=2*math.pi;azimuths=azimuths[np.isfinite(azimuths).any(axis=1)]
+    if not len(azimuths):return 0.,0.
+    middle=np.arctan2(np.nansum(np.sin(azimuths),axis=1),np.nansum(np.cos(azimuths),axis=1))
+    offsets=(azimuths-middle[:,None]+math.pi)%turn-math.pi;low,high=np.nanmin(offsets,axis=1),np.nanmax(offsets,axis=1)
+    first=(middle+low+math.pi)%turn-math.pi;order=np.argsort(first,kind="stable")
+    first,last=first[order],(first+high-low)[order]
+    reached=np.maximum.accumulate(np.r_[last.max()-turn,last[:-1]]);cut=int(np.argmax(first-reached));gap=float(first[cut]-reached[cut])
+    return (0.,turn) if gap<1e-7 else (float(first[cut]),float(first[cut])+turn-gap)
+
+
 def _extent(geometry,data):
-    points=data["points"];kind=geometry["kind"]
+    # A fit's own samples can be a part of the source, or lie inside its triangles.
+    points=data["verification_points"];kind=geometry["kind"]
     result={"bounds":{"min":points.min(axis=0).tolist(),"max":points.max(axis=0).tolist()},"triangle_ids":data["triangle_ids"],"classification":"observed_support_only"}
     if kind in ("cylinder","cone"):
-        axis=_unit(geometry["axis"]);x,y,_=_frame(axis);q=points-geometry["origin"];z=q@axis;theta=np.arctan2(q@y,q@x)
-        values=np.sort(np.unique(theta));gaps=np.diff(np.r_[values,values[0]+2*math.pi]);cut=int(np.argmax(gaps));start=values[(cut+1)%len(values)];span=2*math.pi-float(gaps[cut])
-        result.update(axial_interval=[float(z.min()),float(z.max())],angular_interval=[float(start),float(start+span)],angular_span=span,
-                      terminal_faces_observed=False,unsupported_angular_gap=float(gaps[cut]),seam_convention="largest unsupported gap; no convex filling of footprint")
+        axis=_unit(geometry["axis"]);z=(points-geometry["origin"])@axis;low,high=float(z.min()),float(z.max())
+        if geometry.get("slope"):
+            # An observed tip is the apex. Rounding puts it on either side, and past it there is no cone.
+            apex=-geometry["radius"]/geometry["slope"]
+            low,high=(apex if geometry["radius"]+geometry["slope"]*z<=data["resolution"] else z for z in (low,high))
+        start,end=_angular_interval(_azimuths(geometry,data["faces"],data["resolution"]))
+        result.update(axial_interval=[low,high],angular_interval=[start,end],angular_zero_direction=_frame(axis)[0].tolist(),angular_span=end-start,
+                      terminal_faces_observed=False,unsupported_angular_gap=2*math.pi-(end-start),seam_convention="largest unsupported gap; no convex filling of footprint")
     elif kind=="line":
         t=(points-geometry["origin"])@_unit(geometry["direction"]);result["parameter_interval"]=[float(t.min()),float(t.max())]
     elif kind=="sphere":
@@ -584,6 +613,8 @@ def fit(context,evidence_records,families="auto",constraints=()):
             identity=record.get("id",record.get("evidence_id"))
             if not isinstance(identity,str):raise EvidenceError("INVALID_EVIDENCE","Evidence must have an immutable ID")
             dependencies.append(record.get("dependencies",{}));data=_samples(context,record,maximum);all_data.append(data)
+            # Distances below this say nothing: they are far within the tolerance, or the rounding of a 32-bit STL.
+            data["resolution"]=max(tolerance/100,float(np.abs(data["verification_points"]).max())*2**-21)
             center=np.average(data["points"],axis=0,weights=data["weights"]);scale=max(float(np.linalg.norm(np.ptp(data["points"],axis=0))),analysis["scale"]*1e-6)
             fits=[]
             family_order=[name for name in ("plane","line","circle","cylinder","cone","sphere","profile","extrusion","revolution") if name in requested]

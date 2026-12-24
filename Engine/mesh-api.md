@@ -129,6 +129,8 @@ Each returned `FitCandidate.id` is **one alternative**, not a solid operation.
 A joint candidate contains `members[]`; select its explicit `member_id` when
 more than one member is present. Geometry, finite observed support, inferred
 extension, independent residuals, constraints and conditioning are separate.
+Observed extents end where the selection ends; `angular_interval` turns from
+`angular_zero_direction` about the axis.
 Fitting a cylinder does not establish whether it is a boss, bore or hollow wall.
 That material decision belongs to the edit. Mesh-only fits survive unrelated
 CAD edits; CAD-dependent evidence and datums retain their exact dependencies.
