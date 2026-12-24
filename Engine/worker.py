@@ -10044,7 +10044,6 @@ def clearance_brep(spec, asset_directory, cq, threads):
             raise ModelError("Each clearance pair requires two nonempty, disjoint groups of solids.")
         groups.append(selected)
 
-    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 
     def combined(posed, indices):
@@ -10075,7 +10074,7 @@ def clearance_brep(spec, asset_directory, cq, threads):
                     features = [finder.find(support, [owner]) for support, owner in zip(supports, owners)]
             item = {"distance": distance, "closestPoints": points, "closestFeatures": features}
             if distance <= CONTACT_DISTANCE:
-                common = BRepAlgoAPI_Common(a.wrapped, b.wrapped)
+                common = common_shape(a, b)
                 volume = None
                 if common.IsDone():
                     overlap = _shape_measurements(cq.Shape.cast(common.Shape()), volume=True)[0]
@@ -10087,6 +10086,25 @@ def clearance_brep(spec, asset_directory, cq, threads):
             results.append(item)
         samples.append(results)
     return {"samples": samples}
+
+
+def common_shape(first, second):
+    """The Boolean common shape of two shapes.
+
+    It leaves both as they are. By default the Boolean widens the tolerances
+    of its operands, by whole millimetres in time, and a clearance check poses
+    the same parts again and again.
+    """
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.TopTools import TopTools_ListOfShape
+    common, arguments, tools = BRepAlgoAPI_Common(), TopTools_ListOfShape(), TopTools_ListOfShape()
+    arguments.Append(first.wrapped)
+    tools.Append(second.wrapped)
+    common.SetArguments(arguments)
+    common.SetTools(tools)
+    common.SetNonDestructive(True)
+    common.Build()
+    return common
 
 
 MAX_INTERFERENCE_FACES = 64
