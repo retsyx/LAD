@@ -104,8 +104,8 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
             let state = design.state
             let host = NSHostingView(rootView: WorkspaceView(state: state))
             // Tall enough for both rows above a failed build's error, without scrolling.
-            let window = FixedSizeWindow(contentRect: NSRect(x: 60, y: 120, width: 1080, height: 940), styleMask: [.titled],
-                                         backing: .buffered, defer: false)
+            let window = KeyWindow(contentRect: NSRect(x: 60, y: 120, width: 1080, height: 940), styleMask: [.titled],
+                                   backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: .darkAqua)
             window.contentView = host
@@ -139,24 +139,28 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
     @MainActor
     private func assertLiveRows(_ expected: [Int], in host: NSView, _ message: String,
                                 file: StaticString = #filePath, line: UInt = #line) async throws {
-        var drawn: [Int]?
+        var drawn: [Int]?, lines: [String] = []
         for _ in 0..<40 where drawn != expected {
             host.layoutSubtreeIfNeeded()
             host.window?.displayIfNeeded()
             try await Task.sleep(for: .milliseconds(30))
-            drawn = try liveRows(in: host, scale: 1)
-            if drawn == expected { drawn = try liveRows(in: host, scale: 2) }
+            (drawn, lines) = try liveRows(in: host, scale: 1)
+            if drawn == expected { (drawn, lines) = try liveRows(in: host, scale: 2) }
         }
-        XCTAssertEqual(drawn, expected, message, file: file, line: line)
+        XCTAssertEqual(drawn, expected, "\(message) Found \(lines).", file: file, line: line)
         struct WrongRows: Error {}
         // Going on would only keep the screen from other tests.
         if drawn != expected { throw WrongRows() }
     }
 
+    /// The live rows, nil unless both rows are drawn, and where agent-colored lines are.
     @MainActor
-    private func liveRows(in host: NSView, scale: CGFloat) throws -> [Int]? {
-        func find(_ view: NSView) -> CADSceneView? { (view as? CADSceneView) ?? view.subviews.lazy.compactMap(find).first }
-        let viewport = try XCTUnwrap(find(host))
+    private func liveRows(in host: NSView, scale: CGFloat) throws -> (live: [Int]?, lines: [String]) {
+        func scrolls(_ view: NSView) -> [NSScrollView] { [view as? NSScrollView].compactMap { $0 } + view.subviews.flatMap(scrolls) }
+        // In an active window the header's button and the reply box's buttons
+        // and text cursor are blue too, so only the conversation counts.
+        let conversation = try XCTUnwrap(scrolls(host).map { host.convert($0.contentView.bounds, from: $0.contentView) }
+            .filter { $0.minX > host.bounds.midX }.max { $0.height < $1.height }).intersection(host.bounds)
         let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
@@ -165,11 +169,10 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
         bitmap.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let data = try XCTUnwrap(bitmap.bitmapData)
-        // Agent-colored lines right of the viewport, those of a dimmed row
-        // included, joined into rows.
+        // Agent-colored lines, those of a dimmed row included, joined into rows.
         var rows: [(top: Int, bottom: Int, left: Int, right: Int)] = []
-        for y in 0..<bitmap.pixelsHigh {
-            let line = (Int(host.convert(viewport.bounds, from: viewport).maxX * scale) + 2..<bitmap.pixelsWide).filter { x in
+        for y in Int(conversation.minY * scale)..<Int(conversation.maxY * scale) {
+            let line = (Int(conversation.minX * scale)..<Int(conversation.maxX * scale)).filter { x in
                 let pixel = data + y * bitmap.bytesPerRow + x * bitmap.samplesPerPixel
                 return Int(pixel[2]) - Int(pixel[0]) > 25
             }
@@ -178,8 +181,8 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
                 rows[rows.count - 1] = (last.top, y, min(last.left, left), max(last.right, right))
             } else { rows.append((y, y, left, right)) }
         }
-        guard rows.count == 2 else { return nil }
-        return rows.indices.filter { CGFloat(rows[$0].right - rows[$0].left) > 150 * scale }
+        return (rows.count == 2 ? rows.indices.filter { CGFloat(rows[$0].right - rows[$0].left) > 150 * scale } : nil,
+                rows.map { "x \($0.left)-\($0.right) y \($0.top)-\($0.bottom)" })
     }
 
     /// A design showing one version, with a demonstration of one step and

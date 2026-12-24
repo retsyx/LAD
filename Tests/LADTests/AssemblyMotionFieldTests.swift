@@ -334,13 +334,6 @@ final class AssemblyMotionFieldTests: XCTestCase {
     }
 }
 
-/// The test application is never active, so its windows are not key by
-/// themselves. The window keeps its size on a smaller screen.
-private final class KeyWindow: NSWindow {
-    override var isKeyWindow: Bool { true }
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-}
-
 /// A design window with three joints, each saved between two decimals.
 @MainActor
 final class MotionWindow {

@@ -20,6 +20,11 @@ enum TestScreen {
 }
 
 /// Keeps its size on a smaller screen, where a window is otherwise shortened to fit.
-final class FixedSizeWindow: NSWindow {
+class FixedSizeWindow: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// Is key even while the test application is not active, which depends on the Mac.
+final class KeyWindow: FixedSizeWindow {
+    override var isKeyWindow: Bool { true }
 }
