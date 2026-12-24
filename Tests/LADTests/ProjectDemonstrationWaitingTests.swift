@@ -170,11 +170,14 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let data = try XCTUnwrap(bitmap.bitmapData)
         // Agent-colored lines, those of a dimmed row included, joined into rows.
+        // The agent's cyan has green as well as blue well above red. The
+        // muted gray of the conversation's labels has blue alone, about 25
+        // above red in an sRGB window.
         var rows: [(top: Int, bottom: Int, left: Int, right: Int)] = []
         for y in Int(conversation.minY * scale)..<Int(conversation.maxY * scale) {
             let line = (Int(conversation.minX * scale)..<Int(conversation.maxX * scale)).filter { x in
                 let pixel = data + y * bitmap.bytesPerRow + x * bitmap.samplesPerPixel
-                return Int(pixel[2]) - Int(pixel[0]) > 25
+                return Int(pixel[1]) - Int(pixel[0]) > 25 && Int(pixel[2]) - Int(pixel[0]) > 25
             }
             guard let left = line.first, let right = line.last else { continue }
             if let last = rows.last, CGFloat(y - last.bottom) < 8 * scale {
