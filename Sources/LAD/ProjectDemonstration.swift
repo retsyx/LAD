@@ -214,6 +214,18 @@ struct ProjectDemonstrationStep: Codable, Sendable, Equatable {
     var highlight: [ProjectDemonstrationHighlightGroup]? = nil
     /// Measured at the step's pose.
     var dimensions: [ProjectDemonstrationDimension]? = nil
+
+    /// Seconds from the start of its transition to the next step's.
+    var span: Double { transition + hold }
+}
+
+/// A place in a demonstration's timeline: a step, and the seconds since its
+/// transition started. A step has arrived once they reach its transition. The
+/// step is part of it because one that holds for 0 seconds arrives at the
+/// very time the next one starts.
+struct ProjectDemonstrationMoment: Sendable, Equatable {
+    var step: Int
+    var elapsed: Double
 }
 
 /// The version a demonstration is staged on, and what its scripted aspects
@@ -611,40 +623,63 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     var stepStartTimes: [Double] {
         var time = 0.0
         return steps.map { step in
-            defer { time += step.transition + step.hold }
+            defer { time += step.span }
             return time
         }
     }
 
     var duration: Double { steps.reduce(0) { $0 + $1.transition + $1.hold } }
 
-    /// The step shown at `time`; the last step holds after the end.
-    func step(at time: Double) -> Int {
-        let starts = stepStartTimes
-        return starts.lastIndex { $0 <= time } ?? 0
+    /// The moment `time` seconds from the beginning, held within the
+    /// timeline. Where a step ends, it is the next one's start.
+    func moment(at time: Double) -> ProjectDemonstrationMoment {
+        moment(ProjectDemonstrationMoment(step: 0, elapsed: 0), advancedBy: time.isFinite ? max(time, 0) : 0)
     }
 
-    /// The moment `transitionProgress` of the way into the step's transition;
-    /// 1 is the moment it arrives.
-    func time(ofStep index: Int, transitionProgress: Double = 1) -> Double {
-        guard steps.indices.contains(index) else { return index < 0 ? 0 : duration }
-        return stepStartTimes[index] + steps[index].transition * min(max(transitionProgress, 0), 1)
+    /// The moment `transitionProgress` of the way into the step's
+    /// transition; 1 is the moment it arrives.
+    func moment(ofStep index: Int, transitionProgress: Double = 1) -> ProjectDemonstrationMoment {
+        ProjectDemonstrationMoment(step: index, elapsed: steps[index].transition * min(max(transitionProgress, 0), 1))
+    }
+
+    /// `moment` after playing on for `seconds`; the last step holds at its end.
+    func moment(_ moment: ProjectDemonstrationMoment, advancedBy seconds: Double) -> ProjectDemonstrationMoment {
+        var moment = moment
+        moment.elapsed += seconds
+        while moment.step < steps.count - 1, moment.elapsed >= steps[moment.step].span {
+            moment.elapsed -= steps[moment.step].span
+            moment.step += 1
+        }
+        return isEnd(moment) ? end : moment
+    }
+
+    /// The last step's end, where the timeline stops.
+    var end: ProjectDemonstrationMoment {
+        ProjectDemonstrationMoment(step: max(steps.count - 1, 0), elapsed: steps.last?.span ?? 0)
+    }
+
+    func isEnd(_ moment: ProjectDemonstrationMoment) -> Bool {
+        moment.step == end.step && moment.elapsed >= end.elapsed
+    }
+
+    /// Seconds from the beginning to `moment`.
+    func time(at moment: ProjectDemonstrationMoment) -> Double {
+        steps.prefix(moment.step).reduce(0) { $0 + $1.span } + moment.elapsed
     }
 
     // MARK: Frames
 
-    /// What the viewport shows at `time` seconds. The first step eases in from
+    /// What the viewport shows at `moment`. The first step eases in from
     /// `entry`. `bounds`, the version's design bounds, place a cut sliding in
     /// or out from outside the design; without them it cuts in and out.
-    func frame(at time: Double, entry: ProjectDemonstrationEntry = .init(), bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
+    func frame(at moment: ProjectDemonstrationMoment, entry: ProjectDemonstrationEntry = .init(),
+               bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
         guard !steps.isEmpty else {
             return ProjectDemonstrationFrame(step: 0, stepProgress: 1, transitionProgress: 1, highlight: [])
         }
-        let index = step(at: time)
-        let step = steps[index], start = stepStartTimes[index]
-        let span = step.transition + step.hold
-        let stepProgress = span > 0 ? min(max((time - start) / span, 0), 1) : 1
-        let progress = step.transition > 0 ? min(max((time - start) / step.transition, 0), 1) : 1
+        let index = moment.step, step = steps[index]
+        let stepProgress = step.span > 0 ? min(max(moment.elapsed / step.span, 0), 1) : 1
+        let progress = step.transition > 0 ? min(max(moment.elapsed / step.transition, 0), 1) : 1
         let eased = progress * progress * (3 - 2 * progress)
         let previous = index > 0 ? steps[index - 1] : nil
         // A dimension holds only at the pose it was measured at: on the way to
@@ -856,8 +891,8 @@ struct ProjectDemonstrationDisplay: Equatable {
     /// Its place among the response's demonstrations.
     let index: Int
     let demonstration: ProjectDemonstration
-    /// Seconds into the timeline, within 0...duration.
-    var time: Double
+    /// Where its timeline is.
+    var moment: ProjectDemonstrationMoment
     var frame: ProjectDemonstrationFrame
     /// The frame in the displayed geometry's solids: hidden while visibility
     /// is scripted (nil otherwise), ghosted, and highlighted.
@@ -878,8 +913,10 @@ struct ProjectDemonstrationDisplay: Equatable {
     /// timeline holds.
     var cameraReturn: ProjectDemonstrationCameraReturn? = nil
 
+    /// Seconds into the timeline, within 0...duration.
+    var time: Double { demonstration.time(at: moment) }
     /// Whether the timeline has reached its end, holding the last frame.
-    var isAtEnd: Bool { time >= demonstration.duration }
+    var isAtEnd: Bool { demonstration.isEnd(moment) }
 
     /// The scripted camera the viewport shows, on its way back from the
     /// user's while it eases. Reduce Motion cuts to each step's camera

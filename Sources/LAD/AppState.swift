@@ -2550,20 +2550,18 @@ final class AppState {
             demonstration = demonstration.framed(width: Double(size.width), height: Double(size.height))
         }
         demonstrationEntry = entry
-        let start = Self.demonstrationTime(time, in: demonstration)
+        let start = demonstration.moment(at: time)
         demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, index: index,
-            demonstration: demonstration, time: start,
+            demonstration: demonstration, moment: start,
             frame: demonstration.frame(at: start, entry: demonstrationEntry, bounds: mesh?.bounds))
         refreshDemonstrationFrame(remapping: true)
         return true
     }
 
-    /// Moves the shown demonstration to `time` seconds, held within its timeline.
-    func setDemonstrationTime(_ time: Double) {
-        guard let display = demonstrationDisplay else { return }
-        let clamped = Self.demonstrationTime(time, in: display.demonstration)
-        guard clamped != display.time else { return }
-        demonstrationDisplay?.time = clamped
+    /// Moves the shown demonstration to `moment` of its timeline.
+    func setDemonstrationMoment(_ moment: ProjectDemonstrationMoment) {
+        guard let display = demonstrationDisplay, moment != display.moment else { return }
+        demonstrationDisplay?.moment = moment
         refreshDemonstrationFrame(remapping: false)
     }
 
@@ -2603,10 +2601,6 @@ final class AppState {
         if posed { refreshMeasurements() }
     }
 
-    private static func demonstrationTime(_ time: Double, in demonstration: ProjectDemonstration) -> Double {
-        time.isFinite ? min(max(time, 0), demonstration.duration) : 0
-    }
-
     /// A rebuilt display of the same version maps the demonstration's parts
     /// and features again; no displayed design ends it.
     private func refreshDemonstrationGeometry() {
@@ -2617,12 +2611,12 @@ final class AppState {
         refreshDemonstrationFrame(remapping: true)
     }
 
-    /// Evaluates the frame at the shown time and maps what changed onto the
+    /// Evaluates the frame at the shown moment and maps what changed onto the
     /// displayed geometry's solids.
     private func refreshDemonstrationFrame(remapping: Bool) {
         guard var display = demonstrationDisplay else { return }
         let previous = display.frame
-        let frame = display.demonstration.frame(at: display.time, entry: demonstrationEntry, bounds: mesh?.bounds)
+        let frame = display.demonstration.frame(at: display.moment, entry: demonstrationEntry, bounds: mesh?.bounds)
         display.frame = frame
         let nodes = partTree
         if remapping || frame.hiddenPartIDs != previous.hiddenPartIDs {
@@ -2772,7 +2766,7 @@ final class AppState {
         if display.demonstration.steps.count == 1 {
             // A single step eases in over its transition and stays.
             guard display.demonstration.steps[0].transition > 0 else {
-                setDemonstrationTime(display.demonstration.duration); return
+                setDemonstrationMoment(display.demonstration.end); return
             }
         }
         demonstrationDisplay?.isPlaying = true
@@ -2836,7 +2830,7 @@ final class AppState {
         if display.isAtEnd {
             // Play Again starts from what is shown now.
             demonstrationEntry = shownDemonstrationEntry(display)
-            display.time = 0
+            display.moment = display.demonstration.moment(at: 0)
             display.cameraReturn = nil
         } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), !reducesMotion,
                   let shown = viewportView?.cameraRig {
@@ -2874,7 +2868,7 @@ final class AppState {
                                                                     duration: demonstrationCameraReturnDuration)
         }
         display.leftScriptedCamera = false
-        display.time = display.demonstration.time(ofStep: index)
+        display.moment = display.demonstration.moment(ofStep: index)
         demonstrationDisplay = display
         refreshDemonstrationFrame(remapping: false)
         runDemonstrationClock()
@@ -2884,8 +2878,8 @@ final class AppState {
     /// returns to its start.
     func stepDemonstration(by offset: Int) {
         guard let display = demonstrationDisplay, display.demonstration.steps.count > 1 else { return }
-        let current = display.frame.step
-        let settled = display.time >= display.demonstration.time(ofStep: current) + 0.3
+        let current = display.moment.step
+        let settled = display.moment.elapsed >= display.demonstration.steps[current].transition + 0.3
         showDemonstrationStep(offset < 0 && settled ? current : current + offset)
     }
 
@@ -2982,10 +2976,10 @@ final class AppState {
         }
         guard display.isPlaying else { return }
         let demonstration = display.demonstration
-        var time = display.time + seconds
+        var moment = demonstration.moment(display.moment, advancedBy: seconds)
         // A single step stays once it arrives.
-        if demonstration.steps.count == 1, time >= demonstration.steps[0].transition { time = demonstration.duration }
-        setDemonstrationTime(time)
+        if demonstration.steps.count == 1, moment.elapsed >= demonstration.steps[0].transition { moment = demonstration.end }
+        setDemonstrationMoment(moment)
         if demonstrationDisplay?.isAtEnd == true { demonstrationDisplay?.isPlaying = false }
     }
 

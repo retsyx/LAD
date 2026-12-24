@@ -294,13 +294,16 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(demonstration.stepStartTimes[1], 4.6, accuracy: 1e-12)
         XCTAssertEqual(demonstration.stepStartTimes[2], 9.4, accuracy: 1e-12)
         XCTAssertEqual(demonstration.duration, 11.4, accuracy: 1e-12)
-        XCTAssertEqual(demonstration.step(at: -1), 0)
-        XCTAssertEqual(demonstration.step(at: 4.59), 0)
-        XCTAssertEqual(demonstration.step(at: 4.6), 1)
-        XCTAssertEqual(demonstration.step(at: 100), 2, "The last step holds after the end.")
+        XCTAssertEqual(demonstration.moment(at: -1), ProjectDemonstrationMoment(step: 0, elapsed: 0))
+        XCTAssertEqual(demonstration.moment(at: .nan), ProjectDemonstrationMoment(step: 0, elapsed: 0))
+        XCTAssertEqual(demonstration.moment(at: 4.59), ProjectDemonstrationMoment(step: 0, elapsed: 4.59))
+        XCTAssertEqual(demonstration.moment(at: 4.6).step, 1)
+        XCTAssertEqual(demonstration.moment(at: 7).elapsed, 2.4, accuracy: 1e-12)
+        XCTAssertEqual(demonstration.moment(at: 100), ProjectDemonstrationMoment(step: 2, elapsed: 2), "The last step holds after the end.")
+        XCTAssertEqual(demonstration.moment(at: 100), demonstration.end)
         XCTAssertEqual(demonstration.time(ofStep: 1), 6.2, accuracy: 1e-12)
         XCTAssertEqual(demonstration.time(ofStep: 1, transitionProgress: 0.5), 5.4, accuracy: 1e-12)
-        XCTAssertEqual(demonstration.time(ofStep: 7), demonstration.duration)
+        XCTAssertEqual(demonstration.time(at: demonstration.end), demonstration.duration, accuracy: 1e-12)
     }
 
     // MARK: Frames
@@ -601,5 +604,25 @@ extension ProjectDemonstrationCameraRequest {
     static func exactly(_ camera: ProjectDemonstrationCamera) -> Self {
         let position = camera.rig().position
         return Self(camera: CADAgentCamera(position: [position.x, position.y, position.z], target: camera.target))
+    }
+}
+
+extension ProjectDemonstration {
+    /// What the viewport shows `time` seconds from the beginning.
+    func frame(at time: Double, entry: ProjectDemonstrationEntry = .init(), bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
+        frame(at: moment(at: time), entry: entry, bounds: bounds)
+    }
+
+    /// Seconds from the beginning to the moment `transitionProgress` of the way into the step's transition.
+    func time(ofStep index: Int, transitionProgress: Double = 1) -> Double {
+        time(at: moment(ofStep: index, transitionProgress: transitionProgress))
+    }
+}
+
+extension AppState {
+    /// Moves the shown demonstration to `time` seconds from the beginning.
+    func setDemonstrationTime(_ time: Double) {
+        guard let demonstration = demonstrationDisplay?.demonstration else { return }
+        setDemonstrationMoment(demonstration.moment(at: time))
     }
 }

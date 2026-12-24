@@ -2556,19 +2556,11 @@ final class CADAgentTools {
                                     artifact: Artifact) async throws -> DemonstrationScene {
         let demonstration = staged.demonstration, step = demonstration.steps[index]
         var preview = artifact.preview!
-        let arrived = ProjectDemonstrationFrame(step: index, stepProgress: 1, transitionProgress: 1, caption: step.caption,
-            camera: step.camera, section: step.section, jointPositions: step.jointPositions, explodeOffsets: step.explodeOffsets,
-            hiddenPartIDs: step.hiddenPartIDs, ghostedPartIDs: step.ghostedPartIDs, highlight: step.highlight ?? [],
-            dimensions: step.dimensions ?? [])
-        var frame = arrived
-        if progress < 1 {
-            let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
-                                                  jointPositions: preview.assemblyPose?.positions ?? [:])
-            let moving = demonstration.frame(at: demonstration.time(ofStep: index, transitionProgress: progress), entry: entry,
-                                             bounds: preview.bounds)
-            // A step without duration is never on screen by itself.
-            if moving.step == index { frame = moving }
-        }
+        // The frame playback shows at the same moment.
+        let entry = ProjectDemonstrationEntry(camera: ProjectDemonstrationCamera.fittedIsometric(bounds: preview.bounds)?.rig(),
+                                              jointPositions: preview.assemblyPose?.positions ?? [:])
+        let frame = demonstration.frame(at: demonstration.moment(ofStep: index, transitionProgress: progress), entry: entry,
+                                        bounds: preview.bounds)
         if let pose = staged.poses[index] {
             preview.assemblyPose = pose
             if let positions = frame.jointPositions, positions != step.jointPositions, let motion = preview.assemblyMotion {

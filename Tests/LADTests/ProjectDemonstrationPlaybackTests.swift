@@ -385,9 +385,9 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let demonstration = fixture.multiple
-        let time = demonstration.time(ofStep: 1, transitionProgress: 0.5)
-        let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), index: 0, demonstration: demonstration, time: time,
-            frame: demonstration.frame(at: time, entry: ProjectDemonstrationEntry(camera: CameraRig())))
+        let moment = demonstration.moment(ofStep: 1, transitionProgress: 0.5)
+        let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), index: 0, demonstration: demonstration, moment: moment,
+            frame: demonstration.frame(at: moment, entry: ProjectDemonstrationEntry(camera: CameraRig())))
         XCTAssertEqual(display.viewportCamera(reducingMotion: true), demonstration.steps[1].camera)
         XCTAssertNotEqual(display.viewportCamera(reducingMotion: false), demonstration.steps[1].camera,
                           "Without Reduce Motion the camera flies between steps.")
