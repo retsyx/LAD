@@ -485,6 +485,37 @@ final class ProjectWindowReplacementTests: XCTestCase {
         }
     }
 
+    func testWhyADroppedDesignDidNotOpenStaysOnceTheWindowsOwnDesignIsOpen() async throws {
+        for restoring in [false, true] {
+            for fails in [false, true] {
+                let fixture = try Fixture(self), label = "restoring: \(restoring), fails: \(fails)"
+                let source = try fixture.design("Bracket"), dropped = try fixture.design("Lid"), state = fixture.state()
+                for url in fails ? [source, dropped] : [dropped] {
+                    try Data("damaged".utf8).write(to: url.appendingPathComponent("project.json"))
+                }
+                let arrives = fixture.hold(source), window = fixture.open(state, sourceURL: source)
+                if restoring {
+                    fixture.defaults.set(source.path, forKey: "lastAutosavedProjectPath")
+                    state.start()
+                } else { state.start(restoringRecent: false, opening: source) }
+                fixture.coordinator.replaceProject(at: dropped, in: window.id)
+                try await fixture.waitUntil("the window says why: \(label)") { state.error != nil }
+                let error = try XCTUnwrap(state.error)
+                XCTAssertTrue(error.hasPrefix("Unable to open “Lid”. "), "\(error) \(label)")
+                XCTAssertFalse(state.acceptsInput, label)
+
+                arrives.signal()
+                try await fixture.waitUntil("the window's design is done: \(label)") { state.acceptsInput && !state.isWorking }
+                if fails {
+                    XCTAssertTrue(state.error?.hasPrefix(error + "\n\n") == true, "\(state.error ?? "none") \(label)")
+                } else {
+                    XCTAssertEqual(state.error, error, label)
+                    XCTAssertEqual(state.messages.map(\.content), ["Make a Bracket"], label)
+                }
+            }
+        }
+    }
+
     // MARK: Fixture
 
     /// What the user can enter in a new design that never sent a request.
@@ -515,6 +546,8 @@ final class ProjectWindowReplacementTests: XCTestCase {
         private var states: [AppState] = []
         private let hook: SaveHook
         private let reading: ReadGate
+        private var held: [DispatchSemaphore] = []
+        var defaults: UserDefaults { preferences.defaults }
         private var designs: URL { root.appendingPathComponent("LAD", isDirectory: true) }
         static let projection = AssemblyGrabProjection(worldToClip: [
             0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 1], viewportSize: [400, 400])
@@ -547,6 +580,7 @@ final class ProjectWindowReplacementTests: XCTestCase {
             coordinator.finishLaunching()
             test.addTeardownBlock { @MainActor [self] in
                 duringSaves(.checked) {}
+                for release in held { release.signal() }
                 coordinator.onReopenProjectWindow = nil
                 for state in states { state.cancel(); state.newProject() }
                 codex.remove()
@@ -614,6 +648,21 @@ final class ProjectWindowReplacementTests: XCTestCase {
         /// Runs `action` on the main actor in the middle of every save from
         /// now on, which goes on when it returns.
         func duringSaves(_ step: ProjectAutosaveStore.SaveStep, _ action: @escaping @MainActor () -> Void) { hook.set(step, action) }
+
+        /// Keeps readers of a design waiting until the semaphore is signaled,
+        /// as iCloud does until the design has arrived.
+        func hold(_ url: URL) -> DispatchSemaphore {
+            let release = DispatchSemaphore(value: 0), ready = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                var error: NSError?
+                NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: [], error: &error) { _ in
+                    ready.signal(); release.wait()
+                }
+            }
+            ready.wait()
+            held.append(release)
+            return release
+        }
 
         func holdReading() { reading.hold() }
         func resumeReading() { reading.release() }

@@ -902,9 +902,16 @@ final class AppState {
     private func continueWithNewProject(activity: String, error: String? = nil) {
         opening = nil
         projectReady = true
-        if let error { self.error = error }
+        show(self.error, error)
         self.activity = activity; isWorking = false; operation = nil
         autosave()
+    }
+
+    /// Shows all of these errors. While the window opens its design, another
+    /// one dropped on it may have failed.
+    private func show(_ errors: String?...) {
+        let errors = errors.compactMap { $0 }
+        if !errors.isEmpty { error = errors.joined(separator: "\n\n") }
     }
 
     func stopOpening(activity: String = "Ready") {
@@ -938,13 +945,14 @@ final class AppState {
                     return
                 }
                 guard operationID == token else { return }
+                let shown = error
                 restore(saved, from: source)
                 autosavedProjectURL = source; projectURL = source
                 projectReady = true
                 if let source { rememberAutosavedProject(source) }
                 if !loadStoredRevision(), let model = current { buildExisting(model) }
                 else if current == nil { isWorking = false; activity = "Ready"; operation = nil }
-                if let warning { error = warning }
+                show(shown, warning)
                 if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosaveDerived() }
             } catch {
                 guard operationID == token else { return }
@@ -4176,8 +4184,9 @@ final class AppState {
                     source = url
                 }
                 guard operationID == token else { return }
+                let shown = error
                 loadProject(project, from: source)
-                if let warning { error = warning }
+                show(shown, warning)
             } catch {
                 guard operationID == token else { return }
                 continueWithNewProject(activity: "Ready", error: error is ProjectUnavailable ? error.localizedDescription
