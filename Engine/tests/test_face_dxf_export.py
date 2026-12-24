@@ -255,6 +255,61 @@ class FaceDXFExportTests(unittest.TestCase):
                 with self.subTest(kinds=kinds):
                     self.assertEqual(set(self.assert_flat_faces_are_followed(solid)), kinds)
 
+    def test_ellipses_are_read_as_drawn_from_both_sides_wherever_their_edges_start(self):
+        import cadquery as cq
+        import ezdxf
+        import numpy as np
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Elips, gp_Pnt
+        a, turn = 20, 0.4
+        ranges = [(0, math.tau), (1.2, 1.2 + math.tau), (math.pi, 3 * math.pi), (-1, 1), (5.5, 7.5),
+                  (math.pi, math.tau), (0, 2), (0.2, 4)]
+        for (first, last), b, normal in [(span, b, normal) for span in ranges for b in (9, 0.02) for normal in (1, -1)]:
+            axes = gp_Ax2(gp_Pnt(3, -5, 0), gp_Dir(0, 0, 1), gp_Dir(math.cos(turn), math.sin(turn), 0))
+            edges = [cq.Edge(BRepBuilderAPI_MakeEdge(gp_Elips(axes, a, b), first, last).Edge())]
+            full = edges[0].IsClosed()
+            if not full:
+                edges.append(cq.Edge.makeLine(edges[0].endPoint(), edges[0].startPoint()))
+            solid = cq.Solid.extrudeLinear(cq.Face.makeFromWires(cq.Wire.assembleEdges(edges)), cq.Vector(0, 0, 4))
+            index = face_index(solid, (0, 0, normal))
+            with self.subTest(range=(first, last), b=b, normal=normal), tempfile.TemporaryDirectory() as directory:
+                self.export(Path(directory), [solid], {'kind': 'face', 'solidIndex': 0, 'localIndex': index})
+                document = ezdxf.readfile(Path(directory) / 'face.dxf')
+                [ellipse] = document.modelspace().query('ELLIPSE')
+                if full:
+                    self.assertEqual([ellipse.dxf.start_param, ellipse.dxf.end_param], [0, math.tau])
+                self.assertLessEqual(ellipse.dxf.ratio, 1)
+                # As ezdxf reads the file, back in the ellipse's own frame. The
+                # drawing starts at the centroid of the face, seen from outside.
+                drawn = np.array([(point.x, point.y) for point in ellipse.flattening(1e-5, 64)])
+                _, middle = worker._shape_measurements(worker._shape_entities(solid, 'Face')[index])
+                x, y = drawn[:, 0] + middle[0] - 3, normal * drawn[:, 1] + middle[1] + 5
+                u, v = x * math.cos(turn) + y * math.sin(turn), y * math.cos(turn) - x * math.sin(turn)
+                self.assertLess(abs(np.hypot(u / a, v / b) - 1).max(), 1e-6)
+                around = np.unwrap(np.arctan2(v / b, u / a))
+                self.assertAlmostEqual(np.ptp(around), last - first, places=6)
+                halfway = math.pi if full else (first + last) / 2
+                self.assertAlmostEqual(math.cos(around[[0, -1]].mean() - halfway), 1, places=6)
+                # The view a program opens the drawing with.
+                [view] = document.viewports.get('*Active')
+                away = abs(drawn - tuple(view.dxf.center)[:2]).max(axis=0)
+                self.assertLessEqual(max(away[0] / 2, away[1]), view.dxf.height / 2 + 1e-6)
+                self.assertLess(view.dxf.height, 3 * a)
+
+    def test_an_oblique_cut_through_a_cylinder_is_a_whole_ellipse(self):
+        import cadquery as cq
+        import numpy as np
+        # The ellipse starts at the cylinder's seam, away from its own axes.
+        direction = cq.Vector(math.cos(0.7), math.sin(0.7), 2).normalized()
+        cut = cq.Workplane(cq.Plane((0, 0, 20), (-math.sin(0.7), math.cos(0.7), 0), direction)).rect(99, 99).extrude(60)
+        solid = cq.Solid.makeCylinder(8, 40).cut(cut.val())
+        [ellipse] = self.drawing([solid], 0, face_index(solid, direction.toTuple()))
+        points = np.array([(point.x, point.y) for point in ellipse.flattening(1e-5)])
+        self.assertAlmostEqual(abs(ellipse.dxf.major_axis), 8 / direction.z, places=9)
+        self.assertAlmostEqual(ellipse.dxf.ratio, direction.z, places=9)
+        area = (points[:-1, 0] * points[1:, 1] - points[1:, 0] * points[:-1, 1]).sum() / 2
+        self.assertAlmostEqual(area / (math.pi * 64 / direction.z), 1, places=5)
+
     def test_a_flat_cut_through_a_cone_draws_its_hyperbola(self):
         import cadquery as cq
         import numpy as np

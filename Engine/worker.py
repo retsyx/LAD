@@ -9908,7 +9908,7 @@ def _dxf_deviation(entity, edge, plane):
     equal fractions of their parameter ranges.
 
     An entity's parameter is a linear function of its edge's, in the same or
-    the opposite direction. A full circle records no start.
+    the opposite direction. A full circle or ellipse records no start.
     """
     import numpy as np
     from ezdxf.math import BSpline, Vec3
@@ -9938,6 +9938,8 @@ def _dxf_deviation(entity, edge, plane):
     if kind == "CIRCLE":
         center, radius = entity.dxf.center, entity.dxf.radius
         drawn = [center + Vec3(point.x - center.x, point.y - center.y).normalize(radius) for point in exact]
+    elif kind == "ELLIPSE" and edge.IsClosed():
+        drawn = entity.vertices(entity.construction_tool().params_from_vertices(exact))
 
     def deviation(points):
         return max(a.distance(b) for a, b in zip(points, drawn))
@@ -9980,6 +9982,10 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
         document.add_shape(cq.Workplane(plane).add([_dxf_edge(edge, cq) for edge in edges]))
     except Exception as error:
         raise ModelError("An edge of the selected face has a curve that cannot be drawn as DXF.") from error
+    for edge, entity in zip(edges, document.msp, strict=True):
+        if entity.dxftype() == "ELLIPSE" and edge.IsClosed():
+            # Only these parameters mean a full ellipse to every reader, wherever its edge starts.
+            entity.dxf.start_param, entity.dxf.end_param = 0, math.tau
     if any(not _dxf_deviation(entity, edge, plane) <= GEOMETRY_TOLERANCE_MM
            for edge, entity in zip(edges, document.msp, strict=True)):
         raise ModelError("The DXF drawing does not follow the edges of the selected face.")
