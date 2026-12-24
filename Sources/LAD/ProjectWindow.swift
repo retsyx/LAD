@@ -81,7 +81,8 @@ final class ProjectWindowCoordinator: ObservableObject {
     private var pendingURLs: [URL: PendingRequest] = [:]
     private var hasLaunched = false
     private var startsAfterLaunch: [@MainActor () -> Void] = []
-    private var initialExternalURLs: [UUID: URL] = [:]
+    /// Designs from Finder that arrived before LAD had launched.
+    private var waitingExternalURLs: [URL] = []
     private var receivedExternalProject = false
     private var unusedInitialWindows: Set<UUID> = []
     private var implicitInitialWindows: Set<UUID> = []
@@ -213,6 +214,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         let starts = startsAfterLaunch
         startsAfterLaunch = []
         for start in starts { start() }
+        openWaitingProjects()
     }
 
     /// Claim a document before starting its initial read. Restored windows can
@@ -307,47 +309,41 @@ final class ProjectWindowCoordinator: ObservableObject {
         return request.id
     }
 
-    /// SwiftUI may create an implicit window to deliver a Finder open event.
-    /// Let that pristine receiver become the requested design instead of
-    /// creating another window and leaving an empty launch window above it.
-    /// Explicit New Design windows, restored files and drafts remain separate.
-    func openExternalProject(at url: URL, in session: ProjectWindowSession, id: UUID,
-                             reusingInitialWindow: Bool,
-                             createWindow: @escaping (ProjectWindowRequest) -> Void) -> ProjectWindowRequest? {
-        guard !isQuitting else { return nil }
+    /// Opens designs from Finder, or dropped on the Dock icon, each once.
+    func openExternalProjects(at urls: [URL]) {
+        guard !isQuitting, !urls.isEmpty else { return }
         receivedExternalProject = true
         initialRestoreClaimed = true
-        guard reusingInitialWindow, session.canReceiveInitialProject,
-              !unusedInitialWindows.contains(id), initialExternalURLs[id] == nil else {
-            let target = openProject(at: url, createWindow: createWindow)
-            discardRegisteredInitialWindows()
-            if let target, target != id { focusAfterExternalEvent(target) }
-            return nil
-        }
-        implicitInitialWindows.remove(id)
-        let canonical = Self.canonicalURL(url)
-        let request = ProjectWindowRequest(id: id, fileURL: canonical)
-        if let entry = entries[id] {
-            // Restoring the last design would end by hiding why this one can't be opened.
-            entry.state.stopOpening()
-            replaceProject(at: canonical, in: id)
-        } else {
-            // onOpenURL can precede the root's task/registration. The scene's
-            // bound request carries this source into that single initial start.
-            reserve(canonical, for: id, token: id)
-            initialExternalURLs[id] = canonical
-            session.sourceURL = canonical
-        }
-        discardRegisteredInitialWindows()
-        return request
+        waitingExternalURLs += urls
+        openWaitingProjects()
     }
 
-    /// After an open event's handler returns, SwiftUI brings the window that
-    /// received the event to the front. Front the design's own window after that.
-    private func focusAfterExternalEvent(_ id: UUID) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !isQuitting, windows[id]?.window != nil else { return }
-            focus(id)
+    private func openWaitingProjects() {
+        guard hasLaunched, let createWindow = onReopenProjectWindow else { return }
+        let urls = waitingExternalURLs
+        waitingExternalURLs = []
+        for url in urls {
+            if let id = initialWindow(for: Self.canonicalURL(url)), let entry = entries[id] {
+                implicitInitialWindows.remove(id)
+                // Restoring the last design would end by hiding why this one can't be opened.
+                entry.state.stopOpening()
+                replaceProject(at: url, in: id)
+                focus(id)
+            } else {
+                openProject(at: url, createWindow: createWindow)
+            }
+            discardRegisteredInitialWindows()
+        }
+    }
+
+    /// The untouched window LAD started with, for a design that no window
+    /// shows yet. Explicit New Design windows, restored files and drafts
+    /// remain separate.
+    private func initialWindow(for url: URL) -> UUID? {
+        guard pendingURLs[url] == nil, entryID(matching: url) == nil else { return nil }
+        return focusOrder.reversed().first { id in
+            implicitInitialWindows.contains(id) && !unusedInitialWindows.contains(id) && replacements[id] == nil &&
+                entries[id]?.session.canReceiveInitialProject == true
         }
     }
 
@@ -364,22 +360,10 @@ final class ProjectWindowCoordinator: ObservableObject {
     /// The window a Dock click creates when no other is on screen stays.
     func discardUnusedInitialWindow(_ session: ProjectWindowSession, id: UUID, isImplicitWindow: Bool) -> Bool {
         guard isImplicitWindow, receivedExternalProject, session.canReceiveInitialProject,
-              initialExternalURLs[id] == nil, hasOtherWindow(besides: id) else { return false }
+              hasOtherWindow(besides: id) else { return false }
         unusedInitialWindows.insert(id)
         windows[id]?.window?.orderOut(nil)
         retireUnusedInitialWindows()
-        return true
-    }
-
-    /// Finish an event delivered before the SwiftUI root registered. Reuse
-    /// the coordinated replacement flow so a closing writer can finish before
-    /// this window reads the file, including an in-flight filename change.
-    @discardableResult
-    func startInitialExternalProject(in id: UUID) -> Bool {
-        guard let url = initialExternalURLs.removeValue(forKey: id) else { return false }
-        // The window goes on with a new design if the file can't be opened.
-        entries[id]?.state.start(restoringRecent: false)
-        replaceProject(at: url, in: id, sharingInitialRead: true)
         return true
     }
 
@@ -388,18 +372,18 @@ final class ProjectWindowCoordinator: ObservableObject {
     /// incoming package validates and the outgoing save succeeds.
     func replaceProject(at url: URL, in id: UUID) {
         guard let project = projectStoppedByOpening(url, in: id) else {
-            replaceProject(at: url, in: id, sharingInitialRead: false)
+            startReplacing(with: url, in: id)
             return
         }
         guard confirmingOpens.insert(id).inserted else { return }
         Task { [self] in
             let confirmed = await confirmOpen(url, project, windows[id]?.window)
             confirmingOpens.remove(id)
-            if confirmed { replaceProject(at: url, in: id, sharingInitialRead: false) }
+            if confirmed { startReplacing(with: url, in: id) }
         }
     }
 
-    private func replaceProject(at url: URL, in id: UUID, sharingInitialRead: Bool) {
+    private func startReplacing(with url: URL, in id: UUID) {
         guard !isQuitting, let entry = entries[id] else { return }
         let canonical = Self.canonicalURL(url)
         let previous = cancelReplacement(in: id)
@@ -476,21 +460,10 @@ final class ProjectWindowCoordinator: ObservableObject {
                     aliases.formUnion(other.inheritedAliases)
                 }
                 aliases.formUnion(adoptClosedState(incoming))
-                // Restored views may have joined this document before its
-                // initial read completed. Finish that shared read for all of
-                // them; an ordinary file drop still replaces only its receiver.
-                let receivers = sharingInitialRead
-                    ? entries.filter { $0.value.state === outgoing }.map(\.key) : [id]
-                for receiverID in receivers {
-                    guard let receiver = entries[receiverID]?.session else { continue }
-                    entries[receiverID] = Entry(session: receiver, sourceURL: source, inheritedAliases: aliases)
-                    receiver.sourceURL = source
-                    receiver.state = incoming
-                }
-                if !hasWindow(for: outgoing) {
-                    outgoing.setActiveProject(false)
-                    if sharingInitialRead { outgoing.cancel() }
-                }
+                entries[id] = Entry(session: session, sourceURL: source, inheritedAliases: aliases)
+                session.sourceURL = source
+                session.state = incoming
+                if !hasWindow(for: outgoing) { outgoing.setActiveProject(false) }
                 focus(id)
             } catch {
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
@@ -519,7 +492,6 @@ final class ProjectWindowCoordinator: ObservableObject {
     func windowClosed(_ id: UUID) {
         implicitInitialWindows.remove(id)
         unusedInitialWindows.remove(id)
-        initialExternalURLs.removeValue(forKey: id)
         reopeningStates.removeValue(forKey: id)
         cancelReplacement(in: id)
         windows.removeValue(forKey: id)

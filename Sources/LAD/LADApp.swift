@@ -17,6 +17,9 @@ struct LADApp: App {
         }
         .defaultSize(width: 1440, height: 900)
         .windowStyle(.hiddenTitleBar)
+        // SwiftUI would hand a window only the first of several files. The
+        // app delegate gets them all instead.
+        .handlesExternalEvents(matching: [])
         .commands { ProjectCommands(coordinator: delegate.projectWindows, recentProjects: delegate.recentProjects,
                                     helpWindow: delegate.helpWindow) }
         Settings { LADSettingsView().preferredColorScheme(.dark).tint(Palette.accent) }
@@ -83,14 +86,6 @@ private struct ProjectWindowRoot: View {
             .onChange(of: session.sourceURL) { _, _ in
                 persistWindowProject()
             }
-            .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-            .onOpenURL { url in
-                if let adopted = coordinator.openExternalProject(at: url, in: session, id: windowID,
-                    reusingInitialWindow: request == nil && storedFilePath.isEmpty,
-                    createWindow: { openWindow(id: "project", value: $0) }) {
-                    request = adopted
-                }
-            }
     }
 
     private func start() {
@@ -109,8 +104,7 @@ private struct ProjectWindowRoot: View {
             sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL(defaults: .standard) : nil),
             isImplicitWindow: request == nil && storedFilePath.isEmpty)
         configureOpenHandler()
-        let openedExternal = coordinator.startInitialExternalProject(in: windowID)
-        if shouldStart && !openedExternal {
+        if shouldStart {
             state.start(restoringRecent: restoreRecent, opening: source, restoringProjectID: initial.projectID)
         }
     }
@@ -159,6 +153,8 @@ private struct ProjectCommands: Commands {
     @FocusedObject private var sectionControl: ViewportSectionControl?
 
     var body: some Commands {
+        // Finder can launch LAD with designs before there is any window.
+        let _ = coordinator.onReopenProjectWindow = { openWindow(id: "project", value: $0) }
         CommandGroup(replacing: .newItem) {
             Button("New Design") { openWindow(id: "project", value: ProjectWindowRequest()) }
                 .keyboardShortcut("n")
@@ -257,6 +253,7 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { AgentVendorChoicePrompt.presentIfNeeded() }
     }
+    func application(_ application: NSApplication, open urls: [URL]) { projectWindows.openExternalProjects(at: urls) }
     func applicationDidBecomeActive(_ notification: Notification) {
         projectWindows.checkForNewerFiles()
         projectWindows.retryFailedSaves()
