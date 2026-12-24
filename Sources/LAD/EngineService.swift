@@ -1070,8 +1070,9 @@ final class EngineService {
         defer { if job === running { job = nil } }
         let beside = whileRunning.map { action in Task.detached(priority: .userInitiated) { await action(folder) } }
         defer { beside?.cancel() }
+        let time = resourceLimits.processTime
         let end = try await withTaskCancellationHandler {
-            try await running.run()
+            try await running.run(for: time)
         } onCancel: {
             running.cancel()
         }
@@ -1466,13 +1467,13 @@ private final class EngineProcessJob: @unchecked Sendable {
     }
 
     /// How the program ended; throws when LAD stopped it.
-    func run() async throws -> EngineProcessEnd {
+    func run(for time: Duration) async throws -> EngineProcessEnd {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 defer { try? workerInput.close() }
                 do {
                     if !lock.withLock({ launched }) { try start() }
-                    let deadline = Date().addingTimeInterval(600)
+                    let deadline = Date().addingTimeInterval(time / .seconds(1))
                     let watched = lock.withLock { self.watched }
                     var nextScan = Date()
                     while process.isRunning {

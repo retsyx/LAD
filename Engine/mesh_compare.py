@@ -10,6 +10,7 @@ import copy
 import heapq
 import io
 import math
+import time
 
 import numpy as np
 from mesh_reference import (ReferenceMesh, canonical_digest, connected_components, reference,
@@ -89,6 +90,20 @@ class _Source:
                     a,b,*_=self._tree[child];delta=np.maximum(np.maximum(a-point,point-b),0);bound=float(delta@delta)
                     if bound<=best:heapq.heappush(queue,(bound,child))
         return math.sqrt(max(0,best)),witness,triangle,bary
+
+
+def _late(deadline):
+    return deadline is not None and time.time()>=deadline
+
+
+def _share(deadline,part):
+    """The end of a step that may use only part of the time left."""
+    if deadline is None:return None
+    now=time.time();return now+(deadline-now)*part
+
+
+def _unfinished(kind,**details):
+    return {"kind":kind,"status":"inconclusive","reason":"Time ran out before this check finished",**details}
 
 
 def _scope(context,source,scope):
@@ -377,14 +392,14 @@ def _settings(context):
     return values
 
 
-def _source_audit(source,policy):
+def _source_audit(source,policy,deadline=None):
     from mesh_intersections import audit_self_intersections
     budgets=policy.get("source_audit",{})
     allowed={"max_node_pairs","max_candidate_pairs","max_exact_pairs","max_issues"}
     options={k:v for k,v in budgets.items() if k in allowed}
     key=canonical_digest(options)
     if source._audit is not None and source._audit[0]==key:return source._audit[1]
-    audit=audit_self_intersections(source.unique,source.indexed,**options)
+    audit=audit_self_intersections(source.unique,source.indexed,**options,deadline=deadline)
     closed=bool(source.components) and all(len(uses)==2 for uses in source.edges.values())
     oriented=closed and all(uses[0][1]!=uses[1][1] for uses in source.edges.values())
     duplicate=len({tuple(sorted(t)) for t in source.indexed[source.areas>0]})!=int(np.count_nonzero(source.areas))
@@ -403,7 +418,8 @@ def _source_audit(source,policy):
         xyz=source.faces[group];component_bounds.append((xyz.min(axis=(0,1)),xyz.max(axis=(0,1))))
     disjoint_boxes=all(np.any(a[1]<b[0]) or np.any(b[1]<a[0]) for i,a in enumerate(component_bounds) for b in component_bounds[i+1:])
     result={"intersection_audit":audit,"closed":closed,"orientation_consistent":oriented,"duplicate_faces":duplicate,"nonmanifold_vertex_ids":nonmanifold_vertices,"component_count":len(source.components),"euler_characteristics":sorted(euler),"component_bounds_disjoint":disjoint_boxes,"degenerate_primitive_count":int(np.count_nonzero(source.areas==0)),"reference_unchanged":True}
-    source._audit=(key,result);return result
+    if audit.get("reason")!="time_limit":source._audit=(key,result)
+    return result
 
 
 def _original_analysis(context,source):
@@ -429,7 +445,7 @@ def _native_euler(shape):
     return sorted(len(shell.Vertices())-sum(not BRep_Tool.Degenerated_s(e.wrapped) for e in shell.Edges())+sum(2-len(f.Wires()) for f in shell.Faces()) for shell in shape.Shells())
 
 
-def _protected_checks(source,shape,context):
+def _protected_checks(source,shape,context,deadline=None):
     """Observed high-dihedral chains are a separate mandatory feature baseline."""
     import cadquery as cq
     from OCP.TopExp import TopExp
@@ -470,6 +486,7 @@ def _protected_checks(source,shape,context):
         nodes=[tuple(v.toTuple()) for v in edge.Vertices()]
         native_segments.append(nodes or [tuple(edge.startPoint().toTuple()),tuple(edge.endPoint().toTuple())])
     for vertices,triangle_ids,normals in protected:
+        if _late(deadline):return _unfinished("observed_sharp_features",source_edge_count=len(protected),native_edge_count=len(native))
         points=source.unique[list(vertices)];source_segments.append([tuple(p) for p in points]);midpoint=points.mean(axis=0)
         tolerance=max(source.span*1e-8,min(float(context["max_deviation"]),.05*float(np.linalg.norm(points[1]-points[0]))))
         acceptable=set()
@@ -576,7 +593,7 @@ def _requirements(context,target,key):
     return result
 
 
-def _circular_strip_check(source,shape):
+def _circular_strip_check(source,shape,deadline=None):
     """Do not approve replayed circular tessellation strips as compact CAD.
 
     Co-circular source contours do not prove original intent. A polygonal result
@@ -594,6 +611,7 @@ def _circular_strip_check(source,shape):
     for axis in axes:
         signature=tuple(np.round(axis,6))
         if signature in seen:continue
+        if _late(deadline):return _unfinished("circular_tessellation_replay",suspect_supports=supports)
         seen.add(signature);axial=source.unique@axis;low,high=float(axial.min()),float(axial.max())
         if high-low<=tolerance:continue
         levels=source.faces@axis;cap=(np.max(np.abs(levels-low),axis=1)<=tolerance)|(np.max(np.abs(levels-high),axis=1)<=tolerance)
@@ -605,6 +623,7 @@ def _circular_strip_check(source,shape):
                 for a,b in (edge,edge[::-1]):rim.setdefault(a,set()).add(b)
         remaining=set(rim)
         while remaining:
+            if _late(deadline):return _unfinished("circular_tessellation_replay",suspect_supports=supports)
             first=min(remaining);remaining.remove(first);queue=[first];group=[first]
             while queue:
                 current=queue.pop()
@@ -630,7 +649,18 @@ def _circular_strip_check(source,shape):
     return {"kind":"circular_tessellation_replay","status":"inconclusive" if supports else "pass","suspect_supports":supports,"reason":"Co-circular source rims are replayed as many planar axial strips; independent polygonal-feature intent is required" if supports else None,"method":"source rim incidence/circle evidence plus actual exposed planar strip geometry; face count alone is not used"}
 
 
-def compare(context,target,scope="all",quality="preview"):
+def _identified(report):
+    report["comparison_id"]="comparison-"+canonical_digest({k:v for k,v in report.items() if k!="comparison_id"})[:24]
+    return report
+
+
+def compare(context,target,scope="all",quality="preview",*,deadline=None,interim=lambda report:None):
+    """Compare a reference with a CAD target.
+
+    A final comparison stops at `deadline`, a time.time(), with what it has
+    established. Native checks cannot be stopped: before one, `interim`
+    receives the report that stands if it takes too long.
+    """
     if quality not in {"preview","final"}:raise ValueError("Comparison quality must be preview or final")
     settings=_settings(context);source=_reference(context);target=dict(target) if isinstance(target,dict) else {"shape":target}
     shape=_shape(target.get("shape"));model_ref=target.get("id",target.get("model_ref","unidentified-native-result"));native_digest=geometry_digest(shape)
@@ -647,8 +677,9 @@ def compare(context,target,scope="all",quality="preview"):
     if selected_cad is not None and (not isinstance(selected_cad,list) or not all(isinstance(r,str) and r in refs for r in selected_cad)):raise ValueError("Unknown or stale revision-scoped CAD face reference")
     if faces:
         import cadquery as cq
-        boundary=cq.Compound.makeCompound(faces)
+        boundary=cq.Compound.makeCompound(faces);sampling=_share(deadline,.25)
         for row in source_rows:
+            if _late(sampling):row.update(distance=None,unavailable_reason="Time ran out before this sample was measured");continue
             try:distance,witness,entity=_nearest_cad(row["position"],boundary,faces,refs);row.update(distance=distance,nearest_position=witness,nearest_cad_entity_ref=entity)
             except Exception as error:row.update(distance=None,unavailable_reason=str(error))
         try:
@@ -719,25 +750,30 @@ def compare(context,target,scope="all",quality="preview"):
             "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-2"},
             "reference_samples":source_coverage["sampling_fingerprint"]}}
     if quality=="final" and whole:
-        _final(context,shape,source,report)
+        _final(context,shape,source,report,deadline,interim)
     elif quality=="final":report["limitations"].append("A local comparison cannot approve whole-reconstruction acceptance")
-    report["comparison_id"]="comparison-"+canonical_digest({k:v for k,v in report.items() if k!="comparison_id"})[:24]
-    return report
+    return _identified(report)
 
 
-def _final(context,shape,source,report):
+def _final(context,shape,source,report,deadline,interim):
     policy=context.get("policy",{});checks=[]
     settings=_settings(context)
+    def stands(explanation,*unfinished):
+        issue={"code":"TIME_LIMIT","explanation":explanation+" This neither accepts nor rejects the result."}
+        interim(_identified({**report,"acceptance":"inconclusive","validity_checks":[*report["validity_checks"],*unfinished],
+                             "geometry":{**report["geometry"],"verification_issues":[issue]}}))
+    stands("Time ran out during the CAD kernel's checks of the result, before its surfaces were compared with the source. A result with fewer and simpler faces is checked faster.",_unfinished("native_self_interference"))
     body=audit_body(shape,face_budget=int(settings.get("native_si_face_budget",2048)))
     report["validity_checks"]=body["checks"]
     if body["status"]=="fail":report["acceptance"]="fail";return
     if shape is None or not shape.Faces():report["acceptance"]="fail";return
     audit_source,feature_source,conversion_stable=_original_analysis(context,source)
-    audit=_source_audit(audit_source,settings);report["reference_assumptions"]["source_audit"]={**audit,"predicates_frame":"original represented source coordinates before positive uniform unit conversion","working_incidence_preserved":conversion_stable}
+    audit=_source_audit(audit_source,settings,_share(deadline,.5));report["reference_assumptions"]["source_audit"]={**audit,"predicates_frame":"original represented source coordinates before positive uniform unit conversion","working_incidence_preserved":conversion_stable}
     interpretation=policy.get("reference_interpretation",{})
     if not conversion_stable:checks.append({"kind":"reference_material_interpretation","status":"inconclusive","reason":"Unit conversion cannot preserve source incidence/feature resolution at the working precision"})
     elif interpretation.get("material")!="oriented_closed_boundary":checks.append({"kind":"reference_material_interpretation","status":"inconclusive","reason":"Reference material and cavity interpretation has not been accepted"})
     elif not audit["closed"] or not audit["orientation_consistent"] or audit["duplicate_faces"] or audit["nonmanifold_vertex_ids"]:checks.append({"kind":"reference_material_interpretation","status":"inconclusive","reason":"Source closure/orientation/manifold prerequisites remain unresolved"})
+    elif audit["intersection_audit"].get("reason")=="time_limit":checks.append(_unfinished("reference_material_interpretation"))
     elif audit["intersection_audit"]["status"]!="complete" or audit["intersection_audit"].get("pairs"):checks.append({"kind":"reference_material_interpretation","status":"inconclusive","reason":"Source embedding audit is incomplete or has intersections"})
     elif audit["component_count"]==1 and interpretation.get("nesting") in {"single_component","explicit"}:checks.append({"kind":"reference_material_interpretation","status":"pass","assumption":"One closed embedded orientable source boundary denotes its enclosed material"})
     elif interpretation.get("nesting")=="explicit" and audit["component_bounds_disjoint"]:checks.append({"kind":"reference_material_interpretation","status":"pass","assumption":"Explicit separate bodies with disjoint source boundary bounds"})
@@ -745,16 +781,16 @@ def _final(context,shape,source,report):
     if checks[-1]["status"]=="pass":
         expected=audit["euler_characteristics"];observed=_native_euler(shape);count=len(shape.Solids())
         checks.append({"kind":"interpreted_source_topology","status":"pass" if expected==observed and count==audit["component_count"] else "fail","source_euler_characteristics":expected,"cad_euler_characteristics":observed,"expected_body_count":audit["component_count"],"actual_body_count":count})
-        report["feature_checks"]["observed_features"]=_protected_checks(feature_source,shape,context);checks.append(report["feature_checks"]["observed_features"])
+        report["feature_checks"]["observed_features"]=_protected_checks(feature_source,shape,context,_share(deadline,.5));checks.append(report["feature_checks"]["observed_features"])
     report["validity_checks"].extend(checks)
-    circular=_circular_strip_check(feature_source,shape);report["representation_checks"].append(circular)
+    circular=_circular_strip_check(feature_source,shape,_share(deadline,.5));report["representation_checks"].append(circular)
     all_checks=list(report["validity_checks"])+report["representation_checks"]
     for key in ("completion_obligations","active_invariants","constraints"):all_checks.extend(c for c in report["feature_checks"][key] if c.get("mandatory",True))
     if any(c["status"]=="fail" for c in all_checks):report["acceptance"]="fail";return
     from mesh_bounds import verify
-    max_cells=settings.get("final_max_cells",100000)
-    if type(max_cells) is not int or not 1<=max_cells<=2_000_000:raise ValueError("final_max_cells must be from 1 to 2,000,000")
-    bounds=verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=max_cells,arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)),welded=(source.unique,source.indexed))
+    stands("Time ran out during the continuous comparison, before it could report its bounds.")
+    bounds=verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=settings.get("final_max_cells",2_000_000),
+                  arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)),deadline=deadline,welded=(source.unique,source.indexed))
     report["methods_used"].append(bounds["report"]["error_verification_method"])
     for key,name in (("mesh_to_cad","source_to_result_deviation"),("cad_to_mesh","result_to_source_deviation")):
         value=bounds["report"][name];direction=report["geometry"][key]

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -314,6 +315,77 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
             self.assertFalse("worker" in imported,"Mesh tools imported a second copy of worker.py")
             result=json.loads((folder/"mesh-result.json").read_text())
             self.assertTrue(result["native_preview"],result)
+
+    def test_a_native_call_that_outlasts_the_deadline_still_leaves_a_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03,},sourceAsset=box_mesh())
+            context=opened["payload"]["context"]
+            _,edited,folder=calls.call("try_edit",contextAsset=context,revisionAsset=opened["payload"]["revision"],
+                                       editAsset={"kind":"body","operation":"create","body_id":"body-main","tool":{"family":"box","geometry":{"origin":[0,0,0],"size":[2,3,4]}}})
+            revision=edited["payload"];(folder/"stored.brep").write_bytes((folder/"model.brep").read_bytes())
+            accepted={"acceptance":"pass","geometry_hash":revision["geometry_hash"],"source_hash":context["source_hash"]}
+            staged={"contextAsset":context,"revisionAsset":revision,"comparisonAsset":accepted}
+            for key,value in staged.items():(folder/(key+".json")).write_text(json.dumps(value))
+            (folder/"reference.npz").write_bytes(calls.references[context["id"]].read_bytes())
+            # Like the CAD kernel, a call through PyDLL keeps the interpreter
+            # to itself, so nothing written in Python could end it.
+            program="""
+import ctypes, json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import mesh_compare, mesh_tools, worker
+place, function = sys.argv[4].split(".")
+def never_returns(*arguments, **options):
+    ctypes.PyDLL(None).sleep(600)
+setattr({"mesh_compare": mesh_compare, "worker": worker}[place], function, never_returns)
+request = json.loads(Path(sys.argv[2]).read_text())
+request["deadline"] = time.time() + mesh_tools.LAST_SECONDS + 4
+Path(sys.argv[2]).write_text(json.dumps(request))
+worker.run(Path(sys.argv[2]), Path(sys.argv[3]), 1, defer_step=True)
+sys.exit(7)
+"""
+            def interrupted(operation,options,call):
+                output=Path(tempfile.mkdtemp(dir=directory));request=folder/"request.json"
+                request.write_text(json.dumps({"operation":operation,"options":options,"referenceAsset":"reference.npz","brepAsset":"stored.brep",**{key:key+".json" for key in staged}}))
+                began=time.monotonic()
+                process=subprocess.run([sys.executable,"-c",program,str(Path(__file__).resolve().parents[1]),str(request),str(output),call],capture_output=True,text=True,timeout=300)
+                self.assertEqual(process.returncode,0,process.stderr[-4000:])
+                self.assertLess(time.monotonic()-began,120)
+                self.assertFalse(list(output.glob("*.new")))
+                return json.loads((output/"mesh-record.json").read_text()),json.loads((output/"mesh-result.json").read_text())
+            record,metadata=interrupted("mesh_compare",{"quality":"final"},"mesh_compare.audit_body")
+            self.assertEqual(record["payload"]["acceptance"],"inconclusive")
+            self.assertEqual(record["payload"]["geometry"]["verification_issues"][0]["code"],"TIME_LIMIT")
+            self.assertEqual(metadata["payload"]["comparison_id"],record["payload"]["comparison_id"])
+            self.assertIn({"kind":"native_self_interference","status":"inconclusive","reason":"Time ran out before this check finished"},record["payload"]["validity_checks"])
+            record,metadata=interrupted("mesh_export_step",{},"mesh_compare.audit_body")
+            self.assertEqual((record["status"],record["payload"]["exported"],metadata["step_available"]),("partial",False,False))
+            self.assertEqual(record["payload"]["readback_comparison"]["acceptance"],"inconclusive")
+            for operation,call in (("mesh_export_step","worker.write_verified_step"),("mesh_compare","mesh_compare._cad_samples")):
+                record,metadata=interrupted(operation,{},call)
+                self.assertEqual((record["status"],record["payload"],metadata["step_available"]),("error",None,False))
+                self.assertEqual(record["diagnostics"][0]["code"],"TIME_LIMIT")
+                self.assertIn("nothing from it was kept",record["diagnostics"][0]["message"])
+
+    def test_a_finished_operation_no_longer_ends_its_process(self):
+        program="""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import mesh_tools
+with mesh_tools._Results(Path(sys.argv[2]), time.time() + mesh_tools.LAST_SECONDS + 1) as results:
+    results.interim(mesh_tools.envelope({}, None))
+time.sleep(2)
+sys.exit(7)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            process=subprocess.run([sys.executable,"-c",program,str(Path(__file__).resolve().parents[1]),directory],timeout=300)
+            self.assertEqual(process.returncode,7)
+            path=Path(directory)/"request.json"
+            for deadline in ("soon",True,float("nan")):
+                path.write_text(json.dumps({"operation":"mesh_compare","deadline":deadline}))
+                self.assertEqual(run(path,Path(directory),1,True)["status"],"error")
 
     def test_invalid_input_is_structured_without_delivered_geometry(self):
         with tempfile.TemporaryDirectory() as directory:

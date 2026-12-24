@@ -12,15 +12,20 @@ from fractions import Fraction
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import stat
 import struct
+import time
 import uuid
 
 from mesh_reference import canonical, canonical_digest, geometry_digest
 
 VERSION = "iterative-mesh-1"
+# Seconds before the app's deadline at which a final comparison stops measuring,
+# and at which the process ends even inside a native call.
+FINISHING_SECONDS, LAST_SECONDS = 45, 10
 MAX_FILE = 512_000_000  # Match the app's geometry-file admission limit.
 MAX_SOURCE_TRIANGLES = 1_000_000
 # Reference coordinates travel once, as binary arrays beside the context; the
@@ -276,10 +281,70 @@ def _refused_export(context,verified):
     differs=verified["acceptance"]=="fail"
     code,outcome=("STEP_READBACK_DIFFERS","does not match the reference") if differs else (
         "STEP_READBACK_INCONCLUSIVE",f"could not be proven to stay within {context['max_deviation']:g} mm of the reference")
-    actions=["Exporting the same revision again gives the same result. Its accepted comparison still holds, so the design can be delivered without this file.",
+    again="may succeed while the Mac is less busy" if any("Time ran out" in reason for reason in reasons) else "gives the same result"
+    actions=[f"Exporting the same revision again {again}. Its accepted comparison still holds, so the design can be delivered without this file.",
              "To export, rebuild the feature named here in another way, then commit, compare and export the new revision."]
-    if not differs:actions.append("Where a budget ran out, open the reference again with a higher final_max_cells in its compare_policy.")
     return diagnostic(code,f"No STEP file was kept: read back, it {outcome}. "+"; ".join(reasons),suggested_actions=actions)
+
+
+def _exit_at(moment):
+    """End this process successfully at a time.time(); returns a way not to.
+
+    Native calls hold the interpreter, so neither a Python thread nor a signal
+    handler could do it. The system's timer calls _exit by itself.
+    """
+    import ctypes
+    system=ctypes.CDLL(None)
+    pointer,number=ctypes.c_void_p,ctypes.c_uint64
+    system.dispatch_get_global_queue.restype=system.dispatch_source_create.restype=pointer
+    system.dispatch_walltime.restype=number
+    queue=pointer(system.dispatch_get_global_queue(ctypes.c_long(0),ctypes.c_ulong(0)))
+    kind=pointer(ctypes.addressof(ctypes.c_char.in_dll(system,"_dispatch_source_type_timer")))
+    timer=pointer(system.dispatch_source_create(kind,number(0),number(0),queue))
+    start=number(system.dispatch_walltime(None,ctypes.c_int64(max(0,int((moment-time.time())*1e9)))))
+    system.dispatch_source_set_timer(timer,start,number(2**64-1),number(0))
+    # The handler's only argument is the timer's context: null, so status 0.
+    system.dispatch_source_set_event_handler_f(timer,ctypes.cast(system._exit,pointer))
+    system.dispatch_resume(timer)
+    return lambda:system.dispatch_source_cancel(timer)
+
+
+class _Results:
+    """Writes an operation's result, before the app's deadline whatever happens.
+
+    A final comparison stops by itself at `stop`. What nothing can stop is a
+    native call: the result written so far stands if one takes too long, and
+    the process then ends as if it had finished.
+    """
+
+    def __init__(self,output,limit):
+        if limit is not None and (isinstance(limit,bool) or not isinstance(limit,(int,float)) or not math.isfinite(limit)):raise ValueError("The deadline must be a time")
+        self.output,self.limit,self.cancel=output,limit,None
+        self.stop=None if limit is None else limit-FINISHING_SECONDS
+
+    def __enter__(self):return self
+
+    def __exit__(self,*_error):self.release()
+
+    def release(self):
+        if self.cancel:self.cancel()
+        self.cancel=None
+
+    def interim(self,result):
+        """Write what stands if nothing better can be written in time."""
+        if self.limit is None:return
+        self.write(result)
+        self.cancel=_exit_at(self.limit-LAST_SECONDS)
+
+    def write(self,result,*,native_preview=False,program_available=False,step_available=False):
+        metadata=_compact(result)
+        metadata.update(native_preview=native_preview,program_available=program_available,step_available=step_available)
+        # Until both files are whole, and never between the two, the process may end.
+        names=("mesh-record.json","mesh-result.json")
+        for name,value in zip(names,(result,metadata)):(self.output/(name+".new")).write_bytes(canonical(value))
+        self.release()
+        for name in names:os.replace(self.output/(name+".new"),self.output/name)
+        return metadata
 
 
 def execute(spec,directory,output,threads=1,*,worker):
@@ -288,7 +353,15 @@ def execute(spec,directory,output,threads=1,*,worker):
     `worker` is the running worker module, which supplies the CAD build,
     validation and preview pipeline. Never import it here: run as a script it
     is __main__, and importing worker would load a second copy of its state.
+    The spec's `deadline` is the time.time() at which the app ends this process.
     """
+    output=Path(output);output.mkdir(parents=True,exist_ok=True)
+    with _Results(output,spec.get("deadline")) as results:
+        results.interim(envelope({},None,"error",[diagnostic("TIME_LIMIT","Time ran out before this step finished, and nothing from it was kept. Ask for less in one step, such as a smaller scope, fewer features or a simpler program.")]))
+        return _perform(spec,directory,output,threads,worker,results)
+
+
+def _perform(spec,directory,output,threads,worker,results):
     from mesh_inspect import inspect
     from mesh_fit import fit
     from mesh_compare import compare,check_requirements,audit_body
@@ -296,7 +369,6 @@ def execute(spec,directory,output,threads=1,*,worker):
     operation=spec.get("operation")
     options=spec.get("options",{})
     if not isinstance(options,dict):raise ValueError("Tool options must be an object")
-    output=Path(output);output.mkdir(parents=True,exist_ok=True)
     context={};native_preview=False;script=None
     if operation=="mesh_open_reference":
         policy=read_json(directory,spec["policyAsset"]) if spec.get("policyAsset") else None
@@ -324,7 +396,8 @@ def execute(spec,directory,output,threads=1,*,worker):
             constraints=read_json(directory,spec["constraintsAsset"]) if spec.get("constraintsAsset") else []
             result=fit(context,evidence,constraints=constraints,**options)
         elif operation=="mesh_compare":
-            result=envelope(context,compare(context,target,**options),dependencies=[revision["id"]])
+            finished=lambda report:envelope(context,report,dependencies=[revision["id"]])
+            result=finished(compare(context,target,**options,deadline=results.stop,interim=lambda report:results.interim(finished(report))))
         elif operation=="mesh_try_edit":
             edit=read_json(directory,spec["editAsset"],2_000_000)
             if spec.get("programAsset"):edit["program"]=read_asset(directory,spec["programAsset"],worker.MAX_SCRIPT_BYTES).read_text()
@@ -392,6 +465,10 @@ def execute(spec,directory,output,threads=1,*,worker):
             if comparison.get("acceptance")!="pass" or comparison.get("geometry_hash")!=revision.get("geometry_hash") or comparison.get("source_hash")!=context["source_hash"]:
                 raise ValueError("Export requires a full accepted comparison for this exact revision")
             import cadquery as cq
+            def finished(verified,accepted=False):
+                return envelope(context,{"exported":accepted,"revision_id":revision["id"],"source_geometry_hash":revision["geometry_hash"],
+                                        "readback_comparison":verified,"step_sha256":hashlib.sha256((output/"export.step").read_bytes()).hexdigest() if accepted else None},
+                                "ok" if accepted else "partial",[] if accepted else [_refused_export(context,verified)])
             shape=target["shape"];stats={};worker.validate_shape(shape,preview_stats=stats)
             colors=worker.export_solid_colors(read_json(directory,spec["colorsAsset"]) if spec.get("colorsAsset") else [],len(shape.Solids()))
             worker.write_verified_step(shape,output/"export.step",cq,stats,colors=colors)
@@ -399,16 +476,10 @@ def execute(spec,directory,output,threads=1,*,worker):
             restored=worker.import_step(output/"export.step",cq,validate=False)
             worker.apply_geometry_tolerance(restored,worker._greatest_tolerance(shape)+worker.GEOMETRY_TOLERANCE_MM)
             readback={**target,"shape":restored,"id":revision["id"]+"/step-readback","geometry_hash":None}
-            verified=compare(context,readback,quality="final")
+            verified=compare(context,readback,quality="final",deadline=results.stop,interim=lambda report:results.interim(finished(report)))
             accepted=verified.get("acceptance")=="pass"
+            result=finished(verified,accepted)
             if not accepted:(output/"export.step").unlink()
-            result=envelope(context,{"exported":accepted,"revision_id":revision["id"],"source_geometry_hash":revision["geometry_hash"],
-                                    "readback_comparison":verified,"step_sha256":hashlib.sha256((output/"export.step").read_bytes()).hexdigest() if accepted else None},
-                            "ok" if accepted else "partial",[] if accepted else [_refused_export(context,verified)])
         else:raise ValueError("Unknown iterative mesh operation")
-    (output/"mesh-record.json").write_bytes(canonical(result))
     if script and native_preview:(output/"mesh-program.py").write_text(script)
-    metadata=_compact(result)
-    metadata.update(native_preview=native_preview,program_available=bool(script and native_preview),step_available=(output/"export.step").exists())
-    (output/"mesh-result.json").write_bytes(canonical(metadata))
-    return metadata
+    return results.write(result,native_preview=native_preview,program_available=bool(script and native_preview),step_available=(output/"export.step").exists())

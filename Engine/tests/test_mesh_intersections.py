@@ -3,6 +3,7 @@ from fractions import Fraction
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -228,6 +229,21 @@ class MeshIntersectionTests(unittest.TestCase):
         self.assertEqual(result['status'], 'incomplete')
         self.assertEqual(result['pairs'], [[0, 1]])
         self.assertEqual(result['reason'], 'issue_budget')
+
+    def test_a_deadline_stops_every_stage_with_an_incomplete_result(self):
+        points, triangles = grid(24)
+        points[:, 2] = np.sin(points[:, 0] * 7 + points[:, 1])  # Leaves exact decisions to make.
+        stages = set()
+        for limit in range(60):
+            seconds = iter(range(10 ** 9))
+            with mock.patch('mesh_intersections.time.time', lambda: float(next(seconds))):
+                result = audit_self_intersections(points, triangles, deadline=float(limit), batch_size=64)
+            if result['status'] == 'complete':
+                break
+            self.assertEqual(result['reason'], 'time_limit')
+            stages.add((result['work']['visited_node_pairs'] > 0, result['work']['exact_pairs'] > 0))
+        self.assertEqual(result, audit_self_intersections(points, triangles, batch_size=64))
+        self.assertEqual(stages, {(False, False), (True, False), (True, True)})
 
     def test_invalid_indices_and_work_policies_are_rejected(self):
         points = np.eye(3)

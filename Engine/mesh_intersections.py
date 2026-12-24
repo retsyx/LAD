@@ -7,13 +7,14 @@ integers obtained by scaling the represented binary64 coordinates by powers of
 two, independently on each axis.  This invertible diagonal affine transform
 preserves intersections; no welding, epsilon separation, or decimation occurs.
 
-An audit may stop at an actual traversal/predicate/issue budget.  Such a result
+An audit may stop at an actual traversal/predicate/issue budget or deadline.  Such a result
 is explicitly incomplete, including any defects already established.  Input
 size alone never makes a geometrically well-behaved mesh unauditable.
 """
 from __future__ import annotations
 
 from fractions import Fraction
+import time
 
 import numpy as np
 
@@ -193,8 +194,10 @@ class _BVH:
 def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
                              max_candidate_pairs=2_000_000,
                              max_exact_pairs=2_000_000, max_issues=100,
-                             leaf_size=8, batch_size=4096):
+                             leaf_size=8, batch_size=4096, deadline=None):
     """Return complete/incomplete audit and original zero-based triangle pairs.
+
+    `deadline` is the time.time() at which it stops, incomplete.
 
     Points and indices should be exactly welded by the caller when source
     adjacency is to be recognized.  Degenerate triangles are retained by the
@@ -223,11 +226,17 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
                 'pairs': sorted(pairs), 'tested_pairs': stats['filtered_pairs'] + stats['exact_pairs'],
                 'method': 'filtered_exact_dyadic_bvh_triangle_intersections',
                 'work': dict(stats), **({'reason': reason} if reason else {})}
+    def late():
+        return deadline is not None and time.time() >= deadline
     if not len(triangles):
         return result()
+    if late():
+        return result('time_limit')
     exact_points = _integer_points(points)
     exact_geometry, normals, active_ids = [], [], []
     for tid, indices in enumerate(triangles):
+        if tid % 4096 == 0 and late():
+            return result('time_limit')
         vertices = tuple(exact_points[int(i)] for i in indices)
         normal = _cross(_sub(vertices[1], vertices[0]), _sub(vertices[2], vertices[0]))
         if not any(normal):
@@ -255,6 +264,8 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
         for ai, bi in selected[~rejected]:
             if stats['exact_pairs'] >= max_exact_pairs:
                 return 'exact_predicate_budget'
+            if stats['exact_pairs'] % 256 == 0 and late():
+                return 'time_limit'
             stats['exact_pairs'] += 1
             ai, bi = int(ai), int(bi)
             ids_a, ids_b = active_triangles[ai], active_triangles[bi]
@@ -272,6 +283,8 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
         if stats['visited_node_pairs'] >= max_node_pairs:
             reason = flush()
             return result(reason or 'bvh_traversal_budget')
+        if stats['visited_node_pairs'] % 1024 == 0 and late():
+            return result('time_limit')
         ni, nj = stack.pop()
         stats['visited_node_pairs'] += 1
         a, b = tree.nodes[ni], tree.nodes[nj]

@@ -11,6 +11,8 @@ struct EngineResourceLimits: Sendable, Equatable {
     var outputEntries: Int
     /// Its process's physical memory footprint, as for the native worker's.
     var memoryBytes: UInt64
+    /// How long one CAD process may take, which mesh operations are told.
+    var processTime: Duration = .seconds(600)
     /// How long one native request may take. The largest real designs export in
     /// seconds and verify within two minutes on a busy Mac, but a motion check
     /// measures up to 2,888 clearances, for which agents wait up to an hour.

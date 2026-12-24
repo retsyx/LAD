@@ -3,10 +3,13 @@ from pathlib import Path
 import hashlib
 import math
 import sys
+import time
 import unittest
+from unittest import mock
 import numpy as np
 import cadquery as cq
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import mesh_compare
 from mesh_compare import compare,check_requirements,audit_body,geometry_digest
 from mesh_bounds import verify
 from worker import _shape_measurements
@@ -166,6 +169,38 @@ class IterativeComparisonTests(unittest.TestCase):
         self.assertEqual(compare(context,target(shape,context),quality='final')['acceptance'],'inconclusive')
         context['policy']['compare_policy']={'ignored_budget':1}
         with self.assertRaises(ValueError):compare(context,target(shape,context))
+
+    def test_a_final_comparison_out_of_time_reports_what_it_has(self):
+        shape=cq.Workplane('XY').box(20,14,6).faces('>Z').workplane().hole(5).val();context=context_for(shape,.1);item=target(shape,context)
+        complete=compare(context,item,quality='final')
+        self.assertEqual(complete['acceptance'],'pass')
+        finished=set()
+        for limit in [0,100,200,300,400,*range(450,1200,40)]:
+            # Each look at the clock takes a second, wherever it happens.
+            seconds=iter(range(10**9));interim=[]
+            mesh_compare._reference(context)._audit=None
+            with mock.patch('time.time',lambda:float(next(seconds))):
+                report=compare(context,item,quality='final',deadline=float(limit),interim=interim.append)
+            if limit==0:
+                self.assertEqual(report['reference_assumptions']['source_audit']['intersection_audit']['reason'],'time_limit')
+                # What there was no time for is not remembered as the answer.
+                self.assertEqual(compare(context,item,quality='final')['acceptance'],'pass')
+            # What would stand if a native check never returned looks the same.
+            for unfinished in interim+([] if report['acceptance']=='pass' else [report]):
+                self.assertEqual(unfinished['acceptance'],'inconclusive')
+                self.assertEqual(unfinished['geometry']['verification_issues'][0]['code'],'TIME_LIMIT')
+                self.assertRegex(unfinished['geometry']['verification_issues'][0]['explanation'],'^Time ran out .*neither accepts nor rejects')
+                self.assertLessEqual(set(unfinished),set(complete))
+                self.assertTrue(unfinished['comparison_id'])
+            self.assertEqual(len(interim),2)
+            finished|={check['kind'] for check in report['validity_checks']+report['representation_checks'] if check['status']=='pass'}
+            if report['acceptance']=='pass':break
+        self.assertEqual(report['acceptance'],'pass')
+        self.assertLessEqual({'native_self_interference','reference_material_interpretation','observed_sharp_features','circular_tessellation_replay'},finished)
+        late=compare(context,item,quality='final',deadline=time.time()-1)
+        self.assertEqual({check['kind']:check['status'] for check in late['validity_checks']}['native_self_interference'],'pass')
+        self.assertTrue(all(sample['distance'] is None for sample in late['source_samples']))
+        self.assertEqual(late['geometry']['mesh_to_cad']['continuous_coverage'],{'complete':False,'processed_cells':0})
 
     def test_source_topology_is_audited_before_working_unit_rounding(self):
         shape=cq.Solid.makeBox(2,3,4);context=context_for(shape)

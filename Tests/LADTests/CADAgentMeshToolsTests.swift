@@ -90,14 +90,34 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertNil(preview.pendingValidationHash)
     }
 
+    /// The engine would end the process with advice about designs, and the
+    /// agent would learn nothing about the step it asked for.
+    @MainActor
+    func testAStepThatRunsOutOfTimeSaysSoEvenInsideOneNativeCall() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+        }
+        // A library call through PyDLL keeps the interpreter, as the CAD kernel does.
+        let (_, edited) = try await reconstruct(with: """
+        import ctypes
+        ctypes.PyDLL(None).sleep(600)
+        result = cq.Solid.makeBox(2, 3, 4)
+        """, within: .seconds(40))
+        XCTAssertEqual(edited["status"] as? String, "error")
+        let diagnostic = try XCTUnwrap((edited["diagnostics"] as? [[String: Any]])?.first)
+        XCTAssertEqual(diagnostic["code"] as? String, "TIME_LIMIT")
+        XCTAssertNil(edited["previewID"])
+    }
+
     /// The outcome of a reconstruction edit that builds a box with `program`.
     @MainActor
-    private func reconstruct(with program: String) async throws -> (tools: CADAgentTools, edit: [String: Any]) {
+    private func reconstruct(with program: String, within time: Duration = .seconds(600)) async throws -> (tools: CADAgentTools, edit: [String: Any]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-reconstruction-program-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let engine = EngineService()
         let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: nil, currentPreview: nil,
-                                      engine: EngineService())
+                                      engine: engine)
         let source: [String: Any] = [
             "vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
             "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]]
@@ -107,6 +127,7 @@ final class CADAgentMeshToolsTests: XCTestCase {
         try Data(program.utf8).write(to: root.appendingPathComponent("program.py"))
         let opened = try object(try await tools.handle(name: "lad_mesh_open_reference",
                                                        arguments: ["path": "source.json", "units": "mm", "maxDeviation": 0.03]))
+        engine.resourceLimits.processTime = time
         let edited = try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: [
             "contextID": XCTUnwrap(opened["contextID"] as? String), "revisionID": XCTUnwrap(opened["revisionID"] as? String),
             "editPath": "edit.json", "programPath": "program.py"]))

@@ -262,8 +262,9 @@ Preview comparison measures both directions with triangle-interior and exposed
 CAD-boundary samples, preserves source provenance and groups residual regions.
 Numbers are estimates. Final checking uses conservative continuous enclosures
 for supported native surfaces/trims, plus structural, feature and representation
-checks. Unsupported enclosures, stale dependencies or exhausted budgets yield
-`inconclusive`. Preview and local reports never issue a final pass.
+checks. Unsupported enclosures, stale dependencies, exhausted budgets or a step
+that runs out of time yield `inconclusive`, with what was established until then.
+Preview and local reports never issue a final pass.
 
 `lad_mesh_export_step(contextID, revisionID, comparisonID, path?)` requires a
 matching full accepted report. It validates solid STEP readback and compares the
