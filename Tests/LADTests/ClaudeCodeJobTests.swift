@@ -648,10 +648,12 @@ private struct ClaudeFixture {
         def send(frame): print(json.dumps(frame), flush=True)
         def record(frame):
             with open(os.path.join(ROOT, 'requests.jsonl'), 'a') as f: f.write(json.dumps(frame) + '\\n')
-        def read():
+        held = []
+        def receive():
             line = sys.stdin.readline()
             if not line: sys.exit(0)
             frame = json.loads(line); record(frame); return frame
+        def read(): return held.pop(0) if held else receive()
         def init(status='connected'):
             send({'type': 'system', 'subtype': 'init', 'session_id': 'session-1', 'model': 'claude-test',
                   'mcp_servers': [{'name': 'lad', 'status': status}]})
@@ -676,7 +678,9 @@ private struct ClaudeFixture {
             if reason: request['decision_reason'] = reason
             identity = str(uuid.uuid4())
             send({'type': 'control_request', 'request_id': identity, 'request': request})
-            reply = read()['response']
+            # Added information can arrive before the answer.
+            while (frame := receive())['type'] != 'control_response': held.append(frame)
+            reply = frame['response']
             assert reply['request_id'] == identity, reply
             return reply['response']
         def scenario():
