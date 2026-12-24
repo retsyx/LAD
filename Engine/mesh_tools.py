@@ -103,6 +103,7 @@ def _mesh(path,data):
 
 def open_reference(path,*,units,max_deviation,source_kind="unknown",policy=None):
     import numpy as np
+    from mesh_edits import check_requirement_keys
     if units not in UNIT_RATIOS:raise ValueError("Declare supported source units: mm, cm, m, um, in or ft")
     if isinstance(max_deviation,bool) or not isinstance(max_deviation,(int,float)) or not math.isfinite(max_deviation) or max_deviation<0:
         raise ValueError("Maximum deviation must be finite and nonnegative")
@@ -113,6 +114,10 @@ def open_reference(path,*,units,max_deviation,source_kind="unknown",policy=None)
     if set(policy)-allowed:raise ValueError("Unknown reference policy fields")
     for key in ("completion_obligations","active_invariants"):
         if not isinstance(policy.get(key,[]),list) or len(policy.get(key,[]))>256:raise ValueError("Requirement lists exceed their budget")
+    for key in ("completion_obligations","active_invariants","requirement_definitions"):
+        records=policy.get(key,[])
+        for place,record in records.items() if isinstance(records,dict) else enumerate(records if isinstance(records,list) else ()):
+            if isinstance(record,dict):check_requirement_keys(record,f"{key}[{json.dumps(place)}]")
     for key in ("reference_interpretation","fit_policy","query_policy","compare_policy"):
         if not isinstance(policy.get(key,{}),dict):raise ValueError("Policy fields must be JSON objects")
     if type(policy.get("seed",0)) is not int or not 0<=policy.get("seed",0)<=2**32-1:raise ValueError("Invalid deterministic seed")

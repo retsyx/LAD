@@ -250,7 +250,7 @@ class ProgramEditTests(unittest.TestCase):
         def circle(x, y, radius, **changes):
             return {'closed': True, 'segments': [{'kind': 'circle', 'center': [x, y], 'radius': radius}], **changes}
         def made(family, loops, **tool):
-            geometry = {'profile': {'loops': loops}, 'origin': [1, 2, 3], 'axis': [0, 0, 1]}
+            geometry = {'profile': {'loops': loops}, **({'origin': [1, 2, 3], 'axis': [0, 0, 1]} if family == 'revolution' else {})}
             return compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create',
                                                             'tool': {'family': family, 'geometry': geometry, **tool}})
         depth = {'extent': {'mode': 'depth', 'depth': 3}}
@@ -266,8 +266,8 @@ class ProgramEditTests(unittest.TestCase):
                                2 * math.pi**2 * 7 * 3 / 4, places=6)
         for family, loop in (('revolution', circle(1.5, 0, 2)), ('extrusion', circle(4, 5, 0)), ('extrusion', circle(4, 5, 2, closed=False)),
                              ('extrusion', {'closed': True, 'segments': circle(4, 5, 2)['segments'] * 2})):
-            with self.assertRaises(EditError):
-                made(family, [loop], angle_degrees=360, **depth)
+            with self.assertRaisesRegex(EditError, 'cross the axis|positive number|alone in a closed loop|must be true'):
+                made(family, [loop], **(depth if family == 'extrusion' else {'angle_degrees': 360}))
 
     def test_a_revolution_starts_at_the_part_of_its_direction_perpendicular_to_the_axis(self):
         def turned(axis, x_direction, angle, size=1):

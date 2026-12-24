@@ -13,7 +13,12 @@ ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 import mesh_edits
 from mesh_edits import compile_edit, EditError
-from mesh_compare import check_requirements
+from mesh_compare import check_requirements, REQUIREMENT_KEYS
+from mesh_fit import fit as fit_evidence
+from mesh_tools import open_reference
+from test_mesh_fit import arc, ctx, cylinder_wall, evidence, globe, grid
+from test_mesh_profile_fit import drilled_plate, turned
+from test_mesh_recognition import context as recognized, mesh_for, screw_mesh
 import worker
 
 
@@ -22,9 +27,15 @@ EMPTY = {'id': 'r0', 'script': None, 'state': {'body_ids': []}}
 DOCUMENT = (ENGINE / 'mesh-api.md').read_text()
 PROGRAM = ('plate_solid = cq.Solid.makeBox(4, 5, 6)\npin_solid = cq.Solid.makeCylinder(1, 2, cq.Vector(9, 9, 0))\n'
            'result = cq.Compound.makeCompound([plate_solid, pin_solid])\n')
-# Other names for a key that the document gives, and keys that no agent writes in an edit.
+# The keys that the compiler takes at all, each of which the document gives.
+TAKEN = {key for place in (mesh_edits._GROUP, mesh_edits._CONSTRUCTION, mesh_edits._EDGE, mesh_edits._PARAMETER, mesh_edits._REQUIREMENT, ('closed', 'role', 'points', 'segments'),
+                           ('family', 'geometry', 'fit_candidate', 'member_id', 'realization'), ('mode',),
+                           *(place for table in (mesh_edits._OPERATIONS, mesh_edits._DATUMS, mesh_edits._SOLIDS, mesh_edits._DECISIONS, mesh_edits._EXTENTS,
+                                                 mesh_edits._SEGMENTS, REQUIREMENT_KEYS) for place in table.values())) for key in place}
+# Other names for some of them, keys that LAD writes itself, and what it keeps of a copied fit without reading it.
 OTHER_NAMES = {'body_id', 'edge_anchors', 'height', 'value', 'through'}
-NOT_WRITTEN = {'program', 'observed_interval'}
+NOT_WRITTEN = {'program', 'programPath', 'observed_interval'}
+COPIED = {'kind', *mesh_edits._COPIED_LOOP, *(key for keys in mesh_edits._COPIED.values() for key in keys)}
 
 
 def examples():
@@ -53,7 +64,7 @@ def fitted(identity='fit-...', member='member-...', *others):
 
 def staged(edit):
     """An edit as the app passes it on: a program comes from its file, not from the JSON."""
-    return {**edit, 'program': PROGRAM} if edit.get('operation') == 'program_replace' else edit
+    return type(edit)({**edit, 'program': PROGRAM}) if edit.get('operation') == 'program_replace' else edit
 
 
 def compiled(edit, revision=EMPTY, fit=fitted()):
@@ -113,6 +124,12 @@ def places(value, path=()):
         yield from places(value[key], (*path, key))
 
 
+def path_name(path):
+    """How a refusal names the place at a path. An edit in a group is named by its index instead."""
+    inner = path[2:] if len(path) > 2 and path[0] == 'edits' else path
+    return ''.join(f'[{key}]' if isinstance(key, int) else f'.{key}' for key in inner).lstrip('.')
+
+
 def changed(value, path, *replacement):
     """A copy of a JSON value with the value at a path replaced, or left out."""
     value = copy.deepcopy(value)
@@ -154,7 +171,7 @@ class DocumentTests(unittest.TestCase):
     def test_example_constructions_are_kept_without_a_body(self):
         datums = [tool for tool in TOOLS if as_edit(tool)['kind'] == 'construction']
         self.assertEqual([tool['family'] for tool in datums], ['plane', 'circle'])
-        solids = [tool for tool in TOOLS if tool['family'] in ('cylinder', 'cone', 'sphere')]
+        solids = [{key: tool[key] for key in ('family', 'geometry')} for tool in TOOLS if tool['family'] in ('cylinder', 'cone', 'sphere')]
         self.assertEqual(len(solids), 3)
         closed = next({'family': 'profile', 'geometry': tool['geometry']['profile']} for tool in TOOLS if tool['family'] == 'extrusion')
         for tool in (*datums, *solids, closed, changed(closed, ('geometry', 'loops', 0, 'closed'), False)):
@@ -184,8 +201,9 @@ class DocumentTests(unittest.TestCase):
         compiled(Reading.of(whole))
         check_requirements(CONTEXT, {'shape': cq.Solid.makeBox(1, 1, 1)}, Reading.of(REQUIREMENTS['active_invariants']))
         self.assertGreater(len(Reading.looked_for), 60)
-        names = Reading.looked_for - OTHER_NAMES - NOT_WRITTEN
-        names |= {*mesh_edits._OPERATIONS, *mesh_edits._SOLIDS, *mesh_edits._DATUMS}
+        self.assertEqual(Reading.looked_for - OTHER_NAMES - NOT_WRITTEN - TAKEN, set())
+        self.assertEqual(TAKEN - Reading.looked_for, {'name', 'description', 'note'})
+        names = TAKEN | {*mesh_edits._OPERATIONS, *mesh_edits._SOLIDS, *mesh_edits._DATUMS, *mesh_edits._EXTENTS, *mesh_edits._SEGMENTS, *REQUIREMENT_KEYS}
         self.assertEqual({name for name in names if not re.search(f'[`"{{,]{re.escape(name)}["`:]', DOCUMENT)}, set())
 
     def test_optional_keys_have_the_defaults_shown(self):
@@ -205,6 +223,42 @@ class DocumentTests(unittest.TestCase):
                 with self.subTest(family=tool['family'], key=path[-1]):
                     self.assertEqual((without['script'], without['constructions']), (whole['script'], whole['constructions']))
         self.assertEqual(optional, set(re.findall('`([a-z_]+)`', prose)))
+
+    def test_the_geometry_of_every_fit_can_be_copied_into_a_tool(self):
+        section = lambda context, heights: evidence(context, {'kind': 'section', 'planes': [{'origin': [0, 0, z], 'normal': [0, 0, 1]} for z in heights]})
+        flat, strip = [ctx(*grid([[[x, 0, z] for x in range(5)] for z in (0, height)], closed=False)) for height in (7, .02)]
+        disc = ctx(arc(5, 0, 32), [[0, i, i+1] for i in range(1, 31)])
+        plate = ctx(*drilled_plate([[0, 0], [9, 0], [9, 7], [0, 7]], [[[3, 3], [5, 3], [4, 5]]], 'as drawn'))
+        cup = ctx(*turned([[0, 0], [5, 0], [5, 4], [0, 4]], 48))
+        ball = lambda radius: cq.Solid.makeSphere(radius, angleDegrees1=-90, angleDegrees2=90)
+        opening = cq.Workplane('XZ', origin=(0, -25, -5)).rect(8, 5).extrude(-25).edges('|Y').fillet(1.25).val()
+        hollow, ring, screw = recognized(mesh_for(ball(20).cut(ball(17)).cut(opening).clean())), recognized(mesh_for(cq.Solid.makeTorus(10, 2))), recognized(screw_mesh())
+        found = lambda context, family: evidence(context, {'kind': 'recognize', 'scope': 'all', 'families': [family]})
+        sources = {'plane': (flat, None), 'line': (strip, None), 'circle': (disc, None), 'cylinder': (ctx(*cylinder_wall()), None),
+                   'cone': (ctx(*cylinder_wall(top_radius=1)), None), 'sphere': (ctx(*globe(5, 32)), None), 'profile': (plate, section(plate, [3])),
+                   'extrusion': (plate, section(plate, [1, 3])), 'revolution': (cup, None),
+                   **{family: (context, found(context, family)) for family, context in (
+                       ('torus', ring), ('helical_sweep', screw), ('rounded_rectangle_extrusion', hollow), ('concentric_spherical_shell', hollow))}}
+        self.assertEqual(set(sources), {*mesh_edits._SOLIDS, *mesh_edits._DATUMS} - {'box', 'axis'})
+        for family, (context, record) in sources.items():
+            result = fit_evidence(context, [record or evidence(context)], families=[family])
+            self.assertTrue(result['payload'], (family, result['diagnostics']))
+            candidate = {**result['payload'][0], 'id': 'fit'}
+            member = candidate['members'][0]
+            self.assertEqual((member['family'], member['geometry']['kind']), (family, family))
+            decisions = {'extent': {'mode': 'full'} if family == 'torus' else {'mode': 'bounded', 'interval': [0, 1]}, 'material': 'between_surfaces', 'angle_degrees': 90,
+                         'loop_roles': ['outer', 'hole'][:len(member['geometry'].get('profile', member['geometry']).get('loops', []))]}
+            choices = {key: decisions[key] for key in mesh_edits._DECISIONS.get(family, ())}
+            for kind, operation, tool in (('body', 'create', choices), ('construction', 'add', {})):
+                if family not in (mesh_edits._SOLIDS if kind == 'body' else mesh_edits._DATUMS):
+                    continue
+                with self.subTest(family=family, kind=kind):
+                    edit = {'kind': kind, 'operation': operation, **({'construction_id': 'datum'} if kind == 'construction' else {})}
+                    fitted_plan, copied_plan = [compiled({**edit, 'tool': {**source, **tool}}, fit=candidate) for source in
+                                                ({'fit_candidate': 'fit'}, {'family': family, 'geometry': member['geometry']})]
+                    self.assertEqual(copied_plan['script'], fitted_plan['script'])
+                    geometry = lambda plan: plan['constructions'].get('datum', {}).get('geometry')
+                    self.assertEqual(geometry(copied_plan), geometry(fitted_plan))
 
     def test_a_leaning_x_direction_and_the_default_of_a_revolution_about_x_are_as_said(self):
         def same(tool, other):
@@ -246,7 +300,7 @@ class RefusalTests(unittest.TestCase):
                         message = str(error)
                         label = re.match(r'(group|operation \d+(: [a-z_]+)?): ', message)
                         self.assertTrue(label, message)
-                        self.assertRegex(message, 'must |is unknown|does not exist|exists already|is not a parameter|differs from')
+                        self.assertRegex(message, 'must | has no "|does not exist|exists already|is not a parameter|differs from')
                         rest = message[label.end():]
                         self.assertTrue(any(name in rest for name in known) or replacement and any(name in rest for name in self.inside(edit, path)),
                                         (path, replacement, message))
@@ -324,7 +378,7 @@ class RefusalTests(unittest.TestCase):
             (changed(EDITS[4], ('operation',), 'cut'), 'operation must be add for the kind construction'),
             (changed(box, (*geometry, 'size', 0), {'parameter': 'width'}), "tool.geometry.size[0].value is missing; it must be the first value of the new parameter 'width'"),
             (changed(box, (*geometry, 'size', 0), {'value': 5}), 'tool.geometry.size[0].parameter is missing; it must be a name'),
-            (changed(box, (*geometry, 'size', 0), {'parameter': 'width', 'value': 5, 'maximum': 9}), 'tool.geometry.size[0].maximum is unknown'),
+            (changed(box, (*geometry, 'size', 0), {'parameter': 'width', 'value': 5, 'maximum': 9}), 'tool.geometry.size[0].maximum: a parameter has no "maximum"; it takes parameter, value, min, max, fixed'),
             (changed(box, (*geometry, 'size', 0), {'parameter': 'width', 'value': 5, 'max': 4}), "tool.geometry.size[0]: the value 5 of the parameter 'width' must be at most its max 4"),
             (changed(box, (*geometry, 'size', 0), {'parameter': 'width', 'value': 5, 'fixed': 1}), 'tool.geometry.size[0].fixed must be true or false'),
             (changed(box, ('operation',), 'drill'), 'operation must be one of create, fuse, cut'),
@@ -349,7 +403,7 @@ class RefusalTests(unittest.TestCase):
             (changed(cut, ('tool', 'member_id'), 'x'), 'tool.member_id must be the id of one member of fit-...: member-... (cylinder)', plate),
             (changed(cut, ('tool', 'member_id')), 'tool.member_id is missing; it must be the id of one member of fit-...: wall (cylinder), floor (plane)', plate, joint),
             (changed(cut, ('tool', 'member_id'), 'floor'), 'The family of the fitted member must be one of box, cylinder', plate, joint),
-            (changed(cut, ('tool', 'realization'), 'sphere'), 'fit-... geometry.center is missing; it must be three numbers [x, y, z]', plate),
+            (changed(changed(cut, ('tool', 'realization'), 'sphere'), ('tool', 'extent')), 'fit-... geometry.center is missing; it must be three numbers [x, y, z]', plate),
             (profile_cut, 'outline geometry.loops[1].role must be outer or hole; tool.loop_roles gives the roles of all loops', plate, outline),
             (changed(profile_cut, ('tool', 'loop_roles'), ['hole']), 'tool.loop_roles must be a list with outer once and hole for every other loop', plate, outline),
             (EDITS[0], "target_body 'body-main' exists already; give another", plate),
@@ -375,6 +429,109 @@ class RefusalTests(unittest.TestCase):
         with self.assertRaises(EditError) as caught:
             compile_edit(CONTEXT, EMPTY, {'kind': 'body', 'operation': 'program_replace', 'program': 'a = 1\nresult = (\n'})
         self.assertIn('programPath: line 2 is not valid Python', str(caught.exception))
+
+    def test_every_misspelled_key_is_refused_with_its_path(self):
+        cut, revision = next(item for item in revisions() if item[0]['operation'] == 'cut')
+        misspelled = 0
+        for edit, revision in (*revisions(), *((as_edit(tool), EMPTY) for tool in TOOLS), ({**cut, **REQUIREMENTS}, revision),
+                               ({'operation': 'group', 'edits': [cut], 'constraints': REQUIREMENTS['active_invariants']}, revision)):
+            for path in places(edit):
+                if not isinstance(path[-1], str) or len(path) > 1 and path[-2] in ('values', 'body_bindings'):
+                    continue  # A name that the agent gave.
+                misspelled += 1
+                value = edit
+                for key in path:
+                    value = value[key]
+                wrong = (*path[:-1], path[-1]+'s')
+                with self.subTest(path=wrong):
+                    message = self.refusal(changed(changed(edit, path), wrong, value), revision)
+                    # What a place takes is unknown without its kind, operation, family, fit or mode, so that key is named.
+                    if path[-1] in ('kind', 'operation', 'family', 'fit_candidate', 'mode') and ' has no ' not in message:
+                        self.assertRegex(message, re.escape(path_name(path))+' (is missing|names a fit)|tool.extent must be {"mode"')
+                    else:
+                        self.assertIn(f': {path_name(wrong)}: ', message)
+                        self.assertIn(f' has no "{wrong[-1]}"; it takes ', message)
+        self.assertGreater(misspelled, 200)
+
+    def test_no_key_is_ignored_where_it_does_nothing(self):
+        # A key that is read refuses this value, and one that is not read is refused itself.
+        nonsense, extra = {'a': 1}, 0
+        for edit, revision in (*revisions(), *((as_edit(tool), EMPTY) for tool in TOOLS)):
+            objects = [()] + [path for path in places(edit) if path[-1] not in ('values', 'body_bindings')]
+            for path in objects:
+                value = edit
+                for key in path:
+                    value = value[key]
+                if not isinstance(value, dict):
+                    continue
+                for key in sorted((TAKEN | OTHER_NAMES | NOT_WRITTEN | COPIED | {'made_up'}) - set(value)):
+                    extra += 1
+                    try:
+                        compiled(changed(edit, (*path, key), nonsense), revision)
+                    except EditError:
+                        continue
+                    if value.get('operation') == 'program_replace' and key in ('program', 'programPath'):
+                        continue  # The app's own.
+                    self.assertIn('geometry', path, (key, value))
+                    tool = edit
+                    for step in path[:path.index('geometry')]:
+                        tool = tool[step]
+                    # The one loop of an example needs no role.
+                    self.assertIn(key, {'kind', 'role', *mesh_edits._COPIED_LOOP, *mesh_edits._COPIED.get(tool['family'], ())}, (path, value))
+        self.assertGreater(extra, 3000)
+
+    def test_what_a_place_takes_depends_on_its_kind(self):
+        plate = following(compiled(EDITS[0]))
+        box, cylinder, cone, sphere, torus, _, extrusion, revolution, _ = (as_edit(tool) for tool in TOOLS[:9])
+        geometry, extent, loop = ('tool', 'geometry'), ('tool', 'extent'), ('tool', 'geometry', 'profile', 'loops', 0)
+        cut, fillet, update, add, group, replace = EDITS[1:]
+        for edit, expected, *base in [
+                ({**cut, 'radius': 3}, 'operation 0: cut: radius: cut has no "radius"; it takes kind, operation, target_body, feature_id, tool, constraints, active_invariants, completion_obligations', plate),
+                ({**fillet, 'tool': {}}, 'tool: fillet has no "tool"; it takes kind, operation, target_body, feature_id, radius, edges, ', plate),
+                (changed(fillet, ('edges', 0, 'radius'), 1), 'edges[0].radius: an edge has no "radius"; it takes point, max_distance, adjacent_surfaces', plate),
+                ({**update, 'target_body': 'body-main'}, 'target_body: update_parameters has no "target_body"; it takes kind, operation, values, ', plate),
+                ({**add, 'target_body': 'body-main'}, 'target_body: construction has no "target_body"; it takes kind, operation, construction_id, tool, '),
+                (changed(add, extent, {'mode': 'observed'}), 'tool.extent: a construction has no "extent"; it takes family, geometry'),
+                ({**group, 'kind': 'body'}, 'group: kind: group has no "kind"; it takes operation, edits, constraints, active_invariants, completion_obligations'),
+                ({**replace, 'feature_id': 'new'}, 'feature_id: program_replace has no "feature_id"; it takes kind, operation, body_ids, body_bindings, '),
+                ({**box, 'program': PROGRAM}, 'programPath: create has no "programPath"; it takes '),
+                (changed(box, extent, {'mode': 'depth', 'depth': 1}), 'tool.extent: box has no "extent"; it takes family, geometry, realization'),
+                (changed(sphere, ('tool', 'material'), 'between_surfaces'), 'tool.material: sphere has no "material"; it takes family, geometry, realization'),
+                (changed(cylinder, (*geometry, 'slope'), 1), 'tool.geometry.slope: cylinder has no "slope"; it takes origin, axis, radius'),
+                (changed(cylinder, (*geometry, 'height'), 4), 'tool.geometry.height: cylinder has no "height"; it takes origin, axis, radius'),
+                (changed(cylinder, (*extent, 'depth'), 4), 'tool.extent.depth: bounded has no "depth"; it takes mode, interval'),
+                (changed(cone, (*extent, 'margin'), 4), 'tool.extent.margin: depth has no "margin"; it takes mode, depth, start'),
+                (changed(torus, (*extent, 'depth'), 4), 'tool.extent.depth: full has no "depth"; it takes mode'),
+                (changed(cylinder, ('tool', 'member_id'), 'x'), 'tool.member_id: cylinder has no "member_id"; it takes family, geometry, extent, realization'),
+                (changed(cut, ('tool', 'family'), 'cylinder'), 'tool.family: a fitted cylinder has no "family"; it takes fit_candidate, member_id, extent, realization', plate),
+                (changed(extrusion, (*geometry, 'origin'), [0, 0, 1]), 'tool.geometry.origin: extrusion has no "origin"; it takes direction, profile'),
+                (changed(extrusion, (*loop, 'segments', 0, 'mid'), [1, 1]), 'tool.geometry.profile.loops[0].segments[0].mid: line has no "mid"; it takes kind, start, end'),
+                (changed(revolution, (*loop, 'segments'), []), 'tool.geometry.profile.loops[0].segments: a loop with points has no "segments"; it takes closed, points, role'),
+                (changed(revolution, ('tool', 'geometry', 'profile', 'axis'), [0, 0, 1]), 'tool.geometry.profile.axis: the profile has no "axis"; it takes loops')]:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.refusal(edit, *base))
+
+    def test_requirements_take_the_keys_of_their_kind(self):
+        bore = REQUIREMENTS['active_invariants'][-1]
+        wrong = {**changed(bore, ('axial_range',)), 'axial_rang': [0, 8]}
+        expected = 'active_invariants[0].axial_rang: through_bore has no "axial_rang"; it takes id, kind, mandatory, name, description, note, axis, radius, origin, axial_range, tolerance'
+        self.assertIn(expected, self.refusal({**EDITS[0], 'active_invariants': [wrong]}))
+        with self.assertRaises(ValueError) as caught:
+            open_reference(None, units='mm', max_deviation=.01, policy={'active_invariants': [wrong]})
+        self.assertEqual(str(caught.exception), expected)
+        for definitions, place in (({'bore': wrong}, '"bore"'), ([wrong], '0')):
+            with self.assertRaisesRegex(ValueError, re.escape(f'requirement_definitions[{place}].axial_rang: ')):
+                open_reference(None, units='mm', max_deviation=.01, policy={'requirement_definitions': definitions})
+        self.assertIn('active_invariants[0].radius: volume has no "radius"', self.refusal({**EDITS[0], 'active_invariants': [{'id': 'a', 'kind': 'volume', 'radius': 1}]}))
+        # Texts, other names, and all that a kind has which LAD does not check.
+        records = [{**bore, 'name': 'Bore', 'description': 'For the pin', 'note': 'H7', 'mandatory': False, 'through': True}, {'id': 'one', 'kind': 'body_count', 'value': 1},
+                   {'id': 'finish', 'kind': 'surface_finish', 'roughness': 3.2}, {'id': 'later', 'description': 'Round the edges'}]
+        plan = compiled({**EDITS[0], 'completion_obligations': records})
+        self.assertEqual(plan['completion_obligations'], records)
+        # What a revision has already is not judged again.
+        kept = following(plan)
+        kept['state']['active_invariants'] = [wrong]
+        self.assertEqual(compiled(EDITS[3], kept)['active_invariants'], [wrong])
 
     def test_a_requirement_that_cannot_be_checked_names_its_key(self):
         part = {'shape': cq.Solid.makeBox(20, 20, 8)}

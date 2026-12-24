@@ -211,7 +211,8 @@ can still be combined in an atomic edit group.
 
 ## Typed edits and complete programs
 
-The file at `editPath` holds one edit, like each of these lines:
+The file at `editPath` holds one edit, like each of these lines. Keys that do
+nothing at their place are refused.
 
 ```json
 {"kind":"body","operation":"create","target_body":"body-main","feature_id":"base","tool":{"family":"box","geometry":{"size":[{"parameter":"base-width","value":20,"min":1,"max":40},20,8]}}}
@@ -317,8 +318,9 @@ records to these lists, but not change or remove one:
 `cylinder` and `bore` take the keys of `through_bore`, and `bounds` and `volume`
 also a `tolerance`. `origin`, `tolerance`, `axial_range` and each limit of a
 volume are optional. Other kinds remain unresolved. `"mandatory":false` keeps a
-record from deciding final acceptance. A string in a list is the ID of a record
-in the policy's `requirement_definitions`, an object with the records by ID.
+record from deciding final acceptance; `name`, `description` and `note` are text.
+A string in a list is the ID of a record in the policy's `requirement_definitions`,
+an object with the records by ID.
 
 Reference `policyPath` can declare `reference_interpretation`, requirement lists,
 and bounded `fit_policy`, `query_policy`, `compare_policy` settings. Unsupported

@@ -343,6 +343,8 @@ def _cylinder_requirement(shape,requirement):
 _FEATURE_KEYS={"axis":3,"radius":0,"origin":3,"axial_range":2,"tolerance":0},("axis","radius")
 _REQUIREMENT_KEYS={"body_count":({},()),"volume":({"tolerance":0},()),"bounds":({"minimum":3,"maximum":3,"tolerance":0},("minimum","maximum")),
                    "cylinder":_FEATURE_KEYS,"bore":_FEATURE_KEYS,"through_bore":_FEATURE_KEYS}
+# All that each kind says besides what every requirement has.
+REQUIREMENT_KEYS={kind:tuple(numbers) for kind,(numbers,_) in _REQUIREMENT_KEYS.items()}|{"body_count":("count",),"volume":("minimum","maximum","tolerance")}
 
 
 def _check_keys(requirement):

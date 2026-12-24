@@ -15,16 +15,48 @@ import inspect
 import math
 import sys
 
+from mesh_compare import REQUIREMENT_KEYS
+
 
 VERSION = 'program-edits-1'
 _PARAMETER_NAME = '_lad_recon_parameters'
 _MARKER = '# LAD complete reconstruction program: program-edits-1'
 _MAX_SCRIPT_BYTES = 200_000  # Same complete-source limit as worker.validate_spec.
-_SOLIDS = ('box', 'cylinder', 'cone', 'sphere', 'torus', 'concentric_spherical_shell', 'helical_sweep',
-           'extrusion', 'profile', 'rounded_rectangle_extrusion', 'revolution')
-_DATUMS = ('plane', 'line', 'axis', 'circle', 'profile', 'cylinder', 'cone', 'sphere')
-_OPERATIONS = ('create', 'fuse', 'cut', 'intersect', 'fillet', 'update_parameters', 'program_replace')
 _POINT, _DIRECTION = 'three numbers [x, y, z]', 'a direction [x, y, z] other than zero'
+
+# The keys that each place in an edit takes, all of them in mesh-api.md. Any other is refused by _only.
+_REQUIREMENTS = ('constraints', 'active_invariants', 'completion_obligations')
+_GROUP = ('operation', 'edits', *_REQUIREMENTS)
+_CONSTRUCTION = ('kind', 'operation', 'construction_id', 'tool', *_REQUIREMENTS)
+_OPERATIONS = {name: ('kind', 'operation', *keys, *_REQUIREMENTS) for name, keys in {
+    **dict.fromkeys(('create', 'fuse', 'cut', 'intersect'), ('target_body', 'feature_id', 'tool')),
+    'fillet': ('target_body', 'feature_id', 'radius', 'edges'),
+    'update_parameters': ('values',),
+    'program_replace': ('body_ids', 'body_bindings')}.items()}
+_EDGE = ('point', 'max_distance', 'adjacent_surfaces')
+_PARAMETER = ('parameter', 'value', 'min', 'max', 'fixed')
+_REQUIREMENT = ('id', 'kind', 'mandatory', 'name', 'description', 'note')
+_EXTENTS = {'bounded': ('interval',), 'depth': ('depth', 'start'), 'observed': (), 'through_all': ('margin',), 'full': ()}
+_SEGMENTS = {'line': ('start', 'end'), 'arc': ('start', 'mid', 'end'), 'circle': ('center', 'radius')}
+_PROFILE = ('origin', 'normal', 'x_direction', 'loops')
+_ROUND = {'cylinder': ('origin', 'axis', 'radius'), 'cone': ('origin', 'axis', 'radius', 'slope'), 'sphere': ('center', 'radius')}
+# The geometry of each family, and what a tool says besides it.
+_DATUMS = {'plane': ('origin', 'normal', 'x_direction'), 'line': ('origin', 'direction'), 'axis': ('origin', 'direction'),
+           'circle': ('center', 'normal', 'radius'), 'profile': _PROFILE, **_ROUND}
+_SOLIDS = {'box': ('origin', 'x_direction', 'z_direction', 'size'), **_ROUND,
+           'torus': ('center', 'axis', 'major_radius', 'minor_radius'),
+           'concentric_spherical_shell': ('center', 'outer_radius', 'inner_radius'),
+           'helical_sweep': ('origin', 'axis', 'x_direction', 'pitch', 'handedness', 'phase_degrees', 'profile'),
+           'extrusion': ('direction', 'profile'), 'profile': ('direction', *_PROFILE), 'rounded_rectangle_extrusion': ('direction', 'profile'),
+           'revolution': ('origin', 'axis', 'x_direction', 'profile')}
+_DECISIONS = {**dict.fromkeys(('cylinder', 'cone', 'torus'), ('extent',)), 'concentric_spherical_shell': ('material',),
+              **dict.fromkeys(('helical_sweep', 'extrusion', 'profile', 'rounded_rectangle_extrusion'), ('extent', 'loop_roles')),
+              'revolution': ('angle_degrees', 'loop_roles')}
+# What fits write into a geometry besides, so that a copy of it is taken. An observed extent reads the interval.
+_COPIED = {'cone': ('half_angle', 'observed_interval'), 'circle': ('x_direction',),
+           **dict.fromkeys(('cylinder', 'helical_sweep', 'extrusion', 'profile'), ('observed_interval',)),
+           'rounded_rectangle_extrusion': ('observed_interval', 'dimensions'), 'revolution': ('observed_angle_intervals',)}
+_COPIED_LOOP = ('observed', 'inferred_closing_segment', 'inferred_axis_closure')
 
 
 class EditError(ValueError):
@@ -43,6 +75,17 @@ def _need(name, expected, value=None, code='INVALID_EDIT'):
     Only an error's code and message reach the agent, so the message says it all.
     """
     _fail(code, f'{name} is missing; it must be {expected}' if value is None else f'{name} must be {expected}')
+
+
+def _only(value, prefix, owner, keys, also=()):
+    """Refuse a key that does nothing at this place: it was meant to do something, and nothing else would tell.
+
+    `also` are other names of a key and what LAD writes itself. They are taken but not offered.
+    """
+    for key in value:
+        if key not in keys and key not in also:
+            key = 'programPath' if key == 'program' else key  # The app replaces the path by the program.
+            _fail('INVALID_EDIT', f'{prefix}{key}: {owner} has no "{key}"; it takes ' + ', '.join(keys))
 
 
 def _identity(value, name):
@@ -67,10 +110,7 @@ def _resolved(value, state):
 def _number(value, name, state, *, positive=False, nonnegative=False):
     expected = 'a positive number' if positive else 'a number of at least 0' if nonnegative else 'a number'
     if isinstance(value, dict):
-        for field in value:
-            if field not in ('parameter', 'value', 'min', 'max', 'fixed'):
-                _fail('INVALID_EDIT', f'{name}.{field} is unknown; {name} must be {expected}, or an object with '
-                                      'parameter, value and optionally min, max and fixed')
+        _only(value, f'{name}.', 'a parameter', _PARAMETER)
         key = _identity(value.get('parameter'), f'{name}.parameter')
         bindings = state['parameter_bindings']
         if key not in bindings:
@@ -526,8 +566,6 @@ def _fit_tool(tool, resolve_fit, families):
         family = tool.get('family', tool.get('realization'))
         if not isinstance(family, str):
             _need('tool.family', 'one of ' + ', '.join(families) + ', unless tool.fit_candidate names a fit', family)
-        if not isinstance(geometry, dict):
-            _need('tool.geometry', f'an object with the dimensions of the {family}, unless tool.fit_candidate names a fit', geometry)
         return family, copy.deepcopy(geometry), None, []
     identity = _identity(tool['fit_candidate'], 'tool.fit_candidate')
     member_id = tool.get('member_id')
@@ -559,6 +597,55 @@ def _fit_tool(tool, resolve_fit, families):
                   'evidence_ids': copy.deepcopy(candidate.get('evidence_ids', [])),
                   'dependency_fingerprint': candidate.get('dependency_fingerprint')}
     return family, copy.deepcopy(geometry), provenance, copy.deepcopy(member.get('observed_extent', candidate.get('observed_extent')) or [])
+
+
+def _objects(value, name):
+    """The objects of a list with their names. What else a list may hold is refused where it is read."""
+    return [(item, f'{name}[{index}]') for index, item in enumerate(value) if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _check_tool(tool, family, geometry, fitted, families):
+    """Refuse what a tool of this family does not take, before its values are read. The geometry of a fit is LAD's own."""
+    solid = families is _SOLIDS
+    source = ('fit_candidate', 'member_id') if fitted else ('family', 'geometry')
+    keys = (*source, *_DECISIONS.get(family, ()), 'realization') if solid else source
+    owner = 'a construction' if not solid else f'a fitted {family}' if fitted else family
+    _only(tool, 'tool.', owner, keys, () if fitted or 'family' in tool else ('realization',))
+    extent = tool.get('extent')
+    mode = extent.get('mode') if isinstance(extent, dict) else None
+    if isinstance(mode, str) and mode in _EXTENTS:
+        _only(extent, 'tool.extent.', mode, ('mode', *_EXTENTS[mode]))
+    if fitted:
+        return
+    base = 'tool.geometry'
+    if not isinstance(geometry, dict):
+        _need(base, f'an object with the dimensions of the {family}, unless tool.fit_candidate names a fit', geometry)
+    form = family
+    if solid and family in ('extrusion', 'profile', 'rounded_rectangle_extrusion'):  # Each takes a profile in either way.
+        form = 'extrusion' if 'profile' in geometry else 'profile' if 'loops' in geometry else family
+    also = ['kind', *_COPIED.get(family, ())]
+    if solid and tool.get('family', family) != family:  # A copy of one family's geometry, built as another.
+        also += [*_SOLIDS.get(tool['family'], _DATUMS.get(tool['family'], ())), *_COPIED.get(tool['family'], ())]
+    if solid and tool.get('extent') is None and family in ('cylinder', 'cone', 'extrusion', 'profile'):
+        also.append('height')
+    if family == 'revolution' and 'angle_degrees' not in tool:
+        also.append('angle_degrees')
+    if family in ('line', 'axis') and 'direction' not in geometry:
+        also.append('axis')
+    _only(geometry, f'{base}.', family, families[form], also)
+    profile = geometry
+    if 'profile' in families[form] and isinstance(geometry.get('profile'), dict):
+        base, profile = f'{base}.profile', geometry['profile']
+        # A revolution and a helix have their own frame. Their fits write one into the profile too.
+        _only(profile, f'{base}.', 'the profile', ('loops',) if 'axis' in families[form] else _PROFILE, ('kind', *_PROFILE))
+    for loop, where in _objects(profile.get('loops'), f'{base}.loops'):
+        polygon = 'points' in loop
+        _only(loop, f'{where}.', 'a loop with points' if polygon else 'a loop',
+              ('closed', 'points', 'role') if polygon else ('closed', 'points', 'segments', 'role'), _COPIED_LOOP)
+        for segment, part in _objects(loop.get('segments'), f'{where}.segments'):
+            kind = segment.get('kind')
+            if isinstance(kind, str) and kind in _SEGMENTS:
+                _only(segment, f'{part}.', kind, ('kind', *_SEGMENTS[kind]))
 
 
 def _extent(tool, geometry, observed, state, *, through_allowed, height=None):
@@ -606,6 +693,7 @@ def _operand(tool, state, resolve_fit, target, operation):
     if family not in _SOLIDS:
         name = 'tool.realization' if 'realization' in tool else 'tool.family' if provenance is None else 'The family of the fitted member'
         _need(name, 'one of ' + ', '.join(_SOLIDS) + f', not {family}', family, 'UNSUPPORTED_OPERATION')
+    _check_tool(tool, family, geometry, provenance is not None, _SOLIDS)
     base = 'tool.geometry' if provenance is None else f'{provenance["fit_candidate"]} geometry'
     if 'loop_roles' in tool:
         profile_geometry = geometry.get('profile', geometry)
@@ -727,10 +815,23 @@ def _operand(tool, state, resolve_fit, target, operation):
     return expression, realization
 
 
+def check_requirement_keys(record, name):
+    """Refuse a key that a requirement does not take, since without a misspelled limit it checks less.
+
+    A kind that LAD does not check stays unresolved, whatever its keys.
+    """
+    kind = record.get('kind')
+    if 'kind' not in record:
+        _only(record, f'{name}.', 'a requirement', _REQUIREMENT, {key for keys in REQUIREMENT_KEYS.values() for key in keys})
+    elif isinstance(kind, str) and kind in REQUIREMENT_KEYS:
+        also = ('value',) if kind == 'body_count' and 'count' not in record else ('through',) if 'axis' in REQUIREMENT_KEYS[kind] else ()
+        _only(record, f'{name}.', kind, (*_REQUIREMENT, *REQUIREMENT_KEYS[kind]), also)
+
+
 def _merge_requirements(state, edit, prefix=''):
     # Omission never disables an established obligation or invariant.  The
     # initial vocabulary only adds/replaces records by an explicit stable ID.
-    for name in ('constraints', 'active_invariants', 'completion_obligations'):
+    for name in _REQUIREMENTS:
         if name not in edit:
             continue
         incoming = edit[name]
@@ -747,6 +848,7 @@ def _merge_requirements(state, edit, prefix=''):
                 continue
             if not isinstance(record, dict):
                 _need(where, "an object with id and kind, or the ID of one of the policy's requirement_definitions", record)
+            check_requirement_keys(record, where)
             identity = _identity(record.get('id'), f'{where}.id')
             matches = [i for i, value in enumerate(old) if (value if isinstance(value, str) else value.get('id')) == identity]
             if matches and old[matches[0]] != record:
@@ -817,6 +919,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
     dependencies, evolution, normalized, changes = [], [], [], {'body': False, 'construction': False}
     grouped = edit.get('operation') == 'group'
     if grouped:
+        _only(edit, 'group: ', 'group', _GROUP)
         _merge_requirements(state, edit, 'group: ')
     edits = edit.get('edits') if grouped else [edit]
     if not isinstance(edits, list) or not 1 <= len(edits) <= 64:
@@ -834,6 +937,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             if kind == 'construction':
                 if action not in ('add', 'create'):
                     _need('operation', 'add for the kind construction', action, 'UNSUPPORTED_OPERATION')
+                _only(operation, '', kind, _CONSTRUCTION)
                 identity = _identity(operation.get('construction_id'), 'construction_id')
                 if identity in state['constructions']:
                     _fail('AMBIGUOUS_ENTITY', f'construction_id {identity!r} exists already; give another')
@@ -841,6 +945,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 if family not in _DATUMS:
                     _need('tool.family' if provenance is None else 'The family of the fitted member',
                           'one of ' + ', '.join(_DATUMS) + f' for a construction, not {family}', family, 'UNSUPPORTED_OPERATION')
+                _check_tool(operation['tool'], family, geometry, provenance is not None, _DATUMS)
                 base = 'tool.geometry' if provenance is None else f'{provenance["fit_candidate"]} geometry'
                 vec = lambda key, default=None, direction=False: _vector(geometry.get(key, default), f'{base}.{key}', state, direction=direction)
                 num = lambda key, **limits: _number(geometry.get(key), f'{base}.{key}', state, **limits)
@@ -871,8 +976,11 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 normalized.append({'kind': kind, 'operation': action, 'construction_id': identity})
                 evolution.append({'entity': identity, 'relationship': 'generated', 'category': 'construction'})
                 continue
-            if action not in _OPERATIONS:
+            if not isinstance(action, str) or action not in _OPERATIONS:
                 _need('operation', 'one of ' + ', '.join(_OPERATIONS) + ' for the kind body', action, 'UNSUPPORTED_OPERATION')
+            also = [other for other, name in (('body_id', 'target_body'), ('edge_anchors', 'edges'))
+                    if name in _OPERATIONS[action] and name not in operation]
+            _only(operation, '', action, _OPERATIONS[action], also + ['program', 'programPath'] * (action == 'program_replace'))
             if action == 'program_replace':
                 if grouped and 'program' not in operation:
                     _fail('UNSUPPORTED_OPERATION', 'program_replace takes the file at programPath only outside a group')
@@ -935,6 +1043,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                     where = f'edges[{position}]'
                     if not isinstance(anchor, dict):
                         _need(where, 'an object with point, max_distance and optionally adjacent_surfaces', anchor)
+                    _only(anchor, f'{where}.', 'an edge', _EDGE)
                     item = {'point': _vector(anchor.get('point'), f'{where}.point', state),
                             'max_distance': _number(anchor.get('max_distance'), f'{where}.max_distance', state, positive=True)}
                     if 'adjacent_surfaces' in anchor:

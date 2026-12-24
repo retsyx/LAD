@@ -142,7 +142,7 @@ final class CADMeshQuotaTests: XCTestCase {
         let plane = try await task.fit(start, [evidence], ["plane"])
         let datum: [String: Any] = ["kind": "construction", "operation": "add", "construction_id": "top", "tool": ["fit_candidate": plane]]
         // The step names the fit, and its program outlasts everything here.
-        let arguments = try task.stage(["kind": "body", "operation": "program_replace", "feature_id": plane],
+        let arguments = try task.stage(["kind": "body", "operation": "program_replace", "body_ids": [plane]],
                                        program: "import time\ntime.sleep(300)\nresult = cq.Solid.makeBox(1, 1, 1)\n")
         var ended = false
         let running = Task {
