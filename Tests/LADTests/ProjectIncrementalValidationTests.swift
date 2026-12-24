@@ -143,7 +143,7 @@ final class ProjectIncrementalValidationTests: XCTestCase {
         value.messages[0].attachments = [SourceAttachment(name: "Sketch.png", path: "/missing/Sketch.png", content: "",
                                                           sha256: SHA256.hexDigest(bytes), imageData: bytes)]
         XCTAssertNoThrow(try ProjectStore.validate(value), "Saving and opening don't decode a saved image again.")
-        value.messages[0].attachments![0].name = "Sketch.gif"
+        value.messages[0].attachments![0].name = "Sketch.txt"
         XCTAssertThrowsError(try ProjectStore.validate(value))
     }
 
