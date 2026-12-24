@@ -52,6 +52,13 @@ large arrays and source/program contents are omitted from tool text. Read those
 files when planning. Editable copies do not mutate trusted handles. Input
 errors are MCP errors; useful geometric failures remain `partial` results.
 
+A task keeps a limited amount of records. LAD makes room by removing the oldest
+`recordPath` files and releasing the evidence, fits, previews and comparisons
+used longest ago. It keeps references, revisions and accepted comparisons, and
+releases what a revision was built from last. A call that names a released
+record says so. Repeating an inspection or a fit gives the same ID again, and
+its record file; an edit gives a new preview.
+
 ## Inspection queries
 
 Write the typed query to a workspace JSON file. Examples:
