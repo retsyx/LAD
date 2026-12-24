@@ -50,11 +50,11 @@ enum SourceImport {
     static let maximumTotalBytes = 2_097_152
     static let maximumFiles = 4
     static let maximumImages = 10
-    static let maximumImageFileBytes = 20 * 1_048_576
+    static let maximumImageFileBytes = 40 * 1_048_576
     /// What a TIFF or BMP may take before it becomes a PNG: the most pixels an
     /// image may have, uncompressed.
     static let maximumUncompressedImageFileBytes = 256 * 1_048_576
-    static let maximumImageTotalBytes = 64 * 1_048_576
+    static let maximumImageTotalBytes = 128 * 1_048_576
     static let maximumAttachmentCount = maximumFiles + maximumImages
     static let maximumNameBytes = 1_024
     static let maximumImagePixels = 64_000_000
@@ -85,7 +85,7 @@ enum SourceImport {
         let ext: String
         if info.type != .tiff, info.type != .bmp {
             guard data.count <= maximumImageFileBytes else {
-                throw LADError.message("Choose an image no larger than 20 MiB.")
+                throw LADError.message("Choose an image no larger than \(maximumImageFileBytes / 1_048_576) MiB.")
             }
             guard let suffix = info.type == .jpeg ? "jpg" : info.type.preferredFilenameExtension else {
                 throw LADError.message("The image's format is not supported.")
@@ -112,7 +112,7 @@ enum SourceImport {
             bytes = encoded as Data
             ext = "png"
             guard bytes.count <= maximumImageFileBytes else {
-                throw LADError.message("This image is larger than 20 MiB as a PNG. Attach it as a JPEG or HEIC file instead.")
+                throw LADError.message("This image is larger than \(maximumImageFileBytes / 1_048_576) MiB as a PNG. Attach it as a JPEG or HEIC file instead.")
             }
         }
         let id = UUID()
@@ -146,7 +146,7 @@ enum SourceImport {
             throw LADError.message("Attach at most four source files, totaling no more than 2 MiB, per request.")
         }
         guard images.count <= maximumImages, images.reduce(0, { $0 + $1.byteCount }) <= maximumImageTotalBytes else {
-            throw LADError.message("Attach at most ten images, totaling no more than 64 MiB, per request.")
+            throw LADError.message("Attach at most ten images, totaling no more than \(maximumImageTotalBytes / 1_048_576) MiB, per request.")
         }
         for attachment in attachments {
             guard !attachment.name.isEmpty, attachment.name.utf8.count <= maximumNameBytes,
@@ -156,7 +156,7 @@ enum SourceImport {
             if attachment.isImage {
                 guard attachment.content.isEmpty, attachment.byteCount > 0, attachment.byteCount <= maximumImageFileBytes,
                       isImageExtension(attachment.fileExtension) else {
-                    throw LADError.message("An attached image is empty, invalid, or exceeds the 20 MiB image limit.")
+                    throw LADError.message("An attached image is empty, invalid, or exceeds the \(maximumImageFileBytes / 1_048_576) MiB image limit.")
                 }
             } else {
                 guard attachment.byteCount > 0, attachment.byteCount <= maximumFileBytes else {
@@ -168,7 +168,7 @@ enum SourceImport {
 
     private static func imageSource(_ data: Data) throws -> (source: CGImageSource, type: UTType, width: Int, height: Int) {
         guard !data.isEmpty, data.count <= maximumUncompressedImageFileBytes else {
-            throw LADError.message("Choose an image no larger than 20 MiB.")
+            throw LADError.message("Choose an image no larger than \(maximumImageFileBytes / 1_048_576) MiB.")
         }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source),
@@ -257,7 +257,7 @@ enum SourceImport {
                 do { attachment = try imageAttachment(data: data, name: url.lastPathComponent, path: url.path) }
                 catch { throw failure(error.localizedDescription, path: url.path) }
                 guard attachment.byteCount <= maximumImageTotalBytes - imageBytes else {
-                    throw LADError.message("Image attachments exceed the 64 MiB total limit.")
+                    throw LADError.message("Image attachments exceed the \(maximumImageTotalBytes / 1_048_576) MiB total limit.")
                 }
                 imageBytes += attachment.byteCount
                 attachments.append(attachment)

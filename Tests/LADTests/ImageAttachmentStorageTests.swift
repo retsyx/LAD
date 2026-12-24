@@ -77,7 +77,9 @@ final class ImageAttachmentStorageTests: XCTestCase {
     }
 
     func testTheSizeLimitAppliesToWhatIsSaved() throws {
-        // 3000 x 2400 uncompressed pixels take 28 MB, and next to nothing as a PNG when they are all alike.
+        XCTAssertEqual(SourceImport.maximumImageFileBytes, 40 * 1_048_576)
+        XCTAssertEqual(SourceImport.maximumImageTotalBytes, 128 * 1_048_576)
+        // 4000 x 3600 uncompressed pixels take over 43 MB, and next to nothing as a PNG when they are all alike.
         let directory = try temporaryDirectory()
         let plain = try largeTIFF(noise: false)
         XCTAssertGreaterThan(plain.count, SourceImport.maximumImageFileBytes)
@@ -88,7 +90,8 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertLessThan(image.byteCount, SourceImport.maximumFileBytes)
 
         XCTAssertThrowsError(try SourceImport.imageAttachment(data: largeTIFF(noise: true))) { error in
-            XCTAssertTrue(error.localizedDescription.contains("JPEG or HEIC"), error.localizedDescription)
+            XCTAssertEqual(error.localizedDescription,
+                           "This image is larger than 40 MiB as a PNG. Attach it as a JPEG or HEIC file instead.")
         }
         let photo = try imageData(type: .jpeg) + Data(count: SourceImport.maximumImageFileBytes)
         XCTAssertThrowsError(try SourceImport.imageAttachment(data: photo))
@@ -123,9 +126,12 @@ final class ImageAttachmentStorageTests: XCTestCase {
         oversized.imageData = Data(repeating: 0, count: SourceImport.maximumImageFileBytes + 1)
         XCTAssertThrowsError(try SourceImport.validateAttachments([oversized]))
         var large = image
-        large.imageData = image.data + Data(repeating: 0, count: 14 * 1_048_576)
+        large.imageData = image.data + Data(count: SourceImport.maximumImageTotalBytes / 5)
         let tooMuch = (0..<5).map { _ -> SourceAttachment in var copy = large; copy.id = UUID(); return copy }
-        XCTAssertThrowsError(try SourceImport.validateAttachments(tooMuch))
+        XCTAssertNoThrow(try SourceImport.validateAttachments(Array(tooMuch.dropLast())))
+        XCTAssertThrowsError(try SourceImport.validateAttachments(tooMuch)) { error in
+            XCTAssertEqual(error.localizedDescription, "Attach at most ten images, totaling no more than 128 MiB, per request.")
+        }
     }
 
     func testCorruptBinaryAndOversizedImagesAreRejectedWhenAttached() throws {
@@ -242,7 +248,7 @@ final class ImageAttachmentStorageTests: XCTestCase {
     }
 
     private func largeTIFF(noise: Bool) throws -> Data {
-        let width = 3_000, height = 2_400
+        let width = 4_000, height = 3_600
         var pixels = [UInt8](repeating: 128, count: width * height * 4)
         if noise { arc4random_buf(&pixels, pixels.count) }
         let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))

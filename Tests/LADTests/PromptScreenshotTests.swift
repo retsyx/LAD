@@ -75,8 +75,8 @@ final class PromptScreenshotTests: XCTestCase {
 
     func testAScreenshotOverTheImageLimitAsksForASmallerRegion() throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("Screenshots require macOS 14.4.") }
-        // Noise doesn't compress, so 2,900 pixels square encode to over 20 MiB.
-        let side = 2_900
+        // Noise doesn't compress, so 3,900 pixels square encode to over 40 MiB.
+        let side = 3_900
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
         pixels.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
         let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
@@ -85,7 +85,7 @@ final class PromptScreenshotTests: XCTestCase {
                                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
                                           provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
         XCTAssertThrowsError(try PromptScreenshot.pngData(of: image)) { error in
-            XCTAssertEqual(error.localizedDescription, "The screenshot exceeds the 20 MiB image limit. Drag a smaller region.")
+            XCTAssertEqual(error.localizedDescription, "The screenshot exceeds the 40 MiB image limit. Drag a smaller region.")
         }
     }
 
