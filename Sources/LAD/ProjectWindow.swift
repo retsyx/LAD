@@ -431,58 +431,66 @@ final class ProjectWindowCoordinator: ObservableObject {
                 if session.state === entry.state { entry.state.continueShowing() }
             }
             guard replacementIsCurrent(token, in: id, session: session) else { return }
-            do {
-                let target = try await replacementTarget(at: canonical, in: id, token: token)
+            let outgoing = session.state, name = url.deletingPathExtension().lastPathComponent
+            let target: ReplacementTarget
+            do { target = try await replacementTarget(at: canonical, in: id, token: token) }
+            catch {
                 guard replacementIsCurrent(token, in: id, session: session) else { return }
-                let outgoing = session.state
-                if !hasOtherWindow(for: outgoing, excluding: id) { try await flushProject(outgoing) }
-                guard replacementIsCurrent(token, in: id, session: session) else { return }
-
-                let incoming: AppState
-                var source: URL
-                switch target {
-                case .open(let state, let url):
-                    // Its other window may have closed during the outgoing
-                    // flush. Await that save before sharing the document again.
-                    if let closing = closeTasks.values.first(where: { $0.state === state }) {
-                        await closing.task.value
-                    }
-                    guard replacementIsCurrent(token, in: id, session: session) else { return }
-                    incoming = state
-                    source = hasWindow(for: state) ? url : Self.canonicalURL(state.projectURL ?? url)
-                case .package(let project, let url):
-                    source = url
-                    // Two simultaneous drops must converge on a single writer.
-                    if let existing = entryID(matching: url), let state = entries[existing]?.state {
-                        // Another window may still be reading this package. Use
-                        // our validated snapshot to finish that same document,
-                        // canceling its stale read instead of sharing empty state.
-                        if !hasLoadedProject(state) { loadExistingProject(state, project, url) }
-                        incoming = state
-                    } else if let closingToken = closingURLs[url], let closing = closeTasks[closingToken] {
-                        await closing.task.value
-                        guard replacementIsCurrent(token, in: id, session: session) else { return }
-                        source = Self.canonicalURL(closing.state.projectURL ?? url)
-                        incoming = hasLoadedProject(closing.state) ? closing.state : loadProject(project, source)
-                    } else {
-                        incoming = loadProject(project, url)
-                    }
-                }
-                guard replacementIsCurrent(token, in: id, session: session) else { return }
-                var aliases = Set<URL>()
-                for other in entries.values where other.state === incoming {
-                    aliases.formUnion(other.inheritedAliases)
-                }
-                aliases.formUnion(adoptClosedState(incoming))
-                entries[id] = Entry(session: session, sourceURL: source, inheritedAliases: aliases)
-                session.sourceURL = source
-                session.state = incoming
-                if !hasWindow(for: outgoing) { outgoing.setActiveProject(false) }
-                focus(id)
-            } catch {
-                guard replacementIsCurrent(token, in: id, session: session) else { return }
-                session.state.error = "Unable to open design. \(error.localizedDescription)"
+                outgoing.error = "Unable to open “\(name)”. \(error.localizedDescription)"
+                return
             }
+            guard replacementIsCurrent(token, in: id, session: session) else { return }
+            if !hasOtherWindow(for: outgoing, excluding: id) {
+                do { try await flushProject(outgoing) }
+                catch {
+                    guard replacementIsCurrent(token, in: id, session: session) else { return }
+                    outgoing.error = "“\(name)” was not opened because “\(outgoing.projectDisplayName)” in this window could not be saved. \(error.localizedDescription)"
+                    return
+                }
+                guard replacementIsCurrent(token, in: id, session: session) else { return }
+            }
+
+            let incoming: AppState
+            var source: URL
+            switch target {
+            case .open(let state, let url):
+                // Its other window may have closed during the outgoing
+                // flush. Await that save before sharing the document again.
+                if let closing = closeTasks.values.first(where: { $0.state === state }) {
+                    await closing.task.value
+                }
+                guard replacementIsCurrent(token, in: id, session: session) else { return }
+                incoming = state
+                source = hasWindow(for: state) ? url : Self.canonicalURL(state.projectURL ?? url)
+            case .package(let project, let url):
+                source = url
+                // Two simultaneous drops must converge on a single writer.
+                if let existing = entryID(matching: url), let state = entries[existing]?.state {
+                    // Another window may still be reading this package. Use
+                    // our validated snapshot to finish that same document,
+                    // canceling its stale read instead of sharing empty state.
+                    if !hasLoadedProject(state) { loadExistingProject(state, project, url) }
+                    incoming = state
+                } else if let closingToken = closingURLs[url], let closing = closeTasks[closingToken] {
+                    await closing.task.value
+                    guard replacementIsCurrent(token, in: id, session: session) else { return }
+                    source = Self.canonicalURL(closing.state.projectURL ?? url)
+                    incoming = hasLoadedProject(closing.state) ? closing.state : loadProject(project, source)
+                } else {
+                    incoming = loadProject(project, url)
+                }
+            }
+            guard replacementIsCurrent(token, in: id, session: session) else { return }
+            var aliases = Set<URL>()
+            for other in entries.values where other.state === incoming {
+                aliases.formUnion(other.inheritedAliases)
+            }
+            aliases.formUnion(adoptClosedState(incoming))
+            entries[id] = Entry(session: session, sourceURL: source, inheritedAliases: aliases)
+            session.sourceURL = source
+            session.state = incoming
+            if !hasWindow(for: outgoing) { outgoing.setActiveProject(false) }
+            focus(id)
         }
         let replacement = Replacement(token: token, state: entry.state, task: task)
         replacements[id] = replacement

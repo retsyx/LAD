@@ -4174,7 +4174,8 @@ final class AppState {
                 if let warning { error = warning }
             } catch {
                 guard operationID == token else { return }
-                continueWithNewProject(activity: "Ready", error: "Unable to open design. \(error.localizedDescription)")
+                continueWithNewProject(activity: "Ready", error: error is ProjectUnavailable ? error.localizedDescription
+                    : "Unable to open “\(url.deletingPathExtension().lastPathComponent)”. \(error.localizedDescription)")
             }
         }
     }
