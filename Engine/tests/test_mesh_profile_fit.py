@@ -228,6 +228,97 @@ class OutlineFitTests(unittest.TestCase):
 
 
 
+class ExtrusionFitTests(unittest.TestCase):
+    BOX=[[0,0],[20,0],[20,12],[0,12]]
+
+    def extrusions(self,vertices,triangles,pose,heights,**options):
+        scale=POSES[pose][2];context=reference(posed(vertices,pose),triangles,.05*scale,**options)
+        return fit(context,[sections(context,pose,heights)],families=["extrusion"])
+
+    def swept(self,outline,moved,levels):
+        """The walls of an outline that `moved(points, fraction)` changes along ten units of height."""
+        outline=np.asarray(outline,float);rows=[np.column_stack((moved(outline,k/levels),np.full(len(outline),10*k/levels))) for k in range(levels+1)];n=len(outline)
+        return np.vstack(rows),np.array([t for k in range(levels) for i in range(n) for a,b in [(k*n+i,k*n+(i+1)%n)] for t in ([a,b,b+n],[a,b+n,a+n])])
+
+    def cut(self,tool):
+        vertices,triangles=cq.Workplane("XY").box(20,12,10,centered=False).cut(tool).val().tessellate(.01,.2)
+        return np.array([v.toTuple() for v in vertices]),np.array(triangles)
+
+    def test_the_same_outline_at_any_two_heights_is_an_extrusion(self):
+        for name,outline,holes in (("box",self.BOX,[]),("L",[[0,0],[20,0],[20,5],[5,5],[5,14],[0,14]],[]),("slot",slot(12,4,16),[]),("hexagon",regular(6,5),[]),("round",regular(48,5),[]),
+                                   ("drilled plate",self.BOX,[regular(26,3,center=(8,6)),regular(26,1.5,center=(15,4))])):
+            for pose in POSES:
+                scale=POSES[pose][2];vertices,triangles=drilled_plate(outline,holes,pose)
+                for heights in ((2.03,7.9),(.01,9.99),(5,5.3),(1,3,9)):
+                    with self.subTest(name=name,pose=pose,heights=heights):
+                        context=reference(vertices,triangles,.05*scale);result=fit(context,[sections(context,pose,heights)],families=["extrusion"])
+                        self.assertEqual((result["status"],len(result["payload"])),("ok",1));member=result["payload"][0]["members"][0]
+                        low,high=member["geometry"]["observed_interval"];self.assertAlmostEqual((high-low)/scale,heights[-1]-heights[0],places=6)
+                        self.assertEqual(result["payload"][0]["unresolved_evidence"],[]);self.assertLess(member["fit_report"]["sampled_maximum"],.05*scale)
+                        if heights!=(2.03,7.9):continue
+                        loops=member["geometry"]["profile"]["loops"];areas=[abs(signed_area([segment.get("start") for segment in loop["segments"]])) if len(loop["segments"])>1 else math.pi*loop["segments"][0]["radius"]**2 for loop in loops]
+                        body=built(member,extent={"mode":"bounded","interval":[-2.03*scale,7.97*scale]},**({"loop_roles":["outer" if area==max(areas) else "hole" for area in areas]} if holes else {}))
+                        # Arcs hold a little more than the chords that the mesh draws them with.
+                        exact=10*(abs(signed_area(outline))-sum(abs(signed_area(hole)) for hole in holes))
+                        self.assertAlmostEqual(body.Volume()/scale**3/exact,1,delta=5e-3)
+                        box=body.BoundingBox();size=np.ptp(vertices,axis=0)
+                        for got,value in zip((box.xlen,box.ylen,box.zlen),size):self.assertAlmostEqual(got/scale,value/scale,delta=.06)
+
+    def test_walls_that_lean_twist_or_swell_are_not_an_extrusion_however_close_the_sections(self):
+        def leaning(p,f):return p+[f,0]
+        def growing(p,f):return p+(p-p.mean(axis=0))/np.abs(p-p.mean(axis=0)).max(axis=0)*f
+        def turning(angle):return lambda p,f:(p-p.mean(axis=0))@turned_about([0,0,1],angle*f)[:2,:2].T+p.mean(axis=0)
+        def swelling(p,f):return p+(p-p.mean(axis=0))*.4*f*(1-f)
+        square=[[-5,-5],[5,-5],[5,5],[-5,5]];cases=[]
+        for levels in (1,30):
+            cases+=[("lean",self.BOX,leaning,levels,((1,9),(4,6),(5,5.3))),("taper",self.BOX,growing,levels,((1,9),(4,6),(5,5.3))),("round taper",regular(48,5),growing,levels,((1,9),(4,6),(5,5.3))),
+                    ("coarse taper",regular(8,5),lambda p,f:p*(1-.06*f),levels,((1,9),(9,1),(5,5.5))),
+                    ("twist",square,turning(.3),levels,((1,9),(5,5.3))),("quarter turn",square,turning(math.pi/2),levels,((.0005,9.9995),))]
+        cases.append(("barrel",regular(48,5),swelling,30,((1,9),(3,7))))
+        for name,outline,moved,levels,spans in cases:
+            for pose in ("as drawn","tilted STL") if levels==1 else ("small",):
+                for heights in spans:
+                    with self.subTest(name=name,levels=levels,pose=pose,heights=heights):
+                        result=self.extrusions(*self.swept(outline,moved,levels),pose,heights)
+                        self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"] if d["code"]!="ARCS_OR_STRAIGHT_SIDES"]),("no_result",["NOT_ONE_EXTRUSION","NO_ACCEPTABLE_FIT"]))
+        # A taper within the tolerance is one, and the report has its size.
+        result=self.extrusions(*self.swept(self.BOX,lambda p,f:p+[.04*f,0],1),"as drawn",(1,9))
+        self.assertEqual(result["status"],"ok");self.assertAlmostEqual(result["payload"][0]["members"][0]["fit_report"]["sampled_maximum"],.036,places=6)
+
+    def test_what_lies_between_equal_sections_is_part_of_the_answer(self):
+        across=cq.Workplane("XY").box(30,30,2,centered=False)
+        parts={"side hole":(cq.Workplane("XZ").center(10,5).circle(2).extrude(-30),(1,9)),"gap":(across.translate((-5,-5,4)),(1,9)),
+               "groove":(across.translate((-5,11,4)),(1,9)),"cavity":(cq.Workplane("XY").box(8,5,4,centered=False).translate((5,4,3)),(1,9))}
+        for name,(tool,heights) in parts.items():
+            for pose in ("as drawn","tilted STL"):
+                with self.subTest(name=name,pose=pose):
+                    vertices,triangles=self.cut(tool);result=self.extrusions(vertices,triangles,pose,heights)
+                    self.assertEqual((result["status"],result["diagnostics"][0]["code"]),("no_result","NOT_ONE_EXTRUSION"))
+                    result=self.extrusions(vertices,triangles,pose,heights,fit_policy={"allow_partial":True});self.assertEqual(result["status"],"partial")
+                    # Exactly the triangles that reach into the plate's walls are left unexplained.
+                    listed={item["triangle_id"] for item in result["payload"][0]["unresolved_evidence"]};corners=vertices[triangles]
+                    away=np.minimum.reduce([corners[:,:,0],20-corners[:,:,0],corners[:,:,1],12-corners[:,:,1]]).max(axis=1)
+                    self.assertTrue(listed);self.assertTrue(set(np.flatnonzero((away>.05)&(corners[:,:,2].max(axis=1)>1)&(corners[:,:,2].min(axis=1)<9)))<=listed)
+                    # The straight part below is an extrusion.
+                    self.assertEqual(self.extrusions(vertices,triangles,pose,(.5,2.5))["status"],"ok")
+
+    def test_sections_with_another_number_of_outlines_never_match(self):
+        vertices,triangles=self.cut(cq.Workplane("XY").center(8,6).circle(2).extrude(6))
+        for heights in ((1,9),(9,1)):
+            for options in ({},{"fit_policy":{"allow_partial":True}}):
+                with self.subTest(heights=heights,options=options):
+                    result=self.extrusions(vertices,triangles,"as drawn",heights,**options)
+                    self.assertEqual((result["status"],result["diagnostics"][0]["code"]),("no_result","NOT_ONE_EXTRUSION"))
+
+    def test_a_coarse_cylinder_is_an_extrusion_of_its_sides_or_of_a_circle(self):
+        for count,readings in ((8,["l"*8,"c"]),(14,["c"])):
+            for pose in POSES:
+                with self.subTest(count=count,pose=pose):
+                    result=self.extrusions(*walls([regular(count,5)]),pose,(2.03,7.9))
+                    self.assertEqual([kinds(c["members"][0]["geometry"]["profile"]["loops"][0]) for c in result["payload"]],readings)
+                    self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"]]),("partial",["ARCS_OR_STRAIGHT_SIDES"]))
+
+
 class RevolutionFitTests(unittest.TestCase):
     def test_bodies_that_reach_the_axis_can_be_built_from_their_fits(self):
         rng=np.random.default_rng(5)

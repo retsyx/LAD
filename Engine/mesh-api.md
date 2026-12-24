@@ -171,6 +171,12 @@ meshed arc: when they leave the arc by more than the allowed deviation, the fit 
 `partial` and has a candidate with straight sides (up to 12) and one with arcs,
 marked `arcs_or_straight_sides`.
 
+An `extrusion` needs two or more parallel sections with the same closed outlines.
+They and the source surface between them must keep to the profile within the fitting
+tolerance; otherwise `NOT_ONE_EXTRUSION` says by how much they leave it. With
+`allow_partial` it is returned all the same and the triangles that differ are in
+`unresolved_evidence`.
+
 A revolution turns its profile, in radius and height coordinates, counterclockwise
 about `axis` by `angle_degrees`. It starts in the half plane of `x_direction`, of
 which only the part perpendicular to the axis counts. The default is `[1,0,0]`, or

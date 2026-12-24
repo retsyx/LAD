@@ -402,7 +402,7 @@ def _explains(support,partial):
 
 
 def _profiles_from_sections(evidence,tolerance,allowance):
-    """The first section's outline, once for each reading of it, with the greatest deviation."""
+    """The first section's outline, once for each reading of it, with the greatest deviation and no differing triangles."""
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source")]
     section=next((s for s in sections if s.get("curves")),None)
     if section is None or section.get("branches"):return []
@@ -419,7 +419,7 @@ def _profiles_from_sections(evidence,tolerance,allowance):
         # addressable and are not silently filled into an arbitrary sketch.
         loops=[{"closed":closed,"segments":segments,"observed":True,"inferred_closing_segment":False,"role":"unclassified_nested_or_disconnected" if i else "outer"}
                for i,((_,closed),segments) in enumerate(zip(outlines,fitted))]
-        result.append(({"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},error))
+        result.append(({"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},error,[]))
     return result
 
 
@@ -649,38 +649,95 @@ def _revolution(context,evidence,data,tolerance,allowance):
         geometry={"kind":"revolution","origin":center.tolist(),"axis":axis.tolist(),"x_direction":radial.tolist(),
                   "profile":{"kind":"profile","origin":center.tolist(),"normal":normal.tolist(),"x_direction":radial.tolist(),"loops":loops},
                   "observed_angle_intervals":merged}
-        if best is None or error<best[1]:best=geometry,error
+        if best is None or error<best[1]:best=geometry,error,[]
     return [best] if best else []
 
 
-def _generated_candidates(family,evidence,tolerance,context,data):
-    """Each reading of the evidence as this family: its geometry, greatest deviation and ambiguities, and diagnostics."""
+def _generated_candidates(family,evidence,tolerance,context,data,partial):
+    """Each reading of the evidence as this family: its geometry, greatest deviation, ambiguities and differing triangles; and diagnostics."""
     allowance=max(tolerance,float(context.get("max_deviation",0)))
     found=_revolution(context,evidence,data,tolerance,allowance) if family=="revolution" else _profiles_from_sections(evidence,tolerance,allowance)
-    coarse=[error>allowance for _,error in found];notes=[]
-    if any(coarse):
-        notes=[diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The mesh runs straight up to {max(error for _,error in found):.3g} mm from the arcs of a returned {family}, more than the {allowance:.3g} mm allowed. A coarsely meshed round shape and one with straight sides look the same. "
+    found=[(reading,reading[1]>allowance) for reading in found];notes=[]
+    if any(doubtful for _,doubtful in found):
+        notes=[diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The mesh runs straight up to {max(error for (_,error,_),_ in found):.3g} mm from the arcs of a returned {family}, more than the {allowance:.3g} mm allowed. A coarsely meshed round shape and one with straight sides look the same. "
                           "Use the arcs only where the design is known to be round; no part made with them can agree with this mesh.",evidence_refs=[evidence.get("id")])]
-    if family=="extrusion":found=[_extrusion(evidence,*profile,tolerance) for profile in found]
-    return [(*reading,["unobserved_extents"]+["arcs_or_straight_sides"]*doubtful) for reading,doubtful in zip(found,coarse) if reading],notes
+    if family=="extrusion":
+        checked=[(*_extrusion(context,evidence,geometry,error,tolerance),doubtful) for (geometry,error,_),doubtful in found]
+        found=[(reading,doubtful) for reading,mismatch,doubtful in checked if reading and (partial or not mismatch)]
+        mismatch=next((text for _,text,_ in checked if text),None)
+        if mismatch and (partial or not found):notes.append(diagnostic("NOT_ONE_EXTRUSION",mismatch,evidence_refs=[evidence.get("id")]))
+    return [(geometry,error,["unobserved_extents"]+["arcs_or_straight_sides"]*doubtful,differing) for (geometry,error,differing),doubtful in found],notes
 
 
-def _extrusion(evidence,geometry,error,tolerance):
+def _outline_distance(points,outlines):
+    """Distance from plane points to the nearest straight segment of closed outlines."""
+    start=np.vstack(outlines);edge=np.vstack([np.roll(outline,-1,axis=0) for outline in outlines])-start;length=np.maximum(np.sum(edge*edge,axis=1),1e-300);result=[]
+    for part in np.array_split(points,max(1,len(points)*len(start)//2**20)):
+        away=part[:,None]-start;t=np.clip(np.sum(away*edge,axis=2)/length,0,1);result.append(np.linalg.norm(away-t[:,:,None]*edge,axis=2).min(axis=1))
+    return np.concatenate(result)
+
+
+def _extrusion(context,evidence,geometry,error,tolerance):
+    """The profile extruded through all sections, its greatest deviation and the triangles that leave it; and what is wrong with it."""
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source") and s.get("curves")]
-    if len(sections)<2 or any(not loop["closed"] for loop in geometry["loops"]):return None
-    normal=_unit(geometry["normal"]);origin=np.asarray(geometry["origin"]);x=_unit(geometry["x_direction"]);y=np.cross(normal,x)
-    first=np.concatenate([np.asarray(curve["points"]) for curve in sections[0]["curves"]]);reference=np.column_stack(((first-origin)@x,(first-origin)@y));interval=[]
-    from scipy.spatial import cKDTree
-    for section in sections:
-        if abs(float(_unit(section["plane"]["normal"])@normal))<1-1e-7 or len(section["curves"])!=len(sections[0]["curves"]):return None
-        points=np.concatenate([np.asarray(curve["points"]) for curve in section["curves"]]);q=np.column_stack(((points-origin)@x,(points-origin)@y))
-        # This is a conservative planning screen of sampled traces; detailed
-        # profile-to-segment checks are reported separately, never certified.
-        mismatch=max(float(cKDTree(reference).query(q)[0].max()),float(cKDTree(q).query(reference)[0].max()))
-        if mismatch>max(tolerance*4,np.linalg.norm(np.ptp(reference,axis=0))*.02):return None
-        error=max(error,mismatch);interval.append(float((np.asarray(section["plane"]["origin"])-origin)@normal))
-    if max(interval)-min(interval)<=tolerance:return None
-    return {"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[min(interval),max(interval)]},error
+    if len(sections)<2 or any(not loop["closed"] for loop in geometry["loops"]):return None,None
+    normal=_unit(geometry["normal"]);origin=np.asarray(geometry["origin"]);x=_unit(geometry["x_direction"]);frame=np.column_stack((x,np.cross(normal,x)))
+    if any(abs(float(_unit(s["plane"]["normal"])@normal))<1-1e-7 or len(s["curves"])!=len(geometry["loops"]) or not all(curve["closed"] for curve in s["curves"]) for s in sections):
+        return None,"The sections are not parallel, or have different numbers of closed outlines. An extrusion has the same outlines at every height."
+    levels=np.array([float((np.asarray(s["plane"]["origin"])-origin)@normal) for s in sections]);low,high=float(levels.min()),float(levels.max())
+    if high-low<=tolerance:return None,None
+    outlines=[[(np.asarray(curve["points"],float)-origin)@frame for curve in s["curves"]] for s in sections]
+    between=lambda loops:np.vstack([np.vstack((loop,(loop+np.roll(loop,-1,axis=0))/2)) for loop in loops])
+    segments=[segment for loop in geometry["loops"] for segment in loop["segments"]]
+    # Corners stay within the tolerance. Between them the surface may leave an arc by as much as the first section's chords do.
+    slack=tolerance*.01;corners_of=lambda loops:[_outline_corners(loop,True,slack)[:-1] for loop in loops]
+    first=between(corners_of(outlines[0]));distances=np.array([_polycurve_distance(first,[segment]) for segment in segments]);nearest=distances.argmin(axis=0)
+    limits=[max(tolerance,float(distance[nearest==i].max(initial=0))+slack) for i,distance in enumerate(distances)]
+    def away(points):
+        """Distance of points from the profile, and whether that is more than it may be."""
+        distance=np.full(len(points),np.inf);outside=np.ones(len(points),bool)
+        for segment,limit in zip(segments,limits):
+            d=_polycurve_distance(points,[segment]);distance=np.minimum(distance,d);outside&=d>limit
+        return distance,outside
+    allowed=np.where(distances<=np.asarray(limits)[:,None],np.asarray(limits)[:,None],tolerance).max(axis=0);worst=slope=0.;mismatch=None
+    for level,loops in zip(levels[1:],outlines[1:]):
+        distance,outside=away(between(loops));missing=_outline_distance(first,loops);error=max(error,float(distance.max()))
+        corners=away(np.vstack(corners_of(loops)))[0];worst=max([worst,*distance[outside],*missing[missing>allowed],*corners[corners>tolerance]])
+        if level!=levels[0]:slope=max(slope,float(max(_outline_distance(between(loops),outlines[0]).max(),missing.max())/abs(level-levels[0])))
+    if worst:mismatch=f"The outline at one section is up to {worst:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
+    # Equal outlines say nothing about what lies between them.
+    ids,faces,whole=_selected_triangles(context,evidence);height=(faces-origin)@normal;flat=(faces-origin)@frame;differing={}
+    def check(chosen,limit=None):
+        """Note the chosen triangles that leave the profile at a corner, a side or the middle."""
+        corners=flat[chosen];points=np.concatenate((corners,(corners+np.roll(corners,-1,axis=1))/2,corners.mean(axis=1,keepdims=True)),axis=1)
+        distance,outside=(value.reshape(points.shape[:2]) for value in away(points.reshape(-1,2)))
+        outside[:,:3]|=(distance[:,:3]>tolerance)&whole[chosen][:,None]
+        if limit is not None:outside&=distance<=limit[:,None]
+        for tid,far in zip(ids[chosen],np.where(outside,distance,0).max(axis=1)):
+            if far:differing[int(tid)]=max(differing.get(int(tid),0.),float(far))
+        return float(np.where(outside,distance,0).max(initial=0)),float(distance.max(initial=0))
+    rounding=1e-9*(high-low);inside=(height.max(axis=1)>low+rounding)&(height.min(axis=1)<high-rounding)
+    far,reach=check(inside);error=max(error,reach)
+    if far and not mismatch:mismatch=f"Between the sections the surface leaves their common outline by up to {far:.3g} mm, more than the {tolerance:.3g} mm allowed."
+    # Close sections of a leaning wall agree with each other. See whether the walls beyond them go on leaning alike.
+    across=np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0]);before=dict(differing)
+    beyond=~inside&(np.abs(across@normal)<.71*np.linalg.norm(across,axis=1));far,_=check(beyond,2*slope*np.abs(height[beyond]-levels[0]).max(axis=1,initial=0))
+    if far<=2*reach:differing=before
+    elif not mismatch:mismatch=f"The outline changes a little between these close sections, and the walls beyond them go on to leave it by {far:.3g} mm, more than the {tolerance:.3g} mm allowed."
+    if mismatch:mismatch+=" Take the sections from one straight part. fit_policy allow_partial accepts the extrusion and lists the triangles that differ."
+    unresolved=[{"triangle_id":tid,"distance":distance,"category":"extrusion_wall_check"} for tid,distance in sorted(differing.items())]
+    return ({"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[low,high]},error,unresolved),mismatch
+
+
+def _selected_triangles(context,evidence):
+    """Corners of the selected triangles and of the pieces of clipped ones, with their source triangle IDs and whether they are whole."""
+    analysis=_analysis(context);whole=[];ids=[];pieces=[]
+    for tid,parts in _selection(evidence,context,None).items():
+        for part in parts:
+            if len(part)==3 and np.array_equal(part,np.eye(3)):whole.append(tid);continue
+            corners=np.asarray(part,float)@analysis["faces"][tid]
+            for i in range(1,len(corners)-1):ids.append(tid);pieces.append(corners[[0,i,i+1]])
+    return np.array(whole+ids,int),np.concatenate((analysis["faces"][np.array(whole,int)],np.reshape(pieces,(-1,3,3)))),np.arange(len(whole)+len(ids))<len(whole)
 
 
 def _references(constraint):
@@ -903,7 +960,7 @@ def _joint(chosen,rules,all_data,supports,tolerance,partial,scale):
     hard,soft=_constraint_reports(members,compiled,scale);unresolved=[]
     if any(not record["satisfied"] for record in hard):raise EvidenceError("CONSTRAINT_CONFLICT","the values they give contradict each other")
     for member,data in zip(members,all_data):
-        geometry=member["geometry"]
+        geometry=member["geometry"];unresolved.extend(member.pop("unresolved_evidence",[]))
         if member["family"] in GENERATED:
             before=next(item["geometry"] for item in chosen if item["id"]==member["id"]);reach=float(np.ptp(data["verification_points"],axis=0).max())
             if any(np.linalg.norm(np.subtract(geometry[key],before[key]))*(reach if key in DIRECTIONS else 1)>data["resolution"] for key in FIXABLE if key in before):
@@ -1066,11 +1123,11 @@ def fit(context,evidence_records,families="auto",constraints=()):
             for family in family_order:
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
-                    generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,data);diagnostics.extend(notes)
-                    for index,(geometry,error,ambiguity) in enumerate(generated):
+                    generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,data,partial);diagnostics.extend(notes)
+                    for index,(geometry,error,ambiguity,differing) in enumerate(generated):
                         fits.append({"id":"member-"+canonical_digest([identity,family]+[index]*(index>0))[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
                                      "observed_extent":{"classification":"observed_sections","terminal_faces_observed":False},"inferred_extent":{"closure":"none_inferred","end_caps":"unresolved"},
-                                     "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity}})
+                                     "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity},"unresolved_evidence":differing})
                     if family=="revolution" and not generated:diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
                 fitted=attempt(None,_fit_primitive,family,data,center,scale,tolerance,partial)
