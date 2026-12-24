@@ -24,6 +24,7 @@ import re
 import struct
 import sys
 import time
+import types
 
 from assembly_motion import AssemblyMotionError, transformed_solids, validate_motion
 
@@ -904,6 +905,18 @@ class LADBuildMode:
         return "lad"
 
 
+PROGRAM_MODULE = "__lad_model__"
+
+
+@contextmanager
+def program_module():
+    """Forget the program's module when its build ends, for the next program's."""
+    try:
+        yield
+    finally:
+        sys.modules.pop(PROGRAM_MODULE, None)
+
+
 def mark_program_start():
     """Leave a FIFO in the app's build folder just before the program runs.
 
@@ -916,6 +929,7 @@ def mark_program_start():
         os.mkfifo(Path(folder) / ".program", 0o600)
 
 
+@program_module()
 def build_script(script, cq, source_asset=None, input_assets=None, preview_stats=None, printing=False,
                  validated_inputs=None, exact=True, validate_inputs=False, checking=False):
     """Run ordinary Python with the installed CadQuery/OpenCascade APIs.
@@ -939,8 +953,10 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling, ceiling))
     import numpy as np
     build_mode = LADBuildMode(printing, checking)
-    namespace = {"cq": cq, "math": math, "np": np, "lad": build_mode, "__name__": "__lad_model__"}
-    namespace["imported_assets"] = {}
+    # Dataclasses, pickling and typing look a program's classes up in its module.
+    program = sys.modules[PROGRAM_MODULE] = types.ModuleType(PROGRAM_MODULE)
+    namespace = vars(program)
+    namespace.update(cq=cq, math=math, np=np, lad=build_mode, imported_assets={})
     validated_inputs = validated_inputs or ValidatedInputs()
     for asset, path in input_assets or []:
         with validation_scope("input_asset", {"id": asset["id"], "name": asset["name"], "format": asset["format"]}):
@@ -964,7 +980,8 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     validated_inputs.hand_over()
     mark_program_start()
     try:
-        compiled = compile(script, "<LAD model>", "exec")
+        # Without this file's own `from __future__` imports.
+        compiled = compile(script, "<LAD model>", "exec", dont_inherit=True)
         exec(compiled, namespace, namespace)
     except BaseException as error:
         # Keep SyntaxError/traceback line numbers useful to the Codex repair
