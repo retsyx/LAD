@@ -209,6 +209,25 @@ class IterativeMeshToolTests(unittest.TestCase):
                 self.assertFalse(preview["commit_eligible"])
                 self.assertEqual(accepted({**preview,"id":"p4"},facets),"inconclusive")
 
+    def test_an_edit_whose_edges_miss_their_faces_is_not_eligible(self):
+        program=b"""from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.gp import gp_Vec2d
+result = cq.Workplane('XY').box(2, 3, 4, centered=False).val()
+face = result.Faces()[0]
+edge = face.Edges()[0]
+trim = BRep_Tool.CurveOnSurface_s(edge.wrapped, face.wrapped, 0., 0.)
+BRep_Builder().UpdateEdge(edge.wrapped, trim.Translated(gp_Vec2d(.5, 0)), face.wrapped, .6)
+for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
+            _,record,_=calls.call("try_edit",contextAsset=opened["payload"]["context"],revisionAsset=opened["payload"]["revision"],
+                                  editAsset={"kind":"body","operation":"program_replace"},programAsset=program)
+            self.assertEqual(record["payload"]["state"],"failed")
+            self.assertFalse(record["payload"]["commit_eligible"])
+            self.assertIn("The boundary of solid[0] is broken",json.dumps(record["diagnostics"]))
+
     def test_script_worker_runs_mesh_tools_without_loading_itself_again(self):
         # Run as a script, the worker module is __main__. A mesh edit must use
         # that module's CAD pipeline rather than import worker.py again as a

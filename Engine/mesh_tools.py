@@ -332,6 +332,7 @@ def execute(spec,directory,output,threads=1,*,worker):
                 if plan.get("requires_body_validation"):
                     definition={"title":"Reconstruction preview","summary":"Staged iterative CAD edit.","units":"mm","script":script}
                     shape=worker.build_shape(definition,threads,Path(directory),preview_stats=stats)
+                    worker.validate_boundary(shape)
                     import tempfile
                     import cadquery as cq
                     with tempfile.TemporaryDirectory(prefix=".mesh-step-",dir=output) as folder:

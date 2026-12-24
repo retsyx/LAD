@@ -101,6 +101,13 @@ MAX_FACE_INTEGRAL_SPANS = 32
 MAX_FACE_INTEGRAL_PASSES = 12
 MAX_FACE_INTEGRAL_SAMPLES = 200_000
 GEOMETRY_TOLERANCE_MM = 1e-4
+# How far an edge may miss a face it bounds, or a vertex its edge's end: this
+# fraction of the solid's diagonal, within these limits. Booleans with an
+# explicit tolerance and fillets of curved seams leave gaps of some hundredths
+# of a millimetre; a failed shell, clean or fillet leaves some of its own size.
+BOUNDARY_GAP_RATIO = 1e-3
+MIN_BOUNDARY_GAP_MM = 0.1
+MAX_BOUNDARY_GAP_MM = 0.25
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
 # DXF drawings approximate the curves DXF has no exact form for this closely.
@@ -549,6 +556,109 @@ def validate_shape(shape, preview_stats=None, exact=True):
     return shape
 
 
+def _greatest_tolerance(shape):
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+    return ShapeAnalysis_ShapeTolerance().Tolerance(shape.wrapped, 1)
+
+
+def _diagonal(shape):
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape.wrapped, box, False)
+    return 0.0 if box.IsVoid() else math.sqrt(box.SquareExtent())
+
+
+def _boundary_gap(solid, allowed=0.0):
+    """The widest gap in a solid's boundary beyond what it may have, or None.
+
+    BRepCheck tests each edge and vertex only against its own tolerance, and
+    OpenCascade hides a failed operation by raising that to the size of the
+    failure. A great tolerance alone is no fault: touching text outlines and
+    some sound shells have one. So measure where such an edge's curve and ends
+    really are, on every face it bounds. Gaps up to `allowed` are accepted too.
+    """
+    greatest = _greatest_tolerance(solid)
+    if greatest <= MIN_BOUNDARY_GAP_MM:
+        return None
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+    limit = max(allowed, min(MAX_BOUNDARY_GAP_MM, max(MIN_BOUNDARY_GAP_MM, _diagonal(solid) * BOUNDARY_GAP_RATIO)))
+    if greatest <= limit:
+        return None
+    edges, widest = TopTools_IndexedDataMapOfShapeListOfShape(), None
+    TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, edges)
+    for index in range(1, edges.Extent() + 1):
+        edge = TopoDS.Edge(edges.FindKey(index))
+        ends = [(BRep_Tool.Pnt_s(vertex), BRep_Tool.Parameter_s(vertex, edge))
+                for vertex in (TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge))
+                if not vertex.IsNull() and BRep_Tool.Tolerance_s(vertex) > limit]
+        loose = BRep_Tool.Tolerance_s(edge) > limit
+        if not ends and not loose:
+            continue
+        curve = None if BRep_Tool.Degenerated_s(edge) else BRepAdaptor_Curve(edge)
+        # Pairs of points that a sound boundary has in one place.
+        pairs = [] if curve is None else [(point, curve.Value(parameter)) for point, parameter in ends]
+        for face in map(TopoDS.Face, edges.FindFromIndex(index)):
+            surface = BRepAdaptor_Surface(face, False)
+            # A seam has one trim on each side of its face.
+            for side in (edge, TopoDS.Edge(edge.Reversed())) if BRep_Tool.IsClosed_s(edge, face) else (edge,):
+                trim = BRepAdaptor_Curve2d(side, face)
+
+                def on_face(parameter):
+                    position = trim.Value(parameter)
+                    return surface.Value(position.X(), position.Y())
+                pairs += [(point, on_face(parameter)) for point, parameter in ends]
+                if curve is not None and loose:
+                    first, last = curve.FirstParameter(), curve.LastParameter()
+                    parameters = [first + (last - first) * step / 32 for step in range(33)]
+                    pairs += [(curve.Value(parameter), on_face(parameter)) for parameter in parameters]
+        for point, other in pairs:
+            distance = point.Distance(other)
+            if distance > limit and (widest is None or distance > widest[0]):
+                widest = distance, list(point.Coord()), edge, greatest
+    return widest
+
+
+def validate_boundary(shape, inputs=()):
+    """Reject solids whose edges really miss their faces (see _boundary_gap).
+
+    Only builds that check a design while it is made call this: a saved design
+    was accepted before, and must still display. So were its imported parts,
+    given as `inputs`, (greatest tolerance, diagonal) of each. What a program
+    makes of them may be as loose as they are, also after scaling them.
+    """
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    if _greatest_tolerance(shape) <= MIN_BOUNDARY_GAP_MM:
+        return
+    size = _diagonal(shape)
+    allowed = max((tolerance * max(1, size / diagonal) for tolerance, diagonal in inputs), default=0.0)
+    for index, solid in enumerate(_shape_entities(shape, "Solid")):
+        gap = _boundary_gap(solid, allowed)
+        if gap is None:
+            continue
+        distance, point, edge, tolerance = gap
+        edges = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape.wrapped, TopAbs_EDGE, edges)
+        raise ModelError(
+            f"The boundary of solid[{index}] is broken: an edge misses a face or vertex it should meet by {distance:.4g} mm "
+            f"near [" + ", ".join(f"{value:.6g}" for value in point) + "] mm. "
+            "The operation that made this edge failed, although OpenCascade reports the solid as valid. "
+            "For a shell, try another thickness, hollowing in the other direction, or cutting an offset body instead; "
+            "for a fillet, another radius; for a Boolean, clean=False.",
+            diagnostic={"stage": "native_validation", "geometryScope": _validation_scope.get(), "omittedFailures": 0,
+                        "failures": [{"status": "BoundaryGap",
+                                      "entity": {"kind": "edge", "index": edges.FindIndex(edge) - 1,
+                                                 "owners": [{"solidIndex": index}]},
+                                      "tolerance": tolerance, "maxDeviation": distance, "maxDeviationPoint": point}]})
+
+
 def _only_solids(shape):
     if shape.ShapeType() in {"Solid", "CompSolid"}:
         return True
@@ -572,7 +682,6 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
         validate_shape(shape, preview_stats=expected)
     if expected.get("shape") is not shape:
         raise ModelError("STEP verification measurements belong to a different build.")
-    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
     actual = {}
     try:
         if not 0 < Path(step_path).stat().st_size <= MAX_GEOMETRY_BYTES:
@@ -583,8 +692,7 @@ def validate_step_roundtrip(shape, cq, step_path, preview_stats=None):
             # trims anew to our read precision. The design's own greatest
             # tolerance, which the file declares, and that precision are fine.
             imported = import_step(step_path, cq, validate=False)
-            greatest = ShapeAnalysis_ShapeTolerance().Tolerance(shape.wrapped, 1)
-            apply_geometry_tolerance(imported, greatest + GEOMETRY_TOLERANCE_MM)
+            apply_geometry_tolerance(imported, _greatest_tolerance(shape) + GEOMETRY_TOLERANCE_MM)
             validate_shape(imported, preview_stats=actual)
     except Exception as error:
         raise ModelError(f"Design failed STEP verification before acceptance: {error}",
@@ -987,6 +1095,9 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
         except Exception as error:
             raise ModelError(f"Could not read the imported STEP geometry: {error}") from error
     validated_inputs.hand_over()
+    # The program can change its inputs in place, so measure them before it runs.
+    imported = [*namespace["imported_assets"].values()] + ([namespace["imported_model"]] if source_asset is not None else [])
+    inputs = [(_greatest_tolerance(shape), _diagonal(shape)) for shape in imported] if checking else []
     mark_program_start()
     try:
         # Without this file's own `from __future__` imports.
@@ -1022,6 +1133,8 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     if not _only_solids(result):
         raise ModelError("Python design result must contain only closed solids; remove construction wires, faces and tools from result.")
     validate_shape(result, preview_stats=preview_stats, exact=exact)
+    if checking:
+        validate_boundary(result, inputs)
     result._lad_print_version = build_mode.printing_read
     if assembly is not None:
         print_down = {}

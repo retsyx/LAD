@@ -475,6 +475,13 @@ provenance snapshots can be retained for portable replay and audit; native
 preview/STEP/BREP/render outputs remain temporary. See the main README for the
 optional Tool Activity pane, which is hidden by default.
 
+OpenCascade can hide a failed shell, fillet or Boolean by raising an edge's or
+vertex's own tolerance to the size of the failure, and its checks then pass.
+Builds that check a design while it is made therefore measure where such edges
+and vertices really are, and refuse gaps above 0.1% of the solid's diagonal,
+within 0.1 and 0.25 mm. A great tolerance without a gap is accepted, and a
+design may be as loose as its imported parts. Saved designs display unchecked.
+
 The final geometry must contain valid nonempty solids and finite positive
 volume and area. Geometry is limited to 4,096 solids and bounds
 within ±1,000,000 mm. The preview is capped at one million vertices/triangles
