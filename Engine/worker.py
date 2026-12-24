@@ -102,6 +102,8 @@ MAX_FACE_INTEGRAL_SPANS = 32
 MAX_FACE_INTEGRAL_PASSES = 12
 MAX_FACE_INTEGRAL_SAMPLES = 200_000
 GEOMETRY_TOLERANCE_MM = 1e-4
+# Splitting a polygon takes time that grows with the square of its corners.
+MAX_SPLIT_CORNERS = 5_000
 # How far an edge may miss a face it bounds, or a vertex its edge's end: this
 # fraction of the solid's diagonal, within these limits. Booleans with an
 # explicit tolerance and fillets of curved seams leave gaps of some hundredths
@@ -8834,7 +8836,8 @@ def _read_input_asset(path, format, cq, validate=True):
         shape = _read_brep_file(path, cq, "imported BREP asset")
         return validate_shape(shape) if validate else trusted_input(shape)
     if format in {"stl", "obj"}:
-        return mesh_to_solid(read_mesh(path, format), cq, validate=validate)
+        polygons, source = read_mesh(path, format)
+        return mesh_to_solid(polygons, cq, validate=validate, source=source)
     raise ModelError("Unsupported imported geometry format.")
 
 
@@ -8852,12 +8855,13 @@ def _read_brep_file(path, cq, label):
 
 
 def read_mesh(path, format):
-    """An STL's or OBJ's polygons, each a list of its corners."""
+    """An STL's or OBJ's polygons, and the OBJ itself, which knows how they were written."""
     from mesh_files import MeshFileError, read_obj, read_stl
     try:
         if format == "stl":
-            return read_stl(path.read_bytes(), LIMIT * 10).tolist()
-        return read_obj(path.read_bytes(), LIMIT * 10)
+            return read_stl(path.read_bytes(), LIMIT * 10).tolist(), None
+        mesh = read_obj(path.read_bytes(), LIMIT * 10)
+        return mesh.polygons, mesh
     except MeshFileError as error:
         raise ModelError(str(error)) from None
 
@@ -8877,7 +8881,112 @@ def _has_width(polygon, tolerance):
     return False
 
 
-def mesh_to_solid(polygons, cq, validate=True):
+def _polygon_faces(polygon, source, tolerance, cq):
+    """A mesh polygon's surface: one planar face, or triangles between its corners.
+
+    Rounding moves the corners of a flat polygon off its plane. The face then
+    lies on their best-fitting plane, and its edges still run between the
+    corners themselves, as those of its neighbors do. That is exact to the
+    tolerance every boundary has. Where the corners are farther off, though no
+    farther than rounding moves them, triangles take the face's place.
+    """
+    def outline(corners):
+        return cq.Wire.makePolygon([cq.Vector(*corner) for corner in corners], close=True)
+
+    def sound(face):
+        return face.isValid() and face.Area() > 1e-14
+
+    try:
+        face = cq.Face.makeFromWires(outline(polygon))
+        if sound(face):
+            return [face]
+    except ValueError:
+        pass  # The corners do not lie in one plane.
+    import numpy as np
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+    from OCP.ShapeFix import ShapeFix_Face, ShapeFix_ShapeTolerance
+    from OCP.TopAbs import TopAbs_WIRE
+    center = np.mean(polygon, axis=0)
+    corners = np.array(polygon) - center
+    normal = np.linalg.svd(corners, full_matrices=False)[2][2]
+    if normal @ np.cross(corners, np.roll(corners, -1, axis=0)).sum(axis=0) < 0:
+        normal = -normal
+    gap = float(np.abs(corners @ normal).max())
+    uneven = ModelError(f"is not flat: its corners are up to {gap:.2g} mm from a common plane. "
+                        "Divide the mesh's faces into triangles before importing it.")
+    if gap > max(tolerance, source.rounding(polygon) * np.abs(normal).sum() if source else 0):
+        raise uneven
+    # A face with holes is one outline that leads to each hole and back.
+    loops, path = [], {}
+    for corner in map(tuple, polygon):
+        if corner in path:
+            loop = [corner]
+            while next(reversed(path)) != corner:
+                loop.append(path.popitem()[0])
+            loops.append(loop[:1] + loop[:0:-1])
+        path[corner] = None
+    loops = [loop for loop in (*loops, list(path)) if len(loop) > 2]
+    turns = [normal @ np.cross(loop - center, np.roll(loop - center, -1, axis=0)).sum(axis=0) for loop in map(np.array, loops)]
+    outer = [loop for loop, turn in zip(loops, turns) if turn > 0]
+    if len(outer) == 1:
+        builder = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(*center), gp_Dir(*normal)), outline(outer[0]).wrapped, True)
+        for loop, turn in zip(loops, turns):
+            if turn <= 0:
+                builder.Add(outline(loop).wrapped)
+        if builder.IsDone():
+            fix = ShapeFix_Face(builder.Face())
+            fix.FixOrientation()
+            ShapeFix_ShapeTolerance().LimitTolerance(fix.Face(), max(tolerance, gap * 1.001), 0.0, TopAbs_WIRE)
+            face = cq.Face(fix.Face())
+            if sound(face):
+                if gap <= GEOMETRY_TOLERANCE_MM:
+                    return [face]
+                triangles = _split_polygon(polygon, corners - np.outer(corners @ normal, normal), normal, tolerance)
+                faces = [cq.Face.makeFromWires(outline(triangle)) for triangle in triangles]
+                if faces and all(map(sound, faces)):
+                    return faces
+                raise uneven
+    raise ModelError("has no area or an outline that crosses or touches itself.")
+
+
+def _split_polygon(polygon, flat, normal, tolerance):
+    """Triangles between a polygon's corners that fill its outline, or none if it cannot be split.
+
+    `flat` holds the corners moved onto the polygon's plane. The outline may be
+    concave, and may lead to holes along edges that it follows both ways.
+    """
+    import numpy as np
+    if len(polygon) > MAX_SPLIT_CORNERS:
+        return []
+    seen = {}
+    names = np.array([seen.setdefault(tuple(corner), len(seen)) for corner in polygon])
+    left = np.flatnonzero(names != np.roll(names, 1))
+    triangles = []
+    while len(left) > 3:
+        points = flat[left]
+        before, after = np.roll(points, 1, axis=0), np.roll(points, -1, axis=0)
+        across = np.linalg.norm(after - before, axis=1)
+        heights = np.cross(points - before, after - points) @ normal
+        for ear in np.argsort(across, kind="stable"):
+            if heights[ear] <= tolerance * across[ear]:
+                continue
+            corners = before[ear], points[ear], after[ear]
+            inside = ~np.isin(names[left], names[left[[ear - 1, ear, (ear + 1) % len(left)]]])
+            for start, end in zip(corners, corners[1:] + corners[:1]):
+                side = end - start
+                inside &= np.cross(side, points - start) @ normal >= -tolerance * np.linalg.norm(side)
+            if not inside.any():
+                break
+        else:
+            return []
+        triangles.append([polygon[index] for index in left[[ear - 1, ear, (ear + 1) % len(left)]]])
+        left = np.delete(left, ear)
+    triangles.append([polygon[index] for index in left])
+    return [triangle for triangle in triangles if _has_width(triangle, tolerance)]
+
+
+def mesh_to_solid(polygons, cq, validate=True, source=None):
     """Sew closed faceted surfaces into exact BRep faces, retaining voids.
 
     Exporters write triangles without area: collapsed ones at poles and cone
@@ -8885,26 +8994,34 @@ def mesh_to_solid(polygons, cq, validate=True):
     split edge beside it. The faces around a triangle no wider than the sewing
     tolerance meet without it, so it is left out. Any wider gap still leaves
     the mesh open.
+
+    `source` is the ObjMesh that the polygons come from, if any.
     """
     from OCP.BRep import BRep_Tool
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.ShapeFix import ShapeFix_Solid
     tolerance = 1e-7
-    polygons = [polygon for polygon in polygons if _has_width(polygon, tolerance)]
-    if not polygons:
-        raise ModelError("Import a nonempty closed mesh.")
     sewing = BRepBuilderAPI_Sewing(tolerance)
     try:
-        for polygon in polygons:
-            face = cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*point) for point in polygon], close=True))
-            if not face.isValid() or face.Area() <= 1e-14:
-                raise ModelError("The imported mesh contains a degenerate or non-planar face.")
-            sewing.Add(face.wrapped)
+        count = 0
+        for index, polygon in enumerate(polygons):
+            if not _has_width(polygon, tolerance):
+                continue
+            try:
+                faces = _polygon_faces(polygon, source, tolerance, cq)
+            except ModelError as error:
+                place = f"The face at line {source.lines[index]:,}" if source else f"Triangle {index + 1:,}"
+                raise ModelError(f"{place} of the imported mesh {error}") from None
+            for face in faces:
+                sewing.Add(face.wrapped)
+            count += len(faces)
+        if not count:
+            raise ModelError("Import a nonempty closed mesh.")
         sewing.Perform()
         sewn = cq.Shape.cast(sewing.SewedShape())
         shells = sewn.Shells()
-        if not shells or len(sewn.Faces()) != len(polygons) or any(not BRep_Tool.IsClosed_s(shell.wrapped) for shell in shells):
+        if not shells or len(sewn.Faces()) != count or any(not BRep_Tool.IsClosed_s(shell.wrapped) for shell in shells):
             raise ModelError("The imported mesh is open or non-manifold; a closed watertight mesh is required.")
         solids = [cq.Shape.cast(ShapeFix_Solid().SolidFromShell(shell.wrapped)) for shell in shells]
         if any(not solid.isValid() or solid.Volume() <= 1e-10 for solid in solids):
@@ -8946,7 +9063,7 @@ def mesh_to_solid(polygons, cq, validate=True):
     except ModelError:
         raise
     except Exception as error:
-        raise ModelError(f"The imported mesh could not be sewn into a closed faceted solid: {error}") from error
+        raise ModelError("The imported mesh could not be sewn into a closed faceted solid.") from error
 
 
 def preview_step(spec, asset_directory, output, cq, threads):

@@ -1,6 +1,7 @@
 """The STL and OBJ files that other programs write, and damaged ones."""
 import math
 from pathlib import Path
+import random
 import struct
 import sys
 import tempfile
@@ -14,7 +15,7 @@ sys.path[:0] = [str(ENGINE), str(ENGINE / "tests")]
 from mesh_files import MeshFileError, read_obj, read_stl
 from mesh_tools import open_reference
 from test_agent_assets import binary_stl, subdivided_cube_triangles
-from worker import ModelError, import_input_asset, read_mesh
+from worker import GEOMETRY_TOLERANCE_MM, ModelError, import_input_asset, read_mesh
 
 CORNERS = [(0, 0, 0), (2, 0, 0), (2, 2, 0), (0, 2, 0), (0, 0, 2), (2, 0, 2), (2, 2, 2), (0, 2, 2)]
 VERTICES = ["v %d %d %d" % corner for corner in CORNERS]
@@ -33,6 +34,56 @@ def ascii_stl(triangles=CUBE, name="cube", end="\n", closing=True):
         lines += ["  facet normal 0 0 0", "    outer loop", *("      vertex %s %s %s" % tuple(corner) for corner in triangle),
                   "    endloop", "  endfacet"]
     return text(lines + ["endsolid " + name] * closing, end)
+
+
+def rotated(polygons, shift=(0, 0, 0)):
+    a, b = 0.7, 0.3
+    turn = (np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+            @ np.array([[1, 0, 0], [0, math.cos(b), -math.sin(b)], [0, math.sin(b), math.cos(b)]]))
+    return [(np.array(polygon) @ turn.T + shift).tolist() for polygon in polygons]
+
+
+def prism(outline, height):
+    around = list(zip(outline, outline[1:] + outline[:1]))
+    return ([[(x, y, 0) for x, y in outline[::-1]], [(x, y, height) for x, y in outline]]
+            + [[(*a, 0), (*b, 0), (*b, height), (*a, height)] for a, b in around])
+
+
+def sphere(radius, rings, count):
+    def point(ring, turn):
+        if ring % rings == 0:
+            return 0, 0, radius if ring == 0 else -radius
+        polar, angle = math.pi * ring / rings, 2 * math.pi * (turn % count) / count
+        return radius * math.sin(polar) * math.cos(angle), radius * math.sin(polar) * math.sin(angle), radius * math.cos(polar)
+    return [[*dict.fromkeys((point(ring, turn), point(ring + 1, turn), point(ring + 1, turn + 1), point(ring, turn + 1)))]
+            for ring in range(rings) for turn in range(count)]
+
+
+def torus(large, small, rings, count):
+    def point(ring, turn):
+        a, b = 2 * math.pi * (ring % rings) / rings, 2 * math.pi * (turn % count) / count
+        return (large + small * math.cos(a)) * math.cos(b), (large + small * math.cos(a)) * math.sin(b), small * math.sin(a)
+    return [[point(ring, turn), point(ring, turn + 1), point(ring + 1, turn + 1), point(ring + 1, turn)]
+            for ring in range(rings) for turn in range(count)]
+
+
+def surface(polygons):
+    """The volume that flat polygons enclose, and their area, by the divergence theorem."""
+    volume = area = 0
+    for first, *others in polygons:
+        for b, c in zip(others, others[1:]):
+            volume += np.dot(first, np.cross(b, c)) / 6
+        area += np.linalg.norm(sum(np.cross(np.subtract(b, first), np.subtract(c, first)) for b, c in zip(others, others[1:]))) / 2
+    return volume, area
+
+
+def obj(polygons, form="%r"):
+    """An OBJ whose faces share the vertices that are written alike."""
+    vertices, faces = {}, []
+    for polygon in polygons:
+        faces.append("f " + " ".join(str(vertices.setdefault("v " + " ".join(form % value for value in corner), len(vertices) + 1))
+                                     for corner in polygon))
+    return text([*vertices, *faces])
 
 
 class MeshFileTests(unittest.TestCase):
@@ -160,7 +211,7 @@ class StlFileTests(MeshFileTests):
                 self.assertAlmostEqual(solid.Volume(), 1, places=9)
                 self.assertEqual(len(solid.Faces()), 12)
                 # The reader for the reconstruction tools finds the same triangles.
-                polygons = read_mesh(self.folder / "mesh.stl", "stl")
+                polygons, _ = read_mesh(self.folder / "mesh.stl", "stl")
                 self.assertEqual(polygons, np.array(CUBE, float).tolist())
                 context = self.reference(data)
                 self.assertEqual(context["vertices"][context["triangles"]].tolist(), polygons)
@@ -209,6 +260,134 @@ class StlFileTests(MeshFileTests):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message) as caught:
                 self.reference(data, "mesh.json")
             self.assertNotRegex(str(caught.exception), "codec|Expecting|Illegal|sequence")
+
+
+class PolygonTests(MeshFileTests):
+    def test_rounded_polygons_give_closed_solids(self):
+        outlines = {
+            "box": prism([(0, 0), (30, 0), (30, 20), (0, 20)], 10),
+            "concave prism": prism([(0, 0), (20, 0), (20, 5), (5, 5), (5, 20), (0, 20)], 7),
+            "star": prism([((4 + 6 * (index % 2)) * math.cos(index * math.pi / 7), (4 + 6 * (index % 2)) * math.sin(index * math.pi / 7))
+                           for index in range(14)], 7),
+            "sphere": sphere(5, 12, 16),
+            "torus": torus(20, 5, 12, 24),
+        }
+        for name, polygons in outlines.items():
+            for decimals in (3, 4, 5, 6):
+                for shift in ((0, 0, 0), (300, -200, 100)):
+                    with self.subTest(name, decimals=decimals, shift=shift):
+                        placed = rotated(polygons, shift)
+                        volume, area = surface(placed)
+                        solid = self.solid(obj(placed, f"%.{decimals}f"))
+                        self.assertEqual(len(solid.Solids()), 1)
+                        self.assertTrue(solid.isValid())
+                        # Rounding moves no point of the surface farther than this.
+                        self.assertAlmostEqual(solid.Volume(), volume, delta=area * 0.5 * 10 ** -decimals * math.sqrt(3) * 1.5)
+                        if decimals > 3:
+                            self.assertEqual(len(solid.Faces()), len(polygons))
+                            self.assertEqual({face.geomType() for face in solid.Faces()}, {"PLANE"})
+                        else:
+                            self.assertGreater(len(solid.Faces()), len(polygons))
+
+    def test_single_precision_and_significant_digits_far_from_the_origin(self):
+        box = prism([(0, 0), (30, 0), (30, 20), (0, 20)], 10)
+        for name, shift, form, step in (("single at 2 m", (2e3, -1e3, 500), "%.6f", 2 ** -13), ("single at 30 m", (3e4, 1e4, -2e4), "%.6f", 2 ** -9),
+                                        ("six digits", (800, 0, 0), "%g", 1e-3)):
+            with self.subTest(name):
+                placed = np.array(rotated(box, shift)).astype(np.float32).astype(float).tolist()
+                solid = self.solid(obj(placed, form))
+                self.assertAlmostEqual(solid.Volume(), 6000, delta=2200 * step * 2)
+                self.assertLessEqual(len(solid.Faces()), 12)
+
+    def test_very_small_and_very_large_solids(self):
+        for name, size, form in (("0.01 mm", 1e-3, "%.7f"), ("400 m", 1e4, "%.3f")):
+            with self.subTest(name):
+                polygons = rotated([[[size * value for value in corner] for corner in side] for side in prism([(0, 0), (30, 0), (30, 20), (0, 20)], 10)])
+                self.assertAlmostEqual(self.solid(obj(polygons, form)).Volume() / (6000 * size ** 3), 1, places=4)
+
+    def test_rounding_never_refuses_a_flat_polygon(self):
+        import cadquery as cq
+        from worker import _polygon_faces
+        chance = random.Random(1)
+        for decimals in (3, 4, 5):
+            for _ in range(60):
+                count, size = chance.choice((4, 4, 5, 8, 30)), chance.uniform(2, 60)
+                angles = sorted(2 * math.pi * (index + chance.uniform(0, 0.6)) / count for index in range(count))
+                outline = [(size * math.cos(angle), size * math.sin(angle), 0) for angle in angles]
+                turn = np.linalg.qr(np.array([[chance.gauss(0, 1) for _ in range(3)] for _ in range(3)]))[0]
+                mesh = read_obj(obj([(np.array(outline) @ turn).tolist()], f"%.{decimals}f"))
+                faces = _polygon_faces(mesh.polygons[0], mesh, 1e-7, cq)
+                self.assertIn(len(faces), (1, count - 2))
+                self.assertAlmostEqual(sum(face.Area() for face in faces), surface([outline])[1], delta=count * size * 10 ** -decimals)
+
+    def test_polygons_that_are_not_flat_are_refused(self):
+        def lifted(gap, form):
+            corners = [[10 * value / 2 for value in corner] for corner in CORNERS]
+            corners[6][2] += gap
+            return obj([[corners[index - 1] for index in side] for side in SIDES], form)
+
+        # A corner raised by a gap leaves a square's best plane by a quarter of it.
+        for form, gap in (("%.4f", 0.002), ("%.3f", 0.02), ("%.2f", 0.04), ("%g", 0.5), ("%g", 1), ("%.17g", 1.23456789012e-4)):
+            with self.subTest(form=form, gap=gap), self.assertRaisesRegex(ModelError, "face at line [0-9]+ .*not flat: .* mm from a common plane"):
+                self.solid(lifted(gap, form))
+        for form, gap in (("%.4f", 0.0003), ("%.3f", 0.003)):
+            with self.subTest(form=form, gap=gap):
+                self.assertAlmostEqual(self.solid(lifted(gap, form)).Volume(), 1000, delta=100 * gap)
+
+    def test_faces_with_holes_are_one_outline(self):
+        outer, hole = [(0, 0), (30, 0), (30, 30), (0, 30)], [(10, 10), (10, 20), (20, 20), (20, 10)]
+        bridged = [*outer, outer[0], *hole, hole[0]]
+        polygons = prism(bridged, 5)[:2] + prism(outer, 5)[2:] + prism(hole, 5)[2:]
+        for name, data, faces in (("exact", obj(polygons), 10), ("four decimals", obj(rotated(polygons), "%.4f"), 10),
+                                  ("three decimals", obj(rotated(polygons, (100, 200, 300)), "%.3f"), None)):
+            with self.subTest(name):
+                solid = self.solid(data)
+                self.assertAlmostEqual(solid.Volume(), 800 * 5, delta=4)
+                if faces:
+                    self.assertEqual(len(solid.Faces()), faces)
+                    self.assertEqual(sorted(len(face.innerWires()) for face in solid.Faces())[-2:], [1, 1])
+
+    def test_repeated_and_straight_corners(self):
+        for name, first in {"repeated": "f 1 1 4 3 2", "closing": "f 1 4 3 2 1", "straight": "f 1 9 4 3 2", "spike": "f 1 9 1 4 3 2"}.items():
+            with self.subTest(name):
+                solid = self.solid(text(VERTICES + ["v 0 1 0", first] + FACES[1:]))
+                self.assertAlmostEqual(solid.Volume(), 8, places=9)
+                self.assertEqual(len(solid.Faces()), 6)
+
+    def test_crossing_outlines_are_refused(self):
+        for name, first in {"crossing": "f 1 3 4 2", "twice around": "f 1 4 3 2 1 4 3 2", "no area": "f 1 2 3 2"}.items():
+            with self.subTest(name), self.assertRaisesRegex(ModelError, "face at line 9 .*crosses or touches itself"):
+                self.solid(text(VERTICES + [first] + FACES[1:]))
+
+    def test_split_keeps_corners_direction_and_outline(self):
+        from worker import _split_polygon
+        comb = [(x + dx, y) for x in range(0, 40, 4) for dx, y in ((0, 0), (1, 9), (2, 9), (3, 0))] + [(40, 0), (40, -3), (0, -3)]
+        outer, hole = [(0, 0), (30, 0), (30, 30), (0, 30)], [(10, 10), (10, 20), (20, 20), (20, 10)]
+        middles = [(0, 0), (5, 0), (10, 0), (10, 5), (10, 10), (0, 10)]
+        for name, outline in {"comb": comb[::-1], "hole": [*outer, outer[0], *hole, hole[0]], "straight corners": middles}.items():
+            for direction in (1, -1):
+                with self.subTest(name, direction=direction):
+                    flat = np.array([(x, y, 0.0) for x, y in outline[::direction]])
+                    double = np.cross(flat, np.roll(flat, -1, axis=0)).sum(axis=0)[2]
+                    normal = np.array([0, 0, math.copysign(1, double)])
+                    polygon = flat.tolist()
+                    triangles = _split_polygon(polygon, flat, normal, 1e-7)
+                    self.assertEqual(len(triangles), len(outline) - 2)
+                    self.assertTrue(all(corner in polygon for triangle in triangles for corner in triangle))
+                    areas = [np.cross(np.subtract(b, a), np.subtract(c, a)) @ normal for a, b, c in triangles]
+                    self.assertGreater(min(areas), 0)
+                    self.assertAlmostEqual(sum(areas), abs(double), places=9)
+                    # Every edge is one of the outline or lies between two triangles.
+                    edges = [(tuple(a), tuple(b)) for triangle in triangles for a, b in zip(triangle, triangle[1:] + triangle[:1])]
+                    around = list(zip(map(tuple, polygon), map(tuple, polygon[1:] + polygon[:1])))
+                    self.assertEqual(sorted(edge for edge in edges if edge[::-1] not in edges),
+                                     sorted(edge for edge in around if edge[::-1] not in around))
+
+    def test_flat_faces_with_rounded_corners_stay_within_the_boundary_tolerance(self):
+        from worker import _greatest_tolerance
+        for decimals in (3, 4):
+            solid = self.solid(obj(rotated(sphere(5, 12, 16)), f"%.{decimals}f"))
+            self.assertLessEqual(_greatest_tolerance(solid), GEOMETRY_TOLERANCE_MM * 1.01)
 
 
 if __name__ == "__main__":

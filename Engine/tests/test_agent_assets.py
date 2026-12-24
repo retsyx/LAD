@@ -151,7 +151,7 @@ class AgentAssetTests(unittest.TestCase):
             cq.exporters.export(cq.Solid.makeBox(2, 3, 4), str(path), exportType='STL')
             binary = import_input_asset(path, 'stl', cq)
             self.assertAlmostEqual(binary.Volume(), 24, places=7)
-            triangles = read_mesh(path, 'stl')
+            triangles, _ = read_mesh(path, 'stl')
             text = 'solid cube\n' + ''.join('facet normal 0 0 0\nouter loop\n' + ''.join('vertex %s %s %s\n' % tuple(p) for p in triangle) + 'endloop\nendfacet\n' for triangle in triangles) + 'endsolid cube\n'
             path.write_text(text)
             self.assertAlmostEqual(import_input_asset(path, 'stl', cq).Volume(), 24, places=7)
@@ -169,7 +169,7 @@ class AgentAssetTests(unittest.TestCase):
                 for ascii in (False, True):
                     with self.subTest(shape=name, ascii=ascii):
                         cq.exporters.export(shape, str(path), tolerance=0.1, angularTolerance=0.4, opt={'ascii': ascii})
-                        triangles = read_mesh(path, 'stl')
+                        triangles, _ = read_mesh(path, 'stl')
                         whole = [triangle for triangle in triangles if len(set(map(tuple, triangle))) == 3]
                         self.assertLess(len(whole), len(triangles), 'OpenCascade writes collapsed triangles here')
                         solid = import_input_asset(path, 'stl', cq)
@@ -245,7 +245,7 @@ class AgentAssetTests(unittest.TestCase):
                 with self.subTest(format=name):
                     path = folder / name
                     path.write_bytes(contents)
-                    parsed = read_mesh(path, format)
+                    parsed, _ = read_mesh(path, format)
                     self.assertEqual(len(parsed), 56_156)
                     for index in (0, len(triangles) - 1):
                         for actual, expected in zip(parsed[index], triangles[index]):

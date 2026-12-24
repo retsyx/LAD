@@ -349,7 +349,10 @@ them before the worker request.
 private filenames such as `input-000.step`. The worker loads these shapes as
 `imported_assets[id]`. STEP and BREP retain their native boundary representation;
 closed STL/OBJ meshes are sewn into faceted BRep solids, retaining closed nested
-cavities and leaving out triangles without area. Intersecting or touching shells are rejected rather than misclassified
+cavities and leaving out triangles without area. Flat OBJ polygons whose corners
+miss their plane only by the rounding of the file stay planar faces, or become
+triangles where that exceeds the boundary tolerance; `mesh_files.py` tells how
+far rounding reaches. Intersecting or touching shells are rejected rather than misclassified
 as cavities. These are required recipe inputs, stored once in the design's shared
 asset table. Arbitrary paths, links, open/invalid meshes and unsupported kinds
 are rejected. This does not allow generated replay programs to read user files.

@@ -6,6 +6,7 @@ damage instead of reading past it.
 """
 from array import array
 import io
+import math
 import re
 import struct
 import sys
@@ -13,6 +14,11 @@ import sys
 # As many as the largest admitted binary STL holds.
 MAX_FACES = 10_240_000
 MAX_VERTICES = 1_000_000
+# Numbers written with fewer digits than these may be meant exactly.
+MIN_ROUNDED_DECIMALS, MIN_ROUNDED_DIGITS = 3, 6
+# Turning and scaling a mesh in single precision moves its corners off a plane
+# by less than this many steps between neighboring numbers.
+SINGLE_PRECISION_STEPS = 2
 
 _FACET = re.compile(rb"\s*+facet(?:\s++\S++){0,4}?\s++outer\s++loop"
                     + rb"\s++vertex\s++(\S++)\s++(\S++)\s++(\S++)" * 3 + rb"\s++endloop\s++endfacet(?!\S)", re.I)
@@ -21,6 +27,7 @@ _OTHER = re.compile(rb"\s*+(?!(?:facet|outer|vertex|endloop|endfacet)(?!\S))(\S+
                     rb"(?:(?!\sfacet\s+normal\s)[^\n])*+", re.I)
 _BLANK = re.compile(rb"\s*+\Z")
 _STL_TEXT = re.compile(rb"(?<!\S)(?:facet\s+normal|outer\s+loop|vertex)\s", re.I)
+_NUMBER = re.compile(rb"[+-]?(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d{1,9}))?")
 
 
 class MeshFileError(ValueError):
@@ -123,11 +130,50 @@ def _broken_facet(text, position):
     return MeshFileError(f"The STL has an unreadable triangle at line {_line(text, position):,}.")
 
 
+class ObjMesh:
+    """An OBJ file's polygons, each a list of its corners, and the line of each."""
+
+    def __init__(self, text):
+        self.polygons, self.lines = [], array("Q")
+        self._text, self._written = text, None
+
+    def rounding(self, polygon):
+        """How far rounding can move each coordinate of this polygon, at most.
+
+        That is one step of the last decimal or significant digit that the file
+        writes, and what single precision, in which most programs keep a mesh,
+        adds to it.
+        """
+        if self._written is None:
+            decimals = digits = 0
+            for line in re.finditer(rb"^[ \t]*v[ \t]([^\n#]*)", self._text, re.M):
+                numbers = line[1].split()
+                if len(numbers) == 4 and float(numbers[3]) != 1:
+                    # The weight changes the coordinates after they were rounded.
+                    decimals = digits = math.inf
+                for number in filter(None, map(_NUMBER.fullmatch, numbers[:3])):
+                    fraction = number[2] or b""
+                    decimals = max(decimals, len(fraction) - int(number[3] or 0))
+                    digits = max(digits, len((number[1] + fraction).lstrip(b"0")))
+            self._written, self._text = (decimals, digits), None
+        decimals, digits = self._written
+        largest = max(abs(value) for corner in polygon for value in corner)
+        if not largest:
+            return 0.0
+        written = 0.0
+        if decimals >= MIN_ROUNDED_DECIMALS:
+            written = 10.0 ** -decimals
+        if digits >= MIN_ROUNDED_DIGITS:
+            written = max(written, 10.0 ** (math.floor(math.log10(largest)) + 1 - digits))
+        return written + SINGLE_PRECISION_STEPS * 2.0 ** (math.frexp(largest)[1] - 24)
+
+
 def read_obj(data, limit=sys.float_info.max):
-    """An OBJ's polygons, each a list of its corners. Other statements are left out."""
-    polygons, vertices, unusable = [], [], {}
+    """Read the vertices and faces of an OBJ. Every other statement is left out."""
+    mesh = ObjMesh(_text(data))
+    vertices, unusable = [], {}
     # One line at a time: a list of them all could take many times the file's size.
-    lines = enumerate(io.BytesIO(_text(data)), 1)
+    lines = enumerate(io.BytesIO(mesh._text), 1)
     for number, line in lines:
         fields = line.split(b"#", 1)[0].split(None, MAX_VERTICES + 1)
         if not fields or fields[0] not in (b"v", b"f"):
@@ -178,12 +224,13 @@ def read_obj(data, limit=sys.float_info.max):
         if unusable and not unusable.keys().isdisjoint(indices):
             wrong = next(unusable[index] for index in indices if index in unusable)
             raise MeshFileError(f"The vertex at line {wrong:,} of the OBJ has invalid or out-of-range coordinates.")
-        if len(polygons) == MAX_FACES:
+        if len(mesh.lines) == MAX_FACES:
             raise MeshFileError(f"The OBJ has more than the limit of {MAX_FACES:,} faces.")
-        polygons.append([vertices[index] for index in indices])
-    if not polygons:
+        mesh.polygons.append([vertices[index] for index in indices])
+        mesh.lines.append(place)
+    if not mesh.polygons:
         raise MeshFileError("The OBJ holds no faces. Import a nonempty closed mesh.")
-    return polygons
+    return mesh
 
 
 def _text(data):
