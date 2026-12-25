@@ -211,7 +211,7 @@ final class AssemblyMotionFieldTests: XCTestCase {
         let window = try await MotionWindow(locale: Locale(identifier: "de_DE"))
         defer { window.close() }
         XCTAssertEqual(window.fields.map(\.stringValue), ["41,23", "-60,99", "12,35"])
-        for (text, position, shown) in [("52,25", 52.25, "52,25"), ("53.5", 53.5, "53,5"), ("54", 54, "54")] {
+        for (text, position, shown) in [("52,25", 52.25, "52,25"), ("53.5", 53.5, "53,5"), ("+54,5", 54.5, "54,5"), ("54", 54, "54")] {
             try await window.type(text, over: 0)
             try await window.press(.returnKey)
             XCTAssertEqual(window.positions["lid"], position)

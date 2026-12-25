@@ -33,7 +33,7 @@ struct ExternalAgentSettingsView: View {
                 HStack {
                     TextField("Port", text: $port).frame(maxWidth: 180)
                         .onSubmit(applyPort)
-                    Button("Apply", action: applyPort).disabled(Int(port) == server.preferredPort)
+                    Button("Apply", action: applyPort).disabled(Int(NumberText.plain(port, locale: .current)) == server.preferredPort)
                 }
                 if let endpoint = server.endpoint {
                     Text(endpoint).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -80,7 +80,7 @@ struct ExternalAgentSettingsView: View {
     }
 
     private func applyPort() {
-        guard let value = Int(port), (1024...65535).contains(value) else { feedback = "Choose a port between 1024 and 65535."; return }
+        guard let value = Int(NumberText.plain(port, locale: .current)), (1024...65535).contains(value) else { feedback = "Choose a port between 1024 and 65535."; return }
         feedback = nil
         // Changing it ends the work of every agent. A server that is off tries again.
         guard value != server.preferredPort || !server.isRunning else { return }

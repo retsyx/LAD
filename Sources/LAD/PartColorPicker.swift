@@ -118,9 +118,9 @@ struct PartColorPicker: View {
     static func percentText(_ opacity: Double) -> String { "\(Int((opacity * 100).rounded()))%" }
 
     /// A typed whole percentage, with or without its sign, clamped to 0–100%.
-    static func opacity(fromPercent text: String) -> Double? {
-        var number = text.trimmingCharacters(in: .whitespaces)
-        if number.hasSuffix("%") { number.removeLast() }
+    static func opacity(fromPercent text: String, locale: Locale = .current) -> Double? {
+        var number = NumberText.plain(text, locale: locale)
+        if number.hasSuffix("%") || number.hasSuffix("\u{066A}") { number.removeLast() }
         guard let percent = Double(number.trimmingCharacters(in: .whitespaces)), percent.isFinite else { return nil }
         return min(100, max(0, percent.rounded())) / 100
     }

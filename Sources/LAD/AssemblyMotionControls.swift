@@ -104,10 +104,7 @@ struct AssemblyMotionControls: View {
     static func position(from text: String, unit: String, locale: Locale) -> Double? {
         var number = text.trimmingCharacters(in: .whitespaces)
         if number.hasSuffix(unit) { number = String(number.dropLast(unit.count)).trimmingCharacters(in: .whitespaces) }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = locale
-        return formatter.number(from: number)?.doubleValue ?? Double(number)
+        return NumberText.value(number, locale: locale)
     }
 
     /// The nearest whole-turn angle to a revolute coordinate.

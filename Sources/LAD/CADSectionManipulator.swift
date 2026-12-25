@@ -177,6 +177,8 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
     /// While the pointer's place is looked up rather than an event's receiver.
     /// A zoom passes through the handles and still leaves the pointer on one.
     private var findsHover = false
+    /// The notation of the field's numbers.
+    var locale = Locale.autoupdatingCurrent
     private let editor = NSView()
     private let valueField = NSTextField()
     private let unitLabel = NSTextField(labelWithString: "")
@@ -521,7 +523,7 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
 
     private func display(_ value: Double) -> String {
         value.formatted(.number.grouping(.never).sign(strategy: .always(includingZero: false))
-            .precision(.fractionLength(1...3)))
+            .precision(.fractionLength(1...3)).locale(locale))
     }
 
     private func showReadout(_ value: Double) {
@@ -562,11 +564,11 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         case #selector(NSResponder.insertNewline(_:)):
             guard let edit, let plane else { return false }
             if edit.typed {
-                let separator = Locale.current.decimalSeparator ?? "."
-                let input = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: separator, with: ".")
-                    .replacingOccurrences(of: "−", with: "-")
-                guard let value = Double(input), let next = plane.setting(value, for: edit.handle) else {
+                // The field separates no thousands, so a point is a decimal
+                // point even where it can also separate them.
+                let text = textView.string
+                guard let value = Double(NumberText.plain(text, locale: locale)) ?? NumberText.value(text, locale: locale),
+                      let next = plane.setting(value, for: edit.handle) else {
                     NSSound.beep()
                     textView.selectAll(nil)
                     return true

@@ -254,12 +254,5 @@ struct PartMaterialPicker: View {
     }
 
     /// Accept the user's locale and plain decimal notation.
-    static func density(from text: String) -> Double? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = .current
-        if let number = formatter.number(from: trimmed) { return number.doubleValue }
-        return Double(trimmed)
-    }
+    static func density(from text: String, locale: Locale = .current) -> Double? { NumberText.value(text, locale: locale) }
 }

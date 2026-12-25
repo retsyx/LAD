@@ -414,6 +414,65 @@ final class CADSectionManipulatorTests: XCTestCase {
         XCTAssertNil(manipulator.hoveredHandle)
     }
 
+    /// The field takes back what it shows with one digit changed, and numbers
+    /// typed whole, whatever notation the Mac uses.
+    @MainActor
+    func testAValueIsEditedInTheUsersNotation() throws {
+        _ = NSApplication.shared
+        let viewport = NSRect(x: 0, y: 0, width: 640, height: 480)
+        let window = NSWindow(contentRect: viewport, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = FocusableViewport(frame: viewport)
+        window.contentView = content
+        var rig = CameraRig()
+        rig.fit(bounds: [-30, -15, -10, 30, 15, 10], width: viewport.width, height: viewport.height)
+        let projection = rig.projection(width: viewport.width, height: viewport.height)
+        let start = try XCTUnwrap(CADSectionPlane(bounds: [-30, -15, -10, 30, 15, 10], toward: rig.backward, cameraRight: rig.right))
+        var plane = start
+        weak var overlay: CADSectionManipulator?
+        let manipulator = CADSectionManipulator(onBegin: {}, onChange: { next in
+            plane = next
+            overlay?.update(plane: next, projection: projection)
+        })
+        overlay = manipulator
+        manipulator.frame = viewport
+        content.addSubview(manipulator)
+
+        // Each locale's own 7, and minus 1234.5 as people there write it.
+        for (identifier, seven, typed) in [("en_US", "7", "-1,234.5"), ("he_IL", "7", "-1,234.5"), ("ar_EG", "٧", "-١٬٢٣٤٫٥"), ("fa_IR", "۷", "\u{2212}۱۲۳۴٫۵"),
+                                           ("de_DE", "7", "-1.234,5"), ("fr_FR", "7", "-1\u{202F}234,5"), ("de_CH", "7", "-1’234.5"), ("sv_SE", "7", "\u{2212}1234,5")] {
+            manipulator.locale = Locale(identifier: identifier)
+            for (index, handle) in CADSectionHandle.allCases.enumerated() {
+                func edit(_ change: (NSTextView) -> Void) throws {
+                    let element = try XCTUnwrap(manipulator.accessibilityChildren()?[index] as? NSAccessibilityElement)
+                    XCTAssertTrue(element.accessibilityPerformPress())
+                    let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+                    change(editor)
+                    editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+                }
+                for (value, changed) in [(12.345, 12.347), (-12.345, -12.347)] {
+                    for digit in ["7", seven] {
+                        plane = try XCTUnwrap(start.setting(value, for: handle))
+                        manipulator.update(plane: plane, projection: projection)
+                        try edit { editor in
+                            let digits = (editor.string as NSString).rangeOfCharacter(from: .decimalDigits, options: .backwards)
+                            editor.insertText(digit, replacementRange: digits)
+                        }
+                        XCTAssertEqual(plane.value(for: handle), changed, "\(identifier) \(handle) \(value), typing \(digit)")
+                    }
+                }
+                for (text, value) in [("-12.5", -12.5), ("+12.5", 12.5), ("1.234", 1.234), ("8", 8), (typed, -1_234.5)] {
+                    plane = try XCTUnwrap(start.setting(3, for: handle))
+                    manipulator.update(plane: plane, projection: projection)
+                    try edit { $0.insertText(text, replacementRange: $0.selectedRange()) }
+                    XCTAssertEqual(plane.value(for: handle), value, "\(identifier) \(handle), typing \(text)")
+                }
+                manipulator.cancelInteraction()
+            }
+        }
+    }
+
     @MainActor
     private func mouse(_ type: NSEvent.EventType, at point: CGPoint, in window: NSWindow) throws -> NSEvent {
         if type == .mouseEntered || type == .mouseExited {
