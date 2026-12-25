@@ -6,6 +6,10 @@ import XCTest
 /// the choice.
 final class SaveNewLibraryOptionTests: XCTestCase {
     private static let pdf = Data("%PDF-1.7\n1 0 obj << >> endobj\n%%EOF\n".utf8)
+    /// Save New is unavailable while an opened design's geometry is built.
+    /// Without a CAD runtime that build fails at once; a real one can outlast
+    /// the wait.
+    private static let python = "/nonexistent/python"
 
     /// The dialog as the user leaves it.
     private struct Answer {
@@ -23,7 +27,7 @@ final class SaveNewLibraryOptionTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root); ProjectPackage.clearSessionCache() }
         let store = ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves"))
-        let state = AppState(autosaveStore: store)
+        let state = AppState(autosaveStore: store, python: Self.python)
         state.newProjectWithSubmittedRequest()
         state.addInitialRevision()
         var library = state.library
@@ -87,10 +91,12 @@ final class SaveNewLibraryOptionTests: XCTestCase {
         XCTAssertTrue(result.shownChecked)
 
         // Reopened, the design shows the choice; unchecking it and cancelling keeps that.
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")),
+                                python: Self.python)
         reopened.loadProject(try ProjectStore.read(from: original), from: original)
         let deadline = ContinuousClock.now + .seconds(30)
         while !reopened.canSaveNew, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(reopened.canSaveNew, "The reopened design can be saved new: \(reopened.activity)")
         result = try await saveNew(from: reopened, Answer(toggleLibrary: true))
         XCTAssertTrue(result.shownChecked)
         await reopened.prepareToQuit()
