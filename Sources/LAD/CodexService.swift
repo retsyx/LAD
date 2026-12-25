@@ -790,7 +790,7 @@ final class CodexService {
             try Self.makeSteeringRequest(prompt: prompt, attachments: attachments, directory: directory,
                                          requestView: requestView, requestViewModel: requestViewModel)
         }.value
-        guard activeJob === job else { throw CancellationError() }
+        guard activeJob === job else { throw CodexSteeringError.unavailable }
         job.addWebPages(namedIn: prompt)
         let turn = try await job.steer(text: request.text, imagePaths: request.images)
         addedInformation.append(AddedInformation(prompt: prompt, attachments: attachments, requestView: requestView,
@@ -849,7 +849,7 @@ final class CodexService {
             request += "\n\n" + (try requestViewRequest(requestView, path: staged.path, originMatchesCurrent: false, encoder: encoder))
         }
         guard request.utf8.count <= maximumRequestBytes else {
-            throw CodexError.failed("The follow-up is too long to send. Shorten the message or reference a local source file instead of pasting its contents. The follow-up remains queued.")
+            throw CodexError.failed("The follow-up is too long to send. Shorten the message or reference a local source file instead of pasting its contents.")
         }
         return (request, imagePaths)
     }

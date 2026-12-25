@@ -31,8 +31,8 @@ struct FakeCodex {
     let compactNextTurnURL: URL
 
     /// `resumable` lets later app-server processes resume the saved thread.
-    init(body: String, resumable: Bool = false) throws {
-        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: "ack", resumable: resumable, injectsItems: true)
+    init(body: String, steeringMode: String = "ack", resumable: Bool = false) throws {
+        try self.init(body: body, responseJSON: nil, delay: 0, steeringMode: steeringMode, resumable: resumable, injectsItems: true)
     }
 
     /// `resumable` lets later app-server processes resume the saved thread.
@@ -389,7 +389,7 @@ try:
                     release=pathlib.Path(CONFIG['steeringReleasePath'])
                     deadline=time.monotonic()+120
                     while not release.exists() and time.monotonic()<deadline:time.sleep(0.01)
-                reply(identity,{'turnId':turn_id})
+                reply(identity,{'turnId':'another' if mode=='acknowledge-another-turn' else turn_id})
         elif method=='turn/interrupt':
             if not CONFIG['ignoreTerm']:
                 reply(identity,{});finish('interrupted')

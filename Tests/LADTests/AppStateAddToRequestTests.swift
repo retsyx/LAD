@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import SwiftUI
 import XCTest
@@ -41,6 +42,39 @@ final class AppStateAddToRequestTests: XCTestCase {
             XCTAssertEqual(added.count, 1, "\(vendor)")
             XCTAssertTrue(added.first?.contains("ATTACHED SOURCE FILE REFERENCES (JSON):") == true, "\(vendor): \(added)")
             XCTAssertFalse(added.first?.contains("DIMENSIONS_SENTINEL") == true, "\(vendor)")
+            await state.prepareToQuit()
+        }
+    }
+
+    /// The task ends while LAD still reads the file: the request keeps its
+    /// place, and its turn comes as if it had not been added.
+    @MainActor
+    func testARequestThatMissesTheRunningOneIsTheNextInTheQueue() async throws {
+        for vendor in AgentVendor.allCases {
+            let fixture = try AddToRequestFixture(vendor)
+            defer { fixture.remove() }
+            let state = try await fixture.start()
+            let file = fixture.directory.appendingPathComponent("dimensions.py")
+            let text = "Use \"\(file.path)\"."
+            let id = try await fixture.queue(text, in: state)
+            try Data(Self.source.utf8).write(to: file)
+            state.error = nil
+            state.resumeQueue()
+
+            state.sendQueuedRequestNow(id: id)
+            try fixture.finishTask()
+            try fixture.blockUntilTheTaskEnded()
+            var alerts: [String] = []
+            try await fixture.wait("The request runs by itself.") {
+                if let error = state.error, alerts.last != error { alerts.append(error) }
+                return !state.isWorking && state.isSendingQueuedRequestID == nil && state.queuedRequests.isEmpty
+            }
+            XCTAssertEqual(alerts, [], "\(vendor)")
+            XCTAssertEqual(state.queuedRequestErrors, [:], "\(vendor)")
+            XCTAssertEqual(try fixture.added(), [], "\(vendor)")
+            XCTAssertEqual(fixture.requests(in: state), [AddToRequestFixture.request, text], "\(vendor)")
+            XCTAssertEqual(state.messages.last { $0.role == "user" }?.attachments?.map(\.content), [Self.source], "\(vendor)")
+            XCTAssertEqual(state.taskAudits.map(\.status), ["completed", "completed"], "\(vendor)")
             await state.prepareToQuit()
         }
     }
@@ -88,6 +122,61 @@ final class AppStateAddToRequestTests: XCTestCase {
         state.cancel()
         await state.prepareToQuit()
     }
+
+    @MainActor
+    func testARequestThatWasNotAddedSaysWhatHappened() async throws {
+        let request = "Make it wider."
+        let cases = [
+            ("reject", request, "The running task did not accept this request. It remains queued.\n\nThe installed app"),
+            ("acknowledge-another-turn", request, "Delivery to the running task could not be confirmed. The request remains queued; review the result before resuming.\n\nThe expected"),
+            // LAD's own words take it past the most an agent accepts.
+            ("ack", String(repeating: "x", count: 999_990), "This request was not sent to the running task. It remains queued.\n\nThe follow-up is too long"),
+        ]
+        for (steering, text, expected) in cases {
+            let fixture = try AddToRequestFixture(.codex, steering: steering)
+            defer { fixture.remove() }
+            let state = try await fixture.start()
+            let id = try await fixture.queue(text, in: state)
+            state.sendQueuedRequestNow(id: id)
+            try await fixture.wait("The attempt ends.") { state.isSendingQueuedRequestID == nil }
+
+            let shown = try XCTUnwrap(state.error, steering)
+            XCTAssertTrue(shown.hasPrefix(expected), shown)
+            XCTAssertFalse(shown.contains("CancellationError"), shown)
+            XCTAssertEqual(shown.components(separatedBy: "queued").count, 2, "Said once: \(shown)")
+            XCTAssertEqual(state.queuedRequestErrors[id], shown)
+            XCTAssertEqual(state.queuePauseReason, shown)
+            XCTAssertTrue(state.queuePaused)
+            XCTAssertEqual(state.queuedRequests.map(\.id), [id])
+            state.cancel()
+            await state.prepareToQuit()
+        }
+    }
+
+    /// The task ends while LAD stages the information for it.
+    @MainActor
+    func testInformationForATaskThatEndedIsNotReportedAsACancellation() async throws {
+        let attachments = (0..<4).map { index in
+            let text = String(repeating: "width = \(index)\n", count: 50_000)
+            return SourceAttachment(name: "\(index).py", path: "/tmp/\(index).py", content: text, sha256: SHA256.hexDigest(Data(text.utf8)))
+        }
+        for _ in 0..<5 {
+            let fixture = try AddToRequestFixture(.codex)
+            defer { fixture.remove() }
+            let service = CodexService(sessions: nil)
+            let task = Task {
+                try await service.generate(prompt: "Explain", current: nil, history: [], executable: XCTUnwrap(fixture.codex).executable.path,
+                                           model: "", onProgress: { _ in })
+            }
+            try await fixture.wait("The task takes information.") { service.canSteer }
+            let sending = Task { try await service.steer(prompt: "Wider.", attachments: attachments) }
+            await Task.yield()
+            service.cancel()
+            do { _ = try await sending.value; XCTFail("The task has ended.") }
+            catch { XCTAssertTrue(error is CodexSteeringError, "\(error)") }
+            _ = await task.result
+        }
+    }
 }
 
 /// A design with a running request that ends when told to, and makes a design.
@@ -100,7 +189,7 @@ private struct AddToRequestFixture {
     let claude: FakeClaude?
     let preferences: TestPreferences
 
-    init(_ vendor: AgentVendor) throws {
+    init(_ vendor: AgentVendor, steering: String = "ack") throws {
         self.vendor = vendor
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AddToRequest-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -113,12 +202,12 @@ private struct AddToRequestFixture {
             if (folder/'finish').exists(): respond({'status':'message','message':'Done.','model':None})
             else:
                 design=build(['base'])
-                (folder/'ready').touch()
+                (folder/'agent').write_text(os.environ['AGENT'])
                 while not (folder/'finish').exists(): time.sleep(0.02)
                 respond({'status':'ready','message':'','model':{'artifactID':design,'title':'Box','summary':'A box.','reorganizePartIDs':[]}})
 
             """).utf8).write(to: directory.appendingPathComponent("task.py"))
-            codex = try FakeCodex(body: "python3 '\(directory.path)/task.py'", resumable: true)
+            codex = try FakeCodex(body: "AGENT=$PPID python3 '\(directory.path)/task.py'", steeringMode: steering, resumable: true)
             preferences = TestPreferences(codex: codex?.executable.path)
         case .claude:
             codex = nil
@@ -131,7 +220,7 @@ private struct AddToRequestFixture {
             else:
                 pathlib.Path('box.py').write_text('result = cq.Workplane().box(3, 4, 5)')
                 built = call_tool('lad_build', {'programPath': 'box.py'})['artifactID']
-                (folder / 'ready').touch()
+                (folder / 'agent').write_text(str(os.getpid()))
                 while not (folder / 'finish').exists(): time.sleep(0.02)
                 output = {'status': 'ready', 'message': '', 'model': {'artifactID': built, 'title': 'Box', 'summary': 'A box.', 'reorganizePartIDs': []}}
                 send({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(output), 'structured_output': output, 'num_turns': 2})
@@ -141,7 +230,7 @@ private struct AddToRequestFixture {
         }
     }
 
-    private var isReady: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("ready").path) }
+    private var isReady: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("agent").path) }
 
     /// The design once its running request takes information and waits to end.
     @MainActor
@@ -164,6 +253,19 @@ private struct AddToRequestFixture {
     }
 
     func finishTask() throws { try Data().write(to: directory.appendingPathComponent("finish")) }
+
+    /// Holds the main actor, so that LAD learns of the end afterward. The
+    /// agent's process ends once LAD's connection to it has.
+    @MainActor
+    func blockUntilTheTaskEnded() throws {
+        let text = try String(contentsOf: directory.appendingPathComponent("agent"), encoding: .utf8)
+        let agent = try XCTUnwrap(pid_t(text))
+        let deadline = ContinuousClock.now + .seconds(120)
+        while kill(agent, 0) == 0 {
+            guard ContinuousClock.now < deadline else { throw LADError.message("The agent did not end.") }
+            usleep(10_000)
+        }
+    }
 
     /// The information the agent received, oldest first.
     func added() throws -> [String] {

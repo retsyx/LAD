@@ -4,6 +4,7 @@ import Foundation
 /// A lost acknowledgement is not proof that the additional information was
 /// rejected. The queue must pause instead of silently replaying uncertain input.
 enum CodexSteeringError: LocalizedError {
+    /// The task takes no more information; nothing was sent.
     case unavailable
     case rejected(String)
     case uncertain(String)
@@ -14,9 +15,9 @@ enum CodexSteeringError: LocalizedError {
     }
     var errorDescription: String? {
         switch self {
-        case .unavailable: return "This task is no longer accepting information. The follow-up remains queued."
-        case .rejected(let detail): return "The additional information was not accepted: \(detail) The follow-up remains queued."
-        case .uncertain(let detail): return "\(detail) The information may have been received. Review the conversation before resuming the queue."
+        case .unavailable: return "The running task ended before it received this request. It remains queued."
+        case .rejected(let detail): return "The running task did not accept this request. It remains queued.\n\n\(detail)"
+        case .uncertain(let detail): return "Delivery to the running task could not be confirmed. The request remains queued; review the result before resuming.\n\n\(detail)"
         }
     }
 }

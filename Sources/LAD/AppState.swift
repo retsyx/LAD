@@ -1455,13 +1455,19 @@ final class AppState {
                 self.finishSendingQueuedRequest()
                 self.autosave()
                 self.drainQueueIfPossible()
+            } catch CodexSteeringError.unavailable {
+                guard self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id else { return }
+                // The task ended first. Nothing was sent, so the request keeps its turn.
+                self.finishSendingQueuedRequest()
+                self.drainQueueIfPossible()
             } catch {
                 guard self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id else { return }
                 self.finishSendingQueuedRequest()
                 // A failed RPC can have an uncertain delivery outcome. Do
                 // not automatically replay information Codex may have received.
                 self.queuePaused = true
-                let diagnostic = "Delivery to the running task could not be confirmed. The request remains queued; review the result before resuming.\n\n\(error.localizedDescription)"
+                let diagnostic = error is CodexSteeringError ? error.localizedDescription
+                    : "This request was not sent to the running task. It remains queued.\n\n\(error.localizedDescription)"
                 self.queuedRequestErrors[id] = diagnostic
                 self.queuePauseReason = diagnostic
                 self.error = diagnostic
