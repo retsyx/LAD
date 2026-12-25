@@ -991,9 +991,10 @@ final class AppState {
     func cancelForClosing(preservingAssemblyMotion: Bool = false) {
         let canceledRequest = hasRequestInProgress
         cancel(preservingAssemblyMotion: preservingAssemblyMotion)
-        // Nobody sees the 3D printing views until the design is shown again.
+        // Nobody sees the 3D printing views and measurements until the design is shown again.
         isClosed = true
         stopPreparingPrintView()
+        interruptMeasurement()
         // The user can still decide not to quit.
         if !isQuitting { replayVerification?.cancel() }
         if canceledRequest {
@@ -2386,10 +2387,15 @@ final class AppState {
     }
 
     private func cancelMeasurement() {
+        interruptMeasurement()
+        isMeasuring = false
+    }
+
+    /// Ends the work alone; `continueShowing` measures again.
+    private func interruptMeasurement() {
         measurementTask?.cancel()
         measurementTask = nil
         measurementToken = UUID()
-        isMeasuring = false
     }
 
     /// `leaving` the design ends what is being typed and dragged.
@@ -3367,6 +3373,7 @@ final class AppState {
         let token = measurementToken, sessionID = projectSessionID
         let runtime = python, cores = threads
         isMeasuring = true
+        guard !isClosed else { return }
         measurementTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(120))
@@ -3998,7 +4005,6 @@ final class AppState {
         steeringTask?.cancel(); steeringTask = nil
         isSendingQueuedRequestID = nil
         setSteeringAvailable(false)
-        cancelMeasurement()
         let hadGenerationFeedback = generationFeedback != nil
         finishGenerationFeedback()
         finishTaskAudit(status: "canceled")
@@ -5399,6 +5405,7 @@ final class AppState {
         if let opening, !isWorking { open(opening) }
         showStoredRevisionIfNeeded()
         if isPreparingPrintView, printViewTask == nil { preparePrintView() }
+        if isMeasuring, measurementTask == nil { refreshMeasurements() }
         if let shown = revisions.first(where: { $0.id == builtRevisionID }) { resumeReplayVerification(of: shown) }
         checkForNewerFile()
         retrySave()
