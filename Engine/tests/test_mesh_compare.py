@@ -419,6 +419,27 @@ for t in triangles:
         self.assertTrue(all(sample['distance'] is None for sample in late['source_samples']))
         self.assertEqual(late['geometry']['mesh_to_cad']['continuous_coverage'],{'complete':False,'processed_cells':0})
 
+    def test_an_unfinished_source_audit_is_not_reported_as_intersections(self):
+        def finding(corners,**budgets):
+            # An allowance so wide that the distances alone fail nothing.
+            context=context_for(cq.Solid.makeBox(2,3,4),5);box=np.asarray(context['vertices']);triangles=np.asarray(context['triangles'])
+            context['vertices']=np.concatenate([box+corner for corner in corners]).tolist()
+            context['triangles']=np.concatenate([triangles+index*len(box) for index in range(len(corners))]).tolist()
+            context['source_hash']=repr(corners);context['policy']['compare_policy']={'source_audit':budgets}
+            report=compare(context,target(cq.Solid.makeBox(2,3,4),context),quality='final')
+            audit=report['reference_assumptions']['source_audit']['intersection_audit']
+            return audit,next(check for check in report['validity_checks'] if check['kind']=='reference_material_interpretation')
+        audit,check=finding([[0,0,0]])
+        self.assertEqual((audit['status'],check['status']),('complete','pass'))
+        audit,limited=finding([[0,0,0]],max_candidate_pairs=5)
+        self.assertEqual((audit['reason'],audit['pairs'],limited['status']),('candidate_pair_budget',[],'inconclusive'))
+        self.assertRegex(limited['reason'],'not fully checked.*limit.*found none')
+        for budgets,status in (({},'complete'),({'max_issues':1},'incomplete')):
+            audit,crossing=finding([[0,0,0],[1,1,1]],**budgets)
+            self.assertEqual((audit['status'],crossing['status']),(status,'inconclusive'));self.assertTrue(audit['pairs'])
+            self.assertRegex(crossing['reason'],'intersects itself')
+            self.assertNotIn('not fully',crossing['reason'])
+
     def test_source_topology_is_audited_before_working_unit_rounding(self):
         shape=cq.Solid.makeBox(2,3,4);context=context_for(shape)
         context["original_vertices"]=(np.asarray(context["vertices"])/10).tolist()

@@ -379,7 +379,8 @@ inconclusive.
 (1–2000000), `native_si_face_budget` (1–20000), `feature_pair_budget`
 (1–2000000, default 1000000), `sharp_feature_degrees` (between 0 and 180),
 `source_audit`, an object with `max_node_pairs`, `max_candidate_pairs`,
-`max_exact_pairs` and `max_issues` (1–10000000 each), and optional mandatory
+`max_exact_pairs` and `max_issues` (1–10000000 each; without them the numbers of
+pairs may grow with the source), and optional mandatory
 `require_material_difference` (currently unsupported, hence inconclusive).
 `polygon_sides`, such as `[8,24]`, declares outlines with so many sides to be
 polygons by design. Otherwise flat sides that lie as close to one circle as the

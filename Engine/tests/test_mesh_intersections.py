@@ -148,6 +148,19 @@ class MeshIntersectionTests(unittest.TestCase):
         self.assertGreater(result['work']['exact_pairs'], len(triangles))
         self.assertLess(result['work']['candidate_pairs'], len(triangles) * 20)
 
+    def test_a_clean_mesh_is_audited_whole_by_default_whatever_its_size(self):
+        # Thin triangles off the axes, closer together than they are long: the
+        # boxes of almost all overlap, although none of them touch.
+        count = 2200
+        corners = np.array([(0, 0, 0), (100, 100, 1), (100, 100, 0)], float)
+        points = (corners[None] + np.arange(count)[:, None, None] * [.02, -.02, 0]).reshape(-1, 3)
+        result = self.assert_audit(points, np.arange(3 * count).reshape(-1, 3), [])
+        self.assertGreater(result['work']['candidate_pairs'], 2_000_000)
+        with mock.patch('mesh_intersections.LEAST_WORK', 1):
+            points, triangles = grid()
+            result = self.assert_audit(points, triangles, [])
+        self.assertGreater(result['work']['candidate_pairs'], 5 * len(triangles))
+
     def test_shared_edges_adjacent_overlap_and_duplicates(self):
         a = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]
         cases = [([(0, 0, 0), (2, 0, 0), (0, -2, 0)], []),

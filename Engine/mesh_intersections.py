@@ -8,8 +8,8 @@ two, independently on each axis.  This invertible diagonal affine transform
 preserves intersections; no welding, epsilon separation, or decimation occurs.
 
 An audit may stop at an actual traversal/predicate/issue budget or deadline.  Such a result
-is explicitly incomplete, including any defects already established.  Input
-size alone never makes a geometrically well-behaved mesh unauditable.
+is explicitly incomplete, including any defects already established.  The
+default budgets grow with the mesh, so its size alone never exhausts them.
 """
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ from fractions import Fraction
 import time
 
 import numpy as np
+
+
+# Each triangle's box overlaps those of its neighbors, a long thin one off the
+# axes those of hundreds beside it, and one in the fan that closes a round end
+# all others of the fan.
+LEAST_WORK, WORK_PER_TRIANGLE = 16_000_000, 512
 
 
 def _sub(a, b):
@@ -191,12 +197,13 @@ class _BVH:
         build(np.arange(len(low), dtype=np.int64))
 
 
-def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
-                             max_candidate_pairs=2_000_000,
-                             max_exact_pairs=2_000_000, max_issues=100,
+def audit_self_intersections(points, triangles, *, max_node_pairs=None,
+                             max_candidate_pairs=None,
+                             max_exact_pairs=None, max_issues=100,
                              leaf_size=8, batch_size=4096, deadline=None):
     """Return complete/incomplete audit and original zero-based triangle pairs.
 
+    A budget of pairs that is not given suits the number of triangles.
     `deadline` is the time.monotonic() at which it stops, incomplete.
 
     Points and indices should be exactly welded by the caller when source
@@ -213,6 +220,9 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
     triangles = raw.astype(np.int64)
     if len(triangles) and (triangles.min() < 0 or triangles.max() >= len(points)):
         raise ValueError('triangle index outside the point array')
+    work = max(LEAST_WORK, WORK_PER_TRIANGLE * len(triangles))
+    max_node_pairs, max_candidate_pairs, max_exact_pairs = (
+        work if value is None else value for value in (max_node_pairs, max_candidate_pairs, max_exact_pairs))
     for name, value in (('max_node_pairs', max_node_pairs), ('max_candidate_pairs', max_candidate_pairs),
                         ('max_exact_pairs', max_exact_pairs), ('max_issues', max_issues),
                         ('leaf_size', leaf_size), ('batch_size', batch_size)):
@@ -252,13 +262,15 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
     geometry = points[active_triangles]
     low, high = geometry.min(axis=1), geometry.max(axis=1)
     tree = _BVH(low, high, leaf_size)
-    pending = []
+    pending, waiting = [], 0
 
     def flush():
-        if not pending:
+        nonlocal waiting
+        if not waiting:
             return None
-        selected = np.asarray(pending, dtype=np.int64)
+        selected = np.concatenate(pending)
         pending.clear()
+        waiting = 0
         rejected = _separated_filter(geometry[selected[:, 0]], geometry[selected[:, 1]])
         stats['filtered_pairs'] += int(np.count_nonzero(rejected))
         for ai, bi in selected[~rejected]:
@@ -299,16 +311,20 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
             overlap = np.all(high[ia, None] >= low[ib][None], axis=2) & np.all(high[ib][None] >= low[ia, None], axis=2)
             if ni == nj:
                 overlap &= np.triu(np.ones(overlap.shape, dtype=bool), 1)
-            for li, lj in np.argwhere(overlap):
-                if stats['candidate_pairs'] >= max_candidate_pairs:
-                    reason = flush()
-                    return result(reason or 'candidate_pair_budget')
-                stats['candidate_pairs'] += 1
-                pending.append((int(ia[li]), int(ib[lj])))
-                if len(pending) >= batch_size:
-                    reason = flush()
-                    if reason:
-                        return result(reason)
+            li, lj = np.nonzero(overlap)
+            if not len(li):
+                continue
+            room = max_candidate_pairs - stats['candidate_pairs']
+            found = np.column_stack((ia[li], ib[lj]))[:room]
+            pending.append(found)
+            waiting += len(found)
+            stats['candidate_pairs'] += len(found)
+            if len(li) > room:
+                return result(flush() or 'candidate_pair_budget')
+            if waiting >= batch_size:
+                reason = flush()
+                if reason:
+                    return result(reason)
             continue
         if b[2] == -1 or (a[2] != -1 and np.max(a[1] - a[0]) >= np.max(b[1] - b[0])):
             stack.extend(((a[3], nj), (a[2], nj)))
