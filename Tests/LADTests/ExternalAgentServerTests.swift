@@ -1302,18 +1302,22 @@ final class ExternalAgentServerTests: XCTestCase {
             await state.prepareToQuit()
         }
 
+        /// Another process can take the free port before the server does; then
+        /// it gets another one.
         func start() async throws {
-            let probe = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 204) }
-            let port = try await probe.start()
-            probe.stop()
-            server.preferredPort = Int(port)
-            server.enabled = true
-            for _ in 0..<200 {
+            for attempt in 1... {
+                let probe = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 204) }
+                let port = try await probe.start()
+                probe.stop()
+                server.preferredPort = Int(port)
+                if !server.enabled { server.enabled = true }
+                // The server's error stays until it runs.
+                for _ in 0..<200 where !server.isRunning && (attempt > 1 || server.error == nil) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
                 if server.isRunning { return }
-                if let error = server.error { throw LADError.message(error) }
-                try await Task.sleep(for: .milliseconds(10))
+                if attempt == 5 { throw LADError.message(server.error ?? "The test loopback endpoint did not become ready.") }
             }
-            throw LADError.message("The test loopback endpoint did not become ready.")
         }
 
         func close() async {
