@@ -505,7 +505,8 @@ final class AppState {
     /// A newer file waits for the current work to end. Saves and the queue
     /// wait with it.
     @ObservationIgnored private var newerFileWaits = false
-    /// A newer file has been read and is about to show.
+    /// A newer file has been read and is about to show. Saves wait for it,
+    /// since the window may not have the file's name yet.
     @ObservationIgnored private var newerFileShows = false
     /// Why the file refused a save, and whether later ones wait for it.
     @ObservationIgnored private var refusedSave: (any Error)?
@@ -4627,7 +4628,7 @@ final class AppState {
         autosaveSequence += 1
         holdsDerivedSaves = false
         guard saveConflict == nil else { return }
-        guard !newerFileWaits else { holdsSave = true; return }
+        guard !newerFileWaits, !newerFileShows else { holdsSave = true; return }
         // One autosave is written at a time. However many changes arrive
         // meanwhile, a single follow-up then writes the latest snapshot.
         if autosaveWrite?.session == projectSessionID {
@@ -5208,6 +5209,7 @@ final class AppState {
         saveStatus = nil; hasUnsavedChanges = merge.needsSave || isRenamed || (givenProjectName != nil && !displaying)
         holdsDerivedSaves = true
         isLoadingNewerFile = false
+        newerFileShows = false
         if merge.loadsContents {
             newerVersionsLoaded += 1
             notice = "Updated with changes made elsewhere"

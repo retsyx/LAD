@@ -871,6 +871,38 @@ final class AppStateNewerFileTests: XCTestCase {
         }
     }
 
+    /// A change made once the window follows a renamed file, before it has
+    /// taken the file's name, never gives the file back its former name.
+    func testAChangeMadeAsARenamedFileIsReadKeepsItsName() async throws {
+        // The files saves start from once the file is renamed. Saves are
+        // made one at a time, so a file renamed back is where the next starts.
+        let sources = OSAllocatedUnfairLock<[String]?>(initialState: nil)
+        let fixture = try await Fixture(self, didReach: { step, url in
+            guard step == .checked else { return }
+            sources.withLock { $0?.append(url.lastPathComponent) }
+        })
+        let state = fixture.state
+        // The window has read the file as it is now.
+        try await fixture.replaceCoordinated { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+        try await fixture.waitUntil("the version shows") { state.messages.last?.content == "Asked elsewhere" && !state.hasUnsavedChanges }
+        withObservationTracking { _ = state.projectURL } onChange: {
+            // The next turn of the main actor, while the renamed file is read.
+            Task { @MainActor in
+                state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+            }
+        }
+        sources.withLock { $0 = [] }
+        try await fixture.moveCoordinated(to: "Wall bracket.lad")
+        try await fixture.waitUntil("the change and the name show") {
+            state.messages.last?.content == "Asked here" && state.projectDisplayName == "Wall bracket"
+        }
+        try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try fixture.designs(), ["Wall bracket.lad"])
+        XCTAssertEqual(sources.withLock { Set($0 ?? []) }, ["Wall bracket.lad"], "Where saves started")
+        XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent("Wall bracket.lad"), caching: false).messages.map(\.content),
+                       ["Make a bracket", "Asked elsewhere", "Asked here"])
+    }
+
     func testANameGivenInFinderSurvivesChangesElsewhere() async throws {
         // A view setting alone doesn't load the contents again, or end an agent's work.
         var fixture = try await Fixture(self)
