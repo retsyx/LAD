@@ -55,7 +55,7 @@ INSTRUCTIONS = (
     "Use lad_mesh_export_step with the exact committed revision and accepted comparison for checked STEP readback. "
     "Render successful preview artifactIDs and deliver a reconstruction by its artifactID; never import generated geometry. "
     "Use lad_get_part_colors for effective sRGB colors with alpha opacity and stable part IDs, and lad_set_part_colors to stage color assignments or null resets without rebuilding geometry. "
-    "Colors on candidate artifacts remain speculative; only the patch on current or on the delivered artifact is committed on success. "
+    "Colors on candidate artifacts remain speculative; a successful response commits only the patch on the artifact whose artifactID it delivers, or on current when it delivers none. "
     "Part colors have one current RGBA value; the last successful color assignment applies. Alpha defaults to 1 (opaque); "
     "a part with lower alpha renders translucent in the shaded and edges displays. CadQuery Assembly color=cq.Color(r,g,b,a) seeds colors for new parts. "
     "Use lad_get_part_materials for assigned part materials, design materials and LAD's material library, and lad_set_part_materials to define design-only materials and stage assignments or null unassignments by name. "

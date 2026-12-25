@@ -337,6 +337,8 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: firstModel), "Native body validity cannot authorize final reconstruction delivery") { error in
             let refusal = error as? AgentDeliveryRefusal
             XCTAssertEqual(refusal?.instructions.contains("lad_mesh_compare with scope=all and quality=final"), true, "\(error)")
+            XCTAssertEqual(refusal?.instructions.contains("deliver that revision by the artifactID"), true, "\(error)")
+            XCTAssertEqual(refusal?.instructions.contains("programPath"), false, "A design response names a build, not a program.")
             XCTAssertEqual(refusal?.message, "The reconstruction has not passed the full final comparison with its mesh.")
         }
         let committed = try object(try await tools.handle(name: "lad_mesh_commit", arguments: ["contextID": context, "previewID": p1, "expectedRevisionID": r0]))

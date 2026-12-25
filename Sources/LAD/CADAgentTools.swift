@@ -692,7 +692,7 @@ final class CADAgentTools {
             var info = try colorPage(artifact, offset: 0, limit: 100)
             info["staged"] = true
             info["changedPartCount"] = normalized.count
-            info["nextStep"] = "Colors are staged for this artifact only. Use lad_render to review them when needed. A successful final response applies only the patch staged on current or on the artifact it delivers."
+            info["nextStep"] = "Colors are staged for this artifact only. Use lad_render to review them when needed. A successful final response applies only the patch staged on the artifact whose artifactID it delivers, or on current when it delivers none."
             return try result(info)
         case "lad_get_part_materials":
             try allowed(arguments, ["artifactID", "offset", "limit"])
@@ -725,7 +725,7 @@ final class CADAgentTools {
                 info = materialCatalog(for: artifacts[(try string("artifactID", arguments)) ?? "current"])
             }
             info["definedMaterialCount"] = definitions.count
-            info["nextStep"] = "Material definitions and assignments are staged for this task. A successful final response saves the defined materials with this design only, and applies only the assignments staged on current or on the artifact it delivers."
+            info["nextStep"] = "Material definitions and assignments are staged for this task. A successful final response saves the defined materials with this design only, and applies only the assignments staged on the artifact whose artifactID it delivers, or on current when it delivers none."
             return try result(info)
         case "lad_inspect":
             try allowed(arguments, Set(["artifactID", "kind", "solidIndices", "offset", "limit"]).union(CADAgentInspectFilter.argumentNames))
@@ -2160,7 +2160,7 @@ final class CADAgentTools {
             "duration": demonstration.duration, "scriptedAspects": demonstration.scriptedAspects.map(\.rawValue),
             "steps": reports, "demonstrations": Self.stagedList(list),
             "contactSheet": "One frame per step as it arrives, in step order, labelled with its step index and caption. Aspects no step scripts show LAD's defaults here and stay the user's in the viewport.",
-            "nextStep": "Staged on this artifact only, with the demonstrations listed. A lad_demonstrate call with the same id replaces this one in place, an empty steps list removes it, and another id adds one, up to \(ProjectDemonstration.maximumPerResponse) with different titles. A successful answer saves the demonstrations staged on current; a design response saves those staged on an artifact matching its final program. The user starts each from the response."]
+            "nextStep": "Staged on this artifact only, with the demonstrations listed. A lad_demonstrate call with the same id replaces this one in place, an empty steps list removes it, and another id adds one, up to \(ProjectDemonstration.maximumPerResponse) with different titles. A successful answer saves the demonstrations staged on current; a design response saves only those staged on the artifact whose artifactID it delivers, not on another build of the same program. The user starts each from the response."]
         if let id { metadata["id"] = id }
         return try imageResult(url, metadata: metadata)
     }

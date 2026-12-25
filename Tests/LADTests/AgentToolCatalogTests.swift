@@ -27,6 +27,24 @@ final class AgentToolCatalogTests: XCTestCase {
         }
     }
 
+    /// A design response saves what was staged on the build it names, not on
+    /// another build of the same program.
+    func testAgentsAreToldThatADesignSavesWhatWasStagedOnTheArtifactItDelivers() throws {
+        let rule = "the artifact whose artifactID it delivers"
+        for catalog in [try AgentToolCatalog.native(), try AgentToolCatalog.external()] {
+            for name in ["lad_set_part_colors", "lad_set_part_materials", "lad_demonstrate"] {
+                guard let tool = catalog[name] else { continue }
+                XCTAssertTrue(tool.description.contains(rule), "\(name): \(tool.description)")
+            }
+        }
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "model-instructions", withExtension: "md", subdirectory: "Resources"))
+        let instructions = try String(contentsOf: url, encoding: .utf8)
+        for topic in ["lad_demonstrate", "lad_set_part_colors", "lad_set_part_materials"] {
+            XCTAssertTrue(instructions.split(separator: "\n").contains { $0.contains(topic) && $0.contains(rule) }, topic)
+        }
+        XCTAssertFalse(instructions.contains("matching final construction"))
+    }
+
     func testRenderSectionPlaneIsAdvertisedAsAnOptionalPairOfVectors() throws {
         for catalog in [try AgentToolCatalog.native(), try AgentToolCatalog.external()] {
             let render = try XCTUnwrap(catalog["lad_render"])

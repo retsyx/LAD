@@ -401,8 +401,10 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
         let built = try await tools.handle(name: "lad_build", arguments: ["programPath": "candidate.py"])
         let candidate = try XCTUnwrap(built.metadata["artifactID"] as? String)
         XCTAssertNotEqual(candidate, "current")
-        _ = try await tools.handle(name: "lad_demonstrate", arguments: ["artifactID": candidate, "title": "On the candidate",
-                                                                        "steps": [["ghost": ["lid"]]]])
+        let staged = try await tools.handle(name: "lad_demonstrate", arguments: ["artifactID": candidate, "title": "On the candidate",
+                                                                                 "steps": [["ghost": ["lid"]]]])
+        let told = try XCTUnwrap(staged.metadata["nextStep"] as? String)
+        XCTAssertTrue(told.contains("on the artifact whose artifactID it delivers, not on another build of the same program"), told)
         XCTAssertEqual(tools.demonstrations().first?.title, "On the current design", "An answer takes the one staged on current.")
         XCTAssertEqual(tools.demonstrations(on: candidate).first?.title, "On the candidate",
                        "A design response takes the one staged on the artifact it delivers.")
