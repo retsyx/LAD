@@ -152,7 +152,28 @@ final class SourceImportTests: XCTestCase {
         XCTAssertThrowsError(try SourceImport.load(urls: [URL(string: "file://other-computer/tmp/part.fs")!]))
     }
 
-    /// macOS counts many formats as images that it doesn't decode.
+    /// macOS counts many formats as images that it doesn't decode. Their files
+    /// are files like any other, but the design agent may still try to show one.
+    func testOnlyFilesOfImagesLADCanReadAreImages() throws {
+        let directory = try temporaryDirectory(), pdf = Data("%PDF-1.6\n%âãÏÓ\n".utf8)
+        for (name, identifier) in [("part.ai", "com.adobe.illustrator.ai-image"), ("part.xbm", "public.xbitmap-image")] {
+            let type = try XCTUnwrap(UTType(identifier)), file = directory.appendingPathComponent(name)
+            XCTAssertTrue(try XCTUnwrap(UTType(filenameExtension: file.pathExtension)).conforms(to: .image), name)
+            XCTAssertFalse(SourceImport.isImageURL(file), name)
+            XCTAssertFalse(SourceImport.imageTypes.contains { type.conforms(to: $0) }, name)
+            XCTAssertThrowsError(try SourceImport.imageAttachment(data: pdf, path: file.path)) {
+                XCTAssertEqual($0.localizedDescription, "LAD can't read this kind of image: \(type.localizedDescription ?? ""). Attach it as a PNG or JPEG instead.")
+            }
+        }
+        // Images only where an app such as LibreOffice says so.
+        for ext in ["dxf", "wmf", "emf", "cgm"] { XCTAssertFalse(SourceImport.isImageURL(directory.appendingPathComponent("part.\(ext)")), ext) }
+        for type in SourceImport.imageTypes {
+            for ext in type.tags[.filenameExtension] ?? [] {
+                XCTAssertTrue(SourceImport.isImageURL(directory.appendingPathComponent("part.\(ext.uppercased())")), "\(type) \(ext)")
+            }
+        }
+    }
+
     @MainActor
     func testAnImageThatCannotBeAttachedIsRefusedForItsOwnReason() async throws {
         let directory = try temporaryDirectory(), png = try ImageAttachmentTestImage.png(.systemRed)
@@ -160,8 +181,6 @@ final class SourceImportTests: XCTestCase {
         func resized(_ header: [UInt8]) -> Data { png.prefix(16) + Data(header) + png.dropFirst(33) }
         let damaged = "The file is damaged or not an image."
         let images: [(String, Data, String)] = [
-            ("part.ai", Data("%PDF-1.6\n%âãÏÓ\n".utf8), "LAD can't read this kind of image: \(try XCTUnwrap(UTType("com.adobe.illustrator.ai-image")?.localizedDescription)). Attach it as a PNG or JPEG instead."),
-            ("part.xbm", Data("#define part_width 8\n".utf8), "LAD can't read this kind of image: \(try XCTUnwrap(UTType("public.xbitmap-image")?.localizedDescription)). Attach it as a PNG or JPEG instead."),
             ("notes.png", Data("not an image".utf8), damaged), ("short.jpg", Data([0xFF]), damaged), ("empty.png", Data(), "The image is empty."),
             ("empty.svg", Data(), "The image is empty."),
             ("wide.png", resized([0, 0, 0x4E, 0x20, 0, 0, 0, 10, 8, 6, 0, 0, 0, 0x51, 0x73, 0x6E, 0x4D]),

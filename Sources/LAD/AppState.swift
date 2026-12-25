@@ -2166,7 +2166,7 @@ final class AppState {
         let editID = editingQueuedRequestID, session = projectSessionID
         let panel = NSOpenPanel()
         panel.title = "Attach images or CAD source"
-        panel.allowedContentTypes = [.image] + SourceImport.supportedExtensions.sorted().compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = SourceImport.imageTypes + SourceImport.supportedExtensions.sorted().compactMap { UTType(filenameExtension: $0) }
         panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
         guard panel.runModal() == .OK else { return }
         guard projectSessionID == session, editingQueuedRequestID == editID else { return }

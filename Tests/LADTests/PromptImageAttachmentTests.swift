@@ -82,12 +82,15 @@ final class PromptImageAttachmentTests: XCTestCase {
         let image = directory.appendingPathComponent("reference.png")
         let project = directory.appendingPathComponent("Other design.lad")
         let folder = directory.appendingPathComponent("Photos.png", isDirectory: true)
+        // To macOS an image, though it cannot read it.
+        let outline = directory.appendingPathComponent("Outline.ai")
+        try Data("%PDF-1.6\n".utf8).write(to: outline)
         try png(.systemBlue).write(to: image)
         try Data("DO-NOT-INLINE-THE-FILE".utf8).write(to: project)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        XCTAssertTrue(board.writeObjects([image, project, folder].map { $0 as NSURL }))
+        XCTAssertTrue(board.writeObjects([image, project, outline, folder].map { $0 as NSURL }))
         let fixture = NativeEditorFixture()
         defer { fixture.close() }
         fixture.editor.string = "Use this input"
@@ -101,7 +104,7 @@ final class PromptImageAttachmentTests: XCTestCase {
         XCTAssertTrue(fixture.region.performDragOperation(drag))
         XCTAssertFalse(fixture.region.performDragOperation(drag), "An accepted drag session must be consumed only once.")
         XCTAssertEqual(attached, [image])
-        XCTAssertEqual(bound, "Use \(project.path)\n\(folder.path) input")
+        XCTAssertEqual(bound, "Use \(project.path)\n\(outline.path)\n\(folder.path) input")
         XCTAssertFalse(bound.contains("DO-NOT-INLINE"))
         XCTAssertFalse(bound.contains(image.path))
         XCTAssertTrue(fixture.window.firstResponder === fixture.editor)

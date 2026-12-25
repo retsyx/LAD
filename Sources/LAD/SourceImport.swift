@@ -63,6 +63,10 @@ enum SourceImport {
     static let maximumImageDimension = 16_384
     static let supportedExtensions: Set<String> = ["fs", "scad", "py", "json", "txt", "kicad_pcb"]
     static let supportedImageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "gif", "tif", "tiff", "bmp", "webp", "avif"]
+    /// The images LAD can read: those macOS decodes, and SVG. An installed app
+    /// can make macOS count others as images too, as LibreOffice does with DXF.
+    static let imageTypes = (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).compactMap { UTType($0) }
+        .filter { $0.conforms(to: .image) } + [.svg]
 
     static func isImageURL(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
@@ -70,7 +74,11 @@ enum SourceImport {
         // never enumerate a dropped folder or read any of its contents.
         var directory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue { return false }
-        return isImageExtension(url.pathExtension)
+        let ext = url.pathExtension
+        return supportedImageExtensions.contains(ext.lowercased())
+            || UTType.types(tag: ext, tagClass: .filenameExtension, conformingTo: .image).contains { type in
+                imageTypes.contains { type.conforms(to: $0) }
+            }
     }
 
     private static func isImageExtension(_ ext: String) -> Bool {
