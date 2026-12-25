@@ -190,6 +190,7 @@ class InspectTests(unittest.TestCase):
                     self.assertEqual((result["status"],payload["completeness"]["complete"],payload["measurements"]["area"]),("ok",True,0),result["diagnostics"])
                     self.assertEqual([(d["code"],d["severity"]) for d in result["diagnostics"]],[("EMPTY_SELECTION","info")])
                     self.assertIsNone(payload["hit"])
+        self.assertEqual(self.ask(c,{"kind":"partition","triangle_ids":[],"separator":{"origin":[0,0,0],"normal":[0,0,1]}})["regions"],[])
         left=inspect(c,self.revision,{"kind":"combine","selections":["all","all"],"operation":"difference"})
         self.assertEqual((left["status"],left["diagnostics"][0]["code"]),("ok","EMPTY_SELECTION"))
 
@@ -312,6 +313,57 @@ class InspectTests(unittest.TestCase):
         self.assertEqual((grow("nonmanifold"),grow("boundary")),(12,24))
         shrink=lambda *barriers:len(self.ask(c,{"kind":"shrink","scope":"all","distance":1e-6,"barriers":list(barriers)})["source_selection"]["triangle_ids"])
         self.assertEqual((shrink("nonmanifold"),shrink("boundary")),(20,24))
+
+    def test_a_face_in_the_plane_of_a_partition_is_in_one_part_with_the_faces_around_it(self):
+        box=box_context();triangles=np.array(box["triangles"])
+        # The cube, turned inside out, with triangles without area on the diagonals of its sides, and in several poses.
+        filler=[[0,8,2],[4,9,6]];middles=[[1,1,0],[1,1,2]]
+        split=[[0,8,3],[8,2,3],[0,2,1],[4,5,6],[4,9,7],[9,6,7],*box["triangles"][4:],*filler]
+        for name,faces in (("cube",triangles),("inside out",triangles[:,::-1]),("filled",np.array(split))):
+            for case in range(8):
+                rng=np.random.default_rng(case);turn=np.linalg.qr(rng.normal(size=(3,3)))[0] if case else np.eye(3);turn*=np.linalg.det(turn);size=(1,.01,200)[case%3]
+                points=size*(np.array(box["vertices"]+middles)@turn.T+rng.uniform(-9,9,3)*(case>0))
+                if case%2:points=points.astype(np.float32).astype(float)
+                c={**context(points.tolist(),faces.tolist()),"max_deviation":.001*size};corners=points[faces]
+                area=float(np.linalg.norm(np.cross(corners[:,1]-corners[:,0],corners[:,2]-corners[:,0]),axis=1).sum()/2)
+                for axis in range(3):
+                    for at in (0,2):
+                        for sign in (1,-1):
+                            corner=points[next(i for i in range(8) if box["vertices"][i][axis]==at)]
+                            plane={"origin":corner.tolist(),"normal":(sign*turn[:,axis]).tolist()}
+                            with self.subTest(mesh=name,case=case,axis=axis,at=at,sign=sign):
+                                region,=self.ask(c,{"kind":"partition","separator":plane})["regions"]
+                                self.assertEqual(region["triangle_ids"],list(range(len(faces))));self.assertAlmostEqual(region["measurements"]["area"]/area,1,places=12)
+
+    def test_a_face_that_joins_both_parts_of_a_partition_goes_to_the_side_behind_it(self):
+        # Steps along x, two units deep in y: the profile (0,0) (3,0) (3,1) (2,1) (2,2) (1,2) (1,3) (0,3) in x and z, area 6.
+        profile=[(0,0),(3,0),(3,1),(2,1),(2,2),(1,2),(1,3),(0,3)];n=len(profile)
+        vertices=[[x,y,z] for y in (0,2) for x,z in profile];cap=[[0,1,2],[0,2,3],[0,3,4],[0,4,5],[0,5,6],[0,6,7]]
+        triangles=cap+[[a+n,c+n,b+n] for a,b,c in cap]+[t for i in range(n) for j in ((i+1)%n,) for t in ([i,i+n,j+n],[i,j+n,j])]
+        c=context(vertices,triangles);whole=np.arange(len(triangles));flat=lambda i:whole[2*len(cap)+2*i:][:2].tolist()
+        # Below each height: the bottom, both ends of the profile up to there, the outer wall, risers and treads.
+        for height,below in ((1,6+2*3+2*1+2*1+2*1),(2,6+2*5+2*2+2*2+2*2),(3,6+2*6+2*3+2*3+2*3),(0,0)):
+            for sign in (1,-1):
+                parts=self.ask(c,{"kind":"partition","separator":{"origin":[7,7,height],"normal":[0,0,sign]}})["regions"]
+                areas=[part["measurements"]["area"] for part in parts];self.assertAlmostEqual(sum(areas),36)
+                expected=[area for area in (36-below,below)[::sign] if area]
+                with self.subTest(height=height,sign=sign):np.testing.assert_allclose(areas,expected)
+        # Of a selection, only what is selected counts: a tread goes with its riser, or without anything beside it to the side behind it.
+        tread,riser,wall=flat(2),flat(3),flat(7)
+        for sign in (1,-1):
+            divide=lambda selection:[part["triangle_ids"] for part in self.ask(c,{"kind":"partition","selection":selection,"separator":{"origin":[0,0,1],"normal":[0,0,sign]}})["regions"]]
+            self.assertEqual(divide(tread+riser),[tread+riser]);self.assertEqual(divide(tread+wall),[wall,tread+wall][::sign])
+
+    def test_a_part_partitioned_again_at_the_same_plane_stays_whole(self):
+        for case in range(12):
+            rng=np.random.default_rng(case);turn=np.linalg.qr(rng.normal(size=(3,3)))[0];turn*=np.linalg.det(turn);box=box_context()
+            points=np.array(box["vertices"])@turn.T+rng.uniform(-90,90,3);c=context(points.tolist(),box["triangles"])
+            height=rng.uniform(.2,1.8);along=turn@[rng.uniform(0,2),rng.uniform(0,2),height]+points[0]-turn@box["vertices"][0]
+            plane={"origin":along.tolist(),"normal":turn[:,2].tolist()}
+            upper,lower=self.ask(c,{"kind":"partition","separator":plane})["regions"]
+            for part,area in ((upper,4+8*(2-height)),(lower,4+8*height)):
+                again=self.ask(c,{"kind":"partition","selection":{"source_members":part["source_members"]},"separator":plane})["regions"]
+                with self.subTest(case=case,area=area):self.assertEqual(len(again),1);self.assertAlmostEqual(again[0]["measurements"]["area"],area)
 
     def test_nearest_ray_hit_is_not_first_triangle(self):
         c=context([[0,0,10],[2,0,10],[0,2,10],[0,0,2],[2,0,2],[0,2,2]],[[0,1,2],[3,4,5]])

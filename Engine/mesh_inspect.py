@@ -529,6 +529,11 @@ def _plane_members(analysis,selection,origin,normal,allowance):
     return members,vertices,max((float(max(-low[tid],high[tid])) for tid in members),default=0.),crossed
 
 
+def _from_plane(points,origin,normal):
+    """The distances of points from a plane, and the most that rounding changes one."""
+    offsets=points-origin;return offsets@normal,32*np.finfo(float).eps*((np.abs(offsets)+np.abs(points))@np.abs(normal)).max(axis=-1)
+
+
 def _met(points,distances):
     """Where the outline of a polygon meets a plane, given its corners' distances from it."""
     found=[]
@@ -548,6 +553,41 @@ def _runs(values,gap,fixed=()):
     return names
 
 
+def _halves(analysis,selection,origin,normal):
+    """The parts of a selection on the side of a plane that its normal points to, and on the other.
+
+    A face in the plane is in one of them only: with the triangles that it joins,
+    or, if these are on both sides, on the side that it turns its back to.
+    """
+    members,flat,_,_=_plane_members(analysis,selection,origin,normal,0.);halves=({},{});level={}
+    faces,welded,edges,rulers=analysis["faces"],analysis["welded_triangles"],analysis["edges"],analysis["rulers"]
+    tids=np.array(list(selection),int);true,bounds=_from_plane(faces[tids],origin,normal);bounds+=_ROUNDING*np.ptp(true,axis=1)
+    level_corners=np.isin(welded[tids],list(flat))|np.isin(tids,list(members))[:,None];corners=np.where(level_corners|(np.abs(true)<=bounds[:,None]),0.,true)
+    for tid,own,exact,bound in zip(tids.tolist(),corners,true,bounds.tolist()):
+        def distance(bary):
+            value=float(np.dot(bary,own));return 0. if min(abs(value),abs(float(np.dot(bary,exact))))<=bound else value
+        for polygon in selection[tid]:
+            away=own.tolist() if polygon==_FULL else [distance(bary) for bary in polygon];low,high=min(away),max(away)
+            if low==high==0:level.setdefault(tid,[]).append(polygon)
+            for half,beyond in zip(halves,(high,-low)):
+                if beyond>0 and (part:=_clip(polygon,distance,half is halves[0]) if low*high<0 else polygon):half.setdefault(tid,[]).append(part)
+    sides={}
+    for side,ruler in rulers.items():sides.setdefault(id(ruler),[]).append(side)
+    def beside(tid):
+        a,b,c=sorted(welded[tid].tolist())
+        return {other for side in ((a,b),(b,c),(a,c)) for same in (sides[id(rulers[side])] if side in rulers else [side]) if len(edges.get(same,()))<=2 for other,_ in edges.get(same,())}
+    joined={tid:beside(tid) for tid in level};solid=[tid for tid in level if analysis["areas"][tid]>0];chosen={}
+    for group in connected_components(solid,joined):
+        around={i for tid in group for other in joined[tid] for i in (0,1) if other in halves[i]}
+        behind=int(float(analysis["areas"][group]@analysis["normals"][group]@normal)>0)
+        chosen.update(dict.fromkeys(group,around.pop() if len(around)==1 else behind))
+    # What has no area goes wherever something beside it is.
+    for tid in sorted(level.keys()-chosen.keys()):
+        chosen[tid]=next((chosen[other] for other in sorted(joined[tid]) if other in chosen),next((i for i in (0,1) if joined[tid]&halves[i].keys()),int(not halves[0])))
+    for tid,polygons in level.items():halves[chosen[tid]].setdefault(tid,[]).extend(polygons)
+    return halves
+
+
 def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     origin=_vector(plane.get("origin"),"section origin");raw_normal=_vector(plane.get("normal"),"section normal");normal=_vector(plane.get("normal"),"section normal",True)
     x,y,normal=_frame(normal,plane.get("x_direction"));events={};segments=[];contacts=[];coplanar=[]
@@ -555,14 +595,11 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     if crossed and diagnostics is not None:
         diagnostics.append(diagnostic("SECTION_CROSSES_FLAT_REGION",f"The plane is slightly tilted against a flat region and up to {crossed:.3g} mm from it, so the section is a line across that region, not its outline",
                                       suggested_actions=["For the outline, section in the plane that lad_mesh_fit gives for the region"]))
-    def rounded(points):
-        """The distances of points from the plane, and the most that rounding changes one."""
-        offsets=points-origin;return offsets@raw_normal,32*np.finfo(float).eps*float(((np.abs(offsets)+np.abs(points))@np.abs(raw_normal)).max())
     welded=analysis["welded_triangles"];rulers=analysis["rulers"];distances_of={}
     def vertex_distance(vertex):
         """Exact represented arithmetic is used for zero, without snapping a physical near-plane band into the requested section."""
         if vertex not in distances_of:
-            point=analysis["welded_vertices"][vertex];(value,),bound=rounded(point[None])
+            point=analysis["welded_vertices"][vertex];(value,),bound=_from_plane(point[None],origin,raw_normal)
             if vertex in flat:value=0.
             elif abs(value)<=bound:value=sum((Fraction(float(point[i]))-Fraction(float(origin[i])))*Fraction(float(raw_normal[i])) for i in range(3))
             distances_of[vertex]=value
@@ -597,7 +634,7 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
         """
         distances=[corner_distance(tid,k) for k in range(3)];ends=_met(np.eye(3),distances);covered=[]
         if not ends:return ends,covered,{}
-        true,bound=rounded(analysis["faces"][tid]);bound+=_ROUNDING*float(np.ptp(true));distances=np.array([float(d) for d in distances])
+        true,bound=_from_plane(analysis["faces"][tid],origin,raw_normal);bound+=_ROUNDING*float(np.ptp(true));distances=np.array([float(d) for d in distances])
         way=ends[-1]-ends[0];size=float(np.linalg.norm(way));edge=len(ends)==2 and distances.tolist().count(0)==2
         # Pieces that meet on the line at a small angle to it part by more than rounding, but by nothing that has a size.
         gap=_ROUNDING if edge or not size else min(1e-9/size,.25)
@@ -776,14 +813,7 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
                 separator=query.get("separator")
                 if separator:
                     origin=_vector(separator["origin"],"partition plane origin");normal=_vector(separator["normal"],"partition plane normal",True)
-                    sides=[{},{}]
-                    for tid,parts in selection.items():
-                        offsets=_offsets((analysis["faces"][tid]-origin)@normal)
-                        for part in parts:
-                            for i in range(2):
-                                polygon=_clip(part,lambda bary:float(np.dot(bary,offsets)),i==0)
-                                if polygon:sides[i].setdefault(tid,[]).append(polygon)
-                    partition_groups=[part for part in sides if part]
+                    partition_groups=[part for part in _halves(analysis,selection,origin,normal) if part]
                 else:partition_groups=[{i:selection[i] for i in group} for group in connected_components(selection,analysis["adjacency"])]
             elif kind=="section":
                 planes=query.get("planes",[query.get("plane")]);source=query.get("source","reference")
