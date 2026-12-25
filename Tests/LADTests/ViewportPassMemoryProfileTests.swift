@@ -32,8 +32,8 @@ final class ViewportPassMemoryProfileTests: XCTestCase {
                 camera.position = SCNVector3(2, 2, 3)
                 camera.look(at: SCNVector3Zero)
                 scene.rootNode.addChildNode(camera)
-                let source = CADViewportSceneSource.install(in: scene, camera: camera)
-                var frame = CADViewportFrame(width: width, height: height, referenceHeight: Double(height) / 2,
+                let source = CADViewportSceneSource.install(in: scene)
+                var frame = CADViewportFrame(camera: .init(camera), width: width, height: height, referenceHeight: Double(height) / 2,
                                              translucent: translucent, palette: CADSceneView.highlightPalette)
                 if let bounds {
                     frame.seeds = [try ViewportPassTestRenderer.seeds([[-0.1, -0.1, 0.5, 0.1, -0.1, 0.5]], channel: .hoveredEdge)]

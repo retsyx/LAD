@@ -25,9 +25,9 @@ struct ViewportPassShot {
 enum ViewportPassTestRenderer {
     static let device = MTLCreateSystemDefaultDevice()
 
-    /// Installs the translucent pass cameras and frame probe once per scene.
-    static func source(scene: SCNScene, camera: SCNNode) -> CADViewportSceneSource {
-        CADViewportSceneSource.adopt(scene: scene, camera: camera) ?? CADViewportSceneSource.install(in: scene, camera: camera)
+    /// Installs the pass cameras and frame probe once per scene.
+    static func source(scene: SCNScene) -> CADViewportSceneSource {
+        CADViewportSceneSource.adopt(scene: scene) ?? CADViewportSceneSource.install(in: scene)
     }
 
     static func seeds(_ segments: [[Double]], channel: CADViewportFrame.SeedChannel,
@@ -65,8 +65,8 @@ enum ViewportPassTestRenderer {
                        seeds: [CADViewportFrame.Seeds] = [], batches: [CADViewportFrame.Batch] = [],
                        verticesEnabled: Bool? = nil, passes: CADViewportPasses? = nil) throws -> ViewportPassShot {
         let device = try XCTUnwrap(device)
-        let source = source(scene: scene, camera: camera)
-        var frame = CADViewportFrame(width: width, height: height, referenceHeight: referenceHeight ?? Double(height),
+        let source = source(scene: scene)
+        var frame = CADViewportFrame(camera: .init(camera), width: width, height: height, referenceHeight: referenceHeight ?? Double(height),
                                      translucent: translucent, palette: palette ?? CADSceneView.highlightPalette,
                                      seeds: seeds, batches: batches)
         frame.verticesEnabled = verticesEnabled ?? seeds.contains { $0.channel == .selectedVertex || $0.channel == .hoveredVertex }

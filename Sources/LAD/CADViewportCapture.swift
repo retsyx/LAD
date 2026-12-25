@@ -16,10 +16,7 @@ final class CADViewportCapture: @unchecked Sendable {
 
     @MainActor
     init(view: CADSceneView, width: Int, height: Int) throws {
-        guard let camera = view.pointOfView else {
-            throw LADError.message("The design camera is unavailable for capture.")
-        }
-        source = try Self.isolatedCopy(of: view.scene, camera: camera)
+        source = try view.sceneSource.betweenFrames { try Self.isolatedCopy(of: view.scene) }
         frame = view.makeFrame(width: width, height: height)
         callouts = view.agentCalloutPlacements(width: Double(width), height: Double(height))
         dimensions = view.agentDimensionPlacements(width: Double(width), height: Double(height))
@@ -47,7 +44,7 @@ final class CADViewportCapture: @unchecked Sendable {
         }
         let renderer = existing ?? SCNRenderer(device: device, options: nil)
         renderer.scene = source.scene
-        renderer.pointOfView = source.camera
+        renderer.pointOfView = source.opaqueCamera
         renderer.usesReverseZ = true
         renderer.autoenablesDefaultLighting = false
         guard renderer.prepare(source.scene, shouldAbortBlock: { Task.isCancelled }) else {
@@ -97,15 +94,13 @@ final class CADViewportCapture: @unchecked Sendable {
     }
 
     @MainActor
-    private static func isolatedCopy(of source: SCNScene, camera sourceCamera: SCNNode) throws -> CADViewportSceneSource {
+    private static func isolatedCopy(of source: SCNScene) throws -> CADViewportSceneSource {
         let scene = SCNScene()
         scene.background.contents = source.background.contents
         scene.lightingEnvironment.contents = source.lightingEnvironment.contents
         scene.lightingEnvironment.intensity = source.lightingEnvironment.intensity
         let root = source.rootNode.clone()
-        var copiedCamera: SCNNode?
         func isolate(_ original: SCNNode, _ copy: SCNNode) {
-            if original === sourceCamera { copiedCamera = copy }
             if let geometry = original.geometry?.copy() as? SCNGeometry {
                 geometry.materials = original.geometry?.materials.map { material in
                     guard let copy = material.copy() as? SCNMaterial else { return material }
@@ -122,7 +117,7 @@ final class CADViewportCapture: @unchecked Sendable {
         }
         isolate(source.rootNode, root)
         scene.rootNode.addChildNode(root)
-        guard let camera = copiedCamera, let copied = CADViewportSceneSource.adopt(scene: scene, camera: camera) else {
+        guard let copied = CADViewportSceneSource.adopt(scene: scene) else {
             // A failed copy still carries the live probe's unretained delegate.
             root.childNode(withName: CADViewportSceneSource.probeName, recursively: true)?.rendererDelegate = nil
             throw LADError.message("The design camera is unavailable for capture.")

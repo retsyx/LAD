@@ -196,6 +196,18 @@ enum CADHighlightBuffers {
 
 /// Everything a frame needs besides SceneKit's committed scene state.
 struct CADViewportFrame: @unchecked Sendable {
+    /// The design camera as it was when the frame was made. All passes draw
+    /// from there, however the view moves while they are encoded.
+    struct Camera {
+        let transform: simd_float4x4
+        /// A copy that nothing changes.
+        let lens: SCNCamera
+
+        init(_ node: SCNNode) {
+            transform = node.simdWorldTransform
+            lens = node.camera?.copy() as? SCNCamera ?? SCNCamera()
+        }
+    }
     enum SeedChannel: Int, Sendable { case selectedEdge, hoveredEdge, selectedVertex, hoveredVertex }
     struct Seeds {
         var buffer: CADHighlightBuffers.Seeds
@@ -213,6 +225,7 @@ struct CADViewportFrame: @unchecked Sendable {
         var masks: [Mask]
     }
 
+    var camera: Camera
     /// Output size in pixels.
     var width: Int
     var height: Int
@@ -237,6 +250,8 @@ struct CADViewportFrame: @unchecked Sendable {
     var partialOpacity = false
     var partialEdges = false
 
+    /// Whether SceneKit draws parts of the image on their own, which are then composited.
+    var hasSeveralScenePasses: Bool { translucent || partialOpacity }
     var hasUserHighlights: Bool { !seeds.isEmpty || !batches.isEmpty }
     var hasAgentHighlights: Bool { !agentSeeds.isEmpty || !agentBatches.isEmpty }
     var hasHighlights: Bool { hasUserHighlights || hasAgentHighlights }
@@ -253,19 +268,17 @@ struct CADViewportFrame: @unchecked Sendable {
 }
 
 /// The SceneKit objects one frame renders. The live viewport and every
-/// capture own separate scene graphs; renderers only read committed state.
+/// capture own separate scene graphs; renderers only read committed state,
+/// apart from placing the eye.
 final class CADViewportSceneSource: @unchecked Sendable {
-    static let decorationsCameraName = "ladTranslucentDecorationsCamera"
-    static let accumulationCameraName = "ladTranslucentAccumulationCamera"
-    static let revealageCameraName = "ladTranslucentRevealageCamera"
-    static let partialDecorationsCameraName = "ladPartialDecorationsCamera"
-    static let partialAccumulationCameraName = "ladPartialAccumulationCamera"
-    static let partialRevealageCameraName = "ladPartialRevealageCamera"
+    static let eyeName = "ladEye"
     static let probeName = "ladFrameProbe"
 
     let scene: SCNScene
-    /// The design camera, also used for the opaque scene pass.
-    let camera: SCNNode
+    /// Holds the pass cameras and the lights that move with the design camera.
+    /// Only `place` moves it, to the camera of the frame about to be drawn.
+    let eye: SCNNode
+    let opaqueCamera: SCNNode
     let decorationsCamera: SCNNode
     let accumulationCamera: SCNNode
     let revealageCamera: SCNNode
@@ -274,32 +287,37 @@ final class CADViewportSceneSource: @unchecked Sendable {
     let partialRevealageCamera: SCNNode
     private let probeNode: SCNNode
     let probe = CADViewportFrameProbe()
+    /// Held while the passes of a frame that has several are encoded, and by
+    /// whoever commits a change to what they draw. Nothing else is waited for
+    /// while it is held, apart from SceneKit and the graphics processor.
+    private let passLock = NSLock()
 
-    private var passCameras: [SCNNode] {
-        [decorationsCamera, accumulationCamera, revealageCamera,
-         partialDecorationsCamera, partialAccumulationCamera, partialRevealageCamera]
-    }
+    /// Changes the scene between two frames, never between the passes of one,
+    /// which would combine to parts that no single scene shows.
+    func betweenFrames<Result>(_ change: () throws -> Result) rethrows -> Result { try passLock.withLock(change) }
 
-    private init(scene: SCNScene, camera: SCNNode, cameras: [SCNNode], probeNode: SCNNode) {
+    private init(scene: SCNScene, eye: SCNNode, cameras: [SCNNode], probeNode: SCNNode) {
         self.scene = scene
-        self.camera = camera
-        decorationsCamera = cameras[0]
-        accumulationCamera = cameras[1]
-        revealageCamera = cameras[2]
-        partialDecorationsCamera = cameras[3]
-        partialAccumulationCamera = cameras[4]
-        partialRevealageCamera = cameras[5]
+        self.eye = eye
+        opaqueCamera = cameras[0]
+        decorationsCamera = cameras[1]
+        accumulationCamera = cameras[2]
+        revealageCamera = cameras[3]
+        partialDecorationsCamera = cameras[4]
+        partialAccumulationCamera = cameras[5]
+        partialRevealageCamera = cameras[6]
         self.probeNode = probeNode
         probeNode.rendererDelegate = probe
     }
 
     private static let passCameraMasks = [
-        (decorationsCameraName, CADViewportCategory.translucentDecorations),
-        (accumulationCameraName, CADViewportCategory.translucentAccumulation),
-        (revealageCameraName, CADViewportCategory.translucentRevealage),
-        (partialDecorationsCameraName, CADViewportCategory.partialDecorationScene),
-        (partialAccumulationCameraName, CADViewportCategory.partialAccumulation),
-        (partialRevealageCameraName, CADViewportCategory.partialRevealage)
+        ("ladOpaqueCamera", CADViewportCategory.opaqueScene),
+        ("ladTranslucentDecorationsCamera", CADViewportCategory.translucentDecorations),
+        ("ladTranslucentAccumulationCamera", CADViewportCategory.translucentAccumulation),
+        ("ladTranslucentRevealageCamera", CADViewportCategory.translucentRevealage),
+        ("ladPartialDecorationsCamera", CADViewportCategory.partialDecorationScene),
+        ("ladPartialAccumulationCamera", CADViewportCategory.partialAccumulation),
+        ("ladPartialRevealageCamera", CADViewportCategory.partialRevealage)
     ]
 
     deinit {
@@ -310,45 +328,49 @@ final class CADViewportSceneSource: @unchecked Sendable {
         }
     }
 
-    /// Adds the translucent pass cameras under `camera` and the matrix probe
-    /// to `scene`. Pass cameras mirror the design camera's projection.
-    static func install(in scene: SCNScene, camera: SCNNode) -> CADViewportSceneSource {
-        camera.camera?.categoryBitMask = CADViewportCategory.opaqueScene
-        func passCamera(_ name: String, mask: Int) -> SCNNode {
+    /// Adds the eye with its pass cameras and the matrix probe to `scene`.
+    static func install(in scene: SCNScene) -> CADViewportSceneSource {
+        let eye = SCNNode()
+        eye.name = eyeName
+        let cameras = passCameraMasks.map { name, mask in
             let node = SCNNode()
             node.name = name
             node.camera = SCNCamera()
             node.camera?.categoryBitMask = mask
-            camera.addChildNode(node)
+            eye.addChildNode(node)
             return node
         }
+        scene.rootNode.addChildNode(eye)
         // No geometry or bounds: the probe must never change automatic clipping.
         let probeNode = SCNNode()
         probeNode.name = probeName
         probeNode.categoryBitMask = CADViewportCategory.probe
         probeNode.renderingOrder = 1_000_000
-        let source = CADViewportSceneSource(scene: scene, camera: camera,
-                                            cameras: passCameraMasks.map { passCamera($0.0, mask: $0.1) },
-                                            probeNode: probeNode)
+        let source = CADViewportSceneSource(scene: scene, eye: eye, cameras: cameras, probeNode: probeNode)
         // Attach the geometry-free node with its delegate already registered so SceneKit draws it.
         scene.rootNode.addChildNode(probeNode)
-        source.synchronizeCameras()
         return source
     }
 
-    /// Finds the pass cameras and probe in a cloned scene graph, attaching a
-    /// fresh probe so the copy never reports into the original.
-    static func adopt(scene: SCNScene, camera: SCNNode) -> CADViewportSceneSource? {
-        let cameras = passCameraMasks.compactMap { camera.childNode(withName: $0.0, recursively: false) }
-        guard cameras.count == passCameraMasks.count,
+    /// Finds the eye and probe in a cloned scene graph, attaching a fresh
+    /// probe so the copy never reports into the original.
+    static func adopt(scene: SCNScene) -> CADViewportSceneSource? {
+        guard let eye = scene.rootNode.childNode(withName: eyeName, recursively: true),
               let probeNode = scene.rootNode.childNode(withName: probeName, recursively: true) else { return nil }
-        return CADViewportSceneSource(scene: scene, camera: camera, cameras: cameras, probeNode: probeNode)
+        let cameras = passCameraMasks.compactMap { eye.childNode(withName: $0.0, recursively: false) }
+        guard cameras.count == passCameraMasks.count else { return nil }
+        return CADViewportSceneSource(scene: scene, eye: eye, cameras: cameras, probeNode: probeNode)
     }
 
-    /// Copies the design camera's projection into each pass camera.
-    func synchronizeCameras() {
-        guard let source = camera.camera else { return }
-        for node in passCameras {
+    /// Moves the eye to a frame's camera and gives each pass its projection.
+    func place(_ camera: CADViewportFrame.Camera) {
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        defer { SCNTransaction.commit() }
+        if eye.simdTransform != camera.transform { eye.simdTransform = camera.transform }
+        let source = camera.lens
+        for node in [opaqueCamera, decorationsCamera, accumulationCamera, revealageCamera,
+                     partialDecorationsCamera, partialAccumulationCamera, partialRevealageCamera] {
             guard let target = node.camera else { continue }
             if target.fieldOfView != source.fieldOfView { target.fieldOfView = source.fieldOfView }
             if target.projectionDirection != source.projectionDirection { target.projectionDirection = source.projectionDirection }
@@ -424,6 +446,24 @@ final class CADViewportPasses: @unchecked Sendable {
         renderer.usesReverseZ = true
         renderer.autoenablesDefaultLighting = false
         let viewport = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+        func encodePasses() {
+            encode(frame, source: source, renderer: renderer, viewport: viewport, targets: targets, into: target,
+                   commandBuffer: commandBuffer)
+        }
+        if frame.hasSeveralScenePasses {
+            source.betweenFrames {
+                source.place(frame.camera)
+                encodePasses()
+            }
+        } else {
+            // One pass shows one scene by itself, so nothing waits for it.
+            source.betweenFrames { source.place(frame.camera) }
+            encodePasses()
+        }
+    }
+
+    private func encode(_ frame: CADViewportFrame, source: CADViewportSceneSource, renderer: SCNRenderer, viewport: CGRect,
+                        targets: Targets, into target: any MTLTexture, commandBuffer: any MTLCommandBuffer) {
         source.probe.reset()
         var translucentTargets: (decorations: any MTLTexture, accumulated: any MTLTexture, revealage: any MTLTexture)?
         var partialTargets: (decorations: (any MTLTexture)?, accumulated: any MTLTexture, revealage: any MTLTexture)?
@@ -448,7 +488,7 @@ final class CADViewportPasses: @unchecked Sendable {
             let early = partial == nil ? nil : commandBuffer.commandQueue.makeCommandBuffer()
             early?.label = "\(commandBuffer.label ?? "LAD frame") opaque scene"
             let background = frame.palette.background
-            renderScene(renderer, camera: source.camera, viewport: viewport, commandBuffer: early ?? commandBuffer,
+            renderScene(renderer, camera: source.opaqueCamera, viewport: viewport, commandBuffer: early ?? commandBuffer,
                         color: targets.multisampleColor, resolve: target,
                         clear: MTLClearColor(red: Double(background.x), green: Double(background.y),
                                              blue: Double(background.z), alpha: Double(background.w)),

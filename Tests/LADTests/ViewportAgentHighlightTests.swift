@@ -463,9 +463,9 @@ final class ViewportAgentHighlightTests: XCTestCase {
         camera.position = SCNVector3(0, 0, 10)
         scene.rootNode.addChildNode(camera)
         let device = try XCTUnwrap(ViewportPassTestRenderer.device)
-        let source = ViewportPassTestRenderer.source(scene: scene, camera: camera)
+        let source = ViewportPassTestRenderer.source(scene: scene)
         for translucent in [false, true] {
-            var frame = CADViewportFrame(width: 256, height: 192, referenceHeight: 192, translucent: translucent,
+            var frame = CADViewportFrame(camera: .init(camera), width: 256, height: 192, referenceHeight: 192, translucent: translucent,
                                          palette: CADSceneView.highlightPalette,
                                          seeds: [try ViewportPassTestRenderer.seeds([[-1.6, 0, 0, 1.6, 0, 0]], channel: .selectedEdge)])
             frame.agentSeeds = [try ViewportPassTestRenderer.seeds([[0, -1.2, 0, 0, 1.2, 0]], channel: .selectedEdge)]
@@ -478,7 +478,7 @@ final class ViewportAgentHighlightTests: XCTestCase {
             let agentAway = try shot.color(at: SCNVector3(0, 0.8, 0))
             XCTAssertLessThan(difference(crossing, selectedAway), 0.02, "The selection must win where it crosses the agent highlight.")
             XCTAssertTrue(isAgentColored(agentAway), "The agent seed must draw in the agent color, got \(agentAway).")
-            let agentOnly = CADViewportFrame(width: 256, height: 192, referenceHeight: 192, translucent: translucent,
+            let agentOnly = CADViewportFrame(camera: .init(camera), width: 256, height: 192, referenceHeight: 192, translucent: translucent,
                 palette: CADSceneView.highlightPalette, agentSeeds: frame.agentSeeds, highlightBounds: .full)
             let alone = NSBitmapImageRep(cgImage: try CADViewportCapture.image(of: agentOnly, source: source, renderer: renderer))
             XCTAssertTrue(isAgentColored(try ViewportPassShot(image: alone, renderer: renderer).color(at: SCNVector3(0, 0, 0))),

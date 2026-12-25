@@ -10,6 +10,7 @@ final class ViewportLightingTests: XCTestCase {
         let view = makeView()
         let root = try XCTUnwrap(view.scene.rootNode)
         let camera = try XCTUnwrap(view.pointOfView)
+        placeEye(of: view)
         let ambientNodes = lights(in: root, type: .ambient)
         XCTAssertEqual(ambientNodes.count, 1)
         let ambient = try XCTUnwrap(ambientNodes.first)
@@ -24,7 +25,7 @@ final class ViewportLightingTests: XCTestCase {
         XCTAssertEqual(directional.count, 2)
         XCTAssertEqual(directional.compactMap { $0.light?.intensity }.sorted(), [700, 1_350])
         for light in directional {
-            XCTAssertTrue(light.parent === camera, "Directional illumination moves with the active camera.")
+            XCTAssertTrue(light.parent === view.sceneSource.eye, "Directional illumination moves with the camera drawn from.")
             XCTAssertLessThan(cameraRelativeDirection(light, camera: camera).z, 0,
                               "Both lights illuminate the model from the camera-facing hemisphere.")
         }
@@ -36,6 +37,7 @@ final class ViewportLightingTests: XCTestCase {
         let view = makeView()
         let root = try XCTUnwrap(view.scene.rootNode)
         let camera = try XCTUnwrap(view.pointOfView)
+        placeEye(of: view)
         let directional = lights(in: root, type: .directional)
         XCTAssertEqual(directional.count, 2)
         let localDirections = directional.map { cameraRelativeDirection($0, camera: camera) }
@@ -48,6 +50,7 @@ final class ViewportLightingTests: XCTestCase {
             for action in [ViewportCommand.Action.front, .right, .top, .isometric] {
                 view.update(mesh: nil, mode: .edges, grid: false, command: ViewportCommand(action),
                             selectedSolids: [], hiddenSolids: [], projection: projection)
+                placeEye(of: view)
                 for (index, light) in directional.enumerated() {
                     assertVector(cameraRelativeDirection(light, camera: camera), equals: localDirections[index])
                     assertMatrix(light.simdTransform, equals: localTransforms[index])
@@ -70,6 +73,7 @@ final class ViewportLightingTests: XCTestCase {
         let view = makeView()
         let root = try XCTUnwrap(view.scene.rootNode)
         let camera = try XCTUnwrap(view.pointOfView)
+        placeEye(of: view)
         let directional = lights(in: root, type: .directional)
         XCTAssertEqual(directional.count, 2)
         let localDirections = directional.map { cameraRelativeDirection($0, camera: camera) }
@@ -80,6 +84,7 @@ final class ViewportLightingTests: XCTestCase {
         // pan or cursor-relative zoom must retain both illumination angles.
         for offset in [SIMD3<Float>(20, -35, 10), SIMD3<Float>(-500, 250, 1_000), SIMD3<Float>(0, 0, -100)] {
             camera.simdPosition = originalPosition + offset
+            placeEye(of: view)
             for (index, light) in directional.enumerated() {
                 assertVector(cameraRelativeDirection(light, camera: camera), equals: localDirections[index])
                 assertVector(light.simdWorldFront, equals: worldDirections[index])
@@ -90,6 +95,12 @@ final class ViewportLightingTests: XCTestCase {
     @MainActor
     private func makeView() -> CADSceneView {
         CADSceneView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
+    }
+
+    /// Moves the lights to where the next frame puts them.
+    @MainActor
+    private func placeEye(of view: CADSceneView) {
+        view.sceneSource.betweenFrames { view.sceneSource.place(.init(view.pointOfView!)) }
     }
 
     @MainActor

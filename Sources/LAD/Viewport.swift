@@ -242,8 +242,9 @@ final class CADSceneView: NSView {
     private let edgeNode = SCNNode()
     private let gridNode = SCNNode()
     private let featureNode = SCNNode()
-    private var sceneSource: CADViewportSceneSource!
-    /// The design camera. Rendering never changes it.
+    private(set) var sceneSource: CADViewportSceneSource!
+    /// The design camera, which is not part of the scene. Each frame carries a
+    /// copy, which the cameras of `sceneSource` take on.
     var pointOfView: SCNNode? { cameraNode }
     private let device = MTLCreateSystemDefaultDevice()
     /// Shared with the render thread, which is its only renderer. Main-thread
@@ -251,12 +252,14 @@ final class CADSceneView: NSView {
     private lazy var renderer: SCNRenderer = {
         let renderer = SCNRenderer(device: device, options: nil)
         renderer.scene = scene
-        renderer.pointOfView = cameraNode
+        renderer.pointOfView = sceneSource.opaqueCamera
         renderer.usesReverseZ = true
         renderer.autoenablesDefaultLighting = false
         return renderer
     }()
     private var renderLoop: ViewportRenderLoop?
+    private var sceneChangeDepth = 0
+    private var sceneChangeIsShown = false
     private var windowVisibilityObservation: NSKeyValueObservation?
     /// The studio lights are the scene's only illumination.
     var autoenablesDefaultLighting: Bool { renderer.autoenablesDefaultLighting }
@@ -681,8 +684,7 @@ final class CADSceneView: NSView {
         cameraNode.camera?.automaticallyAdjustsZRange = true
         cameraNode.camera?.wantsHDR = false
         cameraNode.camera?.exposureOffset = 0
-        scene.rootNode.addChildNode(cameraNode)
-        sceneSource = CADViewportSceneSource.install(in: scene, camera: cameraNode)
+        sceneSource = CADViewportSceneSource.install(in: scene)
         scene.rootNode.addChildNode(modelNode)
         scene.rootNode.addChildNode(edgeNode)
         scene.rootNode.addChildNode(gridNode)
@@ -697,9 +699,9 @@ final class CADSceneView: NSView {
         // and the softer fill above-left throughout orbit, pan, and zoom.
         // Surface normals still produce natural highlights on curved parts.
         addLight(type: .directional, intensity: 1_350, color: NSColor(srgbRed: 1, green: 0.96, blue: 0.87, alpha: 1),
-                 parent: cameraNode, rotation: SCNVector3(-0.4, 0.35, 0))
+                 parent: sceneSource.eye, rotation: SCNVector3(-0.4, 0.35, 0))
         addLight(type: .directional, intensity: 700, color: NSColor(srgbRed: 0.62, green: 0.76, blue: 1, alpha: 1),
-                 parent: cameraNode, rotation: SCNVector3(-0.15, -0.85, 0))
+                 parent: sceneSource.eye, rotation: SCNVector3(-0.15, -0.85, 0))
         rebuildGrid()
         applyCamera()
     }
@@ -722,6 +724,8 @@ final class CADSceneView: NSView {
                 demonstrationHiddenSolids: Set<Int>? = nil, demonstrationView: CADViewportDemonstrationView? = nil,
                 solidTransforms: [Int: [Double]] = [:], cameraKey: String? = nil,
                 sectionEnabled: Bool = false) {
+        beginSceneChange()
+        defer { endSceneChange() }
         let orthographic = projection == .isometric
         let projectionChanged = rig.usesOrthographicProjection != orthographic
         let gridChanged = gridVisible != grid
@@ -1018,8 +1022,7 @@ final class CADSceneView: NSView {
         presentedSectionPlane = plane
         projectedFeatures = nil
         zoomAnchor = nil
-        SCNTransaction.begin()
-        SCNTransaction.disableActions = true
+        beginSceneChange()
         if let pose, applySolidPose(pose, reinstalling: false) {
             _ = applyStyle()
             _ = updateFeatureHighlights()
@@ -1042,9 +1045,9 @@ final class CADSceneView: NSView {
                 }
             }
         }
-        SCNTransaction.commit()
-        resumeCaptureWaitersIfReady()
         requestRedraw()
+        endSceneChange()
+        resumeCaptureWaitersIfReady()
     }
 
     /// Whether the cut on screen hatches every overlap of its parts. While
@@ -1132,8 +1135,6 @@ final class CADSceneView: NSView {
             let matrix = sceneMatrices[solid] ?? matrix_identity_float4x4
             if node.simdTransform != matrix { node.simdTransform = matrix }
         }
-        SCNTransaction.begin()
-        SCNTransaction.disableActions = true
         for node in modelNode.childNodes {
             if let solid = solidIndex(of: node) { apply(node, solid: solid) }
         }
@@ -1141,7 +1142,6 @@ final class CADSceneView: NSView {
             if let solid = solidIndex(of: node, prefix: "edges:") { apply(node, solid: solid) }
         }
         for (feature, node) in featureNodes { apply(node, solid: feature.solidIndex) }
-        SCNTransaction.commit()
         meshBounds = bounds(for: pose)
         updateCallouts()
         if reinstalling, !pose.transforms.isEmpty {
@@ -1377,6 +1377,8 @@ final class CADSceneView: NSView {
                 guard !Task.isCancelled, let self, self.resourcePreparationID == token else { return }
                 self.meshPreparationTask = nil
                 self.pendingMesh = nil
+                self.beginSceneChange()
+                defer { self.endSceneChange() }
                 guard let prepared else { self.clearModel(); self.requestRedraw(); return }
                 self.install(prepared)
                 self.applySolidPose(self.validatedPose(self.requestedSolidTransforms), reinstalling: true)
@@ -1399,8 +1401,10 @@ final class CADSceneView: NSView {
                 self.requestRedraw()
             } catch {
                 guard let self, self.resourcePreparationID == token else { return }
+                self.beginSceneChange()
                 self.clearModel()
                 self.requestRedraw()
+                self.endSceneChange()
             }
         }
     }
@@ -1426,6 +1430,8 @@ final class CADSceneView: NSView {
         renderer.prepare([scene.rootNode], completionHandler: { [self] _ in
             DispatchQueue.main.async {
                 guard self.resourcePreparationID == token else { return }
+                self.beginSceneChange()
+                defer { self.endSceneChange() }
                 self.isPreparingResources = false
                 // Even if preparation fails, let SceneKit attempt its normal
                 // rendering path rather than leaving the model hidden.
@@ -1569,8 +1575,10 @@ final class CADSceneView: NSView {
                     for (feature, node) in newNodes where self.featureNodes[feature] === node {
                         self.preparedFeatures.insert(feature)
                     }
+                    self.beginSceneChange()
                     self.updateFeatureHighlights()
                     self.requestRedraw()
+                    self.endSceneChange()
                 }
             })
         }
@@ -1649,7 +1657,7 @@ final class CADSceneView: NSView {
     /// Highlight geometry and parameters for one frame of `width`×`height`
     /// pixels. Captures call this with their own output size.
     func makeFrame(width: Int, height: Int) -> CADViewportFrame {
-        var frame = CADViewportFrame(width: width, height: height, referenceHeight: Double(bounds.height),
+        var frame = CADViewportFrame(camera: .init(cameraNode), width: width, height: height, referenceHeight: Double(bounds.height),
                                      translucent: mode == .translucent, palette: Self.highlightPalette)
         guard hasModel, !isPreparingResources, width > 0, height > 0 else { return frame }
         frame.sectionPlane = presentedSectionPlane?.equation ?? .zero
@@ -2197,16 +2205,11 @@ final class CADSceneView: NSView {
         projectedFeatures = nil
         clearHover()
         let eye = pose.position + pose.backward * rig.orthographicSetback
-        SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0
-        SCNTransaction.disableActions = true
         cameraNode.simdTransform = simd_float4x4(columns: (
             SIMD4(SIMD3<Float>(pose.right), 0), SIMD4(SIMD3<Float>(pose.up), 0),
             SIMD4(SIMD3<Float>(pose.backward), 0), SIMD4(SIMD3<Float>(eye), 1)))
         cameraNode.camera?.usesOrthographicProjection = rig.usesOrthographicProjection
         cameraNode.camera?.orthographicScale = pose.orthographicScale
-        sceneSource.synchronizeCameras()
-        SCNTransaction.commit()
         notifyCameraOrientation()
         updateSectionManipulator()
         updateCallouts()
@@ -2221,11 +2224,6 @@ final class CADSceneView: NSView {
         let up = SIMD3<Float>(rig.up)
         let backward = SIMD3<Float>(rig.backward)
         let position = SIMD3<Float>(rig.eye)
-        // Commit the camera atomically without implicit animation. This
-        // keeps pointer motion immediate without flushing unrelated changes.
-        SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0
-        SCNTransaction.disableActions = true
         cameraNode.simdTransform = simd_float4x4(columns: (
             SIMD4(right, 0), SIMD4(up, 0), SIMD4(backward, 0), SIMD4(position, 1)))
         if cameraNode.camera?.usesOrthographicProjection != rig.usesOrthographicProjection {
@@ -2234,8 +2232,6 @@ final class CADSceneView: NSView {
         if cameraNode.camera?.orthographicScale != rig.orthographicScale {
             cameraNode.camera?.orthographicScale = rig.orthographicScale
         }
-        sceneSource?.synchronizeCameras()
-        SCNTransaction.commit()
         notifyCameraOrientation()
         updateSectionManipulator()
         updateCallouts()
@@ -2254,7 +2250,10 @@ final class CADSceneView: NSView {
             projectionSize = bounds.size
             projectedFeatures = nil
             clearHover()
+            beginSceneChange()
             updateStrokeViewportHeight()
+            requestRedraw()
+            endSceneChange()
         }
         if needsInitialFit, bounds.width >= 10, bounds.height >= 10 {
             cancelCameraTransition()
@@ -2266,7 +2265,6 @@ final class CADSceneView: NSView {
         if sizeChanged {
             updateSectionManipulator()
             updateCallouts()
-            requestRedraw()
         }
     }
 
@@ -2276,10 +2274,34 @@ final class CADSceneView: NSView {
         requestRedraw()
     }
 
+    /// Starts a change to what the scene draws, all of which takes effect at
+    /// `endSceneChange`. SceneKit commits what is changed outside of a
+    /// transaction whenever any thread commits something, as the render thread
+    /// does for each pass.
+    private func beginSceneChange() {
+        // A transaction begun while there are such changes, as to the design
+        // camera, would be committed along with them.
+        if sceneChangeDepth == 0 { SCNTransaction.flush() }
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        sceneChangeDepth += 1
+    }
+
+    /// Commits a change that asked for a frame once the frame being drawn has
+    /// all its passes. A frame carries the camera and size itself, so moving
+    /// the view, however large the design, never waits for that.
+    private func endSceneChange() {
+        sceneChangeDepth -= 1
+        guard sceneChangeDepth == 0, sceneChangeIsShown else { return SCNTransaction.commit() }
+        sceneChangeIsShown = false
+        sceneSource.betweenFrames { SCNTransaction.commit() }
+    }
+
     /// Publishes the view's state to the render thread once per main-queue
     /// turn, however many changes that turn made. The render thread draws
     /// exactly the frames published; nothing renders while nothing changes.
     private func requestRedraw() {
+        if sceneChangeDepth > 0 { sceneChangeIsShown = true }
         guard !framePublicationScheduled else { return }
         framePublicationScheduled = true
         DispatchQueue.main.async { [weak self] in self?.publishFrame() }
@@ -2297,9 +2319,6 @@ final class CADSceneView: NSView {
         let size = convertToBacking(bounds).size
         let width = Int(size.width.rounded()), height = Int(size.height.rounded())
         guard width > 0, height > 0 else { return }
-        // Commit this turn's implicit scene changes before the render thread
-        // reads the scene, so the frame shows all of them together.
-        SCNTransaction.flush()
         publishedGeneration &+= 1
         publishedCameraTransforms.append((publishedGeneration, cameraNode.simdWorldTransform, !modelNode.isHidden))
         if publishedCameraTransforms.count > 16 { publishedCameraTransforms.removeFirst() }
@@ -2563,6 +2582,8 @@ final class CADSceneView: NSView {
         let solidChanged = hoveredSolid != solid
         hoveredFeature = feature
         hoveredSolid = solid
+        beginSceneChange()
+        defer { endSceneChange() }
         // A part's hover tint changes its existing material, like selection.
         let styleChanged = solidChanged && applyStyle()
         if updateFeatureHighlights() || styleChanged { requestRedraw() }
@@ -2751,17 +2772,21 @@ final class CADSceneView: NSView {
     private func select(_ solids: Set<Int>) {
         guard solids != selectedSolids else { return }
         selectedSolids = solids
+        beginSceneChange()
         if applyStyle(), isPreparingResources { prepareModelResources() }
-        onSelectionChanged?(solids)
         requestRedraw()
+        endSceneChange()
+        onSelectionChanged?(solids)
     }
 
     private func selectFeatures(_ features: [CADFeatureID]) {
         guard features != selectedFeatures else { return }
         selectedFeatures = features
+        beginSceneChange()
         updateFeatureHighlights()
-        onFeatureSelectionChanged?(features)
         requestRedraw()
+        endSceneChange()
+        onFeatureSelectionChanged?(features)
     }
 
     /// Double-clicking empty space deselects all, unless an open editor

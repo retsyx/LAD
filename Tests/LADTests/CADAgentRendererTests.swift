@@ -68,14 +68,11 @@ final class CADAgentRendererTests: XCTestCase {
     @MainActor
     func testReleasingSceneSourcePreservesItsReplacementProbeUntilThatOwnerIsReleased() throws {
         let scene = SCNScene()
-        let camera = SCNNode()
-        camera.camera = SCNCamera()
-        scene.rootNode.addChildNode(camera)
-        var original: CADViewportSceneSource? = CADViewportSceneSource.install(in: scene, camera: camera)
+        var original: CADViewportSceneSource? = CADViewportSceneSource.install(in: scene)
         let node = try XCTUnwrap(scene.rootNode.childNode(withName: CADViewportSceneSource.probeName, recursively: true))
         XCTAssertTrue(node.rendererDelegate === original?.probe)
         let replacementProbe = try autoreleasepool {
-            let replacement = try XCTUnwrap(CADViewportSceneSource.adopt(scene: scene, camera: camera))
+            let replacement = try XCTUnwrap(CADViewportSceneSource.adopt(scene: scene))
             original = nil
             XCTAssertTrue(node.rendererDelegate === replacement.probe)
             return replacement.probe

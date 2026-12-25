@@ -126,7 +126,7 @@ final class ViewportPassTextureTests: XCTestCase {
             camera.position = SCNVector3(0, 0, 5)
             scene.rootNode.addChildNode(camera)
             scene.rootNode.addChildNode(SCNNode(geometry: SCNBox(width: 0.5, height: 0.5, length: 0.5, chamferRadius: 0)))
-            source = CADViewportSceneSource.install(in: scene, camera: camera)
+            source = CADViewportSceneSource.install(in: scene)
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: CADViewportPasses.colorFormat,
                                                                       width: width, height: height, mipmapped: false)
             descriptor.usage = .renderTarget
@@ -160,7 +160,7 @@ final class ViewportPassTextureTests: XCTestCase {
         }
 
         func frame(_ batches: [CADViewportFrame.Batch], translucent: Bool = false) throws -> CADViewportFrame {
-            var frame = CADViewportFrame(width: target.width, height: target.height, referenceHeight: Double(target.height),
+            var frame = CADViewportFrame(camera: .init(camera), width: target.width, height: target.height, referenceHeight: Double(target.height),
                                          translucent: translucent, palette: CADSceneView.highlightPalette, batches: batches)
             frame.highlightBounds = batches.dropFirst().reduce(batches.first?.rect) { $0?.union($1.rect) }
             return frame
