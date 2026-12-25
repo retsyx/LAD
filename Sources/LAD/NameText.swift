@@ -25,8 +25,16 @@ enum NameText {
     }
 
     /// Whether a text names a file, without a folder.
-    static func isFilename(_ name: String, maximumBytes: Int) -> Bool {
-        !isBlank(name) && name.utf8.count <= maximumBytes && name != "." && name != ".." &&
-            !contains(["/", "\\"], in: name) && !holdsRefusedCharacters(name)
+    static func isFilename(_ name: String, maximumBytes: Int) -> Bool { filenameProblem(name, maximumBytes: maximumBytes) == nil }
+
+    /// What keeps a text from naming a file, without a folder, or nil.
+    static func filenameProblem(_ name: String, maximumBytes: Int) -> String? {
+        if isBlank(name) { return "is blank" }
+        if name == "." || name == ".." { return "names a folder" }
+        if contains(["/"], in: name) { return "holds a slash" }
+        if contains(["\\"], in: name) { return "holds a backslash" }
+        if holdsRefusedCharacters(name) { return "holds a line break or another control character" }
+        let bytes = name.utf8.count
+        return bytes > maximumBytes ? "takes \(bytes) bytes of UTF-8" : nil
     }
 }

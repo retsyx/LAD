@@ -1949,7 +1949,8 @@
           "type": "string"
         },
         "name": {
-          "type": "string"
+          "type": "string",
+          "description": "Name of the input in the design: a filename of at most 256 UTF-8 bytes without slashes, backslashes, line breaks or control characters. Defaults to the file's own name, with its backslashes replaced and its end shortened if a design cannot hold it."
         },
         "producerPaths": {
           "type": "array",

@@ -405,6 +405,84 @@ final class CADAgentToolsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("second.step")), try Data(contentsOf: root.appendingPathComponent("first.step")))
     }
 
+    @MainActor
+    func testImportAcceptsJustTheNamesADesignCanBeSavedWith() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("solid reference\nendsolid reference\n".utf8).write(to: root.appendingPathComponent("reference.stl"))
+        let tools = try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: nil, currentPreview: nil,
+                                      engine: EngineService())
+        func failure(_ name: Any) async -> String {
+            do { _ = try await tools.handle(name: "lad_import", arguments: ["path": "reference.stl", "name": name]); return "" }
+            catch { return error.localizedDescription }
+        }
+        func isSaved(_ name: String) -> Bool {
+            let asset = CADInputAsset(id: "asset", name: name, format: "stl", data: Data("solid".utf8))
+            return (try? ProjectStore.validateInputAssets([asset])) != nil
+        }
+        // 漢 takes 3 bytes.
+        for name in ["Heat-set insert", "M3: vis à tête.stl", "نمی\u{200C}خواهم", String(repeating: "x", count: 256), String(repeating: "漢", count: 85)] {
+            let message = await failure(name)
+            XCTAssertFalse(message.contains("‘name’"), message)
+            XCTAssertTrue(isSaved(name), name)
+        }
+        for (name, reason) in [("1/4-20 heat-set insert", "a slash"), ("a/\u{301}b", "a slash"), ("inserts\\M3", "a backslash"),
+                               ("two\nlines", "control character"), ("nul\0", "control character"), ("", "blank"), (" \u{200D}", "blank"),
+                               (".", "folder"), ("..", "folder"), (String(repeating: "x", count: 257), "257 bytes"),
+                               (String(repeating: "漢", count: 86), "258 bytes")] {
+            let message = await failure(name)
+            XCTAssertTrue(message.contains("‘name’") && message.contains(reason), "\(name.debugDescription): \(message)")
+            XCTAssertFalse(isSaved(name), name.debugDescription)
+        }
+        for value in [5, NSNull(), ["a"]] as [Any] {
+            let message = await failure(value)
+            XCTAssertTrue(message.contains("‘name’"), message)
+        }
+    }
+
+    @MainActor
+    func testAFileOfAnyNameIsImportedUnderOneItsDesignCanBeSavedWith() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to exercise native input import.")
+        }
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func box(_ size: Int) -> Data {
+            let vertices = (0..<8).map { "v \($0 & 1) \($0 >> 1 & 1) \(($0 >> 2) * size)\n" }.joined()
+            return Data((vertices + [[1,3,4],[1,4,2],[5,6,8],[5,8,7],[1,2,6],[1,6,5],[3,7,8],[3,8,4],[1,5,7],[1,7,3],[2,4,8],[2,8,6]]
+                .map { "f \($0[0]) \($0[1]) \($0[2])\n" }.joined()).utf8)
+        }
+        let engine = EngineService()
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2,
+                                      current: nil, currentPreview: nil, engine: engine)
+        // Finder lets a name be 255 characters long, however many bytes they take.
+        let long = String(repeating: "漢", count: 250)
+        let cases: [(file: String, name: String?, expected: String)] = [
+            ("part: left.obj", nil, "part: left.obj"), ("1\\4 insert.OBJ", nil, "1-4 insert.OBJ"),
+            ("\(long).obj", nil, String(repeating: "漢", count: 73) + ".obj"), ("sub/1\\2.obj", "Same", "Same"), ("other.obj", "Same", "Same")]
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: false)
+        var ids = [String]()
+        for (index, item) in cases.enumerated() {
+            let data = box(index + 1)
+            XCTAssertTrue(FileManager.default.createFile(atPath: root.path + "/" + item.file, contents: data))
+            var arguments = ["path": item.file]
+            arguments["name"] = item.name
+            let imported = try content(try await tools.handle(name: "lad_import", arguments: arguments))
+            XCTAssertEqual(imported["name"] as? String, item.expected)
+            ids.append(try XCTUnwrap(imported["assetID"] as? String))
+        }
+        // Two inputs may have the same name: a design knows them by their IDs.
+        XCTAssertEqual(Set(ids).count, cases.count)
+        let assets = try tools.resolveAssets(ids: ids)
+        XCTAssertEqual(assets.map(\.name), cases.map(\.expected))
+        let model = ModelSpec(title: "Inputs", summary: "Every input", units: "mm",
+                              script: "result=cq.Workplane().box(1,1,1)", inputAssets: assets)
+        let revision = ProjectRevision(model: model)
+        let file = root.appendingPathComponent("Inputs.lad")
+        try ProjectStore.write(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id), to: file)
+        XCTAssertEqual(try ProjectStore.read(from: file).revisions.first?.model.inputAssets, assets)
+    }
+
     private func content(_ result: CADAgentToolResult) throws -> [String: Any] {
         result.metadata
     }

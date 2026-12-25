@@ -602,7 +602,7 @@ final class CADAgentTools {
             guard CADInputAsset.supportedFormats.contains(format) else {
                 throw LADError.message("Import STEP, BREP, STL or OBJ geometry from the task workspace.")
             }
-            let name = try boundedText("name", arguments, fallback: url.lastPathComponent, maximum: 255)
+            let name = try inputName(arguments) ?? CADInputAsset.name(ofFile: url)
             let workspace = self.workspace
             let (data, hash) = try await fileWork {
                 let data = try workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes)
@@ -1528,6 +1528,15 @@ final class CADAgentTools {
             throw LADError.message("‘\(key)’ must be nonempty text of at most \(maximum) characters.")
         }
         return value
+    }
+    /// lad_import's `name`, when it has one.
+    private func inputName(_ values: [String: Any]) throws -> String? {
+        guard let value = values["name"] else { return nil }
+        guard let name = value as? String else { throw LADError.message("‘name’ must be text.") }
+        if let problem = CADInputAsset.nameProblem(name) {
+            throw LADError.message("‘name’ \(problem). Use a filename of at most \(CADInputAsset.maximumNameBytes) UTF-8 bytes without slashes, backslashes, line breaks or control characters, or leave ‘name’ out to use the file's own.")
+        }
+        return name
     }
     private func permissionText(_ key: String, _ values: [String: Any], maximum: Int) throws -> String {
         let value = try string(key, values, required: true)!.trimmingCharacters(in: .whitespacesAndNewlines)

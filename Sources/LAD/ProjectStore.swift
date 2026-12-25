@@ -385,7 +385,7 @@ enum ProjectStore {
         var total = 0
         for asset in assets {
             guard PartNaming.isID(asset.id), CADInputAsset.supportedFormats.contains(asset.format),
-                  NameText.isFilename(asset.name, maximumBytes: 256),
+                  CADInputAsset.nameProblem(asset.name) == nil,
                   !asset.data.isEmpty, asset.data.count <= maximumSTEPBytes,
                   asset.data.count <= maximumFileBytes - total else {
                 throw invalid("An imported design input has an invalid ID, filename, format, or size.")
