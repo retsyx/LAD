@@ -346,6 +346,7 @@ class RefusalTests(unittest.TestCase):
             (changed(revolution, (*profile, 'loops', 0, 'points', 0), [-1, 0]), 'tool.geometry.profile.loops[0] must not cross the axis: the first coordinate of its points or segments is a radius'),
             (changed(revolution, (*profile, 'loops', 0), {'closed': True, 'segments': [{**circle, 'center': [1, 4], 'radius': 2}]}), 'tool.geometry.profile.loops[0] must not cross the axis'),
             (changed(revolution, (*geometry, 'x_direction'), [0, 0, -2]), 'tool.geometry.x_direction must not be parallel to tool.geometry.axis'),
+            (changed(revolution, (*profile, 'origin'), [0, 0, 50]), 'tool.geometry.profile.origin must be left out: the loops of a revolution give the radius towards tool.geometry.x_direction and the height along tool.geometry.axis, both from tool.geometry.origin; change these instead'),
             (changed(helix, (*geometry, 'handedness')), 'tool.geometry.handedness is missing; it must be left or right'),
             (changed(helix, (*geometry, 'pitch'), 1), 'tool.geometry.profile.loops[0].points must have positive radii and extend along the axis by less than the pitch'),
             (changed(helix, (*profile, 'origin'), [0, 0, 1]), 'tool.geometry.profile must have one loop with points'),

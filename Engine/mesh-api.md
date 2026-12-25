@@ -265,9 +265,9 @@ fit's geometry:
   every loop has a `role`, `outer` or `hole`. A fit with several loops needs one
   for each in the tool: `"loop_roles":["outer","hole"]`. Fits of the families
   `profile` and `rounded_rectangle_extrusion` are extruded.
-- A revolution turns its profile, in radius and height coordinates,
-  counterclockwise about `axis` by `angle_degrees`. It starts in the half plane
-  of `x_direction`, by default `[0,1,0]` for an axis near X.
+- A revolution turns its profile, in radius and height coordinates from its
+  `origin`, counterclockwise about `axis` by `angle_degrees`. It starts in the
+  half plane of `x_direction`, by default `[0,1,0]` for an axis near X.
 - A helix turns one polygon in the same coordinates, shorter than its pitch. Its
   phase is tied to the origin for any extent, and it has at most 128 turns.
 - `realization` builds a fit as another family with the same keys.

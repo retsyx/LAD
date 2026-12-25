@@ -235,8 +235,7 @@ class ProgramEditTests(unittest.TestCase):
                             {'kind': 'body', 'operation': 'create', 'tool': {'family': 'extrusion',
                              'geometry': {'profile': profile, 'direction': [0, 0, 1]}, 'extent': {'mode': 'depth', 'depth': 2}}})
         self.assertAlmostEqual(build(plan, step=True).Volume(), 200 - 2 * math.pi, places=7)
-        radial = square_profile()
-        radial['loops'] = [{'closed': True, 'points': [[1, 0], [2, 0], [2, 3], [1, 3]]}]
+        radial = {'loops': [{'closed': True, 'points': [[1, 0], [2, 0], [2, 3], [1, 3]]}]}
         geometry = {'profile': radial, 'origin': [0, 0, 0], 'axis': [0, 0, 1], 'x_direction': [1, 0, 0]}
         edit = {'kind': 'body', 'operation': 'create', 'tool': {'family': 'revolution', 'geometry': geometry, 'angle_degrees': 360}}
         plan = compile_edit(CONTEXT, empty_revision(), edit)
@@ -305,6 +304,49 @@ class ProgramEditTests(unittest.TestCase):
         self.assertNotEqual(moved['script'], plan['script'])
         with self.assertRaisesRegex(Exception, 'x_direction must not be parallel to its axis'):
             build(moved)
+
+    def test_a_frame_in_the_profile_of_a_revolution_is_the_one_of_the_revolution_or_refused(self):
+        axis, start = [2 / 7, -3 / 7, 6 / 7], [3 / math.sqrt(13), 2 / math.sqrt(13), 0]
+        normal = [start[1]*axis[2]-start[2]*axis[1], start[2]*axis[0]-start[0]*axis[2], start[0]*axis[1]-start[1]*axis[0]]
+        geometry = {'origin': [5, 6, 7], 'axis': axis, 'x_direction': start}
+        frame = {'origin': [5, 6, 7], 'normal': normal, 'x_direction': start}
+        def turned(frame={}, **changes):
+            loop = {'closed': True, 'points': [[1, 0], [2, 0], [2, 3], [1, 3]]}
+            tool = {'family': 'revolution', 'geometry': {**geometry, 'profile': {**frame, 'loops': [loop]}}, 'angle_degrees': 360}
+            tool['geometry'].update(changes)
+            return compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create', 'tool': tool})
+        plain = turned()
+        shape = build(plain)
+        self.assertAlmostEqual(shape.Volume(), 9 * math.pi, places=7)
+        for got, o, a in zip(shape.Center().toTuple(), geometry['origin'], axis):
+            self.assertAlmostEqual(got, o + 1.5 * a, places=7)
+        # A copied fit repeats the frame, maybe rounded.
+        self.assertEqual(turned(frame)['script'], plain['script'])
+        self.assertEqual(turned({key: [round(v, 4) for v in value] for key, value in frame.items()})['script'], plain['script'])
+        upright = {'origin': [0, 0, 0], 'axis': [0, 0, 1], 'x_direction': [1, 0, 0]}
+        height = lambda **value: [0, 0, {'parameter': 'height', **value}]
+        for frame, changes, key in [
+                ({'origin': [0, 0, 50]}, upright, 'origin'),
+                ({'normal': [0, 0, 1]}, upright, 'normal'),
+                ({'normal': [0, 1, 0]}, upright, 'normal'),
+                ({'x_direction': [0, 1, 0]}, upright, 'x_direction'),
+                ({'x_direction': [1, 0, 1]}, upright, 'x_direction'),
+                (frame, {'origin': [5, 6, 8]}, 'origin'),
+                (frame, {'axis': [0, 0, 1]}, 'normal'),
+                ({'origin': height(value=0)}, upright, 'origin')]:
+            with self.subTest(frame=frame, changes=changes):
+                with self.assertRaisesRegex(EditError, f'tool.geometry.profile.{key} must be left out: the loops of a revolution give the radius') as caught:
+                    turned(frame, **changes)
+                self.assertEqual(caught.exception.code, 'INVALID_PROFILE')
+        plan = turned({'origin': height(value=4)}, **{**upright, 'origin': height()})
+        self.assertAlmostEqual(build(plan).Center().z, 5.5, places=7)
+        plan = compile_edit(CONTEXT, next_revision(plan), {'kind': 'body', 'operation': 'update_parameters', 'values': {'height': 50}})
+        self.assertAlmostEqual(build(plan).Center().z, 51.5, places=7)
+        # A copied helix, whose profile has the frame of its coordinates, as the ring that a turn of it leaves.
+        thread = {**upright, 'pitch': 5, 'handedness': 'right', 'profile': {**square_profile(), 'loops': [{'closed': True, 'points': [[1, 0], [2, 0], [2, 3], [1, 3]]}]}}
+        plan = compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'create', 'tool': {
+            'family': 'helical_sweep', 'realization': 'revolution', 'geometry': thread, 'angle_degrees': 360}})
+        self.assertAlmostEqual(build(plan).Volume(), 9 * math.pi, places=7)
 
     def test_boxes_and_extrusions_use_the_part_of_their_direction_perpendicular_to_the_normal(self):
         normal, given = [2, -3, 6], [1, 0, 0]

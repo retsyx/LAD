@@ -169,6 +169,30 @@ def _frame_check(x, z, state, name, other, default=', by default [1, 0, 0],'):
         _fail('INVALID_EDIT', f'{name}{default} must not be parallel to {other}')
 
 
+def _keep_revolved_frame(given, profile, origin, axis, x_direction, state, base):
+    """Refuse a frame of a revolution's profile that is not the one of the revolution.
+
+    A copied fit repeats that one. Where they differ, either can be what was meant.
+    """
+    along, x, start = [[_resolved(v, state) for v in vector] for vector in (axis, x_direction, origin)]
+    along = [v/math.hypot(*along) for v in along]
+    lean = sum(a*b for a, b in zip(along, x))
+    x = [a-lean*b for a, b in zip(x, along)]
+    x = [v/math.hypot(*x) for v in x]
+    normal = [x[1]*along[2]-x[2]*along[1], x[2]*along[0]-x[0]*along[2], x[0]*along[1]-x[1]*along[0]]
+    for key, own, repeated in (('origin', start, origin), ('normal', normal, None), ('x_direction', x, x_direction)):
+        if key not in given:
+            continue
+        value = [_resolved(v, state) for v in profile[key]]
+        if key != 'origin':
+            value = [v/math.hypot(*value) for v in value]
+        same = math.dist(value, own) <= (1e-6 if key == 'origin' else 1e-3)  # An agent may round a direction.
+        # The value of a parameter can change later.
+        if not same or profile[key] != repeated and any(isinstance(v, dict) for v in profile[key]):
+            _fail('INVALID_PROFILE', f'{base}.profile.{key} must be left out: the loops of a revolution give the radius towards '
+                                     f'{base}.x_direction and the height along {base}.axis, both from {base}.origin; change these instead')
+
+
 def _py(value):
     """Generate expressions from normalized data, never from caller text."""
     if isinstance(value, dict) and set(value) == {'parameter'}:
@@ -804,11 +828,13 @@ def _operand(tool, state, resolve_fit, target, operation):
         if _resolved(turned, state) > 360:
             _need('tool.angle_degrees', expected, angle)
         angle = turned
-        axis = vec('axis', direction=True)
+        origin, axis = vec('origin'), vec('axis', direction=True)
         near_x = abs(_resolved(axis[0], state)) > .9*math.hypot(*(_resolved(v, state) for v in axis))
         x_direction = vec('x_direction', [0, 1, 0] if near_x else [1, 0, 0], True)
         _frame_check(x_direction, axis, state, f'{base}.x_direction', f'{base}.axis', default='')
-        expression = f'_lad_recon_revolve({_py(profile)}, {_py(vec("origin"))}, {_py(axis)}, {_py(x_direction)}, {_py(angle)})'
+        if provenance is None and tool.get('family', family) == family:  # The profile of a helix has no frame.
+            _keep_revolved_frame(geometry['profile'], profile, origin, axis, x_direction, state, base)
+        expression = f'_lad_recon_revolve({_py({"loops": profile["loops"]})}, {_py(origin)}, {_py(axis)}, {_py(x_direction)}, {_py(angle)})'
     def bindings_only(value):
         if isinstance(value, dict):
             if 'parameter' in value:
