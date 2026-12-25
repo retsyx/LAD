@@ -64,7 +64,7 @@ final class AppStateProjectFileNameTests: XCTestCase {
 
     func testACopySavedUnderTheSuggestedNameFollowsItsTitle() async throws {
         let fixture = try Fixture(self)
-        for (title, suggested) in [("Bracket", "Bracket"), ("Bracket v2.1 / with: slots", "Bracket v2 1 with slots")] {
+        for (title, suggested) in [("Bracket", "Bracket"), ("Bracket v2.1 / with: slots", "Bracket v2.1 with slots")] {
             let state = try await fixture.savedState(titled: title)
             let copy = try await fixture.saveAs("Elsewhere/", from: state)
             XCTAssertEqual(copy.deletingPathExtension().lastPathComponent, suggested)
@@ -170,13 +170,13 @@ final class AppStateProjectFileNameTests: XCTestCase {
     func testAFilenameFromLADKeepsFollowingTheTitle() async throws {
         let fixture = try Fixture(self)
         // As LAD named it, with a number, after the first version or before it.
-        for name in ["Bracket v2 1 with slots", "Bracket v2 1 with slots (2)", "First title", "First title (3)", "Untitled design"] {
+        for name in ["Bracket v2.1 with slots", "Bracket v2.1 with slots (2)", "First title", "First title (3)", "Untitled design"] {
             let state = try await fixture.savedState(titled: "First title")
             state.addInitialRevision(titled: "Bracket v2.1 / with: slots")
             await state.prepareToQuit()
-            XCTAssertEqual(try fixture.names(), ["Bracket v2 1 with slots.lad"])
+            XCTAssertEqual(try fixture.names(), ["Bracket v2.1 with slots.lad"])
             let file = fixture.designs.appendingPathComponent("\(name).lad")
-            if name != "Bracket v2 1 with slots" { try FileManager.default.moveItem(at: try XCTUnwrap(state.projectURL), to: file) }
+            if name != "Bracket v2.1 with slots" { try FileManager.default.moveItem(at: try XCTUnwrap(state.projectURL), to: file) }
             try await fixture.assertFollowsTitle(at: file)
             try fixture.empty()
         }

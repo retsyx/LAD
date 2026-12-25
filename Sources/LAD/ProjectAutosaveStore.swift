@@ -918,17 +918,12 @@ actor ProjectAutosaveStore {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.systemFileNumber].flatMap { ($0 as? NSNumber)?.uint64Value }
     }
 
+    /// The filename a design's title gives it, which keeps its punctuation.
     nonisolated static func filenameStem(_ title: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(.whitespaces).union(CharacterSet(charactersIn: "-_()"))
-        let clean = title.precomposedStringWithCanonicalMapping.unicodeScalars.map { allowed.contains($0) ? String($0) : " " }.joined()
-        let words = clean.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        var result = String(words.prefix(100)).trimmingCharacters(in: .whitespacesAndNewlines)
-        // APFS limits each filename by UTF-8 bytes, not visible characters.
-        // Keep room for the collision suffix and extension without splitting
-        // a Unicode character or producing an invalid filesystem name.
-        while result.utf8.count > 220 { result.removeLast() }
-        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        return result.isEmpty ? "Untitled design" : result
+        let untitled = "Untitled design"
+        let words = SuggestedFilename.stem(title, dropping: [".lad"], fallback: untitled).split(whereSeparator: \.isWhitespace)
+        // Cutting a long title can leave its end blank.
+        return SuggestedFilename.stem(String(words.joined(separator: " ").prefix(100)), dropping: [], fallback: untitled)
     }
 
     private nonisolated static func matchingStem(_ url: URL, stem: String) -> String? {

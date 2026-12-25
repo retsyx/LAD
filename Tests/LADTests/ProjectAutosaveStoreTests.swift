@@ -186,6 +186,29 @@ final class ProjectAutosaveStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Old title.lad").path))
     }
 
+    /// "2.5 mm" is not "2 5 mm".
+    func testFilenamesKeepThePunctuationOfTheirTitles() async throws {
+        let root = try folder(), store = ProjectAutosaveStore(rootDirectory: root)
+        for (title, expected) in [
+            ("Bracket 2.5mm", "Bracket 2.5mm"), ("Bracket v2.1 [USB-C], “rev #3” + 50% & more!", "Bracket v2.1 [USB-C], “rev #3” + 50% & more!"),
+            ("Ø8 × 1.25 “knob” – 45° / left", "Ø8 × 1.25 “knob” – 45° left"), ("What? \"A|B\" <C> * D\\E", "What? \"A|B\" <C> * D\\E"),
+            (" 1/2\"  plate:\n\tslotted ", "1 2\" plate slotted"), (".5 mm shim", "0.5 mm shim"), ("..hidden", "hidden"), ("Rev 2.", "Rev 2."),
+            ("Bracket.lad", "Bracket"), ("Lid.step", "Lid.step"), ("Gehäuse", "Gehäuse"), ("Geha\u{308}use 2", "Gehäuse 2"),
+            ("نمی\u{200C}خواهم", "نمی\u{200C}خواهم"), ("👩‍🔧 jig", "👩‍🔧 jig"), ("", "Untitled design"), (" / ", "Untitled design"), ("...", "Untitled design"),
+            (String(repeating: "x", count: 99) + ". The rest", String(repeating: "x", count: 99) + "."),
+            (String(repeating: "x", count: 99) + " and the rest", String(repeating: "x", count: 99)),
+        ] {
+            let file = try await store.write(project: makeProject(), projectID: UUID(), title: title, sequence: 1)
+            // File URLs spell accented characters as two.
+            let name = file.deletingPathExtension().lastPathComponent.precomposedStringWithCanonicalMapping
+            XCTAssertEqual(Array(name.utf8), Array(expected.utf8), "\(title): \(name)")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["\(name).lad"])
+            XCTAssertTrue(ProjectAutosaveStore.isNamed(file, after: ProjectAutosaveStore.filenameStem(title)), title)
+            XCTAssertEqual(try ProjectNaming.userName(name), name)
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
     func testUnicodeTitlesFitActualFilesystemFilenameByteLimit() async throws {
         let root = try folder().appendingPathComponent("LAD", isDirectory: true)
         let store = ProjectAutosaveStore(rootDirectory: root)
