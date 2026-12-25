@@ -470,7 +470,8 @@ def _perform(spec,directory,output,threads,worker,results):
                 preview["active_invariant_checks"]=requirements
                 preview["constraint_checks"]=check_requirements(context,staged,preview.get("constraints",[]))
                 preview["completion_progress"]=check_requirements(context,staged,preview.get("completion_obligations",[]))
-                preview["commit_eligible"]=(all(item.get("status")=="pass" for item in requirements+preview["constraint_checks"])
+                # Like final acceptance, a commit does not depend on what is not mandatory.
+                preview["commit_eligible"]=(all(item["status"]=="pass" for item in requirements+preview["constraint_checks"] if item["mandatory"])
                                             and preview.get("body_audit",{}).get("status","pass")=="pass")
                 if shape is not None and plan.get("requires_body_validation"):
                     display=worker.make_preview(shape,preview_stats=stats)

@@ -264,6 +264,33 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertNotIn("unprocessed_triangle_ids",coverage)
             self.assertEqual(sum(last-first+1 for first,last in coverage["unprocessed_triangle_ranges"]),coverage["unprocessed_triangle_count"])
 
+    def test_a_requirement_that_is_not_mandatory_is_reported_and_decides_nothing(self):
+        # The part is one body of 24 mm3, so the first two fail.
+        two={"id":"two","kind":"body_count","count":2};heavy={"id":"heavy","kind":"volume","minimum":30};one={"id":"one","kind":"body_count","count":1}
+        optional=lambda record:{**record,"mandatory":False}
+        create={"kind":"body","operation":"create","tool":{"family":"box","geometry":{"size":[2,3,4]}}}
+        interpretation={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"}}
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            def outcome(policy,edit):
+                _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh(),policyAsset={**interpretation,**policy})
+                context=opened["payload"]["context"]
+                _,record,folder=calls.call("try_edit",contextAsset=context,revisionAsset=opened["payload"]["revision"],editAsset={**create,**edit})
+                preview=record["payload"];checks=[(item["id"],item["status"]) for key in ("active_invariant_checks","constraint_checks","completion_progress") for item in preview[key]]
+                revision={**{key:value for key,value in preview.items() if key not in ("quick_comparison","base_revision","commit_eligible","state")},"id":"r1"}
+                _,compared,_=calls.call("compare",options={"quality":"final"},contextAsset=context,revisionAsset=revision,brepAsset=(folder/"model.brep").read_bytes())
+                return (preview["commit_eligible"],preview["state"],record["status"],compared["payload"]["acceptance"]),checks
+            kept,refused=(True,"ready","ok","pass"),(False,"incomplete","partial","fail")
+            failed=[("two","fail"),("heavy","fail")]
+            for policy,edit,expected,checks in [
+                    ({},{"active_invariants":[optional(two)],"constraints":[optional(heavy)]},kept,failed),
+                    ({"active_invariants":[optional(two)]},{"constraints":[one,optional(heavy)]},kept,[("two","fail"),("one","pass"),("heavy","fail")]),
+                    ({"requirement_definitions":{"two":optional(two)}},{"active_invariants":["two"]},kept,failed[:1]),
+                    ({},{"active_invariants":[optional(two)],"constraints":[heavy]},refused,failed),
+                    ({},{"active_invariants":[{**two,"mandatory":True}],"constraints":[optional(heavy)]},refused,failed),
+                    ({"active_invariants":[two]},{},refused,failed[:1])]:
+                with self.subTest(policy=policy,edit=edit):self.assertEqual(outcome(policy,edit),(expected,checks))
+
     def test_a_record_of_another_revision_is_named_with_the_operation_that_uses_it(self):
         with tempfile.TemporaryDirectory() as directory:
             calls=WorkerCalls(directory)

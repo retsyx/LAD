@@ -347,10 +347,10 @@ records to these lists, but not change or remove one:
 are optional. The wall of the bore must cover the whole `axial_range`. A
 `through_bore` needs a free axis through the whole part, or with an `axial_range`
 a bore that opens at both ends of that wall, whatever lies beyond. There are no
-other kinds. `"mandatory":false` keeps a record from deciding final acceptance;
-`name`, `description` and `note` are text. A string in a list is the ID of a record
-in the policy's `requirement_definitions`, an object with the records by ID or a
-list of them.
+other kinds. A record with `"mandatory":false` is checked and reported, but decides
+neither a commit nor final acceptance; `name`, `description` and `note` are text. A
+string in a list is the ID of a record in the policy's `requirement_definitions`,
+an object with the records by ID or a list of them.
 
 The JSON object at `policyPath` can have `completion_obligations` and
 `active_invariants`, each a list of up to 256 records, `requirement_definitions`,
