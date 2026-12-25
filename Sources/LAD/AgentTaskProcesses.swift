@@ -9,9 +9,9 @@ enum AgentTaskProcesses {
     /// Ends the task's commands, along with any they start meanwhile.
     static func end(in workspace: URL) {
         guard let workspace = realpath(workspace.path) else { return }
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = SuspendingClock.now + .seconds(2)
         var quiet = 0
-        while quiet < 2, Date() < deadline {
+        while quiet < 2, .now < deadline {
             let found = running(in: workspace)
             for process in found { kill(process, SIGKILL) }
             quiet = found.isEmpty ? quiet + 1 : 0

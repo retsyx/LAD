@@ -499,10 +499,10 @@ final class ViewportSectionRenderingTests: XCTestCase {
         view.layout()
 
         func waitForSettledFrame(after generation: Int) async throws {
-            let deadline = ContinuousClock.now + .seconds(10)
+            let deadline = SuspendingClock.now + .seconds(10)
             let ready = try await view.waitForCaptureResources(until: deadline)
             XCTAssertTrue(ready)
-            while (frames.count <= generation || view.hasPendingFrames), ContinuousClock.now < deadline {
+            while (frames.count <= generation || view.hasPendingFrames), SuspendingClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
             XCTAssertGreaterThan(frames.count, generation)

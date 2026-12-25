@@ -28,7 +28,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private enum Purpose: Equatable { case initialize, configuration, threadStart, instructionsUpdate, turnStart, steer, interrupt }
     private struct PendingRPC {
         var purpose: Purpose
-        var deadline: Date?
+        var deadline: SuspendingClock.Instant?
         var expectedTurnID: String?
         var continuation: CheckedContinuation<String, Error>?
     }
@@ -46,7 +46,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var cancelled = false
     /// It was stopped to take back its network access.
     private var revoked = false
-    private var cancellationDate: Date?
+    private var canceledAt: SuspendingClock.Instant?
     private var running = false
     private var finished = false
     private var threadID: String?
@@ -60,7 +60,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var networkRestartPending = false
     private var networkOperation = ""
     private var terminal: Terminal?
-    private var completedAt: Date?
+    private var completedAt: SuspendingClock.Instant?
     private var completedResponses: [AgentTaskResponse] = []
     /// The IDs LAD gave the information it added to the turn.
     private var additionIDs = Set<String>()
@@ -208,7 +208,7 @@ final class CodexAppServerJob: @unchecked Sendable {
                     "clientUserMessageId": additionID,
                     "input": Self.userInput(text: text, imagePaths: imagePaths)]
                 let data = try Self.frame(["id": id, "method": "turn/steer", "params": params])
-                pending[id] = PendingRPC(purpose: .steer, deadline: Date().addingTimeInterval(30),
+                pending[id] = PendingRPC(purpose: .steer, deadline: .now + .seconds(30),
                                           expectedTurnID: turnID, continuation: continuation)
                 additionIDs.insert(additionID)
                 outbound.append(data)
@@ -232,7 +232,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         guard !finished, !cancelled, !revoking || (networkAccess && terminal == nil) else { lock.unlock(); return }
         cancelled = true
         revoked = revoking
-        cancellationDate = Date()
+        canceledAt = .now
         let currentThread = threadID, currentTurn = turnID
         lock.unlock()
         pipes.wake()
@@ -290,15 +290,16 @@ final class CodexAppServerJob: @unchecked Sendable {
             try expireRequests()
             lock.lock()
             let isCancelled = cancelled
-            let cancelDate = cancellationDate
+            let canceledAt = canceledAt
             let ending = terminal
-            let endingDate = completedAt
+            let endedAt = completedAt
             let awaitingSteer = pending.values.contains { $0.purpose == .steer }
             let requestDeadline = pending.values.compactMap(\.deadline).min()
             lock.unlock()
-            if isCancelled, Date().timeIntervalSince(cancelDate ?? Date()) >= 0.35 { throw CancellationError() }
+            let now = SuspendingClock.now
+            if isCancelled, let canceledAt, now >= canceledAt + .milliseconds(350) { throw CancellationError() }
             if let ending, !awaitingSteer { return try terminalData(ending) }
-            if ending != nil, awaitingSteer, Date().timeIntervalSince(endingDate ?? Date()) > 5 {
+            if ending != nil, awaitingSteer, let endedAt, now > endedAt + .seconds(5) {
                 rejectPendingSteers("The task finished before acknowledging this information.")
                 continue
             }
@@ -315,8 +316,8 @@ final class CodexAppServerJob: @unchecked Sendable {
             // Wait for output, queued input, cancellation or exit; otherwise
             // wake only for the earliest timeout that the checks above apply.
             let deadline = [requestDeadline,
-                            isCancelled ? cancelDate.map { $0.addingTimeInterval(0.35) } : nil,
-                            ending != nil && awaitingSteer ? endingDate.map { $0.addingTimeInterval(5) } : nil,
+                            isCancelled ? canceledAt?.advanced(by: .milliseconds(350)) : nil,
+                            ending != nil && awaitingSteer ? endedAt?.advanced(by: .seconds(5)) : nil,
                             pipes.overDeadline].compactMap { $0 }.min()
             let inputOpen = try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
@@ -367,7 +368,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         guard !finished else { return }
         let id = nextRequestID; nextRequestID += 1
         outbound.append(try Self.frame(["id": id, "method": method, "params": params]))
-        pending[id] = PendingRPC(purpose: purpose, deadline: purpose == .interrupt ? nil : Date().addingTimeInterval(60))
+        pending[id] = PendingRPC(purpose: purpose, deadline: purpose == .interrupt ? nil : .now + .seconds(60))
         pipes.wake()
     }
     private func notification(_ method: String) throws {
@@ -383,7 +384,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     }
     private func expireRequests() throws {
         lock.lock()
-        let expired = pending.filter { $0.value.deadline.map { $0 < Date() } ?? false }
+        let expired = pending.filter { $0.value.deadline.map { $0 < .now } ?? false }
         for (id, _) in expired { pending.removeValue(forKey: id) }
         lock.unlock()
         for (_, request) in expired {
@@ -675,7 +676,7 @@ final class CodexAppServerJob: @unchecked Sendable {
                 try startTurn(threadID: currentThread, input: Self.userInput(text: Self.networkContinuation(operation), imagePaths: []))
             } catch {
                 lock.lock()
-                if terminal == nil { terminal = .failed("The task could not continue with network access."); completedAt = Date() }
+                if terminal == nil { terminal = .failed("The task could not continue with network access."); completedAt = .now }
                 lock.unlock()
             }
             return
@@ -697,7 +698,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             ending = error?["codexErrorInfo"] as? String == "contextWindowExceeded" ? .contextFull(message) : .failed(message)
         }
         lock.lock()
-        if terminal == nil { terminal = ending; completedAt = Date(); turnID = nil }
+        if terminal == nil { terminal = ending; completedAt = .now; turnID = nil }
         lock.unlock()
         publishAvailability(false)
         onProgress("Checking the CAD design…")

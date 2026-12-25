@@ -60,7 +60,8 @@ final class ExternalAgentServer: ObservableObject {
         weak var state: AppState?
         weak var ownerWindow: NSWindow?
         var windowObserver: NSObjectProtocol?
-        var lastUsed = Date()
+        /// Not counting time the Mac sleeps, during which its agent can do nothing either.
+        var lastUsed = SuspendingClock.now
         init(session: ProjectAgentSession, snapshot: ProjectAgentSnapshot, clientID: UUID, state: AppState) {
             self.session = session; self.snapshot = snapshot; self.clientID = clientID; self.state = state
         }
@@ -598,7 +599,7 @@ final class ExternalAgentServer: ObservableObject {
             let slots = tool.host.requestsPermission ? 0 : 1
             guard runningCalls + slots <= 2 else { throw LADError.message("LAD is running two external CAD operations. Retry when one finishes.") }
             runningCalls += slots
-            defer { runningCalls -= slots; task.lastUsed = Date() }
+            defer { runningCalls -= slots; task.lastUsed = .now }
             var nativeArguments = arguments
             nativeArguments.removeValue(forKey: "taskID")
             return mcpResult(try await task.session.call(name: name, arguments: nativeArguments), taskID: id)
@@ -610,7 +611,7 @@ final class ExternalAgentServer: ObservableObject {
         guard let state = task.state, state.projectEditingID == task.snapshot.editingID,
               projects.contains(where: { $0 === state }), !task.session.isCancelled else { throw ProjectAgentError.unavailable }
         guard isAuthorized(client, for: state) else { throw ProjectAgentError.denied }
-        task.lastUsed = Date()
+        task.lastUsed = .now
         return task
     }
 
@@ -701,8 +702,8 @@ final class ExternalAgentServer: ObservableObject {
             pending.state.finishExternalAgentAudit(id: id, status: "canceled")
         }
     }
-    func expireTasks(at now: Date = Date()) {
-        for (id, task) in tasks where !task.session.isBusy && now.timeIntervalSince(task.lastUsed) > 30 * 60 { endTask(id, status: "interrupted") }
+    func expireTasks(at now: SuspendingClock.Instant = .now) {
+        for (id, task) in tasks where !task.session.isBusy && task.lastUsed.duration(to: now) > .seconds(30 * 60) { endTask(id, status: "interrupted") }
     }
     private func endTask(_ id: UUID, status: String) {
         guard let task = tasks.removeValue(forKey: id) else { return }

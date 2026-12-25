@@ -322,7 +322,7 @@ final class LoopbackHTTPServer {
             }
             connection.start(queue: .main)
             readDeadline = Task { [weak self, transferTime] in
-                do { try await Task.sleep(for: transferTime) } catch { return }
+                do { try await Task.sleep(for: transferTime, clock: .suspending) } catch { return }
                 self?.respond(LoopbackHTTPResponse(status: 408))
             }
             receive()
@@ -406,7 +406,7 @@ final class LoopbackHTTPServer {
         private func limitSending() {
             readDeadline?.cancel()
             readDeadline = Task { [weak self, transferTime] in
-                do { try await Task.sleep(for: transferTime) } catch { return }
+                do { try await Task.sleep(for: transferTime, clock: .suspending) } catch { return }
                 self?.close()
             }
         }

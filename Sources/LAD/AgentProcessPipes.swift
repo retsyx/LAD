@@ -6,7 +6,8 @@ import Foundation
 /// escalating shutdown. Each job keeps its own protocol handling.
 ///
 /// Waits end on stream activity, process exit or `wake()`, and otherwise only
-/// at the caller's next deadline, so idle jobs do not poll.
+/// at the caller's next deadline, so idle jobs do not poll. Deadlines don't
+/// count time the Mac sleeps, during which no process can answer.
 final class AgentProcessPipes {
     let process: Process
     private let input = Pipe(), output = Pipe(), errors = Pipe()
@@ -23,7 +24,7 @@ final class AgentProcessPipes {
     private var exitedValue = false
     private let exitSignal = DispatchSemaphore(value: 0)
     /// When `isOver` first saw the process exited, and its output closed.
-    private var exitedAt: Date?, outputClosedAt: Date?
+    private var exitedAt: SuspendingClock.Instant?, outputClosedAt: SuspendingClock.Instant?
 
     init(_ process: Process, readBufferSize: Int = 16_384) {
         self.process = process
@@ -62,7 +63,7 @@ final class AgentProcessPipes {
     /// message and exit status can come after its output closed, so they get a
     /// moment. So does output that a process it started keeps open.
     var isOver: Bool {
-        let now = Date()
+        let now = SuspendingClock.now
         if hasExited, exitedAt == nil { exitedAt = now }
         if outputClosed, outputClosedAt == nil { outputClosedAt = now }
         if exitedAt != nil, outputClosed, errorsClosed { return true }
@@ -70,8 +71,8 @@ final class AgentProcessPipes {
     }
 
     /// When `isOver` stops waiting for more.
-    var overDeadline: Date? {
-        [exitedAt?.addingTimeInterval(0.15), outputClosedAt?.addingTimeInterval(1)].compactMap { $0 }.min()
+    var overDeadline: SuspendingClock.Instant? {
+        [exitedAt?.advanced(by: .milliseconds(150)), outputClosedAt?.advanced(by: .seconds(1))].compactMap { $0 }.min()
     }
 
     /// Ends the current or next wait, for example after queuing input or
@@ -82,9 +83,9 @@ final class AgentProcessPipes {
     }
 
     /// Milliseconds until `deadline` for poll(2): -1 waits indefinitely.
-    private static func pollTimeout(until deadline: Date?) -> Int32 {
+    private static func pollTimeout(until deadline: SuspendingClock.Instant?) -> Int32 {
         guard let deadline else { return -1 }
-        let milliseconds = (deadline.timeIntervalSinceNow * 1_000).rounded(.up)
+        let milliseconds = (SuspendingClock.now.duration(to: deadline) / .milliseconds(1)).rounded(.up)
         return Int32(clamping: Int(max(0, min(milliseconds, Double(Int32.max)))))
     }
 
@@ -110,7 +111,7 @@ final class AgentProcessPipes {
     /// stdout to `onOutput`. Each stream yields after about 1 MB so the
     /// caller's loop stays responsive to cancellation. Returns false if the
     /// process closed its input.
-    func step(until deadline: Date?, next: () -> Data? = { nil }, onOutput: (Data) throws -> Void) rethrows -> Bool {
+    func step(until deadline: SuspendingClock.Instant?, next: () -> Data? = { nil }, onOutput: (Data) throws -> Void) rethrows -> Bool {
         if writing == nil, let data = next() { writing = data; writeOffset = 0 }
         var descriptors = [
             pollfd(fd: outputClosed ? -1 : outputFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
@@ -154,7 +155,7 @@ final class AgentProcessPipes {
     /// Write all of `data`, waiting for the pipe, process exit, `wake()` or
     /// `deadline` as needed. `check` runs before each attempt and throws to
     /// stop. Returns false if the input closed.
-    func writeAll(_ data: Data, until deadline: Date?, check: () throws -> Void) rethrows -> Bool {
+    func writeAll(_ data: Data, until deadline: SuspendingClock.Instant?, check: () throws -> Void) rethrows -> Bool {
         var offset = 0
         while offset < data.count {
             try check()

@@ -73,7 +73,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     private enum Terminal { case completed(Data), failed(String), unavailable(AgentConversationUnavailable.Reason, String) }
     private struct PendingSteer {
-        var deadline: Date
+        var deadline: SuspendingClock.Instant
         var continuation: CheckedContinuation<String, Error>
     }
     private struct ToolUse {
@@ -94,7 +94,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var cancelled = false
     /// It was stopped to take back its network access.
     private var revoked = false
-    private var cancellationDate: Date?
+    private var canceledAt: SuspendingClock.Instant?
     private var running = false
     private var finished = false
     private var sessionID: String?
@@ -102,7 +102,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var establishedSessionID: String?
     private let resuming: Bool
     private var result: Terminal?
-    private var resultDate: Date?
+    private var resultAt: SuspendingClock.Instant?
     private var completedResponses: [AgentTaskResponse] = []
     private var outbound: [Data] = []
     /// Written messages awaiting the CLI's acknowledgement.
@@ -230,7 +230,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             do {
                 let id = UUID().uuidString.lowercased()
                 let data = try Self.frame(Self.userMessage(text: text, id: id))
-                pendingSteers[id] = PendingSteer(deadline: Date().addingTimeInterval(30), continuation: continuation)
+                pendingSteers[id] = PendingSteer(deadline: .now + .seconds(30), continuation: continuation)
                 outbound.append(data)
                 lock.unlock()
                 pipes.wake()
@@ -253,7 +253,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         guard !finished, !cancelled, !revoking || (networkGranted && result == nil) else { lock.unlock(); return }
         cancelled = true
         revoked = revoking
-        cancellationDate = Date()
+        canceledAt = .now
         let id = "lad-interrupt-\(nextControlID)"; nextControlID += 1
         if let data = try? Self.frame(["type": "control_request", "request_id": id, "request": ["subtype": "interrupt"]]) {
             outbound.append(data)
@@ -299,22 +299,23 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             expireSteers()
             lock.lock()
             let isCancelled = cancelled
-            let cancelDate = cancellationDate
+            let canceledAt = canceledAt
             let ending = result
-            let endingDate = resultDate
+            let endedAt = resultAt
             let unfinished = !unfinishedSteers.isEmpty
             let awaitingAcknowledgement = !pendingSteers.isEmpty
             let steerDeadline = pendingSteers.values.map(\.deadline).min()
             let lifecycle = lifecycleSupported
             lock.unlock()
-            if isCancelled, Date().timeIntervalSince(cancelDate ?? Date()) >= 0.35 { throw CancellationError() }
+            let now = SuspendingClock.now
+            if isCancelled, let canceledAt, now >= canceledAt + .milliseconds(350) { throw CancellationError() }
             if let ending, !unfinished {
-                let elapsed = Date().timeIntervalSince(endingDate ?? Date())
+                let elapsed = endedAt?.duration(to: now) ?? .zero
                 if awaitingAcknowledgement {
                     // Input written as the turn ended may still be queued for
                     // this task; never treat a lost acknowledgement as rejection.
-                    if elapsed > 5 { rejectPendingSteers("The task finished before acknowledging this information.") }
-                } else if lifecycle || elapsed >= 0.5 {
+                    if elapsed > .seconds(5) { rejectPendingSteers("The task finished before acknowledging this information.") }
+                } else if lifecycle || elapsed >= .milliseconds(500) {
                     return try terminalData(ending)
                 }
             }
@@ -332,9 +333,9 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             // wake only for the earliest timeout that the checks above apply.
             let settling = ending != nil && !unfinished
             let deadline = [steerDeadline,
-                            isCancelled ? cancelDate.map { $0.addingTimeInterval(0.35) } : nil,
-                            settling && awaitingAcknowledgement ? endingDate.map { $0.addingTimeInterval(5) } : nil,
-                            settling && !awaitingAcknowledgement && !lifecycle ? endingDate.map { $0.addingTimeInterval(0.5) } : nil,
+                            isCancelled ? canceledAt?.advanced(by: .milliseconds(350)) : nil,
+                            settling && awaitingAcknowledgement ? endedAt?.advanced(by: .seconds(5)) : nil,
+                            settling && !awaitingAcknowledgement && !lifecycle ? endedAt?.advanced(by: .milliseconds(500)) : nil,
                             pipes.overDeadline].compactMap { $0 }.min()
             let inputOpen = try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
@@ -364,7 +365,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         lock.lock()
         guard case .completed(let data)? = result else { lock.unlock(); return false }
         completedResponses.append(AgentTaskResponse(data: data, additions: resultAdditions))
-        result = nil; resultDate = nil
+        result = nil; resultAt = nil
         lock.unlock()
         onEarlierResponse()
         return true
@@ -415,7 +416,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     private func expireSteers() {
         lock.lock()
-        let expired = pendingSteers.filter { $0.value.deadline < Date() }
+        let expired = pendingSteers.filter { $0.value.deadline < .now }
         for id in expired.keys { pendingSteers.removeValue(forKey: id) }
         lock.unlock()
         for steer in expired.values {
@@ -474,7 +475,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         if session != "claude" { establishedSessionID = session }
         if first, status != "connected", status != "pending", result == nil {
             result = .failed("LAD’s CAD tools could not start for this Claude Code task (\(status ?? "not connected")). Check the installed Claude Code and its MCP configuration, then try again.")
-            resultDate = Date()
+            resultAt = .now
         }
         let failed = result != nil
         lock.unlock()
@@ -606,7 +607,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         continueTask() // Unless the turn's start already did.
         lock.lock()
         result = ending
-        resultDate = Date()
+        resultAt = .now
         if !lifecycleSupported {
             receivedSteers.formUnion(replayedSteers)
             unfinishedSteers.subtract(replayedSteers); replayedSteers.removeAll()

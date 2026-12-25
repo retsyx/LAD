@@ -481,13 +481,13 @@ final class CADSceneView: NSView {
 
     /// Waits without polling until capture resources are prepared. Returns
     /// false at the deadline, and throws if the waiting task is canceled.
-    func waitForCaptureResources(until deadline: ContinuousClock.Instant) async throws -> Bool {
+    func waitForCaptureResources(until deadline: SuspendingClock.Instant) async throws -> Bool {
         while isPreparingCaptureResources {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { return false }
+            guard .now < deadline else { return false }
             let waiter = UUID()
             let timeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(until: deadline, clock: .continuous)
+                try? await Task.sleep(until: deadline, clock: .suspending)
                 self?.resumeCaptureWaiter(waiter)
             }
             await withTaskCancellationHandler {

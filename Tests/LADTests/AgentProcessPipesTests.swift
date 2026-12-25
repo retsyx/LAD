@@ -18,10 +18,10 @@ final class AgentProcessPipesTests: XCTestCase {
 
     func testIdleWaitSleepsUntilItsDeadline() throws {
         let (_, pipes) = try idleProcess("exec sleep 30")
-        let started = Date()
+        let deadline = SuspendingClock.now + .milliseconds(300)
         var steps = 0
-        while Date().timeIntervalSince(started) < 0.3 {
-            _ = pipes.step(until: started.addingTimeInterval(0.3)) { _ in }
+        while SuspendingClock.now < deadline {
+            _ = pipes.step(until: deadline) { _ in }
             steps += 1
         }
         XCTAssertLessThanOrEqual(steps, 3, "An idle wait must not return repeatedly before its deadline.")
@@ -48,14 +48,14 @@ final class AgentProcessPipesTests: XCTestCase {
 
     func testClosedStreamsDoNotEndLaterWaits() throws {
         let (_, pipes) = try idleProcess("exec 1>&- 2>&-; exec sleep 30")
-        let started = Date()
-        while !pipes.outputClosed, Date().timeIntervalSince(started) < 10 {
-            _ = pipes.step(until: started.addingTimeInterval(10)) { _ in }
+        let deadline = SuspendingClock.now + .seconds(10)
+        while !pipes.outputClosed, SuspendingClock.now < deadline {
+            _ = pipes.step(until: deadline) { _ in }
         }
         XCTAssertTrue(pipes.outputClosed)
-        _ = pipes.step(until: Date().addingTimeInterval(0.05)) { _ in }
-        let waited = Date()
-        _ = pipes.step(until: waited.addingTimeInterval(0.2)) { _ in }
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(waited), 0.15, "A closed stream must leave the wait set.")
+        _ = pipes.step(until: .now + .milliseconds(50)) { _ in }
+        let waited = SuspendingClock.now
+        _ = pipes.step(until: waited + .milliseconds(200)) { _ in }
+        XCTAssertGreaterThanOrEqual(waited.duration(to: .now), .milliseconds(150), "A closed stream must leave the wait set.")
     }
 }

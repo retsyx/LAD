@@ -126,11 +126,11 @@ final class ClaudeCatalogJob: AgentCatalogLookup, @unchecked Sendable {
             lock.lock(); running = false; lock.unlock()
         }
         pipes.configure()
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = SuspendingClock.now + .seconds(15)
         func check() throws {
             lock.lock(); let isCancelled = cancelled; lock.unlock()
             if isCancelled { throw CancellationError() }
-            guard Date() < deadline else { throw AgentCatalogError.timedOut }
+            guard .now < deadline else { throw AgentCatalogError.timedOut }
         }
         var request = Data()
         for (id, subtype) in [("lad-initialize", "initialize"), ("lad-settings", "get_settings")] {
@@ -146,7 +146,7 @@ final class ClaudeCatalogJob: AgentCatalogLookup, @unchecked Sendable {
         while initialize == nil || !settingsAnswered {
             lock.lock(); let isCancelled = cancelled; lock.unlock()
             if isCancelled { throw CancellationError() }
-            guard Date() < deadline else { throw AgentCatalogError.timedOut }
+            guard .now < deadline else { throw AgentCatalogError.timedOut }
             while let newline = pending.firstIndex(of: 10) {
                 let line = Data(pending.prefix(upTo: newline))
                 pending.removeSubrange(...newline)

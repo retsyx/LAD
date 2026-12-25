@@ -78,9 +78,9 @@ enum ClaudeExecutable {
                 process.environment = ClaudeCodeJob.environment(executable: binary, overrides: [:])
                 guard (try? process.run()) != nil else { continuation.resume(returning: nil); return }
                 pipes.configure()
-                let deadline = Date().addingTimeInterval(5)
+                let deadline = SuspendingClock.now + .seconds(5)
                 var output = Data()
-                while !pipes.isOver, Date() < deadline, output.count < 4_096 {
+                while !pipes.isOver, .now < deadline, output.count < 4_096 {
                     let wait = [deadline, pipes.overDeadline].compactMap { $0 }.min()
                     _ = pipes.step(until: wait) { output.append($0) }
                 }

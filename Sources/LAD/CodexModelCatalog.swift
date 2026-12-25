@@ -275,11 +275,11 @@ private final class CodexCatalogJob: AgentCatalogLookup, @unchecked Sendable {
         }
         pipes.configure()
         var pending = Data(), receivedBytes = 0
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = SuspendingClock.now + .seconds(10)
         func check() throws {
             lock.lock(); let isCancelled = cancelled; lock.unlock()
             if isCancelled { throw CancellationError() }
-            guard Date() < deadline else { throw AgentCatalogError.timedOut }
+            guard .now < deadline else { throw AgentCatalogError.timedOut }
         }
 
         func send(_ method: String, id: Int? = nil, params: [String: Any]? = nil) throws {
@@ -294,7 +294,7 @@ private final class CodexCatalogJob: AgentCatalogLookup, @unchecked Sendable {
         }
 
         func response(_ id: Int, optional: Bool = false) throws -> Data? {
-            while Date() < deadline {
+            while .now < deadline {
                 lock.lock(); let isCancelled = cancelled; lock.unlock()
                 if isCancelled { throw CancellationError() }
                 while let newline = pending.firstIndex(of: 10) {

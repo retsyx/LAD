@@ -750,12 +750,12 @@ final class ExternalAgentServerTests: XCTestCase {
         let agent = try ImpatientAgent(endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token)
         let quick = try await build(taking: 0), long = try await build(taking: 3), endless = try await build(taking: 600)
 
-        let started = Date()
+        let started = SuspendingClock.now
         let answered = try metadata(try await agent.call("lad_build", long, patience: .seconds(1)))
         XCTAssertNotNil(answered["artifactID"])
-        XCTAssertGreaterThan(Date().timeIntervalSince(started), 3)
+        XCTAssertGreaterThan(started.duration(to: .now), .seconds(3))
         XCTAssertGreaterThan(agent.progress, 10)
-        fixture.server.expireTasks(at: started.addingTimeInterval(30 * 60 + 2))
+        fixture.server.expireTasks(at: started + .seconds(30 * 60 + 2))
         XCTAssertEqual(state.taskAudits.first?.status, "running", "A task is unused from the end of its last call.")
 
         let plain = try metadata(try await httpTool(URLSession(configuration: .ephemeral), endpoint: XCTUnwrap(fixture.server.endpoint), token: issued.token, name: "lad_build",
@@ -766,7 +766,7 @@ final class ExternalAgentServerTests: XCTestCase {
         try await waitUntil { try state.taskAudits.first?.events.last?.status == "running" && !self.programProcesses().isEmpty }
         try await Task.sleep(for: .milliseconds(500))
         let working = try programProcesses()
-        fixture.server.expireTasks(at: Date().addingTimeInterval(24 * 60 * 60))
+        fixture.server.expireTasks(at: .now + .seconds(24 * 60 * 60))
         XCTAssertEqual(state.taskAudits.first?.status, "running", "A task in use never expires.")
         left.cancel()
         try await waitUntil { try !working.isSubset(of: self.programProcesses()) }
@@ -783,9 +783,9 @@ final class ExternalAgentServerTests: XCTestCase {
 
         // The agent is gone for good.
         let abandoned = try await begin(fixture.server, state: state, client: issued.client)
-        fixture.server.expireTasks(at: Date().addingTimeInterval(29 * 60))
+        fixture.server.expireTasks(at: .now + .seconds(29 * 60))
         XCTAssertEqual(state.taskAudits.last?.status, "running")
-        fixture.server.expireTasks(at: Date().addingTimeInterval(31 * 60))
+        fixture.server.expireTasks(at: .now + .seconds(31 * 60))
         XCTAssertEqual(state.taskAudits.last?.id.uuidString, abandoned["taskID"] as? String)
         XCTAssertEqual(state.taskAudits.last?.status, "interrupted")
     }
