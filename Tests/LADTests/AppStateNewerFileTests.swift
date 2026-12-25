@@ -903,6 +903,32 @@ final class AppStateNewerFileTests: XCTestCase {
                        ["Make a bracket", "Asked elsewhere", "Asked here"])
     }
 
+    /// A design that closes once its window follows a renamed file, before it
+    /// has taken the file's name, saves its last change under that name.
+    func testADesignClosedAsARenamedFileIsReadKeepsItsName() async throws {
+        for quits in [false, true] {
+            let fixture = try await Fixture(self)
+            let state = fixture.state
+            // The window has read the file as it is now.
+            try await fixture.replaceCoordinated { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }
+            try await fixture.waitUntil("the version shows") { state.messages.last?.content == "Asked elsewhere" && !state.hasUnsavedChanges }
+            let closed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking { _ = state.projectURL } onChange: {
+                // The next turn of the main actor, while the renamed file is read.
+                Task { @MainActor in
+                    state.messages.append(ChatMessage(role: "user", content: "Asked here"))
+                    if quits { await state.prepareToQuit() } else { try? await state.flushForReplacement() }
+                    closed.withLock { $0 = true }
+                }
+            }
+            try await fixture.moveCoordinated(to: "Wall bracket.lad")
+            try await fixture.waitUntil("the design is closed, quitting: \(quits)") { closed.withLock { $0 } }
+            XCTAssertEqual(try fixture.designs(), ["Wall bracket.lad"], "quitting: \(quits)")
+            XCTAssertEqual(try ProjectStore.read(from: fixture.directory.appendingPathComponent("Wall bracket.lad"), caching: false).messages.map(\.content),
+                           ["Make a bracket", "Asked elsewhere", "Asked here"], "quitting: \(quits)")
+        }
+    }
+
     func testANameGivenInFinderSurvivesChangesElsewhere() async throws {
         // A view setting alone doesn't load the contents again, or end an agent's work.
         var fixture = try await Fixture(self)

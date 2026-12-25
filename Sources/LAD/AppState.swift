@@ -1053,6 +1053,8 @@ final class AppState {
     }
 
     private func saveProjectNow() async throws {
+        // The design can close before it has taken its renamed file's name.
+        if let url = autosavedProjectURL { await takeGivenFileName(at: url) }
         // This snapshot supersedes any follow-up of an autosave in progress.
         if autosaveWrite?.session == projectSessionID { autosaveWrite?.followUp = false }
         autosaveSequence += 1
@@ -4803,9 +4805,7 @@ final class AppState {
     private func overwriteChangedFile(_ conflict: ProjectSaveConflict, at file: URL) async throws {
         let session = projectSessionID
         // The file can have been given a name since the design asked.
-        if fileNameIsNew, !pendingProjectRename,
-           let changed = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: file) }).value,
-           let givenName = autosaveStore.givenName(of: changed, at: file), projectSessionID == session, !pendingProjectRename { projectName = givenName }
+        await takeGivenFileName(at: file)
         guard projectSessionID == session else { return }
         autosaveSequence += 1
         let sequence = autosaveSequence
@@ -4823,6 +4823,16 @@ final class AppState {
         if autosaveSequence == sequence {
             hasUnsavedChanges = false; saveStatus = nil
         } else { autosave() }
+    }
+
+    /// The name someone gave the design's renamed file, unless it was looked
+    /// at already, becomes the design's.
+    private func takeGivenFileName(at file: URL) async {
+        let session = projectSessionID
+        guard fileNameIsNew, !pendingProjectRename,
+              let changed = try? await Task.detached(priority: .userInitiated, operation: { try ProjectAutosaveStore.readProject(from: file) }).value,
+              let givenName = autosaveStore.givenName(of: changed, at: file), projectSessionID == session, !pendingProjectRename else { return }
+        projectName = givenName
     }
 
     /// Shows the newer file in this window. The version shown until now is
