@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import time
 import uuid
 
@@ -68,6 +69,20 @@ def envelope(context,payload,status="ok",diagnostics=(),dependencies=()):
                           "numerical_policy":"represented binary64; estimates and conservative bounds distinguished"}}
 
 
+def _json_rows(data,name,limit,row,low,high,whole=False):
+    """A list of the mesh JSON as an array with three numbers in each row. `row` says what belongs there."""
+    import numpy as np
+    rows=data[name]
+    if not isinstance(rows,list) or not 0<len(rows)<=limit:raise ValueError(f"The mesh JSON's {name} must be a list of 1 to {limit:,} {name}")
+    try:
+        found=np.asarray(rows,dtype=None if whole else float)
+        if found.shape[1:]==(3,) and found.dtype.kind in ("iu" if whole else "f") and ((found>=low)&(found<=high)).all():return found
+    except (TypeError,ValueError,OverflowError):pass
+    def right(item):return isinstance(item,list) and len(item)==3 and all(type(value) in ((int,) if whole else (int,float)) and low<=value<=high for value in item)
+    wrong=next((index for index,item in enumerate(rows) if not right(item)),0)
+    raise ValueError(f"The mesh JSON's {name}[{wrong}] must be {row}")
+
+
 def _mesh(path,data):
     import numpy as np
     if path.suffix.lower()==".json":
@@ -75,19 +90,15 @@ def _mesh(path,data):
         except json.JSONDecodeError as error:raise ValueError(f"The mesh JSON cannot be read at line {error.lineno}, column {error.colno}") from None
         except UnicodeDecodeError as error:raise ValueError(f"The mesh JSON is not UTF-8 text at byte {error.start}") from None
         if not isinstance(data,dict) or set(data)!={"vertices","triangles"}:
-            raise ValueError("Mesh JSON requires vertices and zero-based triangles")
-        try:vertices,raw=np.asarray(data["vertices"],dtype=float),np.asarray(data["triangles"])
-        except (TypeError,ValueError):raise ValueError("Mesh JSON requires three numbers for each vertex and three indices for each triangle") from None
-        if raw.dtype.kind not in "iu":raise ValueError("Triangle indices must be integers")
-        triangles=raw.astype(np.int64)
+            raise ValueError("The mesh JSON must be an object with vertices and triangles, and nothing else")
+        largest=sys.float_info.max
+        vertices=_json_rows(data,"vertices",3*MAX_SOURCE_TRIANGLES,"three finite numbers [x, y, z]",-largest,largest)
+        last=len(vertices)-1
+        triangles=_json_rows(data,"triangles",MAX_SOURCE_TRIANGLES,f"three indices of vertices, from 0 to {last}",0,last,whole=True).astype(np.int64)
     elif path.suffix.lower()==".stl":
         vertices=read_stl(data,maximum=MAX_SOURCE_TRIANGLES).reshape(-1,3)
         triangles=np.arange(len(vertices),dtype=np.int64).reshape(-1,3)
     else:raise ValueError("Open an STL or indexed triangle JSON reference")
-    if vertices.ndim!=2 or vertices.shape[1]!=3 or not 0<len(vertices)<=3*MAX_SOURCE_TRIANGLES or not np.isfinite(vertices).all():
-        raise ValueError("Source vertices must be finite three-dimensional coordinates")
-    if triangles.ndim!=2 or triangles.shape[1]!=3 or not 0<len(triangles)<=MAX_SOURCE_TRIANGLES or triangles.min()<0 or triangles.max()>=len(vertices):
-        raise ValueError("Invalid source triangle indices or triangle budget")
     return vertices,triangles
 
 

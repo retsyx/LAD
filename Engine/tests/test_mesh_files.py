@@ -1,7 +1,9 @@
 """The STL and OBJ files that other programs write, and damaged ones."""
+import json
 import math
 from pathlib import Path
 import random
+import re
 import struct
 import sys
 import tempfile
@@ -255,11 +257,26 @@ class StlFileTests(MeshFileTests):
                     self.assertNotRegex(str(caught.exception), "codec|could not convert|literal|Error")
 
     def test_reference_json_errors_name_the_place(self):
-        for data, message in ((b'{"vertices": [\n[0, 0,]]}', "line 2, column 6"), (b'{"a": "\xfc"}', "not UTF-8 text at byte 7"),
-                              (b'{"vertices": [[0, 0, 0], [1, 0]], "triangles": [[0, 1, 1]]}', "three numbers for each vertex")):
-            with self.subTest(message), self.assertRaisesRegex(ValueError, message) as caught:
+        # A cube, with one entry changed after another.
+        triangles = [side[:3] for side in SIDES] + [(*side[2:], side[0]) for side in SIDES]
+        cube = {"vertices": [list(corner) for corner in CORNERS], "triangles": [[number - 1 for number in triangle] for triangle in triangles]}
+        context = self.reference(json.dumps(cube).encode(), "mesh.json")
+        self.assertEqual((context["vertices"].tolist(), context["triangles"].tolist()), (cube["vertices"], cube["triangles"]))
+        point, corners = "three finite numbers [x, y, z]", "three indices of vertices, from 0 to 7"
+        cases = [(b'{"vertices": [\n[0, 0,]]}', "line 2, column 6"), (b'{"a": "\xfc"}', "not UTF-8 text at byte 7")]
+        for name, wrong, expected in [
+                *(("vertices", row, point) for row in ([1, 0], [1, 0, 0, 1], [1, 0, "a"], [1, 0, None], 5, [1, 0, math.nan], [1, 0, -math.inf], [1, 0, 10**400])),
+                *(("triangles", row, corners) for row in ([0, 1], [0, 1, 2, 3], [0, 1, 8], [0, 1, -1], [0, 1, 1.5], [0, 1, "2"], [0, 1, None], 5, [0, 1, 2**63], [0, 1, 10**30]))]:
+            cases.append((json.dumps({**cube, name: cube[name][:3] + [wrong] + cube[name][4:]}).encode(), f"The mesh JSON's {name}[3] must be {expected}"))
+        for name, expected in (("vertices", point), ("triangles", corners)):
+            cases += [(json.dumps({**cube, name: [row[:2] for row in cube[name]]}).encode(), f"{name}[0] must be {expected}"),
+                      (json.dumps({**cube, name: [row + [1] for row in cube[name]]}).encode(), f"{name}[0] must be {expected}"),
+                      *((json.dumps({**cube, name: wrong}).encode(), f"{name} must be a list of 1 to ") for wrong in ([], {}, "x"))]
+        cases += [(json.dumps(wrong).encode(), "must be an object with vertices and triangles") for wrong in ([1], {"vertices": []}, {**cube, "units": "mm"})]
+        for data, message in cases:
+            with self.subTest(data[-80:], message=message), self.assertRaisesRegex(ValueError, re.escape(message)) as caught:
                 self.reference(data, "mesh.json")
-            self.assertNotRegex(str(caught.exception), "codec|Expecting|Illegal|sequence")
+            self.assertNotRegex(str(caught.exception), "codec|Expecting|Illegal|sequence|convert|shape|numpy")
 
 
 class PolygonTests(MeshFileTests):
