@@ -283,6 +283,45 @@ final class AppStateAddedInformationTests: XCTestCase {
         }
     }
 
+    /// Stop can come before LAD has looked at a design it already received.
+    @MainActor
+    func testStopKeepsADesignFinishedAMomentBefore() async throws {
+        let fixture = try AddedInformationFixture(tasks: ["""
+        steer=added()
+        design=build(['base'])
+        (ROOT/'built').touch()
+        wait('continue')
+        ready(design, 'A base.')
+        go_on(steer)
+        send({'type':'control_request','request_id':'received','request':{'subtype':'elicitation'}})
+        while read().get('type')!='control_response': pass
+        (ROOT/'received').touch()
+        interrupted(steer)
+        """])
+        defer { fixture.remove() }
+        let state = fixture.state()
+        defer { await state.prepareToQuit() }
+        func exists(_ name: String) -> Bool {
+            FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent(name).path)
+        }
+        state.prompt = "Make a base."; state.submit()
+        try await fixture.sendNow("Add a lid.", in: state)
+        try await fixture.wait("The base is built.") { exists("built") }
+        try Data().write(to: fixture.directory.appendingPathComponent("continue"))
+        // The main actor stays busy until the finished design has arrived.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !exists("received"), ContinuousClock.now < deadline { usleep(1_000) }
+        XCTAssertTrue(exists("received"))
+        state.stopGeneration()
+        try await fixture.settle(state)
+
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.revisions.count, 1)
+        XCTAssertEqual(fixture.conversation(of: state), ["user: Make a base.", "final_answer: A base.", "user: Add a lid.",
+            "system: Generation canceled. The finished design was saved; the information added after it was not processed."])
+        try await fixture.assertSaved(state)
+    }
+
     @MainActor
     func testADesignLADCouldNotAcceptIsCorrectedAfterTheAnswerThatFollowedIt() async throws {
         let fixture = try AddedInformationFixture(tasks: ["""

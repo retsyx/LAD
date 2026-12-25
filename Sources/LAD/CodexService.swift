@@ -607,6 +607,7 @@ final class CodexService {
     /// so that the request ends with that design. False when there is none, or
     /// when its task is already stopping.
     func stopAfterCompletedDesign() -> Bool {
+        takeEarlierResponses?() // One that has just arrived counts as well.
         guard completedDesign != nil, !stopsAfterDelivery, let activeJob else { return false }
         stopsAfterDelivery = true
         activeJob.cancel()
