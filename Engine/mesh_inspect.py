@@ -11,7 +11,7 @@ import math
 from fractions import Fraction
 
 import numpy as np
-from mesh_reference import canonical_digest, connected_components, expand_ranges, reference, triangle_ranges
+from mesh_reference import canonical_digest, connected_components, expand_ranges, reference, triangle_distances, triangle_ranges
 
 VERSION = "iterative-inspect-1"
 _FULL = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]
@@ -336,18 +336,27 @@ def _facing(analysis,normal):
 
 
 def _nearest(analysis,ray,hits):
-    """The first triangle along a ray."""
+    """The first triangle along a ray.
+
+    Seen along the ray, each vertex is a point in a plane and the ray is its
+    origin. Every triangle no farther from there than rounding explains is hit:
+    otherwise a ray at an edge can slip between the two triangles that share it.
+    """
     ray=_fields(ray,"ray",("origin","direction"));origin=_vector(ray.get("origin"),"ray origin");direction=_vector(ray.get("direction"),"ray direction",True)
-    faces=analysis["faces"];edge1=faces[:,1]-faces[:,0];edge2=faces[:,2]-faces[:,0]
-    cross=np.cross(direction,edge2);det=np.einsum("ij,ij->i",edge1,cross)
-    inv=np.divide(1,det,out=np.zeros_like(det),where=np.abs(det)>1e-15)
-    delta=origin-faces[:,0];u=np.einsum("ij,ij->i",delta,cross)*inv;cross2=np.cross(delta,edge1)
-    v=cross2@direction*inv;distance=np.einsum("ij,ij->i",edge2,cross2)*inv
-    valid=np.flatnonzero((np.abs(det)>1e-15)&(u>=0)&(v>=0)&(u+v<=1)&(distance>=0))
-    if not len(valid):return {}
-    tid=int(min(valid,key=lambda i:(distance[i],i)))
-    bary=[float(1-u[tid]-v[tid]),float(u[tid]),float(v[tid])]
-    hits.append({"triangle_id":tid,"barycentric":bary,"position":(np.asarray(bary)@faces[tid]).tolist(),"distance":float(distance[tid]),"method":"nearest_forward_ray_triangle_intersection"})
+    vertices,triangles=analysis["vertices"],analysis["triangles"];main=int(np.argmax(np.abs(direction)));others=[k for k in range(3) if k!=main]
+    offsets=vertices-origin;along=offsets[:,main]/direction[main];seen=offsets[:,others]-along[:,None]*direction[others]
+    rounding=_ROUNDING*float(max(np.abs(vertices).max(),np.abs(origin).max()))
+    corners=seen[triangles];possible=np.flatnonzero(((corners.min(axis=1)<=rounding)&(corners.max(axis=1)>=-rounding)).all(axis=1))
+    corners=corners[possible];sides=np.roll(corners,-1,axis=1)-corners;x,y=np.moveaxis(corners,2,0)
+    # Twice the areas between the origin and the three sides, as weights of the corners opposite.
+    parts=x[:,[1,2,0]]*y[:,[2,0,1]]-x[:,[2,0,1]]*y[:,[1,2,0]];whole=parts.sum(axis=1);width=np.abs(whole)
+    away,_,weights=triangle_distances(np.zeros(2),corners);inside=(width>0)&(parts*np.sign(whole)[:,None]>=0).all(axis=1)
+    away[inside]=0;weights[inside]=parts[inside]/whole[inside,None];weights=np.maximum(weights,0);distance=np.einsum("ij,ij->i",weights,along[triangles[possible]])
+    # A triangle seen edge-on has no first point of its own. Its neighbours have.
+    found=np.flatnonzero((width>rounding*np.linalg.norm(sides,axis=2).max(axis=1))&(away<=rounding**2)&(distance>=-rounding))
+    if not len(found):return {}
+    best=min(found,key=lambda i:(distance[i],possible[i]));tid=int(possible[best]);bary=weights[best]
+    hits.append({"triangle_id":tid,"barycentric":bary.tolist(),"position":(bary@analysis["faces"][tid]).tolist(),"distance":max(0.,float(distance[best])),"method":"nearest_forward_ray_triangle_intersection"})
     return _whole([tid])
 
 

@@ -298,6 +298,40 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(result["payload"]["hit"]["triangle_id"],1)
         self.assertAlmostEqual(result["payload"]["hit"]["distance"],2)
 
+    def test_a_ray_at_an_edge_or_corner_hits_a_triangle_there_and_one_beside_the_part_does_not(self):
+        # A pyramid on a prism, both with fans of narrow triangles. The part is convex, so a ray from
+        # outside hits it first where it is aimed, and passes a corner on the far side of a tangent plane.
+        ring=[(math.cos(a),1.7*math.sin(a)) for a in np.linspace(0,2*math.pi,17)[:-1]];n=len(ring)
+        solid=np.array([[*p,0] for p in ring]+[[*p,2] for p in ring]+[[.3,.2,0],[.3,.2,3]])
+        triangles=np.array([t for i in range(n) for j in ((i+1)%n,) for t in ([2*n,j,i],[2*n+1,n+i,n+j],[i,j,n+j],[i,n+j,n+i])])
+        for case in range(12):
+            rng=np.random.default_rng(case);turn=np.linalg.qr(rng.normal(size=(3,3)))[0]
+            turn*=np.linalg.det(turn);size=(1,.01,200)[case%3];points=size*(solid@turn.T+rng.uniform(-1,1,3)*(0,5,900)[case%4%3])
+            c=context(points.tolist(),triangles.tolist());faces=points[triangles];reach=float(np.abs(points).max())
+            for face in faces:
+                normal=np.cross(face[1]-face[0],face[2]-face[0]);normal/=np.linalg.norm(normal);share=rng.uniform(.1,.9)
+                for aim in (face[0],face[1]*share+face[2]*(1-share),(face[0]+face[2])/2,face.mean(axis=0)):
+                    direction=normal*.3+(lambda d:d/np.linalg.norm(d))(rng.normal(size=3))*.2;direction/=-np.linalg.norm(direction)
+                    away=size*rng.choice([1,40]);origin=aim-away*direction
+                    hit=self.ask(c,{"kind":"select","ray":{"origin":origin.tolist(),"direction":direction.tolist()}})["hit"]
+                    self.assertIsNotNone(hit);self.assertAlmostEqual(hit["distance"]/away,1,delta=1e-9*max(reach,away)/size)
+                    weights=np.array(hit["barycentric"]);self.assertTrue(weights.min()>=0 and abs(weights.sum()-1)<1e-15*8,weights)
+                    np.testing.assert_allclose(weights@faces[hit["triangle_id"]],aim,rtol=0,atol=1e-9*max(reach,away))
+            for _ in range(40):
+                direction,outward=np.linalg.qr(rng.normal(size=(3,2)))[0].T;corner=points[(points@outward).argmax()]
+                beside=corner+1e-9*max(reach,size)*outward-3*size*direction
+                self.assertIsNone(inspect(c,self.revision,{"kind":"select","ray":{"origin":beside.tolist(),"direction":direction.tolist()}})["payload"]["hit"])
+
+    def test_a_ray_that_starts_on_the_surface_or_runs_along_a_wall_hits_where_it_touches(self):
+        turn=np.linalg.qr(np.random.default_rng(3).normal(size=(3,3)))[0];turn*=np.linalg.det(turn);box=box_context()
+        points=np.array(box["vertices"])@turn.T;c=context(points.tolist(),box["triangles"])
+        at=lambda origin,direction:self.ask(c,{"kind":"select","ray":{"origin":(turn@origin).tolist(),"direction":(turn@direction).tolist()}})["hit"]
+        for x in np.linspace(.1,1.9,40):
+            self.assertAlmostEqual(at([x,.7,2],[0,0,-1])["distance"],0)
+            # Down along the wall at y=0, whose upper edge it meets first.
+            hit=at([x,0,5],[0,0,-1]);self.assertAlmostEqual(hit["distance"],3)
+            np.testing.assert_allclose(turn.T@hit["position"],[x,0,2],atol=1e-12)
+
     def test_sections_keep_closed_open_coplanar_and_contacts_distinct(self):
         c=box_context()
         middle=inspect(c,self.revision,{"kind":"section","plane":{"origin":[0,0,1],"normal":[0,0,1]}})["payload"]["sections"][0]
