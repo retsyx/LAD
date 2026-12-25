@@ -131,14 +131,14 @@ final class ExternalAgentProtocolTests: XCTestCase {
         started.expectedFulfillmentCount = 2
         var cancelledFirst = false, cancelledSecond = false
         let first = Task { @MainActor in
-            await rig.server.runMCPRequest(clientID: rig.client.id, id: "same-id", method: "tools/call") {
+            await rig.server.runMCPRequest(clientID: rig.client.id, scope: .session(nil), id: "same-id", method: "tools/call") {
                 started.fulfill()
                 do { try await Task.sleep(for: .seconds(60)) } catch { cancelledFirst = true }
                 return LoopbackHTTPResponse(status: 200)
             }
         }
         let other = Task { @MainActor in
-            await rig.server.runMCPRequest(clientID: second.id, id: "same-id", method: "tools/call") {
+            await rig.server.runMCPRequest(clientID: second.id, scope: .session(nil), id: "same-id", method: "tools/call") {
                 started.fulfill()
                 do { try await Task.sleep(for: .seconds(60)) } catch { cancelledSecond = true }
                 return LoopbackHTTPResponse(status: 200)
@@ -158,6 +158,72 @@ final class ExternalAgentProtocolTests: XCTestCase {
         XCTAssertTrue(cancelledSecond)
     }
 
+    /// Every session numbers its requests from 0, also when it shares a credential.
+    @MainActor
+    func testACancellationReachesOnlyTheRequestOfItsSession() async throws {
+        let rig = try Rig()
+        defer { rig.close() }
+        var sessions: [String] = []
+        for _ in 0..<2 {
+            let response = await rig.server.handleMCP(try request("initialize", params: ["protocolVersion": "2025-11-25"], id: 0, version: "2025-11-25"),
+                                                      client: rig.client)
+            sessions.append(try XCTUnwrap(response.headers["Mcp-Session-Id"]))
+        }
+        XCTAssertNotEqual(sessions[0], sessions[1])
+        XCTAssertTrue(sessions.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (0x21...0x7E).contains($0) } })
+        for method in ["server/discover", "tools/list"] {
+            let modern = await rig.server.handleMCP(try request(method, replacingHeaders: ["mcp-session-id": sessions[0]]), client: rig.client)
+            XCTAssertEqual(modern.status, 200)
+            XCTAssertNil(modern.headers["Mcp-Session-Id"], "2026-07-28 has no sessions.")
+        }
+
+        var running: [String: Task<LoopbackHTTPResponse, Never>] = [:], ended = Set<String>()
+        func start(_ name: String, _ scope: ExternalAgentServer.MCPRequestScope) async {
+            let started = expectation(description: name)
+            running[name] = Task { @MainActor in
+                await rig.server.runMCPRequest(clientID: rig.client.id, scope: scope, id: 1, method: "tools/call") {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(60)) } catch { ended.insert(name) }
+                    return LoopbackHTTPResponse(status: 200)
+                }
+            }
+            await fulfillment(of: [started], timeout: 5)
+        }
+        func cancel(session: String?) async throws {
+            let notice = try request("notifications/cancelled", params: ["requestId": 1], id: nil, version: "2025-11-25", replacingHeaders: ["mcp-session-id": session])
+            let response = await rig.server.handleMCP(notice, client: rig.client)
+            XCTAssertEqual(response.status, 202)
+        }
+        await start("first", .session(sessions[0]))
+        await start("second", .session(sessions[1]))
+        await start("modern", .connection)
+        await start("other modern", .connection)
+        await start("unnamed", .session(nil))
+
+        try await cancel(session: sessions[1])
+        let second = await running["second"]?.value
+        XCTAssertEqual(second?.status, 204)
+        try await cancel(session: "unknown")
+        XCTAssertEqual(ended, ["second"])
+        try await cancel(session: nil)
+        _ = await running["unnamed"]?.value
+        XCTAssertEqual(ended, ["second", "unnamed"])
+
+        // Two clients that don't name their sessions: the number alone doesn't tell whose request it is.
+        await start("unnamed again", .session(nil))
+        await start("another unnamed", .session(nil))
+        try await cancel(session: nil)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(ended, ["second", "unnamed"])
+
+        running["other modern"]?.cancel()
+        _ = await running["other modern"]?.value
+        XCTAssertEqual(ended, ["second", "unnamed", "other modern"], "Its connection was closed.")
+        rig.server.access.revoke(rig.client.id)
+        for task in running.values { _ = await task.value }
+        XCTAssertEqual(ended, Set(running.keys))
+    }
+
     @MainActor
     func testDuplicateIDsRevokeAndTransportCancellationReleaseTheRequest() async throws {
         let rig = try Rig()
@@ -165,14 +231,14 @@ final class ExternalAgentProtocolTests: XCTestCase {
         let started = expectation(description: "Operation started")
         var cancelled = false
         let pending = Task { @MainActor in
-            await rig.server.runMCPRequest(clientID: rig.client.id, id: 7, method: "tools/call") {
+            await rig.server.runMCPRequest(clientID: rig.client.id, scope: .session("a"), id: 7, method: "tools/call") {
                 started.fulfill()
                 do { try await Task.sleep(for: .seconds(60)) } catch { cancelled = true }
                 return LoopbackHTTPResponse(status: 200)
             }
         }
         await fulfillment(of: [started], timeout: 5)
-        let duplicate = await rig.server.runMCPRequest(clientID: rig.client.id, id: 7.0, method: "tools/call") {
+        let duplicate = await rig.server.runMCPRequest(clientID: rig.client.id, scope: .session("a"), id: 7.0, method: "tools/call") {
             XCTFail("A duplicate numeric ID must never execute")
             return LoopbackHTTPResponse(status: 200)
         }
@@ -184,7 +250,7 @@ final class ExternalAgentProtocolTests: XCTestCase {
 
         let parentStarted = expectation(description: "Transport-owned operation started")
         let parent = Task { @MainActor in
-            await rig.server.runMCPRequest(clientID: UUID(), id: "connection", method: "tools/call") {
+            await rig.server.runMCPRequest(clientID: UUID(), scope: .connection, id: "connection", method: "tools/call") {
                 parentStarted.fulfill()
                 do { try await Task.sleep(for: .seconds(60)) } catch {}
                 return LoopbackHTTPResponse(status: 200)
@@ -239,7 +305,7 @@ final class ExternalAgentProtocolTests: XCTestCase {
         XCTAssertNil(quick.parts)
         // Ended by the client's notification: there is no answer to send.
         let long = await rig.server.reportingProgress(token: 1) {
-            await rig.server.runMCPRequest(clientID: rig.client.id, id: 9, method: "tools/call") {
+            await rig.server.runMCPRequest(clientID: rig.client.id, scope: .session(nil), id: 9, method: "tools/call") {
                 do { try await Task.sleep(for: .seconds(60)) } catch {}
                 return LoopbackHTTPResponse(status: 200, body: Data("{}".utf8))
             }

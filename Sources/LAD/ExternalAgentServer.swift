@@ -42,16 +42,23 @@ final class ExternalAgentServer: ObservableObject {
             else { return nil }
         }
     }
-    private struct MCPRequestKey: Hashable {
-        let clientID: UUID
-        let id: MCPRequestID
+    /// What tells a request from others with its ID: agents number their
+    /// requests from 0 in every session, and several can share a credential.
+    enum MCPRequestScope: Equatable {
+        /// 2026-07-28: the connection, which the client closes to cancel the request.
+        case connection
+        /// Earlier versions: the session LAD named when it began; nil from a
+        /// client that doesn't say, whose ID need not be the only one.
+        case session(String?)
     }
     private struct MCPRequestOperation {
-        let generation: UUID
+        let clientID: UUID
+        let scope: MCPRequestScope
+        let id: MCPRequestID
         let method: String
         let task: Task<LoopbackHTTPResponse, Never>
     }
-    private var mcpRequests: [MCPRequestKey: MCPRequestOperation] = [:]
+    private var mcpRequests: [UUID: MCPRequestOperation] = [:]
     /// How often a client hears that its tool call is still running.
     var progressInterval: Duration = .seconds(15)
 
@@ -279,6 +286,7 @@ final class ExternalAgentServer: ObservableObject {
                                  legacy: version != "2026-07-28")
         }
         let modern = version == "2026-07-28"
+        let scope = modern ? MCPRequestScope.connection : .session(request.headers["mcp-session-id"])
         if modern {
             let meta = params["_meta"] as? [String: Any] ?? [:]
             let requiresName = ["tools/call", "prompts/get", "resources/read"].contains(method)
@@ -300,15 +308,16 @@ final class ExternalAgentServer: ObservableObject {
                       params["reason"] == nil || params["reason"] is String else {
                     return Self.httpError(400, "Cancellation requires a valid requestId and optional reason.")
                 }
-                let key = MCPRequestKey(clientID: client.id, id: identity)
-                if let pending = mcpRequests[key], pending.method != "initialize" { pending.task.cancel() }
+                let named = mcpRequests.values.filter { $0.clientID == client.id && $0.scope == scope && $0.id == identity }
+                // One of several can be another agent's.
+                if named.count == 1, named[0].method != "initialize" { named[0].task.cancel() }
                 return LoopbackHTTPResponse(status: 202)
             }
             return Self.httpError(400, "This MCP method requires a request ID.")
         }
         let answer: @MainActor () async -> LoopbackHTTPResponse = { [weak self] in
             guard let self else { return Self.httpError(503, "The LAD server is unavailable.") }
-            return await self.runMCPRequest(clientID: client.id, id: id!, method: method) { [weak self] in
+            return await self.runMCPRequest(clientID: client.id, scope: scope, id: id!, method: method) { [weak self] in
                 guard let self else { return Self.httpError(503, "The LAD server is unavailable.") }
                 return await self.performMCP(method: method, params: params, id: id!, modern: modern, version: version, client: client)
             }
@@ -359,25 +368,23 @@ final class ExternalAgentServer: ObservableObject {
     }
     private static func event(_ message: Data) -> Data { Data("event: message\ndata: ".utf8) + message + Data("\n\n".utf8) }
 
-    /// Request identity belongs to an authenticated client, independently of
-    /// application task IDs and of the short-lived HTTP connection.
-    func runMCPRequest(clientID: UUID, id: Any, method: String,
+    /// Runs a request until it is done, its connection closes, or it is cancelled.
+    func runMCPRequest(clientID: UUID, scope: MCPRequestScope, id: Any, method: String,
                        operation: @escaping @MainActor () async -> LoopbackHTTPResponse) async -> LoopbackHTTPResponse {
         guard let identity = MCPRequestID(id) else {
             return Self.rpcError(nil, code: -32600, message: "Provide a string or integer request ID.", status: 400)
         }
-        let key = MCPRequestKey(clientID: clientID, id: identity)
-        guard mcpRequests[key] == nil else {
-            return Self.rpcError(id, code: -32600, message: "This client already has an unfinished request with that ID.", status: 400)
+        if case .session(_?) = scope, mcpRequests.values.contains(where: { $0.clientID == clientID && $0.scope == scope && $0.id == identity }) {
+            return Self.rpcError(id, code: -32600, message: "This session already has an unfinished request with that ID.", status: 400)
         }
         guard mcpRequests.count < 32 else { return Self.httpError(429, "Too many MCP requests are running.") }
-        let generation = UUID()
+        let key = UUID()
         let task = Task { @MainActor in
             guard !Task.isCancelled else { return LoopbackHTTPResponse(status: 204) }
             return await operation()
         }
-        mcpRequests[key] = MCPRequestOperation(generation: generation, method: method, task: task)
-        defer { if mcpRequests[key]?.generation == generation { mcpRequests.removeValue(forKey: key) } }
+        mcpRequests[key] = MCPRequestOperation(clientID: clientID, scope: scope, id: identity, method: method, task: task)
+        defer { mcpRequests.removeValue(forKey: key) }
         return await withTaskCancellationHandler {
             let response = await task.value
             // No JSON-RPC result is delivered after a cancellation. For a
@@ -387,7 +394,7 @@ final class ExternalAgentServer: ObservableObject {
     }
 
     private func cancelRevokedMCPRequests() {
-        for (key, request) in mcpRequests where access.current(key.clientID) == nil { request.task.cancel() }
+        for request in mcpRequests.values where access.current(request.clientID) == nil { request.task.cancel() }
     }
 
     private func performMCP(method: String, params: [String: Any], id: Any, modern: Bool, version: String,
@@ -433,7 +440,10 @@ final class ExternalAgentServer: ObservableObject {
                 result["resultType"] = "complete"
                 result["_meta"] = ["io.modelcontextprotocol/serverInfo": Self.serverInfo]
             }
-            return Self.json(200, ["jsonrpc": "2.0", "id": id, "result": result])
+            var response = Self.json(200, ["jsonrpc": "2.0", "id": id, "result": result])
+            // The client sends it back with every request of its session.
+            if method == "initialize" { response.headers["Mcp-Session-Id"] = UUID().uuidString }
+            return response
         } catch { return Self.rpcError(id, code: -32603, message: error.localizedDescription, legacy: !modern) }
     }
 

@@ -971,6 +971,68 @@ final class ExternalAgentServerTests: XCTestCase {
     }
 
     @MainActor
+    func testTwoSessionsOfOneClientUseTheSameRequestNumbers() async throws {
+        TestScreen.hold()
+        _ = NSApplication.shared
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for native permission dialogs.") }
+        let fixture = try makeFixture()
+        let state = try fixture.addProject(), windowID = UUID()
+        fixture.coordinator.register(ProjectWindowSession(state: state), id: windowID, sourceURL: nil)
+        let window = NSWindow(contentRect: NSRect(x: 160, y: 160, width: 520, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectWindowAnchor()
+        window.contentView = anchor
+        anchor.configure(id: windowID, state: state, coordinator: fixture.coordinator)
+        window.orderFront(nil)
+        defer { anchor.disconnect(); window.close() }
+        let issued = try fixture.server.access.create(name: "Asking", capabilities: [.build])
+        try await fixture.start()
+        let endpoint = try XCTUnwrap(URL(string: try XCTUnwrap(fixture.server.endpoint)))
+
+        @Sendable func send(_ message: [String: Any], session: String?) async throws -> (body: Data, response: HTTPURLResponse) {
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"; request.timeoutInterval = 60
+            for (name, value) in ["Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": "Bearer \(issued.token)",
+                                  "MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": session] {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: message.merging(["jsonrpc": "2.0"]) { $1 })
+            let (body, response) = try await URLSession.shared.data(for: request)
+            return (body, try XCTUnwrap(response as? HTTPURLResponse))
+        }
+        var sessions: [String] = [], calls: [Task<(body: Data, response: HTTPURLResponse), Error>] = []
+        for _ in 0..<2 {
+            let begun = try await send(["id": 0, "method": "initialize", "params": ["protocolVersion": "2025-11-25"]], session: nil)
+            XCTAssertEqual(begun.response.statusCode, 200)
+            sessions.append(begun.response.value(forHTTPHeaderField: "Mcp-Session-Id") ?? "")
+        }
+        for session in sessions {
+            let begun = try await begin(fixture.server, state: state, client: issued.client)
+            let task = try XCTUnwrap(begun["taskID"] as? String)
+            calls.append(Task {
+                try await send(["id": 1, "method": "tools/call", "params": ["name": "lad_request_permission", "arguments": [
+                    "taskID": task, "operation": "Use a helper", "reason": "Analyze this design"]]], session: session)
+            })
+            // The first is asked now, and the second once that is withdrawn.
+            try await waitUntil { window.attachedSheet != nil && state.taskAudits.allSatisfy { $0.events.last?.status == "running" } }
+        }
+        let asked = window.attachedSheet
+
+        let notice = try await send(["method": "notifications/cancelled", "params": ["requestId": 1]], session: sessions[0])
+        XCTAssertEqual(notice.response.statusCode, 202)
+        let ended = try await calls[0].value
+        XCTAssertEqual(ended.response.statusCode, 204)
+        try await waitUntil { window.attachedSheet != nil && window.attachedSheet !== asked }
+        func buttons(in view: NSView) -> [NSButton] { [view as? NSButton].compactMap { $0 } + view.subviews.flatMap(buttons) }
+        try XCTUnwrap(buttons(in: try XCTUnwrap(window.attachedSheet?.contentView)).first { $0.title == "Allow" }).performClick(nil)
+        let answer = try await calls[1].value
+        let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: answer.body) as? [String: Any])
+        XCTAssertEqual(reply["id"] as? Int, 1)
+        let decision = try metadata(try XCTUnwrap(reply["result"] as? [String: Any], "\(reply)"))
+        XCTAssertEqual(decision["allowed"] as? Bool, true)
+    }
+
+    @MainActor
     func testPermissionRequestsFollowTheChoiceOfTheirDesign() async throws {
         let fixture = try makeFixture()
         _ = NSApplication.shared
