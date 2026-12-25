@@ -144,6 +144,32 @@ final class LoopbackHTTPServerTests: XCTestCase {
         XCTAssertEqual(second, first)
     }
 
+    /// A stopped listener holds its port for some milliseconds more.
+    @MainActor
+    func testAPortCanBeUsedAgainAtOnce() async throws {
+        let probe = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 200) }
+        let port = try await probe.start()
+        probe.stop()
+        let head = Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n".utf8)
+        let began = ContinuousClock.now
+        for round in 0..<20 {
+            let server = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 200) }
+            do { _ = try await server.start(port: port) } catch { XCTFail("Round \(round): \(error)"); return }
+            let conflict = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 200) }
+            do { _ = try await conflict.start(port: port); XCTFail("The port is in use.") } catch { XCTAssertEqual(error as? NWError, .posix(.EADDRINUSE)) }
+            // Stops with a client in the middle of its request, and before it even listens.
+            try await RawClient(port: port).send(head, awaiting: "HTTP/1.1 100 Continue\r\n\r\n")
+            server.stop()
+            let brief = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 200) }
+            let starting = Task { try await brief.start(port: port) }
+            await Task.yield()
+            starting.cancel()
+            brief.stop()
+            do { _ = try await starting.value; XCTFail("A cancelled start must not go on.") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        }
+        XCTAssertLessThan(ContinuousClock.now - began, .seconds(10), "Each start and each refusal takes some milliseconds.")
+    }
+
     @MainActor
     func testAdmissionRejectsBeforeTheUploadArrives() async throws {
         var admittedBodyBytes: Int?

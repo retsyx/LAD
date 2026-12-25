@@ -1249,6 +1249,78 @@ final class ExternalAgentServerTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOnlyAnotherPortRestartsTheServer() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        let client = try fixture.server.access.create(name: "Working", capabilities: [.build]).client
+        try await fixture.start()
+        let begun = try await begin(fixture.server, state: state, client: client)
+        let task = ["taskID": try XCTUnwrap(begun["taskID"])]
+        let endpoint = fixture.server.endpoint
+        let window = try showSettings(fixture.server)
+        func enterPort(_ port: Int?) throws {
+            let field = try XCTUnwrap(views(NSTextField.self, in: window).first { $0.isEditable && Int($0.stringValue) != nil })
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            if let port { editor.selectAll(nil); editor.insertText(String(port), replacementRange: editor.selectedRange()) }
+            editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        }
+        try await waitUntil { views(NSTextField.self, in: window).contains { Int($0.stringValue) == fixture.server.preferredPort } }
+
+        try enterPort(nil)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(fixture.server.isRunning)
+        XCTAssertEqual(fixture.server.endpoint, endpoint)
+        _ = try await fixture.server.call(name: "lad_task_status", arguments: task, client: client)
+
+        // A port in use: the server is off, and Return tries again.
+        let other = LoopbackHTTPServer { _ in LoopbackHTTPResponse(status: 204) }
+        let taken = Int(try await other.start())
+        try enterPort(taken)
+        try await waitUntil { fixture.server.error != nil }
+        XCTAssertFalse(fixture.server.isRunning)
+        do { _ = try await fixture.server.call(name: "lad_task_status", arguments: task, client: client); XCTFail("Another port ends the work of every agent.") } catch {}
+        other.stop()
+        try enterPort(nil)
+        try await waitUntil { fixture.server.isRunning }
+        XCTAssertEqual(fixture.server.endpoint, "http://127.0.0.1:\(taken)/mcp")
+        XCTAssertNil(fixture.server.error)
+    }
+
+    @MainActor
+    func testTheServerRunsAfterItIsTurnedOffAndOnQuickly() async throws {
+        let fixture = try makeFixture()
+        try await fixture.start()
+        for round in 0..<30 {
+            for on in round % 2 == 0 ? [false, true] : [false, true, false, true] { fixture.server.enabled = on }
+            try await waitUntil { fixture.server.isRunning || fixture.server.error != nil }
+            XCTAssertTrue(fixture.server.isRunning, "Round \(round): \(fixture.server.error ?? "")")
+            guard fixture.server.isRunning else { return }
+        }
+    }
+
+    /// As in Settings, with labels in a color nothing else has.
+    @MainActor
+    private func showSettings(_ server: ExternalAgentServer) throws -> NSWindow {
+        TestScreen.hold()
+        _ = NSApplication.shared
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to show Settings.") }
+        let window = KeyWindow(contentRect: NSRect(x: 40, y: 40, width: 650, height: 620), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Form { ExternalAgentSettingsView(server: server) }
+            .formStyle(.grouped).foregroundStyle(Color(.sRGB, red: 1, green: 0, blue: 1)).frame(width: 650, height: 620))
+        window.orderFront(nil)
+        addTeardownBlock { @MainActor in window.orderOut(nil); window.contentView = nil; window.close() }
+        return window
+    }
+
+    @MainActor
+    private func views<V: NSView>(_ type: V.Type, in window: NSWindow) -> [V] {
+        func found(in view: NSView) -> [V] { (view as? V).map { [$0] } ?? view.subviews.flatMap { found(in: $0) } }
+        return window.contentView.map { found(in: $0) } ?? []
+    }
+
     /// How far the magenta labels beside these switches reach, over all their lines.
     @MainActor
     private func labelSizes(of rows: [NSSwitch], in host: NSView, scale: CGFloat) throws -> [NSSize] {

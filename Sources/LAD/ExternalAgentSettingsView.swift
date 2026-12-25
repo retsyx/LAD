@@ -82,6 +82,8 @@ struct ExternalAgentSettingsView: View {
     private func applyPort() {
         guard let value = Int(port), (1024...65535).contains(value) else { feedback = "Choose a port between 1024 and 65535."; return }
         feedback = nil
+        // Changing it ends the work of every agent. A server that is off tries again.
+        guard value != server.preferredPort || !server.isRunning else { return }
         server.preferredPort = value
     }
 

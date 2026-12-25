@@ -202,6 +202,8 @@ final class LoopbackHTTPServer {
     private var connections: [UUID: Connection] = [:]
     private(set) var port: UInt16?
     private let maximumConnections = 16
+    /// Stopped listeners that still hold their ports, for some milliseconds.
+    private static var closing = 0
 
     init(maximumBodyBytes: Int = 64 * 1024 * 1024, transferTime: Duration = .seconds(30), admit: Admission? = nil,
          handler: @escaping Handler) {
@@ -214,6 +216,8 @@ final class LoopbackHTTPServer {
     deinit { listener?.cancel() }
 
     func start(port requestedPort: UInt16 = 0) async throws -> UInt16 {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while Self.closing > 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
         guard listener == nil else {
             throw NSError(domain: "LAD.LoopbackHTTP", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The external agent server is already running."])
@@ -274,6 +278,13 @@ final class LoopbackHTTPServer {
         port = nil
         startup?.resume(throwing: CancellationError())
         startup = nil
+        // One that was never started has no queue, and reports nothing.
+        if let old, old.queue != nil, old.state != .cancelled {
+            Self.closing += 1
+            old.stateUpdateHandler = { state in
+                if state == .cancelled { Task { @MainActor in Self.closing -= 1 } }
+            }
+        }
         old?.cancel()
         for connection in Array(connections.values) { connection.close() }
         connections.removeAll()
