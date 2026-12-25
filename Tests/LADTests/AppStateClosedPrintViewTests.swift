@@ -73,13 +73,16 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         coordinator.register(open, id: UUID(), sourceURL: nil)
         coordinator.register(unsaved, id: UUID(), sourceURL: nil)
         coordinator.register(try XCTUnwrap(closed), id: closedID, sourceURL: nil)
+        // The closed design is read through `released`, so a failure does not keep it.
+        let designs: [(String, () -> AppState?)] = [("The open design", { open }), ("The unsaved design", { unsaved }),
+                                                    ("The closed design", { released })]
         open.printVersionView = true
         let first = try await startedBuild()
         closed?.printVersionView = true
-        try await wait("The other printing version was not built.") { self.builds().count == 2 }
+        try await wait("The other printing version was not built.", designs: designs) { self.builds().count == 2 }
         coordinator.windowClosed(closedID)
         let quitting = Task { await coordinator.prepareToQuit() }
-        try await wait("Quitting left a printing version being built.") { self.builds().isEmpty && !first.isRunning }
+        try await wait("Quitting left a printing version being built.", designs: designs) { self.builds().isEmpty && !first.isRunning }
         XCTAssertNil(open.error)
         closing.continuation.yield()
 
@@ -175,12 +178,37 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         return try XCTUnwrap(builds().first(where: \.isRunning))
     }
 
+    /// A failure says what the designs and the build folders show, since a
+    /// CI log is all there is of a run there.
     @MainActor
-    private func wait(_ failure: String, until condition: () -> Bool) async throws {
+    private func wait(_ failure: String, designs: [(String, () -> AppState?)] = [], until condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
         while !condition() {
-            guard ContinuousClock.now < deadline else { throw LADError.message(failure) }
+            guard ContinuousClock.now < deadline else {
+                throw LADError.message(([failure] + designs.map { describe($0, $1()) } + [describeBuildFolders()]).joined(separator: "\n"))
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    @MainActor
+    private func describe(_ name: String, _ state: AppState?) -> String {
+        guard let state else { return "\(name): released" }
+        return "\(name): printing version \(state.printVersionView ? "on" : "off")"
+            + (state.isPreparingPrintView ? ", being prepared" : "") + (state.isWorking ? ", working" : "")
+            + ", error: \(state.error ?? "none")"
+    }
+
+    /// Each build folder's files and the end of its worker's log.
+    private func describeBuildFolders() -> String {
+        let folders = ((try? FileManager.default.contentsOfDirectory(at: FileManager.default.temporaryDirectory,
+                                                                     includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("LAD-build-") }
+        guard !folders.isEmpty else { return "No build folders." }
+        return folders.map { folder in
+            let files = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+            let log = (try? String(contentsOf: folder.appendingPathComponent("stderr.log"), encoding: .utf8))?.suffix(2_000) ?? ""
+            return "\(folder.lastPathComponent): \(files.joined(separator: ", "))" + (log.isEmpty ? "" : "\n\(log)")
+        }.joined(separator: "\n")
     }
 }
