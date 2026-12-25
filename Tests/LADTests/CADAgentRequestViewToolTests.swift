@@ -67,6 +67,68 @@ final class CADAgentRequestViewToolTests: XCTestCase {
         }
     }
 
+    /// printLayout and asBuilt each replace their own part of the view's pose, whichever value they have.
+    @MainActor
+    func testPrintingArgumentsReplaceOnlyWhatTheyNameInAPrintingView() async throws {
+        try requireEngine()
+        // Below z = 0, where the printing layout has every part. The slider is
+        // built at x = -8 to -2 and stands 10 mm further.
+        let revision = ProjectRevision(model: Self.model("""
+        motion={'grounded':['base'],'connectors':[
+            {'id':'a','part':'base','origin':[0,0,0],'xAxis':[0,1,0],'zAxis':[1,0,0]},
+            {'id':'b','part':'slider','origin':[0,0,0],'xAxis':[0,1,0],'zAxis':[1,0,0]}],
+            'joints':[{'id':'slide','type':'slider','parent':'a','child':'b','position':10,'limits':[0,20]}]}
+        result=cq.Assembly(name='Slide',metadata={'lad_motion':motion})
+        result.add(cq.Solid.makeBox(6,6,6).translate((-18,-3,-13)),name='Base',metadata={'lad_id':'base'})
+        result.add(cq.Solid.makeBox(6,6,6).translate((-8,-3,-13)),name='Slider',metadata={'lad_id':'slider'})
+        """))
+        enum Pose: String { case layout, built, standing, recorded }
+        func view(version: Bool? = nil, layout: Bool? = nil, slide: Double? = nil) -> ProjectRequestView {
+            ProjectRequestView(revisionID: revision.id, jointPositions: slide.map { ["slide": $0] },
+                               printVersion: version, printLayout: layout, viewport: Self.front)
+        }
+        let layout = view(version: true, layout: true), built = view(version: true), plain = view(layout: true), posed = view(slide: 16)
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: revision.model,
+            currentPreview: nil, engine: EngineService(), requestViews: [layout, built, plain, posed],
+            versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id))
+        let cases: [(ProjectRequestView, [String: Any], Pose)] = [
+            (layout, [:], .layout), (layout, ["printLayout": false], .built), (layout, ["asBuilt": false], .layout),
+            (layout, ["printLayout": false, "asBuilt": false], .standing), (layout, ["asBuilt": true], .built),
+            (layout, ["asBuilt": true, "printLayout": false], .built), (layout, ["printLayout": true], .layout),
+            (layout, ["jointPositions": ["slide": 16]], .recorded), (layout, ["omit": ["pose"]], .standing),
+            (layout, ["omit": ["pose"], "printLayout": false], .standing),
+            (built, [:], .built), (built, ["printLayout": false], .built), (built, ["asBuilt": false], .standing),
+            (built, ["printLayout": true], .layout), (built, ["printLayout": true, "asBuilt": false], .layout),
+            (plain, [:], .layout), (plain, ["printLayout": false], .standing), (plain, ["asBuilt": false], .layout),
+            (posed, [:], .recorded), (posed, ["printLayout": false, "asBuilt": false], .recorded), (posed, ["asBuilt": true], .built),
+            (posed, ["omit": ["pose"]], .standing)]
+        for (view, arguments, pose) in cases {
+            let name = "\([view.printVersion, view.printLayout]) \(arguments)"
+            let shown = try await tools.handle(name: "lad_render", arguments: arguments.merging(
+                ["artifactID": "current", "requestView": view.id.uuidString]) { $1 })
+            XCTAssertEqual(shown.metadata["printLayout"] as? Bool, pose == .layout ? true : nil, name)
+            XCTAssertEqual(shown.metadata["asBuilt"] as? Bool, pose == .built ? true : nil, name)
+            XCTAssertEqual(shown.metadata["jointPositions"] as? [String: Double],
+                           pose == .standing ? ["slide": 10] : pose == .recorded ? ["slide": 16] : nil, name)
+            let image = try bitmap(shown)
+            XCTAssertEqual(try isDrawn(image, x: 3, z: 3), pose == .layout, name)
+            XCTAssertEqual(try isDrawn(image, x: -15, z: -10), pose != .layout, name)
+            for (x, place) in [(-5.0, Pose.built), (3, .standing), (13, .recorded)] {
+                XCTAssertEqual(try isDrawn(image, x: x, z: -10), pose == place, "\(name) at \(x)")
+            }
+            guard pose != .layout else { continue }
+            // Picking looks at the same pose.
+            let picked = try await tools.handle(name: "lad_pick", arguments: arguments.merging(
+                ["artifactID": "current", "requestView": view.id.uuidString,
+                 "points": [[150, 300], [230, 300], [330, 300]]]) { $1 })
+            let picks = try XCTUnwrap(picked.metadata["picks"] as? [[String: Any]])
+            XCTAssertEqual(picks.map { ($0["part"] as? [String: Any])?["partID"] as? String == "slider" },
+                           [pose == .built, pose == .standing, pose == .recorded], name)
+        }
+    }
+
     /// Looks along +Y with 40 mm of the XZ plane from top to bottom.
     private static let front = ProjectRequestViewport(width: 400, height: 400, scale: 1, display: .shaded, grid: false,
         orthographic: true, target: [0, 0, 0], yaw: -.pi / 2, elevation: 0, roll: 0, distance: 20 / CameraRig().tangent)

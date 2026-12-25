@@ -1762,8 +1762,8 @@ final class CADAgentTools {
         let recorded = omit.contains("camera") ? nil : view?.viewport
         let explicitCamera = ["view", "yawDegrees", "elevationDegrees", "cameraPosition", "cameraTarget"].contains { arguments[$0] != nil }
         let recordedCamera = explicitCamera ? nil : recorded
-        var printLayout = try bool("printLayout", arguments) ?? false
-        var asBuilt = try bool("asBuilt", arguments) ?? false
+        let explicitLayout = try bool("printLayout", arguments), explicitAsBuilt = try bool("asBuilt", arguments)
+        var printLayout = explicitLayout ?? false, asBuilt = explicitAsBuilt ?? false
         let preset = try string("view", arguments) ?? "isometric"
         let projectionName = try string("projection", arguments)
             ?? recorded.map { $0.orthographic ? ViewportProjectionMode.isometric.rawValue : ViewportProjectionMode.perspective.rawValue }
@@ -1802,7 +1802,9 @@ final class CADAgentTools {
         let posing = view != nil && !omit.contains("pose") && !printLayout && !asBuilt && jointPositions == nil
         var applied = Set<String>(), unmapped: [String: [String]] = [:]
         if posing, let view {
-            if view.printLayout == true { printLayout = true } else if view.printVersion == true { asBuilt = true }
+            // An explicit false replaces its own recorded printing view, as true does.
+            if view.printLayout == true, explicitLayout == nil { printLayout = true }
+            else if view.printVersion == true, explicitAsBuilt == nil { asBuilt = true }
             if printLayout || asBuilt { applied.insert("pose") }
         }
         var artifact = try await artifact(arguments)
