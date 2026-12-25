@@ -2757,7 +2757,7 @@ struct CADAgentWorkspace: Sendable {
             throw LADError.message("Use a bounded regular workspace file without symbolic or hard links.")
         }
         var data = Data()
-        while let chunk = try handle.read(upToCount: min(1_048_576, maximumBytes + 1 - data.count)), !chunk.isEmpty {
+        while let chunk = try handle.piece(upToCount: min(1_048_576, maximumBytes + 1 - data.count)), !chunk.isEmpty {
             data.append(chunk)
             guard data.count <= maximumBytes else { throw LADError.message("The workspace file exceeds its size limit.") }
         }

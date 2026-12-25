@@ -1328,7 +1328,7 @@ enum EngineArtifact {
         defer { try? file.close() }
         guard size > 0, size <= maximumBytes else { throw LADError.message("CAD engine design asset exceeds its size limit or is empty.") }
         var data = Data()
-        while let chunk = try file.read(upToCount: min(1_048_576, maximumBytes + 1 - data.count)), !chunk.isEmpty {
+        while let chunk = try file.piece(upToCount: min(1_048_576, maximumBytes + 1 - data.count)), !chunk.isEmpty {
             data.append(chunk)
             guard data.count <= maximumBytes else { throw LADError.message("CAD engine design asset exceeds its size limit.") }
         }

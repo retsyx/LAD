@@ -363,7 +363,7 @@ enum SourceImport {
         }
         var data = Data()
         do {
-            while let chunk = try file.read(upToCount: min(65_536, maximumBytes + 1 - data.count)), !chunk.isEmpty {
+            while let chunk = try file.piece(upToCount: min(65_536, maximumBytes + 1 - data.count)), !chunk.isEmpty {
                 data.append(chunk)
                 guard data.count <= maximumBytes else {
                     throw failure("The \(kind) file exceeds its size limit.", path: url.path)

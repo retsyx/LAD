@@ -273,7 +273,7 @@ enum CADRuntimeInstaller {
         }
         defer { try? stream.close() }
         var hash = SHA256()
-        while let chunk = try stream.read(upToCount: 1_048_576), !chunk.isEmpty { hash.update(data: chunk) }
+        while let chunk = try stream.piece(upToCount: 1_048_576), !chunk.isEmpty { hash.update(data: chunk) }
         return hash.finalize().hexString
     }
 

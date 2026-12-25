@@ -76,7 +76,9 @@ public enum ProjectThumbnailReader {
         guard status.st_mode & S_IFMT == S_IFREG, status.st_size >= 0,
               status.st_size <= maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
         var data = Data()
-        while let chunk = try handle.read(upToCount: min(65_536, maximumBytes + 1 - data.count)), !chunk.isEmpty {
+        // Without the pool every chunk would stay in memory as long as the data.
+        while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: min(65_536, maximumBytes + 1 - data.count)) }),
+              !chunk.isEmpty {
             data.append(chunk)
             guard data.count <= maximumBytes else { throw CocoaError(.fileReadCorruptFile) }
         }

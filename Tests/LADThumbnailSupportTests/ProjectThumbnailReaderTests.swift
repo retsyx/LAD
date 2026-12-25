@@ -15,6 +15,21 @@ final class ProjectThumbnailReaderTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: package.appendingPathComponent("revisions").path))
     }
 
+    func testReadingALargeDesignLeavesNoneOfItInMemory() throws {
+        let package = try temporaryPackage()
+        defer { try? FileManager.default.removeItem(at: package) }
+        // A test runs in one autorelease pool, as a request of Quick Look does.
+        try Data(count: 30 * 1_048_576).write(to: package.appendingPathComponent("project.json"))
+        func used() -> Int {
+            var statistics = malloc_statistics_t()
+            malloc_zone_statistics(nil, &statistics)
+            return Int(statistics.size_in_use)
+        }
+        let before = used()
+        XCTAssertThrowsError(try ProjectThumbnailReader.imageData(in: package))
+        XCTAssertLessThan((used() - before) / 1_048_576, 8)
+    }
+
     func testThumbnailReadDoesNotWaitForAnotherFileCoordinationClaim() throws {
         let package = try temporaryPackage()
         defer { try? FileManager.default.removeItem(at: package) }

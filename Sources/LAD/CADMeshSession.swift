@@ -15,8 +15,9 @@ final class CADMeshSession {
     private struct Packed: Sendable {
         let data: Data
         let size: Int
-        init(_ json: Data) throws { data = try (json as NSData).compressed(using: .lzfse) as Data; size = json.count }
-        func json() throws -> Data { try (data as NSData).decompressed(using: .lzfse) as Data }
+        // Without a pool each unpacked copy stays in memory until the calling task ends.
+        init(_ json: Data) throws { data = try autoreleasepool { try (json as NSData).compressed(using: .lzfse) as Data }; size = json.count }
+        func json() throws -> Data { try autoreleasepool { try (data as NSData).decompressed(using: .lzfse) as Data } }
     }
     private enum Kind {
         case revision, preview, evidence, fit, comparison

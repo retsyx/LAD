@@ -1284,7 +1284,7 @@ enum ProjectPackage {
         let file = try FileHandle(forReadingFrom: target)
         defer { try? file.close() }
         var result = Data()
-        while let chunk = try file.read(upToCount: min(1_048_576, limit + 1 - result.count)), !chunk.isEmpty {
+        while let chunk = try file.piece(upToCount: min(1_048_576, limit + 1 - result.count)), !chunk.isEmpty {
             result.append(chunk)
             guard result.count <= limit else { throw invalid("A design file exceeds its size limit.") }
         }
