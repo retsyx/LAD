@@ -176,8 +176,11 @@ final class AppStateClosedPrintViewTests: XCTestCase {
     private func design(savesIn folder: String = "LAD") throws -> AppState {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-closed-print-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        // Without Finder images: on CI, three designs' renders at once held
+        // every one of Swift's threads, which builds need too.
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent(folder)),
-                             geometryCache: nil, defaults: TestPreferences().defaults)
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, geometryCache: nil,
+                             defaults: TestPreferences().defaults)
         state.start(restoringRecent: false)
         state.newProjectWithSubmittedRequest()
         var preview = BoxPreview.make([[-1, -1.5, -2, 1, 1.5, 2]], path: directory.appendingPathComponent("model.step").path)
