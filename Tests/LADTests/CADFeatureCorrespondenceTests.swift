@@ -57,6 +57,100 @@ final class CADFeatureCorrespondenceTests: XCTestCase {
                        "A face facing the other way is not the same face, and a distant face is not nearby")
     }
 
+    /// The halves of a split circle and the arcs of an ellipse share their
+    /// center, radii, length and ends, and two splines can share all but
+    /// their way between them.
+    func testCurvesBetweenTheSameEndsKeepTheirOwnSide() {
+        for type in ["CIRCLE", "ELLIPSE", "BSPLINE"] {
+            // The printing version lists the sides in the other order, the
+            // second one drawn from its other end, after a new edge.
+            let design = topology(edges: [half(0, type, side: 1), half(1, type, side: -1)])
+            let printing = topology(edges: [line(0, from: [-20, -10, 3], to: [20, -10, 3]), half(1, type, side: -1, reversed: true),
+                                            half(2, type, side: 1)])
+            let upper = id(.edge, 0), lower = id(.edge, 1), printedUpper = id(.edge, 2), printedLower = id(.edge, 1)
+            func map(_ features: [CADFeatureID], back: Bool = false) -> [CADFeatureID] {
+                CADFeatureCorrespondence.features(features, from: back ? printing : design, to: back ? design : printing)
+            }
+            XCTAssertEqual(map([upper]), [printedUpper], type)
+            XCTAssertEqual(map([lower]), [printedLower], type)
+            XCTAssertEqual(map([lower, upper]), [printedLower, printedUpper], type)
+            XCTAssertEqual(map([printedUpper], back: true), [upper], type)
+            XCTAssertEqual(map([printedLower, printedUpper], back: true), [lower, upper], type)
+
+            // A side that the printing version removes takes its selection
+            // with it, whether or not the design had the other one.
+            let remaining = topology(edges: [half(0, type, side: -1)])
+            XCTAssertEqual(CADFeatureCorrespondence.features([upper], from: design, to: remaining), [], type)
+            XCTAssertEqual(CADFeatureCorrespondence.features([upper, lower], from: design, to: remaining), [id(.edge, 0)], type)
+            XCTAssertEqual(CADFeatureCorrespondence.features([upper], from: topology(edges: [half(0, type, side: 1)]), to: remaining), [], type)
+        }
+    }
+
+    func testFeaturesThatNothingTellsApartAreNotGuessed() {
+        // The sides of a prism twisted by a whole turn share their area and
+        // centroid, and splines can cross in their shared middle.
+        func side(_ index: Int) -> CADFace {
+            CADFace(id: id(.face, index), type: "BSPLINE", area: 400, center: [0, 0, 0], perimeter: 120)
+        }
+        func crossing(_ index: Int) -> CADEdge {
+            CADEdge(id: id(.edge, index), type: "BSPLINE", length: 9, polyline: [], startPoint: [-4, 0, 0], endPoint: [4, 0, 0],
+                    middle: [0, 0, 0], closed: false)
+        }
+        let design = topology(edges: (0..<2).map(crossing), faces: [plane(0, z: 3, area: 100, normal: 1)] + (1..<5).map(side))
+        let printing = topology(edges: (0..<2).map(crossing), faces: (0..<4).map(side) + [plane(4, z: 3, area: 100, normal: 1),
+                                                                                       CADFace(id: id(.face, 5), type: "BSPLINE", area: 90, center: [1, 0, 0])])
+        for feature in [id(.face, 1), id(.face, 4), id(.edge, 0), id(.edge, 1)] {
+            XCTAssertEqual(CADFeatureCorrespondence.features([feature], from: design, to: printing), [])
+        }
+        XCTAssertEqual(CADFeatureCorrespondence.features([id(.face, 1), id(.face, 0), id(.face, 3)], from: design, to: printing), [id(.face, 4)])
+        // All of them are still all of them.
+        let sides = (1..<5).map { id(.face, $0) }, crossings = [id(.edge, 1), id(.edge, 0)]
+        XCTAssertEqual(CADFeatureCorrespondence.features(sides, from: design, to: printing), (0..<4).map { id(.face, $0) })
+        XCTAssertEqual(CADFeatureCorrespondence.features(crossings, from: design, to: printing), crossings)
+        // Unless one is missing: then nothing says which.
+        let fewer = topology(faces: (0..<3).map(side))
+        XCTAssertEqual(CADFeatureCorrespondence.features(sides, from: design, to: fewer), [])
+    }
+
+    /// Where a part touches itself, several vertices or edges share one place,
+    /// and any of them marks and measures the same.
+    func testFeaturesInOnePlaceStaySelected() {
+        let corner = [-20.0, -10, 3], other = [20.0, -10, 3]
+        let design = topology(vertices: [vertex(0, corner), vertex(1, other), vertex(2, corner)],
+                              edges: [line(0, from: corner, to: other), line(1, from: other, to: corner)])
+        let printing = topology(vertices: [vertex(0, other), vertex(1, corner), vertex(2, corner)],
+                                edges: [circle(0, z: 0, radius: 3), line(1, from: corner, to: other), line(2, from: corner, to: other)])
+        func map(_ features: [CADFeatureID]) -> [CADFeatureID] { CADFeatureCorrespondence.features(features, from: design, to: printing) }
+        XCTAssertEqual(map([id(.vertex, 0)]), [id(.vertex, 1)])
+        XCTAssertEqual(map([id(.vertex, 2)]), [id(.vertex, 2)])
+        XCTAssertEqual(map([id(.vertex, 2), id(.vertex, 0), id(.edge, 0), id(.edge, 1)]),
+                       [id(.vertex, 2), id(.vertex, 1), id(.edge, 1), id(.edge, 2)])
+        // A spline as long as its ends are apart is straight.
+        var spline = line(0, from: corner, to: other)
+        spline.type = "BSPLINE"; spline.direction = nil; spline.middle = [0, -10, 3]
+        var twin = spline
+        twin.id = id(.edge, 1)
+        let splines = topology(edges: [spline, twin])
+        XCTAssertEqual(CADFeatureCorrespondence.features([id(.edge, 1)], from: splines, to: splines), [id(.edge, 1)])
+        let single = topology(vertices: [vertex(0, corner)])
+        XCTAssertEqual(CADFeatureCorrespondence.features([id(.vertex, 2)], from: design, to: single), [id(.vertex, 0)])
+    }
+
+    private func topology(vertices: [CADVertex] = [], edges: [CADEdge] = [], faces: [CADFace] = []) -> CADTopology {
+        CADTopology(vertices: vertices, edges: edges, faces: faces, parts: [plate])
+    }
+
+    /// One of two curves from (-4, 0, 0) to (4, 0, 0), above or below them.
+    private func half(_ index: Int, _ type: String, side: Double, reversed: Bool = false) -> CADEdge {
+        let ends = [[-4.0, 0, 0], [4.0, 0, 0]]
+        var edge = CADEdge(id: id(.edge, index), type: type, length: 4 * .pi, polyline: [],
+                           startPoint: ends[reversed ? 1 : 0], endPoint: ends[reversed ? 0 : 1], middle: [0, 4 * side, 0], closed: false)
+        if type != "BSPLINE" { edge.center = [0, 0, 0]; edge.axis = [0, 0, reversed ? -1 : 1] }
+        if type == "CIRCLE" { edge.radius = 4; edge.sweepDegrees = 180 }
+        if type == "ELLIPSE" { edge.majorRadius = 4; edge.minorRadius = 4 }
+        return edge
+    }
+
     private func id(_ kind: CADFeatureKind, _ index: Int) -> CADFeatureID {
         CADFeatureID(kind: kind, solidIndex: 0, localIndex: index)
     }

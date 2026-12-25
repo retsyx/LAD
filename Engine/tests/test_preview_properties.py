@@ -104,6 +104,28 @@ class PreviewPropertyTests(unittest.TestCase):
                     self.assertEqual(metadata["closed"], candidate.IsClosed())
         self.assertTrue({"LINE", "CIRCLE", "ELLIPSE", "BSPLINE"} <= types)
 
+    def test_a_point_inside_a_curve_tells_its_two_sides_apart(self):
+        # Both halves of a circle and of an ellipse, and a parabola and its
+        # mirror image, share their ends; straight edges are their ends.
+        def parabola(height):
+            return cq.Edge.makeBezier([cq.Vector(-4, 0), cq.Vector(0, 2 * height), cq.Vector(4, 0)])
+        cases = [(cq.Edge.makeCircle(4, angle1=0, angle2=180), (0, 4, 0)), (cq.Edge.makeCircle(4, angle1=180, angle2=360), (0, -4, 0)),
+                 (cq.Edge.makeCircle(4), (-4, 0, 0)),
+                 (cq.Edge.makeEllipse(4, 2, angle1=0, angle2=180), (0, 2, 0)), (cq.Edge.makeEllipse(4, 2, angle1=180, angle2=360), (0, -2, 0)),
+                 (parabola(3), (0, 3, 0)), (parabola(-3), (0, -3, 0)), (cq.Edge.makeLine(cq.Vector(-4, 0), cq.Vector(4, 0)), None)]
+        # A quarter turn about z and an offset: (x, y, z) becomes (10 - y, 20 + x, 30 + z).
+        placement = cq.Location((10, 20, 30), (0, 0, 1), 90)
+        for index, (edge, point) in enumerate(cases):
+            for candidate in (edge, cq.Edge(edge.wrapped.Reversed())):
+                with self.subTest(case=index):
+                    here, there = (edge_metadata(item.wrapped, 0, 0, []).get("middle") for item in (candidate, candidate.moved(placement)))
+                    if point is None:
+                        self.assertEqual((here, there), (None, None))
+                        continue
+                    x, y, z = point
+                    self.assertLess(math.dist(here, point), 1e-12)
+                    self.assertLess(math.dist(there, (10 - y, 20 + x, 30 + z)), 1e-12)
+
     def test_part_volume_and_centroid_match_cadquery_with_cavities_and_located_solids(self):
         for index, solid in enumerate(self.solids()):
             with self.subTest(part=index):

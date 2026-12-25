@@ -168,6 +168,74 @@ final class AppStatePrintViewTests: XCTestCase {
         XCTAssertEqual(try area(state, floor), .pi * (9 - 1.6 * 1.6), accuracy: 1e-6)
     }
 
+    /// Both halves of a split rim, the arcs of an elliptical one and the sides
+    /// of a lens between two splines share every fact but their way around.
+    @MainActor
+    func testEachSideOfASplitRimStaysSelectedInThePrintingVersion() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the 3D printing selection test.")
+        }
+        // The printing version's slot renumbers every rim below it.
+        let program = """
+        V = cq.Vector
+        def prism(edges): return cq.Solid.extrudeLinear(cq.Face.makeFromWires(cq.Wire.assembleEdges(edges)), V(0, 0, 10))
+        plate = cq.Solid.makeBox(80, 20, 6)
+        if lad.print:
+            plate = plate.cut(cq.Solid.makeBox(4, 4, 10).translate(V(2, 0, 0)))
+        plate = plate.cut(prism([cq.Edge.makeThreePointArc(V(16, 10, 0), V(20, 14, 0), V(24, 10, 0)),
+                                 cq.Edge.makeThreePointArc(V(24, 10, 0), V(20, 6, 0), V(16, 10, 0))]))
+        plate = plate.cut(prism([cq.Edge.makeEllipse(4, 2, V(40, 10, 0), angle1=0, angle2=180),
+                                 cq.Edge.makeEllipse(4, 2, V(40, 10, 0), angle1=180, angle2=360)]))
+        plate = plate.cut(prism([cq.Edge.makeSpline([V(56, 10, 0), V(59, 13, 0), V(64, 10, 0)]),
+                                 cq.Edge.makeSpline([V(64, 10, 0), V(59, 7, 0), V(56, 10, 0)])]))
+        result = plate
+        """
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-print-halves-\(UUID().uuidString)")
+        let model = ModelSpec(title: "Split rims", summary: "Printing version fixture.", units: "mm", script: program)
+        let preview = try await EngineService().buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")),
+                             geometryCache: nil, defaults: TestPreferences().defaults)
+        defer { state.cancel() }
+        let revision = ProjectRevision(model: model, preview: preview, partLayout: PartLayout(nodes: preview.parts ?? []), parts: preview.parts)
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let design = try XCTUnwrap(preview.topology)
+        state.printVersionView = true
+        try await waitForPrintView(state)
+        let printing = try XCTUnwrap(state.displayedMesh?.topology)
+
+        /// Where a rim runs, from the points it is drawn through.
+        func place(_ edge: CADEdge) -> (hole: Double, name: String) {
+            let points = edge.polyline
+            func mean(_ axis: Int) -> Double { points.map { $0[axis] }.reduce(0, +) / Double(points.count) }
+            return ((mean(0) / 20).rounded() * 20, "\(edge.type) at \(mean(2)), \(mean(1) > 10 ? "above" : "below")")
+        }
+        func side(_ feature: CADFeatureID, _ topology: CADTopology) throws -> String {
+            let place = place(try XCTUnwrap(topology.edge(for: feature)))
+            return "\(place.hole) \(place.name)"
+        }
+        XCTAssertEqual(Set(design.edges.map(\.type)), ["LINE", "CIRCLE", "ELLIPSE", "BSPLINE"])
+        for hole in [20.0, 40, 60] {
+            let rims = design.edges.filter { $0.type != "LINE" && place($0).hole == hole }.map(\.id)
+            XCTAssertEqual(rims.count, 4)
+            XCTAssertEqual(try Set(rims.map { try side($0, design) }).count, 4)
+            state.printVersionView = false
+            // Each alone, then all together.
+            for selection in rims.map({ [$0] }) + [rims, rims.reversed()] {
+                state.selectFeatures(selection)
+                state.printVersionView = true
+                XCTAssertEqual(try state.selectedFeatures.map { try side($0, printing) }, try selection.map { try side($0, design) })
+                XCTAssertNotEqual(state.selectedFeatures, selection, "The printing version must number them differently")
+                // And from there to the design.
+                state.selectFeatures(state.selectedFeatures)
+                state.printVersionView = false
+                XCTAssertEqual(state.selectedFeatures, selection)
+            }
+        }
+    }
+
     /// The 3D printing version is built for the shown design alone, so an
     /// export can lose it to another version that shows.
     @MainActor

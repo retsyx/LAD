@@ -7,13 +7,15 @@ import simd
 /// geometry there. A changed feature, such as a counterbore floor that a
 /// sacrificial bridge closes, corresponds to the nearby changed feature of the
 /// same kind, type and direction on its part when each is the other's unique
-/// nearest. Other features have no counterpart; native indices are never
-/// carried from one build to another.
+/// nearest. Other features have no counterpart, nor has one of several that
+/// the exact facts cannot tell apart, such as a side of a prism twisted by a
+/// whole turn; native indices are never carried from one build to another.
 enum CADFeatureCorrespondence {
     /// Counterparts of `features` of `source` in `target`, in selection order.
     static func features(_ features: [CADFeatureID], from source: CADTopology, to target: CADTopology) -> [CADFeatureID] {
         var groups: [GroupKey: (source: Group, target: Group)] = [:]
         var found = Set<CADFeatureID>()
+        let selected = Set(features)
         return features.compactMap { feature in
             let key = GroupKey(solid: feature.solidIndex, kind: feature.kind)
             if groups[key] == nil {
@@ -23,14 +25,23 @@ enum CADFeatureCorrespondence {
                 groups[key] = (Group(source, key: key, scale: scale), Group(target, key: key, scale: scale))
             }
             guard let pair = groups[key], let facts = pair.source.facts(for: feature),
-                  let match = counterpart(of: facts, from: pair.source, to: pair.target),
+                  let match = counterpart(of: facts, from: pair.source, to: pair.target, selected: selected),
                   found.insert(match).inserted else { return nil }
             return match
         }
     }
 
-    private static func counterpart(of feature: Facts, from source: Group, to target: Group) -> CADFeatureID? {
-        if let same = target.unchanged(feature) { return same.id }
+    private static func counterpart(of feature: Facts, from source: Group, to target: Group,
+                                    selected: Set<CADFeatureID>) -> CADFeatureID? {
+        let same = target.unchanged(feature)
+        if !same.isEmpty {
+            // Features in the same place, and all of several alike, follow in
+            // order. One of several in unknown places is not guessed.
+            let alike = source.unchanged(feature)
+            guard let rank = alike.firstIndex(where: { $0.id == feature.id }),
+                  feature.isPlaced || (alike.count == same.count && alike.allSatisfy({ selected.contains($0.id) })) else { return nil }
+            return same[min(rank, same.count - 1)].id
+        }
         guard let location = feature.location else { return nil }
         var nearest: (facts: Facts, distance: Double)?
         var ambiguous = false
@@ -39,7 +50,7 @@ enum CADFeatureCorrespondence {
             let distance = simd_distance(location, other)
             guard distance <= source.reach(feature, candidate) else { continue }
             if let best = nearest, distance > best.distance + source.tolerance { continue }
-            guard source.unchanged(candidate) == nil else { continue }
+            guard source.unchanged(candidate).isEmpty else { continue }
             if let best = nearest, distance >= best.distance - source.tolerance {
                 ambiguous = true
             } else {
@@ -52,7 +63,7 @@ enum CADFeatureCorrespondence {
         let rival = source.items.contains { other in
             guard other.id != feature.id, source.compatible(other, nearest.facts), let position = other.location,
                   simd_distance(position, destination) <= nearest.distance + source.tolerance else { return false }
-            return target.unchanged(other) == nil
+            return target.unchanged(other).isEmpty
         }
         return rival ? nil : nearest.facts.id
     }
@@ -71,6 +82,8 @@ enum CADFeatureCorrespondence {
         /// An edge's endpoints, in either order.
         var start: SIMD3<Double>?
         var end: SIMD3<Double>?
+        /// A point inside a curved edge.
+        var middle: SIMD3<Double>?
         var measures: [Double?]
         /// A plane's oriented normal.
         var normal: SIMD3<Double>?
@@ -80,18 +93,25 @@ enum CADFeatureCorrespondence {
         var location: SIMD3<Double>?
         /// Edge length or square root of face area; zero for a vertex.
         var size: Double
+        /// Whether only features in the same place share these facts. Distinct
+        /// bent splines can have the same ends, middle and length, and distinct
+        /// faces the same area and centroid.
+        var isPlaced: Bool
 
         init(_ vertex: CADVertex) {
             id = vertex.id; type = "vertex"; point = vector(vertex.position); measures = []
-            location = point; size = 0
+            location = point; size = 0; isPlaced = true
         }
 
         init(_ edge: CADEdge) {
             id = edge.id; type = edge.type; point = vector(edge.center)
-            start = vector(edge.startPoint); end = vector(edge.endPoint)
+            start = vector(edge.startPoint); end = vector(edge.endPoint); middle = vector(edge.middle)
             measures = [edge.length, edge.radius, edge.majorRadius, edge.minorRadius, edge.sweepDegrees]
             axis = vector(edge.axis ?? edge.direction); size = edge.length
-            if let start, let end, edge.closed != true, simd_distance(start, end) > 0 { location = (start + end) / 2 }
+            isPlaced = ["LINE", "CIRCLE", "ELLIPSE"].contains(type)
+            // A spline as long as its ends are apart is straight.
+            if let start, let end, edge.length - simd_distance(start, end) <= 1e-9 * max(1, edge.length) { isPlaced = true }
+            if let start, let end, edge.closed != true, simd_distance(start, end) > 0 { location = middle ?? (start + end) / 2 }
             else if let point { location = point }
             else if !edge.polyline.isEmpty {
                 let points = edge.polyline.compactMap(vector)
@@ -103,6 +123,7 @@ enum CADFeatureCorrespondence {
             id = face.id; type = face.type; point = vector(face.center)
             measures = [face.area, face.perimeter, face.radius, face.majorRadius, face.minorRadius, face.semiAngleDegrees]
             normal = vector(face.normal); axis = vector(face.axis); location = point; size = face.area.squareRoot()
+            isPlaced = false
         }
 
         /// The positions that find an identical feature.
@@ -136,17 +157,18 @@ enum CADFeatureCorrespondence {
 
         func facts(for id: CADFeatureID) -> Facts? { byLocalIndex[id.localIndex].map { items[$0] } }
 
-        /// This build's feature with exactly the geometry of `feature`.
-        func unchanged(_ feature: Facts) -> Facts? {
-            guard let key = feature.keys.first else { return nil }
+        /// This build's features with exactly the facts of `feature`, in native order.
+        func unchanged(_ feature: Facts) -> [Facts] {
+            guard let key = feature.keys.first else { return [] }
             let center = cellKey(key)
-            var matches: [Facts] = []
+            var matches: [Int] = []
             for x in -1...1 { for y in -1...1 { for z in -1...1 {
                 for index in cells[center &+ SIMD3(Int64(x), Int64(y), Int64(z))] ?? [] where same(items[index], feature) {
-                    matches.append(items[index])
+                    matches.append(index)
                 }
             } } }
-            return matches.first { $0.id.localIndex == feature.id.localIndex } ?? matches.min { $0.id.localIndex < $1.id.localIndex }
+            // A closed edge's center and end can lie in different cells.
+            return Set(matches).sorted().map { items[$0] }
         }
 
         func compatible(_ a: Facts, _ b: Facts) -> Bool {
@@ -170,7 +192,7 @@ enum CADFeatureCorrespondence {
                 default: return false
                 }
             }
-            return compatible(a, b) && a.measures.count == b.measures.count && near(a.point, b.point) &&
+            return compatible(a, b) && a.measures.count == b.measures.count && near(a.point, b.point) && near(a.middle, b.middle) &&
                 ((near(a.start, b.start) && near(a.end, b.end)) || (near(a.start, b.end) && near(a.end, b.start))) &&
                 zip(a.measures, b.measures).allSatisfy { equal($0.0, $0.1) }
         }

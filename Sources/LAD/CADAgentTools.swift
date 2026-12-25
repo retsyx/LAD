@@ -766,7 +766,9 @@ final class CADAgentTools {
                 }
             case "vertices": items = try pageTopology.vertices.map { try json($0).merging(distance($0.id.id)) { $1 } }
             case "edges": items = try pageTopology.edges.map {
-                var item = try json($0); item.removeValue(forKey: "polyline"); return item.merging(distance($0.id.id)) { $1 }
+                var item = try json($0)
+                for key in ["polyline", "middle"] { item.removeValue(forKey: key) }
+                return item.merging(distance($0.id.id)) { $1 }
             }
             default: items = try pageTopology.faces.map { try json($0).merging(distance($0.id.id)) { $1 } }
             }

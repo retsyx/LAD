@@ -37,6 +37,9 @@ struct CADEdge: Codable, Sendable {
     var minorRadius: Double? = nil
     var startPoint: [Double]? = nil
     var endPoint: [Double]? = nil
+    /// A point inside a curve, which tells the two halves of a split circle
+    /// apart. Straight edges have none.
+    var middle: [Double]? = nil
     var sweepDegrees: Double? = nil
     var closed: Bool? = nil
     /// Joins the parametric sides of one smooth periodic or closed face. A
@@ -158,6 +161,7 @@ enum CADMeasurements {
                 size(edge.length) && edge.polyline.allSatisfy(point) && optionalPositive(edge.radius) && optionalPositive(edge.diameter) &&
                 optionalPositive(edge.majorRadius) && optionalPositive(edge.minorRadius) && optionalPoint(edge.center) && optionalPoint(edge.axis) &&
                 optionalPoint(edge.direction) && optionalPoint(edge.startPoint) && optionalPoint(edge.endPoint) &&
+                optionalPoint(edge.middle) &&
                 (edge.sweepDegrees.map { $0 >= 0 && $0 <= 360.0001 } ?? true)
             }) &&
             topology.faces.allSatisfy({ face in

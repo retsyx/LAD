@@ -2084,6 +2084,12 @@ def _topology_describers():
         """
         return GCPnts_AbscissaPoint.Length_s(curve, LENGTH_TOLERANCE_MM)
 
+    def middle(curve):
+        """A point inside an adapted curve, in either direction the same. It
+        tells the two halves of a split circle apart, which share every
+        other value."""
+        return list(curve.Value((curve.FirstParameter() + curve.LastParameter()) / 2).Coord())
+
     def describe_edge(edge, solid_index, local_index, polyline, closed=None, vertices=None, measured=None):
         """Describe a native edge with the values of CadQuery's Edge methods,
         but its `curve_length`.
@@ -2113,6 +2119,8 @@ def _topology_describers():
             ellipse = curve.Ellipse()
             item.update(majorRadius=ellipse.MajorRadius(), minorRadius=ellipse.MinorRadius(),
                         center=list(ellipse.Location().Coord()), axis=list(ellipse.Axis().Direction().Coord()))
+        if kind != "LINE":
+            item["middle"] = middle(curve)
         return item
 
     def describe_instance_edge(described, edge, solid_index, local_index, polyline, vertices=None, measured=None):
@@ -2130,14 +2138,17 @@ def _topology_describers():
         item.update(id={"kind": "edge", "solidIndex": solid_index, "localIndex": local_index}, polyline=polyline,
                     startPoint=endpoint(start, vertices), endPoint=endpoint(end, vertices))
         kind = item["type"]
-        if kind in placed_lengths:
-            item["length"] = curve_length(BRepAdaptor_Curve(edge)) if measured is None else measured[0]
-        elif kind == "LINE":
+        if kind == "LINE":
             item["direction"] = list(item["direction"])
+            return item
+        curve = BRepAdaptor_Curve(edge)
+        item["middle"] = middle(curve)
+        if kind in placed_lengths:
+            item["length"] = curve_length(curve) if measured is None else measured[0]
         elif kind == "CIRCLE":
-            item.update(center=list(BRepAdaptor_Curve(edge).Circle().Location().Coord()), axis=list(item["axis"]))
+            item.update(center=list(curve.Circle().Location().Coord()), axis=list(item["axis"]))
         elif kind == "ELLIPSE":
-            item.update(center=list(BRepAdaptor_Curve(edge).Ellipse().Location().Coord()), axis=list(item["axis"]))
+            item.update(center=list(curve.Ellipse().Location().Coord()), axis=list(item["axis"]))
         return item
 
     def face_edges(face, kind, edges=None):
