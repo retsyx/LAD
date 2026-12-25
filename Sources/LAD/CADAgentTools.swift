@@ -1696,6 +1696,7 @@ final class CADAgentTools {
         var highlight: CADAgentHighlight
         var ghosted: Set<Int>
         var fitsVisibleParts: Bool
+        var pixelsPerPoint: Double
         var artifact: Artifact
         /// Reported over the renderer's own capture facts.
         var metadata: [String: Any]
@@ -1711,7 +1712,7 @@ final class CADAgentTools {
             projection: setup.projection, display: setup.display, hiddenSolids: setup.hidden, solidColors: setup.colors,
             width: setup.width, height: setup.height, camera: setup.camera, sectionPlane: setup.sectionPlane, grid: setup.grid,
             selectedSolids: setup.selectedSolids, selectedFeatures: setup.selectedFeatures, agentHighlight: setup.highlight,
-            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts)
+            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts, pixelsPerPoint: setup.pixelsPerPoint)
         try checkCancellation()
         let url = try workspace.write(captured.png, path: "renders/\(UUID().uuidString).png")
         return try imageResult(url, metadata: captured.metadata.merging(setup.metadata) { _, supplied in supplied })
@@ -1729,7 +1730,7 @@ final class CADAgentTools {
             projection: setup.projection, display: setup.display, hiddenSolids: setup.hidden, solidColors: setup.colors,
             width: setup.width, height: setup.height, camera: setup.camera, sectionPlane: setup.sectionPlane, grid: setup.grid,
             selectedSolids: setup.selectedSolids, selectedFeatures: setup.selectedFeatures, agentHighlight: setup.highlight,
-            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts)
+            ghostedSolids: setup.ghosted, fitsVisibleParts: setup.fitsVisibleParts, pixelsPerPoint: setup.pixelsPerPoint)
         try checkCancellation()
         let preview = setup.preview, nodes = setup.artifact.parts
         let items = try zip(points, picked.picks).map { point, hit -> [String: Any] in
@@ -1789,6 +1790,10 @@ final class CADAgentTools {
         let recordedSize = recorded?.renderSize
         let width = try integer("width", arguments, fallback: recordedSize?.width ?? 1024, range: CADAgentRenderer.renderDimensions)
         let height = try integer("height", arguments, fallback: recordedSize?.height ?? 768, range: CADAgentRenderer.renderDimensions)
+        // Lines and text as large, beside the design, as the user saw them. In
+        // an image of another size they are never smaller than in one without a view.
+        var pixelsPerPoint = recorded.map { Double(height) / $0.height } ?? 1
+        if arguments["width"] != nil || arguments["height"] != nil { pixelsPerPoint = max(1, pixelsPerPoint) }
         var camera = try renderCamera(arguments)
         if let recordedCamera {
             var reproduced = CADAgentCamera.reproducing(recordedCamera.rig)
@@ -2058,7 +2063,8 @@ final class CADAgentTools {
         return RenderSetup(preview: preview, preset: preset, projection: projection, display: display, hidden: hidden,
             colors: colors, width: width, height: height, camera: camera, sectionPlane: sectionPlane, grid: grid,
             selectedSolids: selectedSolids, selectedFeatures: selectedFeatures, highlight: highlight, ghosted: ghosted,
-            fitsVisibleParts: recordedCamera == nil && !demonstrated.contains("camera"), artifact: artifact, metadata: metadata)
+            fitsVisibleParts: recordedCamera == nil && !demonstrated.contains("camera"), pixelsPerPoint: pixelsPerPoint,
+            artifact: artifact, metadata: metadata)
     }
 
     // MARK: Demonstrations

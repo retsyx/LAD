@@ -47,6 +47,7 @@ enum CADAgentRenderer {
 
     /// Render the detached camera and optional section with their effective
     /// parameters. The agent highlight and ghosted parts draw as in the viewport.
+    /// Lines and text are as large as in a viewport with `pixelsPerPoint`.
     static func renderWithMetadata(preview: PreviewMesh, view: String = "isometric",
                                    projection: ViewportProjectionMode = .isometric,
                                    display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
@@ -54,13 +55,15 @@ enum CADAgentRenderer {
                                    camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil,
                                    grid: Bool = false, selectedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                                    agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
-                                   fitsVisibleParts: Bool = true) async throws
+                                   fitsVisibleParts: Bool = true, pixelsPerPoint: Double = 1) async throws
         -> (png: Data, metadata: [String: Any]) {
         let surface = try await preparedSurface(preview: preview, view: view, projection: projection, display: display,
             hiddenSolids: hiddenSolids, solidColors: solidColors, width: width, height: height, camera: camera,
             sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids, selectedFeatures: selectedFeatures,
-            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts)
-        return try await snapshotWithMetadata(of: surface, width: width, height: height)
+            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts, pixelsPerPoint: pixelsPerPoint)
+        var captured = try await snapshotWithMetadata(of: surface, width: width, height: height)
+        captured.metadata["backingScaleFactor"] = pixelsPerPoint
+        return captured
     }
 
     /// What a click on the image would pick.
@@ -85,19 +88,21 @@ enum CADAgentRenderer {
                                  camera: CADAgentCamera = .init(), sectionPlane: CADSectionPlane? = nil,
                                  grid: Bool = false, selectedSolids: Set<Int> = [], selectedFeatures: [CADFeatureID] = [],
                                  agentHighlight: CADAgentHighlight = .init(), ghostedSolids: Set<Int> = [],
-                                 fitsVisibleParts: Bool = true) async throws -> (picks: [Pick], metadata: [String: Any]) {
+                                 fitsVisibleParts: Bool = true,
+                                 pixelsPerPoint: Double = 1) async throws -> (picks: [Pick], metadata: [String: Any]) {
         let surface = try await preparedSurface(preview: preview, view: view, projection: projection, display: display,
             hiddenSolids: hiddenSolids, solidColors: solidColors, width: width, height: height, camera: camera,
             sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids, selectedFeatures: selectedFeatures,
-            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts)
+            agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts, pixelsPerPoint: pixelsPerPoint)
         try Task.checkCancellation()
         // The image's outline belongs to its outermost pixels, but no longer to the view.
         func within(_ value: CGFloat, _ side: Int) -> CGFloat { min(max(value, 0.5), CGFloat(side) - 0.5) }
         let picks = points.map { point in
-            let picked = surface.agentPick(at: NSPoint(x: within(point.x, width), y: CGFloat(height) - within(point.y, height)))
+            let picked = surface.agentPick(at: NSPoint(x: within(point.x, width) / pixelsPerPoint,
+                                                       y: (CGFloat(height) - within(point.y, height)) / pixelsPerPoint))
             return Pick(solid: picked.solid, feature: picked.feature, surfacePoint: picked.surfacePoint)
         }
-        return (picks, surface.agentCaptureMetadata)
+        return (picks, surface.agentCaptureMetadata.merging(["backingScaleFactor": pixelsPerPoint]) { $1 })
     }
 
     /// The offscreen view an agent image draws, prepared with its camera and section.
@@ -106,7 +111,7 @@ enum CADAgentRenderer {
                                         width: Int, height: Int, camera: CADAgentCamera, sectionPlane: CADSectionPlane?,
                                         grid: Bool, selectedSolids: Set<Int>, selectedFeatures: [CADFeatureID],
                                         agentHighlight: CADAgentHighlight, ghostedSolids: Set<Int>,
-                                        fitsVisibleParts: Bool) async throws -> CADSceneView {
+                                        fitsVisibleParts: Bool, pixelsPerPoint: Double) async throws -> CADSceneView {
         try validateDimensions(width: width, height: height)
         try camera.validate()
         guard ["isometric", "front", "back", "left", "right", "top", "bottom"].contains(view) else {
@@ -115,7 +120,7 @@ enum CADAgentRenderer {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw LADError.message("Metal is unavailable, so LAD cannot render a design image.")
         }
-        let surface = CADSceneView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let surface = CADSceneView(frame: NSRect(x: 0, y: 0, width: Double(width) / pixelsPerPoint, height: Double(height) / pixelsPerPoint))
         surface.preparesRendererResources = false
         var fittingPreview = preview
         // An isolated component should fill its image rather than remaining
