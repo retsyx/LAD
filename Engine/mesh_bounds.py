@@ -13,7 +13,9 @@ Source triangles are laid on the faces' parameters (mesh_charts). A triangle
 proven to lie within a face's outline is within its corners' distance, plus the
 surface's curvature over it, of the result; others are split, down to pieces
 bounded by one point of the result. A face surrounded by the triangles laid on
-it is covered by them all at once. Elsewhere it is cut into UV rectangles, each
+it is covered by them all at once. If they reach the trims only nearly, further
+UV triangles join them to a path around the trims; and a face that this does not
+surround is cut into UV rectangles. Each of these, cut as often as it takes, is
 either proved outside the trim or bounded against single source triangles. A
 winding computation is used only outside conservative enclosures of all trim
 segments, so boundaries are covered even when their membership is numerically
@@ -527,6 +529,7 @@ _UNFINISHED = (
 # looks at the clock.
 _BATCH = 4096
 _SIDES = np.array(((0, 1), (1, 2), (2, 0)))
+_DEPTH = 60
 # Both diagonals of a rectangle with corners 0-3 cover all of it. Trying both
 # avoids splitting a flat face only because the source took the other one.
 _HALVES = np.array(((0, 1, 2), (0, 2, 3), (0, 1, 3), (1, 2, 3)))
@@ -833,60 +836,73 @@ class _Comparison:
     def bound_result(self):
         """Bound the distance from every point of the result's faces to the source."""
         start = self.budget.used
-        accepted, roots, numbers = 0.0, [], []
-        self.around = []
+        accepted, strips, roots = 0.0, [], []
+        self.around, self.slip = [], np.zeros((len(self.charts), 2))
         for number, chart in enumerate(self.charts):
             self.budget.spend(1)
             self.result_cells = self.budget.used - start
-            covered, bound, around = self._cover(number, chart)
+            covered, bound, around, rest = self._cover(number, chart)
             self.around.append((around, bound))
             if covered:
                 accepted = max(accepted, bound)
+                strips.append((number, rest))
+                if len(rest):
+                    self.slip[number] = chart.slip(rest, _DEPTH)
                 continue
             face = chart.face
-            own = face.spline.rectangles(face.bounds) if face.spline is not None else [face.bounds]
-            self.budget.spend(len(own) - 1)
-            roots.extend(own)
-            numbers.extend([number] * len(own))
+            own = np.reshape(face.spline.rectangles(face.bounds) if face.spline is not None else face.bounds, (-1, 4))
+            roots.append((number, own[:, ((0, 2), (1, 2), (1, 3), (0, 3))]))
         self.over = None
-        cells = _Cells(rectangle=np.asarray(roots, dtype=np.float64).reshape(-1, 4), face=np.asarray(numbers, dtype=np.int64))
-        outside = self._bound_rectangles(cells)
-        done = cells.upper <= self.working
-        accepted = max(accepted, float(cells.upper[done & ~outside].max(initial=0.0)))
-        cells = cells.select(~done & ~outside)
+        # Triangles beside the rims of the covered parts, and rectangles over
+        # the faces that the source does not surround.
+        groups = []
+        for found, corners in ((strips, 3), (roots, 4)):
+            cells = _Cells(corners=np.concatenate([np.empty((0, corners, 2)), *(part for _, part in found)]),
+                           face=np.repeat(np.array([number for number, _ in found], dtype=np.int64), [len(part) for _, part in found]))
+            self.budget.spend(max(0, len(cells) - len(found)))
+            outside = self._bound_parameters(cells)
+            done = cells.upper <= self.working
+            accepted = max(accepted, float(cells.upper[done & ~outside].max(initial=0.0)))
+            groups.append(cells.select(~done & ~outside))
         rounds = 0
         while True:
             self.result_cells = self.budget.used - start
-            self.result_upper = max(accepted, cells.worst())
-            if not len(cells):
+            self.result_upper = max(accepted, *(cells.worst() for cells in groups))
+            if not any(map(len, groups)):
                 return
-            if rounds % 8 == 1:
-                self._reject_result(cells)
+            for index, cells in enumerate(groups):
+                if not len(cells):
+                    continue
+                if rounds % 8 == 1:
+                    self._reject_result(cells)
+                if cells.depth.max() >= _DEPTH:
+                    raise _Unresolved("Result parameter subdivision reached its precision limit")
+                parents = cells.take(self.budget)
+                children = self._halve_parameters(cells, parents)
+                outside = self._bound_parameters(children)
+                done = children.upper <= self.working
+                accepted = max(accepted, float(children.upper[done & ~outside].max(initial=0.0)))
+                groups[index] = cells.replace(parents, children, ~done & ~outside)
             rounds += 1
-            if cells.depth.max() >= 60:
-                raise _Unresolved("Result parameter subdivision reached its precision limit")
-            parents = cells.take(self.budget)
-            children = self._halve_rectangles(cells, parents)
-            outside = self._bound_rectangles(children)
-            done = children.upper <= self.working
-            accepted = max(accepted, float(children.upper[done & ~outside].max(initial=0.0)))
-            cells = cells.replace(parents, children, ~done & ~outside)
 
     def _cover(self, number, chart):
-        """Cover a face with the source triangles along it, without cells.
+        """Cover a face with the source triangles along it: whether they do, the
+        bound of those within the allowance, their outline unless they do so
+        alone, and the triangles of parameters that remain to be bounded then.
 
         The triangles serving this face best are tried alone, then all that lie
         along it. Corners on their joint boundary move out beyond the trims.
         """
         points, placed, selected = self.over[number]
         self.over[number] = None
-        partial = (None, _INF)
+        partial, none = (None, _INF), np.empty((0, 3, 2))
         if not len(selected):
-            return False, _INF, None
+            return False, _INF, None, none
         still = chart.distances(points, placed, np.arange(len(placed.corners)), placed.uv)
         facing = chart.facing(points, placed)
-        served = self.root_face[selected][placed.owner] == number
-        for eligible in (served, np.ones(len(served), dtype=bool)):
+        serving = self.root_face[selected][placed.owner]
+        everything = np.ones(len(serving), dtype=bool)
+        for eligible in (serving == number, everything):
             usable = eligible & facing & (still <= self.working)
             if not usable.any():
                 continue
@@ -908,78 +924,132 @@ class _Comparison:
                 whole = walks if (kept == usable).all() else outline_of(placed.corners[kept])
                 bound = float(bounds[kept].max())
                 if chart.covers(whole, uv):
-                    return True, bound, None
+                    return True, bound, None, none
                 if whole and (partial[0] is None or whole is walks and fraction <= .25):
                     partial = Outline([uv[walk] for walk in whole]), bound
-        return False, partial[1], partial[0]
+        # A triangle that no face serves yet would leave a hole.
+        for eligible in ((serving == number) | (serving < 0), everything):
+            rest = self._strip(chart, placed, eligible & facing, still)
+            if rest is not None:
+                usable = eligible & facing & (still <= self.working)
+                walks = outline_of(placed.corners[usable])
+                return True, float(still[usable].max(initial=0.0)), Outline([placed.uv[walk] for walk in walks]) if walks else None, rest
+        return False, partial[1], partial[0], none
 
-    @staticmethod
-    def _halve_rectangles(cells, parents):
-        """Cut parameter rectangles across their longer physical extent."""
-        rectangle = cells.rectangle[parents]
-        middle = rectangle[:, (0, 2)] * 0.5 + rectangle[:, (1, 3)] * 0.5
-        axis = np.where(cells.across[parents], 0, 1)
+    def _strip(self, chart, placed, chosen, still):
+        """What the chosen source triangles leave of a face, as triangles of parameters.
+
+        Where a face reaches past the source, or the source past the face, no
+        one place serves a corner of the source both beyond the trims and
+        within the allowance. So the corners stay where they are, and further
+        triangles join each side of their boundary to a path around the trims.
+        Together they surround the face as the source triangles alone would
+        (Chart.covers), so every point of it lies in one of them: in a source
+        triangle within the allowance, or in a triangle returned here.
+        """
+        walks = outline_of(placed.corners[chosen])
+        # Rectangles follow a spline's knots. Its enclosures are wide, or
+        # infinite, over triangles that lie across them.
+        if not walks or chart.spline is not None:
+            return None
+        rim, local = np.unique(np.concatenate([walk[:-1] for walk in walks]), return_inverse=True)
+        ends = np.cumsum([len(walk) - 1 for walk in walks])
+        following = np.arange(1, len(local) + 1)
+        following[ends - 1] = ends - [len(walk) - 1 for walk in walks]
+        own = placed.uv[rim]
+        beyond, paths = chart.around(own, local, local[following])
+        if not chart.covers([np.concatenate([*(path[:-1] for path in part), part[0][:1]]) for part in
+                             (paths[end - len(walk) + 1:end] for walk, end in zip(walks, ends))], beyond):
+            return None
+        last = np.array([path[-1] for path in paths])
+        first, one, other = (np.concatenate(part) for part in zip(*((np.full(len(path) - 1, corner), path[:-1], path[1:])
+                                                                    for corner, path in zip(local, paths))))
+        apart = (beyond[one] != beyond[other]).any(axis=1)
+        flaps = (np.stack((own[local], own[local[following]], beyond[last]), axis=1),
+                 np.stack((own[first], beyond[one], beyond[other]), axis=1)[apart])
+        return np.concatenate((placed.uv[placed.corners[chosen & ~(still <= self.working)]], *flaps))
+
+    def _halve_parameters(self, cells, parents):
+        """Cut cells of parameters across their longest physical extent."""
+        corners = cells.corners[parents]
         number = np.arange(len(parents))
-        middle = middle[number, axis]
-        if ((middle <= rectangle[number, 2 * axis]) | (middle >= rectangle[number, 2 * axis + 1])).any():
-            raise _Unresolved("Result parameter subdivision cannot make progress")
-        halves = np.repeat(rectangle, 2, axis=0)
-        halves[2 * number, 2 * axis + 1] = middle
-        halves[2 * number + 1, 2 * axis] = middle
-        return _Cells(rectangle=halves, face=np.repeat(cells.face[parents], 2), depth=np.repeat(cells.depth[parents] + 1, 2))
+        metric = np.array([chart.metric for chart in self.charts])[cells.face[parents]]
+        if corners.shape[1] == 3:
+            sides = (corners[:, _SIDES[:, 0]] - corners[:, _SIDES[:, 1]]) * metric[:, None]
+            ends = _SIDES[np.argmax(np.hypot(sides[..., 0], sides[..., 1]), axis=1)]
+            pairs = ends[:, None], ends[:, ::-1][:, None]
+        else:
+            size = (corners[:, 2] - corners[:, 0]) * metric
+            across = (size[:, 0] >= size[:, 1])[:, None, None]
+            # Corners 0-3 run round the rectangle, 0-1 and 3-2 along the first parameter.
+            low, high = np.array(((0, 1), (3, 2))), np.array(((0, 3), (1, 2)))
+            pairs = np.where(across, low, high), np.where(across, low[:, ::-1], high[:, ::-1])
+        halves = np.repeat(corners, 2, axis=0)
+        for half, moving in enumerate(pairs):
+            for pair in range(moving.shape[1]):
+                kept, replaced = moving[:, pair, 0], moving[:, pair, 1]
+                one, other = corners[number, kept], corners[number, replaced]
+                middle = one * 0.5 + other * 0.5
+                if ((middle == one).all(axis=1) | (middle == other).all(axis=1)).any():
+                    raise _Unresolved("Result parameter subdivision cannot make progress")
+                halves[2 * number + half, replaced] = middle
+        return _Cells(corners=halves, face=np.repeat(cells.face[parents], 2), depth=np.repeat(cells.depth[parents] + 1, 2))
 
-    def _bound_rectangles(self, cells):
+    def _bound_parameters(self, cells):
         """Bound cells of the faces, and mark those proven to lie off their face."""
         best = np.full(len(cells), _INF)
         outside = np.zeros(len(cells), dtype=bool)
-        across = np.zeros(len(cells), dtype=bool)
         for number in np.unique(cells.face).tolist():
             self.budget.clock()
             chart, (around, bound) = self.charts[number], self.around[number]
             index = np.flatnonzero(cells.face == number)
-            r = cells.rectangle[index]
-            across[index] = (r[:, 1] - r[:, 0]) * chart.metric[0] >= (r[:, 3] - r[:, 2]) * chart.metric[1]
-            hulls = r[:, ((0, 2), (1, 2), (1, 3), (0, 3))]
-            clear = ~chart.outline.touches(hulls)
+            hulls = cells.corners[index]
+            aside, moved = self.slip[number]
+            clear = ~chart.outline.touches(hulls, aside)
             clear[clear] = chart.outline.winding(hulls[clear, 0]) == 0
             outside[index[clear]] = True
             index, hulls = index[~clear], hulls[~clear]
-            if around is not None:
+            bound = up(bound + moved)
+            if around is not None and bound <= self.working:
                 covered = ~around.touches(hulls)
                 covered[covered] = around.winding(hulls[covered, 0]) % 2 == 1
                 best[index[covered]] = bound
                 index, hulls = index[~covered], hulls[~covered]
             for first in range(0, len(index), _BATCH):
-                best[index[first:first + _BATCH]] = self._match(chart, hulls[first:first + _BATCH])
-        cells.set(upper=best, across=across)
+                best[index[first:first + _BATCH]] = up(self._match(chart, hulls[first:first + _BATCH]) + moved)
+        cells.set(upper=best)
         return outside
 
     def _match(self, chart, hulls):
-        """Bound rectangles by matching each half to one source triangle.
+        """Bound triangles, or rectangles by their halves, each matched to one source triangle.
 
-        Distance to a triangle is convex, so the corners of the flat half bound
+        Distance to a triangle is convex, so the corners of a flat triangle bound
         all of it, and the surface's curvature bounds the rest.
         """
-        if self.tree is None:
-            self.tree = _SourceTree(self.triangles)
-        count = len(hulls)
-        points = [Intervals(axis.lo.reshape(count, 4), axis.hi.reshape(count, 4)) for axis in chart.evaluate(hulls.reshape(-1, 2))]
+        count, sides = hulls.shape[:2]
+        points = [Intervals(axis.lo.reshape(count, sides), axis.hi.reshape(count, sides)) for axis in chart.evaluate(hulls.reshape(-1, 2))]
         nominal = np.nan_to_num(np.stack([axis.mid() for axis in points], axis=2))
-        halves = nominal[:, _HALVES]
-        near = self.tree.nearest(halves.mean(axis=2).reshape(-1, 3), self.working, self.budget.clock)
-        item = np.repeat(np.arange(4 * count), near.shape[1] * 3)
-        corner = np.tile(np.arange(3), 4 * count * near.shape[1])
+        cuts = _HALVES if sides == 4 else _HALVES[:1]
+        halves = nominal[:, cuts]
+        near = self._source_tree().nearest(halves.mean(axis=2).reshape(-1, 3), self.working, self.budget.clock)
+        item = np.repeat(np.arange(len(cuts) * count), near.shape[1] * 3)
+        corner = np.tile(np.arange(3), len(cuts) * count * near.shape[1])
         distance = triangle_distances(halves.reshape(-1, 3, 3)[item, corner],
                                       self.tree.triangles[np.repeat(near.ravel(), 3)], witnesses=False)
-        choice = np.argmin(distance.reshape(4 * count, -1, 3).max(axis=2), axis=1)
-        chosen = near[np.arange(4 * count), choice].reshape(count, 4)
+        choice = np.argmin(distance.reshape(len(near), -1, 3).max(axis=2), axis=1)
+        chosen = near[np.arange(len(near)), choice].reshape(count, len(cuts))
         bounds = []
-        for half in range(4):
+        for half, cut in enumerate(cuts):
             triangles = self.tree.triangles[chosen[:, half]]
-            corners = [_distance_upper([axis[:, i] for axis in points], triangles) for i in _HALVES[half]]
+            corners = [_distance_upper([axis[:, i] for axis in points], triangles) for i in cut]
             bounds.append(np.maximum(np.maximum(corners[0], corners[1]), corners[2]))
-        flat = np.minimum(np.maximum(bounds[0], bounds[1]), np.maximum(bounds[2], bounds[3]))
+        flat = bounds[0] if sides == 3 else np.minimum(np.maximum(bounds[0], bounds[1]), np.maximum(bounds[2], bounds[3]))
         return upper(up(flat + chart.curvature(hulls.min(axis=1), hulls.max(axis=1))))
+
+    def _source_tree(self):
+        if self.tree is None:
+            self.tree = _SourceTree(self.triangles)
+        return self.tree
 
     # Hopeless cases
 
@@ -1004,8 +1074,7 @@ class _Comparison:
     def _reject_result(self, cells):
         """The same for a point of the result."""
         worst = np.argsort(-cells.upper)[:64]
-        rectangle = cells.rectangle[worst]
-        middle = rectangle[:, (0, 2)] * 0.5 + rectangle[:, (1, 3)] * 0.5
+        middle = cells.corners[worst].mean(axis=1)
         for number in np.unique(cells.face[worst]).tolist():
             chart = self.charts[number]
             uv = middle[cells.face[worst] == number]
@@ -1087,7 +1156,7 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
             "arithmetic_margin": arithmetic_margin,
             "reference": "original supplied triangle surface set",
             "tested_result": "OCCT analytic or positive-weight spline support surfaces restricted by nominal UV trim wires",
-            "coverage": "each source triangle is bounded over one face, or split until it is; a face is covered at once where the source triangles along it surround it, and elsewhere by parameter rectangles matched to single triangles",
+            "coverage": "each source triangle is bounded over one face, or split until it is; a face is covered at once where the source triangles along it surround it, and elsewhere by parameter triangles or rectangles matched to single source triangles",
             "topology_and_material_verified": False,
             "lower_bounds": "zero (no infeasibility claim from upper-bound failure)",
             "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "bezier"],

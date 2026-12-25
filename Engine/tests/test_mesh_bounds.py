@@ -3,6 +3,7 @@
 These fixtures are independently tessellated test references.  A requested
 meshing deflection is never passed to the verifier as a certificate.
 """
+from fractions import Fraction
 from pathlib import Path
 import math
 import sys
@@ -92,6 +93,68 @@ def trimmed_face(surface, wires):
     face = maker.Face()
     BRepLib.BuildCurves3d_s(face)
     return cq.Face(face)
+
+
+def squared_distance(point, triangle):
+    """The squared distance of a point from a triangle: exact for fractions."""
+    def difference(p, q):
+        return [x - y for x, y in zip(p, q)]
+
+    def dot(p, q):
+        return sum(x * y for x, y in zip(p, q))
+    a, b, c = triangle
+    found = []
+    for start, end in ((a, b), (b, c), (c, a)):
+        along, offset = difference(end, start), difference(point, start)
+        t = min(max(dot(offset, along) / dot(along, along), 0), 1)
+        rest = [x - t * y for x, y in zip(offset, along)]
+        found.append(dot(rest, rest))
+    u, v, w = difference(b, a), difference(c, a), difference(point, a)
+    uu, uv, vv, wu, wv = dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v)
+    size = uu * vv - uv * uv
+    s, t = (vv * wu - uv * wv) / size, (uu * wv - uv * wu) / size
+    if s >= 0 and t >= 0 and s + t <= 1:
+        rest = [x - s * y - t * z for x, y, z in zip(w, u, v)]
+        found.append(dot(rest, rest))
+    return min(found)
+
+
+def exact(points):
+    return [exact(point) for point in points] if isinstance(points, (list, tuple, np.ndarray)) else Fraction(points)
+
+
+def convex_distance(one, other, faces, number=float):
+    """The squared distance between two convex bodies with corners in the same order.
+
+    The distance from a convex body is convex, so a corner of the other is
+    farthest. The boundaries of convex bodies are as far apart as the bodies.
+    """
+    def out(corners, body):
+        middle = [sum(axis) / len(body) for axis in zip(*body)]
+        farthest = 0
+        for corner in corners:
+            nearest, inside = None, True
+            for face in faces:
+                a, b, c = (body[i] for i in face)
+                volume = [np.dot(np.subtract(p, a), np.cross(np.subtract(b, a), np.subtract(c, a))) for p in (corner, middle)]
+                inside = inside and volume[0] * volume[1] >= 0
+                distance = squared_distance(corner, (a, b, c))
+                nearest = distance if nearest is None else min(nearest, distance)
+            farthest = max(farthest, 0 if inside else nearest)
+        return farthest
+    one, other = ([[number(x) for x in corner] for corner in corners] for corners in (one, other))
+    return max(out(one, other), out(other, one))
+
+
+def turned(points, rng):
+    """The points at a random place and in a random orientation."""
+    frame, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    return points @ (frame * np.sign(np.linalg.det(frame))) + rng.uniform(-40, 40, 3)
+
+
+def polyhedron(corners, outlines):
+    faces = [cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*corners[i]) for i in outline], close=True)) for outline in outlines]
+    return cq.Solid.makeSolid(cq.Shell.makeShell(faces))
 
 
 class ConservativeMeshVerificationTests(unittest.TestCase):
@@ -335,6 +398,97 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
                         cq.exporters.export(part, path)
                         for face in cq.importers.importStep(path).val().Faces():
                             self.assertLess(verification._Face(face, .03).trim_padding, 1e-6)
+
+    # Corners, outlines and how the corners move.
+    SLANTED = {
+        'pyramid': ([(-5, -5, 0), (5, -5, 0), (5, 5, 0), (-5, 5, 0), (0, 0, 60)], [(0, 3, 2, 1), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)],
+                    [(-1, -.5, 0), (1, -.5, 0), (1, .5, 0), (-1, .5, 0), (0, 0, -1.5)]),
+        'tetrahedron': ([(0, 0, 0), (60, 0, 0), (10, 20, 0), (24, 6, 4)], [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)],
+                        [(0, 0, 0), (.8, 0, 0), (-.5, 1, 0), (.3, -.4, -.7)]),
+        'wedge': ([(0, 0, 0), (60, 0, 0), (0, 0, 3), (0, 200, 0), (60, 200, 0), (0, 200, 3)], [(0, 1, 2), (3, 5, 4), (0, 3, 4, 1), (1, 4, 5, 2), (0, 2, 5, 3)],
+                  [(0, 0, 0), (1, 0, 0), (0, 0, -.6), (0, .9, 0), (1, .9, 0), (0, .9, -.6)])}
+
+    def slanted(self, name, distance, rng=None):
+        """A reference and a result whose exact distance is almost as given, and its share of that."""
+        corners, outlines, moves = self.SLANTED[name]
+        corners, moves = np.array(corners, dtype=float), np.array(moves, dtype=float)
+        faces = [(outline[0], outline[i], outline[i + 1]) for outline in outlines for i in range(1, len(outline) - 1)]
+        low, high = 0.0, 10 * distance
+        for _ in range(30):
+            middle = (low + high) / 2
+            near = convex_distance(corners, corners + middle * moves, faces) <= distance ** 2
+            low, high = (middle, high) if near else (low, middle)
+        both = np.concatenate((corners, corners + low * moves))
+        both = both if rng is None else turned(both, rng)
+        one, other = both[:len(corners)], both[len(corners):]
+        share = math.sqrt(convex_distance(one, other, faces, Fraction)) / distance
+        return one[np.array(faces)], polyhedron(other, outlines), share
+
+    def test_slanted_sides_pass_at_any_share_of_the_allowance_and_never_beyond_it(self):
+        rng, allowance = np.random.default_rng(61), .1
+        for name in self.SLANTED:
+            for placed in (None, rng, rng):
+                for share in (.1, .4, .7, .9, .99):
+                    with self.subTest(name, share=share, turned=placed is not None):
+                        mesh, shape, exact_share = self.slanted(name, share * allowance, placed)
+                        self.assertAlmostEqual(exact_share, 1, places=6)
+                        report = self.assert_bounded_success(mesh, shape, allowance, max_cells=1000)['report']
+                        self.assertGreaterEqual(max(report[key]['upper_bound'] for key in ('source_to_result_deviation', 'result_to_source_deviation')),
+                                                share * allowance * (1 - 1e-6))
+                for share in (1.002, 1.01, 1.3):
+                    with self.subTest(name, share=share, turned=placed is not None):
+                        mesh, shape, exact_share = self.slanted(name, share * allowance, placed)
+                        self.assertAlmostEqual(exact_share, 1, places=6)
+                        self.assertFalse(verification.verify(mesh, shape, allowance, max_cells=30000)['accepted'])
+
+    def test_a_drafted_boss_and_rib_pass_up_to_the_height_the_allowance_admits(self):
+        # The same slanted planes end at another height. The middle of the top is
+        # then the farthest point, with just the difference in height.
+        def part(size, height, taper, raised=0.0):
+            grown = [value - 2 * raised * math.tan(math.radians(taper)) for value in size]
+            plate = cq.Workplane().box(size[0] + 20, size[1] + 20, 5, centered=(True, True, False))
+            boss = cq.Solid.extrudeLinear(cq.Wire.makePolygon([(x * size[0] / 2, y * size[1] / 2, 5) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))], close=True),
+                                          [], cq.Vector(0, 0, height + raised), taper)
+            top = max(boss.Faces(), key=lambda face: face.Center().z).BoundingBox()
+            self.assertAlmostEqual(top.xlen, grown[0] - 2 * height * math.tan(math.radians(taper)), places=5)
+            return plate.union(cq.Workplane(boss)).val().located(cq.Location(cq.Vector(7, -3, 11), cq.Vector(1, 2, 3), 37))
+        for size, height, taper in (((25, 15), 12, 3), ((25, 15), 12, 10), ((120, 4), 15, 5)):
+            mesh = triangles(part(size, height, taper))
+            for raised in (.05, .09, .099, -.05, -.099):
+                with self.subTest(size=size, taper=taper, raised=raised):
+                    self.assert_bounded_success(mesh, part(size, height, taper, raised), .1)
+            for raised in (.101, .12, -.101):
+                with self.subTest(size=size, taper=taper, raised=raised):
+                    self.assertFalse(verification.verify(mesh, part(size, height, taper, raised), .1)['accepted'])
+
+    def test_a_moved_round_part_needs_few_cells(self):
+        ball = cq.Workplane(cq.Solid.makeSphere(15, angleDegrees1=-90, angleDegrees2=90)).cut(cq.Workplane().circle(4).extrude(60, both=True)).val()
+        moved = ball.translate(cq.Vector(.6, -.48, .64) * .07)
+        self.assert_bounded_success(triangles(ball, .005, .12), moved, .1, max_cells=25000)
+
+    def test_what_the_source_leaves_of_a_face_covers_the_rest_of_it(self):
+        frame = cq.Workplane().rect(40, 30).extrude(12, taper=8).cut(cq.Workplane().rect(20, 8).extrude(12, taper=-5)).val()
+        mesh, strip, found = triangles(frame), verification._Comparison._strip, []
+
+        def recorded(comparison, chart, placed, chosen, still):
+            rest = strip(comparison, chart, placed, chosen, still)
+            if rest is not None:
+                found.append((chart, np.concatenate((placed.uv[placed.corners[chosen & (still <= comparison.working)]], rest))))
+            return rest
+        rng = np.random.default_rng(3)
+        slanted = [self.slanted(name, .06, rng)[:2] for name in self.SLANTED]
+        with mock.patch.object(verification._Comparison, '_strip', recorded):
+            for reference, shape in (*slanted, *((mesh, frame.translate(offset)) for offset in ((.05, 0, 0), (.02, -.03, .04), (0, .03, -.05)))):
+                self.assertTrue(verification.verify(reference, shape, .1)['accepted'])
+        self.assertGreater(len(found), 12)
+        for chart, parts in found:
+            u0, u1, v0, v1 = chart.face.bounds
+            points = np.concatenate((rng.uniform((u0, v0), (u1, v1), (400, 2)), chart.outline.a + (chart.outline.b - chart.outline.a) * rng.random((len(chart.outline.a), 1))))
+            points = points[chart.outline.inside(points[:, None]) | (np.arange(len(points)) >= 400)]
+            sides = [(b[:, 0] - a[:, 0]) * (points[:, None, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (points[:, None, 0] - a[:, 0])
+                     for a, b in ((parts[:, i], parts[:, (i + 1) % 3]) for i in range(3))]
+            low, high = np.min(sides, axis=0), np.max(sides, axis=0)
+            self.assertTrue(((low >= -1e-9) | (high <= 1e-9)).any(axis=1).all())
 
     def test_periodic_sphere_torus_and_cone_have_real_successes(self):
         shapes = [cq.Solid.makeSphere(1, angleDegrees1=-90, angleDegrees2=90),

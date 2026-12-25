@@ -252,6 +252,60 @@ class ChartTests(unittest.TestCase):
         self.assertGreater(min(whole, holes), 80)
         self.assertFalse(chart.covers([], grid))
 
+    def test_a_place_in_a_sharp_corner_moves_as_far_inside_as_asked(self):
+        for height in (3, .5, .02):
+            face = cq.Face.makeFromWires(cq.Wire.makePolygon([(0, 0, 0), (40, 0, 0), (40, height, 0)], close=True))
+            chart = chart_of(face)
+            clearance = chart.clearance(1e-3)
+            for corner in chart.outline.a:
+                place = corner[None]
+                moved = chart.move(place, chart.trims_near(place, 4 * clearance), clearance, -1)
+                self.assertTrue(chart.outline.inside(moved[:, None])[0], (height, corner))
+                offsets = ((moved - chart.outline.a) * chart.outward).sum(axis=1)
+                self.assertAlmostEqual(np.nanmax(offsets) / -clearance, 1, places=2)
+
+    def test_a_path_around_the_trims_takes_the_short_way_past_their_corners(self):
+        chart = chart_of(cq.Workplane().rect(8, 4).extrude(1).faces(">Z").val())
+        u0, u1, v0, v1 = chart.face.bounds
+        corners = np.array([(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+        sides = np.stack((corners, np.roll(corners, -1, axis=0)), axis=1)
+        for eps in (0, 1e-15, 1e-9, 1e-3):
+            # Next to each corner, on the one side of it and on the other.
+            places = np.concatenate([side[::order][0] + (side[::order][1] - side[::order][0]) * eps for side in sides for order in (1, -1)]).reshape(-1, 2)
+            for i, j in ((i, j) for i in range(8) for j in range(8) if i != j):
+                beyond, (path,) = chart.around(places, np.array([i]), np.array([j]))
+                self.assertEqual((path[0], path[-1]), (i, j))
+                passed = np.unique(np.round(beyond[path]), axis=0)
+                far = (np.abs(places[i] - places[j]) > 1).sum()
+                self.assertEqual(len(passed), 1 + far, (eps, i, j))
+
+    def test_rounded_halves_stay_within_the_given_distance_of_exact_ones(self):
+        for name, face in self.faces.items():
+            chart = chart_of(face)
+            if chart.spline is not None:
+                continue
+            with self.subTest(name):
+                u0, u1, v0, v1 = chart.face.bounds
+                corners = self.rng.uniform((u0, v0), (u1, v1), (6, 3, 2))
+                aside, _ = chart.slip(corners, 40)
+                for triangle in corners.tolist():
+                    halves, whole = triangle, [[Fraction(x) for x in corner] for corner in triangle]
+                    for _ in range(40):
+                        kept, replaced = self.rng.choice(3, 2, replace=False)
+                        halves = [[a * .5 + b * .5 for a, b in zip(halves[kept], corner)] if i == replaced else corner for i, corner in enumerate(halves)]
+                        whole = [[(a + b) / 2 for a, b in zip(whole[kept], corner)] if i == replaced else corner for i, corner in enumerate(whole)]
+                    for a, b in zip(halves, whole):
+                        self.assertLessEqual(sum((Fraction(x) - y) ** 2 for x, y in zip(a, b)), Fraction(float(aside)) ** 2)
+                # So many halvings that the surface visibly moves.
+                aside, moved = chart.slip(corners, 1e11)
+                self.assertLess(aside, 1e-2)
+                uv = self.rng.dirichlet(np.ones(3), (6, 400)) @ corners
+                step = np.spacing(np.abs(corners).max(axis=(0, 1))) * 1e11 * self.rng.choice((-1, 1), uv.shape)
+                one, other = (np.stack([axis.mid() for axis in chart.evaluate(places.reshape(-1, 2))], axis=1) for places in (uv, uv + step))
+                distance = np.linalg.norm(one - other, axis=1).max()
+                self.assertLessEqual(distance, moved)
+                self.assertGreater(distance, .3 * moved)
+
     def test_a_source_triangle_is_bounded_only_over_points_of_the_face(self):
         for name in ("plane", "bore", "cone with tip", "sphere", "torus", "bezier", "moved spline"):
             with self.subTest(name):

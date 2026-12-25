@@ -287,15 +287,15 @@ class Outline:
                 apart = np.any((self.high[edge] < low[box]) | (self.low[edge] > high[box]), axis=1)
                 yield box[~apart], edge[~apart]
 
-    def touches(self, points):
-        """False only for the hulls of points (n,k,2) proven clear of every edge's radius."""
+    def touches(self, points, margin=0.0):
+        """False only for the hulls of points (n,k,2) proven clear of every edge's radius and the margin."""
         touched = ~np.isfinite(points).all(axis=(1, 2))
         if not len(self.a):
             return touched
-        for item, edge in self.near(points.min(axis=1), points.max(axis=1)):
+        for item, edge in self.near(down(points.min(axis=1) - margin), up(points.max(axis=1) + margin)):
             waiting = ~touched[item]
             item, edge = item[waiting], edge[waiting]
-            apart = _separated(points[item], self.a[edge], self.b[edge], self.radius[edge])
+            apart = _separated(points[item], self.a[edge], self.b[edge], up(self.radius[edge] + margin))
             touched[item[~apart]] = True
         return touched
 

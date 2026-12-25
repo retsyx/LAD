@@ -817,7 +817,7 @@ def compare(context,target,scope="all",quality="preview",*,resolve_evidence=None
                         "policy_fingerprint":canonical_digest(policy)},
         "provenance":{
             "parameters":{"scope":scope,"quality":quality},
-            "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-2"},
+            "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-3"},
             "reference_samples":source_coverage["sampling_fingerprint"]}}
     if quality=="final" and whole:
         _final(context,shape,source,report,deadline,interim)

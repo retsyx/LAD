@@ -131,6 +131,22 @@ class Chart(Surface):
         total = uu * du.square() / 8 + uv * du * dv / 4 + vv * dv.square() / 8
         return upper(np.maximum(total.hi, 0))
 
+    def slip(self, corners, halvings):
+        """Bound how far rounding moves points while triangles of parameters (n,3,2)
+        of an analytic surface are halved again and again: the parameters, and
+        the surface over them.
+
+        The middle of a side is rounded, so two halves may miss points of the
+        whole. Each lies no farther from one of them than the middle has moved.
+        """
+        low, high = corners.min(axis=(0, 1)), corners.max(axis=(0, 1))
+        moved = up(halvings * np.spacing(np.maximum(np.abs(low), np.abs(high))))
+        # The first derivatives of all but a cone are bounded everywhere alike.
+        across = self.face.lu
+        if self.kind == "cone":
+            across = (float((self.face.r + Intervals(low[1], high[1]) * self.sa).magnitude()) * self.face.flat).hi
+        return norm_upper(moved), (Intervals(moved[0]) * across + Intervals(moved[1]) * self.face.lv).hi
+
     def distances(self, points, triangles, index, uv):
         """Upper bounds of the distance between the flat source triangles of the
         chart triangles `index` and the surface over them, in either direction,
@@ -377,6 +393,7 @@ class Chart(Surface):
         normal, start = self.outward[edge], self.start[edge]
         width = self.outline.radius[edge] * np.hypot(normal[:, 0] * self.metric[0], normal[:, 1] * self.metric[1])
         target = clearance + width + 16 * np.finfo(float).eps * (np.abs(start).max(axis=1) + np.abs(places).max())
+        before = np.full(len(starts), -1)
         for _ in range(8):
             height = ((np.repeat(places, sizes, axis=0) - start) * normal).sum(axis=1)
             lack = target - side * height
@@ -387,9 +404,67 @@ class Chart(Surface):
             choice = np.flatnonzero((lack == np.repeat(worst, sizes)) & np.repeat(wanting, sizes))
             row = np.repeat(np.arange(len(starts)), sizes)[choice]
             row, unique = np.unique(row, return_index=True)
-            places[row] += side * worst[row, None] * normal[choice[unique]]
+            choice, last = choice[unique], before[row]
+            step = side * worst[row, None] * normal[choice]
+            # Across the second side of a corner, a step away from it would lead
+            # back over the first. The sharper the corner, the more such steps
+            # it would take to reach where both are far enough.
+            turn = np.where(last >= 0, normal[choice, 0] * normal[last, 1] - normal[choice, 1] * normal[last, 0], 0)
+            other = side * lack[last] - (step * normal[last]).sum(axis=1)
+            corner = (np.abs(turn) > 1e-6) & (side * other > 0)
+            along = np.column_stack((-normal[choice, 1], normal[choice, 0])) * (other / np.where(corner, turn, 1))[:, None]
+            corner &= np.abs(along).max(axis=1) <= 4 * self.working
+            step[corner] += along[corner]
+            places[row] += step
+            before[row] = choice
         moved[point[starts]] = places / self.metric
         return moved
+
+    def feet(self, places):
+        """The trim nearest each place, how far along it that is, and the parameters there."""
+        a, edge = self.outline.a * self.metric, (self.outline.b - self.outline.a) * self.metric
+        extent = np.maximum(self.length, 1e-300)
+        trim, along = np.empty(len(places), dtype=np.int64), np.empty(len(places))
+        step = max(1, 1_000_000 // len(a))
+        for first in range(0, len(places), step):
+            offset = (places[first:first + step] * self.metric)[:, None] - a
+            t = np.clip((offset * edge).sum(axis=2) / (extent * extent), 0, 1)
+            offset -= t[..., None] * edge
+            near = np.argmin(np.where(self.length > 0, (offset * offset).sum(axis=2), np.inf), axis=1)
+            trim[first:first + step], along[first:first + step] = near, t[np.arange(len(near)), near]
+        return trim, along, self.outline.a[trim] + along[:, None] * (self.outline.b - self.outline.a)[trim]
+
+    def around(self, places, start, end):
+        """Paths just beyond the trims, for sides start-end of closed walks over places.
+
+        Returns the parameters there, and for each side the numbers of those
+        from the one nearest its start to the one nearest its end, past the
+        corners of the outline between the two.
+        """
+        trim, along, beside = self.feet(places)
+        beside = np.concatenate((beside, self.outline.a))
+        clearance = self.clearance(1e-3)
+        beyond = self.move(beside, self.trims_near(beside, 4 * clearance), clearance, 1)
+        # Each loop's trims are numbered in a row, so distances along it add up.
+        sizes = np.array([len(loop) - 1 for loop in self.face.loops])
+        loop = np.repeat(np.arange(len(sizes)), sizes)
+        origin = (np.cumsum(sizes) - sizes)[loop[trim]]
+        sums = np.concatenate(([0], np.cumsum(self.length)))
+        position = sums[trim] - sums[origin] + along * self.length[trim]
+        around = np.bincount(loop, self.length)[loop[trim]]
+        paths = []
+        for i, j in zip(start.tolist(), end.tolist()):
+            between = np.empty(0, dtype=np.int64)
+            if loop[trim[i]] == loop[trim[j]]:
+                count = sizes[loop[trim[i]]]
+                ahead, back = (trim[j] - trim[i]) % count, (trim[i] - trim[j]) % count
+                part = (position[j] - position[i]) % around[i] / around[i]
+                # On either side of a corner, rounding tells nothing.
+                forward = ahead <= back if min(part, 1 - part) < 1e-9 else part <= .5
+                between = trim[i] + 1 + np.arange(ahead) if forward else trim[i] - np.arange(back)
+                between = len(places) + origin[i] + (between - origin[i]) % count
+            paths.append(np.concatenate(([i], between, [j])))
+        return beyond, paths
 
 
 def outline_of(corners):

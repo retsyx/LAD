@@ -262,6 +262,13 @@ class OutlineTests(unittest.TestCase):
                         for (a, b), r in zip(edges.tolist(), radii.tolist()))
             self.assertEqual(clear, not found)
         self.assertGreater(min(touched.sum(), (~touched).sum()), 50)
+        # A margin counts like that much more radius.
+        wider = outline.touches(hulls, .05)
+        for hull, found in zip(hulls.tolist(), wider):
+            clear = all(squared_distance([tuple(map(Fraction, p)) for p in hull], tuple(map(Fraction, a)), tuple(map(Fraction, b))) > (Fraction(r) + Fraction(.05)) ** 2
+                        for (a, b), r in zip(edges.tolist(), radii.tolist()))
+            self.assertEqual(clear, not found)
+        self.assertGreater((wider & ~touched).sum(), 20)
         self.assertTrue(outline.touches(np.array([[[9.0, 9.0], [9.0, math.nan], [9.5, 9.0]]]))[0])
         self.assertTrue(Outline([]).touches(np.array([[[math.inf, 0.0]]]))[0])
 
