@@ -1036,8 +1036,13 @@ def _section_loops(points,triangles,axis,level,x,y):
 
 
 def _rounded_rectangle(loop,scale):
-    center=loop.mean(axis=0);_,vectors=np.linalg.eigh(np.cov((loop-center).T));direction=vectors[:,-1]
-    angle=math.atan2(direction[1],direction[0]);rotation=np.array([[math.cos(angle),-math.sin(angle)],[math.sin(angle),math.cos(angle)]])
+    # The box around the loop is smallest along its sides. The directions in which
+    # the loop is longest and shortest say nothing about those of a square.
+    center=loop.mean(axis=0);angles=np.arange(90)*math.pi/90
+    sizes=[float(np.ptp(loop@np.array([math.cos(angle),math.sin(angle)]))) for angle in angles]
+    # The long side comes first.
+    angle=angles[min(range(90),key=lambda i:(sizes[i]*sizes[i-45],-sizes[i]))]
+    rotation=np.array([[math.cos(angle),-math.sin(angle)],[math.sin(angle),math.cos(angle)]])
     local=(loop-center)@rotation;low,high=local.min(axis=0),local.max(axis=0)
     center+=rotation@((low+high)/2);width,height=high-low
     if min(width,height)<scale*1e-4:return None

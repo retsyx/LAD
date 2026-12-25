@@ -12,6 +12,7 @@ import numpy as np
 import cadquery as cq
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import mesh_recognition
 from mesh_inspect import inspect
 from mesh_edits import compile_edit
 from mesh_fit import fit
@@ -430,6 +431,36 @@ class RecognitionTests(unittest.TestCase):
         self.assertEqual(len(fitted["payload"][0]["members"]),1)
         self.assertTrue(fitted["payload"][0]["unresolved_evidence"])
         self.assertEqual(set(rounded["triangle_ids"])&(a|b),set())
+
+    def test_square_pockets_and_bosses_are_found_however_they_are_turned(self):
+        def turned_by(record):
+            """How far the found square is turned, up to the quarter turns that leave it as it is."""
+            g=record["geometry"];axis,x=(np.array(vector) for vector in (g["direction"],g["profile"]["x_direction"]))
+            angle=g["dimensions"]["angle_radians"];side=x*math.cos(angle)+np.cross(axis,x)*math.sin(angle)
+            return math.degrees(math.atan2(side[1],side[0]))%90
+        plate=cq.Workplane("XY").box(60,60,10)
+        for turn in (15.,31.,60.,76.):
+            block=cq.Workplane("XY").rect(12,12).extrude(12).edges("|Z").fillet(3).rotate((0,0,0),(0,0,1),turn).translate((3,-2,0))
+            for shape in (plate.cut(block),plate.union(block)):
+                with self.subTest(turn=turn,volume=shape.val().Volume()):
+                    records=self.recognize(context(stl_mesh(shape.val(),.01,.1)),["rounded_rectangle_extrusion"])["recognition_records"]
+                    found=[record for record in records if abs(record["geometry"]["direction"][2])>.999]
+                    self.assertEqual(len(found),1)
+                    size=found[0]["geometry"]["dimensions"]
+                    for key,expected in (("width",12),("height",12),("corner_radius",3)):self.assertAlmostEqual(size[key],expected,places=5)
+                    self.assertAlmostEqual(turned_by(found[0]),turn,places=4)
+        # The outline alone, in small steps, from square to long.
+        for width,height,radius in ((12,12,3),(12,12,.5),(12,12,5.7),(12.001,12,3),(12.5,12,3),(30,8,2)):
+            corner=np.linspace(0,math.pi/2,9)
+            outline=np.concatenate([np.column_stack(((width/2-radius)*x+radius*np.cos(corner+start),(height/2-radius)*y+radius*np.sin(corner+start)))
+                                    for x,y,start in ((1,1,0),(-1,1,math.pi/2),(-1,-1,math.pi),(1,-1,3*math.pi/2))])
+            for turn in np.arange(0,180,3.):
+                with self.subTest(width=width,radius=radius,turn=turn):
+                    a=math.radians(turn);found=mesh_recognition._rounded_rectangle(outline@np.array([[math.cos(a),math.sin(a)],[-math.sin(a),math.cos(a)]])+[3,-2],86.)
+                    self.assertIsNotNone(found)
+                    self.assertLess(max(abs(found["width"]-width),abs(found["height"]-height),abs(found["corner_radius"]-radius)),1e-5)
+                    away=abs((found["angle_radians"]-a+math.pi/4)%(math.pi/2 if width==height else math.pi)-math.pi/4)
+                    self.assertLess(away,1e-5)
 
     def test_scope_clips_and_budget_never_widen_original_support(self):
         c=context(mesh_for(cq.Solid.makeBox(2,3,4)))
