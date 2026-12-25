@@ -344,6 +344,67 @@ final class CADAgentToolsTests: XCTestCase {
         XCTAssertNotNil(committed.preview.validatedHash, "A committed candidate carries its validation receipt.")
     }
 
+    /// Main actor work that was already waiting when a call began runs before
+    /// the call goes on with a file it reads or writes elsewhere.
+    @MainActor
+    func testImportReadsAndHashesItsFileAwayFromTheMainActor() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("solid reference\nendsolid reference\n".utf8).write(to: root.appendingPathComponent("reference.stl"))
+        var events = [String]()
+        let library = ProjectLibraryConnection(library: { ProjectLibrary() }, update: { _ in }, reserveFiles: { added, _ in
+            events += added.map { "read \($0.value)" }
+        })
+        func tools() throws -> CADAgentTools {
+            try CADAgentTools(directory: root, python: "/missing/python", threads: 1, current: nil, currentPreview: nil,
+                              engine: EngineService(), library: library)
+        }
+        func call(_ tools: CADAgentTools, beside other: @escaping @MainActor (Task<Void, Error>) -> Void) async -> Error? {
+            let call = Task { @MainActor in _ = try await tools.handle(name: "lad_import", arguments: ["path": "reference.stl"]) }
+            let waiting = Task { @MainActor in other(call) }
+            await waiting.value
+            do { try await call.value; return nil } catch { return error }
+        }
+        _ = await call(try tools()) { _ in events.append("other work") }
+        XCTAssertEqual(events, ["other work", "read 35"])
+
+        // Canceled meanwhile, by its task or with all the agent's work, it
+        // takes nothing in.
+        events = []
+        var failure = await call(try tools()) { $0.cancel() }
+        XCTAssertTrue(failure is CancellationError, "\(String(describing: failure))")
+        let canceled = try tools()
+        failure = await call(canceled) { _ in canceled.cancel() }
+        XCTAssertTrue(failure is CancellationError, "\(String(describing: failure))")
+        XCTAssertEqual(events, [])
+    }
+
+    @MainActor
+    func testExportWritesItsFileAwayFromTheMainActor() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for a native export.")
+        }
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = ModelSpec(title: "Box", summary: "A box", units: "mm", script: "result=cq.Workplane().box(2,3,4)")
+        let engine = EngineService()
+        let preview = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: model,
+                                      currentPreview: preview, engine: engine)
+        _ = try await tools.handle(name: "lad_export_step", arguments: ["path": "first.step"])
+        // The engine has this file's bytes ready, so all that is left is to write them.
+        var events = [String]()
+        let call = Task { @MainActor in
+            _ = try await tools.handle(name: "lad_export_step", arguments: ["path": "second.step"])
+            events.append("exported")
+        }
+        let waiting = Task { @MainActor in events.append("other work") }
+        await waiting.value
+        try await call.value
+        XCTAssertEqual(events, ["other work", "exported"])
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("second.step")), try Data(contentsOf: root.appendingPathComponent("first.step")))
+    }
+
     private func content(_ result: CADAgentToolResult) throws -> [String: Any] {
         result.metadata
     }

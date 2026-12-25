@@ -83,7 +83,8 @@ final class CADAgentTools {
     private var previewOrder: [String] = []
     private var inputs: [String: CADInputAsset] = [:]
     private var versionInputSizes: [String: Int] = [:]
-    private var versionTasks: [UUID: Task<CADAgentVersionFiles.Prepared, Error>] = [:]
+    /// What stops each running `fileWork`.
+    private var fileWorkStops: [UUID: () -> Void] = [:]
     private var runtime: CADRuntime?
     private var permissionRequest: (id: UUID, task: Task<AgentPermissionDecision, Error>)?
     /// A built-in design task starts without network access in its sandbox; an
@@ -419,7 +420,7 @@ final class CADAgentTools {
 
     func cancel() {
         cancelled = true
-        versionTasks.values.forEach { $0.cancel() }
+        fileWorkStops.values.forEach { $0() }
         permissionRequest?.task.cancel()
         permissionController.endAccess(of: permissionTask)
         engine.cancel()
@@ -601,9 +602,15 @@ final class CADAgentTools {
             guard CADInputAsset.supportedFormats.contains(format) else {
                 throw LADError.message("Import STEP, BREP, STL or OBJ geometry from the task workspace.")
             }
-            let data = try workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes)
-            let hash = SHA256.hexDigest(data), id = "asset-" + hash
-            let asset = CADInputAsset(id: id, name: try boundedText("name", arguments, fallback: url.lastPathComponent, maximum: 255), format: format, data: data)
+            let name = try boundedText("name", arguments, fallback: url.lastPathComponent, maximum: 255)
+            let workspace = self.workspace
+            let (data, hash) = try await fileWork {
+                let data = try workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes)
+                try Task.checkCancellation()
+                return (data, SHA256.hexDigest(data))
+            }
+            let id = "asset-" + hash
+            let asset = CADInputAsset(id: id, name: name, format: format, data: data)
             let model = ModelSpec(title: "Imported geometry", summary: "Validated \(format.uppercased()) input geometry.", units: "mm",
                                   script: "result = imported_assets[\(String(data: try JSONEncoder().encode(id), encoding: .utf8)!)]\n",
                                   inputAssets: [asset])
@@ -1052,7 +1059,8 @@ final class CADAgentTools {
                                                    solidTransforms: [:], names: stepNames(for: artifact), python: python, threads: threads)
             try checkCancellation()
             let relative = try string("path", arguments) ?? "exports/\(artifact.id).step"
-            let url = try workspace.write(data, path: relative)
+            let workspace = self.workspace
+            let url = try await fileWork { try workspace.write(data, path: relative) }
             return try result(["artifactID": artifact.id, "path": url.path, "byteCount": data.count,
                                "solidIndices": (indices ?? Set(0..<preview.solids)).sorted()])
         default: throw LADError.message("Unknown LAD tool ‘\(name)’.")
@@ -1061,8 +1069,7 @@ final class CADAgentTools {
 
     private func stageVersion(_ version: ProjectVersionContext.Version) async throws -> CADAgentToolResult {
         let workspace = self.workspace
-        let prepared = try await versionWork { try CADAgentVersionFiles.prepare(version, workspace: workspace) }
-        try checkCancellation()
+        let prepared = try await fileWork { try CADAgentVersionFiles.prepare(version, workspace: workspace) }
         var sizes = versionInputSizes
         for (path, count) in prepared.inputSizes { sizes[path] = count }
         var total = 0
@@ -1073,23 +1080,26 @@ final class CADAgentTools {
             total += count
         }
         versionInputSizes = sizes
-        _ = try await versionWork {
-            try CADAgentVersionFiles.write(prepared, workspace: workspace)
-            return prepared
-        }
-        try checkCancellation()
+        try await fileWork { try CADAgentVersionFiles.write(prepared, workspace: workspace) }
         guard let object = try JSONSerialization.jsonObject(with: prepared.payload) as? [String: Any] else {
             throw LADError.message("The saved version metadata is unavailable.")
         }
         return try result(object)
     }
 
-    private func versionWork(_ operation: @escaping @Sendable () throws -> CADAgentVersionFiles.Prepared) async throws -> CADAgentVersionFiles.Prepared {
+    /// Reads, hashes or writes files that can take hundreds of megabytes away
+    /// from the main actor, until the call or all the agent's work is canceled.
+    private func fileWork<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
         let id = UUID()
-        let task = Task.detached(priority: .userInitiated, operation: operation)
-        versionTasks[id] = task
-        defer { versionTasks.removeValue(forKey: id) }
-        return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        fileWorkStops[id] = { task.cancel() }
+        defer { fileWorkStops.removeValue(forKey: id) }
+        let value = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+        try checkCancellation()
+        return value
     }
 
     private func build(_ model: ModelSpec, id: String? = nil, versionID: UUID? = nil, preparedPreview: PreviewMesh? = nil,
@@ -2766,6 +2776,8 @@ struct CADAgentWorkspace: Sendable {
             data.append(chunk)
             guard data.count <= maximumBytes else { throw LADError.message("The workspace file exceeds its size limit.") }
         }
+        // It can have been emptied since its size was checked.
+        guard allowEmpty || !data.isEmpty else { throw LADError.message("The workspace file is empty.") }
         return data
     }
 
