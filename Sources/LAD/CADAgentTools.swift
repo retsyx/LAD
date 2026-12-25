@@ -189,7 +189,7 @@ final class CADAgentTools {
                 colorChanges: stagedColors, partMaterials: Self.applying(stagedMaterials.changes, to: initialPartMaterials),
                 materialChanges: stagedMaterials.changes, hasTitle: true, hasSummary: true)
             if currentPreview != nil, let artifact = artifacts["current"] {
-                _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys]),
+                _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact, complete: true), options: [.sortedKeys]),
                                         path: "artifacts/current/metadata.json")
             }
         }
@@ -1189,7 +1189,7 @@ final class CADAgentTools {
         if let previous, previous.print == print, constructionMatches(previous.model, model) {
             artifact.demonstrations = previous.demonstrations
         }
-        _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys, .prettyPrinted]), path: "artifacts/\(id)/metadata.json")
+        _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact, complete: true), options: [.sortedKeys, .prettyPrinted]), path: "artifacts/\(id)/metadata.json")
         artifacts[id] = artifact
         if !artifactOrder.contains(id) { artifactOrder.append(id) }
         startVerification(of: artifact)
@@ -1462,7 +1462,8 @@ final class CADAgentTools {
         throw LADError.message(id == "current" ? "There is no current design. Build a CAD program first." : "The requested CAD artifact is unavailable in this task.")
     }
 
-    private func summary(_ artifact: Artifact) -> [String: Any] {
+    /// `complete` includes the samples of coupling tables, for the artifact's metadata file.
+    private func summary(_ artifact: Artifact, complete: Bool = false) -> [String: Any] {
         let preview = artifact.preview!
         var result: [String: Any] = ["artifactID": artifact.id, "units": "mm", "programPath": artifact.programURL.path,
                                     "metadataPath": artifact.metadataURL.path, "solids": preview.solids, "faces": preview.faces,
@@ -1477,7 +1478,11 @@ final class CADAgentTools {
         } else {
             result["bounds"] = preview.bounds; result["size"] = preview.size
         }
-        if let motion = preview.assemblyMotion, let definition = try? json(motion) {
+        if let motion = preview.assemblyMotion, var definition = try? json(motion) {
+            if !complete, motion.couplings.contains(where: { $0.samples != nil }), let couplings = definition["couplings"] as? [[String: Any]] {
+                definition["couplings"] = couplings.map(Self.withoutSamples)
+                definition["samples"] = "The file at metadataPath lists the samples of the coupling tables."
+            }
             result["assemblyMotion"] = definition
             result["jointPositions"] = preview.assemblyPose?.positions ?? Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) })
         }
@@ -1487,6 +1492,19 @@ final class CADAgentTools {
         else if preview.printVersion == true { result["definesPrintVersion"] = true }
         if let pins = preview.printDown, !pins.isEmpty {
             result["printDown"] = pins.map { ["solidIndex": $0.solid, "direction": $0.direction] as [String: Any] }
+        }
+        return result
+    }
+
+    /// A coupling table can have thousands of samples, which the agent wrote itself.
+    private static func withoutSamples(_ coupling: [String: Any]) -> [String: Any] {
+        guard let samples = coupling["samples"] as? [[Double]] else { return coupling }
+        var result = coupling
+        result["samples"] = nil
+        result["sampleCount"] = samples.count
+        for (index, key) in ["driverRange", "followerRange"].enumerated() {
+            let values = samples.map { $0[index] }
+            result[key] = [values.min(), values.max()].compactMap { $0 }
         }
         return result
     }

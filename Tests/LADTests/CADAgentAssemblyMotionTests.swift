@@ -498,6 +498,48 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         }
     }
 
+    /// The agent wrote the samples itself, and the instructions ask for one
+    /// every half degree. The artifact's metadata file still lists them, also
+    /// for an agent that did not write them.
+    @MainActor
+    func testResultsDescribeCouplingTablesWithoutTheirSamples() async throws {
+        let fixture = try DemonstrationToolFixture(coupled: true)
+        defer { fixture.remove() }
+        let samples = (0...720).map { index -> [Double] in
+            let angle = Double(index) / 2
+            return [angle, 4 - 6 * cos(angle * .pi / 180)]
+        }
+        var preview = fixture.preview
+        preview.assemblyMotion?.couplings = [.table(id: "cam", driver: "slide", follower: "swing", samples: samples, period: 360, advance: 0),
+                                             .linear(id: "belt", driver: "slide", follower: "swing", ratio: -2)]
+        let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+                                      currentPreview: preview, engine: EngineService(), partLayout: PartLayout(nodes: fixture.parts))
+        try CADAgentWorkspace(directory: fixture.directory).write(Data(fixture.model.script.utf8), path: "candidate.py")
+        for (name, arguments) in [("lad_inspect", [:]), ("lad_validate", [:]), ("lad_build", ["programPath": "candidate.py"])] {
+            let result = try await tools.handle(name: name, arguments: arguments)
+            let motion = try XCTUnwrap(result.metadata["assemblyMotion"] as? [String: Any], name)
+            let couplings = try XCTUnwrap(motion["couplings"] as? [[String: Any]], name)
+            XCTAssertEqual(couplings[0] as NSDictionary, ["id": "cam", "type": "table", "driver": "slide", "follower": "swing", "period": 360,
+                "advance": 0, "sampleCount": 721, "driverRange": [0, 360], "followerRange": [-2, 10]] as NSDictionary, name)
+            XCTAssertEqual(couplings[1] as NSDictionary, ["id": "belt", "type": "linear", "driver": "slide", "follower": "swing", "ratio": -2,
+                                                          "offset": 0] as NSDictionary, name)
+            XCTAssertLessThan(result.text.utf8.count, 2_500, "\(name) repeats the samples.")
+
+            XCTAssertEqual(motion["samples"] as? String, "The file at metadataPath lists the samples of the coupling tables.", name)
+            let file = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(result.metadata["metadataPath"] as? String)))
+            let complete = try XCTUnwrap(JSONSerialization.jsonObject(with: file) as? [String: Any])
+            let listed = try JSONDecoder().decode(AssemblyMotion.self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(complete["assemblyMotion"])))
+            XCTAssertEqual(listed, preview.assemblyMotion, name)
+        }
+
+        // Without a table there is nothing to look up.
+        preview.assemblyMotion?.couplings.removeFirst()
+        let linear = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+                                       currentPreview: preview, engine: EngineService(), partLayout: PartLayout(nodes: fixture.parts))
+        let motion = try await linear.handle(name: "lad_inspect", arguments: [:]).metadata["assemblyMotion"] as? [String: Any]
+        XCTAssertEqual(motion.map { Set($0.keys) }, ["grounded", "connectors", "joints", "couplings"])
+    }
+
     @MainActor
     func testMotionSweepReportsExactClearanceContactInterferenceAndCoupledJoints() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
