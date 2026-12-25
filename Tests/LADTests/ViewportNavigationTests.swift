@@ -231,9 +231,9 @@ final class ViewportNavigationTests: XCTestCase {
                 XCTAssertNoThrow(try CADAgentCamera.reproducing(viewport.rig).validate(), line: line)
                 XCTAssertNoThrow(try ProjectRequestView(revisionID: UUID(), viewport: viewport).validate(), line: line)
             }
-            let zoomOut = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                                wheel1: -200, wheel2: 0, wheel3: 0))
-            for _ in 0..<20 { view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: zoomOut))) }
+            // Off the center, where the design's own zoom limit would stop it first.
+            let zoomOut = try wheel(-200, at: NSPoint(x: 40, y: 440), in: view)
+            for _ in 0..<20 { view.scrollWheel(with: zoomOut) }
             try assertInRange("scroll", atLimit: true)
             view.rightMouseDown(with: try event(.rightMouseDown, x: 40, y: 440))
             for step in 1...40 {
@@ -244,11 +244,14 @@ final class ViewportNavigationTests: XCTestCase {
             for face in [ViewportCubeFace.top, .front, .right] {
                 view.selectOrientationCubeFace(face)
                 try assertInRange("face", atLimit: false)
-                for _ in 0..<20 { view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: zoomOut))) }
-                view.otherMouseDown(with: try event(.otherMouseDown, x: 20, y: 200))
-                view.otherMouseDragged(with: try event(.otherMouseDragged, x: 620, y: 300))
-                view.otherMouseUp(with: try event(.otherMouseUp, x: 620, y: 300))
-                try assertInRange("pan", atLimit: true)
+                for _ in 0..<20 { view.scrollWheel(with: zoomOut) }
+                // Farther than the range is wide, wherever the zoom left the view.
+                for _ in 0..<3 {
+                    view.otherMouseDown(with: try event(.otherMouseDown, x: 20, y: 200))
+                    view.otherMouseDragged(with: try event(.otherMouseDragged, x: 620, y: 300))
+                    view.otherMouseUp(with: try event(.otherMouseUp, x: 620, y: 300))
+                }
+                try assertInRange("\(face) pan", atLimit: true)
             }
             for action in [ViewportCommand.Action.isometric, .bottom, .back, .left] {
                 view.update(mesh: Self.square, mode: .edges, grid: false, command: ViewportCommand(action),
@@ -299,6 +302,27 @@ final class ViewportNavigationTests: XCTestCase {
         XCTAssertGreaterThan(abs(clip.w), 1e-6)
         return SIMD2((Double(clip.x / clip.w) * 0.5 + 0.5) * Double(view.bounds.width),
                      (Double(clip.y / clip.w) * 0.5 + 0.5) * Double(view.bounds.height))
+    }
+
+    /// A scroll at `point` in `view`. A CGEvent starts at the screen's pointer,
+    /// which differs between Macs, and has no window, so its location is
+    /// mapped to the view's window coordinates.
+    @MainActor
+    private func wheel(_ delta: Int32, at point: NSPoint, in view: NSView) throws -> NSEvent {
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                          wheel1: delta, wheel2: 0, wheel3: 0))
+        scroll.location = .zero
+        let origin = try XCTUnwrap(NSEvent(cgEvent: scroll)).locationInWindow
+        scroll.location = CGPoint(x: 1, y: 1)
+        let unit = try XCTUnwrap(NSEvent(cgEvent: scroll)).locationInWindow
+        let desired = view.convert(point, to: nil)
+        scroll.location = CGPoint(x: (desired.x - origin.x) / (unit.x - origin.x),
+                                  y: (desired.y - origin.y) / (unit.y - origin.y))
+        let event = try XCTUnwrap(NSEvent(cgEvent: scroll))
+        let received = view.convert(event.locationInWindow, from: nil)
+        XCTAssertEqual(received.x, point.x, accuracy: 0.01)
+        XCTAssertEqual(received.y, point.y, accuracy: 0.01)
+        return event
     }
 
     @MainActor
