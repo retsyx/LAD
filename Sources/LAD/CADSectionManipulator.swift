@@ -174,6 +174,9 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         return nil
     }
     var isHubHovered: Bool { hoveredGrip == .hub }
+    /// While the pointer's place is looked up rather than an event's receiver.
+    /// A zoom passes through the handles and still leaves the pointer on one.
+    private var findsHover = false
     private let editor = NSView()
     private let valueField = NSTextField()
     private let unitLabel = NSTextField(labelWithString: "")
@@ -296,6 +299,8 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         }
         // Tracking spans the viewport, including locations covered by its
         // controls. Highlight a handle only when it would receive the click.
+        findsHover = true
+        defer { findsHover = false }
         if let window, let content = window.contentView,
            content.hitTest(convert(point, to: content.superview)) !== self || !window.receivesPointer(at: pointInWindow) {
             setHoveredGrip(nil)
@@ -319,7 +324,7 @@ final class CADSectionManipulator: NSView, NSTextFieldDelegate {
         guard !isHidden, bounds.contains(local) else { return nil }
         switch NSApp.currentEvent?.type {
         case .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel, .magnify:
-            return nil
+            if !findsHover { return nil }
         default: break
         }
         if !editor.isHidden, editor.frame.contains(local) { return super.hitTest(point) }
