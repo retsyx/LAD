@@ -109,9 +109,8 @@ def _analysis(context):
     unique,representative,_=shared.welding
     incidence=shared.incidence(areas)
     edges,adjacency=incidence.edges,incidence.manifold
-    components=connected_components(range(len(triangles)),adjacency)
     result={"vertices":vertices,"triangles":triangles,"faces":faces,"normals":normals,"areas":areas,"centroids":shared.centroids,
-            "adjacency":adjacency,"components":components,"edges":edges,"triangle_edges":incidence.triangle_edges,"welded_vertices":unique,
+            "adjacency":adjacency,"edges":edges,"triangle_edges":incidence.triangle_edges,"welded_vertices":unique,
             "welded_triangles":shared.indexed,"representative_vertices":representative,"geometry_hash":shared.digest,"scale":scale,
             "bounds":{"min":low.tolist(),"max":high.tolist()},"degenerate_triangles":np.flatnonzero(areas==0).tolist()}
     result["rulers"]=_rulers(unique,shared.indexed,areas)

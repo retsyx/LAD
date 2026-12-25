@@ -79,7 +79,6 @@ class SharedReferenceTests(unittest.TestCase):
         self.assertEqual(source.adjacency, ({1, 2}, {0}, {0}, set()))
         self.assertEqual(analysis["adjacency"], (set(), set(), set(), set()))
         self.assertEqual(source.components, [[0, 1, 2]])
-        self.assertEqual(analysis["components"], [[0], [1], [2], [3]])
         self.assertEqual(analysis["degenerate_triangles"], [3])
         self.assertEqual(analysis["triangle_edges"][3], ())
 
