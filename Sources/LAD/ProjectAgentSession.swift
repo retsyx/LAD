@@ -177,10 +177,10 @@ final class ProjectAgentSession {
         return (bytes, file.name)
     }
 
-    func candidate(artifactID: String) async throws -> ProjectAgentCandidate {
+    func candidate(artifactID: String, title: String? = nil, summary: String? = nil) async throws -> ProjectAgentCandidate {
         try checkAvailable()
         guard !isBusy else { throw LADError.message("Wait for this task's running CAD operation before committing.") }
-        return try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID) }
+        return try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID, title: title, summary: summary) }
     }
 
     func bindPermissionWindow(_ window: NSWindow) throws {

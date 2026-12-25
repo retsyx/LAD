@@ -136,7 +136,7 @@ final class ProjectAgentSessionTests: XCTestCase {
             let built = try metadata(try await task.call(name: "lad_build", arguments: ["programID": fileID, "title": "Box \(size)"]))
             artifactIDs.append(try XCTUnwrap(built["artifactID"] as? String))
         }
-        let candidate = try await task.candidate(artifactID: artifactIDs[0])
+        let candidate = try await task.candidate(artifactID: artifactIDs[0], summary: "A box.")
         XCTAssertEqual(candidate.preview.volume, 1, accuracy: 1e-8)
         XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(candidate.preview.brepPath)))
     }
@@ -155,7 +155,7 @@ final class ProjectAgentSessionTests: XCTestCase {
         defer { task.cancel() }
         let uploaded = try await task.uploadFile(data: source, name: "box.py")
         let fileID = try XCTUnwrap(uploaded["fileID"] as? String)
-        let built = try metadata(try await task.call(name: "lad_build", arguments: ["programID": fileID, "title": "External box"]))
+        let built = try metadata(try await task.call(name: "lad_build", arguments: ["programID": fileID, "title": "External box", "summary": "A box."]))
         let artifactID = try XCTUnwrap(built["artifactID"] as? String)
         let candidate = try await task.candidate(artifactID: artifactID)
         XCTAssertEqual(candidate.model.script, String(decoding: source, as: UTF8.self))

@@ -117,10 +117,12 @@
           "type": "string"
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "description": "The design's name, of at most 160 characters. Defaults to that of the current design, or of versionID."
         },
         "summary": {
-          "type": "string"
+          "type": "string",
+          "description": "What the design is, for the user, in at most 6,000 characters. Defaults to that of the current design, or of versionID."
         },
         "assetIDs": {
           "type": "array",

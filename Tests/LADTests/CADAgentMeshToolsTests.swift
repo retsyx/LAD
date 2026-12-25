@@ -173,7 +173,14 @@ final class CADAgentMeshToolsTests: XCTestCase {
         let program = ModelSpec(title: "Low", summary: "The lower part.", units: "mm",
                                 script: try String(contentsOfFile: XCTUnwrap(first["programPath"] as? String), encoding: .utf8))
         XCTAssertNil(task.tools.validatedPreview(for: program), "Its ID costs no display")
-        let delivered = try await task.tools.committableCandidate(artifactID: low)
+        do {
+            _ = try await task.tools.committableCandidate(artifactID: low, title: program.title)
+            XCTFail("Only the agent can say what it made of a mesh")
+        } catch { XCTAssertEqual(error.localizedDescription, "The user reads the design's title and summary, and this build has no summary. Repeat the commit with summary.") }
+        let delivered = try await task.tools.committableCandidate(artifactID: low, title: program.title, summary: program.summary)
+        XCTAssertEqual(delivered.model.title, "Low")
+        XCTAssertEqual(delivered.model.summary, "Intermediate reconstruction. Stopped because: The upper part is missing Unresolved: Full height. "
+                       + "Full reconstruction acceptance has not passed.\n\nThe lower part.")
         XCTAssertEqual(delivered.preview.volume, 6, accuracy: 1e-7)
         XCTAssertNil(delivered.model.sourceSTEP)
     }
@@ -529,6 +536,8 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertEqual(acceptance, "pass")
         XCTAssertNil(try tools.finalDeliveryDisclosure(for: thirdModel))
         XCTAssertEqual(tools.validatedPreview(for: thirdModel)?.volume ?? 0, 24, accuracy: 1e-7)
+        let accepted = try await tools.committableCandidate(artifactID: XCTUnwrap(third["artifactID"] as? String), title: "Box", summary: "A box of 2 by 3 by 4 mm.")
+        XCTAssertEqual([accepted.model.title, accepted.model.summary], ["Box", "A box of 2 by 3 by 4 mm."], "An accepted reconstruction is not called intermediate.")
 
         let facets = try await attempt(replacement, program: """
         import cadquery as cq

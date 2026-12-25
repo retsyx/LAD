@@ -599,7 +599,7 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 201)
         let programID = try XCTUnwrap((JSONSerialization.jsonObject(with: uploaded) as? [String: Any])?["fileID"] as? String)
         let built = try metadata(try await httpTool(client, endpoint: endpoint, token: issued.token, name: "lad_build",
-            arguments: ["taskID": taskID, "programID": programID, "title": "HTTP box", "summary": "A native external-agent box."]))
+            arguments: ["taskID": taskID, "programID": programID]))
         let artifactID = try XCTUnwrap(built["artifactID"] as? String)
         XCTAssertTrue(state.revisions.isEmpty, "Speculative builds must leave the live design unchanged.")
         let inspected = try metadata(try await httpTool(client, endpoint: endpoint, token: issued.token, name: "lad_inspect",
@@ -640,7 +640,13 @@ final class ExternalAgentServerTests: XCTestCase {
         let (step, stepResponse) = try await client.data(for: download)
         XCTAssertEqual((stepResponse as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertTrue(String(decoding: step.prefix(100), as: UTF8.self).contains("ISO-10303-21"))
-        let commitArguments: [String: Any] = ["taskID": taskID, "artifactID": artifactID, "expectedStateToken": expected, "idempotencyKey": "http-box-commit"]
+        var commitArguments: [String: Any] = ["taskID": taskID, "artifactID": artifactID, "expectedStateToken": expected, "idempotencyKey": "http-box-commit"]
+        do {
+            _ = try await httpTool(client, endpoint: endpoint, token: issued.token, name: "lad_commit", arguments: commitArguments)
+            XCTFail("A new design has no title or summary to fall back on.")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Repeat the commit with title and summary."), error.localizedDescription) }
+        XCTAssertTrue(state.revisions.isEmpty)
+        commitArguments["title"] = "HTTP box"; commitArguments["summary"] = "A native external-agent box."
         let committed = try metadata(try await httpTool(client, endpoint: endpoint, token: issued.token, name: "lad_commit", arguments: commitArguments))
         XCTAssertEqual(committed["committed"] as? Bool, true)
         XCTAssertEqual((committed["persistence"] as? [String: Any])?["status"] as? String, "saved")
@@ -655,6 +661,7 @@ final class ExternalAgentServerTests: XCTestCase {
         let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
         let recipe = try XCTUnwrap(saved.revisions.first?.model)
         XCTAssertEqual(Data(recipe.script.utf8), source)
+        XCTAssertEqual([recipe.title, recipe.summary], ["HTTP box", "A native external-agent box."])
         XCTAssertNil(saved.revisions.first?.preview)
         XCTAssertTrue(saved.messages.isEmpty)
         let audit = try XCTUnwrap(saved.taskAudits?.first)

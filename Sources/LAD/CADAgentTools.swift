@@ -24,6 +24,10 @@ final class CADAgentTools {
         var materialChanges: [CADPartMaterialChange] = []
         /// Built with `lad.print` true: the program's 3D printing version.
         var print = false
+        /// Whether the model's title and summary say what the design is. Those
+        /// LAD gives a build itself never reach the design.
+        var hasTitle = false
+        var hasSummary = false
         /// Printing orientations found for this artifact's own native geometry.
         var printOrientations: [Int: PrintOrientation] = [:]
         /// The demonstrations staged with lad_demonstrate, in the order first staged.
@@ -183,7 +187,7 @@ final class CADAgentTools {
                 metadataURL: workspace.root.appendingPathComponent("artifacts/current/metadata.json"),
                 parts: currentParts, partLayout: partLayout, partColors: Self.applying(stagedColors, to: currentColors),
                 colorChanges: stagedColors, partMaterials: Self.applying(stagedMaterials.changes, to: initialPartMaterials),
-                materialChanges: stagedMaterials.changes)
+                materialChanges: stagedMaterials.changes, hasTitle: true, hasSummary: true)
             if currentPreview != nil, let artifact = artifacts["current"] {
                 _ = try workspace.write(JSONSerialization.data(withJSONObject: summary(artifact), options: [.sortedKeys]),
                                         path: "artifacts/current/metadata.json")
@@ -268,14 +272,20 @@ final class CADAgentTools {
     }
 
     /// Rebuilds a committable candidate whose display cache was evicted, then
-    /// applies the same checks as `validatedCandidate`.
-    func committableCandidate(artifactID: String) async throws -> ProjectAgentCandidate {
+    /// applies the same checks as `validatedCandidate`. A title and summary
+    /// given here replace those of the build.
+    func committableCandidate(artifactID: String, title: String? = nil, summary: String? = nil) async throws -> ProjectAgentCandidate {
         try checkCancellation()
-        if let artifact = artifacts[artifactID], artifact.versionID == nil, !artifact.print,
-           artifact.preview?.brepPath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
-            _ = try await build(artifact.model, id: artifactID)
+        var description: (title: String, summary: String)?
+        if let artifact = artifacts[artifactID], artifact.versionID == nil, !artifact.print {
+            description = try self.description(of: artifact, title: title, summary: summary)
+            if artifact.preview?.brepPath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
+                _ = try await build(artifact.model, id: artifactID)
+            }
         }
-        let candidate = try validatedCandidate(artifactID: artifactID)
+        let candidate = try validatedCandidate(artifactID: artifactID) { model in
+            if let description { (model.title, model.summary) = description }
+        }
         do {
             let preview = try await engine.verified(candidate.preview, python: python, threads: threads)
             try checkCancellation()
@@ -286,12 +296,25 @@ final class CADAgentTools {
         catch let failure as EngineBuildFailure { throw LADError.message(EngineFailureDiagnostic.repairText(for: failure)) }
     }
 
+    /// What the user reads about a build that is committed. An internal agent's
+    /// response always says it; an external agent has to where nothing else does.
+    private func description(of artifact: Artifact, title: String?, summary: String?) throws -> (title: String, summary: String) {
+        let given = ["title": title, "summary": summary].compactMapValues { $0 }
+        let title = title ?? (artifact.hasTitle ? artifact.model.title : current?.title)
+        let summary = summary ?? (artifact.hasSummary ? artifact.model.summary : nil)
+        guard let title, let summary else {
+            let missing = [title == nil ? "title" : nil, summary == nil ? "summary" : nil].compactMap { $0 }
+            throw LADError.message("The user reads the design's title and summary, and this build has no \(missing.joined(separator: " or ")). Repeat the commit with \(missing.joined(separator: " and ")).")
+        }
+        return (try boundedText("title", given, fallback: title, maximum: 160), try boundedText("summary", given, fallback: summary, maximum: 6_000))
+    }
+
     /// External agents commit a named candidate, never arbitrary source paired
     /// with another candidate's geometry. This boundary applies the same final
     /// replay and reconstruction checks as an internal agent's response.
-    func validatedCandidate(artifactID: String) throws
+    private func validatedCandidate(artifactID: String, describing describe: (inout ModelSpec) -> Void) throws
         -> (model: ModelSpec, preview: PreviewMesh, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
-        let candidate = try candidate(artifactID: artifactID)
+        let candidate = try candidate(artifactID: artifactID, describing: describe)
         guard let preview = candidate.preview else {
             throw LADError.message("Build and validate this CAD candidate before committing it.")
         }
@@ -565,7 +588,7 @@ final class CADAgentTools {
                 // The artifact outlasts the revision's preview.
                 var artifact = artifactOrder.reversed().compactMap { artifacts[$0] }.first { $0.model.script == program && reconstructionArtifacts.contains($0.id) }
                 if artifact == nil, let preview = output.preview {
-                    let model = ModelSpec(title: "Mesh reconstruction", summary: "Valid intermediate reconstruction; final source agreement is checked separately.", units: "mm", script: program)
+                    let model = ModelSpec(title: "Mesh reconstruction", summary: "A reconstruction of a mesh.", units: "mm", script: program)
                     let built = try await build(model, preparedPreview: preview)
                     reconstructionPrograms.insert(program)
                     reconstructionArtifacts.insert(built.id)
@@ -593,11 +616,12 @@ final class CADAgentTools {
                 let assets = version.model.inputAssets ?? []
                 selected = try resolveAssets(ids: ids, available: Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) }))
             } else { selected = try resolveAssets(ids: ids) }
-            let model = ModelSpec(title: try boundedText("title", arguments, fallback: version?.model.title ?? "Untitled design", maximum: 160),
-                                  summary: try boundedText("summary", arguments, fallback: version?.model.summary ?? "CAD program built and validated by LAD.", maximum: 6_000),
+            let model = ModelSpec(title: try boundedText("title", arguments, fallback: origin?.title ?? "Untitled design", maximum: 160),
+                                  summary: try boundedText("summary", arguments, fallback: origin?.summary ?? "A new design.", maximum: 6_000),
                                   units: "mm", script: script, sourceSTEP: origin?.sourceSTEP,
                                   sourceName: origin?.sourceName, inputAssets: selected.isEmpty ? nil : selected)
-            let artifact = try await build(model, versionID: version?.id, print: printing)
+            let artifact = try await build(model, versionID: version?.id, print: printing,
+                                           hasTitle: origin != nil || arguments["title"] != nil, hasSummary: origin != nil || arguments["summary"] != nil)
             return try result(verificationStatus(summary(artifact), artifact))
         case "lad_import":
             try allowed(arguments, ["path", "name", "producerPaths"])
@@ -1108,7 +1132,7 @@ final class CADAgentTools {
     }
 
     private func build(_ model: ModelSpec, id: String? = nil, versionID: UUID? = nil, preparedPreview: PreviewMesh? = nil,
-                       print: Bool = false, validateInputs: Bool = false) async throws -> Artifact {
+                       print: Bool = false, validateInputs: Bool = false, hasTitle: Bool = false, hasSummary: Bool = false) async throws -> Artifact {
         let id = id ?? UUID().uuidString
         var preview: PreviewMesh
         if let preparedPreview { preview = preparedPreview }
@@ -1159,7 +1183,8 @@ final class CADAgentTools {
             partColors: Self.completePartColors(in: nodes, colors: Self.applying(patch, to: inherited)),
             colorChanges: patch,
             partMaterials: Self.applying(materialPatch, to: inheritedMaterials.filter { physicalIDs.contains($0.key) && $0.value.isValid }),
-            materialChanges: materialPatch, print: print)
+            materialChanges: materialPatch, print: print,
+            hasTitle: previous?.hasTitle ?? hasTitle, hasSummary: previous?.hasSummary ?? hasSummary)
         // Rebuilding an evicted artifact keeps what was staged on its geometry.
         if let previous, previous.print == print, constructionMatches(previous.model, model) {
             artifact.demonstrations = previous.demonstrations
@@ -1527,7 +1552,8 @@ final class CADAgentTools {
         return list
     }
     private func boundedText(_ key: String, _ values: [String: Any], fallback: String, maximum: Int) throws -> String {
-        guard let value = (values[key] ?? fallback) as? String,
+        guard let given = values[key] else { return fallback }
+        guard let value = given as? String,
               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               value.count <= maximum, !value.contains("\0") else {
             throw LADError.message("‘\(key)’ must be nonempty text of at most \(maximum) characters.")

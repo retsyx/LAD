@@ -338,9 +338,9 @@ final class CADAgentToolsTests: XCTestCase {
         XCTAssertNil(passed.metadata["verificationFailures"], "Each failure is reported once.")
         do { _ = try await tools.handle(name: "lad_validate", arguments: ["artifactID": id]); XCTFail("A failed candidate is not valid") }
         catch { XCTAssertTrue(error.localizedDescription.contains("BRepCheck_InvalidCurveOnSurface"), error.localizedDescription) }
-        do { _ = try await tools.committableCandidate(artifactID: id); XCTFail("A failed candidate cannot be committed") }
+        do { _ = try await tools.committableCandidate(artifactID: id, summary: "A part."); XCTFail("A failed candidate cannot be committed") }
         catch { XCTAssertTrue(error.localizedDescription.contains("BRepCheck_InvalidCurveOnSurface"), error.localizedDescription) }
-        let committed = try await tools.committableCandidate(artifactID: valid)
+        let committed = try await tools.committableCandidate(artifactID: valid, summary: "A box.")
         XCTAssertNotNil(committed.preview.validatedHash, "A committed candidate carries its validation receipt.")
     }
 

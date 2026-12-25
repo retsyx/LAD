@@ -80,13 +80,13 @@ final class CADAgentPrintVersionTests: XCTestCase {
             XCTAssertNotEqual(layout.image?.data, built.image?.data)
         }
 
-        let model = ModelSpec(title: "Untitled design", summary: "CAD program built and validated by LAD.", units: "mm", script: Self.program)
+        let model = ModelSpec(title: "Kit", summary: "A plate and a peg.", units: "mm", script: Self.program)
         XCTAssertNotNil(tools.validatedPrintPreview(for: model))
         do {
             _ = try await tools.committableCandidate(artifactID: printingID)
             XCTFail("Only the ordinary build is committed")
         } catch { XCTAssertTrue(error.localizedDescription.contains("ordinary build")) }
-        let candidate = try await tools.committableCandidate(artifactID: ordinaryID)
+        let candidate = try await tools.committableCandidate(artifactID: ordinaryID, title: model.title, summary: model.summary)
         XCTAssertEqual(candidate.model.script, Self.program)
 
         do {
@@ -96,7 +96,7 @@ final class CADAgentPrintVersionTests: XCTestCase {
 
         let fails = try await tools.handle(name: "lad_build", arguments: ["programPath": "fails.py"]).metadata
         do {
-            _ = try await tools.committableCandidate(artifactID: try XCTUnwrap(fails["artifactID"] as? String))
+            _ = try await tools.committableCandidate(artifactID: try XCTUnwrap(fails["artifactID"] as? String), title: model.title, summary: model.summary)
             XCTFail("A failing printing version blocks the commit")
         } catch { XCTAssertTrue(error.localizedDescription.contains("too thin")) }
     }
