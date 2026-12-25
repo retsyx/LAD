@@ -87,6 +87,39 @@ final class ConversationProgressTests: XCTestCase {
     }
 
     @MainActor
+    func testEveryProgressMessageIsListedAndAnyOfThemStillUpdates() {
+        let feedback = CodexConversationFeedback()
+        var messages = [ChatMessage(role: "user", content: "Create an enclosure")]
+        for number in 0..<600 {
+            feedback.enqueue(CodexProgressMessage(id: "\(number)", text: "Update \(number)."), scope: "project")
+            if number % 7 == 0 { _ = feedback.apply(to: &messages) }
+        }
+        _ = feedback.apply(to: &messages)
+        XCTAssertEqual(messages.dropFirst().map(\.content), (0..<600).map { "Update \($0)." })
+        feedback.enqueue(CodexProgressMessage(id: "3", text: "Update 3 is done."), scope: "project")
+        XCTAssertTrue(feedback.apply(to: &messages).messagesChanged)
+        XCTAssertEqual(messages[4].content, "Update 3 is done.")
+        XCTAssertEqual(messages.count, 601)
+    }
+
+    /// A design that holds no more says so once, and what it lists goes on updating.
+    @MainActor
+    func testProgressEndsWithANoteWhenTheDesignHoldsNoMore() {
+        let feedback = CodexConversationFeedback()
+        var messages: [ChatMessage] = []
+        for number in 0..<5 {
+            feedback.enqueue(CodexProgressMessage(id: "\(number)", text: "Update \(number)."), scope: "project")
+            _ = feedback.apply(to: &messages) { $0 < 2 }
+        }
+        let note = "The design is full, so later progress messages are not listed."
+        XCTAssertEqual(messages.map(\.content), ["Update 0.", "Update 1.", note])
+        XCTAssertEqual(messages.map(\.role), ["assistant", "assistant", "system"])
+        feedback.enqueue(CodexProgressMessage(id: "1", text: "Update 1 is done."), scope: "project")
+        XCTAssertTrue(feedback.apply(to: &messages) { $0 < 2 }.messagesChanged)
+        XCTAssertEqual(messages.map(\.content), ["Update 0.", "Update 1 is done.", note])
+    }
+
+    @MainActor
     func testRepeatedConsecutiveCommentaryDoesNotFloodConversation() {
         let feedback = CodexConversationFeedback()
         var messages: [ChatMessage] = []

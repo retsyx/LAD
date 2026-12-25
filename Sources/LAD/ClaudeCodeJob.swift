@@ -134,7 +134,6 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     // Stream state below is touched only by the utility I/O thread.
     private var lines = AgentLineBuffer(maximumBytes: ClaudeCodeJob.maximumEventBytes)
     private var heldCommentary: CodexProgressMessage?
-    private var emittedCommentary = 0
     private var toolUses: [String: ToolUse] = [:]
     /// Agents and commands that go on after the call that started them.
     private var backgroundUses: [String: (tool: ToolUse, task: String, output: String?)] = [:]
@@ -551,8 +550,6 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private func flushCommentary() {
         guard let message = heldCommentary else { return }
         heldCommentary = nil
-        guard emittedCommentary < 256 else { return }
-        emittedCommentary += 1
         onMessage(message)
     }
 

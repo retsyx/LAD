@@ -2079,10 +2079,16 @@ final class AppState {
     private func drainGenerationFeedback(_ feedback: CodexConversationFeedback, token: UUID) {
         guard operationID == token, generationFeedback === feedback else { return }
         var conversation = messages
-        let update = feedback.apply(to: &conversation)
+        let update = feedback.apply(to: &conversation, hasRoom: hasProgressRoom)
         if update.messagesChanged { messages = conversation }
         if let latestActivity = update.activity, activity != latestActivity { activity = latestActivity }
         for event in update.events { recordTaskEvent(event) }
+    }
+
+    /// Whether a conversation of a length takes another progress message and
+    /// leaves the running request's result the room set aside for it.
+    private func hasProgressRoom(_ messages: Int) -> Bool {
+        messages < ProjectStore.maximumMessages - ProjectRoom.resultMessages && projectActivity.hasHistoryRoom()
     }
 
     private func updateSystemSleepPrevention() {
@@ -2100,7 +2106,7 @@ final class AppState {
         defer { reservedFiles = [:] }
         guard let feedback = generationFeedback else { return }
         var conversation = messages
-        let update = feedback.apply(to: &conversation)
+        let update = feedback.apply(to: &conversation, hasRoom: hasProgressRoom)
         if update.messagesChanged { messages = conversation }
         for event in update.events { recordTaskEvent(event) }
         feedback.close()

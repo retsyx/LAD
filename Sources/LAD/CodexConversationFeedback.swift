@@ -14,10 +14,10 @@ final class CodexConversationFeedback: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [String: String] = [:]
     private var order: [String] = []
-    private var knownItems: Set<String> = []
     private var messageIDs: [String: UUID] = [:]
     private var latestActivity: String?
     private var closed = false
+    private var isFull = false
     private var pendingEvents = [String: ProjectActivityEvent]()
     private var eventOrder = [String]()
 
@@ -34,8 +34,7 @@ final class CodexConversationFeedback: @unchecked Sendable {
         guard !message.text.isEmpty, message.id.utf8.count <= 1_024, scope.utf8.count <= 128 else { return }
         let key = scope + "\u{1f}" + message.id
         lock.lock(); defer { lock.unlock() }
-        guard !closed, knownItems.contains(key) || knownItems.count < 128 else { return }
-        knownItems.insert(key)
+        guard !closed else { return }
         if pending[key] == nil { order.append(key) }
         pending[key] = message.text
     }
@@ -46,13 +45,15 @@ final class CodexConversationFeedback: @unchecked Sendable {
         latestActivity = String(activity.prefix(256))
     }
 
+    /// Adds what arrived to a conversation. `hasRoom` tells whether a design
+    /// with a number of messages takes another; once it doesn't, a note says so.
     @MainActor
-    func apply(to messages: inout [ChatMessage]) -> Update {
+    func apply(to messages: inout [ChatMessage], hasRoom: (Int) -> Bool = { _ in true }) -> Update {
         lock.lock(); defer { lock.unlock() }
         var changed = false
         for key in order {
             guard let text = pending[key] else { continue }
-            if let id = messageIDs[key], let index = messages.firstIndex(where: { $0.id == id }) {
+            if let id = messageIDs[key], let index = messages.lastIndex(where: { $0.id == id }) {
                 if messages[index].content != text {
                     messages[index].content = text
                     changed = true
@@ -60,11 +61,16 @@ final class CodexConversationFeedback: @unchecked Sendable {
             } else {
                 // Repeated commentary from a new stream item adds no useful
                 // transcript entry. A later different update still gets one.
-                guard messages.last?.phase != "commentary" || messages.last?.content != text else { continue }
+                guard !isFull, messages.last?.phase != "commentary" || messages.last?.content != text else { continue }
+                changed = true
+                guard hasRoom(messages.count) else {
+                    isFull = true
+                    messages.append(ChatMessage(role: "system", content: "The design is full, so later progress messages are not listed."))
+                    continue
+                }
                 let message = ChatMessage(role: "assistant", content: text, phase: "commentary")
                 messages.append(message)
                 messageIDs[key] = message.id
-                changed = true
             }
         }
         let activity = latestActivity

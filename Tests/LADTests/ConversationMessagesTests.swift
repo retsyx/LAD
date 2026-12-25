@@ -219,6 +219,39 @@ final class ConversationMessagesTests: XCTestCase {
         XCTAssertEqual(fixture.state.messages.last?.content, content)
     }
 
+    /// A status looks only at the messages near the pane, however many
+    /// thousands the agent has written.
+    @MainActor
+    func testAStatusTakesNoLongerInALongConversation() async throws {
+        TestScreen.hold()
+        func time(_ count: Int) async throws -> Double {
+            let fixture = try Fixture()
+            defer { fixture.close() }
+            fixture.state.messages = (0..<count).map { ChatMessage(role: "assistant", content: "Update \($0) checks the hinge.", phase: "commentary") }
+            fixture.state.isWorking = true
+            defer { fixture.state.isWorking = false }
+            try await fixture.wait("The conversation shows its end.", seconds: 30) {
+                fixture.distanceFromEnd < 20.5 && fixture.documentHeight > CGFloat(count) * 50
+            }
+            await fixture.settle(for: .milliseconds(400))
+            // The least of the main thread's own time, to which other work on
+            // the Mac adds little.
+            var least = Double.infinity
+            for step in 0..<15 {
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                fixture.state.activity = "Checking \(step)…"
+                fixture.layOut()
+                await Task.yield()
+                fixture.layOut()
+                least = min(least, Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6)
+                await fixture.settle(for: .milliseconds(5))
+            }
+            return least
+        }
+        let short = try await time(100), long = try await time(5_000)
+        XCTAssertLessThan(long, short * 2, "Milliseconds for a status with 5,000 messages and with 100.")
+    }
+
     /// A message with the keyboard, as after selecting its text, stays drawn
     /// wherever the conversation scrolls, so its selection still copies.
     @MainActor
@@ -314,10 +347,10 @@ final class ConversationMessagesTests: XCTestCase {
         TestScreen.hold()
         let fixture = try Fixture()
         defer { fixture.close() }
-        fixture.state.messages = Self.conversation(60)
-        try await fixture.wait("The conversation shows its end.") { fixture.distanceFromEnd < 20.5 && fixture.documentHeight > 5_000 }
+        fixture.state.messages = Self.conversation(300)
+        try await fixture.wait("The conversation shows its end.") { fixture.distanceFromEnd < 20.5 && fixture.documentHeight > 30_000 }
         await fixture.settle(for: .milliseconds(200))
-        XCTAssertLessThan(fixture.drawn.count, 45, "Some of the messages are not drawn.")
+        XCTAssertLessThan(fixture.drawn.count, 45, "Most of the messages are not drawn.")
         // SwiftUI describes its views once something reads them aloud.
         NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: NSNumber(value: true), with: "AXEnhancedUserInterface")
         try await fixture.wait("The window is described.") { !Self.accessibilityTexts(fixture.host).isEmpty }

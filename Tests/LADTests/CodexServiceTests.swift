@@ -84,7 +84,7 @@ final class CodexServiceTests: XCTestCase {
     }
 
     @MainActor
-    func testCommentaryIsBoundedAcrossMalformedAndFragmentedProcessOutput() async throws {
+    func testEveryCommentaryMessageArrivesAcrossMalformedAndFragmentedProcessOutput() async throws {
         let longUpdate = "I’m checking clearances. " + String(repeating: "detail ", count: 1_000)
         var events = [try event("item.completed", id: "long", text: longUpdate)]
         events += try (0..<270).map { try event("item.completed", id: "update-\($0)", text: "Checked component \($0) for enclosure clearance.") }
@@ -101,7 +101,7 @@ final class CodexServiceTests: XCTestCase {
         _ = try await CodexService().generate(prompt: "Design a case", current: nil, history: [],
                                               executable: fixture.executable.path, model: "", onProgress: { _ in },
                                               onMessage: { capture.append($0) })
-        XCTAssertEqual(capture.messages.count, 257, "At most 256 separate messages plus an update to an existing item")
+        XCTAssertEqual(capture.messages.count, 272, "Every message, and an update to one of them")
         XCTAssertEqual(capture.messages.first?.text, longUpdate.trimmingCharacters(in: .whitespaces))
         XCTAssertEqual(capture.messages.last, CodexProgressMessage(id: "update-0", text: "The first component clearance is confirmed."))
     }

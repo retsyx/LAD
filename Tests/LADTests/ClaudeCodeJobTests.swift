@@ -53,6 +53,7 @@ final class ClaudeCodeJobTests: XCTestCase {
         texts = json.loads(r'''\(String(decoding: try JSONEncoder().encode([code, long]), as: UTF8.self))''')
         response = {'status': 'message', 'message': 'ANSWER', 'model': None}
         init()
+        for number in range(300): text(f'Update {number}.')
         for value in texts + ['result = None', json.dumps(response), '```json\\n' + json.dumps(response, indent=2) + '\\n```']: text(value)
         tool('t1', 'Bash', {'command': 'python3 build.py'})
         tool_result('t1', 'built')
@@ -63,7 +64,7 @@ final class ClaudeCodeJobTests: XCTestCase {
         defer { fixture.remove() }
         let capture = ClaudeCapture()
         _ = try await fixture.job(capture: capture).run(input: Data("Make a bracket".utf8))
-        XCTAssertEqual(capture.messages.map(\.text), [code, long, "result = None"])
+        XCTAssertEqual(capture.messages.map(\.text), (0..<300).map { "Update \($0)." } + [code, long, "result = None"])
     }
 
     /// Claude Code starts agents and some commands in the background: their

@@ -23,13 +23,13 @@ struct ConversationMessages: View {
     static let spacing: CGFloat = 24
 
     var body: some View {
-        ForEach(ConversationRun.runs(of: state.messages)) { run in
+        ForEach(ConversationRun.runs(of: state.messages, maximumCount: ConversationRun.sectionCount)) { run in
             let rows = ConversationRunRows(
-                state: state, texts: texts, run: run, highlights: highlights.isEmpty ? [:] : run.values(in: highlights),
-                current: current.flatMap { run.contains($0.messageID) ? $0 : nil }, marked: marked.flatMap { run.contains($0) ? $0 : nil },
-                onPreview: onPreview, onRevealLibraryDocument: onRevealLibraryDocument)
+                state: state, texts: texts, run: run, isSection: run.isMeasured, highlights: highlights, current: current,
+                marked: marked, target: target, onPreview: onPreview, onRevealLibraryDocument: onRevealLibraryDocument)
+                .rows(of: run, isSection: run.isMeasured)
             if run.isMeasured {
-                ConversationMeasuredRun(rows: rows, isTarget: target.map(run.contains) ?? false).equatable()
+                ConversationMeasuredRun(rows: rows).equatable()
             } else {
                 rows.equatable()
             }
@@ -37,9 +37,11 @@ struct ConversationMessages: View {
     }
 }
 
-/// A few consecutive messages, drawn or left out together. A message whose
-/// height is not known without drawing it, or that the user can open a file
-/// or scroll images in, is a run by itself and stays drawn.
+/// Consecutive messages, drawn or left out together. A message whose height
+/// is not known without drawing it, or that the user can open a file or
+/// scroll images in, is a run by itself and stays drawn. The conversation is
+/// made of long runs, and one near its visible part of short ones, so that
+/// neither a scroll nor a new message has to look at each of thousands.
 struct ConversationRun: Identifiable, Equatable {
     var messages: [ChatMessage]
     /// Whether the messages' heights are known without drawing them.
@@ -47,17 +49,18 @@ struct ConversationRun: Identifiable, Equatable {
 
     var id: UUID { messages[0].id }
 
+    /// The most messages in a short run and in a long one.
     static let maximumCount = 4
+    static let sectionCount = 128
 
-    static func runs(of messages: [ChatMessage]) -> [ConversationRun] {
-        var runs: [ConversationRun] = []
-        for message in messages {
-            let isMeasured = Self.isMeasured(message)
-            if isMeasured, let last = runs.last, last.isMeasured, last.messages.count < maximumCount {
-                runs[runs.count - 1].messages.append(message)
-            } else {
-                runs.append(ConversationRun(messages: [message], isMeasured: isMeasured))
-            }
+    static func runs(of messages: [ChatMessage], maximumCount: Int = maximumCount) -> [ConversationRun] {
+        var runs: [ConversationRun] = [], start = 0
+        while start < messages.count {
+            let isMeasured = Self.isMeasured(messages[start])
+            var end = start + 1
+            while isMeasured, end < messages.count, end - start < maximumCount, Self.isMeasured(messages[end]) { end += 1 }
+            runs.append(ConversationRun(messages: Array(messages[start..<end]), isMeasured: isMeasured))
+            start = end
         }
         return runs
     }
@@ -87,34 +90,55 @@ struct ConversationRun: Identifiable, Equatable {
     }
 }
 
-/// A run's messages, drawn.
+/// A run's messages, drawn. A long run draws short ones, of which it leaves
+/// out some in turn.
 private struct ConversationRunRows: View, Equatable {
     let state: AppState
     let texts: ConversationTexts
-    let run: ConversationRun
-    let highlights: [UUID: [ConversationSearchMatch]]
-    let current: ConversationSearchMatch?
-    let marked: UUID?
+    var run: ConversationRun
+    /// A long run, which stays one while it has few messages, so that more
+    /// arriving leave the views of those it has as they are.
+    var isSection: Bool
+    var highlights: [UUID: [ConversationSearchMatch]]
+    var current: ConversationSearchMatch?
+    var marked: UUID?
+    var target: UUID?
     let onPreview: (SourceAttachment) -> Void
     let onRevealLibraryDocument: (UUID) -> Void
     var onTextFocus: ((Bool) -> Void)?
 
     nonisolated static func == (one: Self, other: Self) -> Bool {
-        one.state === other.state && one.current == other.current && one.marked == other.marked &&
+        one.state === other.state && one.current == other.current && one.marked == other.marked && one.target == other.target &&
             one.highlights == other.highlights && one.run == other.run
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ConversationMessages.spacing) {
-            ForEach(run.messages) { message in
-                ConversationMessageRow(state: state, message: message, text: texts.text(for: message),
-                                       highlights: highlights[message.id], current: current?.messageID == message.id ? current : nil,
-                                       isMarked: marked == message.id, onPreview: onPreview,
-                                       onRevealLibraryDocument: onRevealLibraryDocument, onTextFocus: onTextFocus)
-                    .equatable()
-                    .id(message.id)
+            if isSection {
+                ForEach(ConversationRun.runs(of: run.messages)) { ConversationMeasuredRun(rows: rows(of: $0, isSection: false)).equatable() }
+            } else {
+                ForEach(run.messages) { message in
+                    ConversationMessageRow(state: state, message: message, text: texts.text(for: message),
+                                           highlights: highlights[message.id], current: current?.messageID == message.id ? current : nil,
+                                           isMarked: marked == message.id, onPreview: onPreview,
+                                           onRevealLibraryDocument: onRevealLibraryDocument, onTextFocus: onTextFocus)
+                        .equatable()
+                        .id(message.id)
+                }
             }
         }
+    }
+
+    /// The rows of a part of the run, with what concerns its messages only.
+    func rows(of part: ConversationRun, isSection: Bool) -> Self {
+        var rows = self
+        rows.run = part
+        rows.isSection = isSection
+        if !highlights.isEmpty { rows.highlights = part.values(in: highlights) }
+        rows.current = current.flatMap { part.contains($0.messageID) ? $0 : nil }
+        rows.marked = marked.flatMap { part.contains($0) ? $0 : nil }
+        rows.target = target.flatMap { part.contains($0) ? $0 : nil }
+        return rows
     }
 }
 
@@ -122,20 +146,19 @@ private struct ConversationRunRows: View, Equatable {
 /// while they are near the visible part of the conversation.
 private struct ConversationMeasuredRun: View, Equatable {
     let rows: ConversationRunRows
-    let isTarget: Bool
     /// The text with the keyboard, which may have a selection to copy, stays
     /// drawn wherever the conversation scrolls.
     @State private var hasTextFocus = false
     /// VoiceOver moves through the messages themselves.
     @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverEnabled
 
-    nonisolated static func == (one: Self, other: Self) -> Bool { one.isTarget == other.isTarget && one.rows == other.rows }
+    nonisolated static func == (one: Self, other: Self) -> Bool { one.rows == other.rows }
 
     var body: some View {
         ConversationRunLayout(texts: rows.texts, run: rows.run) {
             GeometryReader { geometry in
                 Group {
-                    if isTarget || hasTextFocus || isVoiceOverEnabled || Self.isNearVisible(geometry) {
+                    if rows.target != nil || hasTextFocus || isVoiceOverEnabled || Self.isNearVisible(geometry) {
                         drawn.equatable()
                     } else {
                         ConversationOmittedRun(run: rows.run, texts: rows.texts).equatable()
@@ -149,7 +172,10 @@ private struct ConversationMeasuredRun: View, Equatable {
 
     private var drawn: ConversationRunRows {
         var rows = rows
-        rows.onTextFocus = { hasTextFocus = $0 }
+        rows.onTextFocus = { [report = rows.onTextFocus] in
+            hasTextFocus = $0
+            report?($0)
+        }
         return rows
     }
 
@@ -162,16 +188,25 @@ private struct ConversationMeasuredRun: View, Equatable {
     }
 }
 
-/// Gives a run the size its messages take drawn at the proposed width.
+/// Gives a run the size its messages take drawn at the proposed width. The
+/// conversation asks for it at several widths each time its end moves.
 private struct ConversationRunLayout: Layout {
     let texts: ConversationTexts
     let run: ConversationRun
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        run.size(texts: texts, conversationWidth: proposal.replacingUnspecifiedDimensions().width)
+    /// Sizes by width, forgotten when the run changes.
+    func makeCache(subviews: Subviews) -> [CGFloat: CGSize] { [:] }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGFloat: CGSize]) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions().width
+        if let known = cache[width] { return known }
+        if cache.count >= 8 { cache = [:] }
+        let size = run.size(texts: texts, conversationWidth: width)
+        cache[width] = size
+        return size
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGFloat: CGSize]) {
         for subview in subviews {
             subview.place(at: bounds.origin, proposal: ProposedViewSize(width: proposal.width, height: bounds.height))
         }

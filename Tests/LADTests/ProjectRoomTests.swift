@@ -70,6 +70,38 @@ final class ProjectRoomTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: url).messages.map(\.id), state.messages.map(\.id))
     }
 
+    /// An agent that writes without end leaves the room its answer needs.
+    @MainActor
+    func testARequestWhoseProgressFillsTheConversationIsStillSaved() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let codex = try FakeCodex(body: """
+        /usr/bin/python3 -c 'import json
+        for number in range(400):
+            item = {"id": f"update-{number}", "type": "agent_message", "phase": "commentary", "text": f"Update {number}."}
+            print(json.dumps({"type": "item.completed", "item": item}), flush=True)'
+        printf '%s' '{"status":"message","message":"The bore is 16 mm wide.","model":null}' > model.json
+        """)
+        defer { codex.remove() }
+        fixture.preferences.defaults.set(codex.executable.path, forKey: CodexExecutable.preferenceKey)
+        let state = fixture.state()
+        let limit = ProjectStore.maximumMessages - ProjectRoom.requestMessages
+        state.messages = (0..<limit).map { ChatMessage(role: "user", content: "Note \($0)") }
+        state.prompt = "How wide is the bore?"
+        state.submit()
+        try await fixture.waitForWork(state)
+        XCTAssertNil(state.error)
+        let added = state.messages.dropFirst(limit).map(\.content)
+        XCTAssertEqual(added.first, "How wide is the bore?")
+        XCTAssertEqual(added.dropFirst().dropLast(2), (0..<(ProjectRoom.requestMessages - ProjectRoom.resultMessages - 1)).map { "Update \($0)." }[...])
+        XCTAssertEqual(added.suffix(2), ["The design is full, so later progress messages are not listed.", "The bore is 16 mm wide."])
+        await state.prepareToQuit()
+        XCTAssertFalse(state.hasUnsavedChanges, state.saveStatus ?? "")
+        let url = try XCTUnwrap(state.projectURL)
+        ProjectPackage.discardSession(at: url)
+        XCTAssertEqual(try ProjectStore.read(from: url).messages.map(\.id), state.messages.map(\.id))
+    }
+
     @MainActor
     func testARequestNeedsRoomForItsActivity() async throws {
         let fixture = try Fixture()

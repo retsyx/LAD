@@ -15,6 +15,8 @@ struct ProjectRoom {
     static let resultFileBytes = 16_000_000
     static let resultMetadataBytes = 24_000_000
     static let resultEvents = 100
+    /// What progress messages leave for the request's result, notes and answers.
+    static let resultMessages = 70
     /// What a request's result in turn leaves for the last of its activity.
     static let minimumFileBytes = 1_000_000
     /// The queue is saved in the manifest, beside the draft and the library.

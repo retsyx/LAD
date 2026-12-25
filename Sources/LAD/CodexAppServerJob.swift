@@ -675,7 +675,6 @@ final class CodexAppServerJob: @unchecked Sendable {
         let bytes = message.text.utf8.count, emitted = emittedCommentary[id]
         if !completed, bytes > 4_000, let emitted, Date().timeIntervalSince(emitted.date) < Double(bytes) / 100_000 { return }
         guard let visible = AgentCommentary.visibleText(message.text, isComplete: completed), emitted?.text != visible else { return }
-        guard emittedCommentary.count < 256 || emitted != nil else { return }
         emittedCommentary[id] = (visible, Date())
         onMessage(CodexProgressMessage(id: id, text: visible))
     }
