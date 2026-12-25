@@ -44,6 +44,54 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: ordinary), "Another recipe cannot bypass an existing body-producing reconstruction task")
     }
 
+    /// What the design agent reads of an edit that fails names the operation, the
+    /// body and the line, and nothing of where LAD keeps its files.
+    @MainActor
+    func testARefusedEditTellsTheAgentWhichOperationBodyAndLineFailed() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-reconstruction-refusals-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: nil, currentPreview: nil,
+                                      engine: EngineService())
+        defer { tools.cancel() }
+        func write(_ value: Any, _ path: String) throws {
+            try JSONSerialization.data(withJSONObject: value).write(to: root.appendingPathComponent(path))
+        }
+        try write(["vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
+                   "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]], "source.json")
+        let opened = try object(try await tools.handle(name: "lad_mesh_open_reference", arguments: ["path": "source.json", "units": "mm", "maxDeviation": 0.03]))
+        let context = try XCTUnwrap(opened["contextID"] as? String), revision = try XCTUnwrap(opened["revisionID"] as? String)
+        func refusal(_ edit: [String: Any], program: String? = nil) async throws -> String? {
+            try write(edit, "edit.json")
+            var arguments = ["contextID": context, "revisionID": revision, "editPath": "edit.json"]
+            if let program {
+                try Data(program.utf8).write(to: root.appendingPathComponent("program.py"))
+                arguments["programPath"] = "program.py"
+            }
+            let reply = try object(try await tools.handle(name: "lad_mesh_try_edit", arguments: arguments))
+            let message = (reply["diagnostics"] as? [[String: Any]])?.first?["message"] as? String
+            XCTAssertFalse(message?.contains(root.lastPathComponent) == true || message?.contains("/") == true, message ?? "")
+            return message
+        }
+        func box(_ operation: String, _ body: String) -> [String: Any] {
+            ["kind": "body", "operation": operation, "target_body": body, "tool": ["family": "box", "geometry": ["size": [2, 3, 4]]]]
+        }
+        let unknown = try await refusal(["operation": "group", "edits": [box("create", "plate"), box("cut", "lid")]])
+        XCTAssertEqual(unknown, "operation 1: cut: target_body 'lid' does not exist; the bodies are: plate")
+        let nothingLeft = try await refusal(["operation": "group", "edits": [box("create", "plate"), box("cut", "plate")]])
+        XCTAssertEqual(nothingLeft, "Python design: ValueError: operation 1: cut plate: [INVALID_BODY] plate: operation must produce one closed physical solid; automatic split rebinding is unavailable")
+        let fit = try await refusal(["kind": "body", "operation": "create", "tool": ["fit_candidate": "fit-mistyped"]])
+        XCTAssertEqual(fit, "operation 0: create: tool.fit_candidate must be the id of a candidate that lad_mesh_fit returned for this reference")
+        let replacement: [String: Any] = ["kind": "body", "operation": "program_replace"]
+        let line = try await refusal(replacement, program: "import cadquery as cq\n\nresult = cq.Workplane().box(1, 2, height)\n")
+        XCTAssertEqual(line, "Python design at line 3: NameError: name 'height' is not defined")
+        let reading = try await refusal(replacement, program: "import cadquery as cq\nresult = cq.importers.importStep('part.step')\n")
+        XCTAssertEqual(reading, "programPath: line 2 uses importStep, but a reconstruction program must construct its geometry directly and replay without generated geometry or external files")
+    }
+
     /// macOS reads a number below the range of a double as infinity, which it
     /// then cannot write: trying to stops LAD.
     @MainActor

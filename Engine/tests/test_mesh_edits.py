@@ -697,7 +697,7 @@ class ProgramEditTests(unittest.TestCase):
                 with self.assertRaises(EditError) as caught:
                     compile_edit(CONTEXT, empty_revision(), edit)
                 self.assertEqual(caught.exception.code, code)
-                self.assertEqual(caught.exception.details['operation_index'], 0)
+                self.assertTrue(str(caught.exception).startswith('operation 0: '), caught.exception)
         with self.assertRaises(EditError) as caught:
             compile_edit({'units': 'inch'}, empty_revision(), box_create())
         self.assertEqual(caught.exception.code, 'UNSUPPORTED_UNITS')

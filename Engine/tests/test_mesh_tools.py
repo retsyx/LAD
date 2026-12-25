@@ -264,6 +264,42 @@ class IterativeMeshToolTests(unittest.TestCase):
             self.assertNotIn("unprocessed_triangle_ids",coverage)
             self.assertEqual(sum(last-first+1 for first,last in coverage["unprocessed_triangle_ranges"]),coverage["unprocessed_triangle_count"])
 
+    def test_a_failure_names_its_operation_and_body_and_the_line_of_the_program_that_the_agent_has(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
+            context=opened["payload"]["context"];empty=(opened["payload"]["revision"],{})
+            def attempt(state,edit,program=None):
+                metadata,record,folder=calls.call("try_edit",contextAsset=context,revisionAsset=state[0],editAsset=edit,**state[1],**({"programAsset":program} if program else {}))
+                self.assertEqual(metadata["diagnostics"],record["diagnostics"])
+                self.assertNotIn(directory,json.dumps(record["diagnostics"]))
+                made={key:value for key,value in (record["payload"] or {}).items() if key not in ("quick_comparison","base_revision","commit_eligible","state")}
+                return (record["diagnostics"] or [{"code":None,"message":None}])[0],({**made,"id":"r1"},{"brepAsset":(folder/"model.brep").read_bytes()} if (folder/"model.brep").exists() else {})
+            def refused(state,edit,code,message,program=None):
+                issue,_=attempt(state,edit,program);self.assertEqual((issue["code"],issue["message"]),(code,message))
+            box=lambda *size:{"family":"box","geometry":{"size":[*size]}}
+            create={"kind":"body","operation":"create","tool":box(2,3,4)}
+            hole={"kind":"body","operation":"cut","target_body":"body-main","feature_id":"hole","tool":{"family":"cylinder","geometry":{"origin":[1,1,0],"axis":[0,0,1],"radius":{"parameter":"bore","value":.5}},"extent":{"mode":"through_all"}}}
+            one="operation must produce one closed physical solid; automatic split rebinding is unavailable"
+            # The steps of this edit have no line in a program that the agent has.
+            refused(empty,{"operation":"group","edits":[create,hole,{**create,"operation":"cut","target_body":"body-main"}]},"INVALID_BODY",f"Python design: ValueError: operation 2: cut body-main: [INVALID_BODY] body-main: {one}")
+            _,drilled=attempt(empty,{"operation":"group","edits":[create,hole]})
+            update=lambda **values:{"kind":"body","operation":"update_parameters","values":values}
+            step="    raise ValueError('operation 1: cut body-main (hole)'";line=1+next(index for index,text in enumerate(drilled[0]["script"].split("\n")) if text.startswith(step))
+            refused(drilled,update(bore=9),"INVALID_BODY",f"Python design at line {line} of the revision's program: ValueError: operation 1: cut body-main (hole): [INVALID_BODY] body-main: {one}")
+            # The lines of a new program are those of the file, and later those of the revision's program.
+            replace={"kind":"body","operation":"program_replace"}
+            own=b'"""A plate."""\n_lad_recon_parameters = {"width": 2}\nwidth = _lad_recon_parameters["width"]\nif width > 5:\n    raise ValueError("too wide")\nresult = cq.Workplane().box(width, 3, 4)\n'
+            refused(empty,replace,"INVALID_BODY","Python design at line 5: ValueError: too wide",own.replace(b": 2}",b": 6}"))
+            _,authored=attempt(empty,replace,own)
+            line=1+authored[0]["script"].split("\n").index('    raise ValueError("too wide")');self.assertGreater(line,5)
+            refused(authored,update(width=6),"INVALID_BODY",f"Python design at line {line} of the revision's program: ValueError: too wide")
+            refused(empty,replace,"INVALID_PROGRAM","programPath: line 6 uses importStep, but a reconstruction program must construct its geometry directly and replay without generated geometry or external files",
+                    own.replace(b"cq.Workplane().box(width, 3, 4)",b"cq.importers.importStep('part.step')"))
+            refused(empty,replace,"INVALID_PROGRAM","programPath: line 3 is not UTF-8 text",own.replace(b"width = ",b"# gr\xf6\xdfe\nwidth = ",1))
+            two={**replace,"body_ids":["plate","pin"],"body_bindings":{"plate":"result","pin":"width"}}
+            refused(empty,two,"INVALID_BODY","Python design: ValueError: [INVALID_BODY] pin: expected a CadQuery/OCP shape",own)
+
     def test_a_requirement_that_is_not_mandatory_is_reported_and_decides_nothing(self):
         # The part is one body of 24 mm3, so the first two fail.
         two={"id":"two","kind":"body_count","count":2};heavy={"id":"heavy","kind":"volume","minimum":30};one={"id":"one","kind":"body_count","count":1}

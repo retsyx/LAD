@@ -248,12 +248,17 @@ def _target(revision,directory,spec):
     return target
 
 
-def _self_contained(script):
-    tree=ast.parse(script)
+def _self_contained(script,numbers):
+    """Refuse a program that reads geometry instead of building it. `numbers` are those of its lines for the agent."""
+    from mesh_edits import EditError
+    found=[]
     forbidden={"imported_assets","imported_model","open","importBrep","importStep","importShape","Read_s","Read","read","read_text","read_bytes"}
-    for node in ast.walk(tree):
-        if isinstance(node,ast.Name) and node.id in forbidden or isinstance(node,ast.Attribute) and node.attr in forbidden|{"importers"}:
-            raise ValueError("Reconstruction programs must construct geometry directly and replay without generated geometry or external files")
+    for node in ast.walk(ast.parse(script)):
+        if isinstance(node,ast.Name) and node.id in forbidden:found.append((node.lineno,node.id))
+        elif isinstance(node,ast.Attribute) and node.attr in forbidden|{"importers"}:found.append((node.end_lineno,node.attr))
+    if found:
+        line,name=min(found)
+        raise EditError("INVALID_PROGRAM",f"programPath: line {numbers[line-1]} uses {name}, but a reconstruction program must construct its geometry directly and replay without generated geometry or external files")
 
 
 def _dependencies(record,context,revision):
@@ -298,12 +303,12 @@ def _summary(result):
     return {**_compact({key:value for key,value in result.items() if key!="payload"}),"payload":listed}
 
 
-def _in_authored_lines(message,numbers):
-    """A build error with the line number that the author of a replacing program sees, not that among LAD's own lines."""
-    def own(found):
+def _in_known_lines(message,numbers,program):
+    """A build error with the line of the program that the agent has, or without one where the line is LAD's own."""
+    def known(found):
         place=int(found[1])-1;number=numbers[place] if place<len(numbers) else None
-        return f" at line {number}" if number else ""
-    return re.sub(r"(?<=^Python design) at line (\d+)",own,message) if numbers else message
+        return f" at line {number}{program}" if number else ""
+    return re.sub(r"(?<=^Python design) at line (\d+)",known,message)
 
 
 def _refused_export(context,verified):
@@ -401,7 +406,7 @@ def _perform(spec,directory,output,threads,worker,results):
     from mesh_inspect import inspect
     from mesh_fit import fit
     from mesh_compare import compare,check_requirements,audit_body
-    from mesh_edits import compile_edit
+    from mesh_edits import compile_edit,EditError
     operation=spec.get("operation")
     options=spec.get("options",{})
     if not isinstance(options,dict):raise ValueError("Tool options must be an object")
@@ -435,7 +440,11 @@ def _perform(spec,directory,output,threads,worker,results):
             result=finished(compare(context,target,**options,resolve_evidence=evidence_finder(),deadline=results.stop,interim=lambda report:results.interim(finished(report))))
         elif operation=="mesh_try_edit":
             edit=read_json(directory,spec["editAsset"],2_000_000)
-            if spec.get("programAsset"):edit["program"]=read_asset(directory,spec["programAsset"],worker.MAX_SCRIPT_BYTES).read_text()
+            if spec.get("programAsset"):
+                try:edit["program"]=read_asset(directory,spec["programAsset"],worker.MAX_SCRIPT_BYTES).read_text(encoding="utf-8")
+                except UnicodeDecodeError as error:
+                    line=error.object.count(b"\n",0,error.start)+1
+                    raise EditError("INVALID_PROGRAM",f"programPath: line {line} is not UTF-8 text") from None
             fits=read_json(directory,spec["fitsAsset"]) if spec.get("fitsAsset") else []
             def resolve_fit(ref,*_args):
                 record=next((item for item in fits if item["id"]==ref),None)
@@ -449,7 +458,7 @@ def _perform(spec,directory,output,threads,worker,results):
                      "geometry_hash":revision.get("geometry_hash"),"representation":{"status":"reconstructed_brep",
                      "method":"authored_program" if plan["authored_program"] is not None else "typed_cad_construction","source_hash":context["source_hash"]}}
             preview.pop("program",None)
-            if script:_self_contained(script)
+            if script:_self_contained(script,numbers)
             try:
                 shape=target["shape"]
                 stats={}
@@ -494,7 +503,7 @@ def _perform(spec,directory,output,threads,worker,results):
                 result=envelope(context,preview,"ok" if preview["commit_eligible"] else "partial",dependencies=[revision["id"]])
             except (ValueError,RuntimeError) as error:
                 preview.update(state="failed",commit_eligible=False,script=None)
-                result=envelope(context,preview,"partial",[diagnostic("INVALID_BODY",_in_authored_lines(str(error),numbers))],[revision["id"]])
+                result=envelope(context,preview,"partial",[diagnostic("INVALID_BODY",_in_known_lines(str(error),numbers,"" if "program" in edit else " of the revision's program"))],[revision["id"]])
                 script=None
         elif operation=="mesh_export_step":
             comparison=read_json(directory,spec["comparisonAsset"])

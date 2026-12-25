@@ -64,20 +64,19 @@ _COPIED_LOOP = ('observed', 'inferred_closing_segment', 'inferred_axis_closure')
 
 
 class EditError(ValueError):
-    def __init__(self, code, message, **details):
+    """What is wrong with an edit. Only the code and the message reach the agent, so the message says it all."""
+
+    def __init__(self, code, message):
         super().__init__(message)
-        self.code, self.details = code, details
+        self.code = code
 
 
-def _fail(code, message, **details):
-    raise EditError(code, message, **details)
+def _fail(code, message):
+    raise EditError(code, message)
 
 
 def _need(name, expected, value=None, code='INVALID_EDIT'):
-    """Refuse the value of a key, given by its path in the edit, and say what belongs there.
-
-    Only an error's code and message reach the agent, so the message says it all.
-    """
+    """Refuse the value of a key, given by its path in the edit, and say what belongs there."""
     _fail(code, f'{name} is missing; it must be {expected}' if value is None else f'{name} must be {expected}')
 
 
@@ -207,7 +206,7 @@ def _py(value):
     return repr(value)
 
 
-def _lad_recon_shape(value):
+def _lad_recon_shape(value, body_id):
     from OCP.TopoDS import TopoDS_Shape
     if isinstance(value, TopoDS_Shape):
         return cq.Shape.cast(value)
@@ -216,17 +215,17 @@ def _lad_recon_shape(value):
     if isinstance(value, cq.Workplane):
         values = value.vals()
         if not values or any(not isinstance(item, cq.Shape) for item in values):
-            raise ValueError('[INVALID_BODY] Workplane must contain CAD shapes')
+            raise ValueError(f'[INVALID_BODY] {body_id}: Workplane must contain CAD shapes')
         return values[0] if len(values) == 1 else cq.Compound.makeCompound(values)
     if not isinstance(value, cq.Shape):
-        raise ValueError('[INVALID_BODY] Expected a CadQuery/OCP shape')
+        raise ValueError(f'[INVALID_BODY] {body_id}: expected a CadQuery/OCP shape')
     return value
 
 
 def _lad_recon_one(value, body_id):
     from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_SOLID
     from OCP.TopoDS import TopoDS_Iterator
-    shape = _lad_recon_shape(value)
+    shape = _lad_recon_shape(value, body_id)
     def only_solids(native):
         if native.ShapeType() == TopAbs_SOLID:
             return True
@@ -470,7 +469,7 @@ def _seed(program, state):
     try:
         tree = ast.parse(program)
     except SyntaxError as error:
-        _fail('INVALID_PROGRAM', 'Complete CAD program is not valid Python', line=error.lineno)
+        _fail('INVALID_PROGRAM', f"Line {error.lineno} of the revision's program is not valid Python")
     nodes = [node for node in tree.body if isinstance(node, ast.Assign) and
              any(isinstance(target, ast.Name) and target.id == _PARAMETER_NAME for target in node.targets)]
     if len(nodes) != 1:
@@ -609,7 +608,7 @@ def _fit_tool(tool, resolve_fit, families):
     if member_id is not None:
         _identity(member_id, 'tool.member_id')
     if resolve_fit is None:
-        _fail('STALE_DEPENDENCY', 'Fit candidate resolver is unavailable', fit_candidate=identity)
+        _fail('STALE_DEPENDENCY', 'Fit candidate resolver is unavailable')
     candidate = resolve_fit(identity, member_id)
     if not isinstance(candidate, dict):
         _need('tool.fit_candidate', 'the id of a candidate that lad_mesh_fit returned for this reference', identity, 'STALE_DEPENDENCY')
@@ -1211,7 +1210,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 program = _header(state)
                 state['generated_program'] = True
             elif not state['generated_program'] and state['body_ids']:
-                program, _ = _custom_program(program, state['body_ids'], None, state)
+                program, numbers = _custom_program(program, state['body_ids'], None, state)
                 state['generated_program'] = True
             if not state['generated_program']:
                 _fail('STALE_DEPENDENCY', 'Base body program has no semantic body bindings')
@@ -1270,12 +1269,13 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                               'native_feature_rebinding': 'not_assumed'})
             changes['body'] = True
         except EditError as error:
-            error.details.setdefault('operation_index', index)
             named = f': {action}' if isinstance(action, str) and action in (*_OPERATIONS, 'add') else ''
             error.args = (f'operation {index}{named}: {error}',)
             raise
     if program and len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Complete replay program exceeds the worker source budget; source was not truncated')
+    if numbers is None:  # What the revision's program has stays in its lines.
+        numbers = range(1, 1+len(_lines(revision.get('script') or '')))
     # A construction-only edit preserves the existing complete program verbatim.
     if not changes['body']:
         program = revision.get('script') or None
