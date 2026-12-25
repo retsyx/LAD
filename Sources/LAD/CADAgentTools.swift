@@ -1656,6 +1656,14 @@ final class CADAgentTools {
         return artifact.print == (view.printVersion == true) || artifact.preview?.printVersion != true
     }
 
+    /// Whether the parts of the view's geometry stand where the view showed them.
+    private func stands(_ preview: PreviewMesh, asIn view: ProjectRequestView, printLayout: Bool) -> Bool {
+        guard !printLayout else { return false }
+        guard let motion = preview.assemblyMotion else { return true }
+        let shown = motion.independentPositions(preview.assemblyPose?.positions ?? [:])
+        return (view.jointPositions ?? [:]).allSatisfy { abs((shown[$0.key] ?? .infinity) - $0.value) <= 1e-6 }
+    }
+
     private func solids(ofParts ids: [String], in artifact: Artifact) -> (solids: Set<Int>, unmapped: [String]) {
         let nodes = Dictionary(artifact.parts.flatMap(\.flattened).map { ($0.id, $0) }) { first, _ in first }
         var solids = Set<Int>(), unmapped: [String] = []
@@ -1918,16 +1926,26 @@ final class CADAgentTools {
         } else if let scene, shownDemonstration?.scripts(.highlight) == true {
             highlight.groups = scene.highlight.groups
             demonstrated.insert("highlight")
-        } else if let view, let shown = view.demonstration, !omit.contains("demonstration") {
-            let groups = shown.highlight ?? []
+        }
+        if let view, let shown = view.demonstration, !omit.contains("demonstration") {
+            // An explicit highlight replaces the recorded groups, and nothing else.
+            let groups = arguments["highlight"] == nil ? shown.highlight ?? [] : []
+            let dimensions = shown.dimensions ?? []
+            var recorded = CADAgentHighlight()
             if matches {
-                highlight = ProjectDemonstrationTargets.highlight(groups, dimensions: shown.dimensions ?? [], nodes: artifact.parts,
-                                                                  topology: preview.topology, solidCount: preview.solids)
+                recorded = ProjectDemonstrationTargets.highlight(groups, dimensions: dimensions, nodes: artifact.parts,
+                                                                 topology: preview.topology, solidCount: preview.solids)
+                if !stands(preview, asIn: view, printLayout: printLayout) {
+                    // A distance between two parts holds only where they stood.
+                    let moved = recorded.dimensions.filter { $0.fromSolid != $0.toSolid }
+                    recorded.dimensions.removeAll { moved.contains($0) }
+                    if !moved.isEmpty { unmapped["demonstrationDimensions"] = moved.map(\.text) }
+                }
                 ghosted = ProjectDemonstrationTargets.solids(ofParts: shown.ghostedPartIDs ?? [], in: artifact.parts)
             } else {
                 // Other geometry keeps parts by stable ID; features stay behind.
                 var missing = [String]()
-                highlight.groups = groups.map { group in
+                recorded.groups = groups.map { group in
                     let mapped = solids(ofParts: group.parts.map(\.partID), in: artifact)
                     missing += mapped.unmapped
                     return CADAgentHighlight.Group(label: group.label, solids: mapped.solids)
@@ -1939,10 +1957,14 @@ final class CADAgentTools {
                 let features = groups.flatMap(\.features).map(\.id.id)
                 if !features.isEmpty { unmapped["demonstrationFeatures"] = features }
                 // Dimensions hold only on the geometry they were measured on.
-                if let dimensions = shown.dimensions, !dimensions.isEmpty { unmapped["demonstrationDimensions"] = dimensions.map(\.text) }
+                if !dimensions.isEmpty { unmapped["demonstrationDimensions"] = dimensions.map(\.text) }
             }
-            if !highlight.isEmpty || !ghosted.isEmpty { applied.insert("demonstration") }
+            if !recorded.isEmpty || !ghosted.isEmpty { applied.insert("demonstration") }
+            if arguments["highlight"] == nil { highlight.groups = recorded.groups }
+            highlight.dimensions = recorded.dimensions
         }
+        // The agent highlights a translucent part to see it.
+        if arguments["highlight"] != nil { ghosted.subtract(highlight.solids) }
         // A step's dimensions hold at the pose they were measured at.
         if let scene, let staged = shownDemonstration, staged.scripts(.dimensions),
            !staged.scripts(.pose) || demonstrated.contains("pose") {

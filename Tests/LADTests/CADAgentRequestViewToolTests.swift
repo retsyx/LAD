@@ -129,6 +129,90 @@ final class CADAgentRequestViewToolTests: XCTestCase {
         }
     }
 
+    /// The agent's highlight replaces the demonstration's highlight; what else it showed stays.
+    @MainActor
+    func testAnExplicitHighlightKeepsTheDemonstrationsTranslucentPartsAndDimensions() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, parts: fixture.parts)
+        func part(_ id: String, _ solid: Int) -> ProjectSelectedPart {
+            ProjectSelectedPart(partID: id, name: id, path: [id], solidIndex: solid)
+        }
+        func recordedFace(_ id: String, _ solid: Int) -> ProjectSelectedFeature {
+            ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: solid, localIndex: 0), partID: id, partName: id,
+                                   partPath: [id], anchor: ProjectSelectionAnchor(geometryType: "PLANE"))
+        }
+        // From the left, the translucent base covers the lid, 2 mm behind it.
+        func viewport(yaw: Double) -> ProjectRequestViewport {
+            var viewport = Self.front
+            viewport.yaw = yaw; viewport.distance /= 4
+            return viewport
+        }
+        let shown = ProjectRequestDemonstration(responseMessageID: UUID(), step: 0,
+            highlight: [ProjectDemonstrationHighlightGroup(label: "Shown", features: [recordedFace("base", 0)])], ghostedPartIDs: ["base"],
+            dimensions: [ProjectDemonstrationDimension(label: "Gap",
+                from: ProjectDemonstrationDimension.End(part: part("base", 0), point: [-1, 0, 0]),
+                to: ProjectDemonstrationDimension.End(part: part("lid", 1), point: [1, 0, 0]), value: 2)])
+        let left = ProjectRequestView(revisionID: revision.id, jointPositions: ["slide": 0], viewport: viewport(yaw: .pi), demonstration: shown)
+        var front = left
+        front.id = UUID(); front.viewport = viewport(yaw: -.pi / 2)
+        // The same view of a version with other geometry.
+        let older = ProjectRevision(model: Self.model("result = None"), parts: fixture.parts)
+        var olderView = left
+        olderView.id = UUID(); olderView.revisionID = older.id
+        let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+            currentPreview: fixture.preview, engine: EngineService(), requestViews: [left, front, olderView],
+            versions: ProjectVersionContext(revisions: [revision, older], selectedRevisionID: revision.id),
+            partLayout: PartLayout(nodes: fixture.parts), partColors: ["base": Self.blue, "lid": Self.red])
+        func render(_ view: ProjectRequestView, _ arguments: [String: Any]) async throws
+            -> (metadata: [String: Any], image: NSBitmapImageRep) {
+            let result = try await tools.handle(name: "lad_render", arguments: arguments.merging(
+                ["artifactID": "current", "requestView": view.id.uuidString]) { $1 })
+            return (result.metadata, try bitmap(result))
+        }
+        func ghosted(_ metadata: [String: Any]) -> [Int]? { metadata["ghostedSolidIndices"] as? [Int] }
+        func dimensions(_ metadata: [String: Any]) -> [String]? { (metadata["dimensions"] as? [[String: Any]])?.compactMap { $0["shows"] as? String } }
+        func labels(_ metadata: [String: Any]) -> [String?]? { (metadata["highlight"] as? [[String: Any]])?.map { $0["label"] as? String } }
+        func unmapped(_ metadata: [String: Any]) -> [String: [String]]? { (metadata["requestView"] as? [String: Any])?["unmapped"] as? [String: [String]] }
+        let lid: [String: Any] = ["highlight": [["label": "Lid", "parts": ["lid"]]]]
+
+        let behind = try await render(left, lid)
+        XCTAssertEqual(ghosted(behind.metadata), [0])
+        XCTAssertEqual(labels(behind.metadata), ["Lid"], "The recorded groups are replaced.")
+        XCTAssertEqual(dimensions(behind.metadata), ["Gap 2 mm"])
+        XCTAssertNil(unmapped(behind.metadata))
+        XCTAssertGreaterThan(try color(behind.image, x: 5, z: -2.5).greenComponent, 0.35, "The highlighted lid shows through the base.")
+        let gap = try await render(front, lid)
+        XCTAssertTrue(try isDrawn(gap.image, x: 0, z: 0), "The dimension between the parts is drawn.")
+
+        // Without the demonstration only the agent's own highlight is left.
+        let omitted = try await render(left, lid.merging(["omit": ["demonstration"]]) { $1 })
+        XCTAssertNil(ghosted(omitted.metadata))
+        XCTAssertNil(dimensions(omitted.metadata))
+        XCTAssertEqual(labels(omitted.metadata), ["Lid"])
+        XCTAssertLessThan(try color(omitted.image, x: 5, z: -2.5).greenComponent, 0.25)
+
+        // A translucent part the agent highlights is there to be seen.
+        let housing = try await render(left, ["highlight": [["parts": ["base"]]]])
+        XCTAssertNil(ghosted(housing.metadata))
+        XCTAssertEqual(dimensions(housing.metadata), ["Gap 2 mm"])
+
+        let face = try await render(left, ["highlight": [["features": [["kind": "face", "solidIndex": 0, "localIndex": 0]]]]])
+        XCTAssertEqual(ghosted(face.metadata), [0], "A highlighted face shows on a translucent part.")
+
+        // The distance is that of the recorded pose.
+        let moved = try await render(front, lid.merging(["jointPositions": ["slide": 2]]) { $1 })
+        XCTAssertEqual(ghosted(moved.metadata), [0])
+        XCTAssertNil(dimensions(moved.metadata))
+        XCTAssertEqual(unmapped(moved.metadata), ["demonstrationDimensions": ["Gap 2 mm"]])
+        let same = try await render(front, lid.merging(["jointPositions": ["slide": 0]]) { $1 })
+        XCTAssertEqual(dimensions(same.metadata), ["Gap 2 mm"])
+
+        let mapped = try await render(olderView, lid)
+        XCTAssertEqual(ghosted(mapped.metadata), [0])
+        XCTAssertEqual(unmapped(mapped.metadata), ["demonstrationDimensions": ["Gap 2 mm"]], "The replaced groups are not reported.")
+    }
+
     /// Looks along +Y with 40 mm of the XZ plane from top to bottom.
     private static let front = ProjectRequestViewport(width: 400, height: 400, scale: 1, display: .shaded, grid: false,
         orthographic: true, target: [0, 0, 0], yaw: -.pi / 2, elevation: 0, roll: 0, distance: 20 / CameraRig().tangent)

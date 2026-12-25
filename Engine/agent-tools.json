@@ -676,7 +676,7 @@
             ]
           },
           "uniqueItems": true,
-          "description": "Aspects of requestView not to apply."
+          "description": "Aspects of requestView not to apply. The demonstration is its highlight, translucent parts, dimensions and explode."
         },
         "demonstration": {
           "type": "object",
@@ -764,7 +764,7 @@
             },
             "additionalProperties": false
           },
-          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported."
+          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported. They replace only the highlight of a demonstration step shown here or in requestView: its translucent parts and dimensions stay, except that a part listed here is drawn at its own opacity."
         },
         "view": {
           "type": "string",
@@ -960,7 +960,7 @@
             ]
           },
           "uniqueItems": true,
-          "description": "Aspects of requestView not to apply."
+          "description": "Aspects of requestView not to apply. The demonstration is its highlight, translucent parts, dimensions and explode."
         },
         "demonstration": {
           "type": "object",
@@ -1048,7 +1048,7 @@
             },
             "additionalProperties": false
           },
-          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported."
+          "description": "Groups of parts and features to draw in the agent highlight color, each with an optional callout label, as lad_demonstrate shows them. Unknown parts and features are reported. They replace only the highlight of a demonstration step shown here or in requestView: its translucent parts and dimensions stay, except that a part listed here is drawn at its own opacity."
         },
         "view": {
           "type": "string",
