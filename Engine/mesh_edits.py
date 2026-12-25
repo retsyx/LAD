@@ -14,6 +14,7 @@ import copy
 import inspect
 import io
 import math
+import re
 import sys
 
 from assembly_motion import MAX_NAME_CHARACTERS, TEXT_FORMATS
@@ -23,6 +24,7 @@ from mesh_compare import REQUIREMENT_KEYS
 VERSION = 'program-edits-1'
 _PARAMETER_NAME = '_lad_recon_parameters'
 _MARKER = '# LAD complete reconstruction program: program-edits-1'
+_AUTHORED = '# Complete caller-authored CAD program'
 _MAX_SCRIPT_BYTES = 200_000  # Same complete-source limit as worker.validate_spec.
 _POINT, _DIRECTION = 'three numbers [x, y, z]', 'a direction [x, y, z] other than zero'
 
@@ -899,6 +901,100 @@ def _merge_requirements(state, edit, prefix=''):
                 old.append(copy.deepcopy(record))
 
 
+def _parameters_in(value):
+    """The names of the parameters that normalized data refers to."""
+    if isinstance(value, dict) and set(value) == {'parameter'}:
+        return {value['parameter']}
+    inner = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    return {name for item in inner for name in _parameters_in(item)}
+
+
+def _given_parameters(node, alone, bindings):
+    """The values in a program's own dictionary of parameters, which are those that its author wants."""
+    where = f'programPath: line {node.lineno}: {_PARAMETER_NAME}'
+    try:
+        values = ast.literal_eval(node.value) if alone and len(node.targets) == 1 else None
+    except (ValueError, TypeError):
+        values = None
+    if not isinstance(values, dict):
+        _need(where, 'a dictionary with the name and number of each parameter, and alone on its lines', node, 'INVALID_PROGRAM')
+    for key, value in values.items():
+        place = f'{where}[{key!r}]'
+        _identity(key, place)
+        value = values[key] = _plain_number(value, place)
+        binding = bindings.setdefault(key, {'value': value, 'requirements': [], 'fixed': False})
+        if binding.get('fixed') and binding['value'] != value:
+            _fail('CONSTRAINT_CONFLICT', f'{place} cannot change, because the parameter is fixed')
+        binding['value'] = value
+        _check_parameter(key, binding, place)
+    return values
+
+
+def _take_header(tree, lines, prefix_end, state):
+    """The numbers of a program's lines without those of LAD's header. The parameters of the program become those of the state.
+
+    An edited copy of a revision's program brings a header, or parts of one or of several. Only lines that are exactly
+    LAD's are left out, wherever they are. A helper that the author changed stays, for replaced_names to find.
+    """
+    helpers = {fn.__name__: inspect.getsource(fn).rstrip().split('\n') for fn in _HELPERS}
+    spans = [(min(part.lineno for part in (node, *getattr(node, 'decorator_list', ()))), node.end_lineno) for node in tree.body]
+    code = {number for first, last in spans for number in range(first, last+1)}
+    left_out = {number for number, line in enumerate(lines, 1) if number not in code and line.rstrip() in (_MARKER, _AUTHORED)}
+    given, untouched = None, True
+    for index, (node, (first, last)) in enumerate(zip(tree.body, spans)):
+        text = [line.rstrip() for line in lines[first-1:last]]
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == _PARAMETER_NAME for target in node.targets):
+            alone = all(other[1] < first or last < other[0] for other in (*spans[:index], *spans[index+1:]))
+            values = _given_parameters(node, alone, state['parameter_bindings'])
+            for key in values.keys() & (given or {}).keys():
+                if values[key] != given[key]:
+                    _fail('INVALID_PROGRAM', f'programPath: line {first}: {_PARAMETER_NAME}[{key!r}] differs from its value further up; keep one of them')
+            given = {**(given or {}), **values}
+            left_out.update(number for number in range(first, last+1) if not lines[number-1].lstrip().startswith('#'))
+        elif (isinstance(node, ast.FunctionDef) and text == helpers.get(node.name) or
+              # Further down, these would undo what the author's code did.
+              untouched and (text == ['_lad_recon_bodies = {}'] or
+                             text in (['import cadquery as cq'], ['import math']) and first-1 in left_out)):
+            left_out.update(range(first, last+1))
+        else:
+            untouched = untouched and last <= prefix_end
+    for number in sorted(left_out):  # LAD's blank lines
+        while number < len(lines) and number+1 not in code and not lines[number].strip():
+            number += 1
+            left_out.add(number)
+    if given is None:  # The program reads those of the revision.
+        nodes = [*ast.walk(tree)]
+        reads = any(isinstance(node, ast.Name) and node.id == _PARAMETER_NAME for node in nodes)
+        given = {node.value for node in nodes if reads and isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    # Any other parameter of the earlier program would take new values without effect.
+    kept = {*given, *_parameters_in(state['constructions'])}
+    state['parameter_bindings'] = {key: binding for key, binding in state['parameter_bindings'].items() if key in kept}
+    return [number for number in range(1, len(lines)+1) if number not in left_out]
+
+
+def replaced_names(program):
+    """The names of LAD's own that an authored program uses in other ways than LAD's programs do.
+
+    Those call the helpers, read parameters and hold bodies. After anything else, a later edit could build something else.
+    """
+    tree = ast.parse(program)
+    helpers = {fn.__name__: ast.dump(ast.parse(inspect.getsource(fn)).body[0]) for fn in _HELPERS}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in helpers and ast.dump(node) == helpers[node.name]:
+            node.name, node.body = '', []
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helpers:
+            node.func.id = ''
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id == _PARAMETER_NAME:
+            node.value.id = ''
+        elif isinstance(node, ast.Name) and node.id in ('_lad_recon_bodies', '_lad_recon_error'):
+            node.id = ''
+        elif isinstance(node, ast.ExceptHandler) and node.name == '_lad_recon_error':
+            node.name = ''
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            node.value.value = ''  # A docstring
+    return sorted(set(re.findall(r'_lad_recon\w*', ast.dump(tree))))
+
+
 def _custom_program(program, body_ids, bindings, state):
     """The complete source around an authored program, and for each of its lines the number that the author gave it."""
     if not isinstance(program, str) or not program.strip():
@@ -912,11 +1008,14 @@ def _custom_program(program, body_ids, bindings, state):
         _fail('INVALID_PROGRAM', f'programPath: {f"line {error.lineno}" if error.lineno else "the file"} is not valid Python: {error.msg}')
     if bindings is None and len(body_ids) == 1:
         bindings = {body_ids[0]: 'result'}
+    copied = bindings is None and any(isinstance(node, ast.Name) and node.id == '_lad_recon_bodies' for node in ast.walk(tree))
+    if copied:  # A copy of a revision's program holds its bodies by their IDs.
+        bindings = {identity: f'_lad_recon_bodies[{identity!r}]' for identity in body_ids}
     if not isinstance(bindings, dict) or set(bindings) != set(body_ids):
         _need('body_bindings', 'an object that gives the Python variable of each body in body_ids: ' + ', '.join(body_ids), bindings,
               'AMBIGUOUS_REBIND' if bindings is None else 'INVALID_EDIT')
     for identity, symbol in bindings.items():
-        if not isinstance(symbol, str) or not symbol.isidentifier():
+        if not copied and (not isinstance(symbol, str) or not symbol.isidentifier()):
             _need(f'body_bindings.{identity}', 'the name of a Python variable', symbol)
     # Python requires future imports ahead of ordinary imports. Retain their
     # complete original prefix instead of making a valid saved program fail
@@ -930,17 +1029,20 @@ def _custom_program(program, body_ids, bindings, state):
         else:
             break
     lines = _lines(program)
-    source = ''.join(lines[:prefix_end])
+    own = _take_header(tree, lines, prefix_end, state)
+    before, after = [number for number in own if number <= prefix_end], [number for number in own if number > prefix_end]
+    source = ''.join(lines[number-1] for number in before)
     if source and not source.endswith('\n'):
         source += '\n'
-    added = _header(state) + '\n# Complete caller-authored CAD program\n'
-    numbers = [*range(1, prefix_end+1), *[None]*added.count('\n'), *range(prefix_end+1, len(lines)+1)]
-    source += added + ''.join(lines[prefix_end:]).rstrip() + '\n'
-    source += '\n_lad_recon_bodies = {' + ', '.join(f'{identity!r}: _lad_recon_one({symbol}, {identity!r})' for identity, symbol in bindings.items()) + '}\n'
-    source += 'result = _lad_recon_result(_lad_recon_bodies)\n'
+    added = _header(state) + f'\n{_AUTHORED}\n'
+    numbers = [*before, *[None]*added.count('\n'), *after]
+    body = ''.join(lines[number-1] for number in after).rstrip() + '\n'
+    tail = ('\n_lad_recon_bodies = {' + ', '.join(f'{identity!r}: _lad_recon_one({symbol}, {identity!r})' for identity, symbol in bindings.items()) + '}\n'
+            'result = _lad_recon_result(_lad_recon_bodies)\n')
+    source += added + body + ('' if body.endswith(tail) else tail)
     # Everything else in the complete source is generated here, so the
     # representation audit judges this text alone.
-    state['authored_program'] = program
+    state['authored_program'] = program if len(own) == len(lines) else ''.join(lines[number-1] for number in own)
     return source, numbers
 
 

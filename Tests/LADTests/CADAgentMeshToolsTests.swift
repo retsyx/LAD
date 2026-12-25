@@ -373,6 +373,15 @@ final class CADAgentMeshToolsTests: XCTestCase {
         let second = try await attempt(["kind": "body", "operation": "fuse", "target_body": "body-main",
                                         "tool": ["family": "box", "geometry": ["origin": [0, 0, 2], "size": [2, 3, 2]]]])
         try await commit(second)
+        // An edited copy of the program that LAD wrote takes its place, and further edits.
+        let copy = try await attempt(replacement, program: try model(second).script.replacingOccurrences(of: "[2.0, 3.0, 2.0]", with: "[2.0, 3.0, 1.0]"))
+        try await commit(copy)
+        let half = try await compare()
+        XCTAssertEqual(half, "fail")
+        try await commit(try await attempt(["kind": "body", "operation": "fuse", "target_body": "body-main",
+                                            "tool": ["family": "box", "geometry": ["origin": [0, 0, 3], "size": [2, 3, 1]]]]))
+        let whole = try await compare()
+        XCTAssertEqual(whole, "pass")
         let third = try await attempt(replacement, program: "import cadquery as cq\nresult = cq.Workplane('XY').box(2, 3, 4, centered=False)\n")
         try await commit(third)
         let thirdModel = try model(third)

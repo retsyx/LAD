@@ -578,9 +578,10 @@ def _authored_representation(context,source,shape,program):
     try:tree=ast.parse(program or "")
     except (SyntaxError,ValueError):return result("inconclusive",reason="The authored program is not valid Python")
     if not tree.body:return result("inconclusive",reason="The authored program is unavailable")
-    # LAD's helpers accept polygon loops, and replacing one would change what
-    # later typed edits build. Their names therefore belong to LAD alone.
-    if "_lad_recon" in ast.dump(tree):return result("inconclusive",reason="Authored source uses LAD's generated _lad_recon helpers; write the program with CadQuery and OCP only")
+    # Replacing one of LAD's helpers would change what later typed edits build.
+    from mesh_edits import replaced_names
+    replaced=replaced_names(program)
+    if replaced:return result("inconclusive",reason=f"Names that start with _lad_recon belong to LAD, whose helpers a program can call but not change: {', '.join(replaced)}. Leave out such definitions and use other names")
     repeated=_repeated_facets(source,shape,float(context["max_deviation"]))
     if len(repeated)>=_REPEATED_FACETS:
         place=", ".join(f"{value:.6g}" for value in repeated[0][1])

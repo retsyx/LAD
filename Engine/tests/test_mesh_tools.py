@@ -309,6 +309,37 @@ result = cq.Assembly().add(cq.Workplane().add(lower).union(cq.Workplane().add(up
                 self.assertFalse(preview["commit_eligible"])
                 self.assertEqual(accepted({**preview,"id":"p4"},facets),"inconclusive")
 
+    def test_an_edited_copy_of_a_generated_program_commits_and_supports_later_edits(self):
+        policy={"reference_interpretation":{"material":"oriented_closed_boundary","nesting":"single_component"}}
+        replace={"kind":"body","operation":"program_replace"}
+        with tempfile.TemporaryDirectory() as directory:
+            def task(name):
+                """Every edit is committed. A new task knows nothing of an earlier one."""
+                (Path(directory)/name).mkdir();calls=WorkerCalls(Path(directory)/name)
+                _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh(),policyAsset=policy)
+                context,state=opened["payload"]["context"],{"revision":opened["payload"]["revision"],"assets":{}}
+                def commit(edit,program=None):
+                    _,record,folder=calls.call("try_edit",contextAsset=context,revisionAsset=state["revision"],editAsset=edit,**state["assets"],**({"programAsset":program.encode()} if program else {}))
+                    preview=record["payload"];self.assertTrue(preview["commit_eligible"],(record["diagnostics"],preview.get("representation_checks")))
+                    state["revision"]={**{key:value for key,value in preview.items() if key not in ("quick_comparison","base_revision","commit_eligible","state")},"id":f"r{calls.index}"}
+                    state["assets"]={"brepAsset":(folder/"model.brep").read_bytes()}
+                    return preview["script"]
+                def accepted():
+                    _,compared,_=calls.call("compare",options={"quality":"final"},contextAsset=context,revisionAsset=state["revision"],**state["assets"])
+                    return compared["payload"]["acceptance"]
+                return commit,accepted
+            commit,accepted=task("first")
+            program=commit({"kind":"body","operation":"create","tool":{"family":"box","geometry":{"size":[2,{"parameter":"depth","value":1},{"parameter":"height","value":2}]}}})
+            program=commit(replace,program.replace("'depth': 1.0","'depth': 3"))
+            self.assertEqual(accepted(),"fail")
+            program=commit({"kind":"body","operation":"update_parameters","values":{"height":1}})
+            program=commit({"kind":"body","operation":"fuse","target_body":"body-main","tool":{"family":"box","geometry":{"origin":[0,0,1],"size":[2,{"parameter":"depth"},{"parameter":"rest","value":3}]}}})
+            self.assertEqual(accepted(),"pass")
+            commit,accepted=task("second")
+            program=commit(replace,program.replace("'rest': 3.0","'rest': 1"));self.assertEqual(accepted(),"fail")
+            program=commit({"kind":"body","operation":"update_parameters","values":{"rest":3}});self.assertEqual(accepted(),"pass")
+            commit(replace,program);self.assertEqual(accepted(),"pass")
+
     def test_a_design_of_many_flat_faces_is_committed_through_typed_edits(self):
         """Three prisms with 16 sides leave 42 faces, which look like the facets of a ball."""
         outline=[[5*math.cos(math.pi*(i+.5)/8),5*math.sin(math.pi*(i+.5)/8)] for i in range(16)]

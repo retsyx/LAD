@@ -1,6 +1,7 @@
 """Reversible program snapshots: staged validity is separate from completion."""
 import ast
 import copy
+import json
 import math
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from unittest import mock
 import cadquery as cq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mesh_edits import compile_edit, EditError
+from mesh_edits import compile_edit, EditError, replaced_names
 import worker
 
 
@@ -495,6 +496,120 @@ class ProgramEditTests(unittest.TestCase):
         for program, place in (('"""doc"""\nx = 1\nreturn x\n', 'line 3'), ('x = 1\f\ny = (\n', 'line 2'), ('x = 1\0\n', 'the file')):
             with self.assertRaisesRegex(EditError, f'programPath: {place} is not valid Python: '):
                 compile_edit(CONTEXT, empty_revision(), {**replace, 'program': program})
+
+    @staticmethod
+    def drilled():
+        """A box, `width` x 3 x 4, with a hole of the radius `bore` through it."""
+        width, bore = {'parameter': 'width', 'value': 2, 'min': 1, 'max': 5}, {'parameter': 'bore', 'value': .25}
+        return compile_edit(CONTEXT, empty_revision(), {'operation': 'group', 'edits': [
+            box_create(tool={'family': 'box', 'geometry': {'size': [width, 3, 4]}}),
+            {'kind': 'body', 'operation': 'cut', 'target_body': 'body-main', 'tool': {
+                'family': 'cylinder', 'geometry': {'origin': [.5, 1.5, 0], 'axis': [0, 0, 1], 'radius': bore}, 'extent': {'mode': 'through_all'}}}]})
+
+    def test_a_program_replaced_by_an_edited_copy_of_itself_has_one_header_and_takes_more_edits(self):
+        plan = self.drilled()
+        program, start, note = plan['script'], '_lad_recon_bodies = {}\n', '# Wider for the new bearing\n'
+        header = program[:program.index(start)]
+        values = "_lad_recon_parameters = {'width': 2.0, 'bore': 0.25}\n"
+        helper = header[header.index('def _lad_recon_shape'):header.index('def _lad_recon_one')]
+        wide = program.replace("'width': 2.0", "'width': 3")
+        copies = {
+            'unedited': (program, 2, ''),
+            'other value': (wide, 3, ''),
+            'values on several lines': (program.replace(values, "_lad_recon_parameters = {\n    " + note + "    'width': 3,\n    'bore': .25,\n}\n"), 3, note),
+            'values left out': (program.replace(values, ''), 2, ''),
+            'other line ends': (wide.replace('\n', '\r\n'), 3, ''),
+            'below a docstring': ('"""A\x0cplate."""\nfrom __future__ import annotations\n' + wide, 3, '"""A\x0cplate."""\nfrom __future__ import annotations\n'),
+            'below own code': ('import json\nSIZES = json.loads("[1, 2]")\n\n' + wide, 3, 'import json\nSIZES = json.loads("[1, 2]")\n'),
+            'around own code': (wide.replace(helper, helper + note + 'NOTE = """\n' + header.splitlines()[0] + '\n"""\n\n'), 3, note + 'NOTE = """\n' + header.splitlines()[0] + '\n"""\n'),
+            'an import of its own': (wide.replace('import math\n', 'import math\nimport numpy as np\n'), 3, 'import numpy as np\n'),
+            'without its first line': (wide.split('\n', 1)[1], 3, ''),
+            'without a helper': (wide.replace(header[header.index('def _lad_recon_box'):header.index('def _lad_recon_torus')], '').replace(
+                '_lad_recon_box([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [', "(lambda size: cq.Solid.makeBox(*size))(["), 3, ''),
+            'twice': (header + program, 2, ''),
+            'a remark in a helper': (wide.replace(helper, helper.replace('\n', '\n    ' + note, 1)), 3, '    ' + note),
+            'own code at the end': (wide + 'result = cq.Workplane().add(result.toCompound()).union(cq.Workplane().box(1, 1, 1, centered=False)).val()\n', 3, 'centered=False)).val()\n'),
+        }
+        replace = {'kind': 'body', 'operation': 'program_replace'}
+        volume = lambda width: 12 * width - math.pi / 4
+        for name, (copied, width, own) in copies.items():
+            with self.subTest(name):
+                if name != 'values left out':
+                    self.assertAlmostEqual(build({'script': copied}).Volume(), volume(width), places=7)
+                replaced = compile_edit(CONTEXT, next_revision(plan), {**replace, 'program': copied})
+                self.assertIn(own, replaced['script'])
+                self.assertEqual(replaced['state']['parameter_bindings']['width'], {**plan['state']['parameter_bindings']['width'], 'value': width})
+                # In the same task, and in another one that knows only the saved program.
+                saved = compile_edit(CONTEXT, empty_revision(), {**replace, 'program': json.loads(json.dumps(replaced['script']))})
+                for made in (replaced, saved):
+                    self.assertAlmostEqual(build(made).Volume(), volume(width), places=7)
+                    self.assertEqual(replaced_names(made['authored_program']), [])
+                    self.one_header(made['script'])
+                    pin = {'family': 'box', 'geometry': {'origin': [0, 0, 4], 'size': [1, 1, {'parameter': 'width'}]}}
+                    made = compile_edit(CONTEXT, next_revision(made), {'kind': 'body', 'operation': 'fuse', 'target_body': 'body-main', 'tool': pin})
+                    made = compile_edit(CONTEXT, next_revision(made), {'kind': 'body', 'operation': 'update_parameters', 'values': {'width': 4}})
+                    again = compile_edit(CONTEXT, next_revision(made), {**replace, 'program': made['script']})
+                    self.assertAlmostEqual(build(again).Volume(), volume(4) + 4, places=7)
+                    self.one_header(again['script'])
+                    # An unedited copy of such a program is the same program.
+                    self.assertEqual(compile_edit(CONTEXT, next_revision(again), {**replace, 'program': again['script']})['script'], again['script'])
+
+    def one_header(self, script):
+        self.assertEqual(len(re.findall('^# LAD complete reconstruction program', re.sub('NOTE = """.*?"""', '', script, flags=re.S), re.M)), 1)
+        self.assertEqual(len(re.findall('^_lad_recon_parameters =', script, re.M)), 1)
+
+    def test_a_copied_header_that_cannot_be_followed_is_refused_or_found(self):
+        plan, replace = self.drilled(), {'kind': 'body', 'operation': 'program_replace'}
+        program, values = plan['script'], "{'width': 2.0, 'bore': 0.25}"
+        header = program[:program.index('_lad_recon_bodies = {}\n')]
+        fixed = next_revision(plan)
+        fixed['state']['parameter_bindings']['bore']['fixed'] = True
+        for revision, copied, expected in [
+                (plan, program.replace("'width': 2.0", "'width': 6"), "line 4: _lad_recon_parameters['width']: the value 6 of the parameter 'width' must be at least its min 1 and at most its max 5"),
+                (plan, program.replace("'width': 2.0", "'width': '2'"), "line 4: _lad_recon_parameters['width'] must be a number"),
+                (plan, program.replace("'width': 2.0", "'width': 25.4/2"), 'line 4: _lad_recon_parameters must be a dictionary with the name and number of each parameter, and alone on its lines'),
+                (plan, program.replace(values, values + '; size = 5'), 'line 4: _lad_recon_parameters must be a dictionary'),
+                (plan, header.replace('2.0', '3.0') + program, f"line {header.count(chr(10)) + 4}: _lad_recon_parameters['width'] differs from its value further up; keep one of them"),
+                (fixed, program.replace("'bore': 0.25", "'bore': 0.5"), "line 4: _lad_recon_parameters['bore'] cannot change, because the parameter is fixed")]:
+            with self.subTest(expected=expected):
+                with self.assertRaises(EditError) as caught:
+                    compile_edit(CONTEXT, next_revision(revision) if revision is plan else revision, {**replace, 'program': copied})
+                self.assertIn(f'programPath: {expected}', str(caught.exception))
+        self.assertAlmostEqual(build(compile_edit(CONTEXT, fixed, {**replace, 'program': program})).Volume(), 24 - math.pi / 4, places=7)
+        # A helper that the copy changes is used, and the audit of its program finds it.
+        changed = compile_edit(CONTEXT, next_revision(plan), {**replace, 'program': program.replace('makeBox(*size)', 'makeBox(size[0], 1, 4)')})
+        self.assertAlmostEqual(build(changed).Volume(), 8, places=7)
+        self.assertEqual(replaced_names(changed['authored_program']), ['_lad_recon_box'])
+
+    def test_a_replacing_program_has_only_the_parameters_that_it_reads(self):
+        plan, replace = self.drilled(), {'kind': 'body', 'operation': 'program_replace'}
+        def left(program, revision=plan):
+            made = compile_edit(CONTEXT, next_revision(revision), {**replace, 'program': program})
+            build(made)
+            return made, set(made['state']['parameter_bindings'])
+        made, names = left('import cadquery as cq\nresult = cq.Workplane().box(1, 2, 3)\n')
+        self.assertEqual(names, set())
+        with self.assertRaisesRegex(EditError, 'values.width is not a parameter of the program, which has: none'):
+            compile_edit(CONTEXT, next_revision(made), {'kind': 'body', 'operation': 'update_parameters', 'values': {'width': 3}})
+        self.assertEqual(left("import cadquery as cq\nresult = cq.Workplane().box(1, 2, _lad_recon_parameters['width'])\n")[1], {'width'})
+        self.assertEqual(left(plan['script'].replace("_lad_recon_parameters['bore']", '.3').replace(", 'bore': 0.25", ''))[1], {'width'})
+        datum = compile_edit(CONTEXT, next_revision(plan), {'kind': 'construction', 'operation': 'add', 'construction_id': 'rim', 'tool': {
+            'family': 'circle', 'geometry': {'center': [0, 0, 0], 'normal': [0, 0, 1], 'radius': {'parameter': 'bore'}}}})
+        self.assertEqual(left('import cadquery as cq\nresult = cq.Workplane().box(1, 2, 3)\n', datum)[1], {'bore'})
+
+    def test_a_copy_of_a_program_with_several_bodies_keeps_them(self):
+        pin = {'kind': 'body', 'operation': 'create', 'target_body': 'pin', 'tool': {
+            'family': 'cylinder', 'geometry': {'origin': [40, 0, 0], 'axis': [0, 0, 1], 'radius': 1}, 'extent': {'mode': 'depth', 'depth': 7}}}
+        plan = compile_edit(CONTEXT, empty_revision(), {'operation': 'group', 'edits': [box_create(body_id='plate'), pin]})
+        replace = {'kind': 'body', 'operation': 'program_replace', 'body_ids': ['plate', 'pin']}
+        for _ in range(2):
+            plan = compile_edit(CONTEXT, next_revision(plan), {**replace, 'program': plan['script'].replace('10.0, 10.0, 5.0', '10.0, 10.0, 6.0')})
+            self.assertEqual([round(solid.Volume(), 7) for solid in build(plan).Solids()], [600, round(7 * math.pi, 7)])
+        lid = {'kind': 'body', 'operation': 'fuse', 'target_body': 'pin', 'tool': {'family': 'sphere', 'geometry': {'center': [40, 0, 0], 'radius': 1}}}
+        plan = compile_edit(CONTEXT, next_revision(plan), lid)
+        self.assertEqual([round(solid.Volume(), 7) for solid in build(plan).Solids()], [600, round((7 + 2 / 3) * math.pi, 7)])
+        with self.assertRaisesRegex(EditError, 'body_bindings is missing'):
+            compile_edit(CONTEXT, next_revision(plan), {**replace, 'program': 'import cadquery as cq\nresult = cq.Workplane().box(1, 2, 3)\n'})
 
     def test_compile_does_not_execute_and_parameter_ids_are_quoted_data(self):
         key = "radius']; raise RuntimeError('injected') #"

@@ -243,10 +243,17 @@ for t in triangles:
         self.assertEqual(audit(body)['status'],'pass')
         for missing in (None,'','# nothing\n','def broken(:\n'):
             with self.subTest(missing=missing):self.assertEqual(audit(missing)['status'],'inconclusive')
-        # Later typed edits would build with a helper that the program replaced.
-        for source in ("def _lad_recon_box(*size): return None\n","wire=_lad_recon_wire\n","wire=globals()['_lad_recon_wire']\n"):
+        # Later typed edits would build with a helper that the program replaced, or with other values than they give.
+        for source,name in (("def _lad_recon_box(*size): return None\n",'_lad_recon_box'),("wire=_lad_recon_wire\n",'_lad_recon_wire'),("wire=globals()['_lad_recon_wire']\n",'_lad_recon_wire'),
+                            ("import math as _lad_recon_axis\n",'_lad_recon_axis'),("_lad_recon_parameters['width']=3\n",'_lad_recon_parameters'),("_lad_recon_parameters: dict={}\n",'_lad_recon_parameters'),
+                            ("_lad_recon_parameters.update(width=3)\n",'_lad_recon_parameters'),("class _lad_recon_one: pass\n",'_lad_recon_one')):
             with self.subTest(source=source):
-                check=audit(body+source);self.assertEqual(check['status'],'inconclusive');self.assertIn('_lad_recon',check['reason'])
+                check=audit(body+source);self.assertEqual(check['status'],'inconclusive');self.assertIn('a program can call but not change: '+name+'.',check['reason'])
+        # What LAD's own programs do with them changes nothing.
+        import inspect,mesh_edits
+        typed=mesh_edits.compile_edit(context,{'state':{'body_ids':[]}},{'operation':'group','edits':[{'kind':'body','operation':operation,'target_body':'body-main','tool':{'family':'box','geometry':{'size':[{'parameter':'width','value':2},3,4]}}} for operation in ('create','fuse')]})
+        for source in (typed['script'].split('_lad_recon_bodies = {}\n')[1],inspect.getsource(mesh_edits._lad_recon_axis),'"""Calls _lad_recon_box."""\n'+body):
+            with self.subTest(source=source):self.assertEqual(audit(source)['status'],'pass',audit(source))
 
     def test_genuine_small_polyhedral_profile_can_pass(self):
         shape=cq.Workplane('XY').polyline([[0,0],[3,0],[1,2]]).close().extrude(2).val();context=context_for(shape)
