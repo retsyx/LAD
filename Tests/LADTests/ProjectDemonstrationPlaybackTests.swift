@@ -110,6 +110,40 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// Playing switches to a version whose saved pose is still being solved.
+    /// The first motion starts from that pose, not from the built one, also
+    /// when another demonstration replaces the first meanwhile.
+    @MainActor
+    func testTheFirstMotionStartsFromTheVersionsSavedPose() async throws {
+        for replaces in [false, true] {
+            let fixture = try Fixture(motion: true)
+            defer { fixture.cleanUp() }
+            let state = fixture.state
+            state.revisions[1].jointPositions = ["slide": -2]
+            let slides = ProjectDemonstration(title: "Travel", revisionID: fixture.secondID, scriptedAspects: [.pose],
+                                              steps: [ProjectDemonstrationStep(transition: 1, hold: 1, jointPositions: ["slide": 3]),
+                                                      ProjectDemonstrationStep(transition: 0, hold: 1, jointPositions: ["slide": 3])])
+            let slidesID = UUID()
+            state.messages.append(ChatMessage(id: slidesID, role: "assistant", content: "It slides.", phase: "response",
+                                              demonstrations: [slides]))
+            state.selectRevision(fixture.firstID)
+            if replaces { state.startDemonstration(responseMessageID: fixture.singleID) }
+            state.startDemonstration(responseMessageID: slidesID)
+            XCTAssertEqual(state.selectedRevisionID, fixture.secondID)
+            XCTAssertTrue(state.isSolvingAssembly, "The saved pose is not shown yet.")
+            func position() throws -> Double {
+                try XCTUnwrap(state.demonstrationDisplay?.frame.jointPositions?["slide"])
+            }
+            XCTAssertEqual(try position(), -2, accuracy: 1e-12)
+            // Halfway through an ease in and out.
+            state.setDemonstrationTime(0.5)
+            XCTAssertEqual(try position(), 0.5, accuracy: 1e-12)
+            state.setDemonstrationTime(1)
+            XCTAssertEqual(try position(), 3, accuracy: 1e-12)
+            await state.prepareToQuit()
+        }
+    }
+
     @MainActor
     func testDoubleClickingEmptySpaceEndsAShownDemonstrationAndReturnsWithNothingSelected() async throws {
         let fixture = try Fixture()

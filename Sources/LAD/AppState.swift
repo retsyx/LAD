@@ -2668,7 +2668,7 @@ final class AppState {
         let entry = demonstrationDisplay.map(shownDemonstrationEntry) ?? ProjectDemonstrationEntry(
             camera: demonstrationEntryCamera(viewportView?.userCameraRig),
             section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
-            jointPositions: assemblyPose?.positions ?? [:])
+            jointPositions: requestedJointPositions)
         if demonstrationDisplay != nil { endDemonstration() }
         if let size = viewportView?.bounds.size {
             demonstration = demonstration.framed(width: Double(size.width), height: Double(size.height))
@@ -2991,7 +2991,7 @@ final class AppState {
         ProjectDemonstrationEntry(camera: demonstrationEntryCamera(viewportView?.cameraRig),
             section: viewportDemonstrationView?.scriptsSection == true ? display.frame.section
                 : viewportView?.userSectionPlane.map(ProjectRequestSection.init),
-            jointPositions: display.frame.jointPositions ?? assemblyPose?.positions ?? [:],
+            jointPositions: display.frame.jointPositions ?? requestedJointPositions,
             explodeOffsets: display.frame.explodeOffsets ?? [:])
     }
 
