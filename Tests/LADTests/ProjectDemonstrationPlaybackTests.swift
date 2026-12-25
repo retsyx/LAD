@@ -317,6 +317,83 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// The viewport hides a design while it prepares it, so the timeline of
+    /// one it shows for the first time waits until it is done, and only then.
+    @MainActor
+    func testTheTimelineWaitsWhileTheViewportPreparesTheDesign() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        // Large enough to be prepared over many of the clock's ticks.
+        let side = 300
+        let line = (0...side).map { Double($0) / Double(side) }
+        state.revisions[1].preview = PreviewMesh(
+            vertices: line.flatMap { y in line.map { [$0, y, 0] } },
+            triangles: (0..<side * side).flatMap { cell in
+                let corner = cell / side * (side + 1) + cell % side
+                return [[corner, corner + 1, corner + side + 1], [corner + 1, corner + side + 2, corner + side + 1]]
+            },
+            edges: [], bounds: [0, 0, 0, 1, 1, 1], volume: 0.1, area: 1, solids: 2, faces: 2, buildSeconds: 0, threads: 1,
+            stepPath: fixture.directory.appendingPathComponent("large.step").path,
+            triangleSolids: (0..<2 * side * side).map { $0 % 2 }, parts: fixture.parts)
+        state.selectRevision(fixture.firstID)
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        state.viewportView = view
+        func show() {
+            view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [])
+        }
+        show()
+        try await wait("The first design was not prepared.") { !view.isPreparingResources }
+
+        state.startDemonstration(responseMessageID: fixture.multipleID)
+        show()
+        XCTAssertTrue(view.isPreparingResources)
+        let start = ContinuousClock.now
+        try await wait("The design was not prepared.") {
+            if view.isPreparingResources { XCTAssertEqual(state.demonstrationDisplay?.time, 0) }
+            return !view.isPreparingResources
+        }
+        XCTAssertGreaterThan(ContinuousClock.now - start, .milliseconds(50), "Too short a wait to show anything.")
+        XCTAssertEqual(state.demonstrationDisplay?.isPlaying, true)
+        try await wait("The timeline does not move.") { (state.demonstrationDisplay?.time ?? 0) > 0 }
+        await state.prepareToQuit()
+    }
+
+    /// Nothing holds the timeline without a viewport, or when the viewport has
+    /// nothing to prepare.
+    @MainActor
+    func testTheTimelineMovesWithoutADesignToPrepare() async throws {
+        for (name, shows, empty) in [("no viewport", false, false), ("a prepared design", true, false), ("an empty design", true, true)] {
+            let fixture = try Fixture()
+            defer { fixture.cleanUp() }
+            let state = fixture.state
+            if empty {
+                state.revisions[1].preview = PreviewMesh(
+                    vertices: [], triangles: [], edges: [], bounds: [0, 0, 0, 1, 1, 1], volume: 0.1, area: 1, solids: 2, faces: 2, buildSeconds: 0,
+                    threads: 1, stepPath: fixture.directory.appendingPathComponent("empty.step").path, parts: fixture.parts)
+            }
+            XCTAssertTrue(state.loadStoredRevision())
+            let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            if shows {
+                state.viewportView = view
+                view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [])
+                try await wait("\(name) was not prepared.") { !view.isPreparingResources }
+            }
+            state.startDemonstration(responseMessageID: fixture.multipleID)
+            try await wait("The timeline does not move with \(name).") { (state.demonstrationDisplay?.time ?? 0) > 0 }
+            await state.prepareToQuit()
+        }
+    }
+
+    @MainActor
+    private func wait(_ failure: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw LADError.message(failure) }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
     @MainActor
     func testCameraInputPausesAndPlayEasesBackToTheScriptedCamera() async throws {
         let fixture = try Fixture()

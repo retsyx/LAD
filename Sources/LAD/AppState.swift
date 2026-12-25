@@ -3097,7 +3097,8 @@ final class AppState {
     }
 
     /// Advances a playing demonstration with the wall clock until it pauses,
-    /// reaches its end, or leaves the viewport.
+    /// reaches its end, or leaves the viewport. It stands still while the
+    /// viewport hides a design it still prepares.
     private func runDemonstrationClock() {
         demonstrationClock?.cancel()
         guard let id = demonstrationDisplay?.id else { return }
@@ -3110,6 +3111,7 @@ final class AppState {
                 last = now
                 guard let self, let display = self.demonstrationDisplay, display.id == id,
                       display.isPlaying || (display.cameraReturn != nil && !display.leftScriptedCamera) else { return }
+                if self.viewportView?.isPreparingResources == true { continue }
                 let seconds = min(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18, 0.1)
                 self.advanceDemonstration(by: seconds)
             }
