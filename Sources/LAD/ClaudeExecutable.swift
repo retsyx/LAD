@@ -82,7 +82,7 @@ enum ClaudeExecutable {
                 var output = Data()
                 while !pipes.isOver, .now < deadline, output.count < 4_096 {
                     let wait = [deadline, pipes.overDeadline].compactMap { $0 }.min()
-                    _ = pipes.step(until: wait) { output.append($0) }
+                    pipes.step(until: wait) { output.append($0) }
                 }
                 pipes.shutdown { if process.isRunning { process.terminate() } }
                 let number = String(decoding: output, as: UTF8.self).prefix { $0.isNumber || $0 == "." }

@@ -97,6 +97,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var canceledAt: SuspendingClock.Instant?
     private var running = false
     private var finished = false
+    /// The CLI no longer reads what LAD writes.
+    private var inputClosed = false
     private var sessionID: String?
     /// The started or resumed session; unlike `sessionID`, kept after shutdown.
     private var establishedSessionID: String?
@@ -162,7 +164,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
 
     var canSteer: Bool {
         lock.lock(); defer { lock.unlock() }
-        return !cancelled && !finished && result == nil && sessionID != nil
+        return !cancelled && !finished && !inputClosed && result == nil && sessionID != nil
     }
 
     var currentTurnID: String? {
@@ -222,7 +224,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     func steer(text: String, imagePaths: [String] = []) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
-            guard !cancelled, !finished, result == nil, sessionID != nil else {
+            guard !cancelled, !finished, !inputClosed, result == nil, sessionID != nil else {
                 lock.unlock()
                 continuation.resume(throwing: CodexSteeringError.unavailable)
                 return
@@ -337,14 +339,13 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
                             settling && awaitingAcknowledgement ? endedAt?.advanced(by: .seconds(5)) : nil,
                             settling && !awaitingAcknowledgement && !lifecycle ? endedAt?.advanced(by: .milliseconds(500)) : nil,
                             pipes.overDeadline].compactMap { $0 }.min()
-            let inputOpen = try pipes.step(until: deadline, next: {
+            try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
                 return outbound.isEmpty ? nil : outbound.removeFirst()
             }, onOutput: { try consume($0) })
-            if !inputOpen {
-                if isCancelled { throw CancellationError() }
-                if let ending, !awaitsAnotherTurn() { return try terminalData(ending) }
-                throw CodexError.failed("The task’s input connection closed unexpectedly.")
+            if pipes.inputClosed {
+                lock.lock(); inputClosed = true; lock.unlock()
+                publishAvailability(false)
             }
         }
     }
@@ -479,6 +480,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         }
         let failed = result != nil
         lock.unlock()
+        pipes.tookTask = true
         guard first else {
             // Every turn starts with this event.
             if continueTask(), canSteer { onProgress("Creating your design…"); publishAvailability(true) }
@@ -489,7 +491,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             status: "completed", output: "Session \(session)\((object["model"] as? String).map { " · \($0)" } ?? "")"))
         guard !failed else { return }
         onProgress("Creating your design…")
-        publishAvailability(true)
+        if canSteer { publishAvailability(true) }
     }
 
     private func handleAssistant(_ object: [String: Any]) {

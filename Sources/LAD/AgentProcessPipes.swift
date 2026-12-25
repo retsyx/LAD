@@ -18,6 +18,13 @@ final class AgentProcessPipes {
     private(set) var stderrTail = Data()
     private(set) var outputClosed = false
     private var errorsClosed = false
+    /// The process stopped reading before it took all that was written to it.
+    /// Nothing more is written, but what it prints and how it ends still count.
+    var inputClosed: Bool { inputClosedAt != nil }
+    private var inputClosedAt: SuspendingClock.Instant?
+    /// Set once the process took in what it was started for. Without its input
+    /// a process that has not can only end, so `isOver` does not wait for long.
+    var tookTask = false
     /// Read and write ends of a self-pipe that interrupts a wait.
     private let wakeFDs: (read: Int32, write: Int32)
     private let exitLock = NSLock()
@@ -72,7 +79,8 @@ final class AgentProcessPipes {
 
     /// When `isOver` stops waiting for more.
     var overDeadline: SuspendingClock.Instant? {
-        [exitedAt?.advanced(by: .milliseconds(150)), outputClosedAt?.advanced(by: .seconds(1))].compactMap { $0 }.min()
+        [exitedAt?.advanced(by: .milliseconds(150)), outputClosedAt?.advanced(by: .seconds(1)),
+         tookTask ? nil : inputClosedAt?.advanced(by: .seconds(5))].compactMap { $0 }.min()
     }
 
     /// Ends the current or next wait, for example after queuing input or
@@ -109,10 +117,9 @@ final class AgentProcessPipes {
     /// Wait until stream activity, process exit, `wake()` or `deadline` (nil
     /// waits indefinitely), write queued input taken from `next`, and deliver
     /// stdout to `onOutput`. Each stream yields after about 1 MB so the
-    /// caller's loop stays responsive to cancellation. Returns false if the
-    /// process closed its input.
-    func step(until deadline: SuspendingClock.Instant?, next: () -> Data? = { nil }, onOutput: (Data) throws -> Void) rethrows -> Bool {
-        if writing == nil, let data = next() { writing = data; writeOffset = 0 }
+    /// caller's loop stays responsive to cancellation.
+    func step(until deadline: SuspendingClock.Instant?, next: () -> Data? = { nil }, onOutput: (Data) throws -> Void) rethrows {
+        if writing == nil, !inputClosed, let data = next() { writing = data; writeOffset = 0 }
         var descriptors = [
             pollfd(fd: outputClosed ? -1 : outputFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
             pollfd(fd: errorsClosed ? -1 : errorFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
@@ -131,7 +138,8 @@ final class AgentProcessPipes {
                 writeOffset += written
                 if writeOffset == data.count { writing = nil }
             } else if written < 0, errno != EAGAIN, errno != EINTR {
-                return false
+                writing = nil
+                inputClosedAt = .now
             }
         }
         for index in 0..<2 where descriptors[index].revents != 0 {
@@ -149,21 +157,20 @@ final class AgentProcessPipes {
                 received += count
             }
         }
-        return true
     }
 
     /// Write all of `data`, waiting for the pipe, process exit, `wake()` or
     /// `deadline` as needed. `check` runs before each attempt and throws to
-    /// stop. Returns false if the input closed.
-    func writeAll(_ data: Data, until deadline: SuspendingClock.Instant?, check: () throws -> Void) rethrows -> Bool {
+    /// stop. Ends early if the input closed.
+    func writeAll(_ data: Data, until deadline: SuspendingClock.Instant?, check: () throws -> Void) rethrows {
         var offset = 0
-        while offset < data.count {
+        while offset < data.count, !inputClosed {
             try check()
             let written = data.withUnsafeBytes { bytes in
                 Darwin.write(inputFD, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
             }
             if written > 0 { offset += written }
-            else if written < 0 && errno != EAGAIN && errno != EINTR { return false }
+            else if written < 0 && errno != EAGAIN && errno != EINTR { inputClosedAt = .now }
             else {
                 var descriptors = [pollfd(fd: inputFD, events: Int16(POLLOUT | POLLHUP | POLLERR), revents: 0),
                                    pollfd(fd: wakeFDs.read, events: Int16(POLLIN), revents: 0)]
@@ -171,7 +178,6 @@ final class AgentProcessPipes {
                 if descriptors[1].revents != 0 { drainWake() }
             }
         }
-        return true
     }
 
     /// Close input, ask the process to exit and kill it if it is still running

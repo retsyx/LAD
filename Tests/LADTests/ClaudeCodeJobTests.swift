@@ -144,6 +144,131 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertLessThan(start.duration(to: .now), .seconds(30))
     }
 
+    /// A request over 64 KB does not fit into the input pipe, so LAD is still
+    /// writing it when the CLI ends without reading.
+    func testWhyTheCLIFailedAtItsStartIsReportedForRequestsOfAnySize() async throws {
+        // A write to a closed pipe would end this process.
+        let previous = signal(SIGPIPE, SIG_DFL)
+        defer { signal(SIGPIPE, previous) }
+        let missing = "No conversation found with session ID: session-0"
+        let endings: [(script: String, reason: AgentConversationUnavailable.Reason?, detail: String)] = [
+            ("send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'num_turns': 0, 'errors': ['\(missing)'], "
+             + "'startup_failure_reason': 'resume_target_not_found'})", .missing, missing),
+            ("sys.stderr.write('\(missing)\\n'); sys.stderr.flush()", .missing, "exited with status 1.\n\n\(missing)"),
+            ("send({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Invalid API key · Please run /login'})", nil,
+             "Invalid API key · Please run /login"),
+            ("sys.stderr.write(\"error: unknown option '--json-schema'\\n\"); sys.stderr.flush()", nil,
+             "exited with status 1.\n\nerror: unknown option '--json-schema'"),
+        ]
+        for ending in endings {
+            for closing in ["", "os.close(0); time.sleep(0.2)\n"] {
+                let fixture = try ClaudeFixture(scenario: closing + ending.script + "\nsys.exit(1)", readsRequest: false)
+                defer { fixture.remove() }
+                for request in ["Continue the design", String(repeating: "Continue the design. ", count: 20_000)] {
+                    let job = fixture.job(resuming: true)
+                    do {
+                        _ = try await job.run(input: Data(request.utf8))
+                        XCTFail("The task has no response: \(ending.script)")
+                    } catch {
+                        XCTAssertEqual((error as? AgentConversationUnavailable)?.reason, ending.reason, "\(request.utf8.count) bytes: \(error)")
+                        XCTAssertTrue(error.localizedDescription.contains(ending.detail), "\(request.utf8.count) bytes: \(error.localizedDescription)")
+                    }
+                    XCTAssertFalse(job.receivedRequest)
+                }
+            }
+        }
+    }
+
+    func testEverythingTheCLIPrintedAfterItClosedItsInputIsRead() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        os.close(0); time.sleep(0.2)
+        for index in range(3000):
+            tool(f't{index}', 'Bash', {'command': f'echo {index} ' + 'x' * 1000})
+        send({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Usage limit reached.'})
+        sys.exit(1)
+        """, readsRequest: false)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        do {
+            _ = try await fixture.job(capture: capture).run(input: Data(count: 400_000))
+            XCTFail("The task has no response.")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Usage limit reached.")
+        }
+        XCTAssertEqual(capture.events.filter { $0.category == "command" }.count, 3_000)
+    }
+
+    func testATaskWhoseCLIClosedItsInputGoesOnToItsResponse() async throws {
+        // One closes it before it read the whole request, the other while LAD
+        // answers it. Both keep working.
+        for (scenario, readsRequest) in [
+            ("os.close(0)\ninit()", false),
+            ("init()\nos.close(0)\nsend({'type': 'control_request', 'request_id': 'r1', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Write', 'input': {}}})", true),
+        ] {
+            let fixture = try ClaudeFixture(scenario: scenario + """
+
+            time.sleep(1)
+            open(os.path.join(ROOT, 'closed'), 'w').close()
+            while not os.path.exists(os.path.join(ROOT, 'go')): time.sleep(0.01)
+            result({'status': 'message', 'message': 'Done.', 'model': None})
+            """, readsRequest: readsRequest)
+            defer { fixture.remove() }
+            let capture = ClaudeCapture()
+            let job = fixture.job(capture: capture)
+            defer { job.cancel() }
+            let task = Task { try await job.run(input: Data(String(repeating: "Design. ", count: 50_000).utf8)) }
+            try await waitUntil { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("closed").path) }
+            XCTAssertFalse(job.canSteer, "Information can no longer reach the task.")
+            XCTAssertNotEqual(capture.availability.last, true)
+            do {
+                _ = try await job.steer(text: "One more change")
+                XCTFail("Information can no longer reach the task.")
+            } catch let error as CodexSteeringError { XCTAssertFalse(error.mayHaveBeenAccepted) }
+            try Data().write(to: fixture.directory.appendingPathComponent("go"))
+            let last = try await message(AgentTaskResponse(data: task.value, additions: 0))
+            XCTAssertEqual(last, "Done.")
+        }
+    }
+
+    func testATaskThatCannotReadItsRequestEndsWhileItsProcessGoesOn() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        sys.stderr.write('The request is not readable.\\n'); sys.stderr.flush()
+        os.close(0)
+        time.sleep(60)
+        """, readsRequest: false)
+        defer { fixture.remove() }
+        let start = ContinuousClock.now
+        do {
+            _ = try await fixture.job().run(input: Data(count: 400_000))
+            XCTFail("The task has no response.")
+        } catch let error as CodexError {
+            XCTAssertEqual(error.localizedDescription, "The design task exited.\n\nThe request is not readable.\n")
+        }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(30))
+    }
+
+    func testStoppingWhileTheRequestIsWrittenEndsTheTask() async throws {
+        for closing in ["", "os.close(0)"] {
+            let fixture = try ClaudeFixture(scenario: """
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            \(closing)
+            open(os.path.join(ROOT, 'started'), 'w').close()
+            time.sleep(60)
+            """, readsRequest: false)
+            defer { fixture.remove() }
+            let job = fixture.job()
+            let task = Task { try await job.run(input: Data(count: 400_000)) }
+            try await waitUntil { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("started").path) }
+            let start = ContinuousClock.now
+            job.cancel()
+            do {
+                _ = try await task.value
+                XCTFail("A stopped task has no response.")
+            } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+            XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+        }
+    }
+
     func testOtherFailureBeforeResumingKeepsTheSession() async throws {
         let fixture = try ClaudeFixture(scenario: """
         send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'session-0', 'num_turns': 0,
@@ -632,7 +757,7 @@ private struct ClaudeFixture {
     let executable: URL
     private let arguments: [String]
 
-    init(scenario: String) throws {
+    init(scenario: String, readsRequest: Bool = true) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Claude-Job-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         executable = directory.appendingPathComponent("claude")
@@ -685,9 +810,10 @@ private struct ClaudeFixture {
             return reply['response']
         def scenario():
         \(body)
-        FIRST = read()
-        lifecycle(FIRST['uuid'], 'queued')
-        lifecycle(FIRST['uuid'], 'started')
+        if \(readsRequest ? "True" : "False"):
+            FIRST = read()
+            lifecycle(FIRST['uuid'], 'queued')
+            lifecycle(FIRST['uuid'], 'started')
         scenario()
         while True:
             read()

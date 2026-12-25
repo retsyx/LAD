@@ -133,6 +133,22 @@ final class CodexModelCatalogTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAnErrorPrintedAfterTheInputClosedIsShown() async throws {
+        let fake = try FakeCatalog(script: """
+        IFS= read -r request
+        exec 0<&-
+        printf '%s\\n' '{"id":1,"result":{}}'
+        /bin/sleep 0.2
+        printf '%s\\n' '{"id":2,"error":{"code":-32000,"message":"Sign in to Codex first."}}'
+        exit 1
+        """)
+        defer { fake.remove() }
+        let catalog = CodexModelCatalog()
+        await catalog.refresh(executable: fake.executable.path)
+        XCTAssertEqual(catalog.error, AgentCatalogError.failed("Sign in to Codex first.").localizedDescription)
+    }
+
     private func data(_ object: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     }
@@ -144,16 +160,11 @@ private struct FakeCatalog {
     let requests: URL
 
     init(responses: [Data], configuration: Data?, hang: Bool = false, exitEarly: Bool = false) throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-catalog-test-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        executable = directory.appendingPathComponent("codex")
-        requests = directory.appendingPathComponent("requests.jsonl")
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let capture = quote(requests.path)
-        let read = "IFS= read -r request || exit 0\nprintf '%s\\n' \"$request\" >> \(capture)\n"
-        var script = "#!/bin/sh\n" + read
+        let read = "IFS= read -r request || exit 0\nprintf '%s\\n' \"$request\" >> \"$0.requests\"\n"
+        var script = read
         if exitEarly {
-            script = "#!/bin/sh\nexit 1\n"
+            script = "exit 1\n"
         } else if hang {
             script += "/bin/sleep 10 &\nwait\n"
         } else {
@@ -166,7 +177,15 @@ private struct FakeCatalog {
             }
             script += "while IFS= read -r request; do :; done\n"
         }
-        try Data(script.utf8).write(to: executable)
+        try self.init(script: script)
+    }
+
+    init(script: String) throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-catalog-test-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        executable = directory.appendingPathComponent("codex")
+        requests = directory.appendingPathComponent("codex.requests")
+        try Data(("#!/bin/sh\n" + script).utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
     }
 

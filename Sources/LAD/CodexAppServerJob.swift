@@ -49,6 +49,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var canceledAt: SuspendingClock.Instant?
     private var running = false
     private var finished = false
+    /// The app-server no longer reads what LAD writes.
+    private var inputClosed = false
     private var threadID: String?
     private var turnID: String?
     /// The started or resumed thread; unlike `threadID`, kept after shutdown.
@@ -145,7 +147,7 @@ final class CodexAppServerJob: @unchecked Sendable {
 
     var canSteer: Bool {
         lock.lock(); defer { lock.unlock() }
-        return !cancelled && !finished && terminal == nil && threadID != nil && turnID != nil
+        return !cancelled && !finished && !inputClosed && terminal == nil && threadID != nil && turnID != nil
     }
     var currentTurnID: String? {
         lock.lock(); defer { lock.unlock() }
@@ -196,7 +198,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     func steer(text: String, imagePaths: [String] = []) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
-            guard !cancelled, !finished, terminal == nil, let threadID, let turnID else {
+            guard !cancelled, !finished, !inputClosed, terminal == nil, let threadID, let turnID else {
                 lock.unlock()
                 continuation.resume(throwing: CodexSteeringError.unavailable)
                 return
@@ -319,13 +321,13 @@ final class CodexAppServerJob: @unchecked Sendable {
                             isCancelled ? canceledAt?.advanced(by: .milliseconds(350)) : nil,
                             ending != nil && awaitingSteer ? endedAt?.advanced(by: .seconds(5)) : nil,
                             pipes.overDeadline].compactMap { $0 }.min()
-            let inputOpen = try pipes.step(until: deadline, next: {
+            try pipes.step(until: deadline, next: {
                 lock.lock(); defer { lock.unlock() }
                 return outbound.isEmpty ? nil : outbound.removeFirst()
             }, onOutput: { try consume($0, prompt: prompt, imagePaths: imagePaths) })
-            if !inputOpen {
-                if isCancelled { throw CancellationError() }
-                throw CodexError.failed("The task’s input connection closed unexpectedly.")
+            if pipes.inputClosed {
+                lock.lock(); inputClosed = true; lock.unlock()
+                publishAvailability(false)
             }
         }
     }
@@ -534,7 +536,8 @@ final class CodexAppServerJob: @unchecked Sendable {
         let active = !cancelled && !finished && terminal == nil
         if active { turnID = id }
         lock.unlock()
-        if active { publishAvailability(true) }
+        pipes.tookTask = true
+        if canSteer { publishAvailability(true) }
     }
     private func handleNotification(_ method: String, params: [String: Any]) {
         lock.lock(); let rootThread = threadID; lock.unlock()

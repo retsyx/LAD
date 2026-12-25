@@ -46,6 +46,58 @@ final class CodexAppServerJobTests: XCTestCase {
         }
     }
 
+    /// The server ends while LAD still writes a request that does not fit into
+    /// the input pipe.
+    func testWhyTheServerEndedIsReportedForRequestsOfAnySize() async throws {
+        for request in ["initial", String(repeating: "initial ", count: 50_000)] {
+            let fixture = try AppServerFixture(onThread: """
+            os.close(0)
+            reply(rpc, {'thread': {'id': 'thread-1'}})
+            time.sleep(0.2)
+            sys.stderr.write('401 Unauthorized: sign in again\\n'); sys.stderr.flush()
+            os._exit(3)
+            """)
+            defer { fixture.remove() }
+            let job = fixture.job(resuming: "thread-1")
+            do {
+                _ = try await job.run(input: Data(request.utf8))
+                XCTFail("The task has no response.")
+            } catch let error as CodexError {
+                XCTAssertEqual(error.localizedDescription, "The design task exited with status 3.\n\n401 Unauthorized: sign in again\n")
+            }
+            XCTAssertFalse(job.receivedRequest)
+        }
+    }
+
+    func testATaskWhoseServerClosedItsInputGoesOnToItsResponse() async throws {
+        // One closes it before it read the whole request, the other while LAD
+        // answers it. Both keep working.
+        let work = """
+        note('turn/started', {'turn': {'id': 'turn-1', 'status': 'inProgress', 'items': []}})
+        time.sleep(1)
+        open(os.path.join(ROOT, 'closed'), 'w').close()
+        while not os.path.exists(os.path.join(ROOT, 'go')): time.sleep(0.01)
+        finish({'done': True})
+        time.sleep(60)
+        """
+        for fixture in [
+            try AppServerFixture(onThread: "os.close(0)\nreply(rpc, {'thread': {'id': 'thread-1'}})\n" + work),
+            try AppServerFixture(onTurn: "os.close(0)\nsend({'id': 99, 'method': 'item/fileChange/requestApproval', 'params': {}})\n" + work),
+        ] {
+            defer { fixture.remove() }
+            let capture = AppServerCapture()
+            let job = fixture.job(capture: capture)
+            defer { job.cancel() }
+            let task = Task { try await job.run(input: Data(String(repeating: "Design. ", count: 50_000).utf8)) }
+            try await waitUntil { FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("closed").path) }
+            XCTAssertFalse(job.canSteer, "Information can no longer reach the task.")
+            XCTAssertNotEqual(capture.availability.last, true)
+            try Data().write(to: fixture.directory.appendingPathComponent("go"))
+            let response = try await task.value
+            XCTAssertEqual((try JSONSerialization.jsonObject(with: response) as? [String: Bool])?["done"], true)
+        }
+    }
+
     func testUnsupportedProtocolOperationsExplainHowToRepairCodex() async throws {
         for (method, code) in [("initialize", -32601), ("thread/start", -32602), ("turn/start", -32602)] {
             let fixture = try AppServerFixture(onTurn: "finish({'unexpected': True})", rejectMethod: method, rejectionCode: code)
@@ -528,7 +580,9 @@ private final class AppServerCapture: @unchecked Sendable {
 struct AppServerFixture {
     let directory: URL
     let executable: URL
-    init(onTurn: String = "pass", onSteer: String = "reply(rpc, {'turnId': 'turn-1'})", onInterrupt: String = "reply(rpc, {})",
+    /// `onThread` runs before the thread's identifier is sent, which LAD
+    /// answers with the request.
+    init(onThread: String = "pass", onTurn: String = "pass", onSteer: String = "reply(rpc, {'turnId': 'turn-1'})", onInterrupt: String = "reply(rpc, {})",
          rejectMethod: String = "", rejectionCode: Int = -32601, configuration: [String: Any] = [:]) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppServer-Test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -587,7 +641,10 @@ struct AppServerFixture {
             LOADED['servers'] = {name: value.get('command', '') for name, value in servers.items() if value.get('enabled', True)}
             LOADED['features'] = [name for name in FEATURES if given.get('features', {}).get(name, True)]
             LOADED['web_search'] = given.get('web_search', USER.get('web_search', 'cached'))
+            on_thread()
             reply(rpc, {'thread': {'id': 'thread-1'}})
+        def on_thread():
+        \(indent(onThread))
         def on_turn(params, rpc):
         \(indent(onTurn))
         def on_steer(params, rpc):

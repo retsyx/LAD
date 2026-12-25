@@ -96,6 +96,49 @@ final class CodexConversationContinuityTests: XCTestCase {
         try fixture.assertJobWasCleanedUp(ending: service)
     }
 
+    /// Claude Code ends without reading a request that needs a session it does
+    /// not have. A large one is then still being written.
+    @MainActor
+    func testARequestOfAnySizeReplacesAMissingClaudeSession() async throws {
+        for prompt in ["Add mounting holes", String(repeating: "Add mounting holes. ", count: 20_000)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-MissingSession-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let executable = directory.appendingPathComponent("claude")
+            try Data("""
+            #!/usr/bin/python3
+            import json, os, sys, time
+            if sys.argv[1:] == ['--version']: print('2.1.357 (Claude Code)'); sys.exit(0)
+            def send(item): print(json.dumps(item), flush=True)
+            if '--resume' in sys.argv:
+                os.close(0); time.sleep(0.2)
+                send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'num_turns': 0,
+                      'errors': ['No conversation found with session ID: session-0'], 'startup_failure_reason': 'resume_target_not_found'})
+                sys.exit(1)
+            frame = json.loads(sys.stdin.readline())
+            send({'type': 'system', 'subtype': 'init', 'session_id': 'session-1', 'mcp_servers': [{'name': 'lad', 'status': 'connected'}]})
+            send({'type': 'command_lifecycle', 'command_uuid': frame['uuid'], 'state': 'started'})
+            output = {'status': 'message', 'message': str(len(frame['message']['content'][0]['text'])), 'model': None}
+            send({'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': output, 'num_turns': 1})
+            for line in sys.stdin: pass
+            """.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let cache = AgentSessionCache(directory: directory.appendingPathComponent("Agents"))
+            let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+            let earlier = try AgentConversation(vendor: .claude, in: cache.directory)
+            earlier.sessionID = "session-0"
+            cache.store(earlier, for: project)
+            let service = CodexService(sessions: cache), capture = ConversationActivityCapture()
+            guard case .response(let length) = try await service.generate(vendor: .claude, project: project, prompt: prompt, current: nil,
+                history: [], executable: executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) }) else {
+                return XCTFail("The stand-in answers with a message.")
+            }
+            XCTAssertGreaterThan(try XCTUnwrap(Int(length)), prompt.count, "The new session receives the whole request.")
+            XCTAssertTrue(capture.events.contains { $0.title == "Earlier session not resumed" })
+            XCTAssertEqual(cache.entries.map(\.sessionID), ["session-1"])
+            service.endConversation()
+        }
+    }
+
     @MainActor
     func testFailedTaskKeepsTheConversation() async throws {
         let fixture = try FakeCodex(body: try scenario([.fail]), resumable: true)
