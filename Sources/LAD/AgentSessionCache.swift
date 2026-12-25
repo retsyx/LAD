@@ -43,7 +43,8 @@ final class AgentSessionCache {
 
     let directory: URL
     let maximumEntries: Int
-    /// Removes the workspaces no entry referred to when the cache loaded.
+    /// Removes the workspaces no entry referred to when the cache loaded, and
+    /// what LAD quit before it had removed.
     private(set) var cleanup: Task<Void, Never>?
     private let now: @Sendable () -> Date
     /// Most recently used first.
@@ -64,10 +65,11 @@ final class AgentSessionCache {
         if prune() { save() }
         let kept = Set(entries.map(\.workspace))
         let unused = ((try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])) ?? []).filter {
-            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && !kept.contains($0.lastPathComponent)
+            let isWorkspace = (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && !kept.contains($0.lastPathComponent)
+            return isWorkspace || $0.lastPathComponent.hasPrefix(AgentWorkspaceRemoval.prefix)
         }
         if !unused.isEmpty {
-            cleanup = Task.detached(priority: .utility) { for url in unused { try? FileManager.default.removeItem(at: url) } }
+            cleanup = Task.detached(priority: .utility) { for url in unused { AgentWorkspaceRemoval.remove(url) } }
         }
     }
 

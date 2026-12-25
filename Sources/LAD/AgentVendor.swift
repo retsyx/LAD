@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 /// The installed agent that performs a project's design requests. Each project
 /// records its agent together with that agent's model and reasoning choice.
@@ -212,6 +213,7 @@ final class AgentConversation: @unchecked Sendable {
     init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor
         workspace = directory.appendingPathComponent("LAD-\(vendor.displayName)-\(UUID().uuidString)", isDirectory: true)
+        Self.uses.withLock { $0[workspace.lastPathComponent, default: 0] += 1 }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
@@ -222,17 +224,33 @@ final class AgentConversation: @unchecked Sendable {
         self.workspace = workspace
         self.sessionID = sessionID
         keepsWorkspace = true
+        Self.uses.withLock { $0[workspace.lastPathComponent, default: 0] += 1 }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
+
+    /// How many conversations use each workspace. A design that was closed and
+    /// opened again has a second one while the first one's task is still ending.
+    private static let uses = OSAllocatedUnfairLock(initialState: [String: Int]())
 
     /// A kept workspace keeps only the agent's own files and environments:
     /// LAD restages its folders for every request, and the task's temporary
     /// files end with the conversation.
     deinit {
-        let manager = FileManager.default
-        guard keepsWorkspace else { try? manager.removeItem(at: workspace); return }
-        for name in Self.restagedFolders + ["tmp"] { try? manager.removeItem(at: workspace.appendingPathComponent(name)) }
+        let name = workspace.lastPathComponent
+        let isUsed = Self.uses.withLock { uses in
+            uses[name] = uses[name].flatMap { $0 > 1 ? $0 - 1 : nil }
+            return uses[name] != nil
+        }
+        let directory = workspace.deletingLastPathComponent()
+        if !keepsWorkspace {
+            // Its name is its own, so it can also be removed where it is.
+            if !AgentWorkspaceRemoval.discard(workspace, in: directory) { AgentWorkspaceRemoval.removeLater(workspace) }
+        } else if !isUsed {
+            for name in Self.restagedFolders + ["tmp"] {
+                AgentWorkspaceRemoval.discard(workspace.appendingPathComponent(name), in: directory)
+            }
+        }
     }
 
     /// LAD restages its own folders for every request; the agent's files and
@@ -253,6 +271,49 @@ final class AgentConversation: @unchecked Sendable {
             if lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR { try manager.removeItem(at: url) }
             try manager.createDirectory(at: url, withIntermediateDirectories: true)
         }
+    }
+}
+
+/// Removes what agents leave behind. An environment an agent installed can hold
+/// tens of thousands of files, so nothing waits for its removal.
+enum AgentWorkspaceRemoval {
+    /// Begins the name of what waits for its removal. If LAD quits before that,
+    /// the session cache removes it when it next loads.
+    static let prefix = "LAD-Removed-"
+    static let queue = DispatchQueue(label: "LAD.agent-workspace-removal", qos: .utility)
+
+    /// Moves an item, which may not exist, out of its place at once and removes
+    /// it later. Returns false if it had to stay.
+    @discardableResult
+    static func discard(_ url: URL, in directory: URL) -> Bool {
+        let discarded = directory.appendingPathComponent(prefix + UUID().uuidString)
+        if rename(url.path, discarded.path) != 0 {
+            if errno == ENOENT { return true }
+            // A folder without write permission cannot change its parent.
+            guard errno == EACCES, fchmodat(AT_FDCWD, url.path, 0o700, AT_SYMLINK_NOFOLLOW) == 0,
+                  rename(url.path, discarded.path) == 0 else { return false }
+        }
+        removeLater(discarded)
+        return true
+    }
+
+    static func removeLater(_ url: URL) { queue.async { remove(url) } }
+
+    /// Removes a file, link or folder. Links are never followed. Package
+    /// installs can leave folders without write permission, which need it first.
+    static func remove(_ url: URL) {
+        if (try? FileManager.default.removeItem(at: url)) != nil { return }
+        guard let root = strdup(url.path) else { return }
+        defer { free(root) }
+        var paths = [root, nil]
+        guard let tree = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return }
+        while let entry = fts_read(tree) {
+            if Int32(entry.pointee.fts_info) == FTS_D, entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU {
+                fchmodat(AT_FDCWD, entry.pointee.fts_accpath, 0o700, AT_SYMLINK_NOFOLLOW)
+            }
+        }
+        fts_close(tree)
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
