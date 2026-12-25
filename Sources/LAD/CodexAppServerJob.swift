@@ -58,8 +58,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var establishedThreadID: String?
     /// The thread took the request into a turn.
     private var startedTurn = false
-    /// Turn sandboxes start without network access until a permission grant.
-    private var networkAccess = false
+    /// Turn sandboxes have no network access until a permission grant.
+    private var networkAccess: Bool
     private var networkRestartPending = false
     private var networkOperation = ""
     private var terminal: Terminal?
@@ -115,6 +115,7 @@ final class CodexAppServerJob: @unchecked Sendable {
 
     init(executable: URL, arguments: [String], directory: URL, model: String, effort: String?, schema: Data,
          server: [String: Any], instructions: String = "", resumeThreadID: String? = nil, instructionsUpdate: String? = nil,
+         networkAccess: Bool = false,
          onProgress: @escaping @Sendable (String) -> Void,
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
@@ -130,6 +131,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         self.instructions = instructions
         self.resumeThreadID = resumeThreadID
         self.instructionsUpdate = instructionsUpdate
+        self.networkAccess = networkAccess
         self.onProgress = onProgress
         self.onMessage = onMessage
         self.onActivity = onActivity

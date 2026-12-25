@@ -110,6 +110,8 @@ final class CodexService {
     var canSteer: Bool { activeJob?.canSteer ?? false }
     var currentTurnID: String? { activeJob?.currentTurnID }
     private var activeBridge: CADAgentBridge?
+    /// The network access of the request that runs, or of the last one.
+    private weak var networkAccess: AgentNetworkAccess?
     /// What a successful response saves besides its text.
     private struct Delivery {
         var model: ModelSpec?
@@ -197,6 +199,8 @@ final class CodexService {
         requestView: ProjectRequestView? = nil, requestViewModel: ModelSpec? = nil,
         revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
+        /// What the user allowed for the request, if that lasts longer than this call.
+        networkAccess given: AgentNetworkAccess? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
         library: ProjectLibraryConnection? = nil,
         attachedImages: [SourceAttachment] = [],
@@ -206,6 +210,9 @@ final class CodexService {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         delivery = Delivery(); completedDesign = nil; stopsAfterDelivery = false; followUp = nil
         shown = []; shownDemonstrations = []; addedInformation = []
+        let network = given ?? AgentNetworkAccess()
+        networkAccess = network
+        defer { if given == nil { network.end() } }
         let requestedExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let executableURL = vendor.resolveExecutable(requestedExecutable) else {
             if vendor == .codex { throw CodexError.executableMissing(requestedExecutable) }
@@ -422,9 +429,15 @@ final class CodexService {
             }
 
             bridge.tools.onPermissionPending = onPermissionPending
+            bridge.tools.networkAccess = network
+            defer { network.onAllowed = nil; network.onRevoked = nil }
             try Task.checkCancellation()
             bridge.start()
             var input = (text: request.text, images: request.images)
+            // The next process gets the request itself, not what continues it.
+            var opens = true
+            // Information the agent had not taken in when its process was ended.
+            var waiting: [AddedInformation] = []
             // A response LAD cannot accept gets one correction in the same
             // session, with this turn's tools, so its builds stay valid.
             var rejection: AgentDeliveryRefusal?
@@ -434,6 +447,15 @@ final class CodexService {
             // delivers a design.
             var earlierFailure: (any Error)?
             while true {
+                if network.wasTakenBack {
+                    network.wasTakenBack = false
+                    onActivity(ProjectActivityEvent(id: "server:network:\(UUID().uuidString)", category: "lifecycle",
+                        title: "Network access turned off", status: "completed",
+                        output: "This request’s permission was taken back. Its commands were stopped, and the agent continues without network access."))
+                    input.text = ([input.text, Self.revocationNotice].filter { !$0.isEmpty } + waiting.map(\.text)).joined(separator: "\n\n")
+                    input.images += waiting.flatMap(\.images)
+                    waiting = []
+                }
                 let correcting = rejection != nil
                 let sessionID = goesOn ? conversation.sessionID : resumeID
                 let onEarlierResponse: @Sendable () -> Void = { [weak self] in
@@ -447,6 +469,7 @@ final class CodexService {
                         server: CADAgentBridge.codexServer(workspace: directory, python: taskRuntime, server: server),
                         instructions: instructions, resumeThreadID: sessionID,
                         instructionsUpdate: conversation.guidance == guidance.digest ? nil : guidance.sessionUpdate,
+                        networkAccess: network.isOn,
                         onProgress: onProgress, onMessage: onMessage,
                         onActivity: onActivity, onSteeringAvailability: onSteeringAvailability,
                         onEarlierResponse: onEarlierResponse, environment: taskEnvironment)
@@ -454,13 +477,18 @@ final class CodexService {
                     job = ClaudeCodeJob(executable: executableURL, arguments: goesOn ? try arguments(resuming: sessionID) : firstArguments,
                         directory: directory, resuming: sessionID != nil,
                         webPages: AgentWebPages(found: conversation.webPages, namedIn: userTexts + addedInformation.map(\.prompt)),
-                        onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
+                        networkAccess: network.isOn, onProgress: onProgress, onMessage: onMessage, onActivity: onActivity,
                         onSteeringAvailability: onSteeringAvailability, onEarlierResponse: onEarlierResponse,
                         environment: taskEnvironment)
                 }
                 // Network access in the task sandbox follows allowed permission decisions.
-                bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
-                bridge.tools.onPermissionRevoked = { [weak job] in job?.revokeNetworkAccess() }
+                network.onAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
+                network.onRevoked = { [weak job, weak bridge] in
+                    // The agent starts over and asks again; nothing waits for this answer.
+                    bridge?.tools.cancelPermissionRequest()
+                    job?.revokeNetworkAccess()
+                }
+                let text = opens && network.isOn ? Self.networkNotice(network.operations) + "\n\n" + input.text : input.text
                 activeJob = job
                 activeWorkspace = directory
                 defer { if activeJob === job { activeJob = nil; activeWorkspace = nil } }
@@ -487,7 +515,7 @@ final class CodexService {
                 do {
                     defer { if activeJob === job { takeEarlierResponses?(); takeEarlierResponses = nil } }
                     data = try await withTaskCancellationHandler {
-                        try await job.run(input: Data(input.text.utf8), imagePaths: input.images)
+                        try await job.run(input: Data(text.utf8), imagePaths: input.images)
                     } onCancel: { job.cancel() }
                     record(job, guidance: guidance, in: conversation, project: project, outcome: .completed)
                     agentOutcome = .completed
@@ -495,13 +523,8 @@ final class CodexService {
                     record(job, guidance: guidance, in: conversation, project: project, outcome: .stopped)
                     try Task.checkCancellation()
                     guard !stopsAfterDelivery else { throw CancellationError() }
-                    onActivity(ProjectActivityEvent(id: "server:network:\(UUID().uuidString)", category: "lifecycle",
-                        title: "Network access turned off", status: "completed",
-                        output: "This request’s permission was taken back. Its commands were stopped, and the agent continues without network access."))
-                    // Information the agent had not taken in yet ended with its process.
-                    let waiting = addedInformation.dropFirst(earlierAdditions + job.takenAdditions)
-                    input = (([conversation.sessionID == nil ? request.text : Self.revocationNotice] + waiting.map(\.text)).joined(separator: "\n\n"),
-                             (conversation.sessionID == nil ? request.images : []) + waiting.flatMap(\.images))
+                    if job.receivedRequest { input = ("", []); opens = false }
+                    waiting = Array(addedInformation.dropFirst(earlierAdditions + job.takenAdditions))
                     goesOn = true
                     continue
                 } catch let unavailable as AgentConversationUnavailable {
@@ -533,6 +556,7 @@ final class CodexService {
                         title: "Response not accepted", status: "failed",
                         output: String((refusal.message ?? refusal.instructions).suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
                     input = (Self.correctionRequest(refusal.instructions), [])
+                    opens = false
                     rejection = refusal
                     goesOn = true
                     earlierFailure = nil // An answer can be all that corrects both.
@@ -606,6 +630,12 @@ final class CodexService {
     LAD interrupted this turn because the user took back the permission this design had. Network access is off again, also for operations that were allowed earlier, and every command this task had running was stopped. Continue the current design request from where you stopped without repeating completed work. Before anything that needs the network, call lad_request_permission again and proceed only if it returns allowed true. Finish with the final response JSON as instructed.
     """
 
+    /// Tells a session what the user allowed in the request before the session got it.
+    nonisolated static func networkNotice(_ operations: [String]) -> String {
+        "NETWORK ACCESS: on for the rest of this request. The user allowed:\n" + operations.map { "- \($0)" }.joined(separator: "\n")
+            + "\nCall lad_request_permission for anything else that needs it."
+    }
+
     nonisolated private static func keepsGeometryAndParts(of current: ModelSpec, in delivered: ModelSpec) -> Bool {
         delivered.script == current.script && delivered.units == current.units && delivered.sourceSTEP == current.sourceSTEP
             && (delivered.inputAssets ?? []) == (current.inputAssets ?? []) && delivered.reorganizePartIDs == nil
@@ -626,6 +656,7 @@ final class CodexService {
         takeEarlierResponses?() // One that has just arrived counts as well.
         guard completedDesign != nil, !stopsAfterDelivery, let activeJob else { return false }
         stopsAfterDelivery = true
+        networkAccess?.end()
         activeJob.cancel()
         return true
     }
@@ -916,6 +947,7 @@ final class CodexService {
         delivery = Delivery()
         completedDesign = nil
         takeEarlierResponses = nil
+        networkAccess?.end()
         activeBridge?.stop()
         activeBridge = nil
         activeJob?.cancel()

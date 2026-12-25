@@ -1692,6 +1692,9 @@ final class AppState {
         projectActivity.beginCodex(userMessageID: userMessage.id, agent: vendor, model: modelName, effort: effort.rawValue)
         autosave()
         operation = Task { [self] in
+            // For the whole request, with the repair of its design.
+            let networkAccess = AgentNetworkAccess()
+            defer { networkAccess.end() }
             let progress: @Sendable (String) -> Void = { [weak self] status in
                 feedback.enqueueActivity(status)
                 Task { @MainActor in
@@ -1746,7 +1749,7 @@ final class AppState {
                         self.setSteeringAvailable(available)
                     }
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                   permissionController: permissions, permissionDesign: permissionDesign,
+                   permissionController: permissions, permissionDesign: permissionDesign, networkAccess: networkAccess,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                    library: libraryConnection(), onAnswer: showAnswer)
                 // Take the single-use validated geometry before any early exit,
@@ -1842,7 +1845,7 @@ final class AppState {
                             self.setSteeringAvailable(available)
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                       permissionController: permissions, permissionDesign: permissionDesign,
+                       permissionController: permissions, permissionDesign: permissionDesign, networkAccess: networkAccess,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                        library: libraryConnection(), attachedImages: earlierImages,
                        stagedColors: stagedColors, stagedMaterials: stagedMaterials, onAnswer: { [weak self] answer in

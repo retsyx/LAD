@@ -9,12 +9,13 @@ struct FakeClaude {
     let executable: URL
 
     /// The scenario sees `LAUNCH`, counted from 1, and `REQUEST`, the text it was given.
-    init(scenario: String) throws {
+    /// `startup` runs before Claude Code reads that.
+    init(startup: String = "", scenario: String) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-FakeClaude-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         executable = directory.appendingPathComponent("claude")
         let body = scenario.split(separator: "\n", omittingEmptySubsequences: false).map { "    " + $0 }.joined(separator: "\n")
-        try Data((Self.program + "\ndef scenario():\n" + body + "\n" + Self.main).utf8).write(to: executable)
+        try Data((Self.program + "\n" + startup + "\ndef scenario():\n" + body + "\n" + Self.main).utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
     }
 

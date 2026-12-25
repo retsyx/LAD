@@ -200,7 +200,9 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         defer { fixture.remove() }
         let tools = try fixture.tools()
         var granted: [String] = []
-        tools.onPermissionAllowed = { granted.append($0) }
+        let network = AgentNetworkAccess()
+        network.onAllowed = { granted.append($0) }
+        tools.networkAccess = network
         let arguments = ["operation": "Install an optional mesh helper", "reason": "Convert a supplied reference"]
         fixture.controller.choose(.alwaysDeny, for: fixture.design)
         var output = try content(try await tools.handle(name: "lad_request_permission", arguments: arguments))
@@ -224,6 +226,21 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         output = try content(try await external.handle(name: "lad_request_permission", arguments: arguments))
         XCTAssertEqual(output["allowed"] as? Bool, true)
         XCTAssertNil(output["networkAccess"])
+        XCTAssertEqual(granted.count, 2)
+
+        // The request's access is the same with other tools, and ends once for all.
+        XCTAssertTrue(network.isOn)
+        XCTAssertEqual(fixture.controller.accesses.count, 1)
+        tools.cancel()
+        XCTAssertTrue(network.isOn)
+        network.end()
+        XCTAssertFalse(network.isOn)
+        XCTAssertTrue(fixture.controller.accesses.isEmpty)
+        let late = try fixture.tools()
+        late.networkAccess = network
+        _ = try await late.handle(name: "lad_request_permission", arguments: arguments)
+        XCTAssertFalse(network.isOn, "Nothing turns on the access of a request that is over.")
+        XCTAssertTrue(fixture.controller.accesses.isEmpty)
         XCTAssertEqual(granted.count, 2)
     }
 

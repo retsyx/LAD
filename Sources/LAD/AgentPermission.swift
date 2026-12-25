@@ -63,6 +63,49 @@ struct AgentPermissionAccess {
     let revoke: @MainActor () -> Void
 }
 
+/// The network access the user allowed for one design request. Whoever starts
+/// the request ends it. Until then it holds for every agent process the request
+/// needs: to correct a response, to go on in a new session or to repair a design.
+@MainActor
+final class AgentNetworkAccess {
+    private let id = UUID()
+    /// What the user allowed; empty while the request has no access.
+    private(set) var operations: [String] = []
+    /// The user took it back, and the agent does not know yet.
+    var wasTakenBack = false
+    /// For the agent process at work now.
+    var onAllowed: ((_ operation: String) -> Void)?
+    var onRevoked: (() -> Void)?
+    private var controller: AgentPermissionController?
+    private var ended = false
+
+    var isOn: Bool { !operations.isEmpty }
+
+    func access(for operation: String, by controller: AgentPermissionController) -> AgentPermissionAccess {
+        self.controller = controller
+        return AgentPermissionAccess(task: id, grant: { [self] in
+            // An answer can come after the request was stopped.
+            guard !ended else { controller.endAccess(of: id); return }
+            operations.append(operation)
+            onAllowed?(operation)
+        }, revoke: { [self] in
+            guard isOn else { return }
+            operations = []
+            wasTakenBack = true
+            onRevoked?()
+        })
+    }
+
+    /// The request is over. Nothing turns its access on again.
+    func end() {
+        ended = true
+        operations = []
+        onAllowed = nil; onRevoked = nil
+        controller?.endAccess(of: id)
+        controller = nil
+    }
+}
+
 /// This gate returns permission metadata only. It never installs software or
 /// executes the requested operation. Each design has its own choice, kept on
 /// this Mac outside the design (`AgentPermissionChoices`).

@@ -122,7 +122,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     /// Older CLIs without lifecycle events acknowledge by replaying injected input.
     private var replayedSteers = Set<String>()
     private var lifecycleSupported = false
-    private var networkGranted = false
+    private var networkGranted: Bool
     private var webPages: AgentWebPages
     private var publishedAvailability = false
     private var nextControlID = 1
@@ -148,7 +148,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private static let maximumFinalBytes = 4_000_000
 
     init(executable: URL, arguments: [String], directory: URL, resuming: Bool = false,
-         webPages: AgentWebPages = AgentWebPages(),
+         webPages: AgentWebPages = AgentWebPages(), networkAccess: Bool = false,
          onProgress: @escaping @Sendable (String) -> Void,
          onMessage: @escaping @Sendable (CodexProgressMessage) -> Void,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void,
@@ -158,6 +158,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         self.directory = directory
         self.resuming = resuming
         self.webPages = webPages
+        networkGranted = networkAccess
         self.onProgress = onProgress
         self.onMessage = onMessage
         self.onActivity = onActivity

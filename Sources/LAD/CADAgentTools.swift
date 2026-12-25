@@ -47,8 +47,6 @@ final class CADAgentTools {
     private let engine: EngineService
     private let permissionController: AgentPermissionController
     private let permissionDesign: AgentPermissionDesign
-    /// Names this task to the permission controller.
-    private let permissionTask = UUID()
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
     private weak var viewport: CADSceneView?
@@ -95,11 +93,9 @@ final class CADAgentTools {
     private var runtime: CADRuntime?
     private var permissionRequest: (id: UUID, task: Task<AgentPermissionDecision, Error>)?
     /// A built-in design task starts without network access in its sandbox; an
-    /// allowed decision enables it for the rest of that task. External clients
+    /// allowed decision enables it for the rest of its request. External clients
     /// own their own network and leave this unset.
-    var onPermissionAllowed: (@MainActor (_ operation: String) -> Void)?
-    /// The user took back what allowed this task's network access.
-    var onPermissionRevoked: (@MainActor () -> Void)?
+    var networkAccess: AgentNetworkAccess?
     /// Reports whether this task is waiting for a permission decision. A
     /// built-in design task lets the Mac sleep meanwhile; external clients
     /// leave this unset.
@@ -454,10 +450,12 @@ final class CADAgentTools {
     func cancel() {
         cancelled = true
         fileWorkStops.values.forEach { $0() }
-        permissionRequest?.task.cancel()
-        permissionController.endAccess(of: permissionTask)
+        cancelPermissionRequest()
         engine.cancel()
     }
+
+    /// Nothing waits for the user's answer any more.
+    func cancelPermissionRequest() { permissionRequest?.task.cancel() }
 
     func bindPermissionWindow(_ window: NSWindow) throws {
         try checkCancellation()
@@ -523,13 +521,7 @@ final class CADAgentTools {
                 owner = window
             } else { owner = nil }
             let id = UUID()
-            let access = onPermissionAllowed.map { grant in
-                AgentPermissionAccess(task: permissionTask, grant: { grant(operation) }, revoke: { [weak self] in
-                    // The agent starts over and asks again; nothing waits for this answer.
-                    self?.permissionRequest?.task.cancel()
-                    self?.onPermissionRevoked?()
-                })
-            }
+            let access = networkAccess?.access(for: operation, by: controller)
             let consequence = access != nil ? "Allowing also enables network access for the rest of this design task." : nil
             let design = permissionDesign
             let request = Task {

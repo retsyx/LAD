@@ -171,6 +171,353 @@ final class AgentPermissionRulesTests: XCTestCase {
         }
     }
 
+    /// LAD starts the agent again to have a response corrected, or when a
+    /// session is full. What the user allowed is for the whole request.
+    func testAllowedAccessLastsThroughACorrectionAndANewSession() async throws {
+        for vendor in AgentVendor.allCases {
+            for (end, told) in [("reject", "False"), ("fill", "True")] {
+                let run = try Run(vendor, choice: .ask, claude: """
+                if LAUNCH > 1:
+                    if LAUNCH == 2: request_permission('Install gmsh')
+                    note(f"connected: {connect('files.example')}, told: {'NETWORK ACCESS: on' in REQUEST and 'Install gmsh' in REQUEST}")
+                \(end)() if LAUNCH == 2 else finish()
+                """, codex: """
+                turn, text = count('turns'), params['input'][0]['text']
+                if turn == 2:
+                    request_permission('Install gmsh')
+                    return
+                if turn > 2: log(f"connected: {params['sandboxPolicy']['networkAccess']}, told: {'NETWORK ACCESS: on' in text and 'Install gmsh' in text}")
+                \(end)() if turn == 3 else answer()
+                """)
+                defer { run.close() }
+                let place = "\(vendor.rawValue), \(end)"
+                // The session that the next request resumes.
+                try await run.generate().value
+                let task = run.generate()
+                try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+                run.presenter.respond(0, .decision(allowed: true, remember: false))
+                try await task.value
+                XCTAssertEqual(try run.notes(), ["connected: True, told: False", "connected: True, told: \(told)"], place)
+                XCTAssertEqual(run.lifecycle.map(\.title), ["Network access enabled"], place)
+                XCTAssertTrue(run.permissions.accesses.isEmpty, place)
+
+                try run.forgetNotes()
+                try await run.generate().value
+                XCTAssertEqual(try run.notes(), ["connected: False, told: False"], place)
+                XCTAssertEqual(run.presenter.prompts.count, 1, place)
+            }
+        }
+    }
+
+    func testAllowedAccessLastsThroughTheRepairOfTheDesign() async throws {
+        for vendor in AgentVendor.allCases {
+            let build = #"""
+            def build(fails):
+                program = "result = cq.Assembly()\nresult.add(cq.Workplane('XY').box(4, 4, 4), name='base', metadata={'lad_id': 'base'})\n"
+                if fails: program += "if lad.print: result.add(cq.Workplane('XY').box(1, 1, 1).translate((0, 20, 0)), name='extra', metadata={'lad_id': 'extra'})\n"
+                pathlib.Path('box.py').write_text(program)
+                artifact = call_tool('lad_build', {'programPath': 'box.py'})['artifactID']
+                return {'status': 'ready', 'message': '', 'model': {'artifactID': artifact, 'title': 'Box', 'summary': 'A box.', 'reorganizePartIDs': []}}
+            """#
+            let run = try Run(vendor, choice: .ask, claude: """
+            \(build)
+            if LAUNCH == 1: request_permission('Install gmsh')
+            note('connected: ' + str(connect('files.example')))
+            if LAUNCH == 3: finish()
+            else:
+                output = build(fails=LAUNCH == 1)
+                send({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(output), 'structured_output': output, 'num_turns': 2})
+            """, codex: """
+            \(build)
+            turn = count('turns')
+            if turn == 1:
+                request_permission('Install gmsh')
+                return
+            log('connected: ' + str(params['sandboxPolicy']['networkAccess']))
+            answer() if turn == 4 else finish(build(fails=turn == 2))
+            """)
+            defer { run.close() }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Repair-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let state = try run.state(savingIn: folder)
+            state.prompt = "Make a box."; state.submit()
+            try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+            run.presenter.respond(0, .decision(allowed: true, remember: false))
+            try await run.waitUntil("the design is repaired", for: 180) { !state.isWorking }
+            XCTAssertNil(state.error, vendor.rawValue)
+            XCTAssertEqual(state.revisions.count, 1, vendor.rawValue)
+            XCTAssertTrue(state.messages.contains { $0.content.contains("Repairing the design") }, vendor.rawValue)
+            XCTAssertEqual(try run.notes(), ["connected: True", "connected: True"], vendor.rawValue)
+            XCTAssertTrue(run.permissions.accesses.isEmpty, vendor.rawValue)
+
+            state.prompt = "Thanks."; state.submit()
+            try await run.waitUntil("the agent answers") { !state.isWorking }
+            XCTAssertEqual(try run.notes().last, "connected: False", vendor.rawValue)
+            XCTAssertEqual(run.presenter.prompts.count, 1, vendor.rawValue)
+            await state.prepareToQuit()
+        }
+    }
+
+    func testAllowedAccessEndsAtOnceWithItsRequest() async throws {
+        let ends: [(name: String, end: @MainActor (Run) throws -> Void)] = [
+            ("Stop", { $0.service.cancel() }), ("closing", { $0.service.endConversation() }), ("failing", { try $0.signal("fail") }),
+        ]
+        for vendor in AgentVendor.allCases {
+            for (name, end) in ends {
+                let run = try Run(vendor, choice: .ask, claude: """
+                if LAUNCH == 1: request_permission('Install gmsh')
+                note('connected: ' + str(connect('files.example')))
+                if LAUNCH > 1: finish()
+                else:
+                    while not (ROOT / 'fail').exists(): time.sleep(0.01)
+                    send({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'errors': ['The task failed.'], 'num_turns': 1})
+                """, codex: """
+                turn = count('turns')
+                if turn == 1:
+                    request_permission('Install gmsh')
+                    return
+                log('connected: ' + str(params['sandboxPolicy']['networkAccess']))
+                if turn > 2: answer()
+                else:
+                    while not os.path.exists(os.path.join(ROOT, 'fail')): time.sleep(0.01)
+                    note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'failed', 'items': [], 'error': {'message': 'The task failed.'}}})
+                """)
+                defer { run.close() }
+                let place = "\(vendor.rawValue), \(name)"
+                let task = run.generate()
+                try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+                run.presenter.respond(0, .decision(allowed: true, remember: false))
+                try await run.waitUntil("the agent connects") { try run.notes() == ["connected: True"] }
+                XCTAssertEqual(run.permissions.accesses.count, 1, place)
+                try end(run)
+                if name != "failing" { XCTAssertTrue(run.permissions.accesses.isEmpty, place) }
+                do { try await task.value; XCTFail(place) } catch {}
+                XCTAssertTrue(run.permissions.accesses.isEmpty, place)
+                try await run.generate().value
+                XCTAssertEqual(try run.notes().filter { $0 != "interrupted" }, ["connected: True", "connected: False"], place)
+            }
+        }
+    }
+
+    /// The user takes permission back while the agent corrects its response,
+    /// or before it has read what to correct.
+    func testAllowedAccessIsTakenBackFromACorrection() async throws {
+        try Sandbox.require()
+        let changes: [(name: String, allowed: AgentPermissionPolicy, after: AgentPermissionPolicy, change: @MainActor (Run) -> Void)] = [
+            ("Ask each time", .alwaysAllow, .ask, { $0.permissions.choose(.ask, for: $0.design) }),
+            ("Always deny", .ask, .alwaysDeny, { $0.permissions.choose(.alwaysDeny, for: $0.design) }),
+            ("reset", .ask, .ask, { $0.permissions.resetAll() }),
+        ]
+        for vendor in AgentVendor.allCases {
+            for starting in [false, true] {
+                for (name, allowed, after, change) in changes {
+                    let run = try Run(vendor, choice: allowed, startup: """
+                    START = count('starts')
+                    if START == 2 and \(starting ? "True" : "False"):
+                        note('working')
+                        time.sleep(60)
+                    """, claude: """
+                    \(Sandbox.python)
+                    if START == 1:
+                        request_permission('Download a data set')
+                        reject()
+                    elif START == 2:
+                        note('connected: ' + str(connect('files.example')))
+                        commands(note)
+                        note('working')
+                    else:
+                        note(REQUEST)
+                        note('connected: ' + str(connect('files.example')))
+                        note('allowed: ' + str(request_permission('Download it again')['allowed']))
+                        note('connected: ' + str(connect('files.example')))
+                        finish()
+                    """, codex: """
+                    \(Sandbox.python.replacingOccurrences(of: "\n", with: "\n    "))
+                    network, start = params['sandboxPolicy']['networkAccess'], os.path.getsize(os.path.join(ROOT, 'starts'))
+                    if start == 1:
+                        if network: reject()
+                        else: request_permission('Download a data set')
+                        return
+                    if start == 2:
+                        log('connected: ' + str(network))
+                        commands(log)
+                        log('working')
+                        return
+                    if not os.path.exists('asked'):
+                        open('asked', 'w').close()
+                        log(params['input'][0]['text'])
+                        log('connected: ' + str(network))
+                        allowed = request_permission('Download it again')['allowed']
+                        log('allowed: ' + str(allowed))
+                        if allowed: return
+                    log('connected: ' + str(network))
+                    answer()
+                    """)
+                    defer { run.close() }
+                    let place = "\(vendor.rawValue), \(name), \(starting ? "starting" : "working")"
+                    let task = run.generate()
+                    if allowed == .ask {
+                        try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+                        run.presenter.respond(0, .decision(allowed: true, remember: false))
+                    }
+                    try await run.waitUntil("the correction runs") { try run.notes().last == "working" }
+                    if !starting { XCTAssertEqual(try run.notes().first, "connected: True", place) }
+                    let commands = try run.notes().compactMap { $0.hasPrefix("pid ") ? pid_t($0.dropFirst(4)) : nil }
+                    XCTAssertEqual(commands.filter { kill($0, 0) == 0 }.count, starting ? 0 : 3, place)
+
+                    let shown = run.presenter.prompts.count
+                    change(run)
+                    XCTAssertTrue(run.permissions.accesses.isEmpty, place)
+                    try await run.waitUntil("its commands end") { commands.allSatisfy { kill($0, 0) != 0 } }
+                    if after == .ask {
+                        try await run.waitUntil("LAD asks again") { run.presenter.prompts.count == shown + 1 }
+                        run.presenter.respond(shown, .decision(allowed: true, remember: false))
+                    }
+                    try await task.value
+                    let word = after == .ask ? "True" : "False"
+                    let notes = try XCTUnwrap(try run.notes().split(separator: "working").last).filter { $0 != "interrupted" }
+                    let correction = "LAD could not accept your final response: "
+                    XCTAssertTrue(notes[0].hasPrefix(starting ? correction : CodexService.revocationNotice), "\(place): \(notes[0])")
+                    XCTAssertTrue(notes[0].contains(CodexService.revocationNotice), "\(place): \(notes[0])")
+                    XCTAssertEqual(Array(notes.dropFirst()), ["connected: False", "allowed: \(word)", "connected: \(word)"], place)
+                    XCTAssertEqual(run.lifecycle.map(\.title), ["Network access enabled", "Network access turned off"] + (after == .ask ? ["Network access enabled"] : []), place)
+                }
+            }
+        }
+    }
+
+    /// Another design's request does not get what was allowed for this one,
+    /// and that design's choice does not take it from this one.
+    func testAllowedAccessIsOfItsOwnDesignAlone() async throws {
+        for vendor in AgentVendor.allCases {
+            let run = try Run(vendor, choice: .ask, claude: """
+            if LAUNCH == 1: request_permission('Install gmsh')
+            note('connected: ' + str(connect('files.example')))
+            while not (ROOT / 'go').exists(): time.sleep(0.01)
+            note('connected: ' + str(connect('others.example')))
+            finish()
+            """, codex: """
+            if count('turns') == 1:
+                request_permission('Install gmsh')
+                return
+            log('connected: ' + str(params['sandboxPolicy']['networkAccess']))
+            while not os.path.exists(os.path.join(ROOT, 'go')): time.sleep(0.01)
+            log('connected: ' + str(params['sandboxPolicy']['networkAccess']))
+            answer()
+            """)
+            defer { run.close() }
+            let other = try Run(vendor, choice: .ask, beside: run, claude: "note('connected: ' + str(connect('files.example'))); finish()",
+                                codex: "log('connected: ' + str(params['sandboxPolicy']['networkAccess'])); answer()")
+            defer { other.close() }
+            let task = run.generate()
+            try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+            run.presenter.respond(0, .decision(allowed: true, remember: false))
+            try await run.waitUntil("the agent connects") { try run.notes() == ["connected: True"] }
+            try await other.generate().value
+            XCTAssertEqual(try other.notes(), ["connected: False"], vendor.rawValue)
+            run.permissions.choose(.alwaysDeny, for: other.design)
+            XCTAssertEqual(run.permissions.accesses.count, 1, vendor.rawValue)
+            try run.signal("go")
+            try await task.value
+            XCTAssertEqual(try run.notes(), ["connected: True", "connected: True"], vendor.rawValue)
+        }
+    }
+
+    /// LAD builds the design between the agent's response and its repair, and
+    /// the user can take permission back then, too.
+    func testAllowedAccessTakenBackBetweenTheAgentsTasksStaysOff() async throws {
+        for vendor in AgentVendor.allCases {
+            let run = try Run(vendor, choice: .ask, claude: """
+            if LAUNCH == 1: request_permission('Install gmsh')
+            else: note(REQUEST)
+            note('connected: ' + str(connect('files.example')))
+            finish()
+            """, codex: """
+            turn = count('turns')
+            if turn == 1:
+                request_permission('Install gmsh')
+                return
+            if turn > 2: log(params['input'][0]['text'])
+            log('connected: ' + str(params['sandboxPolicy']['networkAccess']))
+            answer()
+            """)
+            defer { run.close() }
+            let access = AgentNetworkAccess()
+            let task = run.generate(access)
+            try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 1 }
+            run.presenter.respond(0, .decision(allowed: true, remember: false))
+            try await task.value
+            XCTAssertEqual(try run.notes(), ["connected: True"], vendor.rawValue)
+            XCTAssertTrue(run.permissions.canReset, vendor.rawValue)
+            run.permissions.resetAll()
+            XCTAssertFalse(access.isOn, vendor.rawValue)
+            try await run.generate(access).value
+            let notes = try run.notes()
+            XCTAssertTrue(notes[1].hasSuffix(CodexService.revocationNotice), "\(vendor.rawValue): \(notes[1])")
+            XCTAssertFalse(notes[1].contains("NETWORK ACCESS: on"), vendor.rawValue)
+            XCTAssertEqual(notes.last, "connected: False", vendor.rawValue)
+            XCTAssertEqual(run.lifecycle.map(\.title), ["Network access enabled", "Network access turned off"], vendor.rawValue)
+            access.end()
+        }
+    }
+
+    /// An external agent works on the same design with permissions of its own.
+    func testAnExternalAgentNeitherGetsNorGivesNorEndsAccess() async throws {
+        for vendor in AgentVendor.allCases {
+            let run = try Run(vendor, choice: .ask, claude: """
+            def wait(name):
+                while not (ROOT / name).exists(): time.sleep(0.01)
+            wait('external allowed')
+            note('connected: ' + str(connect('files.example')))
+            request_permission('Install gmsh')
+            note('connected: ' + str(connect('files.example')))
+            wait('external ended')
+            note('connected: ' + str(connect('others.example')))
+            finish()
+            """, codex: """
+            def wait(name):
+                while not os.path.exists(os.path.join(ROOT, name)): time.sleep(0.01)
+            network = params['sandboxPolicy']['networkAccess']
+            wait('external allowed')
+            log('connected: ' + str(network))
+            if not network:
+                request_permission('Install gmsh')
+                return
+            wait('external ended')
+            log('connected: ' + str(network))
+            answer()
+            """)
+            defer { run.close() }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-External-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let external = try CADAgentTools(directory: folder, python: "/usr/bin/true", threads: 1, current: nil, currentPreview: nil,
+                                             engine: EngineService(), permissionController: run.permissions, permissionDesign: run.design)
+            func ask(_ prompt: Int) async throws -> String {
+                let answer = Task { try await external.handle(name: "lad_request_permission", arguments: ["operation": "Install a helper", "reason": "Needed"]) }
+                try await run.waitUntil("LAD asks for the external agent") { run.presenter.prompts.count == prompt + 1 }
+                XCTAssertNil(run.presenter.prompts[prompt].consequence, vendor.rawValue)
+                run.presenter.respond(prompt, .decision(allowed: true, remember: false))
+                return String(decoding: try JSONSerialization.data(withJSONObject: try await answer.value.metadata), as: UTF8.self)
+            }
+            let task = run.generate()
+            var answer = try await ask(0)
+            XCTAssertFalse(answer.contains("networkAccess"), vendor.rawValue)
+            XCTAssertTrue(run.permissions.accesses.isEmpty, vendor.rawValue)
+            try run.signal("external allowed")
+            try await run.waitUntil("LAD asks") { run.presenter.prompts.count == 2 }
+            run.presenter.respond(1, .decision(allowed: true, remember: false))
+            try await run.waitUntil("the agent connects") { try run.notes().last == "connected: True" }
+            answer = try await ask(2)
+            XCTAssertFalse(answer.contains("networkAccess"), vendor.rawValue)
+            external.cancel()
+            XCTAssertEqual(run.permissions.accesses.count, 1, vendor.rawValue)
+            try run.signal("external ended")
+            try await task.value
+            XCTAssertEqual(try run.notes(), ["connected: False", "connected: True", "connected: True"], vendor.rawValue)
+        }
+    }
+
     func testAnotherDesignsChoiceLeavesATasksCommandsRunning() async throws {
         try Sandbox.require()
         let run = try Run(.claude, choice: .alwaysAllow, claude: """
@@ -234,7 +581,7 @@ final class AgentPermissionRulesTests: XCTestCase {
     private final class Run {
         let name: String
         let service = CodexService(sessions: nil)
-        let presenter = Presenter()
+        let presenter: Presenter
         let permissions: AgentPermissionController
         let design = AgentPermissionDesign()
         private let vendor: AgentVendor
@@ -244,16 +591,58 @@ final class AgentPermissionRulesTests: XCTestCase {
         /// Claude Code's stand-in also asks about each connection, as the real one does.
         var lifecycle: [ProjectActivityEvent] { activity.latest.filter { ["Network access enabled", "Network access turned off"].contains($0.title) } }
 
-        init(_ vendor: AgentVendor, choice: AgentPermissionPolicy, claude scenario: String, codex onTurn: String) throws {
+        /// `startup` runs before the agent has its request. `beside` is another open design.
+        init(_ vendor: AgentVendor, choice: AgentPermissionPolicy, beside other: Run? = nil, startup: String = "pass",
+             claude scenario: String, codex onTurn: String) throws {
             self.vendor = vendor
             name = "\(vendor.rawValue), \(choice.title)"
-            permissions = AgentPermissionController(presenter: presenter)
+            presenter = other?.presenter ?? Presenter()
+            permissions = other?.permissions ?? AgentPermissionController(presenter: presenter)
             permissions.choose(choice, for: design)
-            claude = vendor == .claude ? try FakeClaude(scenario: scenario) : nil
-            codex = vendor == .codex ? try AppServerFixture(onTurn: "def answer(): finish({'status': 'message', 'message': 'Done.', 'model': None})\n" + onTurn, onInterrupt: """
+            // An answer LAD cannot accept, and a session that takes no more.
+            claude = vendor == .claude ? try FakeClaude(startup: Self.count + startup, scenario: """
+            def reject(): finish(' ')
+            def fill():
+                send({'type': 'assistant', 'uuid': str(uuid.uuid4()), 'error': 'invalid_request', 'api_error': 'prompt_too_long',
+                      'message': {'content': [{'type': 'text', 'text': 'Prompt is too long'}]}})
+                send({'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'Prompt is too long', 'num_turns': 1})
+
+            """ + scenario) : nil
+            codex = vendor == .codex ? try AppServerFixture(onThread: Self.count + startup.replacingOccurrences(of: "note(", with: "log("), onTurn: Self.count + """
+            def answer(): finish({'status': 'message', 'message': 'Done.', 'model': None})
+            def reject(): finish({'status': 'message', 'message': ' ', 'model': None})
+            def fill(): note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'failed', 'items': [],
+                             'error': {'message': 'The context window is full.', 'codexErrorInfo': 'contextWindowExceeded'}}})
+
+            """ + onTurn, onInterrupt: """
             reply(rpc, {})
             note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'interrupted', 'items': []}})
             """, configuration: ["mcp_servers": ["mine": ["command": "/usr/bin/true"]], "web_search": "live"]) : nil
+        }
+
+        /// Counts over all processes of the stand-in.
+        private static let count = """
+        def count(name):
+            path = os.path.join(ROOT, name)
+            with open(path, 'a') as file: file.write('x')
+            return os.path.getsize(path)
+
+        """
+
+        /// An app with the stand-in as its agent.
+        func state(savingIn folder: URL) throws -> AppState {
+            let preferences = TestPreferences(codex: codex?.executable.path)
+            if let claude { preferences.defaults.set(claude.executable.path, forKey: ClaudeExecutable.preferenceKey) }
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: folder), defaults: preferences.defaults,
+                                 permissionController: permissions)
+            state.newProject()
+            state.selectAgentVendor(vendor)
+            return state
+        }
+
+        /// Tells the stand-in, by a file next to it.
+        func signal(_ name: String) throws {
+            try Data().write(to: XCTUnwrap(claude?.directory ?? codex?.directory).appendingPathComponent(name))
         }
 
         func close() {
@@ -261,11 +650,12 @@ final class AgentPermissionRulesTests: XCTestCase {
             claude?.remove(); codex?.remove()
         }
 
-        func generate() -> Task<Void, Error> {
+        func generate(_ access: AgentNetworkAccess? = nil) -> Task<Void, Error> {
             Task {
                 let result = try await service.generate(vendor: vendor, prompt: "Design a bracket", current: nil, history: [],
                     executable: try XCTUnwrap(claude?.executable ?? codex?.executable).path, model: "", onProgress: { _ in },
-                    onActivity: { [activity] in activity.append($0) }, python: "/usr/bin/true", permissionController: permissions, permissionDesign: design)
+                    onActivity: { [activity] in activity.append($0) }, python: "/usr/bin/true", permissionController: permissions, permissionDesign: design,
+                    networkAccess: access)
                 XCTAssertEqual(result, .response("Done."))
             }
         }
@@ -276,8 +666,8 @@ final class AgentPermissionRulesTests: XCTestCase {
             try FileManager.default.removeItem(at: folder.appendingPathComponent("notes.jsonl"))
         }
 
-        func waitUntil(_ what: String, _ condition: () throws -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(20)
+        func waitUntil(_ what: String, for seconds: Int = 20, _ condition: () throws -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(seconds)
             while try !condition() {
                 guard ContinuousClock.now < deadline else { throw LADError.message("It did not happen that \(what): \(name).") }
                 try await Task.sleep(for: .milliseconds(10))

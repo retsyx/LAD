@@ -138,8 +138,8 @@ protocol AgentTaskJob: AnyObject, Sendable {
     func run(input: Data, imagePaths: [String]) async throws -> Data
     func steer(text: String, imagePaths: [String]) async throws -> String
     func cancel()
-    /// Task sandboxes start without network access. An allowed permission
-    /// decision enables it for the rest of the task.
+    /// Task sandboxes start without network access, unless the request has it
+    /// already. An allowed permission decision enables it for the rest of the task.
     func grantNetworkAccess(for operation: String)
     /// Takes that back at once. The commands that have it cannot lose it alone,
     /// so they and the agent end, and `run` throws `AgentNetworkAccessRevoked`.
