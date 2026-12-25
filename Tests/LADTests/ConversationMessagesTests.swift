@@ -174,6 +174,51 @@ final class ConversationMessagesTests: XCTestCase {
         state.isWorking = false
     }
 
+    /// A message with code that an agent writes while it works shows the code
+    /// in its box, as an answer does, and copies as the agent wrote it.
+    @MainActor
+    func testAProgressMessageShowsItsCode() async throws {
+        TestScreen.hold()
+        let content = "The bore was wrong. I now use:\n\n```python\nwall = 2.4\n```\n\nNext I check the holes."
+        let item = ["id": "code", "type": "agent_message", "phase": "commentary", "text": content]
+        let event = String(decoding: try JSONSerialization.data(withJSONObject: ["type": "item.completed", "item": item]), as: UTF8.self)
+        let codex = try FakeCodex(body: "printf '%s\\n' '\(event)'\n/bin/sleep 60")
+        defer { codex.remove() }
+        let fixture = try Fixture(codex: codex.executable.path, python: "/usr/bin/true")
+        defer { fixture.close() }
+        try await fixture.wait("The fixture's own request ended.") { !fixture.state.isWorking }
+        fixture.state.prompt = "Check the bore."
+        fixture.state.submit()
+        let shown = ConversationText.attributedText(for: ChatMessage(role: "assistant", content: content)).string
+        try await fixture.wait("The message shows.", seconds: 60) { fixture.drawn.contains { $0.string == shown } }
+        XCTAssertNil(fixture.state.error)
+        await fixture.settle(for: .milliseconds(300))
+        let text = try XCTUnwrap(fixture.drawn.first { $0.string == shown })
+        for scale: CGFloat in [1, 2] {
+            let color = try fixture.colors(scale: scale)
+            /// Whether the message's right half, beyond its short lines, has a color beside a line.
+            func isFilled(_ color: (CGPoint) -> [Int], _ line: String, with expected: [Int]) throws -> Bool {
+                let layout = try XCTUnwrap(text.layoutManager), container = try XCTUnwrap(text.textContainer)
+                let range = layout.glyphRange(forCharacterRange: (text.string as NSString).range(of: line), actualCharacterRange: nil)
+                let row = fixture.host.convert(layout.boundingRect(forGlyphRange: range, in: container), from: text)
+                let all = fixture.host.convert(text.bounds, from: text)
+                return stride(from: all.midX + 40, to: all.maxX - 12, by: 7).allSatisfy { x in
+                    zip(color(CGPoint(x: x, y: row.midY)), expected).allSatisfy { abs($0 - $1) <= 3 }
+                }
+            }
+            let panel = fixture.components(NSColor(Palette.panel)), box = panel.map { Int((Double($0) + Double(255 - $0) * 0.07).rounded()) }
+            XCTAssertTrue(try isFilled(color, "wall = 2.4", with: box), "The code has its box at \(scale)x.")
+            XCTAssertTrue(try isFilled(color, "The bore was wrong", with: panel), "The text before it has none at \(scale)x.")
+            XCTAssertTrue(try isFilled(color, "Next I check", with: panel), "The text after it has none at \(scale)x.")
+        }
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("LADTests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        text.selectAll(nil)
+        XCTAssertTrue(text.writeSelection(to: pasteboard, types: text.writablePasteboardTypes))
+        XCTAssertEqual(pasteboard.string(forType: .string), content)
+        XCTAssertEqual(fixture.state.messages.last?.content, content)
+    }
+
     /// A message with the keyboard, as after selecting its text, stays drawn
     /// wherever the conversation scrolls, so its selection still copies.
     @MainActor
@@ -368,7 +413,7 @@ final class ConversationMessagesTests: XCTestCase {
         private let preferences: TestPreferences
         private let previousPolicy: NSApplication.ActivationPolicy
 
-        init() throws {
+        init(codex: String? = nil, python: String = "/missing/python") throws {
             guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for the conversation UI.") }
             let application = NSApplication.shared
             previousPolicy = application.activationPolicy()
@@ -376,8 +421,8 @@ final class ConversationMessagesTests: XCTestCase {
             application.finishLaunching()
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-conversation-messages-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            preferences = TestPreferences(codex: directory.appendingPathComponent("missing-codex").path)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
+            preferences = TestPreferences(codex: codex ?? directory.appendingPathComponent("missing-codex").path)
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: python,
                              thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: preferences.defaults)
             state.newProjectWithSubmittedRequest()
             host = NSHostingView(rootView: WorkspaceView(state: state, conversationSearch: search))
@@ -400,6 +445,28 @@ final class ConversationMessagesTests: XCTestCase {
             window.close()
             try? FileManager.default.removeItem(at: directory)
             _ = NSApplication.shared.setActivationPolicy(previousPolicy)
+        }
+
+        /// The colors the window's view draws at a scale, by place in it.
+        func colors(scale: CGFloat) throws -> (CGPoint) -> [Int] {
+            layOut()
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int((host.bounds.width * scale).rounded(.up)),
+                pixelsHigh: Int((host.bounds.height * scale).rounded(.up)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: .sRGB))
+            bitmap.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return { [host] point in
+                let y = host.isFlipped ? point.y : host.bounds.height - point.y
+                var components = [Int](repeating: 0, count: 4)
+                bitmap.getPixel(&components, atX: Int(point.x * scale), y: Int(y * scale))
+                return Array(components.prefix(3))
+            }
+        }
+
+        func components(_ color: NSColor) -> [Int] {
+            let color = color.usingColorSpace(.sRGB)!
+            return [color.redComponent, color.greenComponent, color.blueComponent].map { Int(($0 * 255).rounded()) }
         }
 
         func layOut() {

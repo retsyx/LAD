@@ -92,7 +92,7 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var serverName = "lad"
     private var lines = AgentLineBuffer(maximumBytes: CodexAppServerJob.maximumEventBytes)
     private var messages: [String: Message] = [:]
-    private var emittedCommentary: [String: String] = [:]
+    private var emittedCommentary: [String: (text: String, date: Date)] = [:]
     private var activityStarts: [String: Date] = [:]
     private var commandOutputs: [String: String] = [:]
     private var commandItems: [String: [String: Any]] = [:]
@@ -559,15 +559,14 @@ final class CodexAppServerJob: @unchecked Sendable {
             handleItem(item, completed: method == "item/completed", root: isRoot, thread: params["threadId"] as? String ?? "")
         case "item/agentMessage/delta":
             guard isRoot, let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
-            var message = messages[id] ?? Message(text: "", phase: nil)
-            if message.text.utf8.count + delta.utf8.count <= Self.maximumFinalBytes { message.text += delta }
-            else {
+            if (messages[id]?.text.utf8.count ?? 0) + delta.utf8.count <= Self.maximumFinalBytes {
+                messages[id, default: Message(text: "", phase: nil)].text += delta
+            } else {
                 onActivity(ProjectActivityEvent(id: "server:message-limit:\(id)", category: "diagnostic", title: "Task message exceeded its size limit", status: "failed"))
             }
-            messages[id] = message
-            // Unknown-phase deltas might be final JSON or tool/code text. Wait
-            // for their completed item before classifying them as commentary.
-            if message.phase == "commentary" { emitCommentary(id, message: message) }
+            // Unknown-phase deltas might be the final answer. Wait for their
+            // completed item before classifying them as commentary.
+            if let message = messages[id], message.phase == "commentary" { emitCommentary(id, message: message, completed: false) }
         case "item/commandExecution/outputDelta":
             guard let id = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
             let key = (params["threadId"] as? String ?? "") + ":" + id
@@ -604,8 +603,9 @@ final class CodexAppServerJob: @unchecked Sendable {
             messages[id] = message
             if completed, message.phase == "final_answer" || (message.phase == nil && message.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")) {
                 if !earlierResponseIDs.contains(id) { finalResponse = message.text; finalResponseID = id }
+                return
             }
-            emitCommentary(id, message: message)
+            emitCommentary(id, message: message, completed: completed)
             return
         }
         if kind == "commandExecution" {
@@ -668,11 +668,15 @@ final class CodexAppServerJob: @unchecked Sendable {
         lock.lock(); let stopped = cancelled; lock.unlock()
         return stopped ? nil : data
     }
-    private func emitCommentary(_ id: String, message: Message) {
-        guard message.phase == nil || message.phase == "commentary",
-              let visible = AgentCommentary.visibleText(message.text) else { return }
-        guard emittedCommentary[id] != visible, emittedCommentary.count < 256 || emittedCommentary[id] != nil else { return }
-        emittedCommentary[id] = visible
+    private func emitCommentary(_ id: String, message: Message, completed: Bool) {
+        guard message.phase == nil || message.phase == "commentary" else { return }
+        // The conversation lays out a whole message for each part that
+        // arrives, so a long one shows its next parts less often.
+        let bytes = message.text.utf8.count, emitted = emittedCommentary[id]
+        if !completed, bytes > 4_000, let emitted, Date().timeIntervalSince(emitted.date) < Double(bytes) / 100_000 { return }
+        guard let visible = AgentCommentary.visibleText(message.text, isComplete: completed), emitted?.text != visible else { return }
+        guard emittedCommentary.count < 256 || emitted != nil else { return }
+        emittedCommentary[id] = (visible, Date())
         onMessage(CodexProgressMessage(id: id, text: visible))
     }
     /// Codex sends a plan as its steps change, and nothing when it ends. A turn

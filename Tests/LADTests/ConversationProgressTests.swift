@@ -75,6 +75,17 @@ final class ConversationProgressTests: XCTestCase {
         XCTAssertEqual(restored.messages, messages)
     }
 
+    /// Its first line's indentation and its length are the message's own.
+    @MainActor
+    func testAProgressMessageIsListedAsItWasWritten() {
+        let feedback = CodexConversationFeedback()
+        var messages: [ChatMessage] = []
+        let text = "    first = 1\n" + String(repeating: "    second = 2\n", count: 1_000) + "    last = 3"
+        feedback.enqueue(CodexProgressMessage(id: "code", text: text), scope: "project")
+        _ = feedback.apply(to: &messages)
+        XCTAssertEqual(messages.map(\.content), [text])
+    }
+
     @MainActor
     func testRepeatedConsecutiveCommentaryDoesNotFloodConversation() {
         let feedback = CodexConversationFeedback()

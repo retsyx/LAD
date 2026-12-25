@@ -362,6 +362,43 @@ final class CodexAppServerJobTests: XCTestCase {
         XCTAssertTrue(serialized.contains("encodedByteCount"))
     }
 
+    /// A message with code shows as Codex wrote it, also while it streams in,
+    /// where it only grows. The final answer shows neither whole nor in part.
+    func testAMessageWithCodeStreamsInWholeAndAFinalAnswerNeverShows() async throws {
+        let code = "The bore was wrong. I now use:\n\n```python\nimport cadquery as cq\nresult = cq.Workplane('XY').box(4, 4, 4)\n```\n\nNext I check the holes."
+        let long = "I use:\n\n```\n" + (0..<4_000).map { "hole_\($0) = 1" }.joined(separator: "\n") + "\n```\n\nThat is all."
+        let fixture = try AppServerFixture(onTurn: """
+        texts = json.loads(r'''\(String(decoding: try JSONEncoder().encode([code, long]), as: UTF8.self))''')
+        def stream(identity, text, size, phase='commentary'):
+            item = {'id': identity, 'type': 'agentMessage', 'phase': phase}
+            note('item/started', {'item': dict(item, text='')})
+            for start in range(0, len(text), size): note('item/agentMessage/delta', {'itemId': identity, 'delta': text[start:start + size]})
+            note('item/completed', {'item': dict(item, text=text)})
+        stream('code', texts[0], 3)
+        stream('long', texts[1], 80)
+        note('item/completed', {'item': {'id': 'no-phase', 'type': 'agentMessage', 'phase': None, 'text': '~~~\\nwall = 2.4\\n~~~'}})
+        response = {'status': 'message', 'message': 'ANSWER', 'model': None}
+        for number, text in enumerate([json.dumps(response), '```json\\n' + json.dumps(response, indent=2) + '\\n```']):
+            stream(f'streamed-answer-{number}', text, 5)
+            stream(f'unknown-answer-{number}', text, 5, None)
+        finish({'final': True})
+        """)
+        defer { fixture.remove() }
+        let capture = AppServerCapture()
+        _ = try await fixture.job(capture: capture).run(input: Data("initial".utf8))
+        let shown = Dictionary(grouping: capture.messages, by: \.id).mapValues { $0.map(\.text) }
+        XCTAssertEqual(Set(shown.keys), ["code", "long", "no-phase"])
+        XCTAssertEqual(shown["code"]?.last, code)
+        XCTAssertEqual(shown["long"]?.last, long)
+        XCTAssertEqual(shown["no-phase"], ["~~~\nwall = 2.4\n~~~"])
+        for (id, texts) in shown {
+            XCTAssertTrue(zip(texts, texts.dropFirst()).allSatisfy { $1.hasPrefix($0) }, "“\(id)” only grows.")
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(shown["code"]?.count), 20, "A short message shows each part as it arrives.")
+        let updates = try XCTUnwrap(shown["long"]?.count)
+        XCTAssertLessThan(updates, 400, "A long message, laid out again for each update, takes fewer than its 850 parts.")
+    }
+
     /// The states of a task's plan, oldest first, for what Codex sends after its first step is done.
     private func planStates(_ rest: String) async throws -> [String] {
         let fixture = try AppServerFixture(onTurn: """

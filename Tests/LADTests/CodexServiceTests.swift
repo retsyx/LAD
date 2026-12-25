@@ -64,7 +64,7 @@ final class CodexServiceTests: XCTestCase {
             ["type": "item.completed", "item": ["id": "final-prose", "type": "agent_message", "phase": "final_answer", "text": "This is finished before solid validation."]],
             ["type": "item.completed", "item": ["id": "final-model", "type": "agent_message", "text": final]],
             ["type": "item.completed", "item": ["id": "code", "type": "agent_message", "text": "```python\nresult = cq.Solid.makeBox(1, 2, 3)\n```"]],
-            ["type": "item.completed", "item": ["id": "source", "type": "agent_message", "text": "FeatureScript 2500;\nconst SOURCE_FILE_SENTINEL = true;"]],
+            ["type": "item.completed", "item": ["id": "source", "type": "agent_message", "text": "FeatureScript 2500;\nconst depth = 4;"]],
             ["type": "item.completed", "item": ["id": "plan", "type": "agent_message", "phase": "commentary", "text": "I’ll check connector clearance before changing the shell."]],
             ["type": "turn.failed", "error": ["message": "The design source could not be read."]]
         ]
@@ -78,7 +78,9 @@ final class CodexServiceTests: XCTestCase {
                                                   onMessage: { capture.append($0) })
             XCTFail("The failed turn should retain its diagnostic")
         } catch { XCTAssertTrue(error.localizedDescription.contains("The design source could not be read.")) }
-        XCTAssertEqual(capture.messages, [CodexProgressMessage(id: "plan", text: "I’ll check connector clearance before changing the shell.")])
+        XCTAssertEqual(capture.messages, [CodexProgressMessage(id: "code", text: "```python\nresult = cq.Solid.makeBox(1, 2, 3)\n```"),
+                                          CodexProgressMessage(id: "source", text: "FeatureScript 2500;\nconst depth = 4;"),
+                                          CodexProgressMessage(id: "plan", text: "I’ll check connector clearance before changing the shell.")])
     }
 
     @MainActor
@@ -100,7 +102,7 @@ final class CodexServiceTests: XCTestCase {
                                               executable: fixture.executable.path, model: "", onProgress: { _ in },
                                               onMessage: { capture.append($0) })
         XCTAssertEqual(capture.messages.count, 257, "At most 256 separate messages plus an update to an existing item")
-        XCTAssertEqual(capture.messages.first?.text.count, 4_000)
+        XCTAssertEqual(capture.messages.first?.text, longUpdate.trimmingCharacters(in: .whitespaces))
         XCTAssertEqual(capture.messages.last, CodexProgressMessage(id: "update-0", text: "The first component clearance is confirmed."))
     }
 

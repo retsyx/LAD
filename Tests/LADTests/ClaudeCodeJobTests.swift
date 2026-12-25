@@ -44,6 +44,28 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertEqual(capture.availability.last, false)
     }
 
+    /// A message with code shows as Claude wrote it. A final answer written
+    /// as text does not show, whether or not it is delivered again.
+    func testEveryMessageShowsWholeWithItsCodeAndAFinalAnswerDoesNot() async throws {
+        let code = "The bore was wrong. I now use:\n\n```python\nimport cadquery as cq\nresult = cq.Workplane('XY').box(4, 4, 4)\n```\n\nNext I check the holes."
+        let long = "I use:\n\n~~~\n" + (0..<1_000).map { "hole_\($0) = 1" }.joined(separator: "\n") + "\n~~~\n\nThat is all."
+        let fixture = try ClaudeFixture(scenario: """
+        texts = json.loads(r'''\(String(decoding: try JSONEncoder().encode([code, long]), as: UTF8.self))''')
+        response = {'status': 'message', 'message': 'ANSWER', 'model': None}
+        init()
+        for value in texts + ['result = None', json.dumps(response), '```json\\n' + json.dumps(response, indent=2) + '\\n```']: text(value)
+        tool('t1', 'Bash', {'command': 'python3 build.py'})
+        tool_result('t1', 'built')
+        text(json.dumps(response))
+        tool('t2', 'StructuredOutput', response)
+        result(response)
+        """)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        _ = try await fixture.job(capture: capture).run(input: Data("Make a bracket".utf8))
+        XCTAssertEqual(capture.messages.map(\.text), [code, long, "result = None"])
+    }
+
     /// Claude Code starts agents and some commands in the background: their
     /// call returns at once, and how they ended follows on its own.
     func testAgentsAndCommandsInTheBackgroundRunUntilTheyEnd() async throws {

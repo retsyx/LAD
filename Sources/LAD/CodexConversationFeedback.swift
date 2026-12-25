@@ -31,14 +31,13 @@ final class CodexConversationFeedback: @unchecked Sendable {
     }
 
     func enqueue(_ message: CodexProgressMessage, scope: String) {
-        let text = String(message.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_000))
-        guard !text.isEmpty, message.id.utf8.count <= 1_024, scope.utf8.count <= 128 else { return }
+        guard !message.text.isEmpty, message.id.utf8.count <= 1_024, scope.utf8.count <= 128 else { return }
         let key = scope + "\u{1f}" + message.id
         lock.lock(); defer { lock.unlock() }
         guard !closed, knownItems.contains(key) || knownItems.count < 128 else { return }
         knownItems.insert(key)
         if pending[key] == nil { order.append(key) }
-        pending[key] = text
+        pending[key] = message.text
     }
 
     func enqueueActivity(_ activity: String) {

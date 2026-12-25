@@ -317,13 +317,71 @@ enum AgentWorkspaceRemoval {
     }
 }
 
-/// Progress commentary is user-facing prose. Code, JSON and tool output stay in
-/// the activity record and the final structured response.
+/// The messages an agent writes while it works. They show as it wrote them,
+/// with any code. Agents report their reasoning and the output of tools apart
+/// from messages, but can send the task's final answer, which is for LAD, as one.
 enum AgentCommentary {
-    static func visibleText(_ raw: String) -> String? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("["), !text.contains("```"), !text.contains("~~~"),
-              text.range(of: #"(?m)^\s*(?:import\s+|from\s+\w.*\s+import\s+|result\s*=|def\s+|class\s+|FeatureScript\s+|ISO-10303-21;|\(kicad_pcb\b|(?:const|let|var)\s+\w+\s*=)"#, options: .regularExpression) == nil else { return nil }
-        return String(text.prefix(4_000))
+    /// A message's text without blank lines around it; nil when it is the
+    /// final answer or, while more of it may arrive, could still become that.
+    static func visibleText(_ raw: String, isComplete: Bool = true) -> String? {
+        let lines = raw.firstIndex { !$0.isWhitespace }.map { raw[..<$0].lastIndex(where: \.isNewline).map(raw.index(after:)) ?? raw.startIndex }
+        guard let lines, let last = raw.lastIndex(where: { !$0.isWhitespace }) else { return nil }
+        let text = raw[lines...last]
+        return isAnswer(text, isComplete: isComplete) ? nil : bounded(text)
+    }
+
+    /// The final answer is a JSON object and nothing else, or that in a code
+    /// block. A part of one is not a message either.
+    private static func isAnswer(_ text: Substring, isComplete: Bool) -> Bool {
+        var object = text.drop(while: \.isWhitespace)
+        let mark = object.first
+        let fence = mark == "`" || mark == "~" ? object.prefix { $0 == mark } : ""
+        if !fence.isEmpty {
+            object = object[fence.endIndex...]
+            guard fence.count >= 3 else { return !isComplete && object.isEmpty }
+            guard let line = object.firstIndex(where: \.isNewline) else { return !isComplete && !object.contains("`") }
+            object = object[line...].drop(while: \.isWhitespace)
+        }
+        guard object.first == "{" else { return !isComplete && object.isEmpty }
+        switch object.dropFirst().first(where: { !$0.isWhitespace }) {
+        case nil: return !isComplete
+        case "\"", "}": break
+        default: return false
+        }
+        guard let end = endOfObject(object) else { return true }
+        let rest = object[end...].drop(while: \.isWhitespace)
+        guard rest.allSatisfy({ $0 == mark }), !fence.isEmpty || rest.isEmpty else { return false }
+        guard isComplete else { return true }
+        let answer = (try? JSONSerialization.jsonObject(with: Data(object[..<end].utf8))) as? [String: Any]
+        return answer?["status"] is String && answer?["message"] is String
+    }
+
+    /// Where the JSON object that a text starts with ends.
+    private static func endOfObject(_ text: Substring) -> String.Index? {
+        var depth = 0, isInString = false, isEscaped = false
+        for index in text.utf8.indices {
+            switch text.utf8[index] {
+            case _ where isEscaped: isEscaped = false
+            case UInt8(ascii: "\\") where isInString: isEscaped = true
+            case UInt8(ascii: "\""): isInString.toggle()
+            case UInt8(ascii: "{") where !isInString: depth += 1
+            case UInt8(ascii: "}") where !isInString:
+                depth -= 1
+                if depth == 0 { return text.utf8.index(after: index) }
+            default: break
+            }
+        }
+        return nil
+    }
+
+    /// A design keeps messages of up to 1 MB (`ProjectStore`).
+    static let maximumBytes = 1_000_000
+
+    private static func bounded(_ text: Substring) -> String {
+        guard text.utf8.count > maximumBytes else { return String(text) }
+        let note = "\n\n[The rest of this message is too long to show.]"
+        var end = text.utf8.index(text.startIndex, offsetBy: maximumBytes - note.utf8.count)
+        while text.utf8[end] & 0xC0 == 0x80 { end = text.utf8.index(before: end) } // Never inside a character.
+        return text[..<end] + note
     }
 }
