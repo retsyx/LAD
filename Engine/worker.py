@@ -734,6 +734,44 @@ def safe_tapers():
         shapes.LocOpe_DPrism, shapes.BRepFeat_MakeDPrism = prism, feature
 
 
+@contextmanager
+def safe_text():
+    """Refuse text in a font that OpenCascade could not open.
+
+    It goes on without the font then, and crashes on reading its measurements.
+    It opens only fonts with outlines, so no color emoji or bitmap fonts, and
+    only for a size above its tolerance; for any other size it makes no font.
+    """
+    from OCP.StdPrs import StdPrs_BRepFont, StdPrs_BRepTextBuilder
+
+    # Read from the class itself, these are methods and can be put back as such.
+    initialize, perform = vars(StdPrs_BRepFont)["__init__"], vars(StdPrs_BRepTextBuilder)["Perform"]
+
+    def check(font, name):
+        opened = font.FTFont()
+        if opened is None:
+            raise ValueError("The font size of text must be more than 0.00001 mm.")
+        if not opened.IsValid():
+            raise ValueError(f"OpenCascade cannot make text in {name}. Text needs a font with outlines; color emoji and bitmap "
+                             "fonts have only images. Use another font, such as Arial, and draw an emoji or symbol with curves.")
+
+    def checked_initialize(font, *args, **options):
+        initialize(font, *args, **options)
+        if args or options:  # A font made without arguments is opened later.
+            name = args[0] if args else options.get("theFontName", options.get("theFontPath"))
+            check(font, f'the font "{name.ToCString()}"')
+
+    def checked_perform(builder, theFont, *args, **options):
+        check(theFont, "this font")
+        return perform(builder, theFont, *args, **options)
+
+    StdPrs_BRepFont.__init__, StdPrs_BRepTextBuilder.Perform = checked_initialize, checked_perform
+    try:
+        yield
+    finally:
+        StdPrs_BRepFont.__init__, StdPrs_BRepTextBuilder.Perform = initialize, perform
+
+
 def validate_boundary(shape, inputs=()):
     """Reject solids whose edges really miss their faces (see _boundary_gap).
 
@@ -1412,7 +1450,7 @@ def build_script(script, cq, source_asset=None, input_assets=None, preview_stats
     try:
         # Without this file's own `from __future__` imports.
         compiled = compile(script, "<LAD model>", "exec", dont_inherit=True)
-        with sound_clean_steps(cq), safe_tapers():
+        with sound_clean_steps(cq), safe_tapers(), safe_text():
             exec(compiled, namespace, namespace)
     except BaseException as error:
         # Keep SyntaxError/traceback line numbers useful to the Codex repair

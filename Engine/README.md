@@ -639,6 +639,11 @@ OpenCascade makes them. Tapered cuts of such outlines through a solid or up to
 a face are refused by line. Outlines of lines, arcs and ellipses stay with
 OpenCascade.
 
+OpenCascade also crashes on text in a font it could not open, which nothing
+reports: one without outlines, such as Apple Color Emoji, or any font at a size
+of zero. While a program runs, OpenCascade's font and text builder classes, which
+CadQuery uses too, check that the font is open and raise an error by line.
+
 The result may be a CadQuery Shape, a Workplane containing shapes, a CadQuery
 Assembly, or a raw `OCP.TopoDS.TopoDS_Shape`. Assemblies convert to compounds
 with their child and root locations applied and their named hierarchy retained
