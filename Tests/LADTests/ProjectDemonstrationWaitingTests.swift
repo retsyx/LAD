@@ -130,6 +130,63 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
         }
     }
 
+    /// Stop while a demonstration still waits, in its row or for all of LAD's
+    /// work, returns to the user's version and view, as it does once the
+    /// demonstration plays.
+    @MainActor
+    func testStopWhileWaitingReturnsToTheUsersVersionAndView() async throws {
+        for (responseID, stop) in [(\Design.singleID, { $0.endDemonstrationPlayback() }), (\Design.severalID, { $0.endDemonstrationPlayback() }),
+                                   (\Design.severalID, { $0.stopGeneration() })] as [(KeyPath<Design, UUID>, @MainActor (AppState) -> Void)] {
+            let design = try Design(script: "result = None", python: "/missing/python")
+            defer { design.remove() }
+            let state = design.state, id = design[keyPath: responseID]
+            let viewport = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            viewport.update(mesh: state.mesh, mode: .edges, grid: false, command: ViewportCommand(.left), selectedSolids: [], hiddenSolids: [])
+            state.viewportView = viewport
+            let camera = viewport.userCameraRig
+            state.selectParts([1])
+            state.startDemonstration(responseMessageID: id)
+            XCTAssertTrue(state.isDemonstrationLive(responseMessageID: id))
+
+            let messages = state.messages.count
+            stop(state)
+            XCTAssertFalse(state.isDemonstrationLive(responseMessageID: id))
+            XCTAssertFalse(state.isWorking, "Nothing waits for that version any more.")
+            XCTAssertEqual(state.messages.count, messages, "No request was stopped.")
+            XCTAssertEqual(state.selectedRevisionID, design.shownID)
+            XCTAssertNotNil(state.mesh)
+            XCTAssertEqual(state.selectedSolids, [1])
+            XCTAssertEqual(state.viewportCommand?.action, .view(camera, section: nil))
+            XCTAssertNil(state.error)
+            await state.prepareToQuit()
+        }
+    }
+
+    /// A queued request that starts once the version is built keeps that
+    /// build when the wait ends.
+    @MainActor
+    func testStopWhileWaitingKeepsTheVersionAQueuedRequestWaitsFor() async throws {
+        let design = try Design(script: "import time\ntime.sleep(600)", python: nil)
+        defer { design.remove() }
+        let state = design.state
+        state.startDemonstration(responseMessageID: design.severalID)
+        state.prompt = "Make it taller"
+        state.submit()
+        XCTAssertEqual(state.queuedRequests.count, 1, state.error ?? "")
+        state.resumeQueue()
+        state.endDemonstrationPlayback()
+        XCTAssertFalse(state.isDemonstrationLive(responseMessageID: design.severalID))
+        XCTAssertEqual(state.selectedRevisionID, design.builtID)
+        XCTAssertTrue(state.isWorking)
+        XCTAssertFalse(state.queuePaused)
+
+        // Stop for all of LAD's work ends the build and pauses the queue.
+        state.stopGeneration()
+        XCTAssertFalse(state.isWorking)
+        XCTAssertTrue(state.queuePaused)
+        await state.prepareToQuit()
+    }
+
     /// Play tries again on a version that could not be built, and Stop still
     /// returns to the version the user had before.
     @MainActor

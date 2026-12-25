@@ -1142,6 +1142,8 @@ final class AppState {
 
     func stopGeneration() {
         guard opening == nil else { stopOpening(activity: "Canceled"); return }
+        // Nothing but the version a demonstration waits for is being built.
+        if pendingDemonstrationStart != nil, returnFromDemonstration(endingBuild: true) { return }
         // A design the agent already completed is still checked and saved; only
         // the work on information added after it stops. Another Stop cancels both.
         if codex.stopAfterCompletedDesign() {
@@ -2917,21 +2919,30 @@ final class AppState {
         }
     }
 
-    /// Ends the shown demonstration, the user's Stop. Unless the view is
-    /// kept, a demonstration that switched versions returns to the version,
-    /// selection, camera and section the user had; while the agent works
-    /// the version stays, as the version chip waits too.
+    /// Ends the shown demonstration or one waiting for its version, the
+    /// user's Stop. Unless the view is kept, a demonstration that switched
+    /// versions returns to the version, selection, camera and section the
+    /// user had; while the agent works the version stays, as the version chip
+    /// waits too. A build that only the demonstration waited for ends.
     func endDemonstrationPlayback(keepingView: Bool = false) {
+        returnFromDemonstration(keepingView: keepingView,
+                                endingBuild: pendingDemonstrationStart != nil && queuedRequests.isEmpty)
+    }
+
+    /// Whether the user is back on the version they had.
+    @discardableResult
+    private func returnFromDemonstration(keepingView: Bool = false, endingBuild: Bool) -> Bool {
         let back = demonstrationReturn
         demonstrationReturn = nil
         stopDemonstration(keepingView: keepingView)
-        guard !keepingView, let back, !isWorking, back.revisionID != selectedRevisionID,
-              revisions.contains(where: { $0.id == back.revisionID }) else { return }
+        guard !keepingView, let back, endingBuild || !isWorking, back.revisionID != selectedRevisionID,
+              revisions.contains(where: { $0.id == back.revisionID }) else { return false }
         selectRevision(back.revisionID)
-        guard selectedRevisionID == back.revisionID else { return }
+        guard selectedRevisionID == back.revisionID else { return false }
         pendingDemonstrationViewReturn = back
         returnsToSectionView = back.section != nil
         applyPendingRequestSelection()
+        return true
     }
 
     /// Double-clicking empty space in the viewport: ends a shown
