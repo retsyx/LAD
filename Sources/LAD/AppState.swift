@@ -2704,7 +2704,9 @@ final class AppState {
             if display.demonstration.scripts(.camera) || display.demonstration.scripts(.section) {
                 viewportView?.adoptDemonstrationView()
             }
-            if let positions = display.frame.jointPositions, !workBlocksAssemblyGrab, mesh?.assemblyMotion != nil,
+            // Work that holds the design still leaves this pose alone: exports
+            // write the design as built, and one built again takes it up.
+            if let positions = display.frame.jointPositions, mesh?.assemblyMotion != nil,
                let revisionID = selectedRevisionID {
                 if let pose = display.pose, display.poseRequest == positions {
                     assemblyMotionTask?.cancel(); assemblyMotionTask = nil

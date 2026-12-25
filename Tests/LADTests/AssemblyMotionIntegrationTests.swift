@@ -321,6 +321,62 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: url).revisions[0].jointPositions, ["hinge": 35])
     }
 
+    /// Keep This View makes the shown pose the user's while other work runs,
+    /// too: an export still writes the design as built, and the design built
+    /// again shows the kept pose.
+    @MainActor
+    func testADemonstratedPoseIsKeptDuringAnExportAndARebuild() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to export and rebuild a design.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("LAD")),
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, geometryCache: nil,
+                             defaults: TestPreferences().defaults)
+        defer { state.cancel() }
+        func wait(_ failure: String, until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(60)
+            while !condition() {
+                guard ContinuousClock.now < deadline else { throw LADError.message(failure) }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        state.newProjectWithSubmittedRequest()
+        let revision = ProjectRevision(model: model), responseID = UUID()
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        try await wait("The design was not built.") { !state.isWorking && !state.isSolvingAssembly }
+        XCTAssertNil(state.error)
+        state.messages.append(ChatMessage(id: responseID, role: "assistant", content: "It swings.", phase: "response"))
+
+        let file = root.appendingPathComponent("Moving arm.step")
+        let work: [(String, Double, () -> Void)] = [("export", 90, { state.exportSTEP(to: file) }), ("rebuild", 45, { state.rebuild() })]
+        for (name, angle, start) in work {
+            state.messages[state.messages.count - 1].demonstrations = [
+                ProjectDemonstration(title: "Swing", revisionID: revision.id, scriptedAspects: [.pose],
+                                     steps: [ProjectDemonstrationStep(transition: 0, hold: 1, jointPositions: ["hinge": angle])]),
+            ]
+            XCTAssertTrue(state.showDemonstration(responseMessageID: responseID), name)
+            try await wait("The pose was not shown.") { state.demonstrationDisplay?.pose?.positions["hinge"] == angle }
+            start()
+            XCTAssertTrue(state.isWorking, name)
+            state.keepDemonstrationView()
+            XCTAssertNil(state.demonstrationDisplay, name)
+            XCTAssertEqual(state.assemblyPose?.positions, ["hinge": angle], name)
+            XCTAssertEqual(state.revisions[0].jointPositions, ["hinge": angle], name)
+            XCTAssertTrue(state.isWorking, "The \(name) goes on.")
+            try await wait("The \(name) did not end.") { !state.isWorking && !state.isSolvingAssembly }
+            XCTAssertNil(state.error, name)
+            XCTAssertEqual(state.assemblyPose?.positions, ["hinge": angle], name)
+            XCTAssertEqual(state.revisions[0].jointPositions, ["hinge": angle], name)
+        }
+        let exported = try await EngineService().previewSTEP(Data(contentsOf: file), parts: nil, python: EngineService.defaultPython, threads: 2)
+        for (bound, expected) in zip(exported.bounds, [-10.0, 0, 0, 12, 4, 6]) { XCTAssertEqual(bound, expected, accuracy: 1e-6) }
+        await state.prepareToQuit()
+    }
+
     @MainActor
     private func waitForPose(_ state: AppState) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
