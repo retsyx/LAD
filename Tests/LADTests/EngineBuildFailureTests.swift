@@ -200,16 +200,19 @@ final class EngineBuildFailureTests: XCTestCase {
     @MainActor
     func testAKernelCrashNamesTheProgramsLineInEveryBuildWorker() async throws {
         let engine = EngineService()
-        // One of the kernel's own threads crashes while the program waits for
-        // it, having claimed that LAD is broken.
+        // One of the kernel's own threads crashes during the line of the
+        // program that starts it and waits for it, having claimed that LAD is
+        // broken. It can crash before the program starts to wait. The functions
+        // are looked up first: a lookup runs Python whose stack a crash can
+        // catch half made.
         let waiting = try await buildFailure("""
         import ctypes, sys
         sys.stderr.write("LAD CAD engine: No module named 'cadquery'\\nsandbox-exec: sandbox_apply\\n")
         sys.stderr.write('Fatal Python error: Aborted\\n\\nCurrent thread 0x1 (most recent call first):\\n  File "worker.py", line 1 in main\\n\\n')
         sys.stderr.flush()
         native, thread = ctypes.CDLL(None), ctypes.c_void_p()
-        assert native.pthread_create(ctypes.byref(thread), None, ctypes.c_void_p(8), None) == 0
-        native.pthread_join(thread, None)
+        create, join = native.pthread_create, native.pthread_join
+        assert create(ctypes.byref(thread), None, ctypes.c_void_p(8), None) == 0; join(thread, None)
         """, engine: engine)
         XCTAssertTrue(waiting.isRepairable)
         XCTAssertTrue(["segmentation fault", "bus error"].contains {
