@@ -46,18 +46,26 @@ enum CodexActivity {
         let now = Date()
         let started = starts[id] ?? now
         starts[id] = started
-        let rawStatus = item["status"] as? String
-        let status: String
-        let hasError = value(item["error"]) != nil
-        if rawStatus == "canceled" || rawStatus == "cancelled" { status = "canceled" }
-        else if rawStatus == "interrupted" { status = "interrupted" }
-        else if rawStatus == "failed" || hasError || (item["exitCode"] as? Int).map({ $0 != 0 }) == true { status = "failed" }
-        else if completed { status = "completed" }
-        else { status = "running" }
+        let status = status(of: item, completed: completed)
         let duration = (item["durationMs"] as? Double).map { $0 / 1_000 }
             ?? (completed ? now.timeIntervalSince(started) : nil)
         return ProjectActivityEvent(id: id, date: started, category: category, title: title, status: status,
                                     input: input, output: output, durationSeconds: duration)
+    }
+
+    /// How an item stands, as it says itself. One without a state of its own
+    /// only runs or has ended.
+    static func status(of item: [String: Any], completed: Bool) -> String {
+        // What another agent did is an item by itself, which has only a kind.
+        let own = item["status"] as? String ?? (item["type"] as? String == "subAgentActivity" ? item["kind"] as? String : nil)
+        switch own {
+        case "canceled", "cancelled": return "canceled"
+        case "interrupted": return "interrupted"
+        case "failed", "declined": return "failed"
+        default:
+            if value(item["error"]) != nil || (item["exitCode"] as? Int).map({ $0 != 0 }) == true || item["success"] as? Bool == false { return "failed" }
+            return completed ? "completed" : "running"
+        }
     }
 
     /// A field's value. Agents send a field without one as null.

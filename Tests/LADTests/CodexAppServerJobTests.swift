@@ -362,6 +362,90 @@ final class CodexAppServerJobTests: XCTestCase {
         XCTAssertTrue(serialized.contains("encodedByteCount"))
     }
 
+    /// The states of a task's plan, oldest first, for what Codex sends after its first step is done.
+    private func planStates(_ rest: String) async throws -> [String] {
+        let fixture = try AppServerFixture(onTurn: """
+        def plan(states, **values):
+            note('turn/plan/updated', dict({'plan': [{'step': str(i), 'status': state} for i, state in enumerate(states)]}, **values))
+        plan(['completed', 'inProgress'])
+        \(rest)
+        """)
+        defer { fixture.remove() }
+        let capture = AppServerCapture()
+        _ = try? await fixture.job(capture: capture).run(input: Data("initial".utf8))
+        let plans = capture.events.filter { $0.category == "plan" }
+        XCTAssertEqual(Set(plans.map(\.title)), ["Task plan"])
+        XCTAssertTrue(plans.allSatisfy { $0.output?.contains("\"step\"") == true })
+        return plans.map { "\($0.id.split(separator: ":").last!) \($0.status)" }
+    }
+
+    func testAPlanEndsAsItsStepsOrItsTurnDo() async throws {
+        let done = try await planStates("""
+        plan(['completed', 'completed'])
+        finish({'final': True})
+        """)
+        XCTAssertEqual(done, ["turn-1 running", "turn-1 completed"])
+        // Agents often leave the last step of a finished task open.
+        let open = try await planStates("finish({'final': True})")
+        XCTAssertEqual(open, ["turn-1 running", "turn-1 completed"])
+        let reopened = try await planStates("""
+        plan(['completed', 'completed'])
+        plan(['completed', 'completed', 'pending'])
+        finish({'final': True})
+        """)
+        XCTAssertEqual(reopened, ["turn-1 running", "turn-1 completed", "turn-1 running", "turn-1 completed"])
+        let failed = try await planStates("note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'failed', 'items': [], 'error': {'message': 'No.'}}})")
+        XCTAssertEqual(failed, ["turn-1 running", "turn-1 interrupted"])
+        let exited = try await planStates("sys.exit(3)")
+        XCTAssertEqual(exited, ["turn-1 running", "turn-1 interrupted"])
+        let doneThenFailed = try await planStates("""
+        plan(['completed', 'completed'])
+        sys.exit(3)
+        """)
+        XCTAssertEqual(doneThenFailed, ["turn-1 running", "turn-1 completed"])
+    }
+
+    /// Another agent's plan ends with that agent's own turn.
+    func testAPlanOfAnotherAgentEndsWithItsOwnTurn() async throws {
+        let states = try await planStates("""
+        for name in ['a', 'b', 'c']: plan(['inProgress'], threadId=name, turnId='turn-' + name)
+        note('turn/completed', {'threadId': 'a', 'turn': {'id': 'turn-a', 'status': 'completed', 'items': []}})
+        note('turn/completed', {'threadId': 'b', 'turn': {'id': 'turn-b', 'status': 'failed', 'items': []}})
+        finish({'final': True})
+        """)
+        XCTAssertEqual(states, ["turn-1 running", "turn-a running", "turn-b running", "turn-c running", "turn-a completed", "turn-b interrupted",
+                                "turn-1 completed", "turn-c interrupted"])
+    }
+
+    /// Codex states how a call to another agent ended in the call itself.
+    func testCallsToOtherAgentsEndAsTheySay() async throws {
+        let fixture = try AppServerFixture(onTurn: """
+        def agent(identity, status, completed=True, **values):
+            note('item/completed' if completed else 'item/started', {'item': dict({'id': identity, 'type': 'collabAgentToolCall', 'tool': 'wait', 'status': status,
+                'senderThreadId': 'thread-1', 'receiverThreadIds': ['a'], 'agentsStates': {}}, **values)})
+        for status in ['completed', 'failed', 'interrupted']:
+            agent(status, 'inProgress', completed=False)
+            agent(status, status)
+        agent('unended', 'inProgress', completed=False)
+        def activity(kind): note('item/completed', {'item': {'id': 'activity-' + kind, 'type': 'subAgentActivity', 'kind': kind, 'agentPath': 'a', 'agentThreadId': 'a'}})
+        for kind in ['started', 'interacted', 'interrupted', 'completed']: activity(kind)
+        for status, success in [('completed', True), ('failed', False)]:
+            note('item/completed', {'item': {'id': 'dynamic-' + status, 'type': 'dynamicToolCall', 'tool': 'look', 'arguments': {}, 'status': status, 'success': success}})
+        note('item/completed', {'item': {'id': 'declined', 'type': 'commandExecution', 'command': 'make', 'status': 'declined', 'exitCode': None}})
+        finish({'final': True})
+        """)
+        defer { fixture.remove() }
+        let capture = AppServerCapture()
+        _ = try await fixture.job(capture: capture).run(input: Data("initial".utf8))
+        let states = Dictionary(grouping: capture.events.filter { $0.category != "lifecycle" }) { String($0.id.split(separator: ":").last!) }
+            .mapValues { $0.map(\.status) }
+        XCTAssertEqual(states, [
+            "completed": ["running", "completed"], "failed": ["running", "failed"], "interrupted": ["running", "interrupted"], "unended": ["running"],
+            "activity-started": ["completed"], "activity-interacted": ["completed"], "activity-interrupted": ["interrupted"], "activity-completed": ["completed"],
+            "dynamic-completed": ["completed"], "dynamic-failed": ["failed"], "declined": ["failed"]
+        ])
+    }
+
     func testCompletedImageViewsRetainExactWorkspaceImagesAfterTaskCleanup() async throws {
         let fixture = try AppServerFixture(onTurn: """
         note('item/started', {'item': {'id': 'png', 'type': 'imageView', 'path': os.path.join(ROOT, 'images', 'render.png')}})

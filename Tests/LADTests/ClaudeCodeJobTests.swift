@@ -44,6 +44,40 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertEqual(capture.availability.last, false)
     }
 
+    /// Claude Code starts agents and some commands in the background: their
+    /// call returns at once, and how they ended follows on its own.
+    func testAgentsAndCommandsInTheBackgroundRunUntilTheyEnd() async throws {
+        let fixture = try ClaudeFixture(scenario: """
+        def launch(identity, name, outcome, text='Launched.'):
+            tool(identity, name, {'description': identity})
+            send({'type': 'user', 'parent_tool_use_id': None, 'tool_use_result': outcome,
+                  'message': {'content': [{'type': 'tool_result', 'tool_use_id': identity, 'content': [{'type': 'text', 'text': text}]}]}})
+        def end(status, **values): send(dict({'type': 'system', 'subtype': 'task_notification', 'status': status, 'summary': status + '.', 'output_file': ''}, **values))
+        init()
+        for name in ['completed', 'failed', 'stopped']: launch('agent-' + name, 'Agent', {'status': 'async_launched', 'agentId': 'task-' + name})
+        launch('agent-lost', 'Agent', {'status': 'async_launched', 'agentId': 'task-lost'})
+        launch('agent-waited', 'Agent', {'status': 'completed', 'agentId': 'task-waited'}, 'Checked.')
+        launch('command', 'Bash', {'stdout': '', 'stderr': '', 'backgroundTaskId': 'task-command'})
+        tool('agent-refused', 'Agent', {'description': 'x'})
+        tool_result('agent-refused', 'No such agent', True)
+        for name in ['completed', 'failed', 'stopped']: end(name, tool_use_id='agent-' + name, task_id='task-' + name)
+        end('failed', task_id='task-command')
+        end('failed', task_id='task-of-an-earlier-request')
+        result({'status': 'message', 'message': 'done', 'model': None})
+        """)
+        defer { fixture.remove() }
+        let capture = ClaudeCapture()
+        _ = try await fixture.job(capture: capture).run(input: Data("Make a bracket".utf8))
+        let events = Dictionary(grouping: capture.events.filter { $0.category != "lifecycle" }) { String($0.id.dropFirst("claude:".count)) }
+        XCTAssertEqual(events.mapValues { $0.dropFirst().map(\.status) }, [
+            "agent-completed": ["running", "completed"], "agent-failed": ["running", "failed"], "agent-stopped": ["running", "interrupted"],
+            "agent-lost": ["running"], "agent-waited": ["completed"], "command": ["running", "failed"], "agent-refused": ["failed"]
+        ])
+        XCTAssertEqual(events["agent-failed"]?.last?.output, "Launched.\n\nfailed.")
+        XCTAssertEqual(events["agent-failed"]?.map(\.title), ["Agent", "Agent", "Agent"])
+        XCTAssertEqual(events["agent-failed"]?.map { $0.durationSeconds != nil }, [false, false, true])
+    }
+
     func testResumedSessionContinuesAndReportsItsConversation() async throws {
         let fixture = try ClaudeFixture(scenario: """
         init()

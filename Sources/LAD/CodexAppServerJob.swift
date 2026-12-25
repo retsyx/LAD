@@ -99,6 +99,8 @@ final class CodexAppServerJob: @unchecked Sendable {
     private var commandOutputBytes = 0
     private var incompleteCommands = Set<String>()
     private var lastCommandUpdate: [String: Date] = [:]
+    /// Plans with steps left, by the thread they are for.
+    private var unfinishedPlans: [(thread: String, event: ProjectActivityEvent)] = []
     private var finalResponse: String?
     private var finalResponseID: String?
     /// Final messages that already are earlier responses.
@@ -352,6 +354,8 @@ final class CodexAppServerJob: @unchecked Sendable {
         let wasCancelled = cancelled
         lock.unlock()
         publishAvailability(false)
+        // A stopped task's plans are canceled with it.
+        if !wasCancelled { endPlans(completed: false) }
         for continuation in remaining {
             continuation.resume(throwing: CodexSteeringError.uncertain(wasCancelled ? "The task stopped before acknowledging the additional information." : "The task’s connection closed before acknowledging the additional information."))
         }
@@ -547,7 +551,9 @@ final class CodexAppServerJob: @unchecked Sendable {
         case "turn/started":
             if isRoot, let turn = params["turn"] as? [String: Any], let id = turn["id"] as? String { activateTurn(id) }
         case "turn/completed":
-            if isRoot, let turn = params["turn"] as? [String: Any] { completeTurn(turn) }
+            guard let turn = params["turn"] as? [String: Any] else { return }
+            if isRoot { completeTurn(turn) }
+            else { endPlans(of: params["threadId"] as? String ?? "", completed: turn["status"] as? String == "completed") }
         case "item/started", "item/completed":
             guard let item = params["item"] as? [String: Any] else { return }
             handleItem(item, completed: method == "item/completed", root: isRoot, thread: params["threadId"] as? String ?? "")
@@ -576,7 +582,13 @@ final class CodexAppServerJob: @unchecked Sendable {
                 emitActivity(updated, completed: false, thread: params["threadId"] as? String ?? "")
             }
         case "turn/plan/updated":
-            onActivity(ProjectActivityEvent(id: "server:plan:\(params["turnId"] as? String ?? "plan")", category: "plan", title: "Task plan", status: "running", output: CodexActivity.json(CodexActivity.sanitize(params))))
+            let turn = params["turnId"] as? String ?? "plan", steps = params["plan"] as? [[String: Any]] ?? []
+            let isDone = !steps.isEmpty && steps.allSatisfy { $0["status"] as? String == "completed" }
+            let plan = ProjectActivityEvent(id: "server:plan:\(turn)", category: "plan", title: "Task plan", status: isDone ? "completed" : "running",
+                                            output: CodexActivity.json(CodexActivity.sanitize(params)))
+            unfinishedPlans.removeAll { $0.event.id == plan.id }
+            if !isDone { unfinishedPlans.append((params["threadId"] as? String ?? "", plan)) }
+            onActivity(plan)
         case "error":
             onActivity(ProjectActivityEvent(id: "server:error:\(UUID().uuidString)", category: "diagnostic", title: "Task error", status: "failed", output: CodexActivity.json(CodexActivity.sanitize(params))))
         default: break
@@ -639,7 +651,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             return
         case "collabAgentToolCall", "dynamicToolCall", "sleep", "subAgentActivity":
             onActivity(ProjectActivityEvent(id: "server:\(thread):\(id)", category: "tool", title: source["tool"] as? String ?? originalKind,
-                status: completed ? "completed" : "running", output: CodexActivity.json(CodexActivity.sanitize(source))))
+                status: CodexActivity.status(of: source, completed: completed), output: CodexActivity.json(CodexActivity.sanitize(source))))
             return
         default:
             if let event = CodexActivity.event(item: source, id: thread + ":" + id, completed: completed,
@@ -662,6 +674,16 @@ final class CodexAppServerJob: @unchecked Sendable {
         guard emittedCommentary[id] != visible, emittedCommentary.count < 256 || emittedCommentary[id] != nil else { return }
         emittedCommentary[id] = visible
         onMessage(CodexProgressMessage(id: id, text: visible))
+    }
+    /// Codex sends a plan as its steps change, and nothing when it ends. A turn
+    /// that completes ends its plan, whose last step agents often leave open.
+    /// All plans end with the task.
+    private func endPlans(of thread: String? = nil, completed: Bool) {
+        for var plan in unfinishedPlans where thread == nil || plan.thread == thread {
+            plan.event.status = completed ? "completed" : "interrupted"
+            onActivity(plan.event)
+        }
+        unfinishedPlans.removeAll { thread == nil || $0.thread == thread }
     }
     private func completeTurn(_ turn: [String: Any]) {
         let status = turn["status"] as? String ?? "failed"
@@ -688,6 +710,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         for item in turn["items"] as? [[String: Any]] ?? [] where item["type"] as? String == "agentMessage" {
             handleItem(item, completed: true, root: true, thread: "")
         }
+        endPlans(of: currentThread, completed: status == "completed")
         let ending: Terminal
         if status == "completed" {
             if let response = finalResponse, !response.isEmpty, response.utf8.count <= Self.maximumFinalBytes {

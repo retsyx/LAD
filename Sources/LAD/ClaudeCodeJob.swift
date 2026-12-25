@@ -136,6 +136,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var heldCommentary: CodexProgressMessage?
     private var emittedCommentary = 0
     private var toolUses: [String: ToolUse] = [:]
+    /// Agents and commands that go on after the call that started them.
+    private var backgroundUses: [String: (tool: ToolUse, task: String, output: String?)] = [:]
     private var structuredFallback: Data?
     /// Why Claude Code reported that the session cannot take another turn.
     private var unusableSession: AgentConversationUnavailable.Reason?
@@ -470,6 +472,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     }
 
     private func handleSystem(_ object: [String: Any]) {
+        if object["subtype"] as? String == "task_notification" { return endBackgroundUse(object) }
         guard object["subtype"] as? String == "init" else { return }
         let session = (object["session_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "claude"
         let servers = object["mcp_servers"] as? [[String: Any]] ?? []
@@ -562,11 +565,36 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
               let content = message["content"] as? [[String: Any]] else { return }
         for block in content where block["type"] as? String == "tool_result" {
             guard let id = block["tool_use_id"] as? String, let tool = toolUses.removeValue(forKey: "claude:\(id)") else { continue }
-            if block["is_error"] as? Bool != true { noteWebPages(tool, result: object["tool_use_result"], text: Self.resultText(block["content"])) }
+            let output = Self.resultText(block["content"]), failed = block["is_error"] as? Bool == true
+            if !failed { noteWebPages(tool, result: object["tool_use_result"], text: output) }
+            let task = failed ? nil : Self.backgroundTask(startedBy: object["tool_use_result"])
+            if let task { backgroundUses["claude:\(id)"] = (tool, task, output) }
             onActivity(ProjectActivityEvent(id: "claude:\(id)", date: tool.started, category: tool.category, title: tool.title,
-                status: block["is_error"] as? Bool == true ? "failed" : "completed", input: tool.input,
-                output: Self.resultText(block["content"]), durationSeconds: Date().timeIntervalSince(tool.started)))
+                status: failed ? "failed" : task == nil ? "completed" : "running", input: tool.input,
+                output: output, durationSeconds: task == nil ? Date().timeIntervalSince(tool.started) : nil))
         }
+    }
+
+    /// The agent or command that goes on in the background after the call that
+    /// started it returned.
+    private static func backgroundTask(startedBy result: Any?) -> String? {
+        guard let result = result as? [String: Any] else { return nil }
+        switch result["status"] as? String {
+        case "async_launched": return result["agentId"] as? String
+        case "remote_launched": return result["taskId"] as? String
+        default: return result["backgroundTaskId"] as? String
+        }
+    }
+
+    /// Claude Code tells how an agent or a command in the background ended.
+    private func endBackgroundUse(_ object: [String: Any]) {
+        guard let id = (object["tool_use_id"] as? String).map({ "claude:" + $0 })
+                ?? backgroundUses.first(where: { $0.value.task == object["task_id"] as? String })?.key,
+              let use = backgroundUses.removeValue(forKey: id) else { return }
+        let status = switch object["status"] as? String { case "completed": "completed"; case "stopped": "interrupted"; default: "failed" }
+        onActivity(ProjectActivityEvent(id: id, date: use.tool.started, category: use.tool.category, title: use.tool.title, status: status,
+            input: use.tool.input, output: [use.output, object["summary"] as? String].compactMap { $0 }.joined(separator: "\n\n"),
+            durationSeconds: Date().timeIntervalSince(use.tool.started)))
     }
 
     private func noteWebPages(_ tool: ToolUse, result: Any?, text: String?) {
