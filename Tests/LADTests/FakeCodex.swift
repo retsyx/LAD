@@ -29,6 +29,10 @@ struct FakeCodex {
     let modelContextURL: URL
     /// While this file exists, the next turn compacts the thread first.
     let compactNextTurnURL: URL
+    /// The model and reasoning effort of the thread's turns, as Codex 0.179
+    /// chooses them: a turn's own ones stay with the thread, and a resume that
+    /// names a model starts with the default effort again.
+    let turnSettingsURL: URL
 
     /// `resumable` lets later app-server processes resume the saved thread.
     init(body: String, steeringMode: String = "ack", resumable: Bool = false) throws {
@@ -59,12 +63,14 @@ struct FakeCodex {
         failNextResumeURL = directory.appendingPathComponent("fail-next-resume")
         modelContextURL = directory.appendingPathComponent("model-context.json")
         compactNextTurnURL = directory.appendingPathComponent("compact-next-turn")
+        turnSettingsURL = directory.appendingPathComponent("turn-settings.jsonl")
         var configuration: [String: Any] = [
             "inputPath": inputURL.path, "argumentsPath": argumentsURL.path, "capturePath": captureURL.path,
             "workingPath": workingDirectoryURL.path, "threadPath": threadRequestURL.path,
             "turnPath": turnRequestURL.path, "rpcPath": rpcRequestsURL.path, "steeringPath": steeringURL.path,
             "steeringReleasePath": steeringReleaseURL.path, "failResumePath": failNextResumeURL.path,
             "contextPath": modelContextURL.path, "compactPath": compactNextTurnURL.path,
+            "settingsPath": turnSettingsURL.path,
             "delay": delay, "steeringMode": steeringMode, "resumable": resumable, "injectsItems": injectsItems,
             "ignoreTerm": body?.contains("trap '' TERM") == true,
             "inheritOutput": body?.contains(" &") == true
@@ -113,6 +119,12 @@ struct FakeCodex {
     /// The developer messages the model saw in the latest turn, oldest first.
     func modelInstructions() throws -> [String] {
         try JSONDecoder().decode([[String]].self, from: Data(contentsOf: modelContextURL)).filter { $0[0] == "developer" }.map { $0[1] }
+    }
+
+    /// The model and reasoning effort each turn ran with, oldest first.
+    func turnSettings() throws -> [[String]] {
+        try String(contentsOf: turnSettingsURL, encoding: .utf8).split(separator: "\n")
+            .map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
     }
 
     /// The conversation file the latest request references, as its task read it.
@@ -171,6 +183,7 @@ thread_id='thread'
 turn_id='turn'
 split_emoji=True
 thread_instructions=''
+settings=['configured model','default']
 
 if CONFIG['ignoreTerm']:
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
@@ -329,6 +342,11 @@ def model_context():
     path=pathlib.Path(CONFIG['contextPath'])
     return json.loads(path.read_text()) if path.exists() else []
 
+def use_settings(params):
+    path=pathlib.Path(CONFIG['settingsPath'])
+    if path.exists():settings[:]=json.loads(path.read_text().splitlines()[-1])
+    if params.get('model'):settings[:]=[params['model'],'default']
+
 def save_context(items):pathlib.Path(CONFIG['contextPath']).write_text(json.dumps(items))
 
 def take_turn(prompt):
@@ -358,6 +376,7 @@ try:
             record(CONFIG['threadPath'],params)
             thread_instructions=params.get('developerInstructions','')
             save_context([])
+            settings[:]=[params.get('model') or 'configured model','default']
             reply(identity,{'thread':{'id':thread_id}})
         elif method=='thread/resume':
             record(CONFIG['threadPath'],params)
@@ -367,6 +386,7 @@ try:
                 sys.stderr.write('The app-server stopped before resuming.\n');sys.stderr.flush()
                 os._exit(1)
             thread_instructions=params.get('developerInstructions','')
+            use_settings(params)
             if CONFIG['resumable'] and params.get('threadId')==thread_id:reply(identity,{'thread':{'id':thread_id}})
             else:frame({'id':identity,'error':{'code':-32600,'message':'No saved thread was found.'}})
         elif method=='thread/inject_items' and CONFIG['injectsItems']:
@@ -374,6 +394,8 @@ try:
             reply(identity,{})
         elif method=='turn/start':
             record(CONFIG['turnPath'],params)
+            settings[:]=[params.get('model') or settings[0],params.get('effort') or settings[1]]
+            record(CONFIG['settingsPath'],settings,True)
             prompt='\n'.join(entry.get('text','') for entry in params.get('input',[]) if entry.get('type')=='text')
             pathlib.Path(CONFIG['inputPath']).write_text(prompt)
             take_turn(prompt)

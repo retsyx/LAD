@@ -140,6 +140,20 @@ final class CodexConversationContinuityTests: XCTestCase {
     }
 
     @MainActor
+    func testTheDefaultReasoningFollowsAnExplicitLevelInTheSameSession() async throws {
+        let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
+        defer { fixture.remove() }
+        let service = CodexService()
+        for (model, effort) in [("deep", "high"), ("deep", ""), ("deep", "low"), ("quick", "low"), ("quick", "")] {
+            _ = try await service.generate(prompt: "Make a box", current: nil, history: [], executable: fixture.executable.path,
+                model: model, reasoningEffort: try XCTUnwrap(CodexReasoningEffort(rawValue: effort)), onProgress: { _ in })
+        }
+        XCTAssertEqual(try fixture.turnSettings(), [["deep", "high"], ["deep", "default"], ["deep", "low"], ["quick", "low"], ["quick", "default"]])
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start"] + Array(repeating: "thread/resume", count: 4))
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    @MainActor
     func testFailedTaskKeepsTheConversation() async throws {
         let fixture = try FakeCodex(body: try scenario([.fail]), resumable: true)
         defer { fixture.remove() }

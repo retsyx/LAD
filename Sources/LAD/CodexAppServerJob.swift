@@ -460,6 +460,9 @@ final class CodexAppServerJob: @unchecked Sendable {
             var params: [String: Any] = ["cwd": directory.path, "sandbox": "workspace-write", "approvalPolicy": "never",
                                          "config": threadConfiguration(user: configuration)]
             if !instructions.isEmpty { params["developerInstructions"] = instructions }
+            // A thread resumed without its model keeps the reasoning effort of
+            // its last turn, also when this request asks for the default one.
+            if !model.isEmpty { params["model"] = model }
             if let resumeThreadID {
                 // The agent already holds its history; LAD needs only the thread.
                 params["threadId"] = resumeThreadID
@@ -468,7 +471,6 @@ final class CodexAppServerJob: @unchecked Sendable {
             } else {
                 params["ephemeral"] = false
                 params["experimentalRawEvents"] = false
-                if !model.isEmpty { params["model"] = model }
                 try enqueue("thread/start", purpose: .threadStart, params: params)
             }
         case .threadStart:
