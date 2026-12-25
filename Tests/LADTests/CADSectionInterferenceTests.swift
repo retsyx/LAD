@@ -182,22 +182,3 @@ final class CADSectionInterferenceTests: XCTestCase {
         trapezoids.reduce(0) { $0 + SectionTestParts.area([$1.bottomLeft, $1.bottomRight, $1.topRight, $1.topLeft]) }
     }
 }
-
-private extension CADSectionCapMesh {
-    var materialArea: Double { area(materialIndices) }
-    var overlapArea: Double { area(overlapIndices) }
-
-    /// The sum of the triangles, which counts a place covered twice twice.
-    private func area(_ indices: Data) -> Double {
-        vertices.withUnsafeBytes { vertices in
-            indices.withUnsafeBytes { indices in
-                let points = vertices.bindMemory(to: SIMD3<Float>.self), corners = indices.bindMemory(to: UInt32.self)
-                return stride(from: 0, to: corners.count, by: 3).reduce(0) { total, index in
-                    let (a, b, c) = (SIMD3<Double>(points[Int(corners[index])]), SIMD3<Double>(points[Int(corners[index + 1])]),
-                                     SIMD3<Double>(points[Int(corners[index + 2])]))
-                    return total + simd_length(simd_cross(b - a, c - a)) / 2
-                }
-            }
-        }
-    }
-}

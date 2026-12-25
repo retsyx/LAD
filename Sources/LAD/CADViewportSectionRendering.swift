@@ -334,7 +334,9 @@ struct CADSectionCapMesh: Sendable {
             return (solid, indices, transform, localPlane)
         }
         let findsOverlaps = Set(sections.map { partOwners[$0.solid] ?? $0.solid }).count > 1
-        var material = [CADSectionInterference.Material]()
+        // By solid, so that nearly touching ones can take their exact outlines.
+        var material = [(owner: Int, areas: [CADSectionSweep.Trapezoid])]()
+        var outlines = CADSectionOutlines(mesh: mesh.mesh)
         var isComplete = true
         var limit = Self.limit
 
@@ -359,7 +361,7 @@ struct CADSectionCapMesh: Sendable {
                 if db <= 0, da > 0 { return project(b + db / (db - da) * (a - b)) }
                 return nil
             }
-            var segments = [(start: SIMD2<Double>, end: SIMD2<Double>)]()
+            var segments = [CADSectionOutlines.Segment]()
             var retained = false
             for index in stride(from: 0, to: indices.count, by: 3) {
                 if index.isMultiple(of: 768) { try Task.checkCancellation() }
@@ -369,9 +371,9 @@ struct CADSectionCapMesh: Sendable {
                 guard min(da, db, dc) <= 0, max(da, db, dc) > 0 else { continue }
                 if let start = crossing(a, da, b, db) {
                     guard let end = crossing(b, db, c, dc) ?? crossing(c, dc, a, da), start != end else { continue }
-                    segments.append((start, end))
+                    segments.append(.init(start: start, end: end, triangle: index))
                 } else if let start = crossing(b, db, c, dc), let end = crossing(c, dc, a, da), start != end {
-                    segments.append((start, end))
+                    segments.append(.init(start: start, end: end, triangle: index))
                 }
             }
             guard retained else { continue }
@@ -399,13 +401,30 @@ struct CADSectionCapMesh: Sendable {
             if !wire { for area in areas { corners.append(contentsOf: basis.corners(of: area)) } }
             if findsOverlaps {
                 let owner = partOwners[solid] ?? solid
-                material.append(contentsOf: areas.map { .init(owner: owner, area: $0) })
+                if let normals = mesh.mesh.vertexNormals {
+                    try outlines.add(segments, at: material.count, owner: owner,
+                                     from: .init(positions: mesh.mesh.positions, normals: normals, indices: indices, faces: mesh.faceIDsBySolid[solid] ?? [],
+                                                 plane: localPlane, horizontal: horizontal, vertical: vertical))
+                }
+                material.append((owner, areas))
             }
         }
         let count = corners.count
         materialIndices = wire ? Self.data(Array(0..<UInt32(count))) : Self.quads(0..<count)
         if isComplete, findsOverlaps {
-            if let overlaps = try CADSectionInterference.overlaps(in: material, tolerance: coordinateTolerance, limit: Self.limit) {
+            isComplete = try outlines.divideAlike(limit: &limit)
+            for (place, edges) in outlines.nearlyTouching() where isComplete {
+                var fill = CADSectionOutlines.Fill()
+                if let areas = try CADSectionSweep.trapezoids(between: edges, filling: &fill, tolerance: coordinateTolerance, limit: &limit) {
+                    material[place].areas = areas
+                } else {
+                    isComplete = false
+                }
+            }
+        }
+        if isComplete, findsOverlaps {
+            let owned = material.flatMap { owner, areas in areas.map { CADSectionInterference.Material(owner: owner, area: $0) } }
+            if let overlaps = try CADSectionInterference.overlaps(in: owned, tolerance: coordinateTolerance, limit: Self.limit) {
                 for area in overlaps { corners.append(contentsOf: basis.corners(of: area)) }
                 overlapIndices = Self.quads(count..<corners.count)
             } else {

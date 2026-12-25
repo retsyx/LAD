@@ -52,7 +52,8 @@ enum CADSectionInterference {
             for place in active.indices {
                 let other = active[place]
                 guard other.top > bottom else { continue }
-                if other.minX < box.maxX, other.maxX > box.minX, other.owner != box.owner {
+                if other.minX < box.maxX, other.maxX > box.minX, other.owner != box.owner,
+                   material[other.index].area.overlaps(area, tolerance: tolerance) {
                     overlapping[other.index] = true
                     overlapping[index] = true
                 }
@@ -79,5 +80,20 @@ enum CADSectionInterference {
             if depth == 0 { covering += 1 } else if depth + edge.change == 0 { covering -= 1 }
             return covering >= 2
         }
+    }
+}
+
+private extension CADSectionSweep.Trapezoid {
+    /// Whether two trapezoids whose heights overlap also do from side to side.
+    func overlaps(_ other: Self, tolerance: Double) -> Bool {
+        let bottom = max(bottomLeft.y, other.bottomLeft.y), top = min(topLeft.y, other.topLeft.y)
+        let (low, high, otherLow, otherHigh) = (sides(at: bottom), sides(at: top), other.sides(at: bottom), other.sides(at: top))
+        return max(low.right - otherLow.left, high.right - otherHigh.left) > tolerance
+            && max(otherLow.right - low.left, otherHigh.right - high.left) > tolerance
+    }
+
+    private func sides(at y: Double) -> (left: Double, right: Double) {
+        let share = (y - bottomLeft.y) / (topLeft.y - bottomLeft.y)
+        return (bottomLeft.x + share * (topLeft.x - bottomLeft.x), bottomRight.x + share * (topRight.x - bottomRight.x))
     }
 }

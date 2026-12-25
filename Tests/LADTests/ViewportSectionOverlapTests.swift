@@ -63,6 +63,54 @@ final class ViewportSectionOverlapTests: XCTestCase {
         }
     }
 
+    /// Zoomed in until the display's straight sides stray from the round ones by many pixels.
+    @MainActor
+    func testRoundPartsAreRedWhereTheyOverlapAndNotWhereTheyTouch() async throws {
+        let bore = 5.0
+        for fit in [-0.004, 0, 0.02] {
+            var parts = RoundTestParts()
+            parts.add(RoundTestParts.sleeve(bore: bore, 8, -5...5), corners: 48)
+            parts.add(RoundTestParts.shaft(bore + fit / 2, -7...7), corners: 48, turned: 0.05)
+            let preview = parts.preview("round-\(fit)")
+            for (across, name) in [(true, "right"), (false, "top")] {
+                for step in 0..<6 {
+                    let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 480, height: 400))
+                    view.preparesRendererResources = false
+                    view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [], projection: .isometric)
+                    // Across, places around the axis. Along it, cuts ever farther from it.
+                    let angle = Double(step) * (across ? 1.07 : 0.2), out = SIMD3(0, cos(angle), across ? sin(angle) : 0)
+                    let center = SIMD3(across ? 1 : 0.7 * Double(step), 0, across ? 0 : bore * sin(angle))
+                    let contact = center + (across ? bore : bore * cos(angle)) * simd_normalize(out)
+                    let normal = across ? SIMD3(1.0, 0, 0) : SIMD3(0, 0, 1)
+                    try view.configureAgentView(named: name, camera: CADAgentCamera(target: [contact.x, contact.y, contact.z], zoom: 40))
+                    view.configureAgentSection(try XCTUnwrap(CADSectionPlane(point: center, normal: normal, cameraRight: SIMD3(0, 1, 0))))
+                    let image = try await capture(view)
+                    func isRed(_ x: Int, _ y: Int) throws -> Bool {
+                        let color = try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                        return color.redComponent - max(color.greenComponent, color.blueComponent) > 0.15
+                    }
+                    let message = "\(fit) \(name) \(step)"
+                    guard fit > 0 else {
+                        for y in 0..<image.pixelsHigh { for x in 0..<image.pixelsWide where try isRed(x, y) { return XCTFail("\(message): red at \(x), \(y)") } }
+                        continue
+                    }
+                    // Along the line through the contact, red is as wide as the overlap.
+                    let way = simd_normalize(out), samples = 400, reach = 0.05
+                    let red = try (0..<samples).filter { sample in
+                        let place = contact + reach * (2 * (Double(sample) + 0.5) / Double(samples) - 1) * way
+                        let shown = view.projectPoint(SCNVector3(place.x, place.y, place.z))
+                        return try isRed(Int(shown.x), image.pixelsHigh - 1 - Int(shown.y))
+                    }.count
+                    let from = view.projectPoint(SCNVector3(contact.x, contact.y, contact.z)), to = view.projectPoint(SCNVector3(contact + way))
+                    let pixel = 1 / hypot(to.x - from.x, to.y - from.y)
+                    XCTAssertLessThan(pixel, 0.002, message)
+                    let half = across ? fit / 2 : (pow(bore + fit / 2, 2) - pow(center.z, 2)).squareRoot() - bore * cos(angle)
+                    XCTAssertEqual(Double(red) * 2 * reach / Double(samples), half, accuracy: 0.1 * half + 1.5 * pixel, message)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testAViewSaysWhileItCannotMarkOverlaps() async throws {
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 480, height: 480))
