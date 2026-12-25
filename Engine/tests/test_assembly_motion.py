@@ -127,6 +127,19 @@ result.add(cq.Solid.makeBox(2,3,4), name='Arm', loc=cq.Location((20,0,0)), metad
             with self.subTest(index=index), self.assertRaises(ModelError):
                 validate_assembly_motion(value, physical_parts())
 
+    def test_repeated_and_unknown_parts_and_connectors_are_told_apart(self):
+        for change, message in (
+                (lambda value: value.update(grounded=["base", "base"]), "The assembly grounds the part 'base' twice."),
+                (lambda value: value.update(grounded=["group"]), "The assembly grounds 'group', which is not the ID of a physical part."),
+                (lambda value: value["connectors"][1].update(id="base-pin"), "Two assembly connectors have the ID 'base-pin'."),
+                (lambda value: value["connectors"][1].update(part="Arm"),
+                 "The assembly connector 'arm-pin' is on 'Arm', which is not the ID of a physical part.")):
+            value = definition()
+            change(value)
+            with self.subTest(message), self.assertRaises(ModelError) as raised:
+                validate_assembly_motion(value, physical_parts())
+            self.assertEqual(str(raised.exception), message)
+
     def test_positions_that_round_past_a_limit_are_at_it_and_others_fail(self):
         for kind in ("revolute", "slider"):
             for limit in (0, 0.001, 1.1, 110, 28274.333882308138, 1e8):

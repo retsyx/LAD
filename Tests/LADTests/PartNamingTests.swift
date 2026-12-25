@@ -61,6 +61,15 @@ final class PartNamingTests: XCTestCase {
         }
     }
 
+    func testAnAssemblysDuplicatesAndNamesAreToldApart() {
+        let duplicates = "The design has duplicate assembly connectors, joints or grounded parts."
+        let names = "The design has an assembly connector, joint or part whose name or ID is blank, too long or has characters that names cannot have."
+        for (refused, message) in [({ try self.motion(connector: "z") }, duplicates), ({ try self.motion(name: "Lid\u{202E}") }, names),
+                                   ({ try self.motion(joint: "\u{200D}") }, names), ({ try self.motion(connector: "a\nb") }, names)] {
+            XCTAssertThrowsError(try refused()) { XCTAssertEqual($0.localizedDescription, message) }
+        }
+    }
+
     func testOnlyTheListedCharactersAreRefused() throws {
         let cases = try cases()
         let refused = try characters(cases.refusedCharacters), accepted = try characters(cases.acceptedCharacters)

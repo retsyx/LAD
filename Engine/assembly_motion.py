@@ -179,8 +179,10 @@ def validate_motion(definition, parts):
         _fail("The moving assembly grounded-part list is invalid or too large.")
     grounded, anchors = [assembly_id(part, "grounded part") for part in grounded], set()
     for part in grounded:
-        if part not in physical or part in anchors:
-            _fail("Grounded assembly parts must be distinct physical part IDs.")
+        if part in anchors:
+            _fail(f"The assembly grounds the part {quoted(part)} twice.")
+        if part not in physical:
+            _fail(f"The assembly grounds {quoted(part)}, which is not the ID of a physical part.")
         anchors.add(part)
 
     connectors = definition["connectors"]
@@ -194,8 +196,10 @@ def validate_motion(definition, parts):
             _fail("Each assembly connector requires an ID, a physical part and a coordinate frame.")
         identity = assembly_id(connector["id"], "connector ID")
         part = assembly_id(connector["part"], "connector part")
-        if identity in frames or part not in physical:
-            _fail("Assembly connector IDs must be unique and reference physical parts.")
+        if identity in frames:
+            _fail(f"Two assembly connectors have the ID {quoted(identity)}.")
+        if part not in physical:
+            _fail(f"The assembly connector {quoted(identity)} is on {quoted(part)}, which is not the ID of a physical part.")
         origin = assembly_numbers(connector["origin"], 3, "connector origin")
         if any(abs(value) > 1e9 for value in origin):
             _fail("Assembly connector origins exceed the supported coordinate range.")

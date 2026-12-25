@@ -684,14 +684,18 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
     }
 
     private func graph(parts: [PartNode]) throws -> Graph {
-        guard connectors.count <= 1024, joints.count <= 256, grounded.count <= 4096,
-              Set(connectors.map(\.id)).count == connectors.count,
+        guard connectors.count <= 1024, joints.count <= 256, grounded.count <= 4096 else {
+            throw LADError.message("The design has too many assembly connectors, joints or grounded parts.")
+        }
+        guard Set(connectors.map(\.id)).count == connectors.count,
               Set(joints.map(\.id)).count == joints.count,
-              Set(grounded).count == grounded.count,
-              connectors.allSatisfy({ PartNaming.isID($0.id) && PartNaming.isID($0.part) }),
+              Set(grounded).count == grounded.count else {
+            throw LADError.message("The design has duplicate assembly connectors, joints or grounded parts.")
+        }
+        guard connectors.allSatisfy({ PartNaming.isID($0.id) && PartNaming.isID($0.part) }),
               joints.allSatisfy({ PartNaming.isID($0.id) && PartNaming.isName($0.name) }),
               grounded.allSatisfy(PartNaming.isID) else {
-            throw LADError.message("The design has invalid or duplicate assembly connectors or joints.")
+            throw LADError.message("The design has an assembly connector, joint or part whose name or ID is blank, too long or has characters that names cannot have.")
         }
         let flattened = parts.flatMap(\.flattened)
         guard Set(flattened.map(\.id)).count == flattened.count else {
@@ -782,9 +786,12 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
     /// Validates couplings and orders them so every driver resolves before its followers.
     private func couplingLaws() throws -> (laws: [CouplingLaw], drivers: [Int: Int], roots: [Int]) {
         let byID = Dictionary(uniqueKeysWithValues: joints.enumerated().map { ($0.element.id, $0.offset) })
-        guard couplings.count <= 256, Set(couplings.map(\.id)).count == couplings.count,
-              couplings.allSatisfy({ PartNaming.isID($0.id) }) else {
-            throw LADError.message("The design has invalid or duplicate assembly couplings.")
+        guard couplings.count <= 256 else { throw LADError.message("The design has too many assembly couplings.") }
+        guard Set(couplings.map(\.id)).count == couplings.count else {
+            throw LADError.message("The design has duplicate assembly couplings.")
+        }
+        guard couplings.allSatisfy({ PartNaming.isID($0.id) }) else {
+            throw LADError.message("The design has an assembly coupling whose ID is blank, too long or has characters that names cannot have.")
         }
         var drivers = [Int: Int](), unordered = [CouplingLaw](), totalSamples = 0
         for coupling in couplings {
