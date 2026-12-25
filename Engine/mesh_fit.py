@@ -1076,26 +1076,32 @@ def _constrain(members,constraints):
     members=copy.deepcopy(members);items={member["id"]:member["geometry"] for member in members};held=_held(members,constraints)
     for c in constraints:
         if c["kind"]=="fixed" and c.get("strength","hard")=="hard":items[c["member"]][c["parameter"]]=copy.deepcopy(c["value"])
-    for _ in constraints:
-        for c in constraints:
-            if c.get("strength","hard")!="hard" or c["kind"]=="fixed":continue
-            kind=c["kind"];key=_shared(kind,*(items[identity] for identity in c["members"]))
-            def pair(key):
-                """The member that leads and the one that follows it, unless both must stay."""
-                first,second=c["members"]
-                if (second,key) in held:first,second=second,first
-                return items[first],None if (second,key) in held else items[second]
-            a,b=pair(key)
-            if b and kind=="perpendicular":
-                aa=_unit(a[key]);bb=np.asarray(b[key])-aa*float(np.asarray(b[key])@aa)
-                if np.linalg.norm(bb)<1e-12:bb=_frame(aa)[0]
-                b[key]=_unit(bb).tolist()
-            elif b:b[key]=copy.deepcopy(a[key])
-            if kind=="coaxial":
-                a,b=pair("origin")
-                if b:
-                    axis=_unit(a[key]);delta=np.asarray(b["origin"])-a["origin"]
-                    b["origin"]=(np.asarray(a["origin"])+axis*float(delta@axis)).tolist()
+    relations=[c for c in constraints if c["kind"]!="fixed" and c.get("strength","hard")=="hard"];coaxial=[c for c in relations if c["kind"]=="coaxial"];groups=[]
+    for c in coaxial:
+        joined=[group for group in groups if group&set(c["members"])];groups=[group for group in groups if group not in joined]+[set(c["members"]).union(*joined)]
+    for group in groups:
+        # Two fixed points on one axis leave no choice of its direction.
+        points=[np.asarray(items[identity]["origin"]) for identity in sorted(group) if (identity,"origin") in held]
+        along=max((b-a for a,b in itertools.combinations(points,2)),key=np.linalg.norm,default=np.zeros(3))
+        if np.linalg.norm(along)<1e-12 or any((identity,"axis") in held for identity in group):continue
+        for identity in group:items[identity]["axis"]=(_unit(along)*math.copysign(1,float(along@items[identity]["axis"]))).tolist();held.add((identity,"axis"))
+    def pair(c,key):
+        """The member that leads and the one that follows it, unless both must stay. What follows a parameter that must stay has to stay too."""
+        first,second=c["members"]
+        if (second,key) in held:first,second=second,first
+        if (second,key) in held:return None
+        if (first,key) in held and c["kind"]!="perpendicular":held.add((second,key))
+        return items[first],items[second]
+    for c in relations*len(relations):
+        key=_shared(c["kind"],*(items[identity] for identity in c["members"]));a,b=pair(c,key) or (None,None)
+        if b and c["kind"]=="perpendicular":
+            aa=_unit(a[key]);bb=np.asarray(b[key])-aa*float(np.asarray(b[key])@aa)
+            if np.linalg.norm(bb)<1e-12:bb=_frame(aa)[0]
+            b[key]=_unit(bb).tolist()
+        elif b:b[key]=copy.deepcopy(a[key])
+    for c in coaxial*len(coaxial):
+        a,b=pair(c,"origin") or (None,None)
+        if b:axis=_unit(a["axis"]);b["origin"]=(np.asarray(a["origin"])+axis*float((np.asarray(b["origin"])-a["origin"])@axis)).tolist()
     for geometry in items.values():
         if geometry.get("kind")=="cone":geometry["half_angle"]=abs(math.atan(geometry["slope"]))
         if "radius" in geometry and (not math.isfinite(geometry["radius"]) or geometry["radius"]<=0):raise EvidenceError("CONSTRAINT_CONFLICT","Fitted geometry requires a positive finite radius")

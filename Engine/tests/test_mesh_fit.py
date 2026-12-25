@@ -389,6 +389,33 @@ class FitTests(unittest.TestCase):
                     self.assertTrue(result["payload"],result["diagnostics"]);first,second=(member["geometry"] for member in result["payload"][0]["members"])
                     self.assertAlmostEqual(first["slope"],-sign/2,places=5);self.assertAlmostEqual(second["slope"],sign,places=9)
 
+    def test_fixed_values_reach_every_member_they_are_tied_to(self):
+        steps=[cylinder_wall(2,5),moved(cylinder_wall(3,3),(0,0,5)),moved(cylinder_wall(4,3),(0,0,8))];off=lambda line,point:np.linalg.norm(np.cross(np.subtract(point,line["origin"]),line["axis"]))
+        c,records,turn=side_by_side(*steps,seed=4);point=lambda x,z:(turn@[x,0,z]).tolist()
+        fixed=lambda k,value,parameter="origin":{"kind":"fixed","parameter":parameter,"value":value,"evidence_ref":records[k]["id"]}
+        tied=lambda kind,*pairs:[{"kind":kind,"members":[records[i]["id"],records[j]["id"]]} for i,j in pairs]
+        def cylinders(*constraints,count=3):
+            result=fit(c,records[:count],families=["cylinder"],constraints=list(constraints));self.assertEqual(result["status"],"ok",result["diagnostics"]);return [member["geometry"] for member in result["payload"][0]["members"]]
+        for pair in ((0,1),(1,0)):
+            for held in ((0,),(1,),(0,1)):
+                with self.subTest(pair=pair,held=held):
+                    # None of these points is on a fitted axis, but all are within the tolerance of one.
+                    places={0:point(0,1),1:point(.008,6)} if len(held)>1 else {held[0]:point(.005,1)}
+                    lines=cylinders(*tied("coaxial",pair),*(fixed(k,places[k]) for k in held),count=2)
+                    for k in held:self.assertEqual(lines[k]["origin"],places[k])
+                    self.assertLess(max(off(lines[0],lines[1]["origin"]),off(lines[1],lines[0]["origin"])),1e-8)
+                    if len(held)>1:np.testing.assert_allclose(np.cross(lines[0]["axis"],np.subtract(places[1],places[0])),0,atol=1e-9)
+        for chain in (((0,1),(1,2)),((1,2),(0,1)),((1,0),(2,1))):
+            for k in range(3):
+                with self.subTest(chain=chain,held=k):
+                    lines=cylinders(*tied("coaxial",*chain),fixed(k,point(.005,1)));self.assertLess(max(off(line,point(.005,1)) for line in lines),1e-8)
+                    tilt=turn@[.0005,0,1]
+                    for kind in ("coaxial","parallel"):
+                        for line in cylinders(*tied(kind,*chain),fixed(k,tilt.tolist(),"axis")):np.testing.assert_allclose(np.cross(line["axis"],tilt),0,atol=1e-9)
+        for name,constraints in {"axis elsewhere":[fixed(0,point(0,1)),fixed(1,point(.008,6)),fixed(0,point(0,1),"axis")],"axis off the mesh":[fixed(0,point(0,1)),fixed(1,point(.1,6))]}.items():
+            with self.subTest(conflict=name):
+                result=fit(c,records[:2],families=["cylinder"],constraints=tied("coaxial",(0,1))+constraints);self.assertEqual((result["status"],result["diagnostics"][0]["code"]),("no_result","CONSTRAINT_CONFLICT"))
+
     def test_a_constraint_no_fit_can_satisfy_is_named_with_the_reason(self):
         bore=grid([arc(3,z,32) for z in (0,10)]);c,(a,b),_=side_by_side(bore,moved(bore,(20,0,0)),seed=3);parallel={"kind":"parallel","members":[a["id"],b["id"]]}
         def refused(constraints,*texts,records=(a,b)):
