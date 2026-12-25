@@ -106,6 +106,8 @@ struct LoopbackHTTPParser {
     private var reservedBody = false
     private var contentLength = 0
     private(set) var head: LoopbackHTTPRequest?
+    /// How much of the body is still to come; nil before the length is known.
+    var missingBodyBytes: Int? { head.map { _ in contentLength - body.count } }
     /// The client holds the body back until it is told to send it.
     var awaitsContinue: Bool { head?.headers["expect"] != nil && body.count < contentLength }
 
@@ -200,6 +202,8 @@ final class LoopbackHTTPServer {
     private(set) var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
     private var connections: [UUID: Connection] = [:]
+    /// Clients past the connection limit, which are only told so.
+    private var refused: [UUID: Connection] = [:]
     private(set) var port: UInt16?
     /// Called when the system ends the listener after it started.
     var onFailure: ((Error) -> Void)?
@@ -290,19 +294,19 @@ final class LoopbackHTTPServer {
             }
         }
         old?.cancel()
-        for connection in Array(connections.values) { connection.close() }
-        connections.removeAll()
+        for connection in Array(connections.values) + Array(refused.values) { connection.close() }
     }
 
     private func accept(_ connection: NWConnection) {
-        guard connections.count < maximumConnections else {
+        let isRefused = connections.count >= maximumConnections, refusal = LoopbackHTTPResponse(status: 429)
+        guard !isRefused || refused.count < maximumConnections else {
             connection.start(queue: .main)
-            connection.send(content: LoopbackHTTPResponse(status: 429).encoded(), completion: .contentProcessed { _ in connection.cancel() })
+            connection.send(content: refusal.encoded(), completion: .contentProcessed { _ in connection.cancel() })
             return
         }
         let session = Connection(connection, owner: self, maximumBodyBytes: maximumBodyBytes, transferTime: transferTime)
-        connections[session.id] = session
-        session.start()
+        if isRefused { refused[session.id] = session } else { connections[session.id] = session }
+        session.start(rejecting: isRefused ? refusal : nil)
     }
 
     @MainActor
@@ -313,6 +317,7 @@ final class LoopbackHTTPServer {
         private let transferTime: Duration
         private var parser: LoopbackHTTPParser
         private var admitted = false
+        private var rejected = false
         private var closed = false
         private var task: Task<Void, Never>?
         private var readDeadline: Task<Void, Never>?
@@ -326,7 +331,7 @@ final class LoopbackHTTPServer {
 
         deinit { connection.cancel(); task?.cancel(); readDeadline?.cancel() }
 
-        func start() {
+        func start(rejecting rejection: LoopbackHTTPResponse? = nil) {
             connection.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
                     switch state {
@@ -338,9 +343,10 @@ final class LoopbackHTTPServer {
             connection.start(queue: .main)
             readDeadline = Task { [weak self, transferTime] in
                 do { try await Task.sleep(for: transferTime, clock: .suspending) } catch { return }
-                self?.respond(LoopbackHTTPResponse(status: 408))
+                guard let self else { return }
+                if rejected { close() } else { respond(LoopbackHTTPResponse(status: 408)) }
             }
-            receive()
+            if let rejection { reject(rejection) } else { receive() }
         }
 
         func close() {
@@ -350,6 +356,7 @@ final class LoopbackHTTPServer {
             readDeadline?.cancel(); readDeadline = nil
             connection.cancel()
             owner?.connections.removeValue(forKey: id)
+            owner?.refused.removeValue(forKey: id)
         }
 
         private func receive() {
@@ -364,7 +371,7 @@ final class LoopbackHTTPServer {
             do {
                 if let data { try parser.append(data) }
                 if !admitted, let head = parser.head {
-                    if let rejection = owner.admit?(head) { respond(rejection); return }
+                    if let rejection = owner.admit?(head) { reject(rejection); return }
                     admitted = true
                     if parser.awaitsContinue {
                         connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
@@ -387,8 +394,33 @@ final class LoopbackHTTPServer {
                 } else if complete || error != nil { close() }
                 else { receive() }
             } catch let failure as LoopbackHTTPParser.Failure {
-                respond(failure.reason.map { .error(failure.status, $0) } ?? LoopbackHTTPResponse(status: failure.status))
-            } catch { respond(LoopbackHTTPResponse(status: 400)) }
+                reject(failure.reason.map { .error(failure.status, $0) } ?? LoopbackHTTPResponse(status: failure.status))
+            } catch { reject(LoopbackHTTPResponse(status: 400)) }
+        }
+
+        /// Answers a request that may still be arriving. Many clients read the
+        /// answer only once they have sent everything, and closing the connection
+        /// before would break it. The rest is therefore received and dropped, in
+        /// the time the client has to send its request.
+        private func reject(_ response: LoopbackHTTPResponse) {
+            rejected = true
+            let missing = parser.missingBodyBytes
+            parser = LoopbackHTTPParser(maximumBodyBytes: 0)
+            // Ends this side of the connection only.
+            connection.send(content: response.encoded(), contentContext: .finalMessage, completion: .contentProcessed { [weak self] _ in
+                Task { @MainActor in self?.drop(missing) }
+            })
+        }
+
+        /// Receives this much, or without a length until the client is done.
+        private func drop(_ missing: Int?) {
+            guard !closed else { return }
+            if let missing, missing <= 0 { close(); return }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, complete, error in
+                Task { @MainActor in
+                    if complete || error != nil { self?.close() } else { self?.drop(missing.map { $0 - (data?.count ?? 0) }) }
+                }
+            }
         }
 
         private func respond(_ response: LoopbackHTTPResponse, omitBody: Bool = false) {

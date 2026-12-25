@@ -190,6 +190,72 @@ final class LoopbackHTTPServerTests: XCTestCase {
         XCTAssertFalse(handled)
     }
 
+    /// Python's http.client, for one, reads nothing until it has sent everything.
+    @MainActor
+    func testARejectionReachesAClientThatFirstSendsItsWholeUpload() async throws {
+        let limit = 6 * 1024 * 1024, large = 5 * 1024 * 1024
+        let server = LoopbackHTTPServer(maximumBodyBytes: limit, admit: { head in
+            head.target == "/upload" ? nil : .error(401, "A credential is required.")
+        }, handler: { request in LoopbackHTTPResponse(status: 200, body: Data("\(request.body.count)".utf8)) })
+        let port = try await server.start()
+        defer { server.stop() }
+        func answer(_ target: String, _ size: Int, header: String = "") async -> String {
+            let head = "POST \(target) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: \(size)\r\n\(header)\r\n"
+            return await Task.detached {
+                do {
+                    let client = try BlockingClient(port: port)
+                    try client.send(Data(head.utf8) + Data(count: size))
+                    return try client.rest()
+                } catch { return "\(error)" }
+            }.value
+        }
+        for size in [100, 1024 * 1024, large] {
+            let refused = await answer("/refused", size)
+            XCTAssertTrue(refused.hasPrefix("HTTP/1.1 401 ") && refused.hasSuffix("{\"error\":\"A credential is required.\"}"), "\(size): \(refused)")
+        }
+        let oversized = await answer("/upload", 10 * limit)
+        XCTAssertTrue(oversized.hasPrefix("HTTP/1.1 413 ") && oversized.hasSuffix("{\"error\":\"A request can hold at most 6 MB.\"}"), oversized)
+        let malformed = await answer("/upload", large, header: "Transfer-Encoding: chunked\r\n")
+        XCTAssertTrue(malformed.hasPrefix("HTTP/1.1 400 "), malformed)
+        let accepted = await answer("/upload", large)
+        XCTAssertTrue(accepted.hasPrefix("HTTP/1.1 200 ") && accepted.hasSuffix("\r\n\r\n\(large)"), accepted)
+
+        let others = try (0..<16).map { _ in try BlockingClient(port: port) }
+        for other in others { try other.send(Data("POST".utf8)) }
+        try await Task.sleep(for: .milliseconds(100))
+        let busy = await answer("/upload", large)
+        XCTAssertTrue(busy.hasPrefix("HTTP/1.1 429 "), busy)
+    }
+
+    @MainActor
+    func testRejectedClientsDoNotKeepTheirConnections() async throws {
+        for (transferTime, sent, keepsSending) in [(Duration.seconds(30), 1000, false), (.milliseconds(500), 0, false), (.milliseconds(500), 0, true)] {
+            let server = LoopbackHTTPServer(transferTime: transferTime, admit: { head in
+                head.target == "/refused" ? LoopbackHTTPResponse(status: 401) : nil
+            }, handler: { _ in LoopbackHTTPResponse(status: 200) })
+            let port = try await server.start()
+            defer { server.stop() }
+            // They take the answer, but neither send the rest nor close.
+            let clients = try (0..<16).map { _ in try BlockingClient(port: port) }
+            let size = keepsSending ? 1 << 50 : 1000
+            for client in clients {
+                try client.send(Data("POST /refused HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Length: \(size)\r\n\r\n".utf8) + Data(count: sent))
+            }
+            let endless = keepsSending ? Task.detached { () -> Bool in
+                // Ends once the server closes the connection.
+                while true { do { try clients[0].send(Data(count: 65_536)) } catch { return true } }
+            } : nil
+            let began = ContinuousClock.now
+            var status = ""
+            while !status.hasPrefix("HTTP/1.1 200 "), ContinuousClock.now - began < .seconds(10) {
+                try await Task.sleep(for: .milliseconds(20))
+                status = String(decoding: try await RawClient(port: port).exchange(Data("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n".utf8)), as: UTF8.self)
+            }
+            XCTAssertTrue(status.hasPrefix("HTTP/1.1 200 "), "\(transferTime), \(sent) bytes: \(status)")
+            if let endless { let ended = await endless.value; XCTAssertTrue(ended) }
+        }
+    }
+
     /// A client that announces its upload sends it only after "100 Continue".
     @MainActor
     func testAnnouncedUploadIsAskedForOnlyOnceItIsAdmitted() async throws {
@@ -325,6 +391,46 @@ final class LoopbackHTTPServerTests: XCTestCase {
         let text = String(decoding: response, as: UTF8.self)
         XCTAssertTrue(text.hasPrefix("HTTP/1.1 500 "))
         XCTAssertFalse(text.contains("Injected:"))
+    }
+
+    /// Waits in each call, as many clients do.
+    private final class BlockingClient: Sendable {
+        private let descriptor: Int32
+
+        init(port: UInt16) throws {
+            descriptor = socket(AF_INET, SOCK_STREAM, 0)
+            var on: Int32 = 1, timeout = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            for option in [SO_RCVTIMEO, SO_SNDTIMEO] { setsockopt(descriptor, SOL_SOCKET, option, &timeout, socklen_t(MemoryLayout<timeval>.size)) }
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET); address.sin_port = port.bigEndian; address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            guard result == 0 else { throw POSIXError(.init(rawValue: errno)!) }
+        }
+        deinit { close(descriptor) }
+
+        func send(_ data: Data) throws {
+            try data.withUnsafeBytes { bytes in
+                var sent = 0
+                while sent < bytes.count {
+                    let count = Darwin.send(descriptor, bytes.baseAddress! + sent, bytes.count - sent, 0)
+                    guard count > 0 else { throw POSIXError(.init(rawValue: errno)!) }
+                    sent += count
+                }
+            }
+        }
+
+        func rest() throws -> String {
+            var received = Data(), buffer = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = recv(descriptor, &buffer, buffer.count, 0)
+                guard count >= 0 else { throw POSIXError(.init(rawValue: errno)!) }
+                if count == 0 { return String(decoding: received, as: UTF8.self) }
+                received.append(contentsOf: buffer[..<count])
+            }
+        }
     }
 
     @MainActor
