@@ -94,7 +94,8 @@ final class PrintLayoutTests: XCTestCase {
             XCTAssertThrowsError(try PrintLayout.validateParts(of: mesh(parts: candidate, solids: solids), matching: design)) { error in
                 guard let failure = error as? EngineBuildFailure else { return XCTFail("Expected a design failure") }
                 XCTAssertTrue(failure.isRepairable)
-                XCTAssertTrue(failure.report?.contains("lad_id") == true)
+                XCTAssertTrue(EngineFailureDiagnostic.repairText(for: failure).contains("lad_id"))
+                XCTAssertEqual(EngineFailureDiagnostic.conversationText(for: failure), failure.message)
                 XCTAssertFalse(failure.message.contains("lad_"), "The user-facing message must not expose program terms")
             }
         }

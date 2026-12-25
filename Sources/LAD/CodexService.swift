@@ -11,11 +11,22 @@ enum CodexProjectResult: Sendable, Equatable {
     case response(String)
 }
 
+/// Why LAD cannot take what an agent delivers.
+struct AgentDeliveryRefusal: LocalizedError {
+    /// What the agent has to correct.
+    let instructions: String
+    /// What the user reads instead, where the instructions mean something only to the agent.
+    var message: String? = nil
+
+    /// Read by the agent whose tool call was refused.
+    var errorDescription: String? { instructions }
+}
+
 enum CodexError: LocalizedError {
     case executableMissing(String)
     case resourcesMissing
     case failed(String)
-    case invalidModel(String)
+    case invalidModel(AgentDeliveryRefusal)
     case unsupported(String)
 
     var errorDescription: String? {
@@ -26,11 +37,16 @@ enum CodexError: LocalizedError {
             return "LAD’s design instructions are missing from the app bundle. Rebuild LAD with its Resources directory included."
         case .failed(let detail):
             return detail
-        case .invalidModel(let detail):
-            return "Received an unreadable CAD design. \(detail)"
+        case .invalidModel(let refusal):
+            return refusal.message ?? Self.unreadable(refusal)
         case .unsupported(let detail):
             return detail
         }
+    }
+
+    /// A refused delivery as the agent reads about it in its next request.
+    static func unreadable(_ refusal: AgentDeliveryRefusal) -> String {
+        "Received an unreadable CAD design. \(refusal.instructions)"
     }
 }
 
@@ -50,7 +66,7 @@ struct AgentAnswer: Sendable {
 /// How a request ended after the design it delivers, when the agent went on to
 /// information added after that design and delivered no other.
 struct AgentFollowUp: Sendable {
-    enum Outcome: Sendable { case answered, failed(String), stopped }
+    enum Outcome: Sendable { case answered, failed(any Error), stopped }
     /// How many of the request's additions the design takes into account.
     var additions: Int
     var outcome: Outcome
@@ -319,15 +335,17 @@ final class CodexService {
                 do {
                     let response = try JSONDecoder().decode(CodexProjectResponse.self, from: data)
                     guard ["ready", "message", "unsupported"].contains(response.status) else {
-                        throw CodexError.invalidModel("The response has an unknown design status.")
+                        throw AgentDeliveryRefusal(instructions: "The response has an unknown design status.")
                     }
                     if response.status != "ready" {
                         guard response.model == nil else {
-                            throw CodexError.invalidModel("A conversational response must not contain a replacement design.")
+                            throw AgentDeliveryRefusal(instructions: "A conversational response must not contain a replacement design.",
+                                                       message: "The agent returned an answer and a design at once.")
                         }
                         let message = response.message.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !message.isEmpty, message.utf8.count <= 1_000_000 else {
-                            throw CodexError.invalidModel("A conversational response must include a message of at most 1 MB.")
+                            throw AgentDeliveryRefusal(instructions: "A conversational response must include a message of at most 1 MB.",
+                                                       message: message.isEmpty ? "The agent’s answer was empty." : "The agent’s answer was too long.")
                         }
                         delivery = Delivery()
                         if response.status == "message" {
@@ -347,12 +365,12 @@ final class CodexService {
                         }
                         return .response(message)
                     }
-                    guard let design = response.model else { throw CodexError.invalidModel("No completed design was provided.") }
+                    guard let design = response.model else { throw AgentDeliveryRefusal(instructions: "No completed design was provided.") }
                     try ProjectRoom(revisions: versions.versions.count).requireVersion()
                     let reorganizePartIDs = design.reorganizePartIDs?.isEmpty == true ? nil : design.reorganizePartIDs
                     if let ids = reorganizePartIDs {
                         guard ids.count <= 8_192, ids.allSatisfy(PartNaming.isID) else {
-                            throw CodexError.invalidModel("The requested parts layout changes are invalid.")
+                            throw AgentDeliveryRefusal(instructions: "The requested parts layout changes are invalid.")
                         }
                     }
                     // The response names the build it delivers; LAD saves that
@@ -380,8 +398,10 @@ final class CodexService {
                     throw error
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let refusal as AgentDeliveryRefusal {
+                    throw CodexError.invalidModel(refusal)
                 } catch {
-                    throw CodexError.invalidModel(error.localizedDescription)
+                    throw CodexError.invalidModel(AgentDeliveryRefusal(instructions: error.localizedDescription))
                 }
             }
 
@@ -391,7 +411,7 @@ final class CodexService {
             var input = (text: request.text, images: request.images)
             // A response LAD cannot accept gets one correction in the same
             // session, with this turn's tools, so its builds stay valid.
-            var rejection: String?
+            var rejection: AgentDeliveryRefusal?
             // The next attempt goes on in the session the last one left.
             var goesOn = false
             // Why LAD could not accept an earlier response, until a later one
@@ -497,12 +517,12 @@ final class CodexService {
                         return deliverCompletedDesign(.answered) ?? result
                     }
                     return result
-                } catch CodexError.invalidModel(let reason) where !correcting && !stopsAfterDelivery {
+                } catch CodexError.invalidModel(let refusal) where !correcting && !stopsAfterDelivery {
                     onActivity(ProjectActivityEvent(id: "server:response:\(UUID().uuidString)", category: "lifecycle",
                         title: "Response not accepted", status: "failed",
-                        output: String(reason.suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
-                    input = (Self.correctionRequest(reason), [])
-                    rejection = reason
+                        output: String((refusal.message ?? refusal.instructions).suffix(2_400)) + "\n\nThe agent was asked to correct its response."))
+                    input = (Self.correctionRequest(refusal.instructions), [])
+                    rejection = refusal
                     goesOn = true
                     earlierFailure = nil // An answer can be all that corrects both.
                 }
@@ -516,7 +536,7 @@ final class CodexService {
                 return try await runTurn(in: conversation, adding: added)
             } catch {
                 try Task.checkCancellation()
-                let outcome: AgentFollowUp.Outcome = stopsAfterDelivery ? .stopped : .failed(error.localizedDescription)
+                let outcome: AgentFollowUp.Outcome = stopsAfterDelivery ? .stopped : .failed(error)
                 guard let result = deliverCompletedDesign(outcome) else { throw error }
                 return result
             }
@@ -730,7 +750,7 @@ final class CodexService {
             if !since.isEmpty { request += "SINCE YOUR LAST TURN:\n" }
             for message in since {
                 let phase = message.role == "assistant" ? message.phase.map { " [\($0)]" } ?? "" : ""
-                request += "\(message.role.uppercased())\(phase): \(String(message.content.prefix(6_000)))\n\n"
+                request += "\(message.role.uppercased())\(phase): \(String((message.agentContent ?? message.content).prefix(6_000)))\n\n"
             }
         }
         request += "USER REQUEST:\n\(prompt)"

@@ -318,7 +318,11 @@ final class CADAgentMeshToolsTests: XCTestCase {
         let firstArtifact = try XCTUnwrap(first["artifactID"] as? String)
         let firstModel = try model(first)
         XCTAssertNotNil(tools.validatedPreview(for: firstModel), "Incomplete native bodies remain usable for private inspection")
-        XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: firstModel), "Native body validity cannot authorize final reconstruction delivery")
+        XCTAssertThrowsError(try tools.finalDeliveryDisclosure(for: firstModel), "Native body validity cannot authorize final reconstruction delivery") { error in
+            let refusal = error as? AgentDeliveryRefusal
+            XCTAssertEqual(refusal?.instructions.contains("lad_mesh_compare with scope=all and quality=final"), true, "\(error)")
+            XCTAssertEqual(refusal?.message, "The reconstruction has not passed the full final comparison with its mesh.")
+        }
         let committed = try object(try await tools.handle(name: "lad_mesh_commit", arguments: ["contextID": context, "previewID": p1, "expectedRevisionID": r0]))
         let r1 = try XCTUnwrap(committed["revisionID"] as? String)
         try Data("result = cq.Workplane('XY').circle(1).wire().val()\n".utf8).write(to: root.appendingPathComponent("invalid.py"))

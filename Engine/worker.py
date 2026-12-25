@@ -123,6 +123,7 @@ CONTACT_REMEDY = ("If a hole reaches the side of its part or another hole there,
                   "or let the hole cut clearly through it.")
 # The name CadQuery gives a part without one.
 GENERATED_PART_NAME = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+INVALID_PART_ID = "A part's ID is not valid."
 # Exact bounds ignore surface that would extend them by less than this.
 BOUNDS_TOLERANCE_MM = 1e-8
 # DXF drawings approximate the curves DXF has no exact form for this closely.
@@ -148,11 +149,13 @@ ROOT_KEYS = {"units", "script"}
 
 
 class ModelError(ValueError):
-    """An actionable, user-visible modeling error."""
+    """An actionable, user-visible modeling error. `shown` is what the user
+    reads when the message names metadata only the program's author knows."""
 
-    def __init__(self, message, *, diagnostic=None):
+    def __init__(self, message, *, diagnostic=None, shown=None):
         super().__init__(message)
         self.diagnostic = diagnostic
+        self.shown = shown
 
 
 class HostError(RuntimeError):
@@ -500,6 +503,8 @@ def write_error_report(error, output):
     report = {"formatVersion": 1, "stage": "worker", **(getattr(error, "diagnostic", None) or {}),
               "failureKind": failure_kind(error),
               "message": str(error).encode("utf-8")[:32_000].decode("utf-8", errors="ignore")}
+    if shown := getattr(error, "shown", None):
+        report["userMessage"] = shown[:2_000]
     data = json.dumps(report, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode("utf-8")
     if len(data) > 65_536:
         report.pop("failures", None)
@@ -1065,15 +1070,16 @@ def assembly_part_color(color):
 def print_down_direction(value):
     """Validate a pinned 3D printing direction: the world-space outward
     direction that faces the build plate."""
+    shown = "A part's 3D printing direction is not valid."
     try:
         direction = assembly_numbers(value, 3, "metadata lad_print_down")
     except AssemblyMotionError as error:
-        raise ModelError(str(error)) from error
+        raise ModelError(str(error), shown=shown) from error
     length = math.hypot(*direction)
     if length < 1e-9:
-        raise ModelError("Assembly metadata lad_print_down must be a nonzero direction.")
+        raise ModelError("Assembly metadata lad_print_down must be a nonzero direction.", shown=shown)
     if math.isinf(length):
-        raise ModelError("Assembly metadata lad_print_down is too large.")
+        raise ModelError("Assembly metadata lad_print_down is too large.", shown=shown)
     return [item / length for item in direction]
 
 
@@ -1127,10 +1133,11 @@ def assembly_parts(assembly, shape, print_down=None):
         identity = node.metadata.get("lad_id")
         if identity is not None:
             if not isinstance(identity, str) or not identity.strip():
-                raise ModelError("Assembly metadata lad_id must be a nonempty string.")
+                raise ModelError("Assembly metadata lad_id must be a nonempty string.", shown=INVALID_PART_ID)
             identity = unicodedata.normalize("NFC", identity)
             if identity in explicit_ids:
-                raise ModelError(f"Assembly metadata lad_id must be unique: {identity!r}.")
+                raise ModelError(f"Assembly metadata lad_id must be unique: {identity!r}.",
+                                 shown=f"Two parts have the same ID: {quoted(identity)}.")
             explicit_ids.add(identity)
     generated_ids = set(explicit_ids)
 
@@ -9037,11 +9044,13 @@ def validate_parts(parts, solid_count):
         if (not isinstance(part, dict) or not {"id", "name", "solidIndices"} <= set(part)
                 or set(part) - {"id", "name", "solidIndices", "children", "color"}):
             raise ModelError("The parts hierarchy contains invalid items.")
+        shown = None
         try:
             name = assembly_name(part["name"], "part name")
+            shown = INVALID_PART_ID
             identity = assembly_id(part["id"], "lad_id", f" of {quoted(name)}")
         except AssemblyMotionError as error:
-            raise ModelError(str(error)) from error
+            raise ModelError(str(error), shown=shown) from error
         if depth > MAX_PART_DEPTH:
             raise nested_too_deeply(name)
         if identity in identifiers:

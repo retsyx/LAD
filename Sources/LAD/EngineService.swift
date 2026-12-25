@@ -34,14 +34,22 @@ struct EngineBuildFailure: LocalizedError {
     let message: String
     /// The worker's own report of the failure, when it made one.
     let report: String?
+    /// What the agent reads instead, when LAD words the failure for it.
+    let agentReport: String?
 
     var errorDescription: String? { message }
+
+    /// The failure of an agent's tool call, whose description is what the agent reads.
+    var forAgent: EngineBuildFailure {
+        guard let report, let agentReport else { return self }
+        return EngineBuildFailure(kind: kind, message: message.replacingOccurrences(of: report, with: agentReport), report: agentReport)
+    }
 
     /// Only a design the worker ran and rejected can be fixed by changing its program.
     var isRepairable: Bool { kind == .design }
 
-    init(kind: Kind, message: String, report: String? = nil) {
-        self.kind = kind; self.message = message; self.report = report
+    init(kind: Kind, message: String, report: String? = nil, agentReport: String? = nil) {
+        self.kind = kind; self.message = message; self.report = report; self.agentReport = agentReport
     }
 
     /// Classify a worker that exited unsuccessfully while performing `action`.
@@ -62,7 +70,8 @@ struct EngineBuildFailure: LocalizedError {
             case "runtime": .runtime
             default: .engine
             }
-            self.init(kind: kind, message: "The CAD engine could not \(action).\n\n\(text)", report: diagnostic.report)
+            self.init(kind: kind, message: "The CAD engine could not \(action).\n\n\(text)",
+                      report: diagnostic.report, agentReport: diagnostic.agentReport)
         }
     }
 }
@@ -90,6 +99,8 @@ enum EngineFailureDiagnostic {
         var text: String
         /// The worker's own report, when it made one.
         var report: String?
+        /// The report as the agent reads it, when the worker words it for the user as well.
+        var agentReport: String?
         /// The worker's classification of a reported failure: "design" or "runtime".
         var kind: String?
         /// Whether the design's program ran, which can write all of the above.
@@ -99,6 +110,8 @@ enum EngineFailureDiagnostic {
     private struct Report: Decodable {
         var formatVersion: Int
         var message: String
+        /// The message without what only the design's program names.
+        var userMessage: String?
         var failureKind: String?
     }
 
@@ -169,8 +182,11 @@ enum EngineFailureDiagnostic {
            let report = try? JSONDecoder().decode(Report.self, from: data),
            report.formatVersion == 1, report.message.utf8.count <= 48_000,
            !report.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return Diagnostic(text: "\(marker) \(report.message)",
-                              report: report.message.trimmingCharacters(in: .whitespacesAndNewlines), kind: report.failureKind)
+            let message = report.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let shown = report.userMessage, !shown.isEmpty else {
+                return Diagnostic(text: "\(marker) \(report.message)", report: message, kind: report.failureKind)
+            }
+            return Diagnostic(text: "\(marker) \(shown)", report: shown, agentReport: message, kind: report.failureKind)
         }
         // Without a report file, the worker's last words on stderr are its report.
         let text = String(stderr.suffix(3_000))
@@ -180,9 +196,17 @@ enum EngineFailureDiagnostic {
         return Diagnostic(text: text, report: report)
     }
 
-    /// The failure as the agent and conversation see it: the worker's own
-    /// report when it made one.
+    /// The failure as the agent sees it: what LAD or the worker words for the
+    /// agent, or else what the conversation shows.
     static func repairText(for failure: Error) -> String {
+        if let failure = failure as? EngineBuildFailure, let report = failure.agentReport { return String(report.prefix(16_000)) }
+        if case CodexError.invalidModel(let refusal) = failure { return String(CodexError.unreadable(refusal).prefix(16_000)) }
+        return conversationText(for: failure)
+    }
+
+    /// The failure as the conversation shows it: the worker's own report when
+    /// it made one.
+    static func conversationText(for failure: Error) -> String {
         if let failure = failure as? EngineBuildFailure { return String((failure.report ?? failure.message).prefix(16_000)) }
         let description = failure.localizedDescription
         let diagnostic: String

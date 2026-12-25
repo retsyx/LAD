@@ -144,6 +144,11 @@ enum ProjectStore {
                     throw invalid("Chat history contains invalid library document references.")
                 }
             }
+            if let content = message.agentContent {
+                guard message.role == "system", content.utf8.count <= 1_000_000 else {
+                    throw invalid("Chat history contains an invalid message.")
+                }
+            }
             if message.originRevisionID != nil, message.role != "user" {
                 throw invalid("Only user requests may reference the version they were made on.")
             }

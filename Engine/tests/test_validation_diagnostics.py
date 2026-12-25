@@ -263,6 +263,16 @@ class ValidationDiagnosticTests(unittest.TestCase):
                     self.assertEqual(set(report['message']), {character})
                     self.assertEqual(list(folder.glob('.error-*')), [])
 
+    def test_error_report_has_a_text_for_the_user_where_the_message_names_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for shown in (None, "Two parts have the same ID: 'lid'."):
+                with self.subTest(shown=shown):
+                    worker.write_error_report(worker.ModelError("Assembly metadata lad_id must be unique: 'lid'.", shown=shown), folder)
+                    report = json.loads((folder / 'error.json').read_bytes())
+                    self.assertEqual(report['message'], "Assembly metadata lad_id must be unique: 'lid'.")
+                    self.assertEqual(report.get('userMessage'), shown)
+
     def test_error_report_states_whether_the_design_or_its_runtime_failed(self):
         cases = [(worker.ModelError('Python design at line 2: PermissionError: denied'), 'design'),
                  (ValueError('BRep_API: command not done'), 'design'),

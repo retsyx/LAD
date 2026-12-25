@@ -108,7 +108,8 @@ final class CADMeshSession {
             if let choice = intermediateDeliveries[id], choice.contextID == record.contextID { intermediate = choice }
         }
         if let intermediate { return intermediate.disclosure }
-        throw LADError.message("This reconstruction has no passing full final comparison for its exact committed CAD program. Commit the completed revision and run lad_mesh_compare with scope=all and quality=final. Resolve failed or inconclusive checks, or explicitly keep that exact committed revision with lad_mesh_set_delivery(mode=intermediate), providing why work stopped and what remains unresolved. Return the unchanged committed programPath.")
+        throw AgentDeliveryRefusal(instructions: "This reconstruction has no passing full final comparison for its exact committed CAD program. Commit the completed revision and run lad_mesh_compare with scope=all and quality=final. Resolve failed or inconclusive checks, or explicitly keep that exact committed revision with lad_mesh_set_delivery(mode=intermediate), providing why work stopped and what remains unresolved. Return the unchanged committed programPath.",
+                                   message: "The reconstruction has not passed the full final comparison with its mesh.")
     }
 
     private func acceptsFinal(_ report: [String: Any], revisionID: String,

@@ -78,7 +78,11 @@ class AssemblyPartNameTests(unittest.TestCase):
     def refused(self, script):
         with self.assertRaises(ModelError) as raised:
             build_shape({"units": "mm", "script": script})
-        return str(raised.exception)
+        message, shown = str(raised.exception), raised.exception.shown
+        # The user reads another text only where this one names metadata.
+        self.assertEqual("lad_" in message, shown is not None, message)
+        self.assertNotIn("lad_", shown or "")
+        return message
 
     def test_the_error_names_the_part_and_the_rule(self):
         box = "result = cq.Assembly().add(cq.Solid.makeBox(1, 2, 3), name={!r}, metadata={{'lad_id': {!r}}})"

@@ -77,6 +77,7 @@ class PrintVersionTests(unittest.TestCase):
             with self.subTest(value=repr(value)[:20]), self.assertRaises(worker.ModelError) as raised:
                 worker.print_down_direction(value)
             self.assertTrue(str(raised.exception).endswith(message), str(raised.exception))
+            self.assertEqual(raised.exception.shown, "A part's 3D printing direction is not valid.")
 
     def test_invalid_pins_and_options_fail_before_acceptance(self):
         for value in ("(0, 0, 0)", "(0, 0)", "'down'", "(0, 0, float('nan'))", "(True, 0, 0)"):

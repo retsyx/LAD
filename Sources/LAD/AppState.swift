@@ -1698,9 +1698,6 @@ final class AppState {
                 feedback.enqueue(event, scope: scope)
                 Task { @MainActor in self?.drainGenerationFeedback(feedback, token: token) }
             }
-            func briefDiagnostic(_ failure: Error) -> String {
-                EngineFailureDiagnostic.repairText(for: failure)
-            }
             // What the agent's changes start from: an earlier answer's changes
             // are not edits the user made while it worked.
             var startedColors = previousColors, startedMaterials = materialContext.assignments
@@ -1806,10 +1803,9 @@ final class AppState {
                     // sandbox, time-limit and engine failures stand as they are.
                     guard let failure = error as? EngineBuildFailure, failure.isRepairable else { throw error }
                     if case .stopped = followUp?.outcome { throw CancellationError() }
-                    let diagnostic = briefDiagnostic(failure)
                     recordTaskEvent(ProjectActivityEvent(id: "final:validation", category: "validation",
                         title: "Final CAD validation failed", status: "failed", output: failure.message))
-                    messages.append(ChatMessage(role: "system", content: "CAD validation failed: \(diagnostic)\nRepairing the design (one attempt)."))
+                    messages.append(Self.statusMessage(about: failure) { "CAD validation failed: \($0)\nRepairing the design (one attempt)." })
                     activity = "Repairing the geometry…"
                     autosave()
                     let earlierImages = codex.responseImages
@@ -1818,7 +1814,7 @@ final class AppState {
                     Repair the current design for the original request below. The CAD engine rejected its CadQuery program.
 
                     Original request: \(text)
-                    CAD validation error: \(diagnostic)
+                    CAD validation error: \(EngineFailureDiagnostic.repairText(for: failure))
 
                     Preserve the intended shape and dimensions. Fix or simplify the failing operations and return the complete replacement design.
                     """ + CodexService.stagedWork(colors: stagedColors, materials: stagedMaterials, images: earlierImages,
@@ -1922,11 +1918,18 @@ final class AppState {
                     title: "Design task failed", status: "failed", output: error.localizedDescription))
                 finishTaskAudit(status: "failed")
                 self.error = error.localizedDescription
-                self.messages.append(ChatMessage(role: "system", content: "Design could not be completed: \(briefDiagnostic(error))"))
+                self.messages.append(Self.statusMessage(about: error) { "Design could not be completed: \($0)" })
                 self.activity = "Design needs attention"; self.isWorking = false; self.operation = nil
                 self.autosave()
             }
         }
+    }
+
+    /// A status message about a failure, which the agent reads in the words LAD has for it.
+    private static func statusMessage(about failure: any Error, _ text: (String) -> String) -> ChatMessage {
+        let content = text(EngineFailureDiagnostic.conversationText(for: failure))
+        let agentContent = text(EngineFailureDiagnostic.repairText(for: failure))
+        return ChatMessage(role: "system", content: content, agentContent: agentContent == content ? nil : agentContent)
     }
 
     /// An answer's demonstrations belong to the unchanged version it answered
@@ -2031,12 +2034,14 @@ final class AppState {
         case .answered: break
         case .stopped:
             messages.append(ChatMessage(role: "system", content: "Generation canceled. The finished design was saved; the information added after it was not processed."))
-        case .failed(let reason):
-            let note = "The finished design was saved, but the information added after it could not be processed: \(reason)"
-            queuePauseReason = note; error = note; activity = "Design needs attention"
+        case .failed(let failure):
+            let message = Self.statusMessage(about: failure) {
+                "The finished design was saved, but the information added after it could not be processed: \($0)"
+            }
+            queuePauseReason = message.content; error = message.content; activity = "Design needs attention"
             recordTaskEvent(ProjectActivityEvent(id: "task:failure", category: "diagnostic",
-                title: "Added information not processed", status: "failed", output: reason))
-            messages.append(ChatMessage(role: "system", content: note))
+                title: "Added information not processed", status: "failed", output: failure.localizedDescription))
+            messages.append(message)
         }
     }
 
@@ -3096,7 +3101,8 @@ final class AppState {
             recordTaskEvent(ProjectActivityEvent(id: event, category: "validation",
                 title: "3D printing version validation failed", status: "failed", output: failure.message))
             throw EngineBuildFailure(kind: failure.kind, message: "The 3D printing version of this design failed. \(failure.message)",
-                report: "The lad.print = True build failed: " + EngineFailureDiagnostic.repairText(for: failure))
+                report: "The 3D printing version of this design failed: " + EngineFailureDiagnostic.conversationText(for: failure),
+                agentReport: "The lad.print = True build failed: " + EngineFailureDiagnostic.repairText(for: failure))
         }
         do { try PrintLayout.validateParts(of: printing, matching: design) }
         catch {

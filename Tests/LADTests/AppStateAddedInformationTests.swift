@@ -127,6 +127,37 @@ final class AppStateAddedInformationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testADesignLADCannotTakeAfterAnotherIsExplainedToTheUserAndToTheAgent() async throws {
+        let fixture = try AddedInformationFixture(tasks: ["""
+        steer=added()
+        ready(build(['base']), 'A base.')
+        go_on(steer)
+        ready('not-a-build')
+        finished(steer)
+        """, "ready('still-not-a-build')", """
+        (ROOT/'request').write_text(request['message']['content'][0]['text'])
+        answer('It was not built.')
+        """])
+        defer { fixture.remove() }
+        let state = fixture.state()
+        defer { await state.prepareToQuit() }
+        state.prompt = "Make a base."; state.submit()
+        try await fixture.sendNow("Add a lid.", in: state)
+        try await fixture.settle(state)
+
+        let note = "The finished design was saved, but the information added after it could not be processed: "
+        XCTAssertEqual(state.revisions.count, 1)
+        XCTAssertEqual(state.error, note + "The agent returned a design that it did not build.")
+        XCTAssertEqual(state.queuePauseReason, state.error)
+        XCTAssertEqual(state.messages.last?.content, state.error)
+        XCTAssertEqual(state.taskAudits.flatMap(\.events).first { $0.title == "Added information not processed" }?.output,
+                       "The agent returned a design that it did not build.")
+        try await fixture.run("What happened?", in: state)
+        let request = try String(contentsOf: fixture.directory.appendingPathComponent("request"), encoding: .utf8)
+        XCTAssertTrue(request.contains("SYSTEM: \(note)Received an unreadable CAD design. This task has no build ‘still-not-a-build’."), request)
+    }
+
     /// The process can end between the response and the turn that follows it.
     @MainActor
     func testADesignIsSavedWhenTheTaskEndsBeforeItTurnsToTheInformationAfterIt() async throws {

@@ -465,7 +465,9 @@ also report their edge tolerance and independently calculated curve-on-surface
 discrepancy and witness point when available. References are explicitly scoped
 to the candidate or STEP readback; STEP topology must not be treated as feature
 IDs in the live design. The app preserves these details in tool errors and the
-current request's repair context, with bounded stderr as a fallback.
+current request's repair context, with bounded stderr as a fallback. The
+message is written for the agent; where it names assembly metadata, the
+report's `userMessage` is what the conversation and alerts show instead.
 
 Native and STEP-readback validation apply a 0.0001 mm (10e-5 mm) minimum
 tolerance to edges and vertices. Face tolerances, coordinates, topology,

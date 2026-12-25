@@ -394,6 +394,7 @@ enum ProjectArchive {
         var originRevisionID: UUID?
         var demonstrations: [ProjectDemonstration]?
         var libraryDocumentIDs: [UUID]?
+        var agentContent: String?
 
         /// Unchanged attachments keep their stored assets without hashing them again.
         init(_ message: ChatMessage, reusing old: (message: ChatMessage, record: ArchivedMessage)? = nil,
@@ -409,6 +410,7 @@ enum ProjectArchive {
             originRevisionID = message.originRevisionID
             demonstrations = message.demonstrations
             libraryDocumentIDs = message.libraryDocumentIDs
+            agentContent = message.agentContent
         }
 
         var assetKeys: [String] { attachments?.map(\.contentAsset) ?? [] }
@@ -417,7 +419,7 @@ enum ProjectArchive {
             let sources = try attachments?.map { try $0.restored(reader: &reader) }
             return ChatMessage(id: id, role: role, content: content, date: date, attachments: sources, phase: phase, requestView: requestView,
                                originRevisionID: originRevisionID, demonstrations: demonstrations,
-                               libraryDocumentIDs: libraryDocumentIDs)
+                               libraryDocumentIDs: libraryDocumentIDs, agentContent: agentContent)
         }
     }
 

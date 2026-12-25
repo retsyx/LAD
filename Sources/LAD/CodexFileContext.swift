@@ -75,7 +75,8 @@ struct CodexConversationRecord: Codable, Sendable {
     var requestViewID: UUID?
 
     init(_ message: ChatMessage) {
-        id = message.id; date = message.date; role = message.role; phase = message.phase; content = message.content
+        id = message.id; date = message.date; role = message.role; phase = message.phase
+        content = message.agentContent ?? message.content
         attachments = message.attachments.map { $0.map { Attachment(id: $0.id, name: $0.name, path: $0.path) } }
         requestViewID = message.requestView?.id
     }

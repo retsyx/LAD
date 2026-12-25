@@ -222,6 +222,9 @@ struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     /// The library documents the agent added during the request, which the
     /// response shows for the user to find in the library. Absent when none.
     var libraryDocumentIDs: [UUID]? = nil
+    /// What the agent reads instead of a status message's content, where LAD
+    /// words the same event for it. Absent when both read the content.
+    var agentContent: String? = nil
 
     var requestRevisionID: UUID? { originRevisionID ?? requestView?.revisionID }
 }

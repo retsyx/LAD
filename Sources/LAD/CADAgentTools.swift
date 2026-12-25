@@ -315,13 +315,16 @@ final class CADAgentTools {
         -> (model: ModelSpec, preview: PreviewMesh?, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
         try checkCancellation()
         guard let artifact = artifacts[artifactID] else {
-            throw LADError.message("This task has no build ‘\(artifactID)’. Build and validate the CAD candidate before committing it.")
+            throw AgentDeliveryRefusal(instructions: "This task has no build ‘\(artifactID)’. Build and validate the CAD candidate before committing it.",
+                                       message: "The agent returned a design that it did not build.")
         }
         guard artifact.versionID == nil else {
-            throw LADError.message("Historical builds use read-only saved input bindings. Register any required original reference files and build the final complete CAD program without versionID before committing it.")
+            throw AgentDeliveryRefusal(instructions: "Historical builds use read-only saved input bindings. Register any required original reference files and build the final complete CAD program without versionID before committing it.",
+                                       message: "The agent returned a saved version instead of a new design.")
         }
         guard !artifact.print else {
-            throw LADError.message("Commit the program's ordinary build, not its 3D printing version. LAD derives the printing version from the same program.")
+            throw AgentDeliveryRefusal(instructions: "Commit the program's ordinary build, not its 3D printing version. LAD derives the printing version from the same program.",
+                                       message: "The agent returned the 3D printing version instead of the design.")
         }
         var model = artifact.model
         describe(&model)
@@ -333,9 +336,10 @@ final class CADAgentTools {
         try ProjectStore.validateModel(model)
         guard constructionMatches(artifact.model, model) else {
             // A reconstruction replays without the inputs lad_build gave it.
-            throw LADError.message(reconstructionPrograms.contains(artifact.model.script)
+            throw AgentDeliveryRefusal(instructions: reconstructionPrograms.contains(artifact.model.script)
                 ? "Deliver this reconstruction by the artifactID its lad_mesh tool returned, not a lad_build of its program."
-                : "The final CAD program no longer matches its validated geometry. Build it again before committing.")
+                : "The final CAD program no longer matches its validated geometry. Build it again before committing.",
+                message: "The agent returned a design that does not match the geometry that was checked.")
         }
         let preview = artifact.preview.flatMap { preview in
             preview.brepPath.map { FileManager.default.fileExists(atPath: $0) } == true ? preview : nil
@@ -440,7 +444,9 @@ final class CADAgentTools {
     }
 
     func handle(name: String, arguments: [String: Any]) async throws -> CADAgentToolResult {
-        let result = try await perform(name: name, arguments: arguments)
+        let result: CADAgentToolResult
+        do { result = try await perform(name: name, arguments: arguments) }
+        catch let failure as EngineBuildFailure { throw failure.forAgent }
         guard !verificationFailures.isEmpty else { return result }
         // A candidate that failed its background verification is reported with
         // the next result, so the agent can repair it before building on it.

@@ -99,7 +99,7 @@ enum PrintLayout {
             if !changed.isEmpty { details.append("Parts with different solids: \(changed.prefix(20).joined(separator: ", ")).") }
             throw EngineBuildFailure(kind: .design,
                 message: "The 3D printing version of this design has different parts. It must keep the same parts as the design.",
-                report: "The lad.print = True build must produce the same physical parts as the ordinary build: identical lad_id values, each owning the same number of solids in the same order. Express printing changes within each part's geometry. " + details.joined(separator: " "))
+                agentReport: "The lad.print = True build must produce the same physical parts as the ordinary build: identical lad_id values, each owning the same number of solids in the same order. Express printing changes within each part's geometry. " + details.joined(separator: " "))
         }
     }
 }

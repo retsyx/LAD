@@ -392,7 +392,7 @@ final class CodexConversationContinuityTests: XCTestCase {
             XCTFail("A response rejected after its correction must fail the request.")
         } catch let error as CodexError {
             guard case .invalidModel(let reason) = error else { return XCTFail("Expected an invalid design, received \(error).") }
-            XCTAssertTrue(reason.contains("still-not-a-build"), reason)
+            XCTAssertTrue(reason.instructions.contains("still-not-a-build"), reason.instructions)
         }
         XCTAssertEqual(try fixture.codex.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2,
                        "A response gets one correction.")
@@ -411,7 +411,7 @@ final class CodexConversationContinuityTests: XCTestCase {
             XCTFail("The rejected response must stand.")
         } catch let error as CodexError {
             guard case .invalidModel(let reason) = error else { return XCTFail("Expected the rejection, received \(error).") }
-            XCTAssertTrue(reason.contains("not-a-build"), reason)
+            XCTAssertTrue(reason.instructions.contains("not-a-build"), reason.instructions)
         }
         XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume"], "The request is not run again in a new session.")
         try fixture.assertJobWasCleanedUp(ending: service)
