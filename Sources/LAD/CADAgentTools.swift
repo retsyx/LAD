@@ -792,12 +792,18 @@ final class CADAgentTools {
                 features = decoded
             }
             guard features.count <= 256 else { throw LADError.message("Measure at most 256 features at once.") }
+            if let topology = preview.topology, let missing = features.first(where: { !topology.contains($0) }) {
+                throw LADError.message("‘\(missing.id)’ is not a feature of this artifact.")
+            }
             let measured = try await engine.measure(preview, features: features, solids: try indices(arguments, preview: preview, allowEmpty: true) ?? [],
                                                     python: python, threads: threads)
             let report = CADMeasurements.addingMass(to: measured, topology: preview.topology,
                 densities: PartMaterialState.solidDensities(in: artifact.parts, materials: artifact.partMaterials))
             var info = try json(report)
             if let owners = report.closestFeatures { info["closestFeatures"] = featureInfo(owners, in: artifact) }
+            if report.features.count < features.count {
+                info["note"] = "A feature listed more than once is measured once. A distance needs two different features."
+            }
             return try result(info)
         case "lad_validate":
             try allowed(arguments, ["artifactID"])

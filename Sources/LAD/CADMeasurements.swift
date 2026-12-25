@@ -231,14 +231,13 @@ enum CADMeasurements {
         }
     }
 
-    /// Single-item and aggregate metrics already come from exact native
-    /// geometry. Computing these locally avoids a Python startup for each pick.
+    /// Single-item and aggregate metrics of distinct features already come from
+    /// exact native geometry. Computing these locally avoids a Python startup
+    /// for each pick.
     static func report(_ preview: PreviewMesh, features: [CADFeatureID], solids: Set<Int>) throws -> CADMeasurementReport {
         guard let topology = preview.topology else {
             throw LADError.message("Rebuild the design to enable precise measurements.")
         }
-        var seen = Set<CADFeatureID>()
-        let features = features.filter { seen.insert($0).inserted }
         guard features.allSatisfy(topology.contains), solids.allSatisfy({ $0 >= 0 && $0 < preview.solids }),
               !features.isEmpty || !solids.isEmpty else {
             throw LADError.message("Select a part, face, edge, or vertex to measure.")

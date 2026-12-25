@@ -795,21 +795,23 @@ final class EngineService {
     }
 
     /// Unmoved single-item properties reuse session metadata. Posed properties
-    /// and minimum distances come from the transformed native solids.
+    /// and minimum distances come from the transformed native solids. A feature
+    /// listed more than once is measured once.
     func measure(_ preview: PreviewMesh, features: [CADFeatureID], solids: Set<Int>,
                  solidTransforms: [Int: [Double]]? = nil, python: String, threads: Int) async throws -> CADMeasurementReport {
         let transforms = solidTransforms ?? preview.assemblyPose?.solidTransforms ?? [:]
+        var seen = Set<CADFeatureID>()
+        let features = features.filter { seen.insert($0).inserted }
+        // Two vertices' distance needs no worker.
+        let isNativePair = features.count + solids.count == 2 && !(solids.isEmpty && features.allSatisfy { $0.kind == .vertex })
         if !transforms.isEmpty {
-            // The worker takes each feature once.
-            var seen = Set<CADFeatureID>()
-            let features = features.filter { seen.insert($0).inserted }
             let exact = try await nativeMeasurement(preview, features: features, solids: solids,
                                                     transforms: transforms, python: python, threads: threads)
             guard let topology = exact.topology else { throw LADError.message("The CAD engine returned incomplete assembly measurements.") }
             var posed = preview
             posed.topology = topology
             var report = try CADMeasurements.report(posed, features: features, solids: solids)
-            if features.count + solids.count == 2, !(solids.isEmpty && features.allSatisfy({ $0.kind == .vertex })) {
+            if isNativePair {
                 report.metrics += exact.metrics
                 report.closestPoints = exact.closestPoints
                 report.closestFeatures = exact.closestFeatures
@@ -817,9 +819,8 @@ final class EngineService {
             return report
         }
         var report = try CADMeasurements.report(preview, features: features, solids: solids)
-        guard report.features.count + report.solidIndices.count == 2,
-              !(report.solidIndices.isEmpty && report.features.allSatisfy({ $0.kind == .vertex })) else { return report }
-        let exact = try await nativeMeasurement(preview, features: report.features, solids: Set(report.solidIndices),
+        guard isNativePair else { return report }
+        let exact = try await nativeMeasurement(preview, features: features, solids: solids,
                                                 transforms: nil, python: python, threads: threads)
         report.metrics += exact.metrics
         report.closestPoints = exact.closestPoints

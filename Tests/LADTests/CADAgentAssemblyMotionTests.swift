@@ -229,11 +229,37 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
                                     "near": ["point": turned([22, 0, 1], of: 2), "distance": 100]])
         XCTAssertEqual(near[1].map { $0["seam"] as? Bool }, [true])
 
-        // Naming a feature twice measures it once, posed or not.
-        let edge: [String: Any] = ["kind": "edge", "solidIndex": 1, "localIndex": 0]
+        // Naming a feature twice measures it once, posed or not, and says so.
+        func feature(_ kind: String, _ solid: Int, _ local: Int) -> [String: Any] { ["kind": kind, "solidIndex": solid, "localIndex": local] }
+        func measure(_ features: [[String: Any]]) async throws -> [(ids: [String], values: [String: [Double]], note: String?)] {
+            var reports = [(ids: [String], values: [String: [Double]], note: String?)]()
+            for tools in tools {
+                let report = try content(try await tools.handle(name: "lad_measure", arguments: ["features": features]))
+                let listed = try XCTUnwrap(report["features"] as? [[String: Any]])
+                let metrics = try XCTUnwrap(report["metrics"] as? [[String: Any]])
+                reports.append((listed.map { "\($0["kind"]!):\($0["solidIndex"]!):\($0["localIndex"]!)" },
+                                Dictionary(uniqueKeysWithValues: metrics.map { ($0["id"] as! String, $0["values"] as! [Double]) }),
+                                report["note"] as? String))
+            }
+            return reports
+        }
+        let ball = feature("face", 1, 0), slab = feature("face", 0, 0)
+        for (features, ids) in [([ball, ball], ["face:1:0"]), ([ball, slab, ball], ["face:1:0", "face:0:0"]), ([ball, slab], ["face:1:0", "face:0:0"])] {
+            let reports = try await measure(features)
+            for report in reports {
+                XCTAssertEqual(report.ids, ids)
+                XCTAssertEqual(try XCTUnwrap(report.values["face:1:0:area"]?.first), 36 * .pi, accuracy: 1e-9)
+                XCTAssertEqual(report.values["pair:distance"] != nil, ids.count == 2)
+                XCTAssertEqual(report.note != nil, features.count > ids.count)
+            }
+            XCTAssertEqual(reports[0].values.keys.sorted(), reports[1].values.keys.sorted())
+        }
+        // A feature that does not exist is named alike too.
         for tools in tools {
-            let report = try content(try await tools.handle(name: "lad_measure", arguments: ["features": [edge, edge]]))
-            XCTAssertEqual((report["features"] as? [[String: Any]])?.count, 1)
+            do {
+                _ = try await tools.handle(name: "lad_measure", arguments: ["features": [ball, feature("edge", 1, 99)]])
+                XCTFail("The missing feature must be refused")
+            } catch { XCTAssertEqual(error.localizedDescription, "‘edge:1:99’ is not a feature of this artifact.") }
         }
     }
 
