@@ -618,15 +618,15 @@ final class CADViewportPasses: @unchecked Sendable {
                                   commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
         let areaX = Int(area.x), areaY = Int(area.y)
         let areaWidth = Int(area.z - area.x) + 1, areaHeight = Int(area.w - area.y) + 1
-        guard let multisampleMask = targets.multisampleMask(),
-              let seedMask = targets.areaTexture("\(layer).seeds", .rgba8Unorm, width: areaWidth, height: areaHeight),
+        guard let seedMask = targets.areaTexture("\(layer).seeds", .rgba8Unorm, width: areaWidth, height: areaHeight),
+              let seedSamples = targets.multisampleMask(resolvingInto: seedMask),
               let horizontal = targets.areaTexture("\(layer).horizontal", .rgba16Float, width: areaWidth, height: areaHeight)
         else { return nil }
         let areaViewport = MTLViewport(originX: 0, originY: 0, width: Double(areaWidth), height: Double(areaHeight),
                                        znear: 0, zfar: 1)
         let areaRemap = remap(x: areaX, y: areaY, width: areaWidth, height: areaHeight, frame: frame)
         guard let seedEncoder = commandBuffer.makeRenderCommandEncoder(descriptor:
-                restrictedPass(seedMask, width: areaWidth, height: areaHeight, multisample: multisampleMask)) else { return nil }
+                restrictedPass(seedMask, width: areaWidth, height: areaHeight, multisample: seedSamples)) else { return nil }
         seedEncoder.label = "LAD \(layer) highlight seeds"
         seedEncoder.setViewport(areaViewport)
         for item in seeds {
@@ -646,8 +646,9 @@ final class CADViewportPasses: @unchecked Sendable {
             let pixels = pixelRect(batch.rect, width: frame.width, height: frame.height)
             guard pixels.width > 0, pixels.height > 0,
                   let scratch = targets.areaTexture("mask", .rgba8Unorm, width: pixels.width, height: pixels.height),
+                  let samples = targets.multisampleMask(resolvingInto: scratch),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor:
-                    restrictedPass(scratch, width: pixels.width, height: pixels.height, multisample: multisampleMask))
+                    restrictedPass(scratch, width: pixels.width, height: pixels.height, multisample: samples))
             else { continue }
             encoder.label = "LAD outline coverage"
             encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pixels.width),
@@ -759,10 +760,18 @@ final class CADViewportPasses: @unchecked Sendable {
 
         func multisampleHalf4() -> (any MTLTexture)? { texture("ms.rgba16f", .rgba16Float, multisample: true) }
         func multisampleHalf1() -> (any MTLTexture)? { texture("ms.r16f", .r16Float, multisample: true) }
-        func multisampleMask() -> (any MTLTexture)? { texture("ms.mask", .rgba8Unorm, multisample: true) }
         func decorations() -> (any MTLTexture)? { texture("decorations", CADViewportPasses.colorFormat) }
         func accumulated() -> (any MTLTexture)? { texture("accumulated", .rgba16Float) }
         func revealage() -> (any MTLTexture)? { texture("revealage", .r16Float) }
+
+        /// Metal requires a multisample attachment to have the size of the
+        /// texture it resolves into, even in a pass restricted to a part of it.
+        func multisampleMask(resolvingInto target: any MTLTexture) -> (any MTLTexture)? {
+            let key = "ms.mask"
+            if let texture = cache[key], texture.width == target.width, texture.height == target.height { return texture }
+            cache[key] = Self.make(device, .rgba8Unorm, target.width, target.height, multisample: true)
+            return cache[key]
+        }
 
         /// A texture at least `width`×`height`, for passes restricted to that
         /// region. Sizes round up so ordinary hover movement reuses it, and a
