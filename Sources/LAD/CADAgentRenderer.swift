@@ -91,8 +91,10 @@ enum CADAgentRenderer {
             sectionPlane: sectionPlane, grid: grid, selectedSolids: selectedSolids, selectedFeatures: selectedFeatures,
             agentHighlight: agentHighlight, ghostedSolids: ghostedSolids, fitsVisibleParts: fitsVisibleParts)
         try Task.checkCancellation()
+        // The image's outline belongs to its outermost pixels, but no longer to the view.
+        func within(_ value: CGFloat, _ side: Int) -> CGFloat { min(max(value, 0.5), CGFloat(side) - 0.5) }
         let picks = points.map { point in
-            let picked = surface.agentPick(at: NSPoint(x: point.x, y: CGFloat(height) - point.y))
+            let picked = surface.agentPick(at: NSPoint(x: within(point.x, width), y: CGFloat(height) - within(point.y, height)))
             return Pick(solid: picked.solid, feature: picked.feature, surfacePoint: picked.surfacePoint)
         }
         return (picks, surface.agentCaptureMetadata)

@@ -776,6 +776,60 @@ final class CADAgentPickToolTests: XCTestCase {
         XCTAssertNotNil(try AgentToolCatalog.external()["lad_pick"], "External clients can pick too.")
     }
 
+    /// The outermost pixels show the design like all others, and a point can
+    /// name one by its number, its middle or the image's own edge.
+    @MainActor
+    func testEveryPixelAtTheEdgesOfAnImageIsPicked() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        // A wall across the whole image, whose front is at y = -5.
+        let wall = BoxPreview.make([[-900, -5, -900, 900, 5, 900]], path: "/session/wall")
+        let revision = ProjectRevision(model: fixture.model, preview: wall)
+        let front = 2, width = 400.0, height = 300.0
+        for (scale, orthographic) in [(1.0, true), (2, true), (1, false), (2, false)] {
+            // 300 pt show 60 mm of the front from top to bottom, around x = 10 and z = 20.
+            let distance = 30 / CameraRig().tangent
+            let view = ProjectRequestView(revisionID: revision.id, viewport: ProjectRequestViewport(width: width, height: height,
+                scale: scale, display: .shaded, grid: false, orthographic: orthographic, target: [10, -5, 20], yaw: -.pi / 2,
+                elevation: 0, roll: 0, distance: distance))
+            let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+                currentPreview: wall, engine: EngineService(), requestViews: [view],
+                versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id))
+            let columns = width * scale, rows = height * scale, pixel = 60 / rows
+            let across = [0, 0.5, 1, columns / 2, columns - 1, columns - 0.5, columns]
+            let down = [0, 0.5, 1, rows / 2, rows - 1, rows - 0.5, rows]
+            let points = down.flatMap { y in across.map { x in [x, y] } }
+            let result = try await tools.handle(name: "lad_pick", arguments: ["requestView": view.id.uuidString, "artifactID": "current",
+                                                                              "points": points])
+            let picks = try XCTUnwrap(result.metadata["picks"] as? [[String: Any]])
+            XCTAssertEqual(picks.count, points.count)
+            for (point, pick) in zip(points, picks) {
+                let name = "\(point) at scale \(scale), \(orthographic ? "parallel" : "perspective")"
+                XCTAssertEqual(pick["point"] as? [Double], point, name)
+                XCTAssertEqual((pick["part"] as? [String: Any])?["solidIndex"] as? Int, 0, name)
+                XCTAssertEqual((pick["feature"] as? [String: Any])?["localIndex"] as? Int, front, name)
+                guard let surface = pick["surfacePoint"] as? [Double] else { XCTFail("No surface: \(name)"); continue }
+                // The edge of the image is the edge of its last pixel, which the middle stands for.
+                let x = min(max(point[0], 0.5), columns - 0.5), y = min(max(point[1], 0.5), rows - 0.5)
+                XCTAssertEqual(surface[0], 10 + (x - columns / 2) * pixel, accuracy: pixel / 50, name)
+                XCTAssertEqual(surface[1], -5, accuracy: 1e-3, name)
+                XCTAssertEqual(surface[2], 20 + (rows / 2 - y) * pixel, accuracy: pixel / 50, name)
+            }
+        }
+
+        // An image of a camera of its own.
+        let tools = try CADAgentTools(directory: fixture.directory, python: "/missing/python", threads: 1, current: fixture.model,
+            currentPreview: wall, engine: EngineService())
+        let points = [0, 1, 255, 256].flatMap { y in [0, 1, 319, 320].map { x in [x, y] } }
+        let result = try await tools.handle(name: "lad_pick", arguments: ["view": "front", "zoom": 20, "width": 320, "height": 256,
+                                                                          "points": points])
+        for (point, pick) in zip(points, try XCTUnwrap(result.metadata["picks"] as? [[String: Any]])) {
+            XCTAssertEqual((pick["part"] as? [String: Any])?["solidIndex"] as? Int, 0, "\(point)")
+            XCTAssertEqual((pick["feature"] as? [String: Any])?["localIndex"] as? Int, front, "\(point)")
+            XCTAssertNotNil(pick["surfacePoint"], "\(point)")
+        }
+    }
+
     /// A parallel projection's zoom magnifies the image; vertices and edges
     /// are picked where the magnified image shows them.
     @MainActor
