@@ -265,6 +265,24 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
                             report['error_verification_method']['trim_endpoint_physical_padding'], gap)
                         self.assertGreaterEqual(report['result_to_source_deviation']['upper_bound'], 2 * gap)
 
+    def test_a_gap_as_wide_as_the_kernels_tolerance_for_it_is_no_open_outline(self):
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+        for size, height, taper in (((30.092, 50.045), 20.008, 14.955), ((29.938, 50.06), 19.938, 14.916), ((29.955, 49.901), 20.029, 15.044)):
+            shape = cq.Workplane().rect(*size).extrude(height, taper=taper).val()
+            equal = 0
+            for face in shape.Faces():
+                surface = BRep_Tool.Surface_s(face.wrapped)
+                for edge in face.Edges():
+                    curve = BRepAdaptor_Curve2d(edge.wrapped, face.wrapped)
+                    for vertex in edge.Vertices():
+                        ends = (curve.Value(bound) for bound in (curve.FirstParameter(), curve.LastParameter()))
+                        gap = min((cq.Vector(*surface.Value(end.X(), end.Y()).Coord()) - cq.Vector(*vertex.toTuple())).Length for end in ends)
+                        equal += abs(gap / BRep_Tool.Tolerance_s(vertex.wrapped) - 1) < 1e-12
+            with self.subTest(size=size, taper=taper):
+                self.assertGreater(equal, 0, "The kernel gives other tolerances")
+                self.assert_bounded_success(triangles(shape), shape, .05)
+
     def test_an_open_or_misordered_outline_is_refused(self):
         from OCP.BRep import BRep_Builder, BRep_Tool
         from OCP.TopoDS import TopoDS_Wire

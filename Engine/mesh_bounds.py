@@ -337,7 +337,10 @@ class _Face:
             middle = (a[0] * 0.5 + b[0] * 0.5, a[1] * 0.5 + b[1] * 0.5)
             points = self.surface.evaluate(np.array((a, middle, b)))
             reach = upper(norm_upper([axis - at for axis, at in zip(points, corner)])).max()
-            if not reach <= tolerance:
+            # The kernel often gives a corner the very distance as its tolerance,
+            # which this one, rounded up, then exceeds. However wide the gap,
+            # trim_padding covers it, so nothing hangs on the last digits.
+            if not reach <= 1.001 * tolerance:
                 raise _Unsupported(f"The outline of a {self.kind} face is open: a gap between two of its curves reaches "
                                    f"{reach:.3g} mm from their corner, which has a tolerance of {tolerance:.3g} mm")
         gap = _norm_upper((_I(a[0]) - b[0], _I(a[1]) - b[1]))
