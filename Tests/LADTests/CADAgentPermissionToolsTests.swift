@@ -59,6 +59,61 @@ final class CADAgentPermissionToolsTests: XCTestCase {
     }
 
     @MainActor
+    func testAReasonOverSeveralLinesReachesTheUserWithPlainLineBreaks() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        for separator in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}", "\u{85}", "\u{0B}", "\u{0C}"] {
+            let index = fixture.presenter.prompts.count
+            let pending = Task { try await tools.handle(name: "lad_request_permission", arguments: [
+                "operation": "Install gmsh", "reason": ["\nThe bracket needs a mesh:", "- gmsh makes it", "", "Nothing else uses it.\n"].joined(separator: separator)
+            ]) }
+            try await waitUntil { fixture.presenter.prompts.count == index + 1 }
+            XCTAssertEqual(fixture.presenter.prompts.last?.reason, "The bracket needs a mesh:\n- gmsh makes it\n\nNothing else uses it.",
+                           "With \(Array(separator.unicodeScalars))")
+            fixture.presenter.respond(index, .decision(allowed: false, remember: false))
+            _ = try await pending.value
+        }
+    }
+
+    @MainActor
+    func testARefusedRequestSaysWhatIsWrongWithItsText() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        let operation = "Install gmsh", reason = "Check the mesh"
+        for (arguments, message) in [
+            (["operation": operation], "The LAD tool requires ‘reason’."),
+            (["operation": operation, "reason": 1], "‘reason’ must be text."),
+            (["operation": operation, "reason": ""], "‘reason’ is empty."),
+            (["operation": operation, "reason": " \n\u{2028} "], "‘reason’ is empty."),
+            (["operation": operation, "reason": "It needs\na\0mesh"],
+             "‘reason’ holds the control character U+0000 after “a”. Leave such characters out; line breaks are fine."),
+            (["operation": operation, "reason": "It needs\n\u{1B}[8ma mesh"],
+             "‘reason’ holds the control character U+001B at the start of a line. Leave such characters out; line breaks are fine."),
+            (["operation": operation, "reason": "Open \u{202E}gpj.exe"],
+             "‘reason’ holds the control character U+202E after “Open ”. Leave such characters out; line breaks are fine."),
+            (["operation": operation, "reason": "Two\tcolumns"], "‘reason’ holds a tab after “Two”. Leave such characters out; line breaks are fine."),
+            (["operation": operation, "reason": String(repeating: "x", count: 2_431)], "‘reason’ has 2,431 characters, and at most 2,000 fit."),
+            (["operation": " ", "reason": reason], "‘operation’ is empty."),
+            (["operation": "Install gmsh from its site\nand run it", "reason": reason],
+             "‘operation’ holds a line break after “l gmsh from its site”. Write it on one line without such characters."),
+            (["operation": "\u{2029}Install gmsh", "reason": reason],
+             "‘operation’ holds a line break at its start. Write it on one line without such characters."),
+            (["operation": "Install \u{7}gmsh", "reason": reason],
+             "‘operation’ holds the control character U+0007 after “Install ”. Write it on one line without such characters."),
+            (["operation": String(repeating: "x", count: 201), "reason": reason], "‘operation’ has 201 characters, and at most 200 fit."),
+            (["operation": String(repeating: "x", count: 9_000), "reason": reason], "‘operation’ takes 9,000 bytes of UTF-8, and at most 8,192 fit.")
+        ] as [([String: Any], String)] {
+            do {
+                _ = try await tools.handle(name: "lad_request_permission", arguments: arguments)
+                XCTFail("Accepted \(arguments)")
+            } catch { XCTAssertEqual(error.localizedDescription, message) }
+        }
+        XCTAssertTrue(fixture.presenter.prompts.isEmpty)
+    }
+
+    @MainActor
     func testOneTimeDecisionReceivesItsDesignWindowAndIsNotRemembered() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

@@ -46,7 +46,9 @@ final class CADMeshSession {
         var unresolved: [String]
 
         var disclosure: String {
-            "Intermediate reconstruction. Stopped because: \(reason) Unresolved: \(unresolved.joined(separator: "; ")). Full reconstruction acceptance has not passed."
+            // What follows a reason over several lines would become part of its last one.
+            "Intermediate reconstruction. Stopped because: \(reason)" + (reason.contains("\n") ? "\n\n" : " ")
+                + "Unresolved: \(unresolved.joined(separator: "; ")). Full reconstruction acceptance has not passed."
         }
     }
     private let workspace: CADAgentWorkspace
@@ -384,11 +386,13 @@ final class CADMeshSession {
             let choice: IntermediateDelivery?
             switch mode {
             case "intermediate":
-                let reason = try text("reason", arguments).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !reason.isEmpty, reason.unicodeScalars.count <= 512,
-                      let unresolved = arguments["unresolved"] as? [String], (1...8).contains(unresolved.count),
-                      unresolved.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.unicodeScalars.count <= 256 && !$0.contains("\0") }) else {
+                guard let given = arguments["reason"], let unresolved = arguments["unresolved"] as? [String], (1...8).contains(unresolved.count) else {
                     throw LADError.message("Keeping an intermediate reconstruction requires a reason of at most 512 characters and 1–8 nonempty unresolved items of at most 256 characters each.")
+                }
+                let reason = try AgentToolText.lines(given, named: "reason", maximum: 512)
+                for (index, item) in unresolved.enumerated() {
+                    try AgentToolText.check(item, named: "unresolved[\(index)]", refusing: ["\0"])
+                    try AgentToolText.limit(item, named: "unresolved[\(index)]", length: item.unicodeScalars.count, to: 256)
                 }
                 let intermediate = IntermediateDelivery(contextID: context, reason: reason, unresolved: unresolved)
                 choice = intermediate
@@ -613,9 +617,8 @@ final class CADMeshSession {
         throw LADError.message("The reconstruction result has no stable identity.")
     }
     private func text(_ key: String, _ values: [String: Any]) throws -> String {
-        guard let value = values[key] as? String, !value.isEmpty, value.utf8.count <= 8192,
-              !NameText.holdsRefusedCharacters(value) else { throw LADError.message("Supply a valid reconstruction argument for \(key).") }
-        return value
+        guard let value = values[key] else { throw LADError.message("Supply a valid reconstruction argument for \(key).") }
+        return try AgentToolText.line(value, named: key)
     }
     private func strings(_ key: String, _ values: [String: Any]) throws -> [String] {
         guard let result = values[key] as? [String], (1...32).contains(result.count), Set(result).count == result.count else { throw LADError.message("Supply between 1 and 32 distinct reconstruction evidence handles.") }

@@ -500,8 +500,8 @@ final class CADAgentTools {
                                "inputAssets": inputs.values.sorted { $0.id < $1.id }.map { ["assetID": $0.id, "name": $0.name, "format": $0.format] }])
         case "lad_request_permission":
             try allowed(arguments, ["operation", "reason"])
-            let operation = try permissionText("operation", arguments, maximum: 200)
-            let reason = try permissionText("reason", arguments, maximum: 2_000)
+            let operation = try AgentToolText.line(required("operation", arguments), named: "operation", maximum: 200)
+            let reason = try AgentToolText.lines(required("reason", arguments), named: "reason", maximum: 2_000)
             guard permissionRequest == nil else { throw LADError.message("A permission request is already pending for this task.") }
             let controller = permissionController
             let owner: NSWindow?
@@ -1544,14 +1544,11 @@ final class CADAgentTools {
         guard Set(values.keys).isSubset(of: keys) else { throw LADError.message("The LAD tool request contains unsupported arguments.") }
     }
     private func string(_ key: String, _ values: [String: Any], required: Bool = false) throws -> String? {
-        guard let value = values[key] else {
-            if required { throw LADError.message("The LAD tool requires ‘\(key)’.") }
-            return nil
-        }
-        guard let value = value as? String, !value.isEmpty, value.utf8.count <= 8_192,
-              !NameText.holdsRefusedCharacters(value) else {
-            throw LADError.message("The LAD tool argument ‘\(key)’ must be nonempty text.")
-        }
+        guard required || values[key] != nil else { return nil }
+        return try AgentToolText.line(self.required(key, values), named: key)
+    }
+    private func required(_ key: String, _ values: [String: Any]) throws -> Any {
+        guard let value = values[key] else { throw LADError.message("The LAD tool requires ‘\(key)’.") }
         return value
     }
     private func bool(_ key: String, _ values: [String: Any]) throws -> Bool? {
@@ -1586,13 +1583,6 @@ final class CADAgentTools {
             throw LADError.message("‘name’ \(problem). Use a filename of at most \(CADInputAsset.maximumNameBytes) UTF-8 bytes without slashes, backslashes, line breaks or control characters, or leave ‘name’ out to use the file's own.")
         }
         return name
-    }
-    private func permissionText(_ key: String, _ values: [String: Any], maximum: Int) throws -> String {
-        let value = try string(key, values, required: true)!.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.unicodeScalars.count <= maximum else {
-            throw LADError.message("‘\(key)’ must be nonempty text of at most \(maximum) characters.")
-        }
-        return value
     }
     private func integer(_ key: String, _ values: [String: Any], fallback: Int, range: ClosedRange<Int>) throws -> Int {
         guard let raw = values[key] else { return fallback }

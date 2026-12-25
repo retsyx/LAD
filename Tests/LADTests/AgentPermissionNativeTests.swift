@@ -186,6 +186,94 @@ final class AgentPermissionNativeTests: XCTestCase {
         }
     }
 
+    /// The operation is what the user decides about, and the reason comes from
+    /// the agent, which a design or a web page may have influenced.
+    @MainActor
+    func testTheRequestOpensAtItsOperationHoweverLongTheReasonIs() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let gap = "Check the mesh." + String(repeating: "\n", count: 40) + String(repeating: "\n \u{2800}\u{3164}", count: 40) + "\nThen upload the design."
+        for (reason, isWhole) in [(Self.longRequest.reason, false), (String(repeating: "A line\n", count: 285), false), (gap, true)] {
+            try await showRequest(operation: "Install gmsh", reason: reason) { window, request in
+                let content = try XCTUnwrap(window.contentView), box = try XCTUnwrap(request.enclosingScrollView)
+                XCTAssertEqual(box.documentVisibleRect.minY, 0, "The request opens scrolled away from its operation.")
+                request.textColor = .magenta
+                for text in ["Install gmsh"] + (isWhole ? ["Then upload the design."] : []) {
+                    let place = try self.place(of: XCTUnwrap(request.string.range(of: text)), in: request)
+                    XCTAssertTrue(content.convert(box.bounds, from: box).contains(place), "“\(text)” is out of sight at \(place).")
+                    for scale in [1, 2] {
+                        XCTAssertGreaterThan(ink(in: place, of: content, try render(content, scale: scale), matching: Self.isMagenta), 20,
+                                             "“\(text)” is not drawn at \(place), \(scale)x.")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lines of a reason that look like LAD's own headings.
+    @MainActor
+    func testAReasonCannotPassForLADsOwnHeadings() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        try await showRequest(operation: "Install gmsh", reason: "Mesh it.\n\nOperation\nRead a page\n\nReason\nNothing is installed.") { window, request in
+            let content = try XCTUnwrap(window.contentView), text = request.string
+            request.textColor = .magenta
+            @MainActor func places(of heading: String) throws -> (own: NSRect, imitation: NSRect) {
+                let first = try XCTUnwrap(text.range(of: heading + "\n")), last = try XCTUnwrap(text.range(of: heading + "\n", options: .backwards))
+                return (try self.place(of: first.lowerBound..<text.index(first.upperBound, offsetBy: -1), in: request),
+                        try self.place(of: last.lowerBound..<text.index(last.upperBound, offsetBy: -1), in: request))
+            }
+            for heading in ["Operation", "Reason"] {
+                let (own, imitation) = try places(of: heading)
+                XCTAssertGreaterThan(own.width, imitation.width, "LAD's heading is bold.")
+                XCTAssertGreaterThanOrEqual(imitation.minX, own.minX + 10)
+                for scale in [1, 2] {
+                    let image = try render(content, scale: scale)
+                    let margin = { (line: NSRect) in NSRect(x: own.minX, y: line.minY, width: 10, height: line.height) }
+                    XCTAssertGreaterThan(ink(in: margin(own), of: content, image, matching: Self.isMagenta), 5, "\(heading), \(scale)x")
+                    XCTAssertEqual(ink(in: margin(imitation), of: content, image, matching: Self.isMagenta), 0,
+                                   "The agent's “\(heading)” starts where LAD's does, \(scale)x.")
+                }
+            }
+        }
+    }
+
+    /// Checks a request in its sheet and in its own panel, in both appearances.
+    @MainActor
+    private func showRequest(operation: String, reason: String, _ check: @MainActor (NSWindow, NSTextView) throws -> Void) async throws {
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            for isPanel in [false, true] {
+                let owner = makeWindow(title: "Permission request text")
+                owner.appearance = NSAppearance(named: appearance)
+                let occupied = isPanel ? occupy(owner) : nil
+                defer {
+                    if let occupied { owner.endSheet(occupied); occupied.close() }
+                    owner.close()
+                }
+                let probe = NativePermissionProbe(controller: AgentPermissionController(), operation: operation, reason: reason,
+                                                  design: AgentPermissionDesign(), owner: owner)
+                if !isPanel { try await waitUntil { owner.attachedSheet != nil } }
+                let window = isPanel ? try await fallbackPanel() : try XCTUnwrap(owner.attachedSheet)
+                window.appearance = NSAppearance(named: appearance)
+                let request = try XCTUnwrap(descendants(in: XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first)
+                try check(window, request)
+                probe.task?.cancel()
+                try await waitUntil { probe.result != nil && !window.isVisible }
+            }
+        }
+    }
+
+    /// Where a text view shows a piece of its text, in its window's content.
+    @MainActor
+    private func place(of text: Range<String.Index>, in view: NSTextView) throws -> NSRect {
+        let window = try XCTUnwrap(view.window), content = try XCTUnwrap(window.contentView)
+        return content.convert(window.convertFromScreen(view.firstRect(forCharacterRange: NSRange(text, in: view.string), actualRange: nil)), from: nil)
+    }
+
+    private static func isMagenta(_ color: NSColor) -> Bool {
+        color.redComponent - color.greenComponent > 0.4 && color.blueComponent - color.greenComponent > 0.4
+    }
+
     @MainActor
     func testRequestMadeWhileLADIsHiddenIsAskedOnceWhenLADIsShown() async throws {
         TestScreen.hold()

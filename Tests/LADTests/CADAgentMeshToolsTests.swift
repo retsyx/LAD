@@ -200,12 +200,21 @@ final class CADAgentMeshToolsTests: XCTestCase {
         }
         let disclosure = try await deliver(text(longest), text(longestItem))
         XCTAssertEqual(disclosure?.contains(text(longest)), true)
-        for (reason, item) in [(text(longest + 1), "Height"), ("Height", text(longestItem + 1))] {
+        for (reason, item, message) in [(text(longest + 1), "Height", "‘reason’ has 513 characters, and at most 512 fit."),
+                                        ("Height", text(longestItem + 1), "‘unresolved[0]’ has 257 characters, and at most 256 fit."),
+                                        (" \n", "Height", "‘reason’ is empty."), ("Height", " ", "‘unresolved[0]’ is empty."),
+                                        ("Up\0per", "Height", "‘reason’ holds the control character U+0000 after “Up”. Leave such characters out; line breaks are fine."),
+                                        ("Height", "Up\0per", "‘unresolved[0]’ holds the control character U+0000 after “Up”.")] {
             do {
                 _ = try await deliver(reason, item)
-                XCTFail("Text longer than the tool's description allows was accepted")
-            } catch { XCTAssertTrue(error.localizedDescription.contains("512 characters"), error.localizedDescription) }
+                XCTFail("Accepted a text the tool's description does not allow: \(message)")
+            } catch { XCTAssertEqual(error.localizedDescription, message) }
         }
+        // The summary shows the disclosure as Markdown, where text right after
+        // a list belongs to its last item.
+        let listed = try await deliver("Two fits failed:\r\n- the fillet\u{2028}- the boss", "Height")
+        XCTAssertEqual(listed, "Intermediate reconstruction. Stopped because: Two fits failed:\n- the fillet\n- the boss\n\nUnresolved: "
+                       + Array(repeating: "Height", count: 8).joined(separator: "; ") + ". Full reconstruction acceptance has not passed.")
     }
 
     /// The process that runs an edit's program also writes its result and names

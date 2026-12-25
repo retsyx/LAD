@@ -27,13 +27,13 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200,
-          "description": "Specific proposed operation, including optional dependency names and versions when relevant."
+          "description": "Specific proposed operation, on one line, including optional dependency names and versions when relevant."
         },
         "reason": {
           "type": "string",
           "minLength": 1,
           "maxLength": 2000,
-          "description": "Why this operation is needed for the user's request; no commands are executed by this tool."
+          "description": "Why this operation is needed for the user's request, in plain text that may have line breaks; no commands are executed by this tool."
         }
       },
       "required": [
@@ -2280,7 +2280,8 @@
         "reason": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 512
+          "maxLength": 512,
+          "description": "Why the reconstruction stops here, in plain text that may have line breaks. The user reads it with the design's summary."
         },
         "unresolved": {
           "type": "array",

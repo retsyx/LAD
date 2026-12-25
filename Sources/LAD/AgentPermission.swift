@@ -279,6 +279,12 @@ final class NativeAgentPermissionPresenter: AgentPermissionPresenting {
     }
 }
 
+/// Takes the keyboard only once its window shows. As the view that has it from
+/// the start, macOS would scroll it to its middle, away from the operation.
+private final class AgentPermissionTextView: NSTextView {
+    override var acceptsFirstResponder: Bool { window?.isVisible == true && super.acceptsFirstResponder }
+}
+
 @MainActor
 private final class AgentPermissionAlertSession: NSObject {
     private let alert = NSAlert()
@@ -361,7 +367,7 @@ private final class AgentPermissionAlertSession: NSObject {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 170))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
-        let text = NSTextView(frame: scroll.contentView.bounds)
+        let text = AgentPermissionTextView(frame: scroll.contentView.bounds)
         text.isEditable = false
         text.isSelectable = true
         text.isRichText = false
@@ -373,10 +379,34 @@ private final class AgentPermissionAlertSession: NSObject {
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
         text.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
-        text.string = "Operation\n\(prompt.operation)\n\nReason\n\(prompt.reason)"
+        text.textStorage?.setAttributedString(requestText())
         text.setAccessibilityLabel("Agent permission request")
         scroll.documentView = text
         return scroll
+    }
+
+    /// The agent's words are set in below LAD's bold headings, so that lines of
+    /// a reason cannot pass for another heading, and keep at most one blank
+    /// line, so that a gap cannot hide the rest.
+    private func requestText() -> NSAttributedString {
+        let size = NSFont.systemFontSize
+        let indented = NSMutableParagraphStyle()
+        indented.firstLineHeadIndent = 12
+        indented.headIndent = 12
+        let heading: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: size), .foregroundColor: NSColor.textColor]
+        let words: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.textColor,
+                                                    .paragraphStyle: indented]
+        var lines = [Substring]()
+        for line in prompt.reason.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let isBlank = line.unicodeScalars.allSatisfy { $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint || $0 == "\u{2800}" }
+            if !isBlank { lines.append(line) } else if lines.last != "" { lines.append("") }
+        }
+        let text = NSMutableAttributedString()
+        for (string, attributes) in [("Operation\n", heading), (prompt.operation + "\n\n", words),
+                                     ("Reason\n", heading), (lines.joined(separator: "\n"), words)] {
+            text.append(NSAttributedString(string: string, attributes: attributes))
+        }
+        return text
     }
 
     @objc private func clicked(_ sender: NSButton) {
