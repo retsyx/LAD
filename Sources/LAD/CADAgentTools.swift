@@ -554,16 +554,20 @@ final class CADAgentTools {
             let output = try await meshSession.handle(name: name, arguments: arguments, engine: engine, python: python, threads: threads, solidColors: meshColors, names: meshNames)
             try checkCancellation()
             var values = output.values
-            if let program = output.program, let preview = output.preview {
-                let model = ModelSpec(title: "Mesh reconstruction", summary: "Valid intermediate reconstruction; final source agreement is checked separately.", units: "mm", script: program)
-                let existing = artifactOrder.reversed().compactMap { artifacts[$0] }.first { $0.model.script == program && reconstructionArtifacts.contains($0.id) }
-                let artifact: Artifact
-                if let existing { artifact = existing }
-                else { artifact = try await build(model, preparedPreview: preview) }
-                reconstructionPrograms.insert(program)
-                reconstructionArtifacts.insert(artifact.id)
-                values["artifactID"] = artifact.id
-                values["programPath"] = artifact.programURL.path
+            if let program = output.program {
+                // The artifact outlasts the revision's preview.
+                var artifact = artifactOrder.reversed().compactMap { artifacts[$0] }.first { $0.model.script == program && reconstructionArtifacts.contains($0.id) }
+                if artifact == nil, let preview = output.preview {
+                    let model = ModelSpec(title: "Mesh reconstruction", summary: "Valid intermediate reconstruction; final source agreement is checked separately.", units: "mm", script: program)
+                    let built = try await build(model, preparedPreview: preview)
+                    reconstructionPrograms.insert(program)
+                    reconstructionArtifacts.insert(built.id)
+                    artifact = built
+                }
+                if let artifact {
+                    values["artifactID"] = artifact.id
+                    values["programPath"] = artifact.programURL.path
+                }
             }
             return try CADAgentToolResult(metadata: values, isError: values["status"] as? String == "error")
         case "lad_build":

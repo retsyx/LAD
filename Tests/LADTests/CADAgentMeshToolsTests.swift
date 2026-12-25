@@ -83,6 +83,53 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertNotNil(edited["artifactID"], String(describing: edited))
     }
 
+    /// Only a few recent revisions keep their display, but an artifact lasts as
+    /// long as the task, and it alone can deliver a revision in a design that
+    /// has imported geometry.
+    @MainActor
+    func testARevisionKeepsItsArtifactIDHoweverManyAttemptsFollow() async throws {
+        let task = try await BoxTask(current: ModelSpec(title: "Imported", summary: "An imported design.", units: "mm", script: "result = imported_model\n",
+                                                        sourceSTEP: Data("ISO-10303-21;".utf8), sourceName: "original.step"))
+        func artifact(_ values: [String: Any]) throws -> String { try XCTUnwrap(values["artifactID"] as? String, String(describing: values)) }
+        let first = try await task.edit(task.start, task.box(1)), low = try artifact(first)
+        let lowRevision = try await task.commit(first, on: task.start)
+        let second = try await task.edit(lowRevision, task.height(2)), high = try artifact(second)
+        let highRevision = try await task.commit(second, on: lowRevision)
+        var attempts: [[String: Any]] = []
+        for step in 1...CADAgentTools.retainedCandidatePreviews + 1 {
+            attempts.append(try await task.edit(highRevision, task.height(2 + Double(step) / 4)))
+        }
+        XCTAssertEqual(Set(try [low, high] + attempts.map(artifact)).count, attempts.count + 2)
+        // An edit that changes no body keeps the program, and has no display of its own.
+        let axis = try await task.edit(highRevision, ["kind": "construction", "operation": "add", "construction_id": "axis",
+                                                      "tool": ["family": "line", "geometry": ["origin": [1, 1, 0], "direction": [0, 0, 1]]]])
+        XCTAssertEqual(axis["artifactID"] as? String, high)
+
+        let undone = try await task.call("lad_mesh_undo", ["expectedRevisionID": highRevision])
+        XCTAssertEqual(undone["revisionID"] as? String, lowRevision)
+        XCTAssertEqual(undone["artifactID"] as? String, low)
+        let redone = try await task.call("lad_mesh_redo", ["expectedRevisionID": lowRevision])
+        XCTAssertEqual(redone["revisionID"] as? String, highRevision)
+        XCTAssertEqual(redone["artifactID"] as? String, high)
+        let kept = try await task.call("lad_mesh_set_delivery", ["revisionID": lowRevision, "mode": "intermediate",
+                                                                 "reason": "The upper part is missing", "unresolved": ["Full height"]])
+        XCTAssertEqual(kept["artifactID"] as? String, low)
+        let committed = try await task.call("lad_mesh_commit", ["previewID": XCTUnwrap(attempts[0]["previewID"]), "expectedRevisionID": highRevision])
+        XCTAssertEqual(committed["artifactID"] as? String, try artifact(attempts[0]))
+        let branched = try await task.call("lad_mesh_branch", ["revisionID": lowRevision])
+        XCTAssertEqual(branched["artifactID"] as? String, low)
+        let empty = try await task.call("lad_mesh_undo", ["expectedRevisionID": lowRevision])
+        XCTAssertEqual(empty["revisionID"] as? String, task.start)
+        XCTAssertNil(empty["artifactID"], "The opened reference has no program")
+
+        let program = ModelSpec(title: "Low", summary: "The lower part.", units: "mm",
+                                script: try String(contentsOfFile: XCTUnwrap(first["programPath"] as? String), encoding: .utf8))
+        XCTAssertNil(task.tools.validatedPreview(for: program), "Its ID costs no display")
+        let delivered = try await task.tools.committableCandidate(artifactID: low)
+        XCTAssertEqual(delivered.preview.volume, 6, accuracy: 1e-7)
+        XCTAssertNil(delivered.model.sourceSTEP)
+    }
+
     /// The process that runs an edit's program also writes its result and names
     /// the program it built, so LAD never takes a receipt from it, which would
     /// let its geometry stand for another design's program.
