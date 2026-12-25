@@ -187,6 +187,12 @@ may be a coarsely meshed arc: when they leave the arc by more than the allowed
 deviation, the fit is `partial` and has a candidate with straight sides (up to 12)
 and one with arcs, marked `arcs_or_straight_sides`.
 
+Of a section, `line` and `circle` explain the curves, all of them together, and the
+surface families the selection that was cut. For the circle of one hole or the line
+of one side, section a selection of that surface alone; `angular_span` says how much
+of the circle was observed. The corners of the mesh decide the fit, as in a profile;
+`chord_middle_sampled_maximum` is how far the mesh runs from the circle between them.
+
 An `extrusion` needs two or more parallel sections with the same closed outlines.
 They and the source surface between them must keep to the profile within the fitting
 tolerance; otherwise `NOT_ONE_EXTRUSION` says by how much they leave it. With

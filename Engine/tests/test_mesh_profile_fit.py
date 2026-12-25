@@ -228,6 +228,77 @@ class OutlineFitTests(unittest.TestCase):
 
 
 
+class CurveFitTests(unittest.TestCase):
+    """A line or a circle as the whole section of one surface."""
+    def cut(self,outlines,families,pose="as drawn",height=5.03,closed=True,faces=None,**options):
+        """The fit to a section of upright walls. Faces chooses some of the walls, in the order of their sides."""
+        vertices,triangles=walls(outlines)
+        if not closed:triangles=triangles[:-2]
+        if faces is not None:triangles=triangles[[2*k+i for k in faces for i in (0,1)]]
+        context=reference(posed(vertices,pose),triangles,.05*POSES[pose][2],**options)
+        return fit(context,[sections(context,pose,[height])],families=families)
+
+    def test_a_circle_is_that_of_the_mesh_corners_and_has_its_measured_depth(self):
+        for pose,(rotation,shift,scale,single) in POSES.items():
+            exact=(2e-5 if single else 1e-9)*scale
+            for count in (5,6,7,12,48):
+                for height in (.01,5.03):
+                    with self.subTest(pose=pose,count=count,height=height):
+                        result=self.cut([regular(count,5,center=(3,2))],["circle"],pose,height);away=5*(1-math.cos(math.pi/count));codes=[d["code"] for d in result["diagnostics"]]
+                        # As in a profile, fewer than seven sides are straight ones.
+                        if count<7:self.assertEqual((result["status"],codes),("no_result",["CORNERS_ONLY","NO_ACCEPTABLE_FIT"]));continue
+                        member,=result["payload"][0]["members"];geometry,report=member["geometry"],member["fit_report"]
+                        np.testing.assert_allclose(geometry["center"],scale*rotation@[3,2,height]+shift,atol=exact);self.assertAlmostEqual(geometry["radius"],5*scale,delta=exact)
+                        np.testing.assert_allclose(np.cross(geometry["normal"],rotation[:,2]),0,atol=1e-5)
+                        self.assertAlmostEqual(report["chord_middle_sampled_maximum"],away*scale,delta=exact);self.assertLess(report["source_vertex_or_fit_sample_maximum"],exact)
+                        coarse=away>.05;self.assertEqual((result["status"],codes),("partial",["ARCS_OR_STRAIGHT_SIDES"]) if coarse else ("ok",[]))
+                        self.assertEqual(member["conditioning_report"]["ambiguous_parameters"],["arcs_or_straight_sides"]*coarse)
+
+    def test_an_arc_reports_the_part_of_the_circle_that_was_observed(self):
+        for degrees in (30,90,250):
+            with self.subTest(degrees=degrees):
+                member,=self.cut([arc((3,2),5,0,math.radians(degrees),degrees//5)],["circle"],closed=False)["payload"][0]["members"]
+                np.testing.assert_allclose([*member["geometry"]["center"],member["geometry"]["radius"]],[3,2,5.03,5],atol=1e-9)
+                self.assertAlmostEqual(math.degrees(member["observed_extent"]["angular_span"]),degrees)
+                self.assertEqual(member["conditioning_report"]["ambiguous_parameters"],["radius_and_center_weakly_determined_on_short_arc"]*(degrees<60))
+
+    def test_a_line_runs_along_a_straight_wall_and_past_a_gap_in_it(self):
+        rectangle=[[0,0],[20,0],[20,12],[0,12]];notched=[[0,0],[5,0],[5,3],[11,3],[11,0],[20,0],[20,12],[0,12]]
+        for pose,(rotation,shift,scale,single) in POSES.items():
+            for outline,faces in ((rectangle,[0]),(notched,[0,4])):
+                with self.subTest(pose=pose,faces=faces):
+                    result=self.cut([outline],["line","circle"],pose,faces=faces);member,=result["payload"][0]["members"];geometry=member["geometry"]
+                    self.assertEqual((len(result["payload"]),member["family"]),(1,"line"));origin=((np.asarray(geometry["origin"])-shift)/scale)@rotation
+                    np.testing.assert_allclose(np.cross(geometry["direction"],rotation[:,0]),0,atol=1e-5);np.testing.assert_allclose(origin[1:],[0,5.03],atol=1e-5)
+                    ends=(np.asarray(geometry["origin"])[:,None]+np.outer(geometry["direction"],member["observed_extent"]["parameter_interval"])-shift[:,None]).T@rotation[:,0]/scale
+                    np.testing.assert_allclose(sorted(ends),[0,20],atol=1e-5)
+
+    def test_a_section_with_more_than_one_line_or_circle_has_no_single_answer(self):
+        plate=[[-15,-8],[15,-8],[15,8],[-15,8]];hole=regular(48,3);partial={"fit_policy":{"allow_partial":True}}
+        for name,outlines in {"plate and hole":[plate,hole],"two holes":[hole,regular(48,3,center=(9,0))],"slot":[slot(12,4,16)],
+                              "round with a flat":[arc((0,0),6,.4,2*math.pi-.4,60)],"chamfered hexagon":[[p for k in range(6) for p in arc((0,0),5,k*math.pi/3+.2,k*math.pi/3+.9,1)]]}.items():
+            for options in ({},partial):
+                with self.subTest(name=name,options=options):
+                    result=self.cut(outlines,["line","circle"],**options);self.assertEqual((result["status"],result["payload"]),("no_result",[]))
+                    self.assertEqual("has 2 curves" in result["diagnostics"][-1]["message"],len(outlines)==2)
+
+    def test_a_partial_circle_lists_the_corners_that_leave_it(self):
+        rings=[regular(48,3),regular(48,8)];self.assertEqual(self.cut(rings,["circle"])["status"],"no_result")
+        result=self.cut(rings,["circle"],fit_policy={"allow_partial":True});candidate,=result["payload"];left=candidate["unresolved_evidence"]
+        self.assertEqual((result["status"],len(left),{item["category"] for item in left}),("partial",48,{"section_corner_check"}))
+        self.assertAlmostEqual(candidate["members"][0]["geometry"]["radius"],8,delta=.05)
+        for item in left:self.assertAlmostEqual(math.hypot(*item["position"][:2]),3);self.assertAlmostEqual(item["distance"],5,delta=.05)
+
+    def test_the_surface_that_was_cut_comes_before_its_section(self):
+        vertices,triangles=walls([regular(64,5)]);context=reference(vertices,triangles,.05);result=fit(context,[sections(context,"as drawn",[5.03])])
+        self.assertEqual([candidate["family"] for candidate in result["payload"]],["cylinder","circle","profile"])
+        whole=fit(context,[everything(context)],families=["cylinder"])["payload"][0]["members"][0];cylinder=result["payload"][0]["members"][0]
+        self.assertEqual((cylinder["geometry"],cylinder["fit_report"]),(whole["geometry"],whole["fit_report"]))
+        # Where the plane misses the part, only the surface can be fitted.
+        missed=sections(context,"as drawn",[50.]);self.assertEqual(fit(context,[missed],families=["line","circle"])["status"],"no_result")
+        self.assertEqual([candidate["family"] for candidate in fit(context,[missed],families=["line","circle","cylinder"])["payload"]],["cylinder"])
+
+
 class ExtrusionFitTests(unittest.TestCase):
     BOX=[[0,0],[20,0],[20,12],[0,12]]
 
