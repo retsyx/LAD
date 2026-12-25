@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import LAD
@@ -72,6 +73,132 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ModelSpec.self, from: Data(contentsOf: recipeURL)).script, origin.script)
         XCTAssertEqual(try permissions(recipeURL), 0o600)
         XCTAssertEqual(try permissions(recipeURL.deletingLastPathComponent()), 0o700)
+    }
+
+    /// Versions share inputs, name them alike or differently, and have
+    /// different ones. Each message finds those of its version.
+    func testEveryMessageFindsTheInputsOfItsVersionThoughEachIsHashedOnlyOnce() throws {
+        let root = try temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Made anew each time, as two imports of one file are.
+        func bytes(_ value: UInt8) -> Data { Data([UInt8](repeating: value, count: 100_000)) }
+        func asset(_ id: String, _ name: String, _ value: UInt8, format: String = "step") -> CADInputAsset {
+            CADInputAsset(id: id, name: name, format: format, data: bytes(value))
+        }
+        func version(_ title: String, _ assets: [CADInputAsset]?, source: Data? = nil) -> ProjectRevision {
+            var model = ModelSpec(title: title, summary: "", units: "mm", script: "# \(title)\nresult = 1\n", inputAssets: assets)
+            if let source { model.sourceSTEP = source; model.sourceName = "original.step" }
+            return ProjectRevision(model: model)
+        }
+        let revisions = [
+            version("One input", [asset("frame", "frame.step", 1)]),
+            version("The same name for other content", [asset("frame", "frame.step", 2)]),
+            version("The same content under other names", [asset("copy", "copy.step", 1), asset("mesh", "frame.stl", 1, format: "stl")]),
+            version("Several inputs", [asset("motor", "motor.step", 3), asset("frame", "frame.step", 1), asset("old", "frame.step", 2)],
+                    source: bytes(3)),
+            version("No input", nil)
+        ]
+        let messages = (0..<40).map { index in
+            ChatMessage(role: "user", content: "Request \(index)", requestView: target(revisionID: revisions[index % revisions.count].id))
+        }
+        let inputs = CodexGeometryInputs()
+        let files = try CodexFileContext.prepare(current: revisions[3].model, history: messages, attachments: [], directory: root,
+            requestView: target(revisionID: revisions[1].id), requestViewModel: revisions[1].model,
+            revisionModels: Dictionary(uniqueKeysWithValues: revisions.map { ($0.id, $0.model) }), inputs: inputs)
+        XCTAssertEqual(inputs.hashedBytes, 300_000, "There are three distinct inputs of 100,000 bytes.")
+
+        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+            from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
+        XCTAssertEqual(manifest.map(\.messageID), messages.map(\.id))
+        var paths = Set<String>()
+        for (index, path) in ([try XCTUnwrap(files.requestViewPath)] + manifest.map(\.requestViewPath)).enumerated() {
+            let model = index == 0 ? revisions[1].model : revisions[(index - 1) % revisions.count].model
+            let staged = try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+            XCTAssertEqual(staged.originRecipeStatus, "available")
+            XCTAssertEqual(staged.originMatchesCurrent, model.title == "Several inputs")
+            let recipe = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(staged.originModel?.readPath)))
+            XCTAssertEqual(try JSONDecoder().decode(ModelSpec.self, from: recipe).script, model.script)
+            XCTAssertEqual(staged.originModel?.sha256, SHA256.hexDigest(recipe))
+            var expected = (model.inputAssets ?? []).map { (id: Optional($0.id), name: $0.name, format: $0.format, data: $0.data) }
+            if let source = model.sourceSTEP { expected.insert((nil, "original.step", "step", source), at: 0) }
+            guard let inputsPath = staged.originGeometryInputsManifestPath else {
+                XCTAssertTrue(expected.isEmpty, model.title)
+                continue
+            }
+            let records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: inputsPath))) as? [[String: String]])
+            XCTAssertEqual(records.map { $0["id"] }, expected.map(\.id), model.title)
+            XCTAssertEqual(records.map { $0["name"] }, expected.map(\.name), model.title)
+            for (record, input) in zip(records, expected) {
+                let file = URL(fileURLWithPath: try XCTUnwrap(record["readPath"]))
+                XCTAssertEqual(try Data(contentsOf: file), input.data, "\(model.title): \(input.name)")
+                XCTAssertEqual(file.pathExtension, input.format)
+                XCTAssertEqual(record["format"], input.format)
+                XCTAssertEqual(record["sha256"], SHA256.hexDigest(input.data))
+                XCTAssertEqual(record["byteCount"], "100000")
+                paths.insert(file.path)
+            }
+        }
+        XCTAssertEqual(paths.count, 4, "The three contents, one of them also as an STL file.")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("context/origin-assets").path).count, 4)
+    }
+
+    /// The agent can write to the files staged for its request, unlike to
+    /// what the design holds.
+    func testAddedInformationRestoresAnInputTheAgentChanged() throws {
+        let root = try temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let selection = target(), origin = originModel(), reference = Data("ORIGINAL_BREP_STAYS_LOCAL".utf8)
+        _ = try CodexFileContext.prepare(current: nil, history: [], attachments: [], directory: root,
+                                         requestView: selection, requestViewModel: origin)
+        let folder = root.appendingPathComponent("context/origin-assets")
+        let changed = folder.appendingPathComponent(SHA256.hexDigest(reference) + ".brep")
+        XCTAssertEqual(try Data(contentsOf: changed), reference)
+        let kept = folder.appendingPathComponent(SHA256.hexDigest(try XCTUnwrap(origin.sourceSTEP)) + ".step")
+        func identity(_ url: URL) throws -> Int { try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as? Int) }
+        let keptIdentity = try identity(kept)
+        try Data("CHANGED__BREP_STAYS_LOCAL".utf8).write(to: changed)
+        _ = try CodexFileContext.stageRequestView(selection, originModel: origin, directory: root, folder: "context/additional-1")
+        XCTAssertEqual(try Data(contentsOf: changed), reference)
+        XCTAssertEqual(try identity(kept), keptIdentity, "A file the agent may be reading stays when it is right.")
+    }
+
+    @MainActor
+    func testCanceledRequestStopsStagingAndLeavesOnlyWholeFiles() async throws {
+        let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
+        defer { fixture.remove() }
+        let service = CodexService(sessions: nil)
+        defer { service.endConversation() }
+        let origin = originModel(), selection = target()
+        let history = (0..<4_000).map { ChatMessage(role: "user", content: "Request \($0)", requestView: selection) }
+        let generation = Task { @MainActor in
+            try await service.generate(prompt: "Go on", current: origin, history: history, executable: fixture.executable.path,
+                                       model: "", onProgress: { _ in }, python: "/usr/bin/true", // Never started.
+                                       revisionModels: [selection.revisionID: origin])
+        }
+        let temporary = FileManager.default.temporaryDirectory
+        func context() -> URL? {
+            (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil))?
+                .first { $0.lastPathComponent.hasPrefix("LAD-Codex-") }?.appendingPathComponent("context")
+        }
+        func staged() -> [String] {
+            context().flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.appendingPathComponent("request-views").path) } ?? []
+        }
+        let deadline = ContinuousClock.now + .seconds(60)
+        while staged().isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+        generation.cancel()
+        do {
+            _ = try await generation.value
+            XCTFail("The request was canceled.")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        let folder = try XCTUnwrap(context()), views = staged()
+        XCTAssertFalse(views.isEmpty)
+        XCTAssertLessThan(views.count, history.count)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("request-views.json").path))
+        for view in views {
+            let file = folder.appendingPathComponent("request-views/\(view)/request-view.json")
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            XCTAssertNoThrow(try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: file)))
+        }
     }
 
     func testMissingHistoricalOriginRemainsExplicitlyUnavailableWithItsAnchorsIntact() throws {

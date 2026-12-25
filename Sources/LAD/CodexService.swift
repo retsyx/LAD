@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 struct CodexProgressMessage: Sendable, Equatable {
     let id: String
@@ -289,7 +288,7 @@ final class CodexService {
                 let current = try connection.library()
                 return ProjectLibrarySummary(documents: current.documentCount, folders: current.folderCount)
             }
-            let request = try await Task.detached(priority: .userInitiated) {
+            let preparation = Task.detached(priority: .userInitiated) {
                 // The request's image limits; the images were checked when attached.
                 try SourceImport.validateAttachments(attachments.filter(\.isImage))
                 let contextLayout = partLayout.map { layout in
@@ -297,20 +296,22 @@ final class CodexService {
                     copy.nodes = PartColorState.nodesWithCurrentColors(layout.nodes, stored: partColors)
                     return copy
                 }
+                let inputs = CodexGeometryInputs()
                 let files = try CodexFileContext.prepare(current: current, history: history, attachments: attachments, directory: directory,
                     partLayout: contextLayout, requestView: requestView, requestViewModel: requestViewModel,
-                    revisionModels: revisionModels)
+                    revisionModels: revisionModels, inputs: inputs)
                 // Staged after LAD's context, in its own folders.
                 let additions = try added.map {
                     try Self.makeSteeringRequest(prompt: $0.prompt, attachments: $0.attachments, directory: directory,
-                                                 requestView: $0.requestView, requestViewModel: $0.requestViewModel)
+                                                 requestView: $0.requestView, requestViewModel: $0.requestViewModel, inputs: inputs)
                 }
                 return (text: try Self.makeRequest(prompt: prompt, current: current, history: history, files: files,
                                                    workspace: directory, python: taskRuntime, versions: versions,
                                                    resuming: resumeID != nil, guidanceUpdate: guidanceUpdate, unreceivedAfter: unreceivedAfter,
                                                    additions: additions.map(\.text), library: libraryContents),
                         images: files.currentImagePaths + additions.flatMap(\.images))
-            }.value
+            }
+            let request = try await withTaskCancellationHandler { try await preparation.value } onCancel: { preparation.cancel() }
 
             let temporary = directory.appendingPathComponent("tmp", isDirectory: true)
             let cache = directory.appendingPathComponent(".cache", isDirectory: true)
@@ -820,7 +821,8 @@ final class CodexService {
     }
 
     nonisolated private static func makeSteeringRequest(prompt: String, attachments: [SourceAttachment], directory: URL,
-                                                       requestView: ProjectRequestView?, requestViewModel: ModelSpec?) throws -> (text: String, images: [String]) {
+                                                       requestView: ProjectRequestView?, requestViewModel: ModelSpec?,
+                                                       inputs: CodexGeometryInputs = CodexGeometryInputs()) throws -> (text: String, images: [String]) {
         var request = "ADDITIONAL USER INFORMATION FOR THE CURRENT DESIGN TASK:\n" + prompt
         // Each accepted/rejected steering attempt has immutable local context;
         // an edit or later send must never replace an earlier snapshot's files.
@@ -847,9 +849,8 @@ final class CodexService {
                 let ext = attachment.isImage ? attachment.fileExtension :
                     SourceImport.supportedExtensions.contains(attachment.fileExtension) ? attachment.fileExtension : "txt"
                 let path = try workspace.write(data, path: folder + String(format: "/source-%03d.%@", index + 1, ext))
-                let digest = SHA256.hexDigest(data)
                 let reference = CodexSourceReference(name: attachment.name, path: attachment.path, readPath: path.path,
-                                                     sha256: digest, byteCount: data.count, attachmentID: attachment.id)
+                                                     sha256: attachment.sha256, byteCount: data.count, attachmentID: attachment.id)
                 if attachment.isImage {
                     imageReferences.append(reference)
                     imagePaths.append(path.path)
@@ -864,10 +865,10 @@ final class CodexService {
             }
         }
         if let requestView {
-            let staged = try CodexFileContext.stageRequestView(requestView, originModel: requestViewModel, current: nil,
-                                                               directory: directory, folder: folder)
+            let path = try CodexFileContext.stageRequestView(requestView, originModel: requestViewModel, directory: directory,
+                                                             folder: folder, inputs: inputs)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            request += "\n\n" + (try requestViewRequest(requestView, path: staged.path, originMatchesCurrent: false, encoder: encoder))
+            request += "\n\n" + (try requestViewRequest(requestView, path: path, originMatchesCurrent: false, encoder: encoder))
         }
         guard request.utf8.count <= maximumRequestBytes else {
             throw CodexError.failed("The follow-up is too long to send. Shorten the message or reference a local source file instead of pasting its contents.")

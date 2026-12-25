@@ -97,6 +97,43 @@ struct CodexDemonstrationReference: Codable, Sendable {
     var demonstrationPath: String
 }
 
+/// The geometry inputs of the versions one request refers to. Most versions of
+/// a design have the same ones, so each distinct input is hashed once and each
+/// of its files written once, however many messages need it.
+final class CodexGeometryInputs {
+    private var digests: [Int: [(data: Data, digest: String)]] = [:]
+    private var paths: [String: String] = [:]
+    /// How much was hashed, for regression tests.
+    private(set) var hashedBytes = 0
+
+    /// What the agent knows an input by. The saved input itself is trusted.
+    func digest(of data: Data) throws -> String {
+        // Versions mostly share an input's storage, which needs no comparing.
+        if let known = digests[data.count]?.first(where: { $0.data == data }) { return known.digest }
+        try Task.checkCancellation()
+        let digest = SHA256.hexDigest(data)
+        hashedBytes += data.count
+        digests[data.count, default: []].append((data, digest))
+        return digest
+    }
+
+    /// Stages an input of a version a selection was made on.
+    func stage(_ data: Data, format: String, in workspace: CADAgentWorkspace) throws -> (path: String, digest: String) {
+        let digest = try digest(of: data)
+        let path = "context/origin-assets/\(digest).\(format)"
+        if let staged = paths[path] { return (staged, digest) }
+        try Task.checkCancellation()
+        // Information added to a running request finds the files staged before
+        // it, which the agent could have changed meanwhile.
+        let url: URL
+        if let existing = try? workspace.read(path, maximumBytes: data.count), existing == data {
+            url = try workspace.url(path)
+        } else { url = try workspace.write(data, path: path) }
+        paths[path] = url.path
+        return (url.path, digest)
+    }
+}
+
 struct CodexFileContext: Sendable {
     private static let maximumContextBytes = 256_000_000
     /// The images one request stages, each distinct one counted once. It is
@@ -131,13 +168,15 @@ struct CodexFileContext: Sendable {
     static func prepare(current: ModelSpec?, history: [ChatMessage], attachments: [SourceAttachment], directory: URL,
                         partLayout: PartLayout? = nil, requestView: ProjectRequestView? = nil,
                         requestViewModel: ModelSpec? = nil, revisionModels: [UUID: ModelSpec] = [:],
-                        maximumImageBytes: Int = maximumImageBytes) throws -> CodexFileContext {
+                        maximumImageBytes: Int = maximumImageBytes,
+                        inputs: CodexGeometryInputs = CodexGeometryInputs()) throws -> CodexFileContext {
         let manager = FileManager.default
         let context = directory.appendingPathComponent("context", isDirectory: true)
         try manager.createDirectory(at: context, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: context.path)
 
         func write(_ data: Data, to url: URL) throws {
+            try Task.checkCancellation()
             guard manager.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
                 throw LADError.message("Could not stage a local design reference.")
             }
@@ -184,8 +223,7 @@ struct CodexFileContext: Sendable {
                 let url = sources.appendingPathComponent(filename)
                 let data = source.data
                 try write(data, to: url)
-                let digest = SHA256.hexDigest(data)
-                let reference = CodexSourceReference(name: source.name, path: source.path, readPath: url.path, sha256: digest,
+                let reference = CodexSourceReference(name: source.name, path: source.path, readPath: url.path, sha256: source.sha256,
                                                      byteCount: data.count, attachmentID: source.id)
                 references.append(reference)
             }
@@ -255,7 +293,7 @@ struct CodexFileContext: Sendable {
             var stored = [String: String]()
             var manifest = [[String: String]]()
             for (index, asset) in assets.enumerated() {
-                let digest = SHA256.hexDigest(asset.data)
+                let digest = try inputs.digest(of: asset.data)
                 let readPath: String
                 if let existing = stored[digest] { readPath = existing }
                 else {
@@ -281,6 +319,7 @@ struct CodexFileContext: Sendable {
             encoder.dateEncodingStrategy = .iso8601
             var data = Data()
             for message in conversation {
+                try Task.checkCancellation()
                 data.append(try encoder.encode(CodexConversationRecord(message)))
                 data.append(0x0A)
             }
@@ -288,36 +327,37 @@ struct CodexFileContext: Sendable {
             try write(data, to: url)
             files.conversationPath = url.path
         }
+        let workspace = try CADAgentWorkspace(directory: directory)
+        var origins: [UUID: Origin] = [:]
+        func stage(_ view: ProjectRequestView, in folder: String, originFolder: String) throws -> (path: String, originMatchesCurrent: Bool) {
+            var origin = origins[view.revisionID]
+                ?? Origin(model: (view.revisionID == requestView?.revisionID ? requestViewModel : nil) ?? revisionModels[view.revisionID],
+                          current: current, folder: originFolder)
+            let path = try stageRequestView(view, origin: &origin, workspace: workspace, folder: folder, inputs: inputs)
+            origins[view.revisionID] = origin
+            return (path, origin.matchesCurrent)
+        }
         if let requestView {
-            let origin = requestViewModel ?? revisionModels[requestView.revisionID]
-            let staged = try stageRequestView(requestView, originModel: origin, current: current,
-                                              directory: directory, folder: "context")
+            let staged = try stage(requestView, in: "context", originFolder: "context")
             files.requestView = requestView
             files.requestViewPath = staged.path
             files.requestViewOriginMatchesCurrent = staged.originMatchesCurrent
         }
-        var originFolders: [UUID: String] = [:]
-        if let requestView { originFolders[requestView.revisionID] = "context" }
         var historical: [CodexRequestViewHistoryReference] = []
         for message in history {
             guard let view = message.requestView else { continue }
-            let origin = revisionModels[view.revisionID]
-                ?? (view.revisionID == requestView?.revisionID ? requestViewModel : nil)
-            let originFolder = originFolders[view.revisionID] ?? "context/request-view-origins/\(view.revisionID.uuidString)"
-            originFolders[view.revisionID] = originFolder
-            let staged = try stageRequestView(view, originModel: origin, current: current, directory: directory,
-                                              folder: "context/request-views/\(message.id.uuidString)", originFolder: originFolder)
+            let staged = try stage(view, in: "context/request-views/\(message.id.uuidString)",
+                                   originFolder: "context/request-view-origins/\(view.revisionID.uuidString)")
             historical.append(CodexRequestViewHistoryReference(messageID: message.id, messageDate: message.date,
                 requestViewID: view.id, revisionID: view.revisionID, hasSelection: view.hasSelection, requestViewPath: staged.path))
         }
         if !historical.isEmpty {
-            let workspace = try CADAgentWorkspace(directory: directory)
             files.requestViewManifestPath = try workspace.write(try Self.encoder.encode(historical), path: "context/request-views.json").path
         }
         var demonstrations: [CodexDemonstrationReference] = []
         for message in history where message.role == "assistant" {
             for (index, demonstration) in (message.demonstrations ?? []).enumerated() {
-                let workspace = try CADAgentWorkspace(directory: directory)
+                try Task.checkCancellation()
                 let path = try workspace.write(try Self.encoder.encode(demonstration),
                                                path: "context/demonstrations/\(message.id.uuidString)-\(index).json").path
                 demonstrations.append(CodexDemonstrationReference(responseMessageID: message.id, demonstrationID: demonstration.id,
@@ -327,73 +367,80 @@ struct CodexFileContext: Sendable {
             }
         }
         if !demonstrations.isEmpty {
-            let workspace = try CADAgentWorkspace(directory: directory)
             files.demonstrationManifestPath = try workspace.write(try Self.encoder.encode(demonstrations),
                                                                   path: "context/demonstrations.json").path
         }
         return files
     }
 
-    /// Used for both the initial request and unique same-turn steering folders.
-    /// It never rebuilds geometry or changes the worker's current design inputs.
-    static func stageRequestView(_ requestView: ProjectRequestView, originModel: ModelSpec?, current: ModelSpec?,
-                                 directory: URL, folder: String, originFolder: String? = nil) throws -> (path: String, originMatchesCurrent: Bool) {
-        try requestView.validate()
-        let workspace = try CADAgentWorkspace(directory: directory)
-        let encoder = Self.encoder
-        var modelReference: CodexSourceReference?
+    /// The version that request views were captured on. Its recipe is staged
+    /// once, with the first of them that has a selection.
+    private struct Origin {
+        let model: ModelSpec?
+        let matchesCurrent: Bool
+        let folder: String
+        var recipe: CodexSourceReference?
         var inputsPath: String?
-        if requestView.hasSelection, var model = originModel {
-            var inputs: [[String: String]] = []
+
+        init(model: ModelSpec?, current: ModelSpec?, folder: String) {
+            self.model = model
+            self.folder = folder
+            matchesCurrent = model != nil && model == current
+        }
+
+        mutating func stageRecipe(in workspace: CADAgentWorkspace, inputs: CodexGeometryInputs) throws {
+            guard recipe == nil, var model else { return }
+            var records: [[String: String]] = []
             func stageInput(_ data: Data, name: String, format: String, id: String?, binding: String) throws {
                 guard !data.isEmpty, data.count <= ProjectStore.maximumSTEPBytes else {
                     throw LADError.message("A selected design's required geometry input exceeds the storage limit.")
                 }
-                let digest = SHA256.hexDigest(data)
-                let path = "context/origin-assets/\(digest).\(format)"
-                // Content addressing shares exact original inputs across all
-                // historical views while keeping old references immutable.
-                let url: URL
-                if let existing = try? workspace.read(path, maximumBytes: ProjectStore.maximumSTEPBytes), existing == data {
-                    url = try workspace.url(path)
-                } else { url = try workspace.write(data, path: path) }
-                var record = ["name": name, "format": format, "readPath": url.path,
-                              "sha256": digest, "byteCount": String(data.count), "programBinding": binding]
+                let staged = try inputs.stage(data, format: format, in: workspace)
+                var record = ["name": name, "format": format, "readPath": staged.path,
+                              "sha256": staged.digest, "byteCount": String(data.count), "programBinding": binding]
                 if let id { record["id"] = id }
-                inputs.append(record)
+                records.append(record)
             }
             if let source = model.sourceSTEP {
                 try stageInput(source, name: model.sourceName ?? "source.step", format: "step", id: nil, binding: "imported_model")
             }
-            if let assets = model.inputAssets {
-                for asset in assets {
-                    try stageInput(asset.data, name: asset.name, format: asset.format, id: asset.id, binding: "imported_assets[assetID]")
-                }
+            for asset in model.inputAssets ?? [] {
+                try stageInput(asset.data, name: asset.name, format: asset.format, id: asset.id, binding: "imported_assets[assetID]")
             }
             model.sourceSTEP = nil
             model.inputAssets = nil
-            let bytes = try encoder.encode(model)
-            let modelPath = (originFolder ?? folder) + "/origin-model.json"
-            let url: URL
-            if let existing = try? workspace.read(modelPath, maximumBytes: maximumContextBytes), existing == bytes {
-                url = try workspace.url(modelPath)
-            } else { url = try workspace.write(bytes, path: modelPath) }
-            modelReference = CodexSourceReference(name: "origin-model.json", path: url.path, readPath: url.path,
-                sha256: SHA256.hexDigest(bytes), byteCount: bytes.count)
-            if !inputs.isEmpty {
-                let path = (originFolder ?? folder) + "/origin-geometry-inputs.json"
-                let data = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys, .withoutEscapingSlashes])
-                if let existing = try? workspace.read(path, maximumBytes: maximumContextBytes), existing == data {
-                    inputsPath = try workspace.url(path).path
-                } else { inputsPath = try workspace.write(data, path: path).path }
+            if !records.isEmpty {
+                let data = try JSONSerialization.data(withJSONObject: records, options: [.sortedKeys, .withoutEscapingSlashes])
+                inputsPath = try workspace.write(data, path: folder + "/origin-geometry-inputs.json").path
             }
+            let bytes = try encoder.encode(model)
+            let url = try workspace.write(bytes, path: folder + "/origin-model.json")
+            recipe = CodexSourceReference(name: "origin-model.json", path: url.path, readPath: url.path,
+                                          sha256: SHA256.hexDigest(bytes), byteCount: bytes.count)
         }
-        let matches = originModel != nil && originModel == current
-        let status = requestView.hasSelection ? (originModel == nil ? "unavailable" : "available") : nil
+    }
+
+    /// Stages the view of information added to a running request in a folder
+    /// of its own. It never rebuilds geometry or changes the worker's current
+    /// design inputs.
+    static func stageRequestView(_ requestView: ProjectRequestView, originModel: ModelSpec?, directory: URL, folder: String,
+                                 inputs: CodexGeometryInputs = CodexGeometryInputs()) throws -> String {
+        var origin = Origin(model: originModel, current: nil, folder: folder)
+        return try stageRequestView(requestView, origin: &origin, workspace: CADAgentWorkspace(directory: directory),
+                                    folder: folder, inputs: inputs)
+    }
+
+    private static func stageRequestView(_ requestView: ProjectRequestView, origin: inout Origin, workspace: CADAgentWorkspace,
+                                         folder: String, inputs: CodexGeometryInputs) throws -> String {
+        try Task.checkCancellation()
+        try requestView.validate()
+        if requestView.hasSelection { try origin.stageRecipe(in: workspace, inputs: inputs) }
+        let status = requestView.hasSelection ? (origin.model == nil ? "unavailable" : "available") : nil
         let file = CodexRequestViewFile(requestView: requestView, originRecipeStatus: status,
-                                        originModel: modelReference, originGeometryInputsManifestPath: inputsPath, originMatchesCurrent: matches)
-        let path = try workspace.write(try encoder.encode(file), path: folder + "/request-view.json").path
-        return (path, matches)
+                                        originModel: requestView.hasSelection ? origin.recipe : nil,
+                                        originGeometryInputsManifestPath: requestView.hasSelection ? origin.inputsPath : nil,
+                                        originMatchesCurrent: origin.matchesCurrent)
+        return try workspace.write(try encoder.encode(file), path: folder + "/request-view.json").path
     }
 
     private static var encoder: JSONEncoder {
