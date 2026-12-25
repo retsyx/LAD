@@ -3,6 +3,7 @@ import ast
 import copy
 import math
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -458,6 +459,42 @@ class ProgramEditTests(unittest.TestCase):
         with self.assertRaises(EditError):
             compile_edit(CONTEXT, empty_revision(), {'kind': 'body', 'operation': 'program_replace', 'program': program,
                                                      'body_ids': ['part-a', 'part-b']})
+
+    def test_a_program_is_cut_where_python_starts_a_line(self):
+        cube, future = 'import cadquery as cq\nresult = cq.Workplane().box(2, 3, len(__doc__))\n', 'from __future__ import annotations\n'
+        documented = '"""Two\nlines%s and more\nof them"""\n'
+        programs = {f'U+{ord(mark):04X}': documented % mark + f'# a{mark}b\n' + future + f'note = "{mark}"\n{mark if mark in "\f" else ""}' + cube
+                    for mark in '\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+        plain = documented % '' + future + cube
+        programs.update({
+            'CRLF': plain.replace('\n', '\r\n'), 'CR': plain.replace('\n', '\r'), 'mixed ends': '"""a\r\nb\rc\nd"""\r' + future + cube,
+            'encoding': '#!/usr/bin/env python\n# -*- coding: latin-1 -*-\n"""d\xe9"""\n' + future + cube,
+            'tabs': '"""doc"""\n' + future + 'if True:\n\timport cadquery as cq\n\tresult = cq.Workplane().box(2, 3, len(__doc__))\n',
+            'decorator': '"""doc"""\nimport functools\n@functools.cache\ndef size():\n    return len(__doc__)\n' + cube,
+            'statement after the docstring': '"""doc"""; sizes = (2,\n  3)\n' + cube, 'statement after an import': '"""doc"""\n' + future.strip() + '; sizes = (2,\n  3)\n' + cube,
+            'continued line': '"""doc"""; \\\nimport cadquery\n' + cube, 'no final line end': plain.rstrip()})
+        replace = {'kind': 'body', 'operation': 'program_replace'}
+        pin = {'kind': 'body', 'operation': 'fuse', 'target_body': 'body-main', 'tool': {'family': 'box', 'geometry': {
+            'origin': [0, 0, 0], 'size': [1, 1, {'parameter': 'height', 'value': 40}]}}}
+        for name, program in programs.items():
+            with self.subTest(name):
+                depth = len(ast.get_docstring(ast.parse(program), clean=False))
+                plan = compile_edit(CONTEXT, empty_revision(), {**replace, 'program': program})
+                self.assertAlmostEqual(build(plan).Volume(), 6 * depth, places=7)
+                plan = compile_edit(CONTEXT, next_revision(plan), pin)
+                plan = compile_edit(CONTEXT, next_revision(plan), {'kind': 'body', 'operation': 'update_parameters', 'values': {'height': 50}})
+                self.assertAlmostEqual(build(plan).Volume(), 6 * depth + 50 - depth / 2, places=7)
+                # A build error is told in the lines of the program, which LAD's own do not count for.
+                failing = program.rstrip() + '\nresult = None + 1\n'
+                last = failing.replace('\r\n', '\n').replace('\r', '\n').count('\n')
+                plan = compile_edit(CONTEXT, empty_revision(), {**replace, 'program': failing})
+                for script, line in ((failing, lambda number: number), (plan['script'], lambda number: plan['program_lines'][number - 1])):
+                    with self.assertRaisesRegex(worker.ModelError, r'at line \d+: TypeError') as caught:
+                        build({'script': script})
+                    self.assertEqual(line(int(re.search(r'at line (\d+)', str(caught.exception))[1])), last)
+        for program, place in (('"""doc"""\nx = 1\nreturn x\n', 'line 3'), ('x = 1\f\ny = (\n', 'line 2'), ('x = 1\0\n', 'the file')):
+            with self.assertRaisesRegex(EditError, f'programPath: {place} is not valid Python: '):
+                compile_edit(CONTEXT, empty_revision(), {**replace, 'program': program})
 
     def test_compile_does_not_execute_and_parameter_ids_are_quoted_data(self):
         key = "radius']; raise RuntimeError('injected') #"

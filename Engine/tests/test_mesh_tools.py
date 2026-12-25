@@ -206,6 +206,13 @@ class IterativeMeshToolTests(unittest.TestCase):
                 _,record,_=calls.call("try_edit",contextAsset=context,revisionAsset=revision,fitsAsset=[],editAsset={"kind":"body","operation":"create","tool":tool})
                 self.assertEqual(record["status"],"error")
                 self.assertEqual([(item["code"],item["message"]) for item in record["diagnostics"]],[(code,message)])
+            # The lines are those of the program that the agent wrote.
+            start=b'"""A plate.\x0c"""\nimport cadquery as cq\n'
+            for program,message in ((start+b"result = cq.Workplane().box(1, 1, size)\n","Python design at line 3: NameError: name 'size' is not defined"),
+                                    (start,"Python design: NameError: name 'result' is not defined")):
+                _,record,_=calls.call("try_edit",contextAsset=context,revisionAsset=revision,editAsset={"kind":"body","operation":"program_replace"},programAsset=program)
+                self.assertEqual([(item["code"],item["message"]) for item in record["diagnostics"]],[("INVALID_BODY",message)])
+                self.assertNotIn("program_lines",record["payload"])
 
     def test_reference_geometry_travels_once_as_binary_arrays(self):
         import struct

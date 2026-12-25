@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import time
 import uuid
@@ -275,6 +276,14 @@ def _summary(result):
     return {**_compact({key:value for key,value in result.items() if key!="payload"}),"payload":listed}
 
 
+def _in_authored_lines(message,numbers):
+    """A build error with the line number that the author of a replacing program sees, not that among LAD's own lines."""
+    def own(found):
+        place=int(found[1])-1;number=numbers[place] if place<len(numbers) else None
+        return f" at line {number}" if number else ""
+    return re.sub(r"(?<=^Python design) at line (\d+)",own,message) if numbers else message
+
+
 def _refused_export(context,verified):
     """Why a STEP file did not pass its own comparison, and what can be done."""
     checks=[*verified["validity_checks"],*verified["representation_checks"],
@@ -410,7 +419,7 @@ def _perform(spec,directory,output,threads,worker,results):
                 if record:_dependencies(record,context,revision)
                 return record
             plan=compile_edit(context,revision,edit,resolve_fit=resolve_fit)
-            script=plan.get("script")
+            script,numbers=plan.get("script"),plan.pop("program_lines")
             preview={**plan,"base_revision":revision["id"],"context_ref":context["id"],"source_hash":context["source_hash"],
                      "id":"preview-"+uuid.uuid4().hex,
                      "state":"ready","commit_eligible":False,"validity_checks":{},"tolerance_changes":[],
@@ -461,7 +470,7 @@ def _perform(spec,directory,output,threads,worker,results):
                 result=envelope(context,preview,"ok" if preview["commit_eligible"] else "partial",dependencies=[revision["id"]])
             except (ValueError,RuntimeError) as error:
                 preview.update(state="failed",commit_eligible=False,script=None)
-                result=envelope(context,preview,"partial",[diagnostic("INVALID_BODY",str(error))],[revision["id"]])
+                result=envelope(context,preview,"partial",[diagnostic("INVALID_BODY",_in_authored_lines(str(error),numbers))],[revision["id"]])
                 script=None
         elif operation=="mesh_export_step":
             comparison=read_json(directory,spec["comparisonAsset"])

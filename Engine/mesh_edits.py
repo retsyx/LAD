@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import copy
 import inspect
+import io
 import math
 import sys
 
@@ -457,6 +458,11 @@ def _header(state):
             '\n\n_lad_recon_bodies = {}\n')
 
 
+def _lines(program):
+    """The lines as Python numbers them. str.splitlines ends one at a form feed, NEL or U+2028 too."""
+    return io.StringIO(program, newline=None).readlines()
+
+
 def _seed(program, state):
     values = {key: entry['value'] for key, entry in state['parameter_bindings'].items()}
     try:
@@ -468,7 +474,7 @@ def _seed(program, state):
     if len(nodes) != 1:
         _fail('STALE_DEPENDENCY', 'Explicit generated parameter seed is missing or ambiguous')
     node = nodes[0]
-    lines = program.splitlines(keepends=True)
+    lines = _lines(program)
     lines[node.lineno-1:node.end_lineno] = [f'{_PARAMETER_NAME} = {values!r}\n']
     return ''.join(lines)
 
@@ -894,14 +900,16 @@ def _merge_requirements(state, edit, prefix=''):
 
 
 def _custom_program(program, body_ids, bindings, state):
+    """The complete source around an authored program, and for each of its lines the number that the author gave it."""
     if not isinstance(program, str) or not program.strip():
         _need('programPath', 'the path of a file with the complete Python program', code='INVALID_PROGRAM')
     if len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Complete source exceeds the worker budget; source was not truncated')
     try:
+        compile(program, '<program>', 'exec', dont_inherit=True)  # Finds more than parsing, such as a misplaced return.
         tree = ast.parse(program)
     except SyntaxError as error:
-        _fail('INVALID_PROGRAM', f'programPath: line {error.lineno} is not valid Python: {error.msg}')
+        _fail('INVALID_PROGRAM', f'programPath: {f"line {error.lineno}" if error.lineno else "the file"} is not valid Python: {error.msg}')
     if bindings is None and len(body_ids) == 1:
         bindings = {body_ids[0]: 'result'}
     if not isinstance(bindings, dict) or set(bindings) != set(body_ids):
@@ -917,21 +925,23 @@ def _custom_program(program, body_ids, bindings, state):
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and prefix_end == 0:
             prefix_end = node.end_lineno
-        elif isinstance(node, ast.ImportFrom) and node.module == '__future__':
+        elif isinstance(node, ast.ImportFrom) and node.module == '__future__' or node.lineno <= prefix_end:
             prefix_end = node.end_lineno
         else:
             break
-    lines = program.splitlines(keepends=True)
+    lines = _lines(program)
     source = ''.join(lines[:prefix_end])
     if source and not source.endswith('\n'):
         source += '\n'
-    source += _header(state) + '\n# Complete caller-authored CAD program\n' + ''.join(lines[prefix_end:]).rstrip() + '\n'
+    added = _header(state) + '\n# Complete caller-authored CAD program\n'
+    numbers = [*range(1, prefix_end+1), *[None]*added.count('\n'), *range(prefix_end+1, len(lines)+1)]
+    source += added + ''.join(lines[prefix_end:]).rstrip() + '\n'
     source += '\n_lad_recon_bodies = {' + ', '.join(f'{identity!r}: _lad_recon_one({symbol}, {identity!r})' for identity, symbol in bindings.items()) + '}\n'
     source += 'result = _lad_recon_result(_lad_recon_bodies)\n'
     # Everything else in the complete source is generated here, so the
     # representation audit judges this text alone.
     state['authored_program'] = program
-    return source
+    return source, numbers
 
 
 def compile_edit(context, revision, edit, resolve_fit=None):
@@ -952,7 +962,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
         _fail('INVALID_PROGRAM', 'Base revision must retain its complete source snapshot')
     if len(program.encode('utf-8')) > _MAX_SCRIPT_BYTES:
         _fail('RESOURCE_LIMIT', 'Base complete source exceeds the worker budget; source was not truncated')
-    dependencies, evolution, normalized, changes = [], [], [], {'body': False, 'construction': False}
+    dependencies, evolution, normalized, changes, numbers = [], [], [], {'body': False, 'construction': False}, None
     grouped = edit.get('operation') == 'group'
     if grouped:
         _only(edit, 'group: ', 'group', _GROUP)
@@ -1027,7 +1037,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 ids = [_identity(value, f'body_ids[{position}]', MAX_NAME_CHARACTERS) for position, value in enumerate(ids)]
                 if len(set(ids)) != len(ids):
                     _fail('AMBIGUOUS_ENTITY', 'body_ids must not name a body twice')
-                program = _custom_program(operation.get('program'), ids, operation.get('body_bindings'), state)
+                program, numbers = _custom_program(operation.get('program'), ids, operation.get('body_bindings'), state)
                 state['body_ids'], state['generated_program'] = ids, True
                 changes['body'] = True
                 evolution.extend({'entity': identity, 'relationship': 'modified' if identity in _state(revision)['body_ids'] else 'generated', 'category': 'body'} for identity in ids)
@@ -1064,7 +1074,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 program = _header(state)
                 state['generated_program'] = True
             elif not state['generated_program'] and state['body_ids']:
-                program = _custom_program(program, state['body_ids'], None, state)
+                program, _ = _custom_program(program, state['body_ids'], None, state)
                 state['generated_program'] = True
             if not state['generated_program']:
                 _fail('STALE_DEPENDENCY', 'Base body program has no semantic body bindings')
@@ -1137,6 +1147,6 @@ def compile_edit(context, revision, edit, resolve_fit=None):
               'body_changed': changes['body'], 'construction_changed': changes['construction'],
               'requires_body_validation': bool(state['body_ids']) and changes['body'],
               'invalidated_comparisons': 'all' if changes['body'] else 'none',
-              'diagnostics': [], 'algorithm_version': VERSION,
+              'diagnostics': [], 'algorithm_version': VERSION, 'program_lines': numbers,
               'final_acceptance': 'not_evaluated', 'completion_gate_applied': False}
     return result
