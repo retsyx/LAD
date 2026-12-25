@@ -929,6 +929,29 @@ final class AppStateNewerFileTests: XCTestCase {
         }
     }
 
+    /// Another design that takes the window's place while a renamed file is
+    /// read saves its changes.
+    func testADesignOpenedAsARenamedFileIsReadSavesItsChanges() async throws {
+        let fixture = try await Fixture(self)
+        let state = fixture.state
+        var other = try ProjectStore.read(from: fixture.url, caching: false)
+        other.projectID = UUID()
+        let otherURL = fixture.directory.appendingPathComponent("Other.lad")
+        try ProjectStore.write(other, to: otherURL, thumbnail: other.thumbnailData)
+        withObservationTracking { _ = state.projectURL } onChange: {
+            // The next turn of the main actor, while the renamed file is read.
+            Task { @MainActor in
+                do { state.loadProject(try ProjectAutosaveStore.readProject(from: otherURL), from: otherURL) }
+                catch { XCTFail("\(error)") }
+                state.messages.append(ChatMessage(role: "user", content: "Asked here")); state.showGrid.toggle()
+            }
+        }
+        try await fixture.moveCoordinated(to: "Wall bracket.lad")
+        try await fixture.waitUntil("the other design shows") { state.projectURL == otherURL && state.messages.last?.content == "Asked here" }
+        try await fixture.waitUntil("its change is saved") { !state.hasUnsavedChanges }
+        XCTAssertEqual(try ProjectStore.read(from: otherURL, caching: false).messages.map(\.content), ["Make a bracket", "Asked here"])
+    }
+
     func testANameGivenInFinderSurvivesChangesElsewhere() async throws {
         // A view setting alone doesn't load the contents again, or end an agent's work.
         var fixture = try await Fixture(self)

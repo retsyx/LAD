@@ -4939,7 +4939,7 @@ final class AppState {
     private func stopCheckingProjectFile() {
         projectFileCheck?.cancel(); projectFileCheck = nil
         projectFileCheckRepeats = false
-        newerFileWaits = false
+        newerFileWaits = false; newerFileShows = false
         refusedSave = nil; holdsSave = false; heldRequest = nil
     }
 
