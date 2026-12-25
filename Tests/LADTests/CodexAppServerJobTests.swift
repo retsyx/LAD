@@ -734,16 +734,18 @@ struct AppServerFixture {
             note('turn/completed', {'turn': {'id': 'turn-1', 'status': 'completed', 'items': []}})
         def log(value):
             with open(os.path.join(ROOT, 'notes.jsonl'), 'a') as file: file.write(json.dumps(value) + '\\n')
-        def request_permission(operation):
+        def call_tool(name, arguments):
             # As LAD's MCP server asks, which Codex starts.
             identity = str(uuid.uuid4())
             pending = pathlib.Path('.lad-tools/requests') / (identity + '.pending')
-            pending.write_text(json.dumps({'id': identity, 'name': 'lad_request_permission', 'arguments': {'operation': operation, 'reason': 'The task needs it.'}}))
+            pending.write_text(json.dumps({'id': identity, 'name': name, 'arguments': arguments}))
             waiting = open(pending); fcntl.flock(waiting, fcntl.LOCK_EX)
             pending.rename(pending.with_suffix('.json'))
             response = pathlib.Path('.lad-tools/responses') / (identity + '.json')
             while not response.exists(): time.sleep(0.01)
             return json.loads(json.loads(response.read_text())['content'][0]['text'])
+        def request_permission(operation):
+            return call_tool('lad_request_permission', {'operation': operation, 'reason': 'The task needs it.'})
         with open(os.path.join(ROOT, 'configuration.json')) as file: USER = json.load(file)
         FEATURES = ['apps', 'plugins', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
                     'skill_mcp_dependency_install']

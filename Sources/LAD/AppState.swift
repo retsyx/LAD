@@ -1735,7 +1735,7 @@ final class AppState {
                 }
                 autosave()
                 guard vendor.resolveExecutable(path) != nil else { throw LADError.message(vendor.setupMessage) }
-                let result = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: text, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
+                let result = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: text, importing: text != request.content, current: previous, history: history, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,

@@ -28,7 +28,6 @@ enum CodexError: LocalizedError {
     /// The agent's own words for why it cannot work until the user signs in.
     case signInRequired(String)
     case invalidModel(AgentDeliveryRefusal)
-    case unsupported(String)
 
     var errorDescription: String? {
         switch self {
@@ -40,8 +39,6 @@ enum CodexError: LocalizedError {
             return detail
         case .invalidModel(let refusal):
             return refusal.message ?? Self.unreadable(refusal)
-        case .unsupported(let detail):
-            return detail
         }
     }
 
@@ -179,6 +176,8 @@ final class CodexService {
         prompt: String,
         /// The prompt is LAD's own, with text the user did not write.
         repairing: Bool = false,
+        /// The user sent files without words, which are there to be imported.
+        importing: Bool = false,
         current: ModelSpec?,
         history: [ChatMessage],
         attachments: [SourceAttachment] = [],
@@ -382,9 +381,22 @@ final class CodexService {
                     let candidate = try bridge.tools.deliveredCandidate(artifactID: design.artifactID, title: design.title,
                                                                         summary: design.summary, reorganizePartIDs: reorganizePartIDs)
                     let specification = candidate.model
-                    if attachments.contains(where: { !$0.isImage }), let current,
-                       specification.script == current.script {
-                        throw CodexError.unsupported("Source file references were provided, but the existing design was returned without importing their geometry. The current design has been preserved. Try describing the features you want translated, or request an approximation explicitly.")
+                    // The design as it was must not pass for an import of source
+                    // files. An agent that means to change only its title or
+                    // summary delivers the current design, not a build like it.
+                    if attachments.contains(where: { !$0.isImage }), let current, candidate.colorChanges.isEmpty,
+                       candidate.materials == CADPartMaterialPatch(), Self.keepsGeometryAndParts(of: current, in: specification) {
+                        let describesAnew = design.artifactID == "current"
+                            && (specification.title != current.title || specification.summary != current.summary)
+                        let shows = !bridge.tools.demonstrations(on: design.artifactID).isEmpty
+                            || bridge.tools.responseImages().contains { !shown.contains($0.id) }
+                            || bridge.tools.responseLibraryDocuments().contains { !shown.contains($0) }
+                        if importing || !describesAnew && !shows {
+                            throw AgentDeliveryRefusal(
+                                instructions: "Source files were attached to this request, but your response delivers the current design unchanged. Build what the request asks for from these files and deliver that build. If they call for no change of the design, or cannot be translated faithfully, say so in a message or unsupported response instead."
+                                    + (importing ? "" : " If the request changes only the title or summary, deliver the artifact current with them."),
+                                message: "The agent returned the existing design without what the attached files describe. Try describing the features you want translated, or request an approximation explicitly.")
+                        }
                     }
                     delivery = Delivery(model: specification, artifactID: design.artifactID, mesh: candidate.preview,
                                         printMesh: bridge.tools.validatedPrintPreview(for: specification),
@@ -593,6 +605,11 @@ final class CodexService {
     nonisolated static let revocationNotice = """
     LAD interrupted this turn because the user took back the permission this design had. Network access is off again, also for operations that were allowed earlier, and every command this task had running was stopped. Continue the current design request from where you stopped without repeating completed work. Before anything that needs the network, call lad_request_permission again and proceed only if it returns allowed true. Finish with the final response JSON as instructed.
     """
+
+    nonisolated private static func keepsGeometryAndParts(of current: ModelSpec, in delivered: ModelSpec) -> Bool {
+        delivered.script == current.script && delivered.units == current.units && delivered.sourceSTEP == current.sourceSTEP
+            && (delivered.inputAssets ?? []) == (current.inputAssets ?? []) && delivered.reorganizePartIDs == nil
+    }
 
     private func deliverCompletedDesign(_ outcome: AgentFollowUp.Outcome) -> CodexProjectResult? {
         guard let design = completedDesign else { return nil }
