@@ -84,6 +84,21 @@ final class EngineBuildArtifactsTests: XCTestCase {
         try await waitForRemoval(folder)
     }
 
+    /// A process LAD starts as a build's last owner lets go shares the build's
+    /// lease for a moment. The folder goes once the lease is free.
+    func testAFolderWhoseLeaseIsHeldAsItIsReleasedGoesOnceTheLeaseIsFree() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        let folder = try XCTUnwrap(owner?.folder)
+        let held = try XCTUnwrap(owner).workerInput()
+        owner = nil
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), "A held lease keeps its folder.")
+        try held.close()
+        try await waitForRemoval(folder)
+    }
+
     /// Whatever a program did to its files, LAD deletes them all and nothing
     /// outside the folder changes.
     func testFoldersThatResistDeletionAreRemovedWithoutFollowingLinks() async throws {

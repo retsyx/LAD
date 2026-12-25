@@ -136,7 +136,15 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         let folder = folder
         STEPExportCache.shared.removeAll(ownedBy: folder)
         try? lease.close()
-        Self.cleanupQueue.async { _ = Self.removeIfAbandoned(folder) }
+        Self.cleanupQueue.async { Self.removeReleased(folder) }
+    }
+
+    /// A process that LAD starts on another thread just as the last holder
+    /// lets go shares the lease for a moment. A held lease is tried again for
+    /// a while; the next launch's cleanup removes a folder held longer.
+    private static func removeReleased(_ folder: URL, attempts: Int = 200) {
+        guard removeIfAbandoned(folder) == .held, attempts > 1 else { return }
+        cleanupQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { removeReleased(folder, attempts: attempts - 1) }
     }
 
     /// Only marked, unlocked build directories are eligible. Old unleased
@@ -146,36 +154,38 @@ final class EngineBuildArtifacts: @unchecked Sendable {
     static func removeAbandoned(in root: URL) -> Int {
         guard let children = try? FileManager.default.contentsOfDirectory(at: root,
             includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return 0 }
-        return children.reduce(0) { $0 + (removeIfAbandoned($1) ? 1 : 0) }
+        return children.reduce(0) { $0 + (removeIfAbandoned($1) == .removed ? 1 : 0) }
     }
 
-    private static func removeIfAbandoned(_ folder: URL) -> Bool {
+    private enum Removal { case removed, held, kept }
+
+    private static func removeIfAbandoned(_ folder: URL) -> Removal {
         let name = folder.lastPathComponent
-        guard name.hasPrefix("LAD-build-"), UUID(uuidString: String(name.dropFirst(10))) != nil else { return false }
+        guard name.hasPrefix("LAD-build-"), UUID(uuidString: String(name.dropFirst(10))) != nil else { return .kept }
         let directory = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { return false }
+        guard directory >= 0 else { return .kept }
         defer { Darwin.close(directory) }
         var directoryInfo = stat()
         guard Darwin.fstat(directory, &directoryInfo) == 0, directoryInfo.st_uid == getuid(),
-              directoryInfo.st_mode & 0o777 == 0o700 else { return false }
+              directoryInfo.st_mode & 0o777 == 0o700 else { return .kept }
         let descriptor = Darwin.openat(directory, leaseName, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return false }
+        guard descriptor >= 0 else { return .kept }
         defer { Darwin.close(descriptor) }
         var info = stat()
         guard Darwin.fstat(descriptor, &info) == 0,
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_uid == getuid(), info.st_nlink == 1,
-              info.st_size == leaseContents.count,
-              lockBuildFile(descriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
+              info.st_size == leaseContents.count else { return .kept }
+        guard lockBuildFile(descriptor, LOCK_EX | LOCK_NB) == 0 else { return errno == EWOULDBLOCK ? .held : .kept }
         var contents = Data(count: leaseContents.count)
         let count = contents.withUnsafeMutableBytes { Darwin.pread(descriptor, $0.baseAddress, $0.count, 0) }
-        guard count == leaseContents.count, contents == leaseContents else { return false }
+        guard count == leaseContents.count, contents == leaseContents else { return .kept }
         // Refuse a directory that was renamed/replaced while opening its lease.
         var current = stat()
         guard Darwin.lstat(folder.path, &current) == 0,
-              current.st_dev == directoryInfo.st_dev, current.st_ino == directoryInfo.st_ino else { return false }
+              current.st_dev == directoryInfo.st_dev, current.st_ino == directoryInfo.st_ino else { return .kept }
         // The marker goes last: a removal cut short, as when LAD quits, is
         // finished by the next cleanup, which skips folders without one.
         removeContents(of: folder)
-        return remove(folder)
+        return remove(folder) ? .removed : .kept
     }
 }
