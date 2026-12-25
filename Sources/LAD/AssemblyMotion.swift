@@ -950,7 +950,22 @@ fileprivate struct LinkagePath {
     func end(home: () -> [Double]?) throws -> [Double]? {
         guard length > 0 else { return start }
         guard let point = try follow(home: home) else { return nil }
-        return positions(point.joints, at: length)
+        return positions(graph.couplings.isEmpty ? point.joints : try refined(point.joints), at: length)
+    }
+
+    /// Passive joints at the target as close to closure as they can get. What
+    /// is left is multiplied for a joint that follows one of them at a high
+    /// ratio, and could put it past the limit that it is at.
+    private func refined(_ joints: [Double]) throws -> [Double] {
+        let slopes = try slopes(joints, at: length)
+        var x = joints, error = residual(x, at: length)
+        for _ in 0..<4 {
+            guard let change = try Self.step(slopes, cancelling: error, from: x, lower, upper) else { break }
+            let next = clamped(zip(x, change).map { $0 + $1 }), left = residual(next, at: length)
+            guard Self.dot(left, left) < Self.dot(error, error) else { break }
+            x = next; error = left
+        }
+        return x
     }
 
     private func follow(home: () -> [Double]?) throws -> Point? {

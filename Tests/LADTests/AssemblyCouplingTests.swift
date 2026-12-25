@@ -184,6 +184,28 @@ final class AssemblyCouplingTests: XCTestCase {
         }
     }
 
+    func testAPinionOnALinkageReachesTheLimitAtTheEndOfTheCranksTravel() throws {
+        // A piston's rack turns a pinion with a radius of 1.6 as far as its
+        // limit, which is exactly where the crank's halfway turn puts it.
+        let ratio = 180 / (.pi * 1.6)
+        for side in [1.0, -1] {
+            for step in 1...150 {
+                let crank = 5 + Double(step)
+                let limit = side * ratio * (PlanarLinkage.pistonX(crank / 2) - PlanarLinkage.pistonX(crank))
+                var linkage = PlanarLinkage.sliderCrank(at: crank)
+                linkage.join("pinion", "ground", "pinion", at: [0, -40], limits: [-1e5, limit])
+                if side < 0 { linkage.motion.joints[4].limits = [limit, 1e5] }
+                linkage.motion.couplings = [.linear(id: "rack", driver: "slide", follower: "pinion", ratio: side * ratio)]
+                func turned() throws -> Double? {
+                    try linkage.motion.move(parts: linkage.parts, to: ["crank": -crank / 2], driving: "crank").positions["pinion"]
+                }
+                XCTAssertEqual(try XCTUnwrap(turned()), limit, accuracy: 1e-9, "crank at \(crank)")
+                linkage.motion.joints[4].limits = side > 0 ? [-1e5, limit - 1e-5] : [limit + 1e-5, 1e5]
+                XCTAssertThrowsError(try turned(), "crank at \(crank)")
+            }
+        }
+    }
+
     func testDraggingAFollowerPartMovesItsDriver() throws {
         let motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
         XCTAssertTrue(motion.canGrab(solidIndex: 2, parts: parts))
