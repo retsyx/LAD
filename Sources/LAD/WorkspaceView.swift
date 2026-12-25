@@ -61,6 +61,55 @@ private final class WorkspaceViewportReference: ObservableObject {
     }
 }
 
+/// A segmented picker whose control takes its size itself: the width it is
+/// offered, but no less than its labels need and no more than equal segments
+/// as wide as its widest. A SwiftUI segmented picker sizes its control by
+/// rules that differ between macOS versions and between its first layout and
+/// later ones.
+private struct SegmentedChoice<Value: Hashable>: NSViewRepresentable {
+    @Binding var selection: Value
+    let choices: [(label: String, value: Value)]
+
+    final class Coordinator: NSObject {
+        var choice: SegmentedChoice
+        /// The narrowest and widest the control draws its labels whole.
+        var widths: ClosedRange<CGFloat> = 0...0
+
+        init(_ choice: SegmentedChoice) { self.choice = choice }
+
+        @objc func choose(_ control: NSSegmentedControl) {
+            guard choice.choices.indices.contains(control.selectedSegment) else { return }
+            choice.selection = choice.choices[control.selectedSegment].value
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: choices.map(\.label), trackingMode: .selectOne,
+                                         target: context.coordinator, action: #selector(Coordinator.choose(_:)))
+        control.segmentDistribution = .fit
+        let narrowest = control.intrinsicContentSize.width
+        control.segmentDistribution = .fillEqually
+        context.coordinator.widths = narrowest...max(narrowest, control.intrinsicContentSize.width)
+        // As the window's tint colors a SwiftUI picker's choice.
+        control.selectedSegmentBezelColor = NSColor(Palette.accent)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.choice = self
+        control.selectedSegment = choices.firstIndex { $0.value == selection } ?? -1
+        control.isEnabled = context.environment.isEnabled
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView control: NSSegmentedControl, context: Context) -> CGSize? {
+        let widths = context.coordinator.widths
+        return CGSize(width: min(max(proposal.width ?? widths.upperBound, widths.lowerBound), widths.upperBound),
+                      height: control.intrinsicContentSize.height)
+    }
+}
+
 private struct ViewportOrientationCubeControl: NSViewRepresentable {
     let reference: WorkspaceViewportReference
 
@@ -448,16 +497,12 @@ private struct WorkspaceViewer: View {
                     .padding(.horizontal, 30).padding(.bottom, 14)
                 HStack(spacing: 12) {
                     Spacer(minLength: 0)
-                    Picker("Projection", selection: $state.projectionMode) {
-                        Text("Perspective").tag(ViewportProjectionMode.perspective)
-                        Text("Isometric").tag(ViewportProjectionMode.isometric)
-                    }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
-                    Picker("Display", selection: $state.displayMode) {
-                        Text("Shaded").tag(ViewportDisplayMode.shaded)
-                        Text("Edges").tag(ViewportDisplayMode.edges)
-                        Text("Translucent").tag(ViewportDisplayMode.translucent)
-                        Text("Wire").tag(ViewportDisplayMode.wireframe)
-                    }.pickerStyle(.segmented).labelsHidden().frame(width: 270)
+                    SegmentedChoice(selection: $state.projectionMode, choices: [
+                        ("Perspective", .perspective), ("Isometric", .isometric),
+                    ]).accessibilityLabel("Projection").frame(width: 190)
+                    SegmentedChoice(selection: $state.displayMode, choices: [
+                        ("Shaded", .shaded), ("Edges", .edges), ("Translucent", .translucent), ("Wire", .wireframe),
+                    ]).accessibilityLabel("Display").frame(width: 270)
                 }
                 .offWhileOpening(state)
                 .font(.system(size: 10)).foregroundStyle(Palette.muted)
