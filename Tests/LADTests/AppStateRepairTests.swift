@@ -111,6 +111,26 @@ final class AppStateRepairTests: XCTestCase {
     }
 
     @MainActor
+    func testARepairsScreenshotShowsTheVersionTheRequestWasMadeOn() async throws {
+        let fixture = try RepairFixture(first: """
+        ready(build(['base']))
+        """, second: """
+        ready(build(['base','lid'], fails=True))
+        """, repair: """
+        view=json.loads(pathlib.Path('context/request-view.json').read_text())['requestView']['id']
+        shown=call('lad_screenshot', {'requestView':view})
+        note(call('lad_inspect', {'artifactID':shown['artifactID'],'kind':'parts'})['items'])
+        ready(build(['base','lid']))
+        """)
+        defer { fixture.remove() }
+        let state = try await fixture.run(requests: ["Make a box.", "Add a lid."])
+        defer { await state.prepareToQuit() }
+
+        XCTAssertNil(state.error)
+        XCTAssertEqual(try fixture.notes().count, 1, "The user saw the design without the rejected lid.")
+    }
+
+    @MainActor
     func testARepairRequestSaysNothingAboutWorkThatWasNotStaged() async throws {
         let fixture = try RepairFixture(first: "ready(build(['base'], fails=True))", repair: "ready(build(['base']))")
         defer { fixture.remove() }

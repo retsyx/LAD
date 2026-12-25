@@ -1631,15 +1631,16 @@ final class CADAgentTools {
     }
 
     /// The geometry the user saw in a request view: its version's build, or
-    /// that build's printing version.
+    /// that build's printing version. A repair's current design is not the
+    /// selected version but the program LAD rejected.
     private func requestViewArtifact(_ view: ProjectRequestView) async throws -> Artifact {
+        guard let version = versions.versions.first(where: { $0.id == view.revisionID }) else {
+            throw LADError.message("The version request view \(view.id.uuidString) shows is not available in this task.")
+        }
         var artifact: Artifact
-        if view.revisionID == versions.selectedRevisionID, artifacts["current"] != nil {
+        if version.id == versions.selectedRevisionID, let current = artifacts["current"], constructionMatches(current.model, version.model) {
             artifact = try await self.artifact(["artifactID": "current"])
         } else {
-            guard let version = versions.versions.first(where: { $0.id == view.revisionID }) else {
-                throw LADError.message("The version request view \(view.id.uuidString) shows is not available in this task.")
-            }
             artifact = try await build(version.model, versionID: version.id)
         }
         if view.printVersion == true, artifact.preview?.printVersion == true {
