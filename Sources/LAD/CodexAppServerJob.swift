@@ -34,7 +34,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         var continuation: CheckedContinuation<String, Error>?
     }
     private enum Terminal {
-        case completed(Data), failed(String), contextFull(String), interrupted
+        case completed(Data), failed(String), signInRequired(String), contextFull(String), interrupted
     }
     private struct Message {
         var text: String
@@ -316,7 +316,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             if isOver {
                 let status = process.isRunning ? "" : " with status \(process.terminationStatus)"
                 let detail = String(decoding: pipes.stderrTail, as: UTF8.self)
-                throw CodexError.failed("The design task exited\(status).\n\n\(detail.isEmpty ? "The app-server connection closed before the design was complete." : String(detail.suffix(2_400)))")
+                throw AgentSignIn.failure("The design task exited\(status).\n\n\(detail.isEmpty ? "The app-server connection closed before the design was complete." : String(detail.suffix(2_400)))")
             }
             // Wait for output, queued input, cancellation or exit; otherwise
             // wake only for the earliest timeout that the checks above apply.
@@ -341,6 +341,7 @@ final class CodexAppServerJob: @unchecked Sendable {
         switch terminal {
         case .completed(let data): return data
         case .failed(let message): throw CodexError.failed(message)
+        case .signInRequired(let message): throw CodexError.signInRequired(message)
         case .contextFull(let message): throw AgentConversationUnavailable(reason: .full, detail: message)
         case .interrupted: throw CodexError.failed("The task was interrupted before the design was complete.")
         }
@@ -439,7 +440,7 @@ final class CodexAppServerJob: @unchecked Sendable {
             if resumeThreadID != nil, Self.isThreadUnavailable(error, purpose: request.purpose) {
                 throw AgentConversationUnavailable(reason: .missing, detail: message)
             }
-            throw CodexError.failed(message)
+            throw Self.needsSignIn(error) ? CodexError.signInRequired(message) : .failed(message)
         }
         let result = object["result"] as? [String: Any] ?? [:]
         switch request.purpose {
@@ -517,6 +518,17 @@ final class CodexAppServerJob: @unchecked Sendable {
         case .threadStart: return (error["message"] as? String)?.contains("no rollout found for thread id") == true
         case .instructionsUpdate: return [-32600, -32601, -32602].contains(error["code"] as? Int)
         default: return false
+        }
+    }
+
+    /// Codex tells it by a code, except that releases up to 0.150 had none for
+    /// a service that answered 401.
+    private static func needsSignIn(_ error: [String: Any]) -> Bool {
+        if (error["data"] as? [String: Any])?["action"] as? String == "relogin" { return true }
+        switch error["codexErrorInfo"] {
+        case let code as String where code != "other": return code == "unauthorized"
+        case let code as [String: Any]: return code.values.contains { ($0 as? [String: Any])?["httpStatusCode"] as? Int == 401 }
+        default: return AgentSignIn.isRequired(by: error["message"] as? String ?? "")
         }
     }
 
@@ -736,7 +748,8 @@ final class CodexAppServerJob: @unchecked Sendable {
             let detail = error.flatMap(CodexAppServerClient.modelUnavailableMessage) ?? error?["message"] as? String
             let message = detail ?? "The task could not complete the design."
             // Codex reports this when its own compaction cannot make room.
-            ending = error?["codexErrorInfo"] as? String == "contextWindowExceeded" ? .contextFull(message) : .failed(message)
+            if error?["codexErrorInfo"] as? String == "contextWindowExceeded" { ending = .contextFull(message) }
+            else { ending = error.map(Self.needsSignIn) == true ? .signInRequired(message) : .failed(message) }
         }
         lock.lock()
         if terminal == nil { terminal = ending; completedAt = .now; turnID = nil }

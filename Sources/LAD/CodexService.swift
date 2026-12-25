@@ -25,6 +25,8 @@ enum CodexError: LocalizedError {
     case executableMissing(String)
     case resourcesMissing
     case failed(String)
+    /// The agent's own words for why it cannot work until the user signs in.
+    case signInRequired(String)
     case invalidModel(AgentDeliveryRefusal)
     case unsupported(String)
 
@@ -34,7 +36,7 @@ enum CodexError: LocalizedError {
             return "Codex could not be found\(path.isEmpty ? "" : " at \(path)"). \(CodexExecutable.setupMessage)"
         case .resourcesMissing:
             return "LAD’s design instructions are missing from the app bundle. Rebuild LAD with its Resources directory included."
-        case .failed(let detail):
+        case .failed(let detail), .signInRequired(let detail):
             return detail
         case .invalidModel(let refusal):
             return refusal.message ?? Self.unreadable(refusal)
@@ -502,13 +504,8 @@ final class CodexService {
                     let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
                     record(job, guidance: guidance, in: conversation, project: project, outcome: outcome)
                     agentOutcome = outcome
-                    guard let error = error as? CodexError else { throw error }
-                    let diagnostic = error.localizedDescription
-                    let lower = diagnostic.lowercased()
-                    if ["unauthorized", "not logged in", "authentication", "401", "sign in", "login required", "/login", "invalid api key"].contains(where: lower.contains) {
-                        throw CodexError.failed("Configuration and sign-in are required. Complete setup in your installed app or CLI, then try again.\n\n\(String(diagnostic.suffix(1_600)))")
-                    }
-                    throw error
+                    guard case CodexError.signInRequired(let detail) = error else { throw error }
+                    throw CodexError.signInRequired("Configuration and sign-in are required. Complete setup in your installed app or CLI, then try again.\n\n\(String(detail.suffix(1_600)))")
                 }
                 try Task.checkCancellation()
                 do {

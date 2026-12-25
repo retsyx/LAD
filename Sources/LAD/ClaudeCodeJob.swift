@@ -75,7 +75,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         return environment
     }
 
-    private enum Terminal { case completed(Data), failed(String), unavailable(AgentConversationUnavailable.Reason, String) }
+    private enum Terminal { case completed(Data), failed(String), signInRequired(String), unavailable(AgentConversationUnavailable.Reason, String) }
     private struct PendingSteer {
         var deadline: SuspendingClock.Instant
         var continuation: CheckedContinuation<String, Error>
@@ -140,6 +140,9 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     private var structuredFallback: Data?
     /// Why Claude Code reported that the session cannot take another turn.
     private var unusableSession: AgentConversationUnavailable.Reason?
+    /// Whether the code of the failure Claude Code reported last means that it
+    /// needs a sign-in; nil without a failure or a code.
+    private var needsSignIn: Bool?
     private var resultCount = 0
     private static let maximumEventBytes = 32_000_000
     private static let maximumFinalBytes = 4_000_000
@@ -334,7 +337,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             if isOver {
                 let status = process.isRunning ? "" : " with status \(process.terminationStatus)"
                 let detail = String(decoding: pipes.stderrTail, as: UTF8.self)
-                throw CodexError.failed("The design task exited\(status).\n\n\(detail.isEmpty ? "The Claude Code connection closed before the design was complete." : String(detail.suffix(2_400)))")
+                throw AgentSignIn.failure("The design task exited\(status).\n\n\(detail.isEmpty ? "The Claude Code connection closed before the design was complete." : String(detail.suffix(2_400)))")
             }
             // Wait for output, queued input, cancellation or exit; otherwise
             // wake only for the earliest timeout that the checks above apply.
@@ -383,6 +386,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         switch terminal {
         case .completed(let data): return data
         case .failed(let message): throw CodexError.failed(message)
+        case .signInRequired(let message): throw CodexError.signInRequired(message)
         case .unavailable(let reason, let message): throw AgentConversationUnavailable(reason: reason, detail: message)
         }
     }
@@ -510,6 +514,10 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             case "tool_history_mismatch": unusableSession = .rejected
             default: break
             }
+            // A refusal without a reason of the service's own can be a firewall's.
+            needsSignIn = (object["error"] as? String).map {
+                $0 == "authentication_failed" && object["api_error"] as? String != "request_forbidden"
+            }
         }
         guard let message = object["message"] as? [String: Any],
               let content = message["content"] as? [[String: Any]] else { return }
@@ -632,6 +640,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             // The typed report of a full context can be absent; its text is then exactly this.
             else if (object["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "Prompt is too long" {
                 ending = .unavailable(.full, message)
+            } else if object["api_error_status"] as? Int == 401 || needsSignIn ?? AgentSignIn.isRequired(by: message) {
+                ending = .signInRequired(message)
             } else { ending = .failed(message) }
         }
         structuredFallback = nil
