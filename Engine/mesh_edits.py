@@ -965,14 +965,44 @@ def _take_header(tree, lines, prefix_end, state):
         while number < len(lines) and number+1 not in code and not lines[number].strip():
             number += 1
             left_out.add(number)
-    if given is None:  # The program reads those of the revision.
-        nodes = [*ast.walk(tree)]
-        reads = any(isinstance(node, ast.Name) and node.id == _PARAMETER_NAME for node in nodes)
-        given = {node.value for node in nodes if reads and isinstance(node, ast.Constant) and isinstance(node.value, str)}
-    # Any other parameter of the earlier program would take new values without effect.
+    nodes = [*ast.walk(tree)]
+    reads = sum(isinstance(node, ast.Name) and node.id == _PARAMETER_NAME and isinstance(node.ctx, ast.Load) for node in nodes)
+    named = [node.slice.value for node in nodes if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and
+             isinstance(node.value, ast.Name) and node.value.id == _PARAMETER_NAME]
+    if len(named) == reads:
+        given = {*named} if given is None else given.keys() & {*named}
+    elif given is None:  # The program reads those of the revision, in a way that does not tell which.
+        given = {node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    # Any other parameter would take new values without effect.
     kept = {*given, *_parameters_in(state['constructions'])}
     state['parameter_bindings'] = {key: binding for key, binding in state['parameter_bindings'].items() if key in kept}
     return [number for number in range(1, len(lines)+1) if number not in left_out]
+
+
+def _label(action, target, feature):
+    return f'{action} {target}' + (f' ({feature})' if feature is not None else '')
+
+
+def _steps(program):
+    """The statement that each typed edit left in a program, by its label without the number of the edit."""
+    steps = {}
+    for node in ast.parse(program).body:
+        if isinstance(node, ast.Try):
+            for part in ast.walk(node):
+                label = isinstance(part, ast.Constant) and isinstance(part.value, str) and re.match(r'operation \d+: ', part.value)
+                if label:
+                    steps[part.value[label.end():]] = ast.dump(node)
+    return steps
+
+
+def _keep_features(state, before, after):
+    """Forget the features that a replacing program does not build. Of one that it builds in another way only the name is known."""
+    earlier, later, features = _steps(before), _steps(after), {}
+    for identity, feature in state['features'].items():
+        label = _label(feature['operation'], feature['body_id'], identity)
+        if feature['body_id'] in state['body_ids'] and label in later:
+            features[identity] = feature if later[label] == earlier.get(label) else {**feature, 'realization': None}
+    state['features'] = features
 
 
 def replaced_names(program):
@@ -1142,8 +1172,10 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 ids = [_identity(value, f'body_ids[{position}]', MAX_NAME_CHARACTERS) for position, value in enumerate(ids)]
                 if len(set(ids)) != len(ids):
                     _fail('AMBIGUOUS_ENTITY', 'body_ids must not name a body twice')
+                earlier = program
                 program, numbers = _custom_program(operation.get('program'), ids, operation.get('body_bindings'), state)
                 state['body_ids'], state['generated_program'] = ids, True
+                _keep_features(state, earlier, program)
                 changes['body'] = True
                 evolution.extend({'entity': identity, 'relationship': 'modified' if identity in _state(revision)['body_ids'] else 'generated', 'category': 'body'} for identity in ids)
                 normalized.append({'kind': kind, 'operation': action, 'body_ids': ids})
@@ -1183,7 +1215,10 @@ def compile_edit(context, revision, edit, resolve_fit=None):
                 state['generated_program'] = True
             if not state['generated_program']:
                 _fail('STALE_DEPENDENCY', 'Base body program has no semantic body bindings')
-            label = f'operation {index}: {action} {target}'
+            feature = operation.get('feature_id')
+            if feature is not None:
+                feature = _identity(feature, 'feature_id')
+            label = f'operation {index}: {_label(action, target, feature)}'
             prefix = f'\n# {label}\n'
             if action == 'fillet':
                 radius = _number(operation.get('radius'), 'radius', state, positive=True)
@@ -1222,9 +1257,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             program = _seed(program, state)
             if action == 'create':
                 state['body_ids'].append(target)
-            feature = operation.get('feature_id')
             if feature is not None:
-                feature = _identity(feature, 'feature_id')
                 if feature in state['features']:
                     _fail('AMBIGUOUS_ENTITY', f'feature_id {feature!r} exists already; give another')
                 state['features'][feature] = {'id': feature, 'body_id': target, 'operation': action,

@@ -596,6 +596,48 @@ class ProgramEditTests(unittest.TestCase):
         datum = compile_edit(CONTEXT, next_revision(plan), {'kind': 'construction', 'operation': 'add', 'construction_id': 'rim', 'tool': {
             'family': 'circle', 'geometry': {'center': [0, 0, 0], 'normal': [0, 0, 1], 'radius': {'parameter': 'bore'}}}})
         self.assertEqual(left('import cadquery as cq\nresult = cq.Workplane().box(1, 2, 3)\n', datum)[1], {'bore'})
+        # The copy lost the hole, but nobody took its radius out of the header.
+        cut = plan['script'].index('\n# operation 1: cut')
+        made, names = left(plan['script'][:cut] + '\nresult = _lad_recon_result(_lad_recon_bodies)\n')
+        self.assertEqual(names, {'width'})
+        with self.assertRaisesRegex(EditError, 'values.bore is not a parameter of the program, which has: width'):
+            compile_edit(CONTEXT, next_revision(made), {'kind': 'body', 'operation': 'update_parameters', 'values': {'bore': .5}})
+        made = compile_edit(CONTEXT, next_revision(made), {'kind': 'body', 'operation': 'update_parameters', 'values': {'width': 3}})
+        self.assertAlmostEqual(build(made).Volume(), 3 * 3 * 4, places=7)
+        # Which ones this reads does not show, so all stay.
+        made, names = left(plan['script'] + 'width, bore = _lad_recon_parameters.values()\nresult = cq.Workplane().box(width, 1, bore)\n')
+        self.assertEqual(names, {'width', 'bore'})
+        self.assertAlmostEqual(build(made).Volume(), .5, places=7)
+
+    def test_a_replacing_program_has_only_the_features_that_it_builds(self):
+        replace, plain = {'kind': 'body', 'operation': 'program_replace'}, 'import cadquery as cq\nresult = cq.Workplane().box(1, 2, 3)\n'
+        hole = {'family': 'cylinder', 'geometry': {'origin': [.5, 1.5, 0], 'axis': [0, 0, 1], 'radius': {'parameter': 'bore', 'value': .25}}, 'extent': {'mode': 'through_all'}}
+        plan = compile_edit(CONTEXT, empty_revision(), box_create(feature_id='base', tool={'family': 'box', 'geometry': {'size': [2, 3, 4]}}))
+        plan = compile_edit(CONTEXT, next_revision(plan), {'kind': 'body', 'operation': 'cut', 'target_body': 'body-main', 'feature_id': 'hole', 'tool': hole})
+        script, features = plan['script'], plan['state']['features']
+        cut = script[script.index('\n# operation 0: cut'):script.rindex('result = ')]
+        def left(program, revision=plan, **edit):
+            made = compile_edit(CONTEXT, next_revision(revision), {**replace, 'program': program, **edit})
+            return made, made['state']['features']
+        self.assertEqual(left(plain)[1], {})
+        self.assertEqual(left(script)[1], features)
+        self.assertEqual(left(script.replace("'bore': 0.25", "'bore': 0.5"))[1], features, 'It refers to the parameter, whatever its value')
+        self.assertEqual(left(script.replace(cut, cut.replace('\n', '  # Checked\n')))[1], features)
+        self.assertEqual(left(script.replace(cut, ''))[1], {'base': features['base']})
+        self.assertEqual(left(script.replace(cut, cut.replace('\n', '\n# ')))[1], {'base': features['base']})
+        # The hole is elsewhere now, so its record no longer describes it.
+        made, moved = left(script.replace('[0.5, 1.5, 0.0]', '[1.0, 1.5, 0.0]'))
+        self.assertEqual(moved, {'base': features['base'], 'hole': {**features['hole'], 'realization': None}})
+        self.assertEqual(left(made['script'], made)[1], moved)
+        self.assertEqual(left(script, body_ids=['lid'], body_bindings={'lid': 'result'})[1], {})
+        # A name that is gone can be given again, and one that is not cannot.
+        slot = {'kind': 'body', 'operation': 'fuse', 'target_body': 'body-main', 'tool': {'family': 'box', 'geometry': {'origin': [0, 0, 4], 'size': [1, 1, 1]}}}
+        again = compile_edit(CONTEXT, next_revision(left(script.replace(cut, ''))[0]), {**slot, 'feature_id': 'hole'})
+        self.assertEqual(again['state']['features']['hole']['operation'], 'fuse')
+        self.assertAlmostEqual(build(again).Volume(), 25, places=7)
+        for name in ('base', 'hole'):
+            with self.assertRaisesRegex(EditError, f"feature_id '{name}' exists already"):
+                compile_edit(CONTEXT, next_revision(made), {**slot, 'feature_id': name})
 
     def test_a_copy_of_a_program_with_several_bodies_keeps_them(self):
         pin = {'kind': 'body', 'operation': 'create', 'target_body': 'pin', 'tool': {
