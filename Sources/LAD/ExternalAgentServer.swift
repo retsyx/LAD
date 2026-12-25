@@ -61,6 +61,8 @@ final class ExternalAgentServer: ObservableObject {
     private var mcpRequests: [UUID: MCPRequestOperation] = [:]
     /// How often a client hears that its tool call is still running.
     var progressInterval: Duration = .seconds(15)
+    /// How a client's call asks the user for a design.
+    var agentPanel = ExternalAgentPanel()
 
     private final class AgentTask {
         let session: ProjectAgentSession
@@ -469,19 +471,12 @@ final class ExternalAgentServer: ObservableObject {
         case "lad_project_open":
             try only(arguments, [])
             guard current.projectIDs == nil, let coordinator else { throw ProjectAgentError.denied }
-            // macOS makes no panel at times, such as while the display sleeps, which
-            // `NSOpenPanel()` cannot report; a nil panel never calls back.
-            guard let panel = NSOpenPanel.perform(NSSelectorFromString("openPanel"))?.takeUnretainedValue() as? NSOpenPanel else {
-                throw LADError.message("macOS could not show the Open panel.")
-            }
+            guard let panel = agentPanel.makeOpenPanel() else { throw LADError.message("macOS could not show the Open panel.") }
             panel.title = "Open Design for \(current.name)"
             panel.allowedContentTypes = [ProjectPackage.contentType]
             panel.allowsMultipleSelection = false
             panel.canChooseDirectories = false
-            let accepted = await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in panel.begin { continuation.resume(returning: $0 == .OK) } }
-            } onCancel: { Task { @MainActor in panel.cancel(nil) } }
-            try Task.checkCancellation()
+            let accepted = try await agentPanel.run(panel) == .OK
             guard access.current(current.id) != nil else { throw ProjectAgentError.denied }
             guard accepted, let url = panel.url else { return Self.toolResult(["status": "canceled"]) }
             try coordinator.openAgentProject(at: url)

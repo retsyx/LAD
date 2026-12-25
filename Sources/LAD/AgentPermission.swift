@@ -306,15 +306,13 @@ private final class AgentPermissionCancellation: @unchecked Sendable {
 
 @MainActor
 final class NativeAgentPermissionPresenter: AgentPermissionPresenting {
-    /// Tells the user in the Dock that LAD is waiting, unless LAD is active.
-    var requestAttention: @MainActor () -> Int = { NSApplication.shared.requestUserAttention(.informationalRequest) }
-    var cancelAttention: @MainActor (Int) -> Void = { NSApplication.shared.cancelUserAttentionRequest($0) }
+    var attention = UserAttention()
 
     func present(_ prompt: AgentPermissionPrompt,
                  completion: @escaping @MainActor (AgentPermissionPromptResponse) -> Void) -> AgentPermissionPresentation {
-        let attention = requestAttention()
-        let session = AgentPermissionAlertSession(prompt: prompt) { [cancelAttention] response in
-            cancelAttention(attention)
+        let request = attention.request()
+        let session = AgentPermissionAlertSession(prompt: prompt) { [attention] response in
+            attention.cancel(request)
             if let response { completion(response) }
         }
         session.show()
@@ -335,6 +333,7 @@ private final class AgentPermissionAlertSession: NSObject {
     private var completion: (@MainActor (AgentPermissionPromptResponse?) -> Void)?
     private var closeObserver: NSObjectProtocol?
     private var unhideObserver: NSObjectProtocol?
+    private var level: PanelLevel?
     private var finished = false
 
     /// Completes once, without a response if the request ended by itself.
@@ -401,7 +400,7 @@ private final class AgentPermissionAlertSession: NSObject {
         }
         alert.window.styleMask.insert(.closable)
         alert.window.standardWindowButton(.closeButton)?.isEnabled = true
-        alert.window.level = .modalPanel
+        level = PanelLevel(alert.window)
         alert.window.center()
         alert.window.makeKeyAndOrderFront(nil)
     }

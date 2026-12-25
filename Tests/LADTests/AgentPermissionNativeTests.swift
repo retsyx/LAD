@@ -143,6 +143,24 @@ final class AgentPermissionNativeTests: XCTestCase {
         }
     }
 
+    /// The user may be at work in another app when an agent asks.
+    @MainActor
+    func testFallbackPanelIsAboveOtherWindowsOnlyWhileLADIsActive() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let controller = AgentPermissionController(presenter: DockAttention().presenter())
+        let owner = makeWindow(title: "Permission panel level"), occupied = occupy(owner)
+        defer { owner.endSheet(occupied); occupied.close(); owner.close() }
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: AgentPermissionDesign(), owner: owner)
+        defer { probe.task?.cancel() }
+        let panel = try await fallbackPanel(), application = NSApplication.shared
+        XCTAssertEqual(panel.level, application.isActive ? .modalPanel : .normal)
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: application)
+        XCTAssertEqual(panel.level, .modalPanel, "A click on a design window covers the question.")
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: application)
+        XCTAssertEqual(panel.level, .normal, "The question covers the app the user went to.")
+    }
+
     @MainActor
     func testFallbackPanelDrawsTheWholeRequest() async throws {
         TestScreen.hold()
@@ -572,15 +590,19 @@ private final class NativePermissionProbe {
 
 /// Stands in for the Dock, so that no test asks for the user's attention.
 @MainActor
-private final class DockAttention {
+final class DockAttention {
     private(set) var requested = 0
     private var open = Set<Int>()
     var pending: Int { open.count }
 
+    var attention: UserAttention {
+        UserAttention(request: { self.requested += 1; self.open.insert(self.requested); return self.requested },
+                      cancel: { self.open.remove($0) })
+    }
+
     func presenter() -> NativeAgentPermissionPresenter {
         let presenter = NativeAgentPermissionPresenter()
-        presenter.requestAttention = { self.requested += 1; self.open.insert(self.requested); return self.requested }
-        presenter.cancelAttention = { self.open.remove($0) }
+        presenter.attention = attention
         return presenter
     }
 }
