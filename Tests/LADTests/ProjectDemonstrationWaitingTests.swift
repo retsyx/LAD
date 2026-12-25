@@ -53,6 +53,83 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
         }
     }
 
+    /// A 3D printing view ends a demonstration that waits for its version as
+    /// it ends one already playing: the user stays on that version, also when
+    /// Stop ends the demonstration played again later.
+    @MainActor
+    func testA3DPrintingViewEndsAWaitLikeAPlayingDemonstration() async throws {
+        for (name, view) in [("version", \AppState.printVersionView), ("layout", \AppState.printLayoutView)] {
+            for responseID in [\Design.singleID, \Design.severalID] {
+                for plays in [false, true] {
+                    let context = "\(plays ? "Playing" : "Waiting"), 3D printing \(name)"
+                    let design = try Design(script: "result = None", python: "/missing/python")
+                    defer { design.remove() }
+                    let state = design.state, id = design[keyPath: responseID]
+                    if plays { try design.giveVersionItsGeometry() }
+                    state.startDemonstration(responseMessageID: id)
+                    XCTAssertEqual(state.demonstrationDisplay != nil, plays, context)
+                    XCTAssertTrue(state.isDemonstrationLive(responseMessageID: id), context)
+
+                    state[keyPath: view] = true
+                    XCTAssertFalse(state.isDemonstrationLive(responseMessageID: id), context)
+                    XCTAssertEqual(state.selectedRevisionID, design.builtID, context)
+                    for _ in 0..<1_000 where state.isWorking { try await Task.sleep(for: .milliseconds(10)) }
+                    state[keyPath: view] = false
+                    if !plays {
+                        try design.giveVersionItsGeometry()
+                        XCTAssertTrue(state.loadStoredRevision())
+                    }
+                    XCTAssertNil(state.demonstrationDisplay, context)
+
+                    state.startDemonstration(responseMessageID: id)
+                    XCTAssertEqual(state.demonstrationDisplay?.responseMessageID, id, context)
+                    state.endDemonstrationPlayback()
+                    XCTAssertEqual(state.selectedRevisionID, design.builtID, context)
+                    await state.prepareToQuit()
+                }
+            }
+        }
+    }
+
+    /// The view that Stop gives back once the user's version is built again
+    /// is given up with a 3D printing view, not kept for a much later build.
+    @MainActor
+    func testA3DPrintingViewLeavesNoViewToGiveBackLater() async throws {
+        for (name, view) in [("version", \AppState.printVersionView), ("layout", \AppState.printLayoutView)] {
+            let design = try Design(script: "result = cq.Workplane().box(4, 4, 2)", python: nil)
+            defer { design.remove() }
+            let state = design.state
+            func build() async throws {
+                for _ in 0..<3_000 where state.isWorking { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertFalse(state.isWorking, name)
+                XCTAssertNil(state.error, name)
+                XCTAssertNotNil(state.mesh, name)
+            }
+            try design.demonstrate(design.shownID)
+            state.selectRevision(design.builtID)
+            try await build()
+            let viewport = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            viewport.update(mesh: state.mesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [])
+            state.viewportView = viewport
+            state.startDemonstration(responseMessageID: design.severalID)
+            XCTAssertNotNil(state.demonstrationDisplay, name)
+
+            try design.dropGeometry(of: design.builtID)
+            state.endDemonstrationPlayback()
+            XCTAssertEqual(state.selectedRevisionID, design.builtID, name)
+            XCTAssertTrue(state.isWorking, "The user's version is built again.")
+            state[keyPath: view] = true
+            try await build()
+            for _ in 0..<3_000 where state.isPreparingPrintView { try await Task.sleep(for: .milliseconds(10)) }
+            state[keyPath: view] = false
+
+            state.rebuild()
+            try await build()
+            XCTAssertEqual(state.viewportCommand?.action, .fit, name)
+            await state.prepareToQuit()
+        }
+    }
+
     /// Play tries again on a version that could not be built, and Stop still
     /// returns to the version the user had before.
     @MainActor
@@ -224,6 +301,19 @@ final class ProjectDemonstrationWaitingTests: XCTestCase {
         func giveVersionItsGeometry() throws {
             let index = try XCTUnwrap(state.revisions.firstIndex { $0.id == builtID })
             state.revisions[index].preview = fixture.preview
+        }
+
+        func dropGeometry(of revisionID: UUID) throws {
+            let index = try XCTUnwrap(state.revisions.firstIndex { $0.id == revisionID })
+            state.revisions[index].preview = nil
+        }
+
+        /// Both demonstrations show another version.
+        func demonstrate(_ revisionID: UUID) throws {
+            for id in [singleID, severalID] {
+                let index = try XCTUnwrap(state.messages.firstIndex { $0.id == id })
+                state.messages[index].demonstrations?[0].revisionID = revisionID
+            }
         }
 
         func remove() {

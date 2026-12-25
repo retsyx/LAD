@@ -2685,7 +2685,10 @@ final class AppState {
     /// is recorded in the version like any pose change, and the caller turns
     /// Section View on or off to match the kept cut.
     func stopDemonstration(keepingView: Bool = false) {
-        guard let display = demonstrationDisplay else { requestedDemonstrationStart = nil; return }
+        guard let display = demonstrationDisplay else {
+            requestedDemonstrationStart = nil; demonstrationReturn = nil
+            return
+        }
         if keepingView {
             if display.demonstration.scripts(.camera) || display.demonstration.scripts(.section) {
                 viewportView?.adoptDemonstrationView()
@@ -3151,6 +3154,8 @@ final class AppState {
 
     private func printViewChanged(layoutChanged: Bool) {
         cancelAssemblyGrab()
+        // A view still to be given back would replace the user's much later.
+        pendingDemonstrationViewReturn = nil
         // Placing or unplacing the parts frames the view again. Switching
         // between the design and its printing version keeps the camera.
         if layoutChanged { fitsPrintViewWhenShown = true }
