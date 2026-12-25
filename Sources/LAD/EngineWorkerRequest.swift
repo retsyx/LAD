@@ -49,7 +49,7 @@ enum EngineWorkerRequest: Encodable, Sendable {
     case runtime
     case export(NativeSource, Export)
     /// One planar face as a 2D DXF drawing, seen from outside its solid.
-    case faceDXF(NativeSource, face: CADFeatureID, solidTransforms: [AssemblySolidTransform])
+    case faceDXF(NativeSource, face: CADFeatureID)
     case measure(NativeSource, features: [CADFeatureID], solidIndices: [Int], solidTransforms: [AssemblySolidTransform]?)
     /// Exact clearance of each pair of solid groups at each pose.
     case clearance(NativeSource, pairs: [[[Int]]], poses: [[AssemblySolidTransform]])
@@ -107,10 +107,9 @@ enum EngineWorkerRequest: Encodable, Sendable {
             if !export.solidColors.isEmpty { try values.encode(export.solidColors, forKey: .solidColors) }
             try values.encodeIfPresent(export.individualParts, forKey: .individualParts)
             try values.encodeIfPresent(export.names, forKey: .names)
-        case let .faceDXF(source, face, solidTransforms):
+        case let .faceDXF(source, face):
             try encodeSource(source, operation: "dxf")
             try values.encode(face, forKey: .feature)
-            if !solidTransforms.isEmpty { try values.encode(solidTransforms, forKey: .solidTransforms) }
         case let .measure(source, features, solidIndices, solidTransforms):
             try encodeSource(source, operation: "measure")
             try values.encode(features, forKey: .features)

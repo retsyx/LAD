@@ -62,12 +62,8 @@ final class EngineWorkerRequestTests: XCTestCase {
             "individualParts": [[0], [2]]
         ]))
         let face = CADFeatureID(kind: .face, solidIndex: 1, localIndex: 4)
-        XCTAssertEqual(try object(.faceDXF(source, face: face, solidTransforms: [])), with([
+        XCTAssertEqual(try object(.faceDXF(source, face: face)), with([
             "operation": "dxf", "feature": ["kind": "face", "solidIndex": 1, "localIndex": 4]
-        ]))
-        XCTAssertEqual(try object(.faceDXF(source, face: face, solidTransforms: [pose])), with([
-            "operation": "dxf", "feature": ["kind": "face", "solidIndex": 1, "localIndex": 4],
-            "solidTransforms": [["solid": 1, "matrix": pose.matrix]]
         ]))
         let part = EngineWorkerRequest.ExpectedPart(volume: 24, area: 52, bounds: [0, 0, 0, 2, 3, 4], centroid: [1, 1.5, 2])
         XCTAssertEqual(try object(.verify(source, expectedParts: [part])), with([

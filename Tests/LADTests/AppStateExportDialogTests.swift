@@ -15,7 +15,8 @@ final class AppStateExportDialogTests: XCTestCase {
         for (kind, export) in exports {
             let changes: [(String, Bool, (AppState) throws -> Void)] = [
                 ("another version", true, { try fixture.commit(BoxPreview.make([[0, 0, 0, 9, 9, 9]], path: "/tmp/newer"), to: $0) }),
-                ("another pose", true, { state in
+                // Exports have every part where the program builds it.
+                ("another pose", false, { state in
                     state.setJointPosition("hinge", to: 30)
                     Self.runDialog { state.assemblyPose?.positions["hinge"] == 30 && !state.isSolvingAssembly }
                 }),

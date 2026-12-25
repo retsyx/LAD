@@ -4219,7 +4219,6 @@ final class AppState {
         let sessionID: UUID
         let revisionID: UUID?
         let geometry: String?
-        let transforms: [Int: [Double]]
         var parts: [PartNode] = []
         var colors: [Int: PartColor] = [:]
     }
@@ -4243,12 +4242,11 @@ final class AppState {
 
     private func designForSTEP() -> ExportedDesign {
         ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: mesh?.stepPath,
-                       transforms: assemblyPose?.solidTransforms ?? [:], parts: partTree, colors: solidColors)
+                       parts: partTree, colors: solidColors)
     }
 
     private func designForDXF() -> ExportedDesign {
-        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: displayedMesh?.stepPath,
-                       transforms: displayedSolidTransforms)
+        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: displayedMesh?.stepPath)
     }
 
     func exportSTEP() {
@@ -4379,7 +4377,7 @@ final class AppState {
                                   colors: [Int: PartColor], for3DPrinting: Bool, individualParts: Bool,
                                   python: String, threads: Int) async throws -> (files: [Data], parts: [STEPIndividualExport.Part]) {
         var source = preview
-        var transforms: [Int: [Double]]?
+        var transforms: [Int: [Double]] = [:]
         let names = STEPItem(design: name, parts: nodes)
         // Exports for 3D printing always use both the printing version and its
         // plate layout, as the two 3D printing views together show them.
@@ -4418,12 +4416,12 @@ final class AppState {
         exportFaceDXF(face, to: url)
     }
 
-    /// Draw the face from the displayed native geometry at its current pose.
+    /// Draw the face from the displayed native geometry.
     func exportFaceDXF(_ face: CADFeatureID, to url: URL) {
         guard canExportFaceDXF(face), let preview = displayedMesh else { return }
-        let transforms = displayedSolidTransforms, runtime = python, cores = threads
+        let runtime = python, cores = threads
         export("DXF", to: url) { [self] in
-            let data = try await engine.exportFaceDXF(preview, face: face, solidTransforms: transforms, python: runtime, threads: cores)
+            let data = try await engine.exportFaceDXF(preview, face: face, python: runtime, threads: cores)
             return { try data.write(to: url, options: .atomic) }
         }
     }

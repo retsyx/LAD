@@ -10334,7 +10334,7 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
     splines: exact ones, or within DXF_CURVE_TOLERANCE_MM where `_dxf_edge`
     must approximate them.
     """
-    if set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "feature", "solidTransforms"}:
+    if set(spec) - NATIVE_SOURCE_FIELDS - {"operation", "feature"}:
         raise ModelError("The DXF export request contains unsupported fields.")
     feature = spec.get("feature")
     if not isinstance(feature, dict) or set(feature) != {"kind", "solidIndex", "localIndex"} or feature["kind"] != "face":
@@ -10343,7 +10343,7 @@ def export_face_dxf(spec, asset_directory, output, cq, threads):
     if isinstance(owner, bool) or not isinstance(owner, int) or isinstance(local, bool) or not isinstance(local, int):
         raise ModelError("The selected face reference is invalid.")
     shape = read_brep(spec, asset_directory, cq, threads)
-    solids = posed_solids(_shape_entities(shape, "Solid"), spec.get("solidTransforms", []), cq)
+    solids = _shape_entities(shape, "Solid")
     faces = _shape_entities(solids[owner], "Face") if 0 <= owner < len(solids) else []
     if not 0 <= local < len(faces):
         raise ModelError("The selected face is missing.")

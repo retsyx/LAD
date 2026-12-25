@@ -175,7 +175,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testNativePoseMeasurementsAndExportsAgreeAndDoNotMutateTheBuild() async throws {
+    func testMeasurementsFollowThePoseAndExportsDoNot() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly integration.")
         }
@@ -196,14 +196,79 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         for (actual, expected) in zip(bounds, [-4.0,10,0]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
         let step = try await engine.exportSTEP(preview, solidIndices: [arm], python: python, threads: 1)
         let restored = try await engine.previewSTEP(step, parts: nil, python: python, threads: 1)
-        for (actual, expected) in zip(restored.bounds, [-4.0,10,0,0,12,6]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
+        for (actual, expected) in zip(restored.bounds, [10.0,0,0,12,4,6]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
         preview.assemblyPose = try motion.solve(parts: preview.parts!, positions: ["hinge": 0])
-        let rest = try await engine.exportSTEP(preview, solidIndices: [arm], python: python, threads: 1)
-        XCTAssertNotEqual(step, rest, "STEP cache must include the pose")
-        let restPreview = try await engine.previewSTEP(rest, parts: nil, python: python, threads: 1)
-        for (actual, expected) in zip(restPreview.bounds, [10.0,0,0,12,4,6]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
+        let rest = try await engine.exportSTEP(preview, solidIndices: [arm], python: "/missing/python", threads: 1)
+        XCTAssertEqual(step, rest, "The same export serves every pose")
         XCTAssertEqual(try Data(contentsOf: native), originalBytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: preview.stepPath), "Motion never exports over the validated build")
+    }
+
+    @MainActor
+    func testEveryExportHasThePartsWhereTheProgramBuiltThem() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly integration.")
+        }
+        let root = try directory(), preferences = TestPreferences()
+        defer { try? FileManager.default.removeItem(at: root) }
+        preferences.defaults.set(2, forKey: "workerThreads")
+        let engine = EngineService(temporaryDirectory: root), python = EngineService.defaultPython
+        // The joint starts turned, which is not where the program builds the arm.
+        var started = model
+        started.script = model.script.replacingOccurrences(of: "'limits'", with: "'position':30,'limits'")
+        let preview = try await engine.buildPreview(started, python: python, threads: 2)
+        let nodes = try XCTUnwrap(preview.parts)
+        let revision = ProjectRevision(model: started, preview: preview, partLayout: PartLayout(nodes: nodes), parts: nodes)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: preferences.defaults)
+        defer { state.cancel() }
+        state.newProjectWithSubmittedRequest()
+        state.revisions = [revision]; state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        try await waitForPose(state)
+        let arm = try XCTUnwrap(nodes.flatMap(\.flattened).first { $0.id == "arm" }?.solidIndices.first)
+        let top = try XCTUnwrap(state.mesh?.topology?.faces.first { $0.id.solidIndex == arm && $0.normal == [0, 0, 1] }).id
+        let baseBounds = [-10.0, 0, 0, -8, 2, 2], armBounds = [10.0, 0, 0, 12, 4, 6]
+        var drawings = [[String]](), layouts = [[[Double]]]()
+        func export(_ name: String, _ start: (URL) -> Void) async throws -> URL {
+            let url = root.appendingPathComponent(name)
+            state.error = nil
+            start(url)
+            let deadline = ContinuousClock.now + .seconds(60)
+            while state.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNil(state.error, name)
+            return url
+        }
+        func bounds(_ url: URL) async throws -> [[Double]] {
+            let parts = try await engine.previewSTEP(Data(contentsOf: url), parts: nil, python: python, threads: 2).topology?.parts
+            return try XCTUnwrap(parts).map(\.bounds).sorted { $0[0] < $1[0] }
+        }
+        func check(_ actual: [[Double]], _ expected: [[Double]], _ context: String, line: UInt = #line) {
+            XCTAssertEqual(actual.count, expected.count, context, line: line)
+            for (actual, expected) in zip(actual.joined(), expected.joined()) { XCTAssertEqual(actual, expected, accuracy: 1e-6, context, line: line) }
+        }
+        for angle in [30.0, 90] {
+            if angle != 30 { state.setJointPosition("hinge", to: angle); try await waitForPose(state) }
+            XCTAssertEqual(state.assemblyPose?.positions["hinge"], angle)
+            XCTAssertNotNil(state.displayedSolidTransforms[arm], "The arm is shown turned")
+            let name = "at \(Int(angle))"
+            try await check(bounds(export("design \(name).step") { state.exportSTEP(to: $0) }), [baseBounds, armBounds], "design \(name)")
+            try await check(bounds(export("arm \(name).step") { state.exportSTEP(to: $0, solidIndices: [arm]) }), [armBounds], "arm \(name)")
+            let folder = try await export("parts \(name)") { state.exportSTEP(to: $0, exportIndividualParts: true) }
+            try await check(bounds(folder.appendingPathComponent("Base.step")), [baseBounds], "base file \(name)")
+            try await check(bounds(folder.appendingPathComponent("Arm.step")), [armBounds], "arm file \(name)")
+            layouts.append(try await bounds(export("printing \(name).step") { state.exportSTEP(to: $0, for3DPrinting: true) }))
+            let drawing = try await export("top \(name).dxf") { state.exportFaceDXF(top, to: $0) }
+            let lines = try String(contentsOf: drawing, encoding: .utf8).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            drawings.append(Array(lines[(try XCTUnwrap(lines.firstIndex(of: "ENTITIES")) + 1)...].prefix { $0 != "ENDSEC" }))
+        }
+        // The top of the arm is 2 wide and 4 high. Turned with the hinge, it would be 4 wide.
+        let drawing = drawings[0], across = stride(from: 0, to: drawing.count - 1, by: 2).filter { ["10", "11"].contains(drawing[$0]) }.compactMap { Double(drawing[$0 + 1]) }
+        XCTAssertEqual(across.count, 8, "Four lines, each with a start and an end")
+        XCTAssertEqual(across.max() ?? .nan, 1, accuracy: 1e-9)
+        XCTAssertEqual(across.min() ?? .nan, -1, accuracy: 1e-9)
+        XCTAssertEqual(drawings[0], drawings[1])
+        XCTAssertEqual(layouts[0], layouts[1], "The layout for 3D printing does not depend on the pose either")
+        await state.prepareToQuit()
     }
 
     func testCapturedSelectionKeepsWorldAnchorsAndJointCoordinates() throws {

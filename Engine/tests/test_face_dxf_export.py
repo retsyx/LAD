@@ -57,6 +57,12 @@ def sampled(curves):
     return result
 
 
+def moved(solid):
+    """The solid after a quarter turn about Z and a translation."""
+    import cadquery as cq
+    return worker.posed_solids([solid], [{'solid': 0, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}], cq)[0]
+
+
 def length(points):
     import numpy as np
     return np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
@@ -156,7 +162,7 @@ class FaceDXFExportTests(unittest.TestCase):
         right = self.drawing([solid], 0, face_index(solid, (1, 0, 0)))
         self.assert_bounds(right, [-20, -2.5], [20, 2.5])
 
-    def test_oblique_and_posed_faces_keep_their_true_shape(self):
+    def test_oblique_and_moved_faces_keep_their_true_shape(self):
         import cadquery as cq
         box = cq.Solid.makeBox(10, 20, 3).rotate((0, 0, 0), (1, 2, 3), 37).translate((5, 6, 7))
         index = next(i for i, face in enumerate(worker._shape_entities(box, 'Face'))
@@ -174,11 +180,11 @@ class FaceDXFExportTests(unittest.TestCase):
         solids = [cq.Solid.makeBox(1, 1, 1), plate()]
         top = face_index(solids[1], (0, 0, 1))
         _, (cx, cy, _) = worker._shape_measurements(worker._shape_entities(solids[1], 'Face')[top])
-        # A quarter turn about Z, then a translation, at the current assembly pose.
-        pose = {'solid': 1, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
-        posed = self.drawing(solids, 1, top, solidTransforms=[pose])
-        self.assert_bounds(posed, [cy - 40, -cx], [cy, 60 - cx])
-        circle = next(entity for entity in posed if entity.dxftype() == 'CIRCLE')
+        # A quarter turn about Z, then a translation.
+        solids[1] = moved(solids[1])
+        drawn = self.drawing(solids, 1, top)
+        self.assert_bounds(drawn, [cy - 40, -cx], [cy, 60 - cx])
+        circle = next(entity for entity in drawn if entity.dxftype() == 'CIRCLE')
         self.assertAlmostEqual((circle.dxf.center - (cy - 20, 12 - cx, 0)).magnitude, 0, places=9)
 
     def assert_follows_face(self, entities, face, tolerance=1e-6):
@@ -205,23 +211,21 @@ class FaceDXFExportTests(unittest.TestCase):
                 self.assertLess(vertex.distance(edges), tolerance, kind)
         self.assertAlmostEqual(length / sum(edge.Length() for edge in face.Edges()), 1, delta=5e-3)
 
-    def assert_flat_faces_are_followed(self, solid, tolerance=1e-6, **fields):
+    def assert_flat_faces_are_followed(self, solid, tolerance=1e-6):
         import cadquery as cq
         with tempfile.TemporaryDirectory() as directory:
             worker.write_brep(cq.Compound.makeCompound([solid]), Path(directory) / 'source.brep')
-            saved = worker.read_brep({'brepAsset': 'source.brep'}, Path(directory), cq, 2)
-        saved = worker.posed_solids(saved.Solids(), fields.get('solidTransforms', []), cq)[0]
+            saved = worker.read_brep({'brepAsset': 'source.brep'}, Path(directory), cq, 2).Solids()[0]
         drawn = []
         for index, face in enumerate(worker._shape_entities(saved, 'Face')):
             if face.geomType() == 'PLANE':
-                entities = self.drawing([solid], 0, index, **fields)
+                entities = self.drawing([solid], 0, index)
                 self.assert_follows_face(entities, face, tolerance)
                 drawn += [entity.dxftype() for entity in entities]
         return drawn
 
     def test_periodic_spline_outlines_follow_the_faces_of_a_saved_solid(self):
         import cadquery as cq
-        pose = {'solid': 0, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
         for count in (5, 7, 8, 10):
             tilted = cq.Workplane(cq.Plane((7, -3, 12), (1, 0.2, 0.4), (count - 7, 2, 3)))
             blank = tilted.spline(ring(count, 20), periodic=True).close().extrude(5)
@@ -237,7 +241,7 @@ class FaceDXFExportTests(unittest.TestCase):
                 located = solid.moved(cq.Location(cq.Vector(30, -8, 4), cq.Vector(1, 2, 3), 25 * count))
                 with self.subTest(name=name, points=count):
                     self.assertEqual(set(self.assert_flat_faces_are_followed(solid)) - {'LINE'}, {'SPLINE'})
-                    self.assert_flat_faces_are_followed(located, solidTransforms=[pose])
+                    self.assert_flat_faces_are_followed(moved(located))
 
     def test_every_other_outline_passes_the_check_from_both_sides(self):
         import cadquery as cq
@@ -412,12 +416,10 @@ class FaceDXFExportTests(unittest.TestCase):
             'offset spline': tilted.spline(ring(7, 20), periodic=True).close().offset2D(1).extrude(4),
             'filleted ellipse': ellipse.faces(cq.selectors.DirectionMinMaxSelector(tilted.plane.zDir)).edges().fillet(1),
         }
-        pose = {'solid': 0, 'matrix': [0, -1, 0, 100, 1, 0, 0, -50, 0, 0, 1, 7, 0, 0, 0, 1]}
         for name, shape in shapes.items():
             for solid in (shape.val(), shape.val().mirror('XY')):
                 with self.subTest(name=name):
-                    self.assertIn('SPLINE', self.assert_flat_faces_are_followed(
-                        solid, tolerance=1.1e-5, solidTransforms=[pose]))
+                    self.assertIn('SPLINE', self.assert_flat_faces_are_followed(moved(solid), tolerance=1.1e-5))
 
     def test_a_curve_that_cannot_be_drawn_is_named_in_plain_words(self):
         from OCP.Standard import Standard_Failure
@@ -462,7 +464,9 @@ class FaceDXFExportTests(unittest.TestCase):
                    ({'kind': 'face', 'solidIndex': 0, 'localIndex': '0'}, {}),
                    ({'kind': 'face', 'solidIndex': 0}, {}),
                    (None, {}),
-                   ({'kind': 'face', 'solidIndex': 0, 'localIndex': 0}, {'solidIndices': [0]})]
+                   ({'kind': 'face', 'solidIndex': 0, 'localIndex': 0}, {'solidIndices': [0]}),
+                   # A drawing has the face as the design has it, never as a pose shows it.
+                   ({'kind': 'face', 'solidIndex': 0, 'localIndex': 0}, {'solidTransforms': []})]
         for feature, fields in invalid:
             with self.subTest(feature=feature, fields=fields), tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)

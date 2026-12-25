@@ -602,12 +602,14 @@ final class EngineService {
     /// Export an already built native solid, with no program replay or meshing.
     /// Alpha below 1 is written as STEP surface transparency. Repeated exports
     /// reuse bytes only for the same geometry, subset, colors, placement and names.
+    /// Every export has each part where the design's program builds it, whatever
+    /// pose the preview is in. Only a layout for 3D printing moves parts.
     func exportSTEP(_ preview: PreviewMesh, solidIndices: Set<Int>? = nil, solidColors: [Int: PartColor] = [:],
-                    solidTransforms: [Int: [Double]]? = nil, names: STEPItem? = nil,
+                    solidTransforms: [Int: [Double]] = [:], names: STEPItem? = nil,
                     python: String, threads: Int) async throws -> Data {
         defer { withExtendedLifetime(preview.buildArtifacts) {} }
         try Task.checkCancellation()
-        let transforms = try AssemblySolidTransform.validatedRecords(solidTransforms ?? preview.assemblyPose?.solidTransforms ?? [:], solidCount: preview.solids)
+        let transforms = try AssemblySolidTransform.validatedRecords(solidTransforms, solidCount: preview.solids)
         if let solidIndices {
             guard !solidIndices.isEmpty, solidIndices.allSatisfy({ $0 >= 0 && $0 < preview.solids }) else {
                 throw LADError.message("Select at least one available part to export.")
@@ -657,11 +659,11 @@ final class EngineService {
     /// Placement is shared across files, so importing them together
     /// reconstructs the same layout as a combined export.
     func exportSTEPParts(_ preview: PreviewMesh, parts: [[Int]], solidColors: [Int: PartColor] = [:],
-                         solidTransforms: [Int: [Double]]? = nil, names: STEPItem? = nil,
+                         solidTransforms: [Int: [Double]] = [:], names: STEPItem? = nil,
                          python: String, threads: Int) async throws -> [Data] {
         defer { withExtendedLifetime(preview.buildArtifacts) {} }
         try Task.checkCancellation()
-        let transforms = try AssemblySolidTransform.validatedRecords(solidTransforms ?? preview.assemblyPose?.solidTransforms ?? [:], solidCount: preview.solids)
+        let transforms = try AssemblySolidTransform.validatedRecords(solidTransforms, solidCount: preview.solids)
         let indices = parts.flatMap { $0 }
         guard !parts.isEmpty, parts.count <= preview.solids, parts.allSatisfy({ !$0.isEmpty }),
               indices.count <= preview.solids, Set(indices).count == indices.count,
@@ -748,18 +750,15 @@ final class EngineService {
     /// Draw one planar face of an already built native solid as a 2D DXF in
     /// millimeters, with no program replay or meshing. Feature indices belong
     /// to this preview's own geometry, so there is no replay fallback.
-    func exportFaceDXF(_ preview: PreviewMesh, face: CADFeatureID, solidTransforms: [Int: [Double]]? = nil,
-                       python: String, threads: Int) async throws -> Data {
+    func exportFaceDXF(_ preview: PreviewMesh, face: CADFeatureID, python: String, threads: Int) async throws -> Data {
         defer { withExtendedLifetime(preview.buildArtifacts) {} }
         try Task.checkCancellation()
         guard face.kind == .face, (0..<preview.solids).contains(face.solidIndex), face.localIndex >= 0 else {
             throw LADError.message("Select a face of an available part to export.")
         }
-        let transforms = try AssemblySolidTransform.validatedRecords(solidTransforms ?? preview.assemblyPose?.solidTransforms ?? [:], solidCount: preview.solids)
         let source = try nativeSource(preview)
         let output = try await runNative(python: python, threads: threads, action: "export this face") { folder in
-            try EngineWorkerRequest.faceDXF(Self.stageNative(source, into: folder), face: face,
-                                            solidTransforms: transforms).write(to: folder)
+            try EngineWorkerRequest.faceDXF(Self.stageNative(source, into: folder), face: face).write(to: folder)
         }
         let data = try await Task.detached(priority: .userInitiated) {
             let data = try EngineArtifact.read(output.folder.appendingPathComponent("face.dxf"), in: output.folder,
