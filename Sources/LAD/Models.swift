@@ -128,6 +128,9 @@ struct PreviewMesh: Codable, Sendable {
     var parts: [PartNode]? = nil
     /// Session-only: `parts` are the saved Project's rather than its program's.
     var hasSavedParts = false
+    /// The display mesh's linear deflection in millimeters, where the design
+    /// takes a coarser one than its size alone would give.
+    var displayDeflection: Double? = nil
     /// Private session artifact used to export STEP without replaying a program.
     /// Never stored in a project archive.
     var brepPath: String? = nil
@@ -171,7 +174,8 @@ struct PreviewMesh: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case bounds, volume, area, solids, faces, buildSeconds, threads, stepPath
-        case parts, brepPath, runtime, topology, validatedHash, pendingValidationHash, assemblyMotion, printVersion, printDown
+        case parts, displayDeflection, brepPath, runtime, topology, validatedHash, pendingValidationHash
+        case assemblyMotion, printVersion, printDown
     }
 
     var vertexCount: Int { positions.count / 3 }

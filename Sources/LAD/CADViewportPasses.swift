@@ -68,8 +68,10 @@ enum CADTranslucency {
     """
 
     /// Separate display tessellations of one surface can differ by twice the
-    /// worker's linear deflection, `max(0.005, min(0.25, diagonal / 1000))` mm.
-    static func depthRecess(bounds: [Double]) -> Float {
+    /// worker's linear deflection, `max(0.005, min(0.25, diagonal / 1000))` mm
+    /// unless the mesh names a coarser one.
+    static func depthRecess(bounds: [Double], deflection: Double? = nil) -> Float {
+        if let deflection, deflection.isFinite, deflection > 0 { return Float(2 * deflection) }
         guard bounds.count == 6, bounds.allSatisfy(\.isFinite) else { return 0.01 }
         let diagonal = (0..<3).map { (bounds[$0 + 3] - bounds[$0]) * (bounds[$0 + 3] - bounds[$0]) }.reduce(0, +).squareRoot()
         return Float(2 * max(0.005, min(0.25, diagonal / 1_000)))

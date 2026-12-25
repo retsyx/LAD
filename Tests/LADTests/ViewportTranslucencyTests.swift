@@ -209,6 +209,27 @@ final class ViewportTranslucencyTests: XCTestCase {
     }
 
     @MainActor
+    func testACoarserDisplayMeshSetsOpaqueDepthFurtherBack() async throws {
+        for (deflection, recess) in [(nil, Float(0.01)), (1.5, 3)] as [(Double?, Float)] {
+            var preview = layeredFaces()
+            preview.displayDeflection = deflection
+            let saved = try JSONDecoder().decode(PreviewMesh.self, from: JSONEncoder().encode(preview))
+            XCTAssertEqual(saved.displayDeflection, deflection)
+            let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+            view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        ghostedSolids: [0])
+            let deadline = ContinuousClock.now + .seconds(10)
+            while view.isPreparingResources, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            let opaque = try XCTUnwrap(view.scene.rootNode.childNode(withName: "solid:1", recursively: true))
+            let recesses = opaque.childNodes.compactMap {
+                ($0.geometry?.firstMaterial?.value(forKey: CADTranslucency.depthRecessKey) as? NSNumber)?.floatValue
+            }
+            XCTAssertEqual(recesses.count, 1)
+            XCTAssertEqual(try XCTUnwrap(recesses.first), recess, accuracy: 0.002)
+        }
+    }
+
+    @MainActor
     private func assertTranslucency(preview: PreviewMesh) async throws {
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))

@@ -32,6 +32,11 @@ from assembly_motion import (MAX_ID_BYTES, MAX_PART_DEPTH, MAX_PARTS, AssemblyMo
 MAX_TRIANGLES = 1_000_000
 MAX_VERTICES = 1_000_000
 MAX_EDGE_SEGMENTS = 250_000
+# A display mesh beyond these limits is made again at these multiples of the
+# usual deflection and angles. The deflection first grows alone, to no more
+# than its usual share of the design's size, which only designs over 250 mm
+# have left: large smooth surfaces follow it, and small details stay round.
+PREVIEW_COARSER_SETTINGS = ((4, 1), (16, 2), (64, 4))
 MAX_SCRIPT_BYTES = 200_000
 MAX_GEOMETRY_BYTES = 512_000_000
 MAX_VALIDATION_FAILURES = 24
@@ -152,6 +157,10 @@ class ModelError(ValueError):
 
 class HostError(RuntimeError):
     """The app's request or the CAD runtime is at fault, not the design."""
+
+
+class _PreviewSizeError(ModelError):
+    """A display mesh beyond MAX_TRIANGLES, MAX_VERTICES or MAX_EDGE_SEGMENTS."""
 
 
 def failure_kind(error):
@@ -4860,7 +4869,7 @@ def _preview_repair_coverage(face, poly, location, points, normals, triangles, e
             missing.pop(boundary_key, None)
         triangles.extend(_preview_patch_triangles(loop, points, normals, face, tolerance))
         if len(triangles) > MAX_TRIANGLES:
-            raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+            raise _PreviewSizeError(f"{MAX_TRIANGLES:,} triangles")
     if missing:
         raise _PreviewMeshError("the triangulation omits native trim boundaries")
     # Check the completed mesh, rather than trusting the mesher's success flag.
@@ -7074,7 +7083,7 @@ class _PreviewNativeMesh:
         return self._status
 
 
-def _preview_mesh(shape, solids, tolerance):
+def _preview_mesh(shape, solids, tolerance, widening=1):
     from OCP.BRep import BRep_Builder, BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh, BRepMesh_ShapeTool
     from OCP.BRepTools import BRepTools
@@ -7095,13 +7104,14 @@ def _preview_mesh(shape, solids, tolerance):
     # assembly-wide linear deflection is already adequate, but a finer angle
     # multiplies the triangles of threads and other long curved trims.
     # Watson alone follows for faces whose first mesh used Delabella.
-    attempts = [(mixed, 0.15, tolerance, False), (delabella, 0.16, tolerance, False),
-                (watson, 0.15, tolerance, False), (watson, 0.07, tolerance, False)] + [
-        (delabella, angle, tolerance, False) for angle in (0.14, 0.18, 0.20)]
+    # `widening` multiplies every angle.
+    attempts = [(algorithm, angle * widening, tolerance, False) for algorithm, angle in (
+        (mixed, 0.15), (delabella, 0.16), (watson, 0.15), (watson, 0.07), (delabella, 0.14), (delabella, 0.18),
+        (delabella, 0.20))]
     # Pole-adjacent trims can still fold an analytic sphere's native mesh at
     # every ordinary angle. Refine its boundary and surface sampling together
     # before giving up; do not flip those facets or alter the exact geometry.
-    attempts += [(delabella, 0.20, tolerance * factor, False) for factor in (0.25, 0.125)]
+    attempts += [(delabella, 0.20 * widening, tolerance * factor, False) for factor in (0.25, 0.125)]
     result = [None] * len(solids)
     accepted = [0, 0]  # Nodes and triangles of solids whose meshes passed.
     # A face's surface projector, shared by its audits across attempts.
@@ -7222,7 +7232,7 @@ def _preview_mesh(shape, solids, tolerance):
                 if poly is None or not poly.NbTriangles():
                     raise _PreviewMeshError("OpenCascade returned no surface triangles")
                 if total_nodes + poly.NbNodes() > MAX_VERTICES or total_triangles + poly.NbTriangles() > MAX_TRIANGLES:
-                    raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+                    raise _PreviewSizeError(f"{MAX_TRIANGLES:,} triangles")
                 if known is None:
                     points = _preview_face_points(poly, location)
                     known = _PreviewFace(face, edges, poly, location, points,
@@ -7234,7 +7244,7 @@ def _preview_mesh(shape, solids, tolerance):
                 total_nodes += len(known.points)
                 total_triangles += len(known.triangles)
                 if total_nodes > MAX_VERTICES or total_triangles > MAX_TRIANGLES:
-                    raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+                    raise _PreviewSizeError(f"{MAX_TRIANGLES:,} triangles")
                 meshes[solid_index].append(known)
                 passed.append(((solid_index, local_index), known))
         except _PreviewMeshError as error:
@@ -7313,7 +7323,7 @@ def _preview_mesh(shape, solids, tolerance):
     for group in pending:
         if not any(faces[solid_index][local_index][0].IsPartner(other)
                    for other in mesher.delabella + mesher.structured for solid_index, local_index in group["failed"]):
-            group["attempts"].remove((watson, 0.15, tolerance, False))  # It would repeat the first mesh.
+            group["attempts"].remove((watson, *attempts[0][1:]))  # It would repeat the first mesh.
     while pending:
         for group in pending:
             if not group["attempts"]:
@@ -8579,12 +8589,6 @@ def make_preview(shape, preview_stats=None):
     Display arrays are NumPy arrays: vertices, normals, triangles and edge
     segments as rows, and each triangle's and segment's solid and feature.
     """
-    import numpy as np
-    from OCP.BRep import BRep_Tool
-    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
-    from OCP.TopExp import TopExp
-    from OCP.TopoDS import TopoDS
-    from OCP.TopTools import TopTools_IndexedMapOfShape
     prepared = None
     if preview_stats is not None:
         prepared = dict(preview_stats)
@@ -8601,10 +8605,42 @@ def make_preview(shape, preview_stats=None):
     solid_bounds, bounds = ((prepared["solidBounds"], prepared["bounds"]) if prepared is not None
                             else _preview_bounds(solids))
     diagonal = math.sqrt(sum((bounds[axis + 3] - bounds[axis]) ** 2 for axis in range(3)))
-    tolerance = _preview_deflection(diagonal)
     if prepared is not None and prepared["faces"] >= PREVIEW_JSON_PARALLEL_FACES:
         _preview_json_pool()  # Start the interpreters that will encode the topology while meshing.
-    mesh = _preview_mesh(shape, solids, tolerance)
+    usual = _preview_deflection(diagonal)
+    settings, limit = [(usual, 1)], None
+    for factor, widening in PREVIEW_COARSER_SETTINGS:
+        deflection = min(usual * factor, max(usual, diagonal / 1000) * widening)
+        if widening > 1 or deflection == usual * factor:  # Less would save hardly any triangles.
+            settings.append((deflection, widening))
+    for tolerance, widening in settings:
+        try:
+            preview = _preview_at(shape, solids, prepared, solid_bounds, bounds, tolerance, widening)
+        except _PreviewSizeError as error:
+            limit = str(error)
+            continue
+        except ModelError:
+            if limit is None:
+                raise
+            continue  # Faces can fold at a coarse setting only.
+        if tolerance != usual:
+            preview["displayDeflection"] = tolerance
+        return preview
+    faces = sum(len(_shape_entities(solid, "Face")) for solid in solids)
+    raise ModelError(f"The design has too much detail to display: even drawn coarsely, its {faces:,} faces need more "
+                     f"than {limit}. Use fewer small repeated details, such as holes, fillets, threads or text.")
+
+
+def _preview_at(shape, solids, prepared, solid_bounds, bounds, tolerance, widening):
+    """make_preview's result, meshed at a deflection and at `widening` times
+    the usual angles. Raises _PreviewSizeError where that takes too much."""
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    mesh = _preview_mesh(shape, solids, tolerance, widening)
     _refine_preview_shading(mesh, tolerance)
     describe_face, describe_edge, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
     closed = BRep_Tool.IsClosed_s
@@ -8673,7 +8709,7 @@ def make_preview(shape, preview_stats=None):
             topology["faces"].append(item)
             node_count, triangle_count = len(face_nodes), len(chunk.triangles)
             if node_total + node_count > MAX_VERTICES or triangle_total + triangle_count > MAX_TRIANGLES:
-                raise ModelError("Preview exceeds the mesh size limit; simplify the design.")
+                raise _PreviewSizeError(f"{MAX_TRIANGLES:,} triangles")
             offset = node_total
             node_total += node_count
             triangle_total += triangle_count
@@ -8717,7 +8753,7 @@ def make_preview(shape, preview_stats=None):
                 if count < 2:
                     continue
                 if count > MAX_EDGE_SEGMENTS + 1:
-                    raise ModelError("Preview exceeds the edge size limit; simplify the design.")
+                    raise _PreviewSizeError(f"{MAX_EDGE_SEGMENTS:,} edge segments")
                 # The polygon's nodes are the face's own points, read for all
                 # polylines at once below.
                 ends = instance.closed[index]
@@ -8728,7 +8764,7 @@ def make_preview(shape, preview_stats=None):
                     count += 1
                 mesh_edge_segments += count - 1
                 if mesh_edge_segments > MAX_EDGE_SEGMENTS:
-                    raise ModelError("Preview exceeds the edge size limit; simplify the design.")
+                    raise _PreviewSizeError(f"{MAX_EDGE_SEGMENTS:,} edge segments")
                 polylines[index] = len(polygon_nodes)
                 polygon_nodes.append(nodes)
                 polygon_offsets.append(offset)
@@ -8801,7 +8837,7 @@ def make_preview(shape, preview_stats=None):
                 line_features.append(edge_index)
                 segment_total += len(points) - 1
             if segment_total > MAX_EDGE_SEGMENTS:
-                raise ModelError("Preview exceeds the edge size limit; simplify the design.")
+                raise _PreviewSizeError(f"{MAX_EDGE_SEGMENTS:,} edge segments")
         for index in range(1, len(positions)):
             if positions[index] is None:
                 positions[index] = list(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertex_map.FindKey(index))).Coord())

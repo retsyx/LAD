@@ -1186,7 +1186,7 @@ final class CADSceneView: NSView {
         }
         solidBounds = prepared.solidBounds
         originalMeshBounds = mesh.bounds
-        depthRecess = CADTranslucency.depthRecess(bounds: mesh.bounds)
+        depthRecess = CADTranslucency.depthRecess(bounds: mesh.bounds, deflection: mesh.displayDeflection)
         sectionCaps.depthRecess = depthRecess
         installEdges(prepared)
         edgeNode.renderingOrder = 1

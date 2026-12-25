@@ -520,7 +520,9 @@ vertices left in a solid are accepted.
 The final geometry must contain valid nonempty solids and finite positive
 volume and area. Geometry is limited to 4,096 solids and bounds
 within ±1,000,000 mm. The preview is capped at one million vertices/triangles
-and 250,000 analytic edge segments. These output limits bound native resource
+and 250,000 analytic edge segments; a design whose usual display mesh is larger
+is meshed again more coarsely, and refused only if the coarsest mesh is still too
+large. These output limits bound native resource
 use; programs can use the full installed CAD API without an operation whitelist.
 The app contains each build in a cancellable process.
 
