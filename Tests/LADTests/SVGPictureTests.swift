@@ -155,11 +155,19 @@ final class SVGPictureTests: XCTestCase {
             let picture = try await picture(of: Data(svg.utf8))
             for x in [0.3, 0.5, 0.9] { for y in [0.3, 0.5, 0.9] { XCTAssertEqual(picture.color((x, y)), Self.green, "\(size) \(x) \(y)") } }
         }
-        // The kernel keeps connections nobody has accepted yet.
+        // The kernel keeps connections nobody has accepted yet, and takes a moment to
+        // queue one. The test's own, made after anything the drawing sent, shows when
+        // the server has counted all of it.
         try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(server.connections(), 0)
-        server.connect()
-        XCTAssertEqual(server.connections(), 1, "The server must count what reaches it.")
+        let own = server.connect()
+        var reached: [UInt16] = []
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !reached.contains(own), ContinuousClock.now < deadline {
+            reached += server.connections()
+            if !reached.contains(own) { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        XCTAssertTrue(reached.contains(own), "The server must count what reaches it.")
+        XCTAssertEqual(reached.filter { $0 != own }, [], "The drawing must reach nothing.")
     }
 
     func testCraftedSVGsFailSoonWithTheReason() async throws {
@@ -285,7 +293,7 @@ struct Picture {
     }
 }
 
-/// A port of this Mac that counts connections.
+/// A port of this Mac that tells which connections reached it.
 private final class Listener {
     let port: UInt16
     private let descriptor: Int32
@@ -307,17 +315,22 @@ private final class Listener {
 
     deinit { close(descriptor) }
 
-    func connections() -> Int {
-        var count = 0
+    /// The ports of those that reached it since it was last asked.
+    func connections() -> [UInt16] {
+        var ports: [UInt16] = []
         while true {
-            let connection = accept(descriptor, nil, nil)
-            guard connection >= 0 else { return count }
+            var address = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let connection = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(descriptor, $0, &length) }
+            }
+            guard connection >= 0 else { return ports }
             close(connection)
-            count += 1
+            ports.append(UInt16(bigEndian: address.sin_port))
         }
     }
 
-    func connect() {
+    /// Connects to it, and returns the port the connection came from.
+    func connect() -> UInt16 {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -326,6 +339,9 @@ private final class Listener {
         _ = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
+        var own = sockaddr_in(), length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &own) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(client, $0, &length) } }
         close(client)
+        return UInt16(bigEndian: own.sin_port)
     }
 }
