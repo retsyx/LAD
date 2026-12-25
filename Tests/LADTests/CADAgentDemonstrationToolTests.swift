@@ -707,6 +707,28 @@ final class CADAgentDemonstrationRenderTests: XCTestCase {
         XCTAssertEqual((mapped.metadata["highlight"] as? [[String: Any]])?.first?["features"] as? [String], [])
     }
 
+    @MainActor
+    func testACutEntersAndLeavesWithoutCuttingPartsAStepMovesAway() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        // Built, the lid ends at 3 along X. Its slide and explode take it from 4.5 to 6.5.
+        let apart: [String: Any] = ["camera": ["view": "front"], "jointPositions": ["slide": 2],
+                                    "explode": [["parts": ["lid"], "offset": [1.5, 0, 0]]], "transition": 0]
+        _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Cut", "steps": [
+            apart, ["section": ["point": [-2, 0, 0], "normal": [1, 0, 0]], "transition": 1], ["section": "off", "transition": 1]] as [[String: Any]]])
+        func image(_ step: Int, _ progress: Double = 1) async throws -> Data {
+            let result = try await tools.handle(name: "lad_render", arguments: [
+                "demonstration": ["step": step, "progress": progress], "display": "shaded", "width": 480, "height": 256])
+            return try XCTUnwrap(result.image?.data)
+        }
+        let whole = try await image(0), cut = try await image(1)
+        XCTAssertGreaterThan(try difference(whole, cut), 0.01, "The cut takes the lid and half of the base away.")
+        let entering = try await image(1, 0), leaving = try await image(2, 0.9999)
+        XCTAssertLessThan(try difference(whole, entering), 1e-4, "Nothing is cut yet as the slide starts.")
+        XCTAssertLessThan(try difference(whole, leaving), 1e-4, "Nothing is cut any more as it ends.")
+    }
+
     /// The mean absolute difference of two equally sized images' sRGB channels.
     private func difference(_ first: Data, _ second: Data) throws -> Double {
         let a = try XCTUnwrap(NSBitmapImageRep(data: first)), b = try XCTUnwrap(NSBitmapImageRep(data: second))

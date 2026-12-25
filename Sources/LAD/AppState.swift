@@ -286,6 +286,8 @@ final class AppState {
     /// list shows them; nil otherwise.
     private(set) var scriptedHiddenSolids: Set<Int>?
     @ObservationIgnored private var demonstrationEntry = ProjectDemonstrationEntry()
+    /// The displayed version with the placements shown, which a demonstration's frames follow.
+    @ObservationIgnored private var demonstrationVersion: ProjectDemonstrationVersion?
     /// The latest frame pose awaiting its solution, the one last requested,
     /// and the solver draining them.
     @ObservationIgnored private var demonstrationPoseRequest: [String: Double]?
@@ -2676,8 +2678,7 @@ final class AppState {
         demonstrationEntry = entry
         let start = demonstration.moment(at: time)
         demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, index: index,
-            demonstration: demonstration, moment: start,
-            frame: demonstration.frame(at: start, entry: demonstrationEntry, bounds: mesh?.bounds))
+            demonstration: demonstration, moment: start, frame: demonstration.frame(at: start, entry: demonstrationEntry))
         refreshDemonstrationFrame(remapping: true)
         return true
     }
@@ -2726,7 +2727,7 @@ final class AppState {
         demonstrationPoseTask?.cancel(); demonstrationPoseTask = nil
         demonstrationPoseRequest = nil; demonstrationPoseRequested = nil
         let posed = demonstrationDisplay?.pose != nil
-        demonstrationDisplay = nil
+        demonstrationDisplay = nil; demonstrationVersion = nil
         demonstrationEntry = ProjectDemonstrationEntry()
         if posed { refreshMeasurements() }
     }
@@ -2745,10 +2746,15 @@ final class AppState {
     /// displayed geometry's solids.
     private func refreshDemonstrationFrame(remapping: Bool) {
         guard var display = demonstrationDisplay else { return }
-        let previous = display.frame
-        let frame = display.demonstration.frame(at: display.moment, entry: demonstrationEntry, bounds: mesh?.bounds)
+        let previous = display.frame, nodes = partTree
+        if remapping {
+            demonstrationVersion = mesh.map {
+                ProjectDemonstrationVersion(revisionID: display.demonstration.revisionID, parts: nodes, preview: $0, pose: nil)
+            }
+        }
+        demonstrationVersion?.solidTransforms = measuredSolidTransforms
+        let frame = display.demonstration.frame(at: display.moment, entry: demonstrationEntry, version: demonstrationVersion)
         display.frame = frame
-        let nodes = partTree
         if remapping || frame.hiddenPartIDs != previous.hiddenPartIDs {
             display.hiddenSolids = frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes) }
         }
@@ -2784,6 +2790,8 @@ final class AppState {
                 guard let pose, self.demonstrationDisplay != nil, self.mesh?.stepPath == preview.stepPath else { continue }
                 self.demonstrationDisplay?.pose = pose
                 self.demonstrationDisplay?.poseRequest = positions
+                // On the way to a step, more than the parts follows the pose.
+                if self.demonstrationDisplay?.frame.transitionProgress != 1 { self.refreshDemonstrationFrame(remapping: false) }
                 self.refreshMeasurements()
             }
             if !Task.isCancelled { self?.demonstrationPoseTask = nil }

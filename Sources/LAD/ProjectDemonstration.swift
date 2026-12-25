@@ -310,6 +310,32 @@ struct ProjectDemonstrationVersion: Sendable {
         guard !hidden.isEmpty else { return all }
         return union(solidBounds.keys.filter { !hidden.contains($0) }) ?? all
     }
+
+    /// How far along its normal a plane moves to leave everything `frame`
+    /// shows behind it: the design as built, and the shown parts where the
+    /// pose and explode take them further. The margin is one percent of the
+    /// design's diagonal.
+    func distance(clearing section: ProjectRequestSection, showing frame: ProjectDemonstrationFrame) -> Double? {
+        guard bounds.count == 6, bounds.allSatisfy(\.isFinite), section.normal.count == 3, section.origin.count == 3 else { return nil }
+        let normal = ProjectDemonstration.vector(section.normal)
+        guard simd_length(normal) > 1e-12 else { return nil }
+        let unit = simd_normalize(normal)
+        /// How far along the normal a box reaches where `matrix` puts it.
+        func reach(_ box: [Double], _ matrix: simd_double4x4) -> Double {
+            let along = matrix.transpose * SIMD4(unit, 0)
+            return (0..<3).reduce(along.w) { $0 + max(box[$1] * along[$1], box[$1 + 3] * along[$1]) }
+        }
+        var farthest = reach(bounds, matrix_identity_double4x4)
+        let hidden = ProjectDemonstrationTargets.solids(ofParts: frame.hiddenPartIDs ?? [], in: parts)
+        let offsets = ProjectDemonstrationTargets.solidOffsets(frame.explodeOffsets, in: parts)
+        for (solid, placement) in ProjectDemonstrationTargets.exploding(solidTransforms, by: offsets) where !hidden.contains(solid) {
+            guard let box = solidBounds[solid], let matrix = ViewportRigidTransform.matrix(placement) else { continue }
+            farthest = max(farthest, reach(box, matrix))
+        }
+        farthest = max(farthest - simd_dot(ProjectDemonstration.vector(section.origin), unit), 0)
+        let diagonal = simd_length(SIMD3(bounds[3] - bounds[0], bounds[4] - bounds[1], bounds[5] - bounds[2]))
+        return farthest + max(diagonal * 0.01, 1e-3)
+    }
 }
 
 extension PreviewMesh {
@@ -692,11 +718,12 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     // MARK: Frames
 
     /// What the viewport shows at `moment`. The first step eases in from
-    /// `entry`. `bounds`, the version's design bounds, place a cut sliding in
-    /// or out from outside the design; without them it cuts in and out. A
-    /// saved camera or offset that staging would have refused is left out.
+    /// `entry`. `version`, with the placements shown at the moment, places a
+    /// cut sliding in or out from outside everything shown; without it the
+    /// cut appears and disappears. A saved camera or offset that staging
+    /// would have refused is left out.
     func frame(at moment: ProjectDemonstrationMoment, entry: ProjectDemonstrationEntry = .init(),
-               bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
+               version: ProjectDemonstrationVersion? = nil) -> ProjectDemonstrationFrame {
         guard !steps.isEmpty else {
             return ProjectDemonstrationFrame(step: 0, stepProgress: 1, transitionProgress: 1, highlight: [])
         }
@@ -719,7 +746,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             if let from, progress < 1 {
                 var base = entry.camera ?? CameraRig()
                 if entry.camera == nil {
-                    base.orbitCenter = bounds.flatMap(Self.center) ?? camera.rig().target
+                    base.orbitCenter = version.flatMap { Self.center($0.bounds) } ?? camera.rig().target
                 }
                 frame.camera = ProjectDemonstrationCamera(CameraTransition(from: from.rig(on: base), to: camera.rig(on: base))
                     .rig(at: progress))
@@ -731,10 +758,6 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             let from = index > 0 ? previous?.jointPositions ?? target : entry.jointPositions
             frame.jointPositions = Self.easedPositions(from: from, to: target, eased: eased)
         }
-        if scripts(.section) {
-            let from = index > 0 ? previous?.section : entry.section
-            frame.section = Self.section(from: from, to: step.section, eased: eased, bounds: bounds)
-        }
         if scripts(.explode) {
             let target = (step.explodeOffsets ?? [:]).filter { Self.isValidOffset($0.value) }
             let from = (index > 0 ? previous?.explodeOffsets ?? [:] : entry.explodeOffsets).filter { Self.isValidOffset($0.value) }
@@ -742,6 +765,12 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 let start = from[part] ?? [0, 0, 0], end = target[part] ?? [0, 0, 0]
                 let offset = eased >= 1 ? end : (0..<3).map { start[$0] + (end[$0] - start[$0]) * eased }
                 if offset.contains(where: { $0 != 0 }) { result[part] = offset }
+            }
+        }
+        if scripts(.section) {
+            let from = index > 0 ? previous?.section : entry.section
+            frame.section = Self.section(from: from, to: step.section, eased: eased) { [frame] in
+                version?.distance(clearing: $0, showing: frame)
             }
         }
         return frame
@@ -752,18 +781,19 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         return SIMD3((bounds[0] + bounds[3]) / 2, (bounds[1] + bounds[4]) / 2, (bounds[2] + bounds[5]) / 2)
     }
 
-    /// A cut slides in from outside the design and out again; a parallel cut
-    /// slides to its new offset; any other change cuts at the start.
+    /// A cut slides in from outside the design, as far as `outside` says, and
+    /// out again; a parallel cut slides to its new offset; any other change
+    /// cuts at the start.
     private static func section(from: ProjectRequestSection?, to: ProjectRequestSection?, eased: Double,
-                                bounds: [Double]?) -> ProjectRequestSection? {
+                                outside: (ProjectRequestSection) -> Double?) -> ProjectRequestSection? {
         guard from != to, eased < 1 else { return to }
         switch (from, to) {
         case (nil, let to?):
-            guard let outside = outside(to, bounds: bounds) else { return to }
-            return sliding(to, by: outside * (1 - eased))
+            guard let distance = outside(to) else { return to }
+            return sliding(to, by: distance * (1 - eased))
         case (let from?, nil):
-            guard let outside = outside(from, bounds: bounds) else { return nil }
-            return sliding(from, by: outside * eased)
+            guard let distance = outside(from) else { return nil }
+            return sliding(from, by: distance * eased)
         case (let from?, let to?):
             let a = vector(from.normal), b = vector(to.normal)
             guard simd_length(a) > 0, simd_length(b) > 0,
@@ -775,24 +805,6 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         }
     }
 
-    /// How far along its normal a plane moves to leave the whole design
-    /// behind it, with a margin of one percent of the design's diagonal.
-    private static func outside(_ section: ProjectRequestSection, bounds: [Double]?) -> Double? {
-        guard let bounds, bounds.count == 6, bounds.allSatisfy(\.isFinite), section.normal.count == 3,
-              section.origin.count == 3 else { return nil }
-        let normal = vector(section.normal)
-        guard simd_length(normal) > 1e-12 else { return nil }
-        let unit = simd_normalize(normal), origin = vector(section.origin)
-        var farthest = -Double.infinity
-        for x in [bounds[0], bounds[3]] {
-            for y in [bounds[1], bounds[4]] {
-                for z in [bounds[2], bounds[5]] { farthest = max(farthest, simd_dot(SIMD3(x, y, z) - origin, unit)) }
-            }
-        }
-        let diagonal = simd_length(SIMD3(bounds[3] - bounds[0], bounds[4] - bounds[1], bounds[5] - bounds[2]))
-        return max(farthest, 0) + max(diagonal * 0.01, 1e-3)
-    }
-
     private static func sliding(_ section: ProjectRequestSection, by distance: Double) -> ProjectRequestSection {
         guard distance != 0 else { return section }
         let unit = simd_normalize(vector(section.normal))
@@ -802,7 +814,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         return moved
     }
 
-    private static func vector(_ values: [Double]) -> SIMD3<Double> {
+    fileprivate static func vector(_ values: [Double]) -> SIMD3<Double> {
         values.count == 3 ? SIMD3(values[0], values[1], values[2]) : .zero
     }
 }

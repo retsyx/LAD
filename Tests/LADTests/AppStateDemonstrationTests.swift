@@ -166,6 +166,38 @@ final class AppStateDemonstrationTests: XCTestCase {
     }
 
     @MainActor
+    func testACutSlidesInAndOutFromOutsideEveryPartWhereItIsShown() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, identity = AssemblyPose.identityTransform
+        let cut = ProjectRequestSection(CADSectionPlane(center: SIMD3(0.1, 0, 0), origin: SIMD3(0.1, 0, 0), normal: SIMD3(1, 0, 0),
+                                                        horizontal: SIMD3(0, 1, 0))!)
+        let response = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.responseID })
+        func step(_ slide: Double, _ loose: Double, _ section: ProjectRequestSection?) -> ProjectDemonstrationStep {
+            ProjectDemonstrationStep(transition: 1, hold: 1, section: section, jointPositions: ["slide": slide],
+                                     explodeOffsets: ["loose": [loose, 0, 0]])
+        }
+        state.messages[response].demonstrations = [ProjectDemonstration(title: "Cut", revisionID: fixture.revisionID,
+            scriptedAspects: [.section, .pose, .explode], steps: [step(3, 0, nil), step(3, 0, cut), step(5, 1, nil), step(1, 9, cut), step(5, 1, nil)])]
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.responseID))
+        for (index, progress, farthest) in [(1, 0.0, 3.2), (2, 1 - 1e-6, 5.2), (3, 0, 5.2), (4, 1e-6, nil), (4, 1 - 1e-6, 5.2)] as [(Int, Double, Double?)] {
+            state.setDemonstrationMoment(ProjectDemonstrationMoment(step: index, elapsed: progress))
+            try await waitUntil { state.demonstrationDisplay?.poseRequest == state.demonstrationDisplay?.frame.jointPositions }
+            let plane = try XCTUnwrap(state.viewportDemonstrationView?.section), shown = state.viewportSolidTransforms
+            guard let farthest else {
+                XCTAssertEqual(plane.origin.x, 0.1, accuracy: 1e-3, "It leaves from the cut.")
+                continue
+            }
+            // Each part is a 0.2 mm cube at the origin that only moves along X.
+            let ends = (0..<3).map { (shown[$0] ?? identity)[3] + 0.2 }
+            XCTAssertEqual(try XCTUnwrap(ends.max()), farthest, accuracy: 1e-4)
+            XCTAssertEqual(plane.origin.x, farthest + 0.01 * 1.456021977856104, accuracy: 1e-4, "Step \(index) at \(progress)")
+        }
+        state.stopDemonstration()
+        await state.prepareToQuit()
+    }
+
+    @MainActor
     func testKeepingTheViewAdoptsTheShownPose() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

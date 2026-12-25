@@ -401,7 +401,7 @@ final class ProjectDemonstrationTests: XCTestCase {
     }
 
     func testSectionSlidesInFromOutsideTheDesignAndOutAgain() throws {
-        let cut = section(x: 2)
+        let cut = section(x: 2), built = ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, bounds: bounds)
         let demonstration = try resolve([
             ProjectDemonstrationStepSpec(caption: "Start.", transition: 0, hold: 1),
             ProjectDemonstrationStepSpec(section: .plane(cut), transition: 2, hold: 1),
@@ -409,23 +409,56 @@ final class ProjectDemonstrationTests: XCTestCase {
             ProjectDemonstrationStepSpec(section: .off, transition: 2, hold: 1)
         ])
         func origin(_ time: Double) throws -> Double {
-            try XCTUnwrap(demonstration.frame(at: time, bounds: bounds).section?.origin[0])
+            try XCTUnwrap(demonstration.frame(at: time, version: built).section?.origin[0])
         }
-        XCTAssertNil(demonstration.frame(at: 0.5, bounds: bounds).section)
+        XCTAssertNil(demonstration.frame(at: 0.5, version: built).section)
         let outside = 60 + 0.01 * simd_length(SIMD3(120.0, 80, 36))
         XCTAssertEqual(try origin(1), outside, accuracy: 1e-9, "The cut enters from just outside the design.")
         XCTAssertGreaterThan(try origin(2), 2)
         XCTAssertLessThan(try origin(2), outside)
-        XCTAssertEqual(demonstration.frame(at: 3.5, bounds: bounds).section, cut)
+        XCTAssertEqual(demonstration.frame(at: 3.5, version: built).section, cut)
         XCTAssertEqual(try origin(5), -4, accuracy: 1e-12, "A parallel cut slides to its new offset.")
         XCTAssertEqual(try origin(8), -10 + (outside + 10) * 0.5, accuracy: 1e-9)
-        XCTAssertNil(demonstration.frame(at: 9.5, bounds: bounds).section, "The cut is gone once it has left the design.")
-        XCTAssertEqual(demonstration.frame(at: 2, bounds: nil).section, cut, "Without bounds the cut appears at once.")
+        XCTAssertNil(demonstration.frame(at: 9.5, version: built).section, "The cut is gone once it has left the design.")
+        XCTAssertEqual(demonstration.frame(at: 2).section, cut, "Without bounds the cut appears at once.")
 
         let entered = try resolve([ProjectDemonstrationStepSpec(section: .off, transition: 2, hold: 1)])
         let user = ProjectDemonstrationEntry(section: cut)
-        XCTAssertEqual(entered.frame(at: 0, entry: user, bounds: bounds).section, cut, "The user's own cut slides out.")
-        XCTAssertNil(entered.frame(at: 2, entry: user, bounds: bounds).section)
+        XCTAssertEqual(entered.frame(at: 0, entry: user, version: built).section, cut, "The user's own cut slides out.")
+        XCTAssertNil(entered.frame(at: 2, entry: user, version: built).section)
+    }
+
+    func testASectionSlidesPastPartsThePoseAndExplodeMoveAway() throws {
+        let cut = section(x: 2), solids = [0: [-60.0, -40, 0, 60, 40, 20], 1: [-60, -40, 20, 60, 40, 36], 2: [40, -5, 5, 50, 5, 9], 3: [-20, -10, 2, 20, 10, 4]]
+        let margin = 0.01 * simd_length(SIMD3(120.0, 80, 36)), ordinary = 60 + margin
+        /// A quarter turn about +Z, then 200 along +X.
+        let turned: [Double] = [0, -1, 0, 200, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        // Where the cut starts sliding in, arrives, and stops sliding out.
+        func slide(explode: [ProjectDemonstrationExplode] = [], hide: [String]? = nil, placements: [Int: [Double]] = [:],
+                   normal: Double = 1) throws -> [Double] {
+            var plane = cut
+            plane.normal = [normal, 0, 0]
+            let demonstration = try resolve([
+                ProjectDemonstrationStepSpec(hide: hide, explode: explode, transition: 0, hold: 1),
+                ProjectDemonstrationStepSpec(section: .plane(plane), transition: 2, hold: 1),
+                ProjectDemonstrationStepSpec(section: .off, transition: 2, hold: 1)])
+            let version = ProjectDemonstrationVersion(revisionID: revisionID, parts: hierarchy, bounds: bounds, solidBounds: solids,
+                                                      solidTransforms: placements)
+            return try [1, 3, 6 - 1e-5].map { try XCTUnwrap(demonstration.frame(at: $0, version: version).section?.origin[0]) }
+        }
+        func assertSlide(_ shown: [Double], _ outside: Double, _ message: String) {
+            for (value, expected) in zip(shown, [outside, 2, outside]) { XCTAssertEqual(value, expected, accuracy: 1e-6, message) }
+        }
+        let lid = ProjectDemonstrationExplode(parts: ["lid"], offset: [150, 0, 0])
+        assertSlide(try slide(), ordinary, "The design as built.")
+        assertSlide(try slide(placements: [0: AssemblyPose.identityTransform]), ordinary, "A pose that moves nothing.")
+        assertSlide(try slide(explode: [lid]), 210 + margin, "The lid ends 150 further along.")
+        assertSlide(try slide(placements: [1: turned]), 240 + margin, "The turned lid is 80 wide, about 200.")
+        assertSlide(try slide(explode: [lid], placements: [1: turned]), 390 + margin, "An explode applies after the pose.")
+        assertSlide(try slide(explode: [lid], hide: ["lid"]), ordinary, "A hidden part leaves the slide alone.")
+        assertSlide(try slide(explode: [lid], placements: [1: turned], normal: -1), -ordinary, "It moved away on the side that is kept.")
+        assertSlide(try slide(explode: [ProjectDemonstrationExplode(parts: ["lid"], offset: [-150, 0, 0])], normal: -1), -210 - margin,
+                    "The other direction.")
     }
 
     func testVisibilityHighlightAndCaptionFollowTheCurrentStep() throws {
@@ -673,8 +706,9 @@ extension ProjectDemonstrationCameraRequest {
 
 extension ProjectDemonstration {
     /// What the viewport shows `time` seconds from the beginning.
-    func frame(at time: Double, entry: ProjectDemonstrationEntry = .init(), bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
-        frame(at: moment(at: time), entry: entry, bounds: bounds)
+    func frame(at time: Double, entry: ProjectDemonstrationEntry = .init(),
+               version: ProjectDemonstrationVersion? = nil) -> ProjectDemonstrationFrame {
+        frame(at: moment(at: time), entry: entry, version: version)
     }
 
     /// Seconds from the beginning to the moment `transitionProgress` of the way into the step's transition.

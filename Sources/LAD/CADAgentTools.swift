@@ -2657,8 +2657,8 @@ final class CADAgentTools {
         var camera = ProjectDemonstrationCamera.fittedIsometric(bounds: shown)?.rig()
         camera?.adoptBounds(shown)
         let entry = ProjectDemonstrationEntry(camera: camera, jointPositions: preview.assemblyPose?.positions ?? [:])
-        let frame = demonstration.frame(at: demonstration.moment(ofStep: index, transitionProgress: progress), entry: entry,
-                                        bounds: preview.bounds)
+        let moment = demonstration.moment(ofStep: index, transitionProgress: progress)
+        var frame = demonstration.frame(at: moment, entry: entry)
         if let pose = staged.poses[index] {
             preview.assemblyPose = pose
             if let positions = frame.jointPositions, positions != step.jointPositions, let motion = preview.assemblyMotion {
@@ -2672,6 +2672,9 @@ final class CADAgentTools {
             }
         }
         let nodes = artifact.parts
+        // The rest of the frame follows the solved pose.
+        frame = demonstration.frame(at: moment, entry: entry, version: ProjectDemonstrationVersion(
+            revisionID: demonstration.revisionID, parts: nodes, preview: preview, pose: preview.assemblyPose))
         let highlight = ProjectDemonstrationTargets.highlight(frame.highlight, dimensions: frame.dimensions, nodes: nodes,
                                                               topology: preview.topology, solidCount: preview.solids)
         return DemonstrationScene(frame: frame, preview: preview, camera: frame.camera?.agentCamera,
