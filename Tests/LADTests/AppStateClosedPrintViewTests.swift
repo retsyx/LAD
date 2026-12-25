@@ -178,14 +178,17 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         return try XCTUnwrap(builds().first(where: \.isRunning))
     }
 
-    /// A failure says what the designs and the build folders show, since a
-    /// CI log is all there is of a run there.
+    /// A failure says what the designs, the build folders and the process's
+    /// threads show, since a CI log is all there is of a run there.
     @MainActor
     private func wait(_ failure: String, designs: [(String, () -> AppState?)] = [], until condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
         while !condition() {
             guard ContinuousClock.now < deadline else {
-                throw LADError.message(([failure] + designs.map { describe($0, $1()) } + [describeBuildFolders()]).joined(separator: "\n"))
+                // Before anything ends. The output keeps the stacks' lines.
+                FileHandle.standardError.write(Data("Threads of the test process as it gave up:\n\(describeThreads())\n".utf8))
+                let processors = "Active processors: \(ProcessInfo.processInfo.activeProcessorCount). The threads are in the test's output."
+                throw LADError.message(([failure] + designs.map { describe($0, $1()) } + [describeBuildFolders(), processors]).joined(separator: "\n"))
             }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -197,6 +200,62 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         return "\(name): printing version \(state.printVersionView ? "on" : "off")"
             + (state.isPreparingPrintView ? ", being prepared" : "") + (state.isWorking ? ", working" : "")
             + ", error: \(state.error ?? "none")"
+    }
+
+    /// Every thread of this process, by `sample`: the innermost frames of
+    /// its busiest stack, alike threads once. Whether Swift's threads wait on
+    /// something shows there. This thread waits for `sample` outside Swift's
+    /// threads, and a file takes its report, so no full pipe can stop it.
+    private func describeThreads() -> String {
+        let folder = FileManager.default.temporaryDirectory
+        let report = folder.appendingPathComponent("LAD-threads-\(UUID()).txt"), errors = folder.appendingPathComponent("LAD-threads-\(UUID()).log")
+        defer { try? FileManager.default.removeItem(at: report); try? FileManager.default.removeItem(at: errors) }
+        FileManager.default.createFile(atPath: errors.path, contents: nil)
+        let sample = Process()
+        sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+        sample.arguments = [String(getpid()), "1", "-mayDie", "-file", report.path]
+        sample.standardOutput = FileHandle.nullDevice
+        sample.standardError = try? FileHandle(forWritingTo: errors)
+        do { try sample.run() } catch { return "The threads could not be sampled: \(error.localizedDescription)" }
+        sample.waitUntilExit()
+        guard sample.terminationStatus == 0, let text = try? String(contentsOf: report, encoding: .utf8) else {
+            let reason = ((try? String(contentsOf: errors, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return "The threads could not be sampled: sample ended with \(sample.terminationStatus). \(reason.prefix(1_000))"
+        }
+        return Self.innermostStacks(in: text)
+    }
+
+    /// The threads of a `sample` report, each with the innermost `frames` of
+    /// its busiest stack, outermost first. Alike threads are listed once.
+    private static func innermostStacks(in report: String, frames: Int = 10) -> String {
+        var threads: [(name: String, frames: [String])] = []
+        var inGraph = false, depth = Int.max
+        for line in report.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("Call graph:") { inGraph = true; continue }
+            guard inGraph else { continue }
+            guard !line.allSatisfy(\.isWhitespace) else { break }
+            // An indented count of samples, then a thread or a frame.
+            let body = line.drop { " +!:|".contains($0) }, indent = line.count - body.count
+            let text = body.drop(while: \.isNumber).trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("Thread_") {
+                let name = text.drop { !$0.isWhitespace && $0 != ":" }.trimmingCharacters(in: CharacterSet(charactersIn: " :"))
+                threads.append((name.isEmpty ? "A thread" : name, []))
+                depth = indent
+            } else if indent > depth, !threads.isEmpty {
+                // A frame's first callee is its busiest.
+                depth = indent
+                let frame = text.range(of: "  [0x").map { String(text[..<$0.lowerBound]) } ?? text
+                threads[threads.count - 1].frames.append(String(frame.prefix(200)))
+            } else { depth = Int.max }
+        }
+        guard !threads.isEmpty else { return "The sample report has no threads:\n\(report.prefix(2_000))" }
+        var alike: [(stack: String, count: Int)] = []
+        for thread in threads {
+            let shown = thread.frames.suffix(frames)
+            let stack = ([thread.name] + (shown.count < thread.frames.count ? ["    …"] : []) + shown.map { "    \($0)" }).joined(separator: "\n")
+            if let index = alike.firstIndex(where: { $0.stack == stack }) { alike[index].count += 1 } else { alike.append((stack, 1)) }
+        }
+        return alike.map { $0.count == 1 ? $0.stack : "\($0.count) threads: \($0.stack)" }.joined(separator: "\n")
     }
 
     /// Each build folder's files and the end of its worker's log.
