@@ -302,7 +302,6 @@ final class EngineService {
     private struct PreparedBuildWorker {
         let python: String
         let artifacts: EngineBuildArtifacts
-        let start: URL
         let job: EngineProcessJob
     }
     private var preparedWorker: PreparedBuildWorker?
@@ -1055,27 +1054,15 @@ final class EngineService {
         if let prepared {
             var options: [String: Any] = ["threads": workerThreads, "deferStep": true, "verifyLater": verifyLater]
             options["validatedHash"] = hash
-            let data = try JSONSerialization.data(withJSONObject: options)
-            let began = await withTaskCancellationHandler {
-                await Task.detached(priority: .userInitiated) {
-                    (try? prepared.job.begin(options: data, at: prepared.start)) != nil
-                }.value
-            } onCancel: {
-                prepared.job.cancel()
-            }
-            let canceled = token != generation || Task.isCancelled
-            if began, !canceled {
+            do {
+                try prepared.job.begin(options: JSONSerialization.data(withJSONObject: options))
                 task = prepared.job
                 preparedBuilds += 1
-            } else {
+            } catch {
+                // Its process ended while waiting; launch this build normally.
                 prepared.job.discard()
             }
-            guard !canceled else {
-                prepareBuildWorker(python: python)
-                throw CancellationError()
-            }
         }
-        // A prepared worker's process can end while it waits.
         if task == nil {
             let python = try await CADRuntimeManager.resolvePython(python)
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
@@ -1114,8 +1101,9 @@ final class EngineService {
     }
 
     /// A worker process for `arguments`, in the program sandbox when `sandboxed`.
+    /// `handOver` is the app's end of the FIFO that gives a prepared worker its build.
     private static func workerJob(python: String, sandboxed: Bool, arguments: [String],
-                                  artifacts: EngineBuildArtifacts) throws -> EngineProcessJob {
+                                  artifacts: EngineBuildArtifacts, handOver: FileHandle? = nil) throws -> EngineProcessJob {
         let folder = artifacts.folder
         let launch = try workerLaunch(python: python)
         let executable: URL
@@ -1127,7 +1115,8 @@ final class EngineService {
             launchArguments = [launch.worker.path] + arguments
         }
         let environment = try workerEnvironment(folder: folder, launch: launch)
-        return try EngineProcessJob(executable: executable, arguments: launchArguments, artifacts: artifacts, environment: environment)
+        return try EngineProcessJob(executable: executable, arguments: launchArguments, artifacts: artifacts,
+                                    environment: environment, handOver: handOver)
     }
 
     /// `worker.py` with `arguments` in the program sandbox, which lets it write
@@ -1165,12 +1154,14 @@ final class EngineService {
                 let artifacts = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID(), containsSTEP: false)
                 let start = artifacts.folder.appendingPathComponent("start")
                 guard mkfifo(start.path, 0o600) == 0 else { return }
+                let descriptor = Darwin.open(start.path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                guard descriptor >= 0 else { return }
                 let job = try Self.workerJob(python: resolved, sandboxed: true,
                                              arguments: ["--await-build", start.path, "--output", artifacts.folder.path],
-                                             artifacts: artifacts)
+                                             artifacts: artifacts, handOver: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
                 try await Task.detached(priority: .utility) { try job.start() }.value
                 preparedWorker?.job.discard()
-                preparedWorker = PreparedBuildWorker(python: python, artifacts: artifacts, start: start, job: job)
+                preparedWorker = PreparedBuildWorker(python: python, artifacts: artifacts, job: job)
                 preparedWorkerExpiry?.cancel()
                 preparedWorkerExpiry = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(300))
@@ -1416,9 +1407,16 @@ private final class EngineProcessJob: @unchecked Sendable {
     private let directory: URL
     private let artifacts: EngineBuildArtifacts
     private let workerInput: FileHandle
+    /// Open for reading and writing from before a prepared worker's process
+    /// starts until it has ended. macOS can fail to tell a FIFO's reader that
+    /// its writer closed it, so neither side waits for the other to open or
+    /// close it.
+    private let handOver: FileHandle?
 
-    init(executable: URL, arguments: [String], artifacts: EngineBuildArtifacts, environment: [String: String]) throws {
+    init(executable: URL, arguments: [String], artifacts: EngineBuildArtifacts, environment: [String: String],
+         handOver: FileHandle?) throws {
         self.artifacts = artifacts
+        self.handOver = handOver
         directory = artifacts.folder
         workerInput = try artifacts.workerInput()
         processGuard = EngineProcessGuard(process, executable: executable, arguments: arguments,
@@ -1461,28 +1459,23 @@ private final class EngineProcessJob: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { [self] in
             while lock.withLock({ launched && process.isRunning }) { Thread.sleep(forTimeInterval: 0.03) }
             lock.withLock { finished = true }
-            try? workerInput.close()
+            closeInputs()
         }
     }
 
-    /// Deliver a prepared worker's build options through its private FIFO,
-    /// waiting while it finishes loading the CAD runtime.
-    func begin(options: Data, at start: URL) throws {
-        guard options.count <= Int(PIPE_BUF) else { throw LADError.message("The CAD build options are too large.") }
-        var descriptor: Int32 = -1
-        while descriptor < 0 {
-            descriptor = Darwin.open(start.path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-            // ENXIO: the worker has not opened its end yet.
-            if descriptor < 0 {
-                guard errno == ENXIO, isRunning, !lock.withLock({ cancelled }) else {
-                    throw LADError.message("The prepared CAD worker stopped before its build.")
-                }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-        }
-        defer { Darwin.close(descriptor) }
-        let written = options.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
-        guard written == options.count else { throw LADError.message("The prepared CAD worker did not accept its build.") }
+    private func closeInputs() {
+        try? workerInput.close()
+        try? handOver?.close()
+    }
+
+    /// Hand a prepared worker its build's options, a line it reads once it has
+    /// loaded the CAD runtime. `run` then awaits the build.
+    func begin(options: Data) throws {
+        let line = options + [0x0A]
+        guard let handOver, line.count <= Int(PIPE_BUF) else { throw LADError.message("The CAD build options are too large.") }
+        guard isRunning else { throw LADError.message("The prepared CAD worker stopped before its build.") }
+        let written = line.withUnsafeBytes { Darwin.write(handOver.fileDescriptor, $0.baseAddress, $0.count) }
+        guard written == line.count else { throw LADError.message("The prepared CAD worker did not accept its build.") }
     }
 
     /// Stop the program once it exceeds `limits`. Its folder already holds
@@ -1496,7 +1489,7 @@ private final class EngineProcessJob: @unchecked Sendable {
     func run(for time: Duration, by now: @escaping @Sendable () -> Duration) async throws -> EngineProcessEnd {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                defer { try? workerInput.close() }
+                defer { closeInputs() }
                 do {
                     if !lock.withLock({ launched }) { try start() }
                     let deadline = now() + time

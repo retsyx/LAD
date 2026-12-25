@@ -284,12 +284,14 @@ when the server uses more than a build's memory limit.
 
 Preview builds usually run in a sandboxed worker started before they are
 requested. `worker.py --await-build <fifo> --output <folder>` loads CadQuery,
-then reads one build's options (`threads`, `deferStep`, `verifyLater`,
-`validatedHash`) from the private FIFO the app created in that build folder,
-after the app has staged `request.json` there. Each process still runs exactly
-one program under the same sandbox profile, launched and reaped by its own
-thread. The app prepares the next worker when a build finishes or the agent
-calls `lad_runtime`, and stops an unused one after five minutes.
+then reads one line with a build's options (`threads`, `deferStep`,
+`verifyLater`, `validatedHash`) from the private FIFO the app created in that
+build folder, after the app has staged `request.json` there. The app keeps the
+FIFO open from before the worker starts until it ends, so the worker must not
+read to its end. Each process still runs exactly one program under the same
+sandbox profile, launched and reaped by its own thread. The app prepares the
+next worker when a build finishes or the agent calls `lad_runtime`, and stops an
+unused one after five minutes.
 
 A preview build with `--defer-step --verify-later` skips the exact BRep/shell
 checks and STEP roundtrip, still checking closed solids, positive volumes and

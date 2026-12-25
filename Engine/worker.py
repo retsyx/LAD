@@ -11355,13 +11355,14 @@ def await_build(start):
 
     The app starts a sandboxed worker before its next build is requested, so
     Python, CadQuery and NumPy are already imported when it is. The app stages
-    the request in the output directory and writes the options to this private
-    FIFO. The worker runs exactly one program.
+    the request in the output directory and writes the options as one line to
+    this private FIFO, whose other end it keeps open. The worker runs exactly
+    one program.
     """
     import cadquery  # noqa: F401 -- the import this worker loads ahead of its build
     import numpy  # noqa: F401
     with open(start, "rb") as stream:
-        options = json.loads(stream.read(4_096))
+        options = json.loads(stream.readline(4_096))
     if (not isinstance(options, dict) or set(options) - BUILD_OPTIONS
             or isinstance(options.get("threads"), bool) or not isinstance(options.get("threads"), int)
             or any(not isinstance(options.get(name, False), bool) for name in ("deferStep", "verifyLater"))

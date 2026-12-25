@@ -19,6 +19,9 @@ class AwaitBuildTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder)
         self.start = self.folder / "start"
         os.mkfifo(self.start, 0o600)
+        # Like the app, which keeps its end open while the worker lives.
+        self.app = open(os.open(self.start, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0)
+        self.addCleanup(self.app.close)
 
     def launch(self):
         process = subprocess.Popen([sys.executable, str(WORKER), "--await-build", str(self.start), "--output", str(self.folder)],
@@ -28,8 +31,7 @@ class AwaitBuildTests(unittest.TestCase):
         return process
 
     def send(self, options):
-        with open(self.start, "w") as stream:
-            json.dump(options, stream)
+        self.app.write(json.dumps(options).encode() + b"\n")
 
     def test_waits_for_its_options_then_runs_the_staged_build(self):
         process = self.launch()

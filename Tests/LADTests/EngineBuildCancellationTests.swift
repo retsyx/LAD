@@ -20,6 +20,7 @@ final class EngineBuildCancellationTests: XCTestCase {
 
     @MainActor
     func testACanceledBuildEndsItsProcessWhateverThatIsDoing() async throws {
+        let pipes = Self.openPipes
         for ahead in [true, false] {
             for stage in [Stage.asking, .loading, .running] {
                 for byItsCaller in [true, false] {
@@ -36,6 +37,7 @@ final class EngineBuildCancellationTests: XCTestCase {
             }
         }
         try await waitUntil("every folder is removed") { try self.folders().isEmpty }
+        try await waitUntil("every pipe is closed") { Self.openPipes <= pipes }
     }
 
     /// A build that gives way to another while its worker loads stays ended,
@@ -138,6 +140,14 @@ final class EngineBuildCancellationTests: XCTestCase {
     }
 
     private static func isAlive(_ pid: pid_t) -> Bool { Darwin.kill(pid, 0) == 0 }
+
+    /// How many ends of pipes, named ones too, this process holds open.
+    private static var openPipes: Int {
+        (0..<getdtablesize()).count {
+            var info = stat()
+            return fstat($0, &info) == 0 && info.st_mode & S_IFMT == S_IFIFO
+        }
+    }
 
     /// The build folders, or those that hold a file of this name.
     private func folders(with name: String? = nil) throws -> Set<URL> {
