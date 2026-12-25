@@ -15,14 +15,14 @@ final class ExternalAgentWindowTests: XCTestCase {
             let task = try await rig.begin(state)
             var shown = try await rig.call("lad_screenshot", task)
             XCTAssertEqual(shown["source"] as? String, "The user's viewport now")
-            XCTAssertEqual(size(shown, in: first), NSSize(width: 400, height: 300))
+            XCTAssertEqual(pixels(shown), image(of: NSSize(width: 400, height: 300), in: first))
 
             if replacing { try await rig.replace(first) } else { first.close() }
             shown = try await rig.call("lad_task_status", task)
             XCTAssertEqual(shown["status"] as? String, "running", "\(replacing)")
             shown = try await rig.call("lad_screenshot", task)
             XCTAssertEqual(shown["source"] as? String, "The user's viewport now")
-            XCTAssertEqual(size(shown, in: second), NSSize(width: 320, height: 200), "\(replacing)")
+            XCTAssertEqual(pixels(shown), image(of: NSSize(width: 320, height: 200), in: second), "\(replacing)")
 
             if replacing { try await rig.replace(second) } else { second.close() }
             XCTAssertEqual(state.taskAudits.map(\.status), ["canceled"], "\(replacing)")
@@ -31,9 +31,17 @@ final class ExternalAgentWindowTests: XCTestCase {
         }
     }
 
-    private func size(_ screenshot: [String: Any], in window: NSWindow) -> NSSize {
-        NSSize(width: CGFloat(screenshot["width"] as? Int ?? 0) / window.backingScaleFactor,
-               height: CGFloat(screenshot["height"] as? Int ?? 0) / window.backingScaleFactor)
+    private func pixels(_ screenshot: [String: Any]) -> [Int] {
+        [screenshot["width"] as? Int ?? 0, screenshot["height"] as? Int ?? 0]
+    }
+
+    /// The pixel size of a screenshot of a viewport this size in the window:
+    /// its pixels on the screen, with a side shorter than lad_render accepts
+    /// made long enough, as at 1x.
+    private func image(of size: NSSize, in window: NSWindow) -> [Int] {
+        let scale = Double(window.backingScaleFactor)
+        let pixels = CADAgentRenderer.renderSize(width: Double(size.width) * scale, height: Double(size.height) * scale)
+        return [pixels.width, pixels.height]
     }
 
     func testACallGoesOnWhenOneOfTheWindowsCloses() async throws {
