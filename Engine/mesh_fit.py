@@ -6,8 +6,10 @@ continuations and sampled diagnostics are kept separate throughout.
 from __future__ import annotations
 
 import copy
+import functools
 import heapq
 import itertools
+import json
 import math
 
 import numpy as np
@@ -24,7 +26,7 @@ SUPPORTED=set(FAMILIES)
 # Where the evidence has sections, these explain their curves. They never explain the surface that was cut.
 CURVES={"line","circle"}
 RECOGNIZED={"torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"}
-# These come from sections. A constraint can check them, but not move them.
+# These are read from sections of the mesh. Other members move to them, and a fixed value only gives them another frame.
 GENERATED={"profile","extrusion","revolution"}
 DIRECTIONS={"axis","normal","direction","x_direction"}
 # What a constraint can fix, and the shape of its value.
@@ -452,12 +454,20 @@ def _explains(support,partial):
     return support[2] is not None and (partial or bool(support[0].all()))
 
 
-def _profiles_from_sections(evidence,tolerance,allowance):
-    """The first section's outline, once for each reading of it, with the greatest deviation and no differing triangles."""
+def _profiles_from_sections(evidence,tolerance,allowance,given=None):
+    """The first section's outline, once for each reading of it, with the greatest deviation and no differing triangles.
+
+    In a given frame it has the same place, as far as the plane of that frame allows.
+    """
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source")]
     section=next((s for s in sections if s.get("curves")),None)
     if section is None or section.get("branches"):return []
-    origin=np.asarray(section["plane"]["origin"]);normal=_unit(section["plane"]["normal"]);x=_unit(section["frame"]["x_direction"]);y=np.cross(normal,x)
+    given=given or {**section["plane"],"x_direction":section["frame"]["x_direction"]};points=np.vstack([curve["points"] for curve in section["curves"]])
+    away=lambda plane:float(np.abs((points-np.asarray(plane["origin"]))@_unit(plane["normal"])).max());lift=away(given)
+    if lift<=away(section["plane"])+tolerance*.01:lift=0.
+    if lift>tolerance:raise EvidenceError("CONSTRAINT_CONFLICT",f"the profile is then {lift:.3g} mm from its section, more than the {tolerance:.3g} mm allowed")
+    within=lambda limit:math.sqrt(max(limit**2-lift**2,1e-6*limit**2))
+    origin=np.asarray(given["origin"]);normal=_unit(given["normal"]);x=_unit(given["x_direction"]);y=np.cross(normal,x)
     outlines=[]
     for curve in section["curves"]:
         p=np.asarray(curve["points"],float);q=np.column_stack(((p-origin)@x,(p-origin)@y));closed=bool(curve.get("closed"))
@@ -465,12 +475,12 @@ def _profiles_from_sections(evidence,tolerance,allowance):
         if len(q)<2:return []
         outlines.append((q,closed))
     result=[]
-    for fitted,error in _fit_outlines(outlines,tolerance,allowance):
+    for fitted,error in _fit_outlines(outlines,within(tolerance),within(allowance)):
         # Nesting is an observed planar relationship; loops remain individually
         # addressable and are not silently filled into an arbitrary sketch.
         loops=[{"closed":closed,"segments":segments,"observed":True,"inferred_closing_segment":False,"role":"unclassified_nested_or_disconnected" if i else "outer"}
                for i,((_,closed),segments) in enumerate(zip(outlines,fitted))]
-        result.append(({"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},error,[]))
+        result.append(({"kind":"profile","origin":origin.tolist(),"normal":normal.tolist(),"x_direction":x.tolist(),"loops":loops},math.hypot(error,lift),[]))
     return result
 
 
@@ -800,18 +810,20 @@ def _angles_covered(faces,axis,x,y,eps):
     return merged
 
 
-def _revolution(context,evidence,tolerance,allowance,partial):
-    """Readings of the selected surface as one that is turned about an axis, each with the depth of coarse chords; and what leaves it."""
+def _revolution(context,evidence,tolerance,allowance,partial,given=None):
+    """Readings of the selected surface as one that is turned about an axis, the best or a given one, each with the depth of coarse chords; and what leaves it."""
     analysis=_analysis(context);selection=_selection(evidence,context,None);ids,faces,whole=_selected_triangles(analysis,selection)
     across=np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0]);areas=np.linalg.norm(across,axis=1)/2;chosen=np.flatnonzero(areas>1e-12*areas.max(initial=0))
     if len(chosen)<4:return [],None
-    middle=areas@faces.mean(axis=1)/areas.sum();size=float(np.linalg.norm(np.ptp(faces.reshape(-1,3),axis=0)));eps=tolerance*.01;best=None
+    middle=areas@faces.mean(axis=1)/areas.sum();size=float(np.linalg.norm(np.ptp(faces.reshape(-1,3),axis=0)));eps=tolerance*.01;best=None;about="About this axis" if given else "About the best axis found"
     chosen=np.random.default_rng(0).permutation(chosen)[:5000]
     some=faces[chosen];normals=across[chosen]/(2*areas[chosen,None]);weights=areas[chosen]/areas[chosen].sum()
     meridian=lambda center,axis,radial:_meridian(analysis,selection,ids,faces,center,axis,radial,eps)
-    for center,axis in _turning_axes(some.mean(axis=1)-middle,normals,weights,size):
-        center,axis=_settled_axis(meridian,some,normals,weights,center+middle,axis,tolerance)
-        axis=_unit(np.where(np.abs(axis)*size<eps*.1,0,axis));axis=_canonical(axis);x,y,_=_frame(axis);center=center+axis*((middle-center)@axis)
+    for center,axis in [(np.asarray(given["origin"],float),_unit(given["axis"]))] if given else _turning_axes(some.mean(axis=1)-middle,normals,weights,size):
+        if not given:
+            center,axis=_settled_axis(meridian,some,normals,weights,center+middle,axis,tolerance)
+            axis=_canonical(_unit(np.where(np.abs(axis)*size<eps*.1,0,axis)));center=center+axis*((middle-center)@axis)
+        x,y,_=_frame(axis)
         covered=_angles_covered(faces-center,axis,x,y,eps)
         if not covered:continue
         spans=np.array(covered);widths=np.cumsum(spans[:,1]-spans[:,0]);sections=[]
@@ -829,18 +841,20 @@ def _revolution(context,evidence,tolerance,allowance,partial):
                 fitted=_trued(fitted,tolerance*.1);segments=[segment for loop in fitted for segment in loop];others=[other for _,other in sections if other is not outlines]
                 reach,depth,wrong,distance,flush,apart=_turned_deviation(segments,outlines,others,faces-center,whole,axis,tolerance,allowance)
                 share=float(areas[wrong].sum()/areas.sum());mismatch=None
-                if share:mismatch=f"About the best axis found, {int(wrong.sum())} triangles with {share:.2%} of the area leave the turned outline by up to {float(distance[wrong].max()):.3g} mm, more than the {tolerance:.3g} mm allowed."+" Their corners lie on it: this is a flat, or a coarse part of the mesh."*bool(flush[wrong].all())
-                elif apart:mismatch=f"About the best axis found, the outline at one angle is up to {apart:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
+                if share:mismatch=f"{about}, {int(wrong.sum())} triangles with {share:.2%} of the area leave the turned outline by up to {float(distance[wrong].max()):.3g} mm, more than the {tolerance:.3g} mm allowed."+" Their corners lie on it: this is a flat, or a coarse part of the mesh."*bool(flush[wrong].all())
+                elif apart:mismatch=f"{about}, the outline at one angle is up to {apart:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
                 loops=[{"closed":closed,"segments":loop,"observed":True,"role":"unclassified","inferred_axis_closure":inferred} for (_,closed,inferred),loop in zip(outlines,fitted)]
-                geometry={"kind":"revolution","origin":center.tolist(),"axis":axis.tolist(),"x_direction":radial.tolist(),
-                          "profile":{"kind":"profile","origin":center.tolist(),"normal":np.cross(radial,axis).tolist(),"x_direction":radial.tolist(),"loops":loops},"observed_angle_intervals":covered}
+                plane=_unit(given["x_direction"]) if given else radial
+                geometry={"kind":"revolution","origin":center.tolist(),"axis":axis.tolist(),"x_direction":plane.tolist(),
+                          "profile":{"kind":"profile","origin":center.tolist(),"normal":np.cross(plane,axis).tolist(),"x_direction":plane.tolist(),"loops":loops},"observed_angle_intervals":covered}
                 differing=[{"triangle_id":int(tid),"distance":float(value),"category":"revolution_surface_check"} for tid,value in zip(ids[wrong],distance[wrong])]
                 reading=((geometry,max(error,reach),differing),max(depth,error if error>allowance else 0.))
                 if not mismatch:agreed.append(reading)
                 elif best is None or (share,apart)<best[0]:best=(share,apart),reading,mismatch
             if agreed:return agreed,None
     # An axis that most of the surface does not turn about says nothing.
-    if not best or best[0][0]>.5:return [],None
+    if not best or best[0][0]>.5:return [],"Most of the surface does not turn about this axis." if given else None
+    if given:return [best[1]] if partial else [],best[2]
     return [best[1]] if partial else [],best[2]+" Fit a selection of turned surfaces only. fit_policy allow_partial accepts the revolution and lists the triangles that differ."
 
 
@@ -875,19 +889,28 @@ def _straight_chords(depth,family,allowance,identity):
                       "Use the arcs only where the design is known to be round; no part made with them can agree with this mesh.",evidence_refs=[identity])
 
 
-def _generated_candidates(family,evidence,tolerance,context,partial):
-    """Each reading of the evidence as this family: its geometry, greatest deviation, ambiguities and differing triangles; and diagnostics."""
+def _generated_candidates(family,evidence,tolerance,context,partial,given=None):
+    """Each reading of the evidence as this family: its geometry, greatest deviation, ambiguities and differing triangles; and diagnostics.
+
+    Given a geometry, its frame, axis or direction is kept, and everything else read from the mesh.
+    """
     allowance=max(tolerance,float(context.get("max_deviation",0)))
-    if family=="revolution":found,mismatch=_revolution(context,evidence,tolerance,allowance,partial)
-    else:found=[(reading,reading[1] if reading[1]>allowance else 0.) for reading in _profiles_from_sections(evidence,tolerance,allowance)]
+    if family=="revolution":found,mismatch=_revolution(context,evidence,tolerance,allowance,partial,given)
+    else:found=[(reading,reading[1] if reading[1]>allowance else 0.) for reading in _profiles_from_sections(evidence,tolerance,allowance,given if family=="profile" else None)]
     notes=[];deepest=max((depth for _,depth in found),default=0)
     if deepest:notes=[_straight_chords(deepest,family,allowance,evidence.get("id"))]
     if family=="extrusion":
-        checked=[(*_extrusion(context,evidence,geometry,error,tolerance),depth) for (geometry,error,_),depth in found]
+        checked=[(*_extrusion(context,evidence,geometry,error,tolerance,given and given["direction"]),depth) for (geometry,error,_),depth in found]
         found=[(reading,depth) for reading,mismatch,depth in checked if reading and (partial or not mismatch)]
         mismatch=next((text for _,text,_ in checked if text),None) if partial or not found else None
     if family!="profile" and mismatch:notes.append(diagnostic("NOT_ONE_"+family.upper(),mismatch,evidence_refs=[evidence.get("id")]))
     return [(geometry,error,["unobserved_extents"]+["arcs_or_straight_sides"]*(depth>0),differing) for (geometry,error,differing),depth in found],notes
+
+
+def _generated_report(reading):
+    """What a member says of one reading."""
+    geometry,error,ambiguity,differing=reading
+    return {"geometry":geometry,"fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity},"unresolved_evidence":differing}
 
 
 def _outline_distance(points,outlines):
@@ -898,8 +921,11 @@ def _outline_distance(points,outlines):
     return np.concatenate(result)
 
 
-def _extrusion(context,evidence,geometry,error,tolerance):
-    """The profile extruded through all sections, its greatest deviation and the triangles that leave it; and what is wrong with it."""
+def _extrusion(context,evidence,geometry,error,tolerance,given=None):
+    """The profile extruded through all sections, its greatest deviation and the triangles that leave it; and what is wrong with it.
+
+    It runs along the normal of the profile, or along a given direction, which can be the opposite one or lean.
+    """
     sections=[s for s in evidence.get("sections",[]) if s.get("source") in ("reference","source") and s.get("curves")]
     if len(sections)<2 or any(not loop["closed"] for loop in geometry["loops"]):return None,None
     normal=_unit(geometry["normal"]);origin=np.asarray(geometry["origin"]);x=_unit(geometry["x_direction"]);frame=np.column_stack((x,np.cross(normal,x)))
@@ -907,7 +933,14 @@ def _extrusion(context,evidence,geometry,error,tolerance):
         return None,"The sections are not parallel, or have different numbers of closed outlines. An extrusion has the same outlines at every height."
     levels=np.array([float((np.asarray(s["plane"]["origin"])-origin)@normal) for s in sections]);low,high=float(levels.min()),float(levels.max())
     if high-low<=tolerance:return None,None
-    outlines=[[(np.asarray(curve["points"],float)-origin)@frame for curve in s["curves"]] for s in sections]
+    direction,along,lean=normal,1.,np.zeros(2)
+    if given:
+        direction=_unit(given);along=float(direction@normal)
+        if abs(along)<1e-9:return None,"This direction runs along the sections, not through them."
+        lean=direction@frame/along
+    # Points are compared where the direction meets the plane of the profile.
+    flattened=lambda points:(points-origin)@frame-((points-origin)@normal)[...,None]*lean
+    outlines=[[flattened(np.asarray(curve["points"],float)) for curve in s["curves"]] for s in sections]
     between=lambda loops:np.vstack([np.vstack((loop,(loop+np.roll(loop,-1,axis=0))/2)) for loop in loops])
     segments=[segment for loop in geometry["loops"] for segment in loop["segments"]]
     # Corners stay within the tolerance. Between them the surface may leave an arc by as much as the first section's chords do.
@@ -918,7 +951,7 @@ def _extrusion(context,evidence,geometry,error,tolerance):
         if level!=levels[0]:slope=max(slope,float(max(_outline_distance(between(loops),outlines[0]).max(),missing.max())/abs(level-levels[0])))
     if worst:mismatch=f"The outline at one section is up to {worst:.3g} mm from the outline at another, more than the {tolerance:.3g} mm allowed."
     # Equal outlines say nothing about what lies between them.
-    ids,faces,whole=_selected_triangles(_analysis(context),_selection(evidence,context,None));height=(faces-origin)@normal;flat=(faces-origin)@frame;differing={}
+    ids,faces,whole=_selected_triangles(_analysis(context),_selection(evidence,context,None));height=(faces-origin)@normal;flat=flattened(faces);differing={}
     def check(chosen,limit=None):
         """Note the chosen triangles that leave the profile at a corner, a side or the middle."""
         corners=flat[chosen];points=np.concatenate((corners,(corners+np.roll(corners,-1,axis=1))/2,corners.mean(axis=1,keepdims=True)),axis=1)
@@ -936,9 +969,10 @@ def _extrusion(context,evidence,geometry,error,tolerance):
     beyond=~inside&(np.abs(across@normal)<.71*np.linalg.norm(across,axis=1));far,_=check(beyond,2*slope*np.abs(height[beyond]-levels[0]).max(axis=1,initial=0))
     if far<=2*reach:differing=before
     elif not mismatch:mismatch=f"The outline changes a little between these close sections, and the walls beyond them go on to leave it by {far:.3g} mm, more than the {tolerance:.3g} mm allowed."
-    if mismatch:mismatch+=" Take the sections from one straight part. fit_policy allow_partial accepts the extrusion and lists the triangles that differ."
+    if mismatch and given:mismatch="Along this direction, "+mismatch[0].lower()+mismatch[1:]
+    elif mismatch:mismatch+=" Take the sections from one straight part. fit_policy allow_partial accepts the extrusion and lists the triangles that differ."
     unresolved=[{"triangle_id":tid,"distance":distance,"category":"extrusion_wall_check"} for tid,distance in sorted(differing.items())]
-    return ({"kind":"extrusion","profile":geometry,"direction":normal.tolist(),"observed_interval":[low,high]},error,unresolved),mismatch
+    return ({"kind":"extrusion","profile":geometry,"direction":direction.tolist(),"observed_interval":sorted((low/along+0.,high/along+0.))},error,unresolved),mismatch
 
 
 def _selected_triangles(analysis,selection):
@@ -1105,8 +1139,8 @@ def _constrain(members,constraints):
     for geometry in items.values():
         if geometry.get("kind")=="cone":geometry["half_angle"]=abs(math.atan(geometry["slope"]))
         if "radius" in geometry and (not math.isfinite(geometry["radius"]) or geometry["radius"]<=0):raise EvidenceError("CONSTRAINT_CONFLICT","Fitted geometry requires a positive finite radius")
-        if "normal" in geometry and "x_direction" in geometry:
-            normal=_unit(geometry["normal"]);x=np.asarray(geometry["x_direction"])-normal*float(np.asarray(geometry["x_direction"])@normal)
+        if "x_direction" in geometry:
+            normal=_unit(geometry.get("normal",geometry.get("axis")));x=np.asarray(geometry["x_direction"])-normal*float(np.asarray(geometry["x_direction"])@normal)
             if np.linalg.norm(x)<1e-12:x=_frame(normal)[0]
             geometry["x_direction"]=_unit(x).tolist()
     return members
@@ -1171,19 +1205,18 @@ def _joint_refine(members,data_byid,constraints,scale):
     return unpack(answer.x)
 
 
-def _joint(chosen,rules,sources,supports,tolerance,partial,scale):
+def _joint(chosen,rules,sources,supports,reread,tolerance,partial,scale):
     """One combination of fits, moved together as the constraints ask, if they still explain their evidence."""
     members=copy.deepcopy(chosen);compiled=_compile_constraints(rules,members)
     if compiled:members=_joint_refine(members,sources,compiled,scale)
     hard,soft=_constraint_reports(members,compiled,scale);unresolved=[]
     if any(not record["satisfied"] for record in hard):raise EvidenceError("CONSTRAINT_CONFLICT","the values they give contradict each other")
     for member in members:
-        geometry=member["geometry"];data=sources[member["id"]];unresolved.extend(member.pop("unresolved_evidence",[]))
+        geometry=member["geometry"];data=sources[member["id"]]
         if member["family"] in GENERATED:
-            before=next(item["geometry"] for item in chosen if item["id"]==member["id"]);reach=float(np.ptp(data["verification_points"],axis=0).max())
-            if any(np.linalg.norm(np.subtract(geometry[key],before[key]))*(reach if key in DIRECTIONS else 1)>data["resolution"] for key in FIXABLE if key in before):
-                raise EvidenceError("CONSTRAINT_CONFLICT",f"the {member['family']} comes from sections and is not moved")
-            continue
+            before=next(item["geometry"] for item in chosen if item["id"]==member["id"])
+            if any(np.abs(np.subtract(geometry[key],before[key])).max()>1e-12 for key in FIXABLE if key in before):member.update(reread(member))
+            unresolved.extend(member.pop("unresolved_evidence"));continue
         support=supports[member["id"]]
         if compiled:
             support=_support(geometry,data,tolerance);report=_stats(geometry,data);away=report["source_vertex_or_fit_sample_maximum"]
@@ -1310,7 +1343,7 @@ def fit(context,evidence_records,families="auto",constraints=()):
         diagnostics=[diagnostic("UNSUPPORTED_FAMILY",f"No implemented fitter for {name}") for name in requested-(SUPPORTED|RECOGNIZED)]
         requested &= SUPPORTED|RECOGNIZED
         if not isinstance(constraints,(list,tuple)) or len(constraints)>128:raise EvidenceError("INVALID_CONSTRAINT","Constraints must be a list of at most 128")
-        dependencies=[];options=[];sources={};supports={};partial=policy.get("allow_partial",False)
+        dependencies=[];options=[];sources={};supports={};readings={};partial=policy.get("allow_partial",False)
         tolerance=float(policy.get("distance_tolerance",max(float(context.get("max_deviation",0)),analysis["scale"]*1e-6)))
         if all("recognition_records" in record for record in records):
             result=_recognized_candidates(context,records,requested,constraints,limit,tolerance,provenance)
@@ -1340,10 +1373,10 @@ def fit(context,evidence_records,families="auto",constraints=()):
                 if family in ("profile","extrusion","revolution"):
                     if family=="revolution" and families=="auto" and fits and not record.get("sections"):continue
                     generated,notes=attempt(([],[]),_generated_candidates,family,record,tolerance,context,partial);diagnostics.extend(notes)
-                    for index,(geometry,error,ambiguity,differing) in enumerate(generated):
-                        fits.append({"id":"member-"+canonical_digest([identity,family]+[index]*(index>0))[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,"geometry":geometry,
-                                     "observed_extent":{"classification":"observed_sections","terminal_faces_observed":False},"inferred_extent":{"closure":"none_inferred","end_caps":"unresolved"},
-                                     "fit_report":{"sampled_maximum":error,"guarantee":"sampled_section_fit"},"conditioning_report":{"ambiguous_parameters":ambiguity},"unresolved_evidence":differing})
+                    for index,reading in enumerate(generated):
+                        fits.append({"id":"member-"+canonical_digest([identity,family]+[index]*(index>0))[:20],"evidence_id":identity,"role":record.get("role",identity),"family":family,**_generated_report(reading),
+                                     "observed_extent":{"classification":"observed_sections","terminal_faces_observed":False},"inferred_extent":{"closure":"none_inferred","end_caps":"unresolved"}})
+                        readings[fits[-1]["id"]]=record,index
                     if family=="revolution" and not generated and not notes:diagnostics.append(diagnostic("INSUFFICIENT_EVIDENCE","Revolution fitting requires several meridian observations and a resolved axis; arbitrary revolution inference is unavailable",evidence_refs=[identity]))
                     continue
                 samples=curves if family in CURVES and record.get("sections") else data
@@ -1376,7 +1409,16 @@ def fit(context,evidence_records,families="auto",constraints=()):
             if doubtful and best["family"] in ("cylinder","cone","sphere"):
                 diagnostics.append(diagnostic("ARCS_OR_STRAIGHT_SIDES",f"The selection's flat sides are up to {float(supports[best['id']][1].max()):.3g} mm from the returned {best['family']}, with few of them to a turn. A coarsely meshed round shape and one with straight sides look the same. Use the {best['family']} only where the design is known to be round.",evidence_refs=[identity]))
         rules,options=_bind_constraints(constraints,options);candidates=[];reason=None
-        joint=lambda chosen,rules:_joint(chosen,rules,sources,supports,tolerance,partial,analysis["scale"])
+        @functools.lru_cache(maxsize=None)
+        def read(identity,frame):
+            record,index=readings[identity];given=json.loads(frame);found,notes=_generated_candidates(given["kind"],record,tolerance,context,partial,given)
+            return found[index] if index<len(found) else next((note["message"] for note in notes if note["code"].startswith("NOT_ONE")),f"The sections then give no such {given['kind']}")
+        def reread(member):
+            """A member read from sections, read again in the frame that constraints give it. Its outline keeps its place on the mesh."""
+            geometry=member["geometry"];found=read(member["id"],json.dumps(geometry))
+            if isinstance(found,str):raise EvidenceError("CONSTRAINT_CONFLICT",found[0].lower()+found[1:].rstrip("."))
+            report=_generated_report(copy.deepcopy(found));report["geometry"].update((key,geometry[key]) for key in FIXABLE if key in geometry);return report
+        joint=lambda chosen,rules:_joint(chosen,rules,sources,supports,reread,tolerance,partial,analysis["scale"])
         combinations=list(itertools.islice(_combinations(options,rules),65))
         if len(combinations)>64:diagnostics.append(diagnostic("BUDGET_EXHAUSTED","Joint search evaluates the 64 likeliest family combinations; unattempted alternatives remain unknown"))
         for chosen in combinations[:64]:

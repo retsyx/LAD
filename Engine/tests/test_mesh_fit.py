@@ -461,7 +461,7 @@ class FitTests(unittest.TestCase):
 
     def test_a_constraint_does_not_move_a_section_away_from_its_mesh(self):
         c=ctx(*cylinder_wall());e=evidence(c,{"kind":"section","planes":[{"origin":[0,0,z],"normal":[0,0,1]} for z in (2,8)]})
-        for family,parameter,same,other in (("extrusion","direction",[0,0,1],[1,0,1]),("profile","origin",[0,0,2],[5,0,2])):
+        for family,parameter,same,other in (("extrusion","direction",[0,0,1],[1,0,1]),("profile","origin",[5,0,2],[5,0,5])):
             fixed=lambda value:fit(c,[e],families=[family],constraints=[{"kind":"fixed","parameter":parameter,"value":value}])
             self.assertEqual(fixed(same)["status"],"ok");self.assertEqual(fixed(other)["status"],"no_result")
 

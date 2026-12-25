@@ -214,8 +214,11 @@ over. A malformed constraint is an error; if no fit satisfies the constraints, t
 diagnostic names the one that cannot hold and why. Unsupported datum
 references and general tangency are diagnosed explicitly. Fixed/equality
 relationships use shared or eliminated parameters and independent checks.
-Profiles, extrusions and revolutions come from sections: a constraint can check
-them, or move another member to them, but never moves them.
+Profiles, extrusions and revolutions come from sections: relationships move the other
+member to them. A fixed value gives them another frame, such as an origin elsewhere in
+the plane of a profile or the opposite direction of an axis; the outline keeps its
+place on the mesh and is measured again. A value that takes it further from the mesh
+than the fitting tolerance is refused.
 Recognized regional alternatives currently support checking existing fixed
 parameter values only; the features that have the value are returned. Constraints
 that would move/refit specialized geometry, or introduce relationships between

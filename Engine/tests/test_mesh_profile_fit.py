@@ -486,4 +486,85 @@ class RevolutionFitTests(unittest.TestCase):
 
 
 
+class ConstrainedFrameTests(unittest.TestCase):
+    """Fixed values that describe the same shape in another frame, and those that would take it off the mesh."""
+    L=[[0,0],[20,0],[20,5],[5,5],[5,14],[0,14]];SHAFT=[[0,0],[7,0],[7,6],[4,6],[4,16],[0,16]]
+
+    def same(self,body,other,scale):
+        self.assertAlmostEqual(body.Volume()/other.Volume(),1,places=5)
+        for one,two in ((body.Center(),other.Center()),(body.BoundingBox().center,other.BoundingBox().center)):self.assertLess((one-two).Length,2e-5*scale)
+
+    def refit(self,context,evidence,family,**fixed):
+        return fit(context,[evidence],families=[family],constraints=[{"kind":"fixed","parameter":key,"value":np.asarray(value,float).tolist()} for key,value in fixed.items()])
+
+    def accepted(self,context,evidence,family,**fixed):
+        result=self.refit(context,evidence,family,**fixed);self.assertEqual(result["status"],"ok",result["diagnostics"]);member,=result["payload"][0]["members"]
+        for key,value in fixed.items():np.testing.assert_allclose(member["geometry"][key],value,atol=1e-9)
+        return member
+
+    def refused(self,text,*arguments,**fixed):
+        result=self.refit(*arguments,**fixed);self.assertEqual((result["status"],[d["code"] for d in result["diagnostics"]]),("no_result",["CONSTRAINT_CONFLICT"]));self.assertIn(text,result["diagnostics"][0]["message"])
+
+    def test_an_outline_keeps_its_place_in_another_frame(self):
+        vertices,triangles=walls([self.L])
+        for pose in ("as drawn","tilted STL"):
+            rotation,shift,scale,_=POSES[pose];context=reference(posed(vertices,pose),triangles,.05*scale);section=sections(context,pose,[5.03]);place=lambda p:rotation@p+shift
+            body=built(self.accepted(context,section,"profile"),extent={"mode":"bounded","interval":[0,2]})
+            for name,fixed in {"origin":{"origin":place([7,-3,5.03])},"turned":{"x_direction":rotation@[math.cos(2),math.sin(2),0]},"opposite":{"normal":-rotation[:,2]},
+                               "all":{"origin":place([7,-3,5.03]),"normal":-rotation[:,2],"x_direction":rotation@[0,1,0]}}.items():
+                with self.subTest(pose=pose,frame=name):
+                    member=self.accepted(context,section,"profile",**fixed);self.assertLess(member["fit_report"]["sampled_maximum"],1e-5*scale)
+                    self.same(built(member,extent={"mode":"bounded","interval":[-2,0] if "normal" in fixed else [0,2]}),body,scale)
+
+    def test_a_profile_leaves_the_plane_of_its_section_only_within_the_tolerance(self):
+        context=reference(*walls([self.L]),.05);section=sections(context,"as drawn",[5.03]);allowed=.05
+        for name,away,fixed in (("raised",.03,{"origin":[1,2,5.06]}),("too high",.07,{"origin":[1,2,5.1]}),("leaning",.04,{"normal":[.002,0,1]}),("leaning too far",.08,{"normal":[0,20/14*.004,1]}),("across",20.,{"normal":[1,0,0]})):
+            with self.subTest(name=name):
+                # The outline is 20 by 14, and starts at the origin of its own frame.
+                if away>allowed:self.refused(f"{away:.3g} mm from its section",context,section,"profile",**{key:value for key,value in fixed.items()});continue
+                fixed={key:np.asarray(value)/(np.linalg.norm(value) if key=="normal" else 1) for key,value in fixed.items()}
+                self.assertAlmostEqual(self.accepted(context,section,"profile",**fixed)["fit_report"]["sampled_maximum"],away,places=6)
+
+    def test_an_extrusion_runs_the_other_way_or_leans_within_the_tolerance(self):
+        vertices,triangles=walls([self.L])
+        for pose in ("as drawn","tilted STL"):
+            with self.subTest(pose=pose):
+                rotation,_,scale,_=POSES[pose];context=reference(posed(vertices,pose),triangles,.05*scale);section=sections(context,pose,[1,9]);extent={"extent":{"mode":"observed"}}
+                self.same(built(self.accepted(context,section,"extrusion",direction=-rotation[:,2]),**extent),built(self.accepted(context,section,"extrusion"),**extent),scale)
+                # The walls reach 9 beyond the first section.
+                lean=lambda slope:rotation@[slope,0,1]/math.hypot(slope,1)
+                self.assertAlmostEqual(self.accepted(context,section,"extrusion",direction=lean(.004))["fit_report"]["sampled_maximum"],.036,places=4)
+                self.refused("Along this direction".lower(),context,section,"extrusion",direction=lean(.007));self.refused("not through",context,section,"extrusion",direction=rotation[:,0])
+
+    def test_a_turned_part_keeps_its_place_about_another_point_of_its_axis(self):
+        vertices,triangles=turned(self.SHAFT,48)
+        for pose in ("as drawn","tilted STL"):
+            rotation,shift,scale,_=POSES[pose];context=reference(posed(vertices,pose),triangles,.05*scale);whole=everything(context);place=lambda p:rotation@p+shift
+            original=self.accepted(context,whole,"revolution");body=built(original,angle_degrees=360);up=np.asarray(original["geometry"]["axis"])
+            for name,fixed in {"end":{"origin":place([0,0,0])},"opposite":{"axis":-up},"turned":{"x_direction":rotation@[0,1,0]-up*(up@rotation@[0,1,0])},"designed":{"origin":place([0,0,16]),"axis":-rotation[:,2],"x_direction":rotation[:,0]}}.items():
+                with self.subTest(pose=pose,frame=name):
+                    member=self.accepted(context,whole,"revolution",**fixed);self.same(built(member,angle_degrees=360),body,scale)
+                    self.assertLess(member["fit_report"]["sampled_maximum"],original["fit_report"]["sampled_maximum"]+1e-4)
+            with self.subTest(pose=pose):
+                # Read on one side of a shifted axis, the outline is off by twice the shift on the other.
+                error=self.accepted(context,whole,"revolution",origin=place([.01,0,3]))["fit_report"]["sampled_maximum"];self.assertGreater(error,.01);self.assertLess(error,.05)
+                self.refused("this axis",context,whole,"revolution",origin=place([.2,0,3]));self.refused("this axis",context,whole,"revolution",axis=rotation@[0,.6,.8])
+
+    def test_a_partial_revolution_lists_the_same_triangles_about_another_point(self):
+        part=cq.Workplane("XY").circle(8).extrude(30).cut(cq.Workplane("XY").center(12,0).rect(10,40).extrude(40));points,triangles=part.val().tessellate(.01,.2)
+        vertices=np.array([p.toTuple() for p in points]);triangles=np.asarray(triangles);flat=np.flatnonzero((np.abs(vertices[triangles][:,:,0]-7)<1e-9).all(axis=1))
+        context=reference(vertices,triangles,.05,fit_policy={"allow_partial":True});whole=everything(context)
+        for fixed in ({},{"origin":[0,0,-4]},{"axis":[0,0,-1]},{"origin":[0,0,30],"axis":[0,0,1]}):
+            with self.subTest(fixed=fixed):
+                candidate,=self.refit(context,whole,"revolution",**fixed)["payload"];listed=candidate["unresolved_evidence"]
+                self.assertEqual({item["triangle_id"] for item in listed},set(flat.tolist()));self.assertAlmostEqual(max(item["distance"] for item in listed),1,delta=.05)
+
+    def test_another_member_follows_the_frame_that_a_profile_is_given(self):
+        vertices,triangles=walls([self.L]);context=reference(vertices,triangles,.05);section=sections(context,"as drawn",[5.03])
+        side=inspect(context,{"id":"r0"},{"kind":"select","triangle_ids":[0,1]})["payload"];lean=np.array([0,.001,1])/math.hypot(.001,1)
+        result=fit(context,[section,side],families=["profile","plane"],constraints=[{"kind":"perpendicular","members":[section["id"],side["id"]]},{"kind":"fixed","parameter":"normal","value":lean.tolist(),"evidence_ref":section["id"]}])
+        self.assertEqual(result["status"],"ok",result["diagnostics"]);profile,plane=result["payload"][0]["members"]
+        np.testing.assert_allclose(profile["geometry"]["normal"],lean,atol=1e-12);self.assertAlmostEqual(np.dot(plane["geometry"]["normal"],lean),0,places=9);self.assertAlmostEqual(profile["fit_report"]["sampled_maximum"],.014,places=6)
+
+
 if __name__=="__main__":unittest.main()
