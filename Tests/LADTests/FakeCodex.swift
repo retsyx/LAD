@@ -295,6 +295,10 @@ def run_scenario():
         finish();return
     env=dict(os.environ);env['output']=str(pathlib.Path.cwd()/'model.json')
     child=subprocess.Popen(['/bin/sh',CONFIG['bodyPath']],stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,start_new_session=True)
+    # The scenario ends with this process, whatever ends this one: then the
+    # pipe closes.
+    leash=subprocess.Popen(['/bin/sh','-c','read -r _; kill -KILL -- "-$0"',str(child.pid)],stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     if CONFIG['inheritOutput']:
         subprocess.Popen(['/bin/sleep','3'],stdout=sys.stdout,stderr=sys.stderr)
     errors=[]
@@ -310,9 +314,9 @@ def run_scenario():
             # do not leave an unrelated 30-second sleep behind after SIGKILL.
             try:os.killpg(child.pid,signal.SIGKILL)
             except ProcessLookupError:pass
-            child.wait()
+            child.wait();leash.kill()
             return
-    code=child.wait();reader.join(timeout=0.3)
+    code=child.wait();leash.kill();reader.join(timeout=0.3)
     if code:
         diagnostic=b''.join(errors).decode(errors='replace').strip()
         finish('failed',error_text or diagnostic or f'Codex exited with status {code}.')
