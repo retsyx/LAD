@@ -322,8 +322,11 @@ records to these lists, but not change or remove one:
 
 `cylinder` and `bore` take the keys of `through_bore`, and `bounds` and `volume`
 also a `tolerance`. `origin`, `tolerance`, `axial_range` and each limit of a
-volume are optional. Other kinds remain unresolved. `"mandatory":false` keeps a
-record from deciding final acceptance; `name`, `description` and `note` are text.
+volume are optional. The wall of the bore must cover the whole `axial_range`. A
+`through_bore` needs a free axis through the whole part, or with an `axial_range`
+a bore that opens at both ends of that wall, whatever lies beyond. Other kinds
+remain unresolved. `"mandatory":false` keeps a record from deciding final
+acceptance; `name`, `description` and `note` are text.
 A string in a list is the ID of a record in the policy's `requirement_definitions`,
 an object with the records by ID.
 

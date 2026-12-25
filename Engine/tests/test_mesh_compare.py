@@ -145,6 +145,38 @@ class IterativeComparisonTests(unittest.TestCase):
                     check,=check_requirements({},target(shape,{'source_hash':''}),[{'id':'bore','kind':'through_bore','origin':[0,0,0],'axis':list(axis.toTuple()),'radius':3,'axial_range':[0,10],'tolerance':1e-6}])
                     self.assertEqual(check['status'],expected,check)
 
+    def test_a_bore_through_one_wall_opens_on_both_sides_of_it_whatever_lies_beyond(self):
+        def box(size,*corner):return cq.Solid.makeBox(*size,cq.Vector(*corner))
+        def drill(shape,low,high,radius=3):return shape.cut(cq.Solid.makeCylinder(radius,high-low,cq.Vector(0,0,low)))
+        def across(shape,radius):return shape.cut(cq.Solid.makeCylinder(radius,40,cq.Vector(-20,0,20),cq.Vector(1,0,0)))
+        # Legs at 0 to 3 and 10 to 13, a block 40 high, and a closed case with walls of 3.
+        bracket=box((30,30,3),-15,-15,0).fuse(box((30,30,3),-15,-15,10),box((30,5,13),-15,-15,0)).clean()
+        block=box((30,30,40),-15,-15,0);case=box((40,40,20),-20,-20,0).cut(box((34,34,14),-17,-17,3));skin=cq.Solid.makeCylinder(3,.001,cq.Vector(0,0,1))
+        blind=drill(block,20,41);tip=blind.cut(cq.Solid.makeCone(3,0,1.8,cq.Vector(0,0,20),cq.Vector(0,0,-1)));ball=blind.cut(cq.Solid.makeSphere(3,cq.Vector(0,0,20),cq.Vector(0,0,1),-90,90))
+        beside=box((30,30,3),-15,-15,0).fuse(box((30,30,3),-15,-15,10),box((30,12,13),-15,-15,0)).clean()
+        cases=[("one leg",drill(bracket,-1,4),"pass",[0,3],[3,0],[1,2]),("the other leg",drill(bracket,9,14),"pass",[10,13]),("both legs",drill(bracket,-1,14),"pass",[0,3],[10,13],None),
+               ("the whole part",drill(bracket,-1,4),"fail",None),("a range beyond the wall",drill(bracket,-1,4),"fail",[-2,6],[0,3.1]),("beside the base",drill(beside,-1,4),"pass",[0,3]),
+               ("a case",drill(case,-1,4),"pass",[0,3]),("another body",cq.Compound.makeCompound([drill(bracket.cut(box((40,40,20),-20,-20,5)),-1,4),box((9,9,9),-4,-4,4)]),"pass",[0,3]),
+               ("a skin of 0.01",drill(bracket,-1,2.99),"fail",[0,3],[0,2.98],[1,2]),("a skin inside",drill(bracket,-1,4).fuse(skin).clean(),"fail",[0,3],[0,1],[1.1,3]),
+               ("a body in front",cq.Compound.makeCompound([drill(bracket,-1,4),box((9,9,2),-4,-4,3)]),"fail",[0,3]),
+               ("a flat bottom",blind,"fail",[20,40],[25,35]),("a drilled tip",tip,"fail",[20,40],[25,35]),("a round bottom",ball,"fail",[20,40],[25,35]),
+               ("a counterbore",drill(drill(block,-1,20),20,41,5),"pass",[0,20]),("a narrower end",drill(blind,-1,21,1),"pass",[20,40]),
+               ("a smaller hole across",across(drill(block,-1,41),2),"pass",[0,15],[25,40],None),("over a hole across",across(drill(block,-1,41),2),"inconclusive",[0,40],[15,21]),
+               ("beyond one leg, the other cut",drill(bracket,-1,14).cut(box((4,2,9),0,-1,8)),"fail",[0,5]),
+               ("into a larger hole",across(blind,5),"pass",[26,40]),("blind beyond a larger hole",across(drill(block,10,41),5),"fail",[10,14]),
+               ("blind beyond a smaller hole",across(drill(block,10,41),2),"fail",[10,15],[25,40]),("a small hole at the tip",across(tip,1),"fail",[22,40])]
+        turned=cq.Location(cq.Vector(12.5,-7,33),cq.Vector(1,2,3),40)
+        for name,shape,expected,*ranges in cases:
+            for turn,sense in ((cq.Location(),1),(turned,1),(turned,-1)):
+                (origin,along),part=[np.asarray(cq.Vertex.makeVertex(0,0,z).moved(turn).toTuple()) for z in (0,1)],shape.moved(turn)
+                for interval in ranges:
+                    for radius,tolerance in ((3,1e-6),(3.03,.05)):
+                        with self.subTest(name=name,interval=interval,turned=turn is turned,sense=sense,tolerance=tolerance):
+                            record={'id':'bore','kind':'through_bore','origin':origin.tolist(),'axis':(sense*(along-origin)).tolist(),'radius':radius,'tolerance':tolerance}
+                            if interval:record['axial_range']=[sense*value for value in interval]
+                            check,=check_requirements({},{'shape':part},[record])
+                            self.assertEqual(check['status'],expected,check)
+
     def test_unbuilt_small_bore_does_not_block_base_but_fails_final_completion(self):
         base=cq.Solid.makeBox(6,8,3);drilled=base.cut(cq.Solid.makeCylinder(.05,3,cq.Vector(3,4,0)));context=context_for(drilled,.5)
         context['policy']['completion_obligations']=[{'id':'tiny-bore','kind':'bore','origin':[3,4,0],'axis':[0,0,1],'radius':.05,'through':True}]

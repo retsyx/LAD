@@ -269,6 +269,33 @@ def _numbers(values,count=3):
     return a
 
 
+def _material_along(shape,starts,step):
+    """Where material lies on some parallel lines, each from a start by the same step, as intervals of the distance."""
+    import cadquery as cq
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.TopTools import TopTools_ListOfShape
+    lines,parts=TopTools_ListOfShape(),TopTools_ListOfShape();parts.Append(shape.wrapped);length=float(np.linalg.norm(step))
+    for start in starts:lines.Append(cq.Edge.makeLine(cq.Vector(*start),cq.Vector(*(start+step))).wrapped)
+    common=BRepAlgoAPI_Common();common.SetArguments(lines);common.SetTools(parts);common.SetNonDestructive(True);common.Build()
+    if not common.IsDone():raise RuntimeError("the part could not be intersected with the axis")
+    material=cq.Shape.cast(common.Shape());at=lambda vertex:float((np.asarray(vertex.toTuple())-starts[0])@step)/length
+    # A line that only touches the part leaves a vertex without an edge.
+    return sorted([[min(ends),max(ends)] for edge in material.Edges() if (ends:=[at(v) for v in edge.Vertices()])]+[[at(v)]*2 for v in material.Vertices()])
+
+
+def _opens(shape,point,direction,radius,reach,tolerance):
+    """Whether a bore that ends at a point of its axis is open there: within reach, a place without material all around it."""
+    if reach<=tolerance:return False
+    side=np.eye(3)[int(np.argmin(np.abs(direction)))];side=np.cross(direction,side);side/=np.linalg.norm(side);across=np.cross(direction,side)
+    # Just outside the bore, where every kind of bottom has material from the end of the wall on. No line points along x, y or z, where a face may touch the bore.
+    angles=(np.arange(12)+.3)*math.pi/6;end=0.
+    around=point+radius*(1+1e-4)*(np.cos(angles)[:,None]*side+np.sin(angles)[:,None]*across)
+    for low,high in [*_material_along(shape,around,direction*reach),[reach,reach]]:
+        if low-end>tolerance:return True
+        end=max(end,high)
+    return False
+
+
 def _cylinder_requirement(shape,requirement):
     import cadquery as cq
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -276,6 +303,8 @@ def _cylinder_requirement(shape,requirement):
     from OCP.GeomAbs import GeomAbs_Cylinder,GeomAbs_Line
     from OCP.BRepTools import BRepTools_WireExplorer
     from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+    from OCP.Bnd import Bnd_Box2d
+    from OCP.BndLib import BndLib_Add2dCurve
     origin=_numbers(requirement.get("origin",[0,0,0]));axis=_numbers(requirement["axis"]);scale=float(np.max(np.abs(axis)))
     if scale==0:raise ValueError("Feature axis must be nonzero")
     axis=axis/scale;axis/=np.linalg.norm(axis);radius=float(requirement["radius"]);tolerance=float(requirement.get("tolerance",1e-6))
@@ -284,8 +313,8 @@ def _cylinder_requirement(shape,requirement):
     side=np.eye(3)[int(np.argmin(np.abs(axis)))];side-=axis*(side@axis);side/=np.linalg.norm(side);across=np.cross(axis,side)
     desired=requirement.get("axial_range")
     if desired is not None:
-        desired=_numbers(desired,2)
-        if desired[1]<=desired[0]:raise ValueError("Feature axial range must increase")
+        desired=np.sort(_numbers(desired,2))
+        if desired[1]==desired[0]:raise ValueError("axial_range must be two different numbers")
     for index,face in enumerate(shape.Faces()):
         adaptor=BRepAdaptor_Surface(face.wrapped)
         if adaptor.GetType()!=GeomAbs_Cylinder:continue
@@ -294,48 +323,63 @@ def _cylinder_requirement(shape,requirement):
         u0,u1,v0,v1=BRepTools.UVBounds_s(face.wrapped);midpoint=np.asarray(adaptor.Value((u0+u1)/2,(v0+v1)/2).Coord());radial=midpoint-point-direction*np.dot(midpoint-point,direction)
         sign=float(np.dot(face.normalAt(cq.Vector(*midpoint)).toTuple(),radial))
         if bore and sign>=0:continue
-        interval=sorted([float((point+direction*v-origin)@axis) for v in (v0,v1)])
-        # A patch between two heights and two angles, with nothing cut out of it.
-        regular=len(face.Wires())==1
+        height=lambda v:float((point+direction*v-origin)@axis)
+        # A patch between two heights and two angles. Where something is cut out of it, it is no whole wall.
+        cuts=[]
         for wire in face.Wires():
             explorer=BRepTools_WireExplorer(wire.wrapped,face.wrapped)
             while explorer.More():
                 curve=BRepAdaptor_Curve2d(explorer.Current(),face.wrapped)
-                if curve.GetType()!=GeomAbs_Line:regular=False
-                else:
+                straight=curve.GetType()==GeomAbs_Line
+                if straight:
                     line=curve.Line();u,v=line.Location().Coord();d=line.Direction()
-                    regular=regular and (abs(d.X())<1e-8 and min(abs(u-u0),abs(u-u1))<=turn or abs(d.Y())<1e-8 and min(abs(v-v0),abs(v-v1))<=max(1e-7,tolerance))
+                    straight=abs(d.X())<1e-8 and min(abs(u-u0),abs(u-u1))<=turn or abs(d.Y())<1e-8 and min(abs(v-v0),abs(v-v1))<=max(1e-7,tolerance)
+                if not straight:
+                    box=Bnd_Box2d();BndLib_Add2dCurve.Add_s(curve,0.,box);_,low,_,high=box.Get();cuts.append((low,high))
                 explorer.Next()
-        if not regular:incomplete.append(index+1);continue
+        if cuts:incomplete.append((index+1,sorted([height(v0),height(v1)])))
         first,later=[math.atan2(q@across,q@side) for q in (np.asarray(adaptor.Value(u,v0).Coord())-origin for u in (u0,u0+min(1.,(u1-u0)/2)))]
-        patches.append((interval,(first if (later-first)%(2*math.pi)<math.pi else first-(u1-u0),u1-u0),{"face_index":index+1,"axial_range":interval,"radius":cylinder.Radius(),"inward":sign<0}))
+        arc=(first if (later-first)%(2*math.pi)<math.pi else first-(u1-u0),u1-u0);low=v0
+        for start,end in [*sorted(cuts),(v1,v1)]:
+            if start-low>1e-7:
+                interval=sorted([height(low),height(start)])
+                patches.append((interval,arc,{"face_index":index+1,"axial_range":interval,"radius":cylinder.Radius(),"inward":sign<0},(point,direction)))
+            low=max(low,end)
     def whole(arcs):
         """Whether arcs (start, length) leave no gap: another one goes on where each ends."""
         return bool(arcs) and all(any((start+length+turn-other)%(2*math.pi)<=span or span>=2*math.pi-turn for other,span in arcs) for start,length in arcs)
     # One wall may be several patches side by side, such as the two arcs of a drawn circle.
-    heights=sorted({value for interval,_,_ in patches for value in interval});matches=[];walls=[]
+    heights=sorted({value for interval,*_ in patches for value in interval});matches=[];walls=[]
     for low,high in zip(heights,heights[1:]):
         if high-low<=min(tolerance,1e-7):continue
         around=[patch for patch in patches if patch[0][0]<=low and patch[0][1]>=high]
-        if whole([arc for _,arc,_ in around]):
-            walls.append([low,high]);matches+=[match for _,_,match in around if match not in matches]
-    incomplete+=[match["face_index"] for _,_,match in patches if match not in matches]
+        if whole([arc for _,arc,*_ in around]):
+            walls.append([low,high]);matches+=[match for _,_,match,_ in around if match not in matches]
+    incomplete+=[(match["face_index"],interval) for interval,_,match,_ in patches if match not in matches]
     if not matches:
-        return _result_requirement(requirement,"inconclusive" if incomplete else "fail","Matching exposed cylindrical support has unsupported trims" if incomplete else "No compatible exposed inward bore wall" if bore else "No compatible exposed cylindrical wall",candidate_faces=incomplete)
+        return _result_requirement(requirement,"inconclusive" if incomplete else "fail","Matching exposed cylindrical support has unsupported trims" if incomplete else "No compatible exposed inward bore wall" if bore else "No compatible exposed cylindrical wall",candidate_faces=[index for index,_ in incomplete])
     merged=[]
     for a,b in walls:
         if merged and a<=merged[-1][1]+tolerance:merged[-1][1]=max(merged[-1][1],b)
         else:merged.append([a,b])
-    if desired is not None and not any(a<=desired[0]+tolerance and b>=desired[1]-tolerance for a,b in merged):return _result_requirement(requirement,"fail","Exposed cylindrical wall does not cover the required axial extent",observed_intervals=merged)
+    wall=None
+    if desired is not None:
+        wall=next(([a,b] for a,b in merged if a<=desired[0]+tolerance and b>=desired[1]-tolerance),None)
+        cut=[index for index,(a,b) in incomplete if a<desired[1] and b>desired[0]]
+        if wall is None:
+            return _result_requirement(requirement,"inconclusive" if cut else "fail","Something is cut out of the cylindrical wall within the required axial extent" if cut else "Exposed cylindrical wall does not cover the required axial extent",observed_intervals=merged,candidate_faces=cut)
     if requirement.get("through",requirement["kind"]=="through_bore"):
         bounds=shape.BoundingBox();corners=np.asarray([[x,y,z] for x in (bounds.xmin,bounds.xmax) for y in (bounds.ymin,bounds.ymax) for z in (bounds.zmin,bounds.zmax)])
         axial=(corners-origin)@axis;span=max(float(np.ptp(axial)),radius,1);low=float(axial.min())-span;high=float(axial.max())+span
-        edge=cq.Edge.makeLine(cq.Vector(*(origin+axis*low)),cq.Vector(*(origin+axis*high)))
-        from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
-        common=BRepAlgoAPI_Common(edge.wrapped,shape.wrapped);common.SetNonDestructive(True);common.Build()
-        if not common.IsDone():return _result_requirement(requirement,"inconclusive","Native line/material intersection did not complete")
-        material=cq.Shape.cast(common.Shape())
-        if material.Edges() or material.Vertices():return _result_requirement(requirement,"fail","Material obstructs the full bore centerline",observed_intervals=merged)
+        material=[[low+a,low+b] for a,b in _material_along(shape,[origin+axis*low],axis*(high-low))]
+        if material and wall is None:return _result_requirement(requirement,"fail","Material obstructs the full bore centerline",observed_intervals=merged)
+        if any(a<wall[1]-1e-6 and b>wall[0]+1e-6 for a,b in material):return _result_requirement(requirement,"fail","Material obstructs the bore within its wall",observed_intervals=merged)
+        # The axis may run into something else once the bore has come out of its wall.
+        for end,sense,beyond in ((wall[0],-1,[-b for _,b in material if b<=wall[0]+1e-6]),(wall[1],1,[a for a,_ in material if a>=wall[1]-1e-6])) if material else ():
+            if not beyond:continue
+            _,_,match,(point,direction)=min(patches,key=lambda patch:min(abs(value-end) for value in patch[0]));out=direction*(sense if direction@axis>0 else -sense)
+            if not _opens(shape,point+direction*((origin+axis*end-point)@direction),out,match["radius"],min(beyond)-sense*end,tolerance):
+                return _result_requirement(requirement,"fail",f"The bore does not come out at the end of its wall at {end:.6g} along the axis",observed_intervals=merged)
     return _result_requirement(requirement,"pass",method="actual exposed analytic cylinder/regular trim checks and native through-path intersection",matched_faces=matches)
 
 
@@ -353,7 +397,7 @@ def _check_keys(requirement):
     if not isinstance(kind,str) or kind not in _REQUIREMENT_KEYS:raise ValueError("kind must be one of "+", ".join(_REQUIREMENT_KEYS))
     keys,needed=_REQUIREMENT_KEYS[kind]
     for key,count in keys.items():
-        value=requirement.get(key);expected={0:"a number",2:"two increasing numbers",3:"three numbers [x, y, z]"}[count]
+        value=requirement.get(key);expected={0:"a number",2:"two different numbers",3:"three numbers [x, y, z]"}[count]
         if value is None and key in needed:raise ValueError(f"{key} is missing; it must be {expected}")
         if key not in requirement or value is None and key=="axial_range":continue
         try:array=np.asarray(value,float)

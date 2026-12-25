@@ -545,7 +545,7 @@ class RefusalTests(unittest.TestCase):
                 (changed(bore, ('radius',)), 'radius is missing; it must be a number'),
                 (changed(bore, ('radius',), [3]), 'radius must be a number'),
                 (changed(bore, ('origin',), None), 'origin must be three numbers [x, y, z]'),
-                (changed(bore, ('axial_range',), 8), 'axial_range must be two increasing numbers'),
+                (changed(bore, ('axial_range',), 8), 'axial_range must be two different numbers'),
                 (changed(bore, ('tolerance',), 'loose'), 'tolerance must be a number'),
                 (changed(bounds, ('minimum',)), 'minimum is missing; it must be three numbers [x, y, z]'),
                 (changed(bounds, ('maximum',), 20), 'maximum must be three numbers [x, y, z]'),
