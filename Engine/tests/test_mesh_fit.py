@@ -148,6 +148,19 @@ class FitTests(unittest.TestCase):
                     self.assertTrue(result["payload"],result);geometry=result["payload"][0]["members"][0]["geometry"]
                     if family=="cone":self.assertLess(abs(abs(geometry["slope"])-5/8),.001)
 
+    def test_every_part_of_a_large_selection_counts_by_its_area(self):
+        def halves(upper,lean=0):
+            """A wall of radius 10 with 128 large triangles up to z=10, and beyond it 5120 small ones that can lean or have another radius."""
+            coarse,large=cylinder_wall(10,10,64);fine,small=grid([arc(upper,z,64) for z in np.linspace(10,20,41)])
+            c=ctx(coarse+[[x+lean*(z-10),y,z] for x,y,z in fine],large+[[k+len(coarse) for k in face] for face in small])
+            return fit(c,[evidence(c)],families=["cylinder"])["payload"][0]["members"][0]
+        member=halves(10.02)
+        # The areas are as 10 to 10.02, and the error is a hundredth all over.
+        self.assertAlmostEqual(member["geometry"]["radius"],(10**2+10.02**2)/20.02,delta=2e-4)
+        self.assertAlmostEqual(member["fit_report"]["area_weighted_rms"],.01,delta=2e-4)
+        # Least squares through the centers at each height, those of the lower half being at 0 and 10: covariance .1/3 to variance 125/3.
+        axis=halves(10,.002)["geometry"]["axis"];self.assertAlmostEqual(axis[0]/axis[2],.0008,delta=1e-5)
+
     def test_an_edit_with_the_observed_extent_builds_the_selection(self):
         from mesh_edits import compile_edit
         import worker

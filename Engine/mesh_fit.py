@@ -63,6 +63,15 @@ def _circle(points,weights=None):
     return center+answer[:-1],math.sqrt(radius2)
 
 
+def _drawn(weights,count):
+    """Places drawn evenly over the total weight, the same ones every time, and how often each was drawn.
+
+    That number is the weight of a place from then on. Its own weight has already decided how likely it was.
+    """
+    total=np.cumsum(weights);draws=(np.arange(count)+np.random.default_rng(0).random(count))/count
+    places,times=np.unique(np.searchsorted(total,draws*total[-1]),return_counts=True);return places,times.astype(float)
+
+
 def _samples(context,evidence,maximum):
     analysis=_analysis(context);selection=_selection(evidence,context,None)
     points=[];weights=[];provenance=[];diagnostics=[];normals=[];verification=[];verification_ids=[];segments=[]
@@ -98,12 +107,9 @@ def _samples(context,evidence,maximum):
     full_points=np.asarray(verification,float) if verification else points.copy()
     # Every selected piece of a triangle, or every segment of a section with its middle.
     faces=np.asarray(verification or segments,float).reshape(-1,3,3)
-    # Area-aware deterministic sampling; all source IDs remain in the evidence
-    # and the independent diagnostic pass, including downweighted observations.
+    # All source IDs remain in the evidence and the independent diagnostic pass.
     if len(points)>maximum:
-        cumulative=np.cumsum(weights);indices=np.searchsorted(cumulative,(np.arange(maximum)+.5)*cumulative[-1]/maximum)
-        indices=np.unique(np.r_[indices,np.linspace(0,len(points)-1,min(64,maximum//4),dtype=int)])
-        points=points[indices];weights=weights[indices];normals=normals[indices];provenance=[provenance[i] for i in indices]
+        indices,weights=_drawn(weights,maximum);points=points[indices];normals=normals[indices];provenance=[provenance[i] for i in indices]
     weights/=max(float(weights.sum()),1e-300)
     return {"points":points,"weights":weights,"normals":normals,"provenance":provenance,"diagnostic":diagnostics,"triangle_ids":sorted(selection),
             "verification_points":full_points,"verification_triangle_ids":verification_ids,"faces":faces}
