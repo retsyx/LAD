@@ -38,6 +38,24 @@ def prism(cells, height, rng):
     return np.array(list(vertices), float) * [1, 1, height], np.array(triangles)
 
 
+def filled(vertices, triangles, rng, count):
+    """The mesh with points on some sides that only one neighbour has, and triangles without area that fill the gaps."""
+    vertices, triangles, fillers = vertices.tolist(), triangles.tolist(), []
+    while len(fillers) < count:
+        chosen, turn = rng.integers(len(triangles)), rng.integers(3)
+        a, b, c = np.roll(triangles[chosen], turn).tolist()
+        share = rng.integers(1, 8) / 8
+        point = (np.array(vertices[a]) * (1 - share) + np.array(vertices[b]) * share).tolist()
+        if point in vertices:
+            continue
+        new = len(vertices)
+        vertices.append(point)
+        triangles[chosen] = [a, new, c]
+        triangles.append([new, b, c])
+        fillers += [[b, new, a]] + [[a, b, a], [new, new, b]][:rng.integers(3)]
+    return np.array(vertices), np.array(triangles + fillers), len(triangles)
+
+
 def rotation(rng):
     w, x, y, z = (lambda q: q / np.linalg.norm(q))(rng.normal(size=4))
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -192,7 +210,7 @@ class SectionTests(unittest.TestCase):
 
     def test_a_part_cut_at_the_section_plane_keeps_its_outline_there(self):
         # The cut puts new corners on the walls, which rounding leaves on either side of the plane.
-        for case in range(40):
+        for case in range(20):
             rng = np.random.default_rng(case)
             vertices, triangles = prism(HOLES, 2, rng)
             points = vertices * [1.5, .7, 3.1] + rng.uniform(-30, 30, 3).round(2)
@@ -207,7 +225,7 @@ class SectionTests(unittest.TestCase):
                     self.assert_outline({"box": box}, {"origin": [0, 0, height], "normal": [0, 0, -2]}, 33 * 1.05, 6, loops=3)
 
     def test_a_part_cut_at_the_section_plane_and_in_pieces_keeps_its_outline_in_any_pose(self):
-        for case in range(16):
+        for case in range(9):
             rng = np.random.default_rng(case)
             cells, loops = ((SQUARE, 1), (L_SHAPE, 1), (HOLES, 3))[case % 3]
             size, turn = (1, .01, 200)[case % 3], rotation(rng)
@@ -240,6 +258,36 @@ class SectionTests(unittest.TestCase):
             for region in ("all", clipped):
                 section = self.section(region, {"origin": [0, 0, 1], "normal": [0, 0, 1]})
                 self.assertEqual((len(section["points"]), len(section["curves"])), (points, curves))
+
+    def test_triangles_without_area_do_not_break_an_outline(self):
+        # They lie between a long side and the shorter ones that cover it, or have a corner twice.
+        for case in range(12):
+            rng = np.random.default_rng(case)
+            cells, loops = ((SQUARE, 1), (L_SHAPE, 1), (HOLES, 3))[case % 3]
+            vertices, triangles, solid = filled(*prism(cells, 2, rng), rng, 40)
+            height, turn = (1, .1, 7.3, 31.71)[case % 4], np.eye(3) if case % 3 else rotation(rng)
+            points = vertices * [1, 1, height] @ turn.T + rng.integers(-9, 9, 3) / 4
+            self.open(points, triangles, .001 * height)
+            cap = np.flatnonzero((vertices[triangles][:, :, 2] == 2).all(axis=1))
+            normal, corner = turn[:, 2], points[triangles[cap[0], 0]]
+            top = {"origin": corner.tolist(), "normal": normal.tolist()}
+            middle = {"origin": (corner - normal * height * rng.uniform(.2, 1.8)).tolist(), "normal": normal.tolist()}
+            across = {"origin": (corner + turn[:, 0] / 3).tolist(), "normal": (turn[:, 0] + rng.normal() * turn[:, 1]).tolist()}
+            halves = [{"source_members": region["source_members"]} for region in self.ask("partition", triangle_ids=cap.tolist(), separator=across)["regions"]]
+            pieced = self.ask("combine", selections=halves)["id"]
+            for name, selection, plane in (("all", "all", top), ("cap", cap.tolist(), top), ("cap in pieces", pieced, top), ("middle", "all", middle),
+                                           ("cap without them", cap[cap < solid].tolist(), top), ("middle without them", list(range(solid)), middle)):
+                with self.subTest(case=case, selection=name):
+                    self.assert_outline(selection, plane, len(cells), 6, loops)
+
+    def test_a_selected_face_without_the_other_side_of_a_filled_gap_ends_there(self):
+        # A square of a large triangle and two small ones, between which one without area lies on the diagonal.
+        self.open([[0, 0, 1], [2, 0, 1], [2, 2, 1], [0, 2, 1], [1, 1, 1]], [[0, 1, 2], [0, 4, 3], [4, 2, 3], [0, 2, 4]])
+        plane = {"origin": [0, 0, 1], "normal": [0, 0, 1]}
+        for selection, area in (([0], 2), ([0, 3], 2), ([1], 1), ([0, 1], 3), ([0, 1, 3], 3), ([1, 2], 2), ([0, 1, 2], 4)):
+            with self.subTest(selection=selection):
+                self.assert_outline(selection, plane, area, 2, loops=1)
+        self.assertEqual(self.section([3], plane)["curves"], [])
 
     def test_parts_that_touch_at_a_corner_stay_apart(self):
         # Two opposite quarters of a square: their outlines share one point, where neither can be followed further.

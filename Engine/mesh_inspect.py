@@ -107,10 +107,38 @@ def _analysis(context):
             "adjacency":adjacency,"components":components,"edges":edges,"triangle_edges":incidence.triangle_edges,"welded_vertices":unique,
             "welded_triangles":shared.indexed,"representative_vertices":representative,"geometry_hash":shared.digest,"scale":scale,
             "bounds":{"min":low.tolist(),"max":high.tolist()},"degenerate_triangles":np.flatnonzero(areas==0).tolist()}
+    result["rulers"]=_rulers(unique,shared.indexed,areas)
     for value in result.values():
         if isinstance(value,np.ndarray):value.setflags(write=False)
     shared.inspection=result
     return result
+
+
+def _rulers(vertices,triangles,areas):
+    """The places along a line of the vertices that triangles without area join, for each side of these triangles.
+
+    Such a triangle has all its corners on one line, or as near to it as rounding
+    leaves them. It joins a long side of one neighbour to the shorter sides of
+    others, which cover the same line.
+    """
+    faces=vertices[triangles];lengths=np.linalg.norm(faces-np.roll(faces,-1,axis=1),axis=2);rounding=_ROUNDING*float(np.abs(vertices).max())
+    # Two corners that nearly coincide do not tell the direction of a line.
+    thin=(2*areas<=rounding*lengths.max(axis=1))&(lengths.min(axis=1)>1e6*rounding);sides={}
+    flat=[tid for tid in np.flatnonzero((areas==0)|thin).tolist() if len(set(triangles[tid].tolist()))==3]
+    for tid in flat:
+        a,b,c=sorted(triangles[tid].tolist())
+        for side in ((a,b),(b,c),(a,c)):sides.setdefault(side,[]).append(tid)
+    joined={tid:set() for tid in flat}
+    for tids in sides.values():
+        for tid in tids:joined[tid].update(tids)
+    rulers={}
+    for group in connected_components(flat,joined):
+        ids=np.unique(triangles[group]);points=vertices[ids];far=lambda origin:int(np.linalg.norm(points-origin,axis=1).argmax())
+        first=far(points[0]);way=points[far(points[first])]-points[first];places=(points-points[first])@way/(way@way)
+        ruler={int(ids[i]):float(places[i]) for i in np.argsort(places,kind="stable")}
+        for tid in group:
+            a,b,c=sorted(triangles[tid].tolist());rulers.update(dict.fromkeys(((a,b),(b,c),(a,c)),ruler))
+    return rulers
 
 
 def _indices(values,count):
@@ -511,12 +539,12 @@ def _met(points,distances):
     return found
 
 
-def _runs(values,gap):
-    """A common value for each run of values that are no more than a gap apart."""
+def _runs(values,gap,fixed=()):
+    """A common value for each run of values that are no more than a gap apart, or the fixed one that is as near."""
     names={};first=last=-math.inf
     for value in sorted(values):
         if value-last>gap:first=value
-        names[value]=first;last=value
+        names[value]=next((place for place in fixed if abs(value-place)<=gap),first);last=value
     return names
 
 
@@ -530,30 +558,37 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     def rounded(points):
         """The distances of points from the plane, and the most that rounding changes one."""
         offsets=points-origin;return offsets@raw_normal,32*np.finfo(float).eps*float(((np.abs(offsets)+np.abs(points))@np.abs(raw_normal)).max())
-    welded=analysis["welded_triangles"];corner_distances={}
-    def corner_distance(tid,corner):
+    welded=analysis["welded_triangles"];rulers=analysis["rulers"];distances_of={}
+    def vertex_distance(vertex):
         """Exact represented arithmetic is used for zero, without snapping a physical near-plane band into the requested section."""
-        vertex=int(welded[tid,corner])
-        if vertex not in corner_distances:
-            point=analysis["faces"][tid,corner];(value,),bound=rounded(point[None])
+        if vertex not in distances_of:
+            point=analysis["welded_vertices"][vertex];(value,),bound=rounded(point[None])
             if vertex in flat:value=0.
             elif abs(value)<=bound:value=sum((Fraction(float(point[i]))-Fraction(float(origin[i])))*Fraction(float(raw_normal[i])) for i in range(3))
-            corner_distances[vertex]=value
-        return corner_distances[vertex]
+            distances_of[vertex]=value
+        return distances_of[vertex]
+    def corner_distance(tid,corner):return vertex_distance(int(welded[tid,corner]))
     def lies(tid):return tid in members or all(corner_distance(tid,k)==0 for k in range(3))
     def span(tid,bary):
         """The corners between which a point lies, if all of them are in the plane."""
         corners=[k for k in range(3) if abs(bary[k])>_ROUNDING]
         return corners if tid in members or all(corner_distance(tid,k)==0 for k in corners) else []
     def along(tid,corners):
-        """The mesh edge between two corners, and which of them it ends at, the same for both of its triangles."""
-        first,last=sorted(corners,key=lambda k:welded[tid,k]);return (int(welded[tid,first]),int(welded[tid,last])),first,last
+        """The places of the vertices on the line of a mesh edge, and its two corners in that order, the same for all triangles there."""
+        edge=tuple(sorted(int(welded[tid,k]) for k in corners));ruler=rulers.get(edge) or dict(zip(edge,(0.,1.)))
+        return ruler,*sorted(corners,key=lambda k:ruler[int(welded[tid,k])])
+    def place(tid,bary):
+        ruler,first,last=along(tid,span(tid,bary));low,high=ruler[int(welded[tid,first])],ruler[int(welded[tid,last])]
+        return ruler,low+float(bary[last])*(high-low)
+    def named(ruler,value):
+        """What is at a place on a line."""
+        ends=list(ruler);return next((("vertex",vertex) for vertex,place in ruler.items() if place==value),("edge_point",ends[0],ends[-1],value))
     # Two pieces that share a point each compute it, a few units in the last place apart.
     # Such runs of points become one. Whatever remains apart only adds a short stretch:
     # every line is divided at all the points on it, so what is left of the outline closes.
     cuts={};inner={};lines={}
     def mark(tid,bary):
-        edge,_first,last=along(tid,span(tid,bary));cuts.setdefault(edge,set()).add(float(bary[last]))
+        ruler,value=place(tid,bary);cuts.setdefault(tuple(ruler),(ruler,set()))[1].add(value)
     def line(tid,polygons):
         """Where a clipped triangle meets the plane: the ends of its line there, and the shares of it that each piece covers.
 
@@ -585,32 +620,33 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
                 elif len(corners)==3:
                     known=inner.setdefault(tid,[])
                     if not any(max(abs(p-q) for p,q in zip(bary,other))<=_ROUNDING for other in known):known.append(bary)
-    cuts={edge:_runs(values,_ROUNDING) for edge,values in cuts.items()}
+    cuts={line:_runs(values,_ROUNDING,ruler.values()) for line,(ruler,values) in cuts.items()}
     def key(tid,bary):
         corners=span(tid,bary)
         if corners:
             if len({int(welded[tid,k]) for k in corners})==1:return ("vertex",int(welded[tid,corners[0]]))
-            if len(corners)==2:
-                edge,_first,last=along(tid,corners);value=float(bary[last]);return ("edge_point",*edge,cuts.get(edge,{}).get(value,value))
+            if len(corners)==2:ruler,value=place(tid,bary);return named(ruler,cuts.get(tuple(ruler),{}).get(value,value))
             return ("interior",int(tid),*next((other for other in inner.get(tid,()) if max(abs(p-q) for p,q in zip(bary,other))<=_ROUNDING),map(float,bary)))
         nonzero=np.flatnonzero(np.abs(bary)>1e-14)
         if len(nonzero)==1:return ("vertex",int(welded[tid,nonzero[0]]))
-        if len(nonzero)==2:return ("edge",*sorted(int(welded[tid,i]) for i in nonzero))
+        if len(nonzero)==2:
+            # All sides on one line cross the plane at one place.
+            ends=list(along(tid,nonzero)[0]);return next((("vertex",vertex) for vertex in ends[1:-1] if vertex_distance(vertex)==0),("edge",ends[0],ends[-1]))
         return ("interior",int(tid),*tuple(float(v) for v in bary))
     def stretches(tid,a,b):
         """The parts into which other pieces' points divide a line in the plane, as ends with their weights."""
         ends=[key(tid,a),key(tid,b)];between=[]
         side=next((k for k in range(3) if abs(a[k])<=_ROUNDING and abs(b[k])<=_ROUNDING),None)
         if side is not None:
-            edge,first,last=along(tid,[k for k in range(3) if k!=side])
-            position=[(float(end[1]==edge[1]) if end[0]=="vertex" else end[3]) for end in ends]
-            for value in sorted(set(cuts.get(edge,{}).values()),reverse=position[0]>position[1]):
+            ruler,first,last=along(tid,[k for k in range(3) if k!=side]);low,high=ruler[int(welded[tid,first])],ruler[int(welded[tid,last])]
+            position=[ruler[end[1]] if end[0]=="vertex" else end[3] for end in ends]
+            for value in sorted({*cuts.get(tuple(ruler),{}).values(),*ruler.values()},reverse=position[0]>position[1]):
                 if min(position)<value<max(position):
-                    bary=[0.,0.,0.];bary[first]=1-value;bary[last]=value;between.append(bary)
+                    bary=[0.,0.,0.];bary[last]=(value-low)/(high-low);bary[first]=1-bary[last];between.append((named(ruler,value),bary))
         elif len(selection[tid])>1 and inner.get(tid):
             known=np.asarray(inner[tid]);line=np.subtract(b,a);t=(known-a)@line/(line@line)
-            on=(t>0)&(t<1)&(np.abs(known-a-t[:,None]*line).max(axis=1)<=_ROUNDING);between=[inner[tid][i] for i in sorted(np.flatnonzero(on),key=lambda i:t[i])]
-        points=[(ends[0],a),*((key(tid,bary),bary) for bary in between),(ends[1],b)]
+            on=(t>0)&(t<1)&(np.abs(known-a-t[:,None]*line).max(axis=1)<=_ROUNDING);between=[(key(tid,inner[tid][i]),inner[tid][i]) for i in sorted(np.flatnonzero(on),key=lambda i:t[i])]
+        points=[(ends[0],a),*between,(ends[1],b)]
         return [pair for pair in zip(points,points[1:]) if pair[0][0]!=pair[1][0]]
     def record(tid,identity,bary):
         events.setdefault(identity,{"position":(np.asarray(bary)@analysis["faces"][tid]).tolist(),"provenance":[]})["provenance"].append({"triangle_id":tid,"barycentric":np.asarray(bary).tolist()})
@@ -634,8 +670,12 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
         for pair in parts:segments.append({"endpoints":[identity for identity,_ in pair],"triangle_id":tid,"barycentric_endpoints":[np.asarray(b).tolist() for _,b in pair]})
         if len(points)==1:contacts.append(points[0][0])
     # Coplanar area boundaries retain multiplicity, suppressing only true internal
-    # edges: of two selected coplanar source faces, and between pieces of one face.
+    # edges: of two selected coplanar source faces, also where triangles without area
+    # join them, and between pieces of one face.
     coplanar_edges={}
+    def joined(first,second):
+        lines=[rulers[side] for side in analysis["triangle_edges"][first] if side in rulers]
+        return second in analysis["adjacency"][first] or any(rulers.get(side) is line for line in lines for side in analysis["triangle_edges"][second])
     for item in coplanar:
         tid=item["triangle_id"];polygon=item["barycentric_polygon"]
         for a,b in zip(polygon,polygon[1:]+polygon[:1]):
@@ -646,7 +686,7 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
                     {"endpoints":identities,"triangle_id":tid,"barycentric_endpoints":[bary for _,bary in ends],"kind":"coplanar_boundary"})
     for owners in coplanar_edges.values():
         uses=[pieces[0] for pieces in owners.values() if len(pieces)%2]
-        if len(uses)==2 and uses[1]["triangle_id"] in analysis["adjacency"][uses[0]["triangle_id"]]:continue
+        if len(uses)==2 and joined(*(use["triangle_id"] for use in uses)):continue
         segments.extend(uses)
     graph={};dedup={}
     for segment in segments:
