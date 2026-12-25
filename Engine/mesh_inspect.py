@@ -393,10 +393,12 @@ def _grow(context,analysis,query,selection,shrink=False):
     angle=_finite(query.get("sharp_angle",math.pi/6),"sharp angle",True);coherence=query.get("coherence",{})
     reference=np.mean(analysis["normals"][sorted(selection)],axis=0) if selection else np.zeros(3)
     if np.linalg.norm(reference)>0:reference/=np.linalg.norm(reference)
-    stopped=[];selected=set(selection);adj=analysis["adjacency"]
+    stopped=[];selected=set(selection);adj=analysis["adjacency"];crossed="nonmanifold" not in barriers
+    named=lambda edge:[int(analysis["representative_vertices"][vertex]) for vertex in edge]
     if shrink and distance==0:return selection,stopped
     if shrink:
-        seeds=[tid for tid in selected if any(len(analysis["edges"][edge])!=2 or any(other not in selected for other,_ in analysis["edges"][edge]) for edge in analysis["triangle_edges"][tid])]
+        ends=lambda uses:len(uses)==1 or len(uses)>2 and not crossed or any(other not in selected for other,_ in uses)
+        seeds=[tid for tid in selected if any(ends(analysis["edges"][edge]) for edge in analysis["triangle_edges"][tid])]
     else:seeds=sorted(selected)
     heap=[(0.,tid) for tid in seeds];heapq.heapify(heap);seen={tid:0. for tid in seeds};visited=set()
     visit_limit=_query_policy(context)["max_growth_visits"]
@@ -405,12 +407,13 @@ def _grow(context,analysis,query,selection,shrink=False):
             stopped.append({"reason":"work_budget","frontier_triangle_ids":sorted({tid for cost,tid in heap if cost<=distance})});break
         cost,current=heapq.heappop(heap)
         if current in visited or cost>distance:continue
-        visited.add(current)
+        visited.add(current);neighbors=set(adj[current])
         for edge in analysis["triangle_edges"][current]:
             uses=analysis["edges"][edge]
-            if len(uses)>2:stopped.append({"edge":list(edge),"reason":"nonmanifold_ambiguity","incident_triangles":[tid for tid,_ in uses]})
-            elif len(uses)==1 and "boundary" in barriers:stopped.append({"edge":list(edge),"reason":"source_boundary"})
-        for neighbor in sorted(adj[current]):
+            if len(uses)>2 and crossed:neighbors.update(tid for tid,_ in uses if tid!=current)
+            elif len(uses)>2:stopped.append({"edge":named(edge),"reason":"nonmanifold_ambiguity","incident_triangles":[tid for tid,_ in uses]})
+            elif len(uses)==1 and "boundary" in barriers:stopped.append({"edge":named(edge),"reason":"source_boundary"})
+        for neighbor in sorted(neighbors):
             if shrink and neighbor not in selected:continue
             dot=float(np.clip(analysis["normals"][current]@analysis["normals"][neighbor],-1,1))
             if "sharp_feature" in barriers and dot<math.cos(angle):

@@ -292,6 +292,27 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(all_evidence["quality_flags"]["degenerate_triangle_ids"],[3])
         self.assertEqual(len(c["triangles"]),4)
 
+    def test_growth_crosses_an_edge_of_three_triangles_only_if_that_is_no_barrier(self):
+        # Two halves of a sheet and a fin on the edge between them, 2/3 and sqrt(2)/3 from the first half.
+        c=context([[0,0,0],[1,0,0],[0,1,0],[0,-1,0],[0,0,1]],[[0,1,2],[1,0,3],[0,1,4]])
+        def reached(distance,*barriers):
+            grown=self.ask(c,{"kind":"grow","seed":[0],"distance":distance,**({"barriers":list(barriers)} if barriers else {})})
+            return grown["source_selection"]["triangle_ids"],{stop["reason"] for stop in grown["stopped_barriers"]}
+        ambiguous,sharp,border="nonmanifold_ambiguity","sharp_feature","source_boundary"
+        self.assertEqual(reached(9),([0],{ambiguous,border}));self.assertEqual(reached(9,"nonmanifold"),([0],{ambiguous}))
+        self.assertEqual(reached(9,"boundary","sharp_feature"),([0,1],{sharp,border}));self.assertEqual(reached(.5,"sharp_feature"),([0],{sharp}))
+        self.assertEqual(reached(.5,"boundary"),([0,2],{border}));self.assertEqual(reached(.6,"boundary"),([0,2],{border}))
+        self.assertEqual(reached(.7,"boundary"),([0,1,2],{border}))
+        # A stop names the vertices of its edge as the reference does.
+        stops=self.ask(c,{"kind":"grow","seed":[0]})["stopped_barriers"]
+        self.assertEqual({(stop["reason"],*sorted(stop["edge"])) for stop in stops},{(ambiguous,0,1),(border,1,2),(border,0,2)})
+        # Two boxes that share an edge, which ends a surface only as a barrier.
+        box=box_context();far=np.array(box["vertices"])+[2,2,0];c=context(box["vertices"]+far.tolist(),box["triangles"]+(np.array(box["triangles"])+8).tolist())
+        grow=lambda *barriers:len(self.ask(c,{"kind":"grow","seed":[0],"barriers":list(barriers)})["source_selection"]["triangle_ids"])
+        self.assertEqual((grow("nonmanifold"),grow("boundary")),(12,24))
+        shrink=lambda *barriers:len(self.ask(c,{"kind":"shrink","scope":"all","distance":1e-6,"barriers":list(barriers)})["source_selection"]["triangle_ids"])
+        self.assertEqual((shrink("nonmanifold"),shrink("boundary")),(20,24))
+
     def test_nearest_ray_hit_is_not_first_triangle(self):
         c=context([[0,0,10],[2,0,10],[0,2,10],[0,0,2],[2,0,2],[0,2,2]],[[0,1,2],[3,4,5]])
         result=inspect(c,self.revision,{"kind":"select","ray":{"origin":[.2,.2,0],"direction":[0,0,1]}})

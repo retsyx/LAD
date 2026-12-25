@@ -125,11 +125,13 @@ families return diagnostics. Ordinary selection and fitting do not start regiona
 recognition implicitly.
 
 Selections retain original triangle IDs and barycentric clipping provenance.
-`grow`/`shrink` use physical distances and explicit barriers. `partition` and
-`combine` preserve connectivity and evidence references. Sections retain open
-chains, isolated contacts, branches and coplanar areas; they never silently close
-a sketch. `measure` gives area, bounds, centroid and conditioning. An empty CAD
-revision supports source inspection normally; distances to absent CAD are null.
+`grow`/`shrink` use physical distances and stop at the `barriers`, by default the
+three above; without `nonmanifold` they cross edges of three or more triangles.
+`partition` and `combine` preserve connectivity and evidence references. Sections
+retain open chains, isolated contacts, branches and coplanar areas; they never
+silently close a sketch. `measure` gives area, bounds, centroid and conditioning.
+An empty CAD revision supports source inspection normally; distances to absent CAD
+are null.
 Discrepancies refresh against the exact requested revision and expose unknown
 or unprocessed scope. A truncated result does not mark omitted regions explained.
 Processed and unprocessed source triangles are reported as counts plus inclusive
