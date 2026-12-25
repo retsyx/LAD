@@ -142,9 +142,10 @@ final class ViewportSectionHoverTests: XCTestCase {
 
         /// Zooms in by a positive amount, with the event as the application's
         /// current one, and sends it to the view AppKit finds under the
-        /// pointer unless given another.
+        /// pointer unless given another. A CGEvent has no window, and where
+        /// AppKit puts its location in the window is not the same on every
+        /// Mac, so the event is placed at the pointer by where AppKit puts two others.
         func send(_ gesture: Gesture, amount: Double, to target: NSView? = nil) throws {
-            let screen = window.convertPoint(toScreen: window.pointer)
             let made: CGEvent?
             switch gesture {
             case .wheel, .trackpad:
@@ -157,9 +158,17 @@ final class ViewportSectionHoverTests: XCTestCase {
                 made?.setDoubleValueField(try XCTUnwrap(CGEventField(rawValue: 113)), value: amount)
             }
             let event = try XCTUnwrap(made)
-            event.location = CGPoint(x: screen.x, y: try XCTUnwrap(NSScreen.screens.first).frame.maxY - screen.y)
+            event.location = .zero
+            let origin = try XCTUnwrap(NSEvent(cgEvent: event)).locationInWindow
+            event.location = CGPoint(x: 1, y: 1)
+            let unit = try XCTUnwrap(NSEvent(cgEvent: event)).locationInWindow
+            event.location = CGPoint(x: (window.pointer.x - origin.x) / (unit.x - origin.x),
+                                     y: (window.pointer.y - origin.y) / (unit.y - origin.y))
             NSApplication.shared.postEvent(try XCTUnwrap(NSEvent(cgEvent: event)), atStart: true)
             let current = try XCTUnwrap(NSApplication.shared.nextEvent(matching: [.scrollWheel, .magnify], until: Date(), inMode: .default, dequeue: true))
+            let mapping = "\(gesture) at \(current.locationInWindow), not the pointer \(window.pointer); \(origin) and \(unit) for (0, 0) and (1, 1)"
+            XCTAssertEqual(current.locationInWindow.x, window.pointer.x, accuracy: 0.01, mapping)
+            XCTAssertEqual(current.locationInWindow.y, window.pointer.y, accuracy: 0.01, mapping)
             let content = try XCTUnwrap(window.contentView)
             let receiver = try XCTUnwrap(target ?? content.hitTest(window.pointer))
             if target == nil { XCTAssertTrue(receiver === view, "A zoom passes through the handles.") }
