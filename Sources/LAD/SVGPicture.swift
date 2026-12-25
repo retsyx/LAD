@@ -142,8 +142,9 @@ final class SVGPicture: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
             canvas.height = height * density;
             canvas.style = `display: block; width: ${width}px; height: ${height}px`;
             image.style = "";
-            // In exact proportions it fills the canvas to its edges.
-            const context = canvas.getContext("2d");
+            // In exact proportions it fills the canvas to its edges. Drawn in
+            // memory: a virtual Mac's GPU leaves a canvas WebKit draws there blank.
+            const context = canvas.getContext("2d", { willReadFrequently: true });
             context.scale(canvas.width / size[0], canvas.height / size[1]);
             context.drawImage(image, 0, 0, ...size);
             document.body.replaceChildren(canvas);
