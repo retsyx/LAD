@@ -133,6 +133,36 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         try await wait("The closed design's printing version is still being built.") { !second.isRunning }
     }
 
+    /// Quitting also ends the build of a version just chosen. The user
+    /// cancels, and the version is shown after all, unless they had stopped it.
+    @MainActor
+    func testCancelingQuitBuildsTheChosenVersionAgain() async throws {
+        try requireEngine()
+        for stops in [false, true] {
+            let state = try design()
+            let other = ProjectRevision(model: ModelSpec(title: "Box", summary: "Another box.", units: "mm", script: Self.program))
+            state.revisions.append(other)
+            state.selectRevision(other.id)
+            XCTAssertTrue(state.isWorking)
+            if stops { state.stopGeneration() }
+            // As the windows' coordinator quits.
+            state.setQuitting(true)
+            state.cancelForClosing(preservingAssemblyMotion: true)
+            await state.prepareToQuit()
+            XCTAssertFalse(state.isWorking)
+            XCTAssertNil(state.mesh)
+
+            state.setQuitting(false)
+            XCTAssertEqual(state.isWorking, !stops)
+            try await wait("The version was not built.") { !state.isWorking }
+            XCTAssertNil(state.error)
+            XCTAssertEqual(state.selectedRevisionID, other.id)
+            if stops { XCTAssertNil(state.mesh) }
+            else { XCTAssertEqual(try XCTUnwrap(state.mesh).volume, 24, accuracy: 1e-9) }
+            await state.prepareToQuit()
+        }
+    }
+
     // MARK: Fixture
 
     private func requireEngine() throws {

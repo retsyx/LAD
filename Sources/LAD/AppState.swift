@@ -990,6 +990,8 @@ final class AppState {
     /// cancels leaves the same note in the conversation as stopping the request.
     func cancelForClosing(preservingAssemblyMotion: Bool = false) {
         let canceledRequest = hasRequestInProgress
+        // The version being built is still the one to show if the design stays open.
+        if isWorking, !canceledRequest, opening == nil, mesh == nil, selectedRevisionID != nil { needsStoredRevision = true }
         cancel(preservingAssemblyMotion: preservingAssemblyMotion)
         // Nobody sees the 3D printing views and measurements until the design is shown again.
         isClosed = true
@@ -5272,7 +5274,8 @@ final class AppState {
         showStoredRevisionIfNeeded()
     }
 
-    /// Displays the version a newer file brought while the design was closing.
+    /// Displays the version a newer file brought while the design was closing,
+    /// or whose build closing it stopped.
     private func showStoredRevisionIfNeeded() {
         guard needsStoredRevision else { return }
         needsStoredRevision = false
