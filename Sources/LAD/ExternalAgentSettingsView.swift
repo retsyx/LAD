@@ -45,7 +45,7 @@ struct ExternalAgentSettingsView: View {
                             Text(client.name)
                             Text(client.capabilities.sorted { $0.rawValue < $1.rawValue }.map(\.title).joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary)
-                            Text(client.projectCount.map { "\($0) authorized designs" } ?? "All designs")
+                            Text(client.projectCount.map { $0 == 1 ? "1 authorized design" : "\($0) authorized designs" } ?? "All designs")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()

@@ -1342,6 +1342,40 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(state.taskAudits.map(\.status), ["canceled"])
     }
 
+    @MainActor
+    func testSettingsCountTheDesignsOfAClient() async throws {
+        let fixture = try makeFixture()
+        for count in [2, 1] {
+            try fixture.server.access.create(name: "Client \(count)", capabilities: [.build], projectIDs: Set((0..<count).map { _ in UUID() }))
+        }
+        try await fixture.start()
+        let window = try showSettings(fixture.server), host = try XCTUnwrap(window.contentView)
+        try await Task.sleep(for: .milliseconds(300))
+        let expected = ["2 authorized designs", "1 authorized design"].map {
+            ($0 as NSString).size(withAttributes: [.font: NSFont.preferredFont(forTextStyle: .caption1)]).width
+        }
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: appearance)
+            window.displayIfNeeded()
+            let drawing = try drawn(host, scale: 2, name: "counts-\(appearance.rawValue)")
+            // The lines of text at the left, from the top. A line between rows is longer.
+            var lines: [(left: Int, right: Int)] = [], inLine = false
+            for y in 0..<drawing.bitmap.pixelsHigh {
+                let found = (40..<1240).filter { x in let color = drawing.color(x, y); return color.red - color.green > 25 && color.blue - color.green > 25 }
+                let text = found.filter { $0 < 800 }
+                if let left = text.first, let right = text.last, found.count < 1000 {
+                    if inLine, let line = lines.last { lines[lines.count - 1] = (min(line.left, left), max(line.right, right)) } else { lines.append((left, right)) }
+                    inLine = true
+                } else { inLine = false }
+            }
+            // Each client has three lines, and "Add client" follows the last.
+            guard lines.count > 7 else { XCTFail("\(lines)"); continue }
+            for (line, expected) in zip([lines[lines.count - 5], lines[lines.count - 2]], expected) {
+                XCTAssertEqual(CGFloat(line.right - line.left) / 2, expected, accuracy: 2.5, "\(lines) in \(appearance.rawValue)")
+            }
+        }
+    }
+
     /// As in Settings, with labels in a color nothing else has.
     @MainActor
     private func showSettings(_ server: ExternalAgentServer) throws -> NSWindow {
