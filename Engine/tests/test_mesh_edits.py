@@ -322,6 +322,53 @@ class ProgramEditTests(unittest.TestCase):
                 for got, o, u, v, w in zip(shape.Center().toTuple(), (1, 2, 3), first, second, along):
                     self.assertAlmostEqual(got, o + 5*u + 5*v + 2*w, places=7)
 
+    def test_through_all_reaches_through_the_body_from_any_plane_in_any_direction(self):
+        """A 3 x 2 hole through a plate of 200 x 200 x 8, drawn far from the origin of its profile."""
+        plate = compile_edit(CONTEXT, empty_revision(), box_create(tool={'family': 'box', 'geometry': {'origin': [-100, -100, 0], 'size': [200, 200, 8]}}))
+        whole = 200 * 200 * 8
+        flat, leaning, upright = [0, 0, 1], [3, 0, 4], [1, 0, 0]
+        directions = [[0, 0, 1], [1, 0, 1], [-2, 1, 1], [1, 2, -1], [0, 5, 1], [10, 0, -1]]
+        extents = [{'mode': 'through_all'}, {'mode': 'through_all', 'margin': 2}]
+        for normal in (flat, leaning, upright):
+            across = [normal[2] / math.hypot(*normal), 0, -normal[0] / math.hypot(*normal)]
+            for index, direction in enumerate(directions):
+                rise = sum(a * b for a, b in zip(normal, direction)) / math.hypot(*normal)
+                if rise == 0:
+                    continue
+                # The body's part of the prism is 8 high and has the same horizontal section all the way up.
+                exact = 6 * abs(rise / direction[2]) * 8
+                for start in (-30, 70):  # The height of the profile, from which the direction leads to the middle of the plate.
+                    for away in ([150, -40], [-90, 300]):
+                        middle = [(start - 4) / direction[2] * v + c for v, c in zip(direction, (0, 0, 4))]
+                        origin = [m - away[0] * u - away[1] * v for m, u, v in zip(middle, across, (0, 1, 0))]
+                        outline = [[away[0] + x, away[1] + y] for x, y in ((-1.5, -1), (1.5, -1), (1.5, 1), (-1.5, 1))]
+                        tool = {'family': 'extrusion', 'extent': extents[index % 2], 'geometry': {'direction': direction, 'profile': {
+                            'origin': origin, 'normal': normal, 'x_direction': across, 'loops': [{'closed': True, 'points': outline}]}}}
+                        operation, volume = ('cut', whole - exact) if start < 0 else ('intersect', exact)
+                        with self.subTest(operation=operation, normal=normal, direction=direction, start=start, away=away):
+                            plan = compile_edit(CONTEXT, next_revision(plate), {'kind': 'body', 'operation': operation, 'target_body': 'body-main', 'tool': tool})
+                            self.assertAlmostEqual(build(plan).Volume(), volume, delta=1e-6)
+
+    def test_through_all_is_refused_along_the_plane_of_the_profile(self):
+        base = next_revision(compile_edit(CONTEXT, empty_revision(), box_create()))
+        def cut(degrees, extent={'mode': 'through_all'}):
+            rise = {'parameter': 'rise', 'value': math.sin(math.radians(degrees))}
+            tool = {'family': 'extrusion', 'geometry': {'direction': [math.cos(math.radians(degrees)), 0, rise], 'profile': square_profile(2)}, 'extent': extent}
+            tool['geometry']['profile']['origin'] = [0, 4, 0]
+            return compile_edit(CONTEXT, base, {'kind': 'body', 'operation': 'cut', 'target_body': 'body-main', 'tool': tool})
+        plan = cut(.11)
+        self.assertLess(build(plan).Volume(), 500)
+        for degrees in (0, .09, -.09):
+            with self.assertRaisesRegex(EditError, 'tool.geometry.direction must leave the plane of the profile by at least 0.1 degrees for through_all'):
+                cut(degrees)
+            updated = compile_edit(CONTEXT, next_revision(plan), {'kind': 'body', 'operation': 'update_parameters', 'values': {'rise': math.sin(math.radians(degrees))}})
+            with self.assertRaisesRegex(Exception, '(direction must leave|direction lies in) the profile plane'):
+                build(updated)
+        # The other extents say how far they go.
+        self.assertAlmostEqual(500 - build(cut(.09, {'mode': 'depth', 'depth': 5})).Volume(), 2 * 2 * 5 * math.sin(math.radians(.09)), places=9)
+        with self.assertRaisesRegex(EditError, 'tool.geometry.direction must leave the plane of the profile$'):
+            cut(0, {'mode': 'depth', 'depth': 5})
+
     def test_a_radius_below_zero_by_rounding_is_on_the_axis_and_a_profile_across_it_is_refused(self):
         def turned(loop):
             geometry = {'profile': {'loops': [{'closed': True, **loop}]}, 'origin': [3, 4, 5], 'axis': [0, 0, 1]}

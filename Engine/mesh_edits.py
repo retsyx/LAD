@@ -225,7 +225,7 @@ def _lad_recon_axis(axis):
     return vector.normalized()
 
 
-def _lad_recon_interval(origin, axis, extent, target=None):
+def _lad_recon_interval(origin, axis, extent, target=None, normal=None):
     mode = extent['mode']
     if mode == 'bounded':
         low, high = extent['interval']
@@ -240,14 +240,18 @@ def _lad_recon_interval(origin, axis, extent, target=None):
         box = Bnd_Box()
         BRepBndLib.AddOptimal_s(target.wrapped, box, False, True)
         x0, y0, z0, x1, y1, z1 = box.Get()
+        # Every point of a profile starts in its plane, so its way through the box is measured from there.
         o, a = cq.Vector(*origin), _lad_recon_axis(axis)
-        projections = [(cq.Vector(x, y, z)-o).dot(a)
-                       for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+        n = a if normal is None else normal
+        slope = a.dot(n)
+        if abs(slope) < math.sin(math.radians(.1)):
+            raise ValueError('[INVALID_PROFILE] For through_all, the direction must leave the profile plane by at least 0.1 degrees')
+        heights = [(cq.Vector(x, y, z)-o).dot(n) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
         diagonal = math.sqrt((x1-x0)**2+(y1-y0)**2+(z1-z0)**2)
         margin = extent.get('margin', max(1e-5, diagonal * 1e-5))
         if not math.isfinite(margin) or margin <= 0:
             raise ValueError('[INVALID_EDIT] through_all margin must be positive')
-        low, high = min(projections)-margin, max(projections)+margin
+        low, high = sorted((height/slope for height in (min(heights)-margin, max(heights)+margin)))
     else:
         raise ValueError('[UNSUPPORTED_OPERATION] Unsupported finite extent')
     if not all(math.isfinite(v) for v in (low, high)) or high <= low:
@@ -318,7 +322,7 @@ def _lad_recon_extrude(profile, direction, extent, target=None):
     axis = _lad_recon_axis(direction)
     if abs(axis.dot(plane.zDir)) <= 1e-12:
         raise ValueError('[INVALID_PROFILE] Extrusion direction lies in the profile plane')
-    low, high = _lad_recon_interval(profile['origin'], direction, extent, target)
+    low, high = _lad_recon_interval(profile['origin'], direction, extent, target, plane.zDir)
     wires = [_lad_recon_wire(loop, plane).translate(axis*low) for loop in profile['loops']]
     return cq.Solid.extrudeLinear(wires[0], wires[1:], axis*(high-low))
 
@@ -784,6 +788,11 @@ def _operand(tool, state, resolve_fit, target, operation):
         direction = vec('direction', profile['normal'], True)
         extent = _extent(tool, geometry, observed, state, through_allowed=through,
                          height=None if family == 'rounded_rectangle_extrusion' else geometry.get('height'))
+        along, normal = [[_resolved(v, state) for v in vector] for vector in (direction, profile['normal'])]
+        slope = abs(sum(a*b for a, b in zip(along, normal))) / (math.hypot(*along) * math.hypot(*normal))
+        if slope <= 1e-12 or extent['mode'] == 'through_all' and slope < math.sin(math.radians(.1)):
+            _fail('INVALID_PROFILE', f'{base}.direction must leave the plane of the profile' +
+                  (' by at least 0.1 degrees for through_all' if extent['mode'] == 'through_all' else ''))
         expression = f'_lad_recon_extrude({_py(profile)}, {_py(direction)}, {_py(extent)}, {target_expr})'
     else:  # revolution
         profile = _profile(geometry.get('profile'), state, f'{base}.profile', radial=True)
