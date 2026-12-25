@@ -93,12 +93,14 @@ final class ProjectRequestViewTests: XCTestCase {
         let project = LADProject(messages: [ChatMessage(role: "user", content: "Flatten this edge", requestView: selection)], revisions: [], selectedRevisionID: nil)
         XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages[0].requestView?.features[0].anchor?.center, center)
         var invalid = selection
-        invalid.features[0].anchor?.startPoint = center
+        invalid.features[0].anchor?.axis = center
         XCTAssertThrowsError(try invalid.validate())
         for coordinate in [1e25, .infinity, .nan] {
-            invalid = selection
-            invalid.features[0].anchor?.center = [0, coordinate, 0]
-            XCTAssertThrowsError(try invalid.validate())
+            for place in [\ProjectSelectionAnchor.center, \.startPoint] {
+                invalid = selection
+                invalid.features[0].anchor?[keyPath: place] = [0, coordinate, 0]
+                XCTAssertThrowsError(try invalid.validate())
+            }
         }
     }
 

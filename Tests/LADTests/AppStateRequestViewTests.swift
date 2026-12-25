@@ -203,6 +203,50 @@ final class AppStateRequestViewTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// A joint without limits can take a part farther than any design is built.
+    @MainActor
+    func testARequestIsSentWithAPartMovedKilometersAway() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state()
+        _ = try installGeometry(in: state)
+        state.revisions[0].parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "lid", name: "Lid", solidIndices: [1])]
+        var preview = try XCTUnwrap(state.mesh)
+        preview.parts = state.revisions[0].parts
+        preview.assemblyMotion = AssemblyMotion(grounded: ["base"], connectors: [
+            .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
+            .init(id: "b", part: "lid", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [
+                .init(id: "slide", name: "Travel", type: .slider, parent: "a", child: "b")])
+        state.mesh = preview
+        state.setJointPosition("slide", to: 5_000_000)
+        for _ in 0..<500 where state.isSolvingAssembly { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(state.assemblyPose?.positions, ["slide": 5_000_000])
+        state.selectParts([1])
+        state.selectFeatures([id(.vertex, solid: 1), id(.edge, solid: 1), id(.face, solid: 1)])
+
+        state.isWorking = true
+        state.prompt = "Bring it closer"
+        state.submit()
+        XCTAssertNil(state.error)
+        let view = try XCTUnwrap(state.queuedRequests.first?.requestView)
+        XCTAssertEqual(view.jointPositions, ["slide": 5_000_000])
+        XCTAssertEqual(view.parts.map(\.anchor?.center), [[5_000_012, 2, 0.5]])
+        XCTAssertEqual(view.features.map(\.anchor?.position), [[5_000_010, 0, 0], nil, nil])
+        XCTAssertEqual(view.features[1].anchor?.startPoint, [5_000_010, 0, 0])
+
+        // Section View cuts the middle of what is shown.
+        var cut = view
+        let plane = try XCTUnwrap(CADSectionPlane(bounds: [0, 0, 0, 5_000_014, 4, 1], toward: SIMD3(1, 0, 0)))
+        XCTAssertEqual(plane.center.x, 2_500_007)
+        cut.viewport = ProjectRequestViewport(width: 800, height: 600, scale: 2, display: .edges, grid: true, orthographic: false,
+                                              target: [0, 0, 0], yaw: 0, elevation: 0, roll: 0, distance: 10, section: ProjectRequestSection(plane))
+        XCTAssertNoThrow(try cut.validate())
+        cut.viewport?.section?.origin[0] = .infinity
+        XCTAssertThrowsError(try cut.validate())
+        state.cancel()
+        await state.prepareToQuit()
+    }
+
     @MainActor
     private func installGeometry(in state: AppState) throws -> ProjectRevision {
         let parts = [PartNode(id: "case", name: "Case", solidIndices: [], children: [

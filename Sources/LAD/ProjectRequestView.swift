@@ -254,12 +254,14 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         func vector(_ values: [Double]?, count: Int = 3, within limit: Double = 1_000_000.1) -> Bool {
             values.map { $0.count == count && $0.allSatisfy { $0.isFinite && abs($0) <= limit } } ?? true
         }
+        // Parts lie wherever their motion takes them, and a cut follows them.
+        func place(_ values: [Double]?) -> Bool { vector(values, within: CADMeasurements.sizeLimit) }
         func nonnegative(_ value: Double?) -> Bool { value.map { $0.isFinite && $0 >= 0 } ?? true }
         func anchor(_ value: ProjectSelectionAnchor?) -> Bool {
             guard let value else { return true }
             return (value.geometryType.map(type) ?? true) &&
-                [value.position, value.normal, value.axis, value.direction, value.startPoint, value.endPoint].allSatisfy { vector($0) } &&
-                vector(value.center, within: CADMeasurements.sizeLimit) &&
+                [value.position, value.center, value.startPoint, value.endPoint].allSatisfy(place) &&
+                [value.normal, value.axis, value.direction].allSatisfy { vector($0) } &&
                 [value.radius, value.majorRadius, value.minorRadius, value.length, value.area, value.volume].allSatisfy(nonnegative) &&
                 vector(value.bounds, count: 6) && (value.bounds.map { bounds in (0..<3).allSatisfy { bounds[$0] <= bounds[$0 + 3] } } ?? true)
         }
@@ -288,7 +290,7 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
                   [viewport.yaw, viewport.elevation, viewport.roll].allSatisfy({ finite($0, within: 1e6) }),
                   viewport.distance.isFinite, viewport.distance > 0, viewport.distance <= 1e9 else { throw invalid() }
             if let section = viewport.section {
-                guard section.center.count == 3, section.origin.count == 3, vector(section.center), vector(section.origin),
+                guard section.center.count == 3, section.origin.count == 3, place(section.center), place(section.origin),
                       direction(section.normal), direction(section.horizontal), section.plane != nil else { throw invalid() }
             }
         }
