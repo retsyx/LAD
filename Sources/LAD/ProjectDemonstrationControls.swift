@@ -105,7 +105,7 @@ struct ProjectDemonstrationResponseControl: View {
         .frame(height: Self.height(compact: compact))
         .background(live ? Palette.agent.opacity(0.07) : Color.white.opacity(0.03), in: shape)
         .overlay(alignment: .bottomLeading) {
-            if !single, let display, display.demonstration.duration > 0 {
+            if !single, let display, display.demonstration.duration > 0, display.demonstration.duration.isFinite {
                 GeometryReader { geometry in
                     Rectangle().fill(Palette.agent)
                         .frame(width: geometry.size.width * min(max(display.time / display.demonstration.duration, 0), 1), height: 2)

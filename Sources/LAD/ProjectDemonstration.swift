@@ -376,6 +376,10 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         max(2, 1 + Double(caption?.count ?? 0) / 20)
     }
 
+    private static func isValidOffset(_ offset: [Double]) -> Bool {
+        offset.count == 3 && offset.allSatisfy { $0.isFinite && abs($0) <= CameraRig.maximumCoordinate }
+    }
+
     func scripts(_ aspect: ProjectDemonstrationAspect) -> Bool { scriptedAspects.contains(aspect) }
 
     /// The demonstration framed for a `width`×`height` viewport. Scripted
@@ -612,8 +616,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                   (step.jointPositions ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.value.isFinite && abs($0.value) <= 1e9 }) else {
                 throw LADError.message("Step \(number) has an invalid camera, section or pose.")
             }
-            guard (step.explodeOffsets ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.value.count == 3 &&
-                      $0.value.allSatisfy { $0.isFinite && abs($0) <= CameraRig.maximumCoordinate } }) else {
+            guard (step.explodeOffsets ?? [:]).allSatisfy({ !$0.key.isEmpty && Self.isValidOffset($0.value) }) else {
                 throw LADError.message("Step \(number) has an invalid explode offset.")
             }
             for group in step.highlight ?? [] {
@@ -690,7 +693,8 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
 
     /// What the viewport shows at `moment`. The first step eases in from
     /// `entry`. `bounds`, the version's design bounds, place a cut sliding in
-    /// or out from outside the design; without them it cuts in and out.
+    /// or out from outside the design; without them it cuts in and out. A
+    /// saved camera or offset that staging would have refused is left out.
     func frame(at moment: ProjectDemonstrationMoment, entry: ProjectDemonstrationEntry = .init(),
                bounds: [Double]? = nil) -> ProjectDemonstrationFrame {
         guard !steps.isEmpty else {
@@ -710,8 +714,8 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                                               caption: step.caption, highlight: step.highlight ?? [], dimensions: dimensions)
         frame.hiddenPartIDs = step.hiddenPartIDs
         frame.ghostedPartIDs = step.ghostedPartIDs
-        if let camera = step.camera {
-            let from = index > 0 ? previous?.camera : entry.camera.map(ProjectDemonstrationCamera.init)
+        if let camera = step.camera, camera.isValid {
+            let from = index > 0 ? previous?.camera.flatMap { $0.isValid ? $0 : nil } : entry.camera.map(ProjectDemonstrationCamera.init)
             if let from, progress < 1 {
                 var base = entry.camera ?? CameraRig()
                 if entry.camera == nil {
@@ -732,7 +736,8 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             frame.section = Self.section(from: from, to: step.section, eased: eased, bounds: bounds)
         }
         if scripts(.explode) {
-            let target = step.explodeOffsets ?? [:], from = index > 0 ? previous?.explodeOffsets ?? [:] : entry.explodeOffsets
+            let target = (step.explodeOffsets ?? [:]).filter { Self.isValidOffset($0.value) }
+            let from = (index > 0 ? previous?.explodeOffsets ?? [:] : entry.explodeOffsets).filter { Self.isValidOffset($0.value) }
             frame.explodeOffsets = Set(target.keys).union(from.keys).reduce(into: [:]) { result, part in
                 let start = from[part] ?? [0, 0, 0], end = target[part] ?? [0, 0, 0]
                 let offset = eased >= 1 ? end : (0..<3).map { start[$0] + (end[$0] - start[$0]) * eased }
@@ -943,7 +948,7 @@ struct ProjectDemonstrationDisplay: Equatable {
     /// instead of flying between them.
     func viewportCamera(reducingMotion: Bool) -> ProjectDemonstrationCamera? {
         var camera = frame.camera
-        if reducingMotion, demonstration.steps.indices.contains(frame.step) { camera = demonstration.steps[frame.step].camera }
+        if reducingMotion, camera != nil { camera = demonstration.steps[frame.step].camera }
         if let scripted = camera, let cameraReturn { return cameraReturn.camera(toward: scripted) }
         return camera
     }

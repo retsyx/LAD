@@ -450,6 +450,44 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertEqual(end.stepProgress, 1)
     }
 
+    /// Saved contents are not checked when a design opens, so a frame is safe
+    /// whatever a step holds.
+    func testAFrameLeavesOutWhatStagingWouldHaveRefused() throws {
+        let user = CameraRig(), apart = [1.0, 2, 3]
+        let good = ProjectDemonstrationCamera(target: [0, 0, 0], yaw: 1, elevation: 0.3, distance: 20)
+        func step(camera: ProjectDemonstrationCamera, lid: [Double]) -> ProjectDemonstrationStep {
+            ProjectDemonstrationStep(transition: 1, hold: 1, camera: camera, explodeOffsets: ["lid": lid, "base": apart])
+        }
+        func camera(_ change: (inout ProjectDemonstrationCamera) -> Void) -> ProjectDemonstrationCamera {
+            var camera = good
+            change(&camera)
+            return camera
+        }
+        for offset in [[], [1], [1, 2], [1, 2, 3, 4], [1e308, -1e308, 1e308], [.nan, 0, 0]] as [[Double]] {
+            let demonstration = ProjectDemonstration(title: "Crafted", revisionID: revisionID, scriptedAspects: [.camera, .explode], steps: [
+                step(camera: good, lid: offset), step(camera: good, lid: apart), step(camera: good, lid: offset)])
+            for time in [0, 0.5, 1.5, 2.5, 3.5, 4.5, 6] {
+                let shown = try XCTUnwrap(demonstration.frame(at: time, entry: ProjectDemonstrationEntry(camera: user)).explodeOffsets)
+                XCTAssertTrue(shown.values.allSatisfy { $0.count == 3 && $0.allSatisfy(\.isFinite) }, "\(offset) at \(time): \(shown)")
+            }
+            XCTAssertEqual(demonstration.frame(at: 1.5).explodeOffsets, ["base": apart], "\(offset)")
+            XCTAssertEqual(demonstration.frame(at: 3.5).explodeOffsets, ["lid": apart, "base": apart], "\(offset)")
+            XCTAssertEqual(demonstration.frame(at: 4.5).explodeOffsets, ["lid": [0.5, 1, 1.5], "base": apart],
+                           "It moves back from the last place it had.")
+        }
+        for broken in [camera { $0.target = [] }, camera { $0.target = [1, 2] }, camera { $0.target = [1e308, 0, 0] }, camera { $0.distance = 0 },
+                       camera { $0.distance = -5 }, camera { $0.distance = 1e308 }, camera { $0.yaw = 1e308 }, camera { $0.elevation = .infinity }] {
+            let demonstration = ProjectDemonstration(title: "Crafted", revisionID: revisionID, scriptedAspects: [.camera, .explode], steps: [
+                step(camera: broken, lid: apart), step(camera: good, lid: apart), step(camera: broken, lid: apart)])
+            for (time, expected) in [(0.0, nil), (0.5, nil), (1.5, nil), (2.5, good), (3.5, good), (4.5, nil), (6, nil)] as [(Double, ProjectDemonstrationCamera?)] {
+                let moment = demonstration.moment(at: time), entry = ProjectDemonstrationEntry(camera: user)
+                let display = ProjectDemonstrationDisplay(responseMessageID: UUID(), index: 0, demonstration: demonstration, moment: moment,
+                                                          frame: demonstration.frame(at: moment, entry: entry))
+                for reducing in [false, true] { XCTAssertEqual(display.viewportCamera(reducingMotion: reducing), expected, "\(broken) at \(time)") }
+            }
+        }
+    }
+
     // MARK: Dimensions
 
     private func gap(_ label: String? = "Gap", from: String = "lid", fromSolid: Int = 1, to: String = "base", toSolid: Int = 0)
