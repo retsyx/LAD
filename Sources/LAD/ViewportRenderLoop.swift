@@ -28,10 +28,11 @@ final class ViewportRenderLoop: @unchecked Sendable {
     /// `renderer` is drawn only by this loop's thread; other threads may use
     /// it for asynchronous resource preparation. `completion` runs on the
     /// main queue with each frame's generation once the GPU has finished it.
-    init?(layer: CAMetalLayer, renderer: SCNRenderer, completion: @escaping @Sendable (UInt64) -> Void) {
+    init?(layer: CAMetalLayer, renderer: SCNRenderer, passes existingPasses: CADViewportPasses? = nil,
+          completion: @escaping @Sendable (UInt64) -> Void) {
         guard let device = renderer.device ?? layer.device ?? MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
-              let passes = try? CADViewportPasses(device: device) else { return nil }
+              let passes = try? existingPasses ?? CADViewportPasses(device: device) else { return nil }
         layer.device = device
         self.layer = layer
         self.renderer = renderer
@@ -70,13 +71,18 @@ final class ViewportRenderLoop: @unchecked Sendable {
 
     private func run() {
         while true {
+            // A viewport that stays as it is draws nothing, so its thread wakes
+            // once more to give the textures between its passes back.
+            let release = autoreleasepool { passes.releaseUnusedTextures() }
             condition.lock()
-            while pending == nil && !stopped { condition.wait() }
+            if pending == nil, !stopped {
+                if let release { _ = condition.wait(until: Date(timeIntervalSinceNow: release)) } else { condition.wait() }
+            }
             if stopped { condition.unlock(); return }
-            let request = pending!
+            let request = pending
             pending = nil
             condition.unlock()
-            autoreleasepool { draw(request) }
+            if let request { autoreleasepool { draw(request) } }
         }
     }
 

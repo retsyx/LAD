@@ -387,19 +387,31 @@ final class CADViewportFrameProbe: NSObject, SCNNodeRendererDelegate, @unchecked
 
 /// Encodes complete viewport frames: SceneKit scene passes into tile-memory
 /// multisample targets, then LAD's own highlight passes. Multisample targets
-/// never leave tile memory; highlight targets cover only the highlighted area
-/// and exist only while something is highlighted.
+/// never leave tile memory. The other textures between passes are made when a
+/// frame first needs them, stay while frames use them, however the view moves,
+/// and are released once no frame has used them for `textureLifetime`.
 final class CADViewportPasses: @unchecked Sendable {
     static let colorFormat = MTLPixelFormat.bgra8Unorm_srgb
     private static let sampleCount = 4
 
     let device: any MTLDevice
     private let pipelines: Pipelines
+    private let textureLifetime: TimeInterval
     private var targets: Targets?
+    /// The textures that hold memory between frames.
+    var textures: [any MTLTexture] { targets?.textures ?? [] }
 
-    init(device: any MTLDevice) throws {
+    init(device: any MTLDevice, textureLifetime: TimeInterval = 5) throws {
         self.device = device
+        self.textureLifetime = textureLifetime
         pipelines = try Pipelines.shared(for: device)
+    }
+
+    /// Releases the textures no frame has used for their lifetime. Returns the
+    /// time until the next one is due, or nil when none is left. Not to be
+    /// called while a frame is encoded.
+    func releaseUnusedTextures() -> TimeInterval? {
+        targets?.releaseTextures(unusedFor: textureLifetime)
     }
 
     /// Encodes one frame into `target`, a single-sample `colorFormat` texture
@@ -464,6 +476,7 @@ final class CADViewportPasses: @unchecked Sendable {
         var horizontal: (any MTLTexture)?, agentHorizontal: (any MTLTexture)?
         if frame.hasHighlights, let viewProjection, let area = highlightArea(frame) {
             uniforms.highlightArea = area
+            targets.fitHighlights(width: Int(area.z - area.x) + 1, height: Int(area.w - area.y) + 1)
             if frame.hasAgentHighlights {
                 agentHorizontal = encodeHighlights(seeds: frame.agentSeeds, batches: frame.agentBatches, layer: "agent", frame: frame,
                     viewProjection: viewProjection, area: area, uniforms: uniforms, targets: targets, commandBuffer: commandBuffer)
@@ -549,6 +562,9 @@ final class CADViewportPasses: @unchecked Sendable {
         pass.depthAttachment.storeAction = .dontCare
         renderer.pointOfView = camera
         renderer.render(withViewport: viewport, commandBuffer: commandBuffer, passDescriptor: pass)
+        // SceneKit keeps a copy of the descriptor until its next render, which
+        // must not keep the texture that long.
+        renderer.currentRenderPassDescriptor.colorAttachments[0].resolveTexture = nil
     }
 
     // MARK: Highlight passes
@@ -609,24 +625,24 @@ final class CADViewportPasses: @unchecked Sendable {
     }
 
     /// One highlight layer's seeds and contours, then its horizontal distance
-    /// pass. Every texture here covers only the highlight area, whose origin
-    /// maps to texel zero; each layer has its own. Returns the horizontal
-    /// distances read by the final compositor.
+    /// pass. Every pass here covers only the highlight area, whose origin
+    /// maps to texel zero; each layer has its own textures. Returns the
+    /// horizontal distances read by the final compositor.
     private func encodeHighlights(seeds: [CADViewportFrame.Seeds], batches: [CADViewportFrame.Batch], layer: String,
                                   frame: CADViewportFrame, viewProjection: simd_float4x4, area: SIMD4<Int32>,
                                   uniforms: HighlightUniforms, targets: Targets,
                                   commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
         let areaX = Int(area.x), areaY = Int(area.y)
         let areaWidth = Int(area.z - area.x) + 1, areaHeight = Int(area.w - area.y) + 1
-        guard let seedMask = targets.areaTexture("\(layer).seeds", .rgba8Unorm, width: areaWidth, height: areaHeight),
-              let seedSamples = targets.multisampleMask(resolvingInto: seedMask),
-              let horizontal = targets.areaTexture("\(layer).horizontal", .rgba16Float, width: areaWidth, height: areaHeight)
+        guard let multisampleMask = targets.multisampleMask(),
+              let seedMask = targets.highlightTexture("\(layer).seeds", .rgba8Unorm),
+              let horizontal = targets.highlightTexture("\(layer).horizontal", .rgba16Float)
         else { return nil }
         let areaViewport = MTLViewport(originX: 0, originY: 0, width: Double(areaWidth), height: Double(areaHeight),
                                        znear: 0, zfar: 1)
         let areaRemap = remap(x: areaX, y: areaY, width: areaWidth, height: areaHeight, frame: frame)
         guard let seedEncoder = commandBuffer.makeRenderCommandEncoder(descriptor:
-                restrictedPass(seedMask, width: areaWidth, height: areaHeight, multisample: seedSamples)) else { return nil }
+                restrictedPass(seedMask, width: areaWidth, height: areaHeight, multisample: multisampleMask)) else { return nil }
         seedEncoder.label = "LAD \(layer) highlight seeds"
         seedEncoder.setViewport(areaViewport)
         for item in seeds {
@@ -645,10 +661,9 @@ final class CADViewportPasses: @unchecked Sendable {
         for batch in batches {
             let pixels = pixelRect(batch.rect, width: frame.width, height: frame.height)
             guard pixels.width > 0, pixels.height > 0,
-                  let scratch = targets.areaTexture("mask", .rgba8Unorm, width: pixels.width, height: pixels.height),
-                  let samples = targets.multisampleMask(resolvingInto: scratch),
+                  let scratch = targets.highlightTexture("mask", .rgba8Unorm),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor:
-                    restrictedPass(scratch, width: pixels.width, height: pixels.height, multisample: samples))
+                    restrictedPass(scratch, width: pixels.width, height: pixels.height, multisample: multisampleMask))
             else { continue }
             encoder.label = "LAD outline coverage"
             encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pixels.width),
@@ -729,15 +744,19 @@ final class CADViewportPasses: @unchecked Sendable {
         return targets
     }
 
-    /// Per-size render targets. Multisample attachments are memoryless; the
-    /// stored single-sample targets are created only once a frame needs them.
+    /// Per-size render targets. Multisample attachments are memoryless.
     private final class Targets {
         let width: Int
         let height: Int
         let multisampleColor: any MTLTexture
         let multisampleDepth: any MTLTexture
         private let device: any MTLDevice
-        private var cache: [String: any MTLTexture] = [:]
+        private var cache: [String: (texture: any MTLTexture, used: TimeInterval)] = [:]
+        private static let highlightPrefix = "highlight."
+        /// Whether highlights have outgrown a quarter of the frame's width or height.
+        private var highlightsFillFrame = false
+
+        var textures: [any MTLTexture] { cache.values.map(\.texture).filter { $0.storageMode != .memoryless } }
 
         init?(device: any MTLDevice, width: Int, height: Int) {
             guard let color = Self.make(device, CADViewportPasses.colorFormat, width, height, multisample: true),
@@ -764,37 +783,44 @@ final class CADViewportPasses: @unchecked Sendable {
         func accumulated() -> (any MTLTexture)? { texture("accumulated", .rgba16Float) }
         func revealage() -> (any MTLTexture)? { texture("revealage", .r16Float) }
 
-        /// Metal requires a multisample attachment to have the size of the
-        /// texture it resolves into, even in a pass restricted to a part of it.
-        func multisampleMask(resolvingInto target: any MTLTexture) -> (any MTLTexture)? {
-            let key = "ms.mask"
-            if let texture = cache[key], texture.width == target.width, texture.height == target.height { return texture }
-            cache[key] = Self.make(device, .rgba8Unorm, target.width, target.height, multisample: true)
-            return cache[key]
+        /// All highlight textures have one size, as Metal requires of a mask and
+        /// the texture it resolves into: a quarter of the frame's width and
+        /// height, or the frame's own size from the first highlights that do
+        /// not fit until the textures are released. So a moving view replaces
+        /// them at most once, and moving between large and small highlights never.
+        func fitHighlights(width: Int, height: Int) {
+            guard !highlightsFillFrame, width > highlightSize.width || height > highlightSize.height else { return }
+            highlightsFillFrame = true
+            cache = cache.filter { !$0.key.hasPrefix(Self.highlightPrefix) }
         }
 
-        /// A texture at least `width`×`height`, for passes restricted to that
-        /// region. Sizes round up so ordinary hover movement reuses it, and a
-        /// much larger texture is released once highlights become small again.
-        func areaTexture(_ key: String, _ format: MTLPixelFormat, width: Int, height: Int) -> (any MTLTexture)? {
-            let granule = 128
-            func rounded(_ value: Int, limit: Int) -> Int { min(limit, (value + granule - 1) / granule * granule) }
-            if let texture = cache[key], texture.width >= width, texture.height >= height,
-               texture.width * texture.height <= max(4 * width * height, granule * granule * 4) {
-                return texture
-            }
-            cache[key] = nil
-            guard let texture = Self.make(device, format, rounded(width, limit: self.width),
-                                          rounded(height, limit: self.height), multisample: false) else { return nil }
-            cache[key] = texture
-            return texture
+        private var highlightSize: (width: Int, height: Int) {
+            highlightsFillFrame ? (width, height) : ((width + 3) / 4, (height + 3) / 4)
+        }
+
+        func multisampleMask() -> (any MTLTexture)? { highlightTexture("ms.mask", .rgba8Unorm, multisample: true) }
+
+        func highlightTexture(_ key: String, _ format: MTLPixelFormat, multisample: Bool = false) -> (any MTLTexture)? {
+            let size = highlightSize
+            return texture(Self.highlightPrefix + key, format, width: size.width, height: size.height, multisample: multisample)
         }
 
         private func texture(_ key: String, _ format: MTLPixelFormat, multisample: Bool = false) -> (any MTLTexture)? {
-            if let texture = cache[key] { return texture }
-            let texture = Self.make(device, format, width, height, multisample: multisample)
-            cache[key] = texture
+            texture(key, format, width: width, height: height, multisample: multisample)
+        }
+
+        private func texture(_ key: String, _ format: MTLPixelFormat, width: Int, height: Int,
+                             multisample: Bool) -> (any MTLTexture)? {
+            guard let texture = cache[key]?.texture ?? Self.make(device, format, width, height, multisample: multisample) else { return nil }
+            cache[key] = (texture, ProcessInfo.processInfo.systemUptime)
             return texture
+        }
+
+        func releaseTextures(unusedFor lifetime: TimeInterval) -> TimeInterval? {
+            let expired = ProcessInfo.processInfo.systemUptime - lifetime
+            cache = cache.filter { $0.value.used > expired }
+            if !cache.keys.contains(where: { $0.hasPrefix(Self.highlightPrefix) }) { highlightsFillFrame = false }
+            return cache.values.map(\.used).min().map { $0 - expired }
         }
 
         static func make(_ device: any MTLDevice, _ format: MTLPixelFormat, _ width: Int, _ height: Int,
