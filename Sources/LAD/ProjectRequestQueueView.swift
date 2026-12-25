@@ -84,7 +84,7 @@ private struct ProjectQueuedRequestCard: View {
             }
             CopyButton(text: isEditing ? state.prompt : request.content, label: "Copy queued request")
                 .disabled((isEditing ? state.prompt : request.content).isEmpty)
-            if isSending {
+            if isSending, !isPreparing {
                 ProgressView().controlSize(.mini).frame(width: 20, height: 20)
                     .accessibilityLabel("Adding request to current task")
             } else {

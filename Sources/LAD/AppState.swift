@@ -1383,7 +1383,7 @@ final class AppState {
         queueSourceTasks.removeValue(forKey: id)?.cancel()
         queueSourceTokens.removeValue(forKey: id)
         preparingQueuedRequestIDs.remove(id)
-        queuedRequestErrors.removeValue(forKey: id)
+        clearQueuedRequestError(id: id)
         queuedRequests.removeAll { $0.id == id }
         if editingQueuedRequestID == id { restoreQueuedRequestComposerDraft() }
         refreshSteeringAvailability()
@@ -1412,16 +1412,25 @@ final class AppState {
 
     func sendQueuedRequestNow(id: UUID) {
         guard canSteerQueuedRequests, codex.canSteer, !preparingQueuedRequestIDs.contains(id),
-              let request = queuedRequests.first(where: { $0.id == id }), let auditID = projectActivity.activeTaskID else { return }
+              let queued = queuedRequests.first(where: { $0.id == id }), let auditID = projectActivity.activeTaskID else { return }
         // The agent can still answer each earlier addition by itself.
         do { try room().requireRequest(answers: additionalMessageIDs.count) }
         catch { self.error = error.localizedDescription; return }
         let token = operationID, session = projectSessionID
-        sentRequestCount &+= 1
         isSendingQueuedRequestID = id
         refreshSteeringAvailability()
+        // Files its text names that are still unread are read first, as when its turn comes.
+        if !unpreparedSources(for: queued).isEmpty { prepareQueuedSources(for: id) }
+        let reading = queueSourceTasks[id]
         steeringTask = Task { [weak self] in
-            guard let self else { return }
+            await reading?.value
+            guard let self, self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id,
+                  let request = self.queuedRequests.first(where: { $0.id == id }) else { return }
+            guard reading == nil || self.queuedRequestErrors[id] == nil else {
+                self.finishSendingQueuedRequest()
+                return
+            }
+            self.sentRequestCount &+= 1
             do {
                 let content = request.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "Use the attached source files as additional information for the current design request." : request.content
@@ -1442,17 +1451,13 @@ final class AppState {
                 self.projectActivity.acknowledgeSteering(taskID: auditID, requestID: id, messageID: message.id,
                                                         content: content, turn: turn)
                 self.queuedRequests.removeAll { $0.id == id }
-                self.queuedRequestErrors.removeValue(forKey: id)
-                self.isSendingQueuedRequestID = nil
-                self.steeringTask = nil
-                self.refreshSteeringAvailability()
+                self.clearQueuedRequestError(id: id)
+                self.finishSendingQueuedRequest()
                 self.autosave()
                 self.drainQueueIfPossible()
             } catch {
                 guard self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id else { return }
-                self.isSendingQueuedRequestID = nil
-                self.steeringTask = nil
-                self.refreshSteeringAvailability()
+                self.finishSendingQueuedRequest()
                 // A failed RPC can have an uncertain delivery outcome. Do
                 // not automatically replay information Codex may have received.
                 self.queuePaused = true
@@ -1464,6 +1469,19 @@ final class AppState {
                 self.drainQueueIfPossible()
             }
         }
+    }
+
+    private func finishSendingQueuedRequest() {
+        isSendingQueuedRequestID = nil
+        steeringTask = nil
+        refreshSteeringAvailability()
+    }
+
+    /// Takes back a queued request's warning wherever it is shown.
+    private func clearQueuedRequestError(id: UUID) {
+        guard let warning = queuedRequestErrors.removeValue(forKey: id) else { return }
+        if queuePauseReason == warning { queuePauseReason = nil }
+        if error == warning { error = nil }
     }
 
     private func setSteeringAvailable(_ available: Bool) {
@@ -1484,7 +1502,7 @@ final class AppState {
         let captured = queuedRequests[index].attachments ?? []
         let missing = Self.recordCapturedSources(of: &queuedRequests[index])
         guard !missing.isEmpty else {
-            queuedRequestErrors.removeValue(forKey: id)
+            clearQueuedRequestError(id: id)
             return
         }
         let token = UUID(), session = projectSessionID
@@ -1503,7 +1521,7 @@ final class AppState {
                 self.queuedRequests[index].attachments = merged
                 self.queuedRequests[index].capturedSources = files.merging(self.queuedRequests[index].capturedSources ?? [:]) { $1 }
                 self.finishQueuedSourcePreparation(id: id)
-                self.queuedRequestErrors.removeValue(forKey: id)
+                self.clearQueuedRequestError(id: id)
                 self.autosave()
                 self.drainQueueIfPossible()
             } catch {
