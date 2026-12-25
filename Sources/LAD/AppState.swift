@@ -56,6 +56,7 @@ final class AppState {
             // Feature IDs belong to one native topology. Even a replacement
             // at the same artifact path must not keep old feature selections.
             featureSelectionOrigin = nil; selectedFeaturesGeometry = nil
+            demonstrationReturnCamera = nil
             loadAssemblyPose()
             preparePrintView()
             selectedFeatures = []
@@ -304,7 +305,7 @@ final class AppState {
     /// The version and view the user had before a demonstration switched to its own.
     @ObservationIgnored private var demonstrationReturn: DemonstrationReturn?
     /// The view Stop, or a newer file's version, gives back once its version
-    /// is displayed; a fit for that version's saved pose keeps it.
+    /// is displayed; a fit for the saved pose of that display keeps it.
     @ObservationIgnored private var pendingDemonstrationViewReturn: DemonstrationReturn?
     @ObservationIgnored private var demonstrationReturnCamera: (revisionID: UUID, action: ViewportCommand.Action)?
     /// Whether the version just selected keeps Section View on: the one a

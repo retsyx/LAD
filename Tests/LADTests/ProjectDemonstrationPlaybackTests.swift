@@ -79,6 +79,37 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// The camera Stop gives back stands over the fit for the version's saved
+    /// pose, not over the fit of the version when it is built again later.
+    @MainActor
+    func testTheCameraStopGivesBackDoesNotComeBackWithALaterBuild() async throws {
+        let fixture = try Fixture(motion: true)
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.revisions[0].jointPositions = ["slide": 3]
+        func solve() async throws {
+            XCTAssertTrue(state.isSolvingAssembly)
+            for _ in 0..<1_000 where state.isSolvingAssembly { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(try XCTUnwrap(state.assemblyPose?.positions["slide"]), 3, accuracy: 1e-9)
+        }
+        state.selectRevision(fixture.firstID)
+        try await solve()
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        view.update(mesh: state.mesh, mode: .edges, grid: false, command: ViewportCommand(.left), selectedSolids: [], hiddenSolids: [])
+        state.viewportView = view
+        let camera = view.userCameraRig
+        state.startDemonstration(responseMessageID: fixture.singleID)
+        state.endDemonstrationPlayback()
+        XCTAssertEqual(state.selectedRevisionID, fixture.firstID)
+        try await solve()
+        XCTAssertEqual(state.viewportCommand?.action, .view(camera, section: nil))
+
+        XCTAssertTrue(state.loadStoredRevision())
+        try await solve()
+        XCTAssertEqual(state.viewportCommand?.action, .fit)
+        await state.prepareToQuit()
+    }
+
     @MainActor
     func testDoubleClickingEmptySpaceEndsAShownDemonstrationAndReturnsWithNothingSelected() async throws {
         let fixture = try Fixture()
