@@ -71,9 +71,9 @@ class IterativeMeshToolTests(unittest.TestCase):
         _dependencies(mesh_only,context,current)
         cad_fit=copy.deepcopy(mesh_only)
         cad_fit["dependencies"]["evidence_dependencies"][0]["cad_revision"]="r1"
-        with self.assertRaisesRegex(ValueError,"STALE_DEPENDENCY"):_dependencies(cad_fit,context,current)
+        with self.assertRaisesRegex(ValueError,"another revision"):_dependencies(cad_fit,context,current)
         cad_fit=copy.deepcopy(mesh_only);cad_fit["based_on_revision"]="r1"
-        with self.assertRaisesRegex(ValueError,"STALE_DEPENDENCY"):_dependencies(cad_fit,context,current)
+        with self.assertRaisesRegex(ValueError,"another revision"):_dependencies(cad_fit,context,current)
 
     def test_discovery_replaces_old_pipeline_and_defines_all_services(self):
         names={item[0] for item in TOOLS}
@@ -263,6 +263,33 @@ class IterativeMeshToolTests(unittest.TestCase):
             coverage=base["geometry"]["mesh_to_cad"]["coverage"]
             self.assertNotIn("unprocessed_triangle_ids",coverage)
             self.assertEqual(sum(last-first+1 for first,last in coverage["unprocessed_triangle_ranges"]),coverage["unprocessed_triangle_count"])
+
+    def test_a_record_of_another_revision_is_named_with_the_operation_that_uses_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls=WorkerCalls(directory)
+            _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
+            context=opened["payload"]["context"];revision=opened["payload"]["revision"]
+            box={"kind":"body","operation":"create","tool":{"family":"box","geometry":{"size":[2,3,4]}}}
+            cut={"kind":"body","operation":"cut","target_body":"body-main","tool":{"fit_candidate":"fit-2","extent":{"mode":"through_all"}}}
+            fit=lambda name,made_from:{"id":name,"based_on_revision":made_from,"members":[{"id":"wall","family":"cylinder","geometry":{"origin":[1,1,0],"axis":[0,0,1],"radius":.5}}]}
+            fits=[fit("fit-1",None),fit("fit-2","revision-old")];advice=" was made from the CAD of another revision. Inspect this revision instead, and fit what that returns"
+            group={"operation":"group","edits":[box,{**cut,"tool":{**cut["tool"],"fit_candidate":"fit-1"}},cut]}
+            _,record,_=calls.call("try_edit",contextAsset=context,revisionAsset=revision,fitsAsset=fits,editAsset=group)
+            self.assertEqual([(item["code"],item["message"]) for item in record["diagnostics"]],[("STALE_DEPENDENCY","operation 2: cut: fit-2"+advice)])
+            evidence=[{"id":"evidence-1"},{"id":"evidence-2","cad_revision":"revision-old"}]
+            _,record,_=calls.call("fit",contextAsset=context,revisionAsset=revision,evidenceAsset=evidence)
+            self.assertEqual([(item["code"],item["message"]) for item in record["diagnostics"]],[("STALE_DEPENDENCY","evidence-2"+advice)])
+
+    def test_an_error_without_words_of_its_own_is_never_empty(self):
+        import mesh_tools
+        from OCP.Standard import Standard_Failure
+        for error,message in ((StopIteration(),"LAD could not finish this step: StopIteration"),(KeyError("axis"),"LAD could not finish this step: KeyError: 'axis'"),
+                              (Standard_Failure(),"LAD could not finish this step: Standard_Failure"),(ValueError(),"LAD could not finish this step: ValueError"),
+                              (ValueError("The mesh is open"),"The mesh is open")):
+            with self.subTest(message),tempfile.TemporaryDirectory() as directory,mock.patch.object(mesh_tools,"execute",side_effect=error):
+                metadata,record,_=WorkerCalls(directory).call("compare")
+                self.assertEqual([record["status"],*[(item["code"],item["message"]) for item in record["diagnostics"]]],["error",("INVALID_REQUEST",message)])
+                self.assertEqual(metadata,record)
 
     def test_authored_program_replacement_commits_and_supports_later_edits(self):
         with tempfile.TemporaryDirectory() as directory:

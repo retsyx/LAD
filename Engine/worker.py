@@ -11223,7 +11223,10 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         except Exception as error:
             # Domain failures remain inspectable tool results. The native host
             # never receives a candidate artifact from an unsuccessful call.
-            result = envelope({}, None, "error", [diagnostic(getattr(error, "code", "INVALID_REQUEST"), str(error))])
+            message = str(error)
+            if not message or not isinstance(error, (ValueError, RuntimeError)):  # Its own words say little, or nothing.
+                message = f"LAD could not finish this step: {type(error).__name__}" + (f": {message}" if message else "")
+            result = envelope({}, None, "error", [diagnostic(getattr(error, "code", "INVALID_REQUEST"), message)])
             output.mkdir(parents=True, exist_ok=True)
             (output / "mesh-result.json").write_bytes(canonical(result))
             (output / "mesh-record.json").write_bytes(canonical(result))

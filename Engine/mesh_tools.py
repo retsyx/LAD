@@ -257,6 +257,8 @@ def _self_contained(script):
 
 
 def _dependencies(record,context,revision):
+    """Refuse evidence or a fit that describes another mesh, or the CAD of another revision."""
+    from mesh_edits import EditError
     if record.get("context_ref",context["id"])!=context["id"] or record.get("source_hash",context["source_hash"])!=context["source_hash"]:
         raise ValueError("Source-dependent record belongs to another context")
     def validate(value):
@@ -265,7 +267,7 @@ def _dependencies(record,context,revision):
         elif isinstance(value,dict):
             for key,item in value.items():
                 if key in {"revision_id","cad_revision","based_on_revision"} and item and item!=revision["id"]:
-                    raise ValueError("STALE_DEPENDENCY: CAD-dependent evidence belongs to another revision")
+                    raise EditError("STALE_DEPENDENCY",f"{record.get('id','The record')} was made from the CAD of another revision. Inspect this revision instead, and fit what that returns")
                 if key=="source_hash" and item!=context["source_hash"]:raise ValueError("Source dependency changed")
                 if key in {"context_ref","context_revision"} and item and item!=context["id"]:raise ValueError("Context dependency changed")
                 if key=="geometry_hash" and item and item!=revision.get("geometry_hash"):raise ValueError("Native geometry dependency changed")
