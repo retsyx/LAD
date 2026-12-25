@@ -247,7 +247,7 @@ private struct VersionHarness {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'VERSION_TEST_PYTHON'
-        import base64,json,os,pathlib,time,uuid
+        import base64,fcntl,json,os,pathlib,time,uuid
         configuration=json.loads(base64.b64decode('\(encoded)'))
         root=pathlib.Path.cwd()
         initial=sorted(str(path.relative_to(root)) for path in root.rglob('*') if path.is_file())
@@ -274,6 +274,7 @@ private struct VersionHarness {
             request=dict(query,id=identity)
             pending=root/'.lad-tools'/'requests'/(identity+'.pending')
             pending.write_text(json.dumps(request))
+            waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
             pending.rename(pending.with_suffix('.json'))
             response=root/'.lad-tools'/'responses'/(identity+'.json')
             deadline=time.monotonic()+10

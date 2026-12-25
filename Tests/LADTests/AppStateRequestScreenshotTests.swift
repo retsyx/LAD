@@ -15,7 +15,7 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         // Each turn waits for its go signal, then asks for its request view's screenshot.
         let codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, pathlib, time, uuid
+        import base64, fcntl, json, pathlib, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         counter=pathlib.Path(config['directory'])/'turns'
         turn=int(counter.read_text())+1 if counter.exists() else 1
@@ -29,6 +29,7 @@ final class AppStateRequestScreenshotTests: XCTestCase {
         pending=control/'requests'/f'{identity}.tmp'
         view=json.loads(pathlib.Path('context/request-view.json').read_text())['requestView']['id']
         pending.write_text(json.dumps({'id':identity,'name':'lad_screenshot','arguments':{'requestView':view}}))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+20

@@ -692,6 +692,8 @@ final class ClaudeCodeJobTests: XCTestCase {
         let lad = try XCTUnwrap((mcp["mcpServers"] as? [String: Any])?["lad"] as? [String: Any])
         XCTAssertEqual(lad["command"] as? String, "/runtime/bin/python3")
         XCTAssertEqual(lad["args"] as? [String], ["/app/agent_server.py", "--workspace", workspace.path])
+        XCTAssertEqual(lad["timeout"] as? Int, 2_147_483_000, "A call can wait for the user for weeks, without a word to Claude Code.")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(lad["timeout"] as? Int), Int(Int32.max), "A longer JavaScript timer ends at once.")
         XCTAssertNotNil(try JSONSerialization.jsonObject(with: Data(try XCTUnwrap(value(after: "--json-schema")).utf8)) as? [String: Any])
         let configured = try ClaudeCodeJob.arguments(model: "", effort: "", schema: schema, workspace: workspace,
                                                      python: "/runtime/bin/python3", server: URL(fileURLWithPath: "/app/agent_server.py"))
@@ -722,6 +724,7 @@ final class ClaudeCodeJobTests: XCTestCase {
         XCTAssertNil(environment["CLAUDECODE"])
         XCTAssertEqual(environment["DISABLE_AUTOUPDATER"], "1")
         XCTAssertEqual(environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+        XCTAssertEqual(environment["MCP_TOOL_TIMEOUT"], "2147483000")
         XCTAssertEqual(environment["TMPDIR"], fixture.directory.appendingPathComponent("tmp").path)
         XCTAssertEqual(environment["PATH"]?.split(separator: ":").first.map(String.init), fixture.directory.path)
     }

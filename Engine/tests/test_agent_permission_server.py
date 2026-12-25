@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_server import INSTRUCTIONS, NativeBridge, TOOLS
+from agent_bridge_host import hold_bridge
 
 
 class PermissionMCPToolTests(unittest.TestCase):
@@ -46,6 +47,7 @@ class PermissionMCPToolTests(unittest.TestCase):
             requests, responses = control / 'requests', control / 'responses'
             requests.mkdir(parents=True)
             responses.mkdir()
+            self.addCleanup(hold_bridge(control))
             bridge = NativeBridge(root)
             marker = root / 'operation-must-not-run'
             arguments = {'operation': f'touch {marker}', 'reason': 'A permission-only transport check'}

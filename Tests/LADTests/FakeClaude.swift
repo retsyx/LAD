@@ -35,7 +35,7 @@ struct FakeClaude {
 
     private static let program = #"""
     #!/usr/bin/python3
-    import json, os, pathlib, queue, sys, threading, time, urllib.parse, uuid
+    import fcntl, json, os, pathlib, queue, sys, threading, time, urllib.parse, uuid
     ROOT = pathlib.Path(__file__).parent
     if sys.argv[1:] == ['--version']:
         print('2.1.357 (Claude Code)'); sys.exit(0)
@@ -125,6 +125,7 @@ struct FakeClaude {
         identity = str(uuid.uuid4())
         pending = pathlib.Path('.lad-tools/requests') / (identity + '.pending')
         pending.write_text(json.dumps({'id': identity, 'name': name, 'arguments': arguments}))
+        waiting = open(pending); fcntl.flock(waiting, fcntl.LOCK_EX)
         pending.rename(pending.with_suffix('.json'))
         response = pathlib.Path('.lad-tools/responses') / (identity + '.json')
         while not response.exists(): time.sleep(0.01)

@@ -69,8 +69,9 @@ final class SystemSleepPreventionTests: XCTestCase {
         let server = ResourcePaths.root.appendingPathComponent("Engine/agent_server.py").path
         let call = #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lad_request_permission","arguments":{"operation":"Install an optional analysis helper","reason":"Inspect a supplied reference"}}}"#
         let fixture = try RequestFixture(codex: FakeCodex(body: """
-        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
-            '\(call)' | /usr/bin/python3 -I '\(server)' --workspace "$LAD_WORKSPACE" > /dev/null
+        { printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' '\(call)'
+          until grep -qs '"id": *2' "$LAD_WORKSPACE/answers" || [ ! -d "$LAD_WORKSPACE" ]; do sleep 0.1; done
+        } | /usr/bin/python3 -I '\(server)' --workspace "$LAD_WORKSPACE" > "$LAD_WORKSPACE/answers"
         sleep 1
         cat > "$output" <<'LAD_MODEL'
         \(Self.messageResponse)

@@ -4,7 +4,7 @@ enum AgentScenario {
     /// A design built with `fails` passes lad_build but not LAD's final checks:
     /// its 3D printing version has an extra part.
     static let tools = """
-    import json, os, pathlib, time, uuid
+    import fcntl, json, os, pathlib, time, uuid
     RED={'red':0.9,'green':0.1,'blue':0.1}
     GREEN={'red':0.1,'green':0.9,'blue':0.1}
     def call(name, arguments):
@@ -12,6 +12,7 @@ enum AgentScenario {
         control=pathlib.Path('.lad-tools')
         pending=control/'requests'/(identity+'.tmp')
         pending.write_text(json.dumps({'id':identity,'name':name,'arguments':arguments}))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/(identity+'.json')
         deadline=time.monotonic()+120

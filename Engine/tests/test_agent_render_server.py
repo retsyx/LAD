@@ -12,6 +12,7 @@ from unittest.mock import patch
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 from agent_server import NativeBridge, TOOLS
+from agent_bridge_host import hold_bridge
 
 
 class RenderCameraMCPTests(unittest.TestCase):
@@ -64,6 +65,7 @@ class RenderCameraMCPTests(unittest.TestCase):
             responses = control / 'responses'
             requests.mkdir(parents=True)
             responses.mkdir()
+            self.addCleanup(hold_bridge(control))
             native = NativeBridge(folder)
             received = []
             handled = set()

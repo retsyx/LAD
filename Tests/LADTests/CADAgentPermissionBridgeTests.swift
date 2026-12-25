@@ -135,6 +135,64 @@ final class CADAgentPermissionBridgeTests: XCTestCase {
         XCTAssertFalse(second.capture.events.contains { $0.status == "canceled" })
     }
 
+    /// Agents end a call at a time limit of their own, or when its turn is
+    /// interrupted, and tell the server.
+    @MainActor
+    func testACallTheAgentGivesUpTakesItsPromptAlongAndTheNextOneGoesOn() async throws {
+        let presenter = PermissionBridgePresenter()
+        let controller = AgentPermissionController(presenter: presenter)
+        let fixture = try PermissionBridgeFixture(controller: controller)
+        defer { fixture.close() }
+        let client = fixture.client
+        try client.call(1, "lad_request_permission", ["operation": "Install a helper", "reason": "Needed for analysis"])
+        try client.call(2, "lad_versions", [:])
+        try client.call(3, "lad_inspect", [:])
+        try await waitUntil { presenter.entries.count == 1 }
+        try client.post(["jsonrpc": "2.0", "method": "notifications/cancelled", "params": ["requestId": 2]])
+        try client.post(["jsonrpc": "2.0", "method": "notifications/cancelled", "params": ["requestId": 1, "reason": "Request timed out"]])
+        try await waitUntil { presenter.dismissed == [0] }
+        presenter.respond(0, with: .decision(allowed: true, remember: true))
+        let answer = try await answer(client)
+        XCTAssertEqual(answer["id"] as? Int, 3, "A canceled call has no answer.")
+        XCTAssertEqual(controller.choice(for: fixture.design), .ask)
+        XCTAssertEqual(fixture.capture.events.map(\.title), ["lad_request_permission", "lad_request_permission", "lad_inspect", "lad_inspect"],
+                       "A call canceled before its turn is never carried out.")
+        XCTAssertEqual(fixture.capture.events[1].status, "canceled")
+    }
+
+    /// Each agent of a task, such as a helper that Codex starts, has a server
+    /// of its own, and LAD carries out their calls one at a time.
+    @MainActor
+    func testACallEndsWithTheServerThatMadeIt() async throws {
+        let presenter = PermissionBridgePresenter()
+        let fixture = try PermissionBridgeFixture(controller: AgentPermissionController(presenter: presenter))
+        let waiting = try fixture.anotherClient(), leaving = try fixture.anotherClient()
+        defer { waiting.close(); leaving.close(); fixture.close() }
+        try fixture.client.call(1, "lad_request_permission", ["operation": "Install a helper", "reason": "Needed for analysis"])
+        try await waitUntil { presenter.entries.count == 1 }
+        try waiting.call(1, "lad_inspect", [:])
+        try leaving.call(1, "lad_versions", [:])
+        let requests = fixture.root.appendingPathComponent(".lad-tools/requests")
+        try await waitUntil {
+            (try? FileManager.default.contentsOfDirectory(atPath: requests.path).filter { $0.hasSuffix(".json") }.count) == 3
+        }
+        leaving.kill()
+        fixture.client.kill()
+        try await waitUntil { presenter.dismissed == [0] }
+        let answer = try await answer(waiting)
+        XCTAssertEqual(answer["id"] as? Int, 1)
+        try waiting.call(2, "lad_inspect", [:])
+        _ = try await self.answer(waiting)
+        XCTAssertEqual(fixture.capture.events.filter { $0.status != "running" }.map(\.title), ["lad_request_permission", "lad_inspect", "lad_inspect"])
+        XCTAssertEqual(fixture.capture.events.first { $0.status != "running" }?.status, "canceled")
+    }
+
+    @MainActor
+    private func answer(_ client: PermissionMCPClient) async throws -> [String: Any] {
+        let line = try await client.response()
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+    }
+
     @MainActor
     private func rpc(_ client: PermissionMCPClient, method: String, parameters: [String: Any] = [:]) async throws -> [String: Any] {
         let identity = UUID().uuidString
@@ -198,6 +256,7 @@ private final class PermissionBridgeFixture {
     let client: PermissionMCPClient
     let capture = PermissionBridgeActivityCapture()
     let design: AgentPermissionDesign
+    private let python: String
 
     init(controller: AgentPermissionController, design: AgentPermissionDesign = AgentPermissionDesign()) throws {
         self.design = design
@@ -214,6 +273,7 @@ private final class PermissionBridgeFixture {
             try? FileManager.default.removeItem(at: root)
             throw XCTSkip("Python is required for LAD's dependency-free MCP stdio adapter.")
         }
+        self.python = python
         do { client = try PermissionMCPClient(workspace: root, python: python) }
         catch {
             bridge.stop()
@@ -222,6 +282,8 @@ private final class PermissionBridgeFixture {
         }
         bridge.start()
     }
+
+    func anotherClient() throws -> PermissionMCPClient { try PermissionMCPClient(workspace: root, python: python) }
 
     func close() {
         bridge.stop()
@@ -270,6 +332,23 @@ private final class PermissionMCPClient: @unchecked Sendable {
             }
         }
     }
+
+    /// Sends a message without waiting for an answer.
+    func post(_ message: [String: Any]) throws {
+        try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: message) + Data([10]))
+    }
+
+    func call(_ id: Int, _ tool: String, _ arguments: [String: Any]) throws {
+        try post(["jsonrpc": "2.0", "id": id, "method": "tools/call", "params": ["name": tool, "arguments": arguments]])
+    }
+
+    func response() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in continuation.resume(with: Result { try readLine() }) }
+        }
+    }
+
+    func kill() { Darwin.kill(process.processIdentifier, SIGKILL) }
 
     func close() {
         try? input.fileHandleForWriting.close()

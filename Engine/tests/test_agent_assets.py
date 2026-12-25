@@ -16,6 +16,7 @@ ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 from worker import ModelError, build_shape, import_input_asset, mesh_to_solid, read_mesh, run, validate_spec, write_brep
 from agent_server import read_regular, transport_result
+from agent_bridge_host import hold_bridge
 
 
 def cube_obj(low=0, high=1, offset=0):
@@ -365,6 +366,7 @@ class MCPTransportTests(unittest.TestCase):
         bridge = folder / '.lad-tools'
         (bridge / 'requests').mkdir(parents=True)
         (bridge / 'responses').mkdir()
+        self.addCleanup(hold_bridge(bridge))
         return bridge
 
     def test_stdio_protocol_discovers_tools_and_returns_real_image_content(self):

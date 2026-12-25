@@ -157,7 +157,7 @@ struct FakeCodex {
     func remove() { try? FileManager.default.removeItem(at: directory) }
 
     private static let adapter = #"""
-import os, pathlib, shutil, signal, stat, subprocess, sys, threading, time, uuid
+import fcntl, os, pathlib, shutil, signal, stat, subprocess, sys, threading, time, uuid
 
 pathlib.Path(CONFIG['argumentsPath']).write_text('\n'.join(sys.argv[1:])+'\n')
 write_lock=threading.Lock()
@@ -233,6 +233,7 @@ def call_tool(root,name,arguments):
     identity=str(uuid.uuid4())
     pending=root/'.lad-tools'/'requests'/(identity+'.pending')
     pending.write_text(json.dumps({'id':identity,'name':name,'arguments':arguments}))
+    waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
     pending.rename(pending.with_suffix('.json'))
     response=root/'.lad-tools'/'responses'/(identity+'.json')
     deadline=time.monotonic()+120

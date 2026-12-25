@@ -225,13 +225,14 @@ private struct AgentColorTurnFixture {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, pathlib, sys, time, uuid
+        import base64, fcntl, json, pathlib, sys, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         identity=str(uuid.uuid4())
         control=pathlib.Path('.lad-tools')
         request={'id':identity,'name':'lad_set_part_colors','arguments':{'changes':config['changes']}}
         pending=control/'requests'/f'{identity}.tmp'
         pending.write_text(json.dumps(request))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+5

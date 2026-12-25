@@ -16,7 +16,7 @@ struct EngineResourceLimits: Sendable, Equatable {
     var processTime: Duration = .seconds(600)
     /// How long one native request may take. The largest real designs export in
     /// seconds and verify within two minutes on a busy Mac, but a motion check
-    /// measures up to 2,888 clearances, for which agents wait up to an hour.
+    /// measures up to 2,888 clearances.
     var nativeRequestTime: Duration = .seconds(3_600)
 
     /// Memory stops at three quarters of the Mac's, leaving the rest of the

@@ -483,7 +483,7 @@ private struct CorrectionFixture {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, os, pathlib, time, uuid
+        import base64, fcntl, json, os, pathlib, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         turns=pathlib.Path(config['turns'])
         turn=int(turns.read_text()) if turns.exists() else 0
@@ -494,6 +494,7 @@ private struct CorrectionFixture {
             identity=str(uuid.uuid4())
             pending=control/'requests'/f'{identity}.tmp'
             pending.write_text(json.dumps({'id':identity,'name':'lad_build','arguments':{'programPath':'bracket.py'}}))
+            waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
             pathlib.Path('bracket.py').write_text(config['script'])
             pending.replace(pending.with_suffix('.json'))
             response=control/'responses'/f'{identity}.json'

@@ -158,12 +158,15 @@ private struct AgentMaterialTurnFixture {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, pathlib, time, uuid
+        import base64, fcntl, json, pathlib, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         identity=str(uuid.uuid4())
         control=pathlib.Path('.lad-tools')
         request={'id':identity,'name':'lad_set_part_materials','arguments':config['arguments']}
-        (control/'requests'/f'{identity}.json').write_text(json.dumps(request))
+        pending=control/'requests'/f'{identity}.tmp'
+        pending.write_text(json.dumps(request))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
+        pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+5
         while not response.exists() and time.monotonic()<deadline: time.sleep(0.01)

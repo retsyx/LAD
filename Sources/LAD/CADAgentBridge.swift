@@ -4,7 +4,10 @@ import Darwin
 /// A private, per-turn bridge between the stdio MCP server and LAD's native
 /// tools. No listener or global Codex configuration is installed. Requests
 /// and responses are files in the task's private control folder; both sides
-/// wait for directory change events rather than polling.
+/// wait for directory change events rather than polling. LAD keeps that folder
+/// locked, and the server each request as long as the agent waits for its
+/// answer: macOS ends a lock with its process, so either side notices when the
+/// other is gone.
 @MainActor
 final class CADAgentBridge {
     let tools: CADAgentTools
@@ -45,6 +48,7 @@ final class CADAgentBridge {
         }
         let controlFD = Darwin.open(control.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard controlFD >= 0 else { throw LADError.message("LAD could not start its CAD tool connection.") }
+        flock(controlFD, LOCK_EX | LOCK_NB)
         let responseFD = Darwin.open(responses.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard responseFD >= 0 else {
             Darwin.close(controlFD)
@@ -96,10 +100,15 @@ final class CADAgentBridge {
                 "--config", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]
     }
 
+    /// How long, in seconds, an agent waits for a tool call: about 24 days, the
+    /// longest a JavaScript timer runs. LAD limits its own work, calls wait for
+    /// one another, and the user may answer a permission request at any time.
+    nonisolated static let callTimeLimit = 2_147_483
+
     /// LAD's tools as a server in a Codex thread's configuration.
     static func codexServer(workspace: URL, python: String, server: URL) -> [String: Any] {
         ["command": python, "args": [server.path, "--workspace", workspace.path], "required": true, "enabled": true,
-         "default_tools_approval_mode": "auto", "startup_timeout_sec": 30, "tool_timeout_sec": 3600]
+         "default_tools_approval_mode": "auto", "startup_timeout_sec": 30, "tool_timeout_sec": callTimeLimit]
     }
 
     func start() {
@@ -164,9 +173,19 @@ final class CADAgentBridge {
         }
     }
 
+    /// Whether the server that made a request still waits for its answer.
+    nonisolated private static func isAwaited(_ request: FileHandle) -> Bool {
+        flock(request.fileDescriptor, LOCK_SH | LOCK_NB) != 0
+    }
+
     private func handle(_ file: URL) async {
         let requestID = file.deletingPathExtension().lastPathComponent
         guard UUID(uuidString: requestID) != nil else { return }
+        let descriptor = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return }
+        let request = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        // The agent may have given up a call that waited for others.
+        guard Self.isAwaited(request) else { return }
         var name = "CAD tool"
         var arguments: [String: Any] = [:]
         do {
@@ -186,15 +205,27 @@ final class CADAgentBridge {
             return
         }
         let call = CADAgentToolCall(tools: tools, workspace: access, onActivity: onActivity)
-        do {
-            let result = try await call.perform(id: "tool:\(requestID)", name: name, arguments: arguments,
-                                                checkAvailable: { try Task.checkCancellation() })
-            guard !stopped else { return }
-            try writeResponse(result.envelope, id: requestID)
-        } catch {
-            let message = error is CancellationError ? "The CAD tool call was canceled." : error.localizedDescription
-            try? writeResponse(["isError": true, "content": [["type": "text", "text": message]]], id: requestID)
+        let running = Task {
+            do {
+                let result = try await call.perform(id: "tool:\(requestID)", name: name, arguments: arguments,
+                                                    checkAvailable: { try Task.checkCancellation() })
+                guard !stopped else { return }
+                try writeResponse(result.envelope, id: requestID)
+            } catch {
+                guard Self.isAwaited(request) else { return }
+                let message = error is CancellationError ? "The CAD tool call was canceled." : error.localizedDescription
+                try? writeResponse(["isError": true, "content": [["type": "text", "text": message]]], id: requestID)
+            }
         }
+        // A call the agent has given up must not be carried out, nor ask the user.
+        let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .funlock, queue: .main)
+        let cancelUnlessAwaited: @Sendable () -> Void = { if !Self.isAwaited(request) { running.cancel() } }
+        watch.setRegistrationHandler(handler: cancelUnlessAwaited)
+        watch.setEventHandler(handler: cancelUnlessAwaited)
+        watch.setCancelHandler { try? request.close() }
+        watch.activate()
+        await withTaskCancellationHandler { await running.value } onCancel: { running.cancel() }
+        watch.cancel()
     }
 
     private func writeResponse(_ object: [String: Any], id: String) throws {

@@ -8,18 +8,20 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
+import fcntl
 import json
 import os
 from pathlib import Path
 import select
 import stat
 import sys
-import time
 from typing import NamedTuple
 import uuid
 
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
+KQ_NOTE_FUNLOCK = 0x100  # sys/event.h; missing from Python's select module.
 INSTRUCTIONS = (
     "You are connected to LAD's native CAD runtime. When creating or modifying geometry, write a complete CadQuery/OCP Python program in the task workspace, "
     "then use lad_build, lad_inspect/lad_measure, and lad_render to evaluate and visually review it before the final answer. "
@@ -157,8 +159,96 @@ def transport_result(root, result):
     return {"content": content, **({"isError": True} if result.get("isError") else {})}
 
 
+class CallAbandoned(Exception):
+    """The agent no longer waits for the call's answer."""
+
+
+class AgentConnection:
+    """The agent's end of MCP stdio.
+
+    A call can wait for an answer from the user for as long as that takes, and
+    an agent may send further calls meanwhile. Everything it sends is therefore
+    taken in while a call waits: a call it gives up must not be carried out, and
+    it hears at once about anything that does not need LAD.
+    """
+    def __init__(self, descriptor):
+        self.descriptor = descriptor
+        self.received = bytearray()
+        self.oversized = False
+        self.calls = deque()
+        self.current = None
+        self.abandoned = False
+        self.closed = False
+
+    def next_call(self):
+        """The next tool call in order, or None once the agent has left."""
+        while not self.calls and not self.closed:
+            self.read()
+        if self.closed:
+            return None
+        self.current, self.abandoned = self.calls.popleft(), False
+        return self.current
+
+    def read(self):
+        data = os.read(self.descriptor, 65536)
+        if not data:
+            self.closed = self.abandoned = True
+            return
+        searched = len(self.received)
+        self.received += data
+        while (end := self.received.find(b"\n", searched)) >= 0:
+            line = bytes(self.received[:end])
+            del self.received[:end + 1]
+            searched = 0
+            if self.oversized or len(line) >= MAX_MESSAGE_BYTES:
+                self.oversized = False
+                reply(None, error={"code": -32700, "message": "MCP request exceeds the message limit."})
+            else:
+                self.take(line)
+        if len(self.received) >= MAX_MESSAGE_BYTES:
+            self.oversized = True
+            self.received.clear()
+
+    def take(self, line):
+        try:
+            message = json.loads(line)
+        except (ValueError, UnicodeError):
+            reply(None, error={"code": -32700, "message": "Invalid JSON."})
+            return
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            reply(message.get("id") if isinstance(message, dict) else None, error={"code": -32600, "message": "Invalid JSON-RPC request."})
+            return
+        method, params = message.get("method"), message.get("params", {})
+        if "id" not in message:
+            # Other notifications, such as initialized, need nothing done.
+            if method == "notifications/cancelled" and isinstance(params, dict):
+                self.cancel(params.get("requestId"))
+            return
+        identity = message["id"]
+        try:
+            if method == "initialize":
+                reply(identity, result={"protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "LAD", "version": "1.0.0"}, "instructions": INSTRUCTIONS})
+            elif method == "ping":
+                reply(identity, result={})
+            elif method == "tools/list":
+                reply(identity, result={"tools": [tool.descriptor() for tool in TOOLS]})
+            elif method == "tools/call":
+                self.calls.append((identity, params.get("name"), params.get("arguments", {})))
+            else:
+                reply(identity, error={"code": -32601, "message": "Method not found."})
+        except Exception as error:
+            reply(identity, error={"code": -32602, "message": str(error)})
+
+    def cancel(self, identity):
+        self.calls = deque(call for call in self.calls if call[0] != identity)
+        if self.current and self.current[0] == identity:
+            self.abandoned = True
+
+
 class NativeBridge:
-    def __init__(self, workspace):
+    def __init__(self, workspace, agent=None):
         self.supplied_workspace = Path(os.path.abspath(workspace))
         self.workspace = Path(workspace).resolve(strict=True)
         self.bridge = self.workspace / ".lad-tools"
@@ -177,12 +267,15 @@ class NativeBridge:
             self.response_fd = os.open("responses", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.bridge_fd)
         finally:
             os.close(base)
-        # Wait for responses, the closed marker and the agent's exit as events
-        # rather than polling.
+        # Wait for responses, the closed marker, what the agent sends and the
+        # exit of the agent or LAD as events rather than polling.
         self.events = select.kqueue()
-        self.events.control([select.kevent(descriptor, filter=select.KQ_FILTER_VNODE,
-                                           flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=select.KQ_NOTE_WRITE)
+        self.events.control([select.kevent(descriptor, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                           fflags=select.KQ_NOTE_WRITE | KQ_NOTE_FUNLOCK)
                              for descriptor in (self.response_fd, self.bridge_fd)], 0, 0)
+        self.agent = agent
+        if agent:
+            self.events.control([select.kevent(agent.descriptor, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)], 0, 0)
         self.parent_exited = False
         try:
             self.events.control([select.kevent(self.parent, filter=select.KQ_FILTER_PROC,
@@ -190,7 +283,18 @@ class NativeBridge:
         except ProcessLookupError:
             self.parent_exited = True
 
+    def host_exited(self):
+        """LAD holds a lock on the bridge folder, which macOS ends with LAD."""
+        try:
+            fcntl.flock(self.bridge_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        fcntl.flock(self.bridge_fd, fcntl.LOCK_UN)
+        return True
+
     def call(self, name, arguments):
+        """Returns LAD's answer, however long that takes: LAD limits its own work,
+        and the user may take any time to answer a question."""
         if name not in TOOL_NAMES or not isinstance(arguments, dict):
             raise ValueError("Unknown LAD tool or invalid arguments.")
         identity = str(uuid.uuid4())
@@ -203,30 +307,39 @@ class NativeBridge:
         # native host independently validate the private directory and files.
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=self.request_fd)
         with os.fdopen(descriptor, "wb") as stream:
+            # LAD carries out a request only while this lock is held. It ends
+            # with the wait, however that ends, also when this process dies.
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
             stream.write(data)
-        os.replace(temporary, final, src_dir_fd=self.request_fd, dst_dir_fd=self.request_fd)
-        response = self.responses / (identity + ".json")
-        deadline = time.monotonic() + 3600
+            stream.flush()
+            os.replace(temporary, final, src_dir_fd=self.request_fd, dst_dir_fd=self.request_fd)
+            return self.response(final)
+
+    def response(self, name):
+        path = self.responses / name
         while True:
-            if response.exists():
+            if self.agent and self.agent.abandoned:
+                raise CallAbandoned
+            if path.exists():
                 try:
-                    result = json.loads(read_regular(self.supplied_workspace, response, MAX_MESSAGE_BYTES))
+                    result = json.loads(read_regular(self.supplied_workspace, path, MAX_MESSAGE_BYTES))
                     return transport_result(self.supplied_workspace, result)
                 finally:
                     try:
-                        os.unlink(identity + ".json", dir_fd=self.response_fd)
+                        os.unlink(name, dir_fd=self.response_fd)
                     except FileNotFoundError:
                         pass
             if (self.bridge / "closed").exists():
                 raise ValueError("The LAD task has stopped; native tools are no longer available.")
+            if self.host_exited():
+                raise ValueError("LAD is no longer running; native tools are no longer available.")
             if self.parent_exited:
                 raise ValueError("The agent task has stopped.")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError("The native LAD tool did not return a response within its one-hour tool timeout.")
-            for event in self.events.control(None, 3, remaining):
+            for event in self.events.control(None, 4):
                 if event.filter == select.KQ_FILTER_PROC:
                     self.parent_exited = True
+                elif event.filter == select.KQ_FILTER_READ:
+                    self.agent.read()
 
 
 def reply(identity, *, result=None, error=None):
@@ -237,48 +350,17 @@ def reply(identity, *, result=None, error=None):
 
 
 def serve(workspace):
-    bridge = NativeBridge(workspace)
-    while True:
-        raw = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
-        if not raw:
-            return
-        if len(raw) > MAX_MESSAGE_BYTES:
-            while raw and not raw.endswith(b"\n"):
-                raw = sys.stdin.buffer.readline(MAX_MESSAGE_BYTES + 1)
-            reply(None, error={"code": -32700, "message": "MCP request exceeds the message limit."})
-            continue
+    agent = AgentConnection(sys.stdin.fileno())
+    bridge = NativeBridge(workspace, agent)
+    while call := agent.next_call():
+        identity, name, arguments = call
         try:
-            message = json.loads(raw)
-        except (ValueError, UnicodeError):
-            reply(None, error={"code": -32700, "message": "Invalid JSON."})
+            result = bridge.call(name, arguments)
+        except CallAbandoned:
             continue
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            reply(message.get("id") if isinstance(message, dict) else None, error={"code": -32600, "message": "Invalid JSON-RPC request."})
-            continue
-        if "id" not in message:
-            # initialized/cancelled notifications require no response. Native
-            # cancellation is also signaled through the task's closed marker.
-            continue
-        identity = message["id"]
-        method, params = message.get("method"), message.get("params", {})
-        try:
-            if method == "initialize":
-                reply(identity, result={"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "LAD", "version": "1.0.0"}, "instructions": INSTRUCTIONS})
-            elif method == "ping":
-                reply(identity, result={})
-            elif method == "tools/list":
-                reply(identity, result={"tools": [tool.descriptor() for tool in TOOLS]})
-            elif method == "tools/call":
-                try:
-                    reply(identity, result=bridge.call(params.get("name"), params.get("arguments", {})))
-                except Exception as error:
-                    reply(identity, result={"isError": True, "content": [{"type": "text", "text": str(error)}]})
-            else:
-                reply(identity, error={"code": -32601, "message": "Method not found."})
         except Exception as error:
-            reply(identity, error={"code": -32602, "message": str(error)})
+            result = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+        reply(identity, result=result)
 
 
 def main():

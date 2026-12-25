@@ -122,8 +122,13 @@ final class CADActivityImageTests: XCTestCase {
     private func send(_ name: String, arguments: [String: Any], in root: URL) throws -> String {
         let id = UUID().uuidString
         let request: [String: Any] = ["id": id, "name": name, "arguments": arguments]
-        try JSONSerialization.data(withJSONObject: request)
-            .write(to: root.appendingPathComponent(".lad-tools/requests/\(id).json"), options: .atomic)
+        let file = root.appendingPathComponent(".lad-tools/requests/\(id)")
+        try JSONSerialization.data(withJSONObject: request).write(to: file)
+        // LAD answers only a request that its server still waits for.
+        let waiting = try FileHandle(forReadingFrom: file)
+        XCTAssertEqual(flock(waiting.fileDescriptor, LOCK_EX), 0)
+        addTeardownBlock { try waiting.close() }
+        try FileManager.default.moveItem(at: file, to: file.appendingPathExtension("json"))
         return id
     }
 

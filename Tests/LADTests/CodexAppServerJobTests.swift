@@ -594,7 +594,7 @@ struct AppServerFixture {
         func indent(_ code: String) -> String { code.split(separator: "\n", omittingEmptySubsequences: false).map { "    " + $0 }.joined(separator: "\n") }
         let script = """
         #!/usr/bin/python3
-        import json, os, pathlib, signal, subprocess, sys, time, uuid
+        import fcntl, json, os, pathlib, signal, subprocess, sys, time, uuid
         ROOT = os.path.dirname(os.path.abspath(__file__))
         def send(frame):
             print(json.dumps(frame), flush=True)
@@ -618,6 +618,7 @@ struct AppServerFixture {
             identity = str(uuid.uuid4())
             pending = pathlib.Path('.lad-tools/requests') / (identity + '.pending')
             pending.write_text(json.dumps({'id': identity, 'name': 'lad_request_permission', 'arguments': {'operation': operation, 'reason': 'The task needs it.'}}))
+            waiting = open(pending); fcntl.flock(waiting, fcntl.LOCK_EX)
             pending.rename(pending.with_suffix('.json'))
             response = pathlib.Path('.lad-tools/responses') / (identity + '.json')
             while not response.exists(): time.sleep(0.01)

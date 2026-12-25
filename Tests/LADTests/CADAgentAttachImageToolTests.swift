@@ -392,7 +392,7 @@ private struct AgentImageTurnFixture {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, pathlib, sys, time, uuid
+        import base64, fcntl, json, pathlib, sys, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         turns=pathlib.Path(config['turns'])
         turn=int(turns.read_text()) if turns.exists() else 0
@@ -407,6 +407,7 @@ private struct AgentImageTurnFixture {
         request={'id':identity,'name':'lad_attach_image','arguments':{'path':'renders/clearance.png','title':'Lid clearance'}}
         pending=control/'requests'/f'{identity}.tmp'
         pending.write_text(json.dumps(request))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+5

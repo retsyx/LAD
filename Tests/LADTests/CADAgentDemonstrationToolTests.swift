@@ -828,13 +828,14 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
         let encoded = try JSONSerialization.data(withJSONObject: configuration).base64EncodedString()
         let codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import base64, json, pathlib, time, uuid
+        import base64, fcntl, json, pathlib, time, uuid
         config=json.loads(base64.b64decode('\(encoded)'))
         control=pathlib.Path('.lad-tools')
         def attempt(name, arguments):
             identity=str(uuid.uuid4())
             pending=control/'requests'/f'{identity}.tmp'
             pending.write_text(json.dumps({'id':identity,'name':name,'arguments':arguments}))
+            waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
             pending.replace(pending.with_suffix('.json'))
             response=control/'responses'/f'{identity}.json'
             deadline=time.monotonic()+60

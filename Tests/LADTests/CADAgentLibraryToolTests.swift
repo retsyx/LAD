@@ -191,7 +191,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
         let directory = try temporaryDirectory()
         let codex = try FakeCodex(body: """
         python3 - <<'PY'
-        import json, pathlib, time, uuid
+        import fcntl, json, pathlib, time, uuid
         pathlib.Path('notes').mkdir(exist_ok=True)
         pathlib.Path('notes/memory.md').write_text('# Memory\\nThe user wants a black anodized finish.\\n')
         identity=str(uuid.uuid4())
@@ -199,6 +199,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
         request={'id':identity,'name':'lad_library_add','arguments':{'path':'notes/memory.md','libraryPath':'Agent notes/Memory.md'}}
         pending=control/'requests'/f'{identity}.tmp'
         pending.write_text(json.dumps(request))
+        waiting=open(pending); fcntl.flock(waiting,fcntl.LOCK_EX)
         pending.replace(pending.with_suffix('.json'))
         response=control/'responses'/f'{identity}.json'
         deadline=time.monotonic()+5

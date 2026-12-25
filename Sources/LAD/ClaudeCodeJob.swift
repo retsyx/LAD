@@ -34,8 +34,11 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
             String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]),
                    as: UTF8.self)
         }
+        // The time limit also keeps Claude Code from giving up a call that is
+        // silent for half an hour, which it does without telling the server.
         let mcp: [String: Any] = ["mcpServers": ["lad": ["type": "stdio", "command": python,
-                                                         "args": [server.path, "--workspace", workspace.path]]]]
+                                                         "args": [server.path, "--workspace", workspace.path],
+                                                         "timeout": CADAgentBridge.callTimeLimit * 1_000]]]
         let settings: [String: Any] = [
             "sandbox": ["enabled": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false,
                         "network": ["allowedDomains": [String]()]],
@@ -66,7 +69,8 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         environment["DISABLE_AUTOUPDATER"] = "1"
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         environment["MCP_TIMEOUT"] = "30000"
-        environment["MCP_TOOL_TIMEOUT"] = "3600000"
+        // For a Claude Code that does not know the server's own time limit.
+        environment["MCP_TOOL_TIMEOUT"] = "\(CADAgentBridge.callTimeLimit * 1_000)"
         environment.merge(overrides) { _, new in new }
         return environment
     }

@@ -25,6 +25,7 @@ final class CADAgentBridgeTests: XCTestCase {
         XCTAssertEqual(tools["command"] as? String, python)
         XCTAssertEqual(tools["args"] as? [String], [server.path, "--workspace", workspace.path])
         XCTAssertEqual(tools["required"] as? Bool, true)
+        XCTAssertEqual(tools["tool_timeout_sec"] as? Int, 2_147_483, "A call can wait for the user for weeks.")
         XCTAssertEqual(values["sandbox_workspace_write.network_access"], "false", "Network access follows allowed permission decisions.")
         XCTAssertEqual(values["sandbox_workspace_write.writable_roots"], "[]")
         XCTAssertFalse(args.contains("--dangerously-bypass-approvals-and-sandbox"))
@@ -109,6 +110,9 @@ final class CADAgentBridgeTests: XCTestCase {
         let request = control.appendingPathComponent("requests/\(id)")
         try Data(#"{"id":"\#(id)","name":"lad_versions","arguments":{"offset":-1e999}}"#.utf8)
             .write(to: request.appendingPathExtension("tmp"))
+        // LAD answers only a request that its server still waits for.
+        let waiting = try FileHandle(forReadingFrom: request.appendingPathExtension("tmp"))
+        XCTAssertEqual(flock(waiting.fileDescriptor, LOCK_EX), 0)
         try FileManager.default.moveItem(at: request.appendingPathExtension("tmp"), to: request.appendingPathExtension("json"))
         let response = control.appendingPathComponent("responses/\(id).json")
         let deadline = ContinuousClock.now + .seconds(10)
