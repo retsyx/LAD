@@ -220,6 +220,25 @@ class InspectTests(unittest.TestCase):
                            ({"kind":"combine"},"selections"),({"kind":"measure","source":"CAD"},"cad")):
             with self.subTest(query=query):self.refused(c,query,"INVALID_QUERY",word)
 
+    def test_a_region_of_an_evidence_record_is_named_by_its_id(self):
+        # A cube with edges of 2, cut at x = 0.5.
+        c=box_context();record=self.ask(c,{"kind":"partition","separator":{"origin":[.5,0,0],"normal":[1,0,0]}})
+        self.records[record["id"]]=record;sides={round(region["measurements"]["area"],9):region for region in record["regions"]};self.assertEqual(set(sides),{8,16})
+        ids=[side["region_id"] for side in sides.values()]
+        for area,side in sides.items():
+            named={"evidence_ref":record["id"],"region_ids":[side["region_id"]]}
+            for query in ({"kind":"select",**named},{"kind":"measure","scope":named},{"kind":"grow","seed":named,"max_geodesic_distance":0},{"kind":"combine","selections":[named]}):
+                with self.subTest(area=area,query=query):
+                    found=self.ask(c,query);self.assertAlmostEqual(found["measurements"]["area"],area)
+                    self.assertEqual(found["selection"]["source_members"],side["source_members"])
+        both=self.ask(c,{"kind":"select","evidence_ref":record["id"],"region_ids":ids+ids[:1]});self.assertAlmostEqual(both["measurements"]["area"],24)
+        front=self.ask(c,{"kind":"select","evidence_ref":record["id"],"region_ids":[sides[16]["region_id"]],"normal":{"direction":[1,0,0],"oriented":True}})
+        self.assertAlmostEqual(front["measurements"]["area"],4)
+        self.refused(c,{"kind":"measure","evidence_ref":record["id"],"region_ids":["region-gone"]},"INVALID_SELECTION",'no region "region-gone"; it has '+", ".join(region["region_id"] for region in record["regions"]))
+        self.refused(c,{"kind":"measure","evidence_ref":"evidence-gone","region_ids":ids},"UNKNOWN_EVIDENCE","evidence-gone")
+        for wrong in ({"region_ids":ids},{"evidence_ref":record["id"],"region_ids":[]},{"evidence_ref":record["id"],"region_ids":ids[0]},{"evidence_ref":record["id"],"region_ids":[1]},{"evidence_ref":record["id"],"region_ids":None},{"evidence_ref":"all","region_ids":ids},{"evidence_ref":record,"region_ids":ids}):
+            with self.subTest(wrong=wrong):self.refused(c,{"kind":"measure","scope":wrong},"INVALID_SELECTION","region_ids is a list of regions of the evidence whose ID is in evidence_ref beside it")
+
     def refused(self,c,query,code,word):
         result=inspect(c,{"id":"r1","body_ids":["body-main"]},query,self.records.__getitem__)
         self.assertEqual((result["status"],result["payload"]),("error",None),query);problem,=result["diagnostics"]

@@ -20,13 +20,13 @@ _FULL = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]
 _ROUNDING = 64*np.finfo(float).eps
 # Everything that can name a region, and what else each kind of query takes.
 _NESTED = {"selection","scope","predicate","evidence_ref","evidence_id","evidenceID","source_selection"}
-_SELECTORS = _NESTED|{"triangle_ids","source_triangles","source_triangle","source_members","box","bounds","normal","ray","point","radius"}
-_FORMS = ('"all", an evidence ID, or an object with evidence_ref, triangle_ids, box {min, max, mode}, normal {direction, angle, oriented}, '
+_SELECTORS = _NESTED|{"triangle_ids","source_triangles","source_triangle","source_members","box","bounds","normal","ray","point","radius","region_ids"}
+_FORMS = ('"all", an evidence ID, or an object with evidence_ref, region_ids of that evidence, triangle_ids, box {min, max, mode}, normal {direction, angle, oriented}, '
           'ray {origin, direction}, or point with radius')
 _OPTIONS = {"select":{"cad_entities"},"grow":{"seed","distance","max_geodesic_distance","barriers","sharp_angle","coherence"},
             "shrink":{"seed","distance","max_geodesic_distance","barriers","sharp_angle","coherence"},"combine":{"selections","evidence_refs","operation"},
             "partition":{"separator"},"section":{"plane","planes","source"},"measure":{"source"},
-            "discrepancies":{"freshness","minimum_residual"},"recognize":{"families","recognition_triangle_budget"}}
+            "discrepancies":{"minimum_residual"},"recognize":{"families","recognition_triangle_budget"}}
 
 
 class EvidenceError(ValueError):
@@ -124,8 +124,8 @@ def _whole(ids):
     return {int(i):[_FULL] for i in ids}
 
 
-def _selection(record,context,resolve):
-    """The triangles an evidence record selects, given the record or its ID."""
+def _selection(record,context,resolve,regions=None):
+    """The triangles an evidence record selects, or some of its regions, given the record or its ID."""
     if isinstance(record,str):
         if resolve is None:raise EvidenceError("STALE_REFERENCE","Evidence cannot be looked up here. A region is "+_FORMS)
         try:found=resolve(record)
@@ -136,6 +136,11 @@ def _selection(record,context,resolve):
     if not isinstance(record,dict):raise EvidenceError("INVALID_SELECTION","Expected an evidence record or reference")
     if record.get("source_hash",context["source_hash"])!=context["source_hash"] or record.get("context_ref",context["id"])!=context["id"]:
         raise EvidenceError("STALE_REFERENCE","Evidence belongs to a different immutable source context")
+    if regions is not None:
+        known={region["region_id"]:region["source_members"] for region in record.get("regions",[])}
+        missing=next((region for region in regions if region not in known),None)
+        if missing is not None:raise EvidenceError("INVALID_SELECTION",f'This evidence has no region "{missing[:80]}"; it has '+(", ".join(list(known)[:32]) or "none"))
+        return _members([member for region in dict.fromkeys(regions) for member in known[region]],len(context["triangles"]))
     selected=record.get("selection",{});members=selected.get("source_members")
     if not members and selected.get("cad_members"):raise EvidenceError("INVALID_SELECTION","This evidence selects CAD entities and no triangles of the reference")
     if members is None:
@@ -281,13 +286,17 @@ def _region(value,context,analysis,resolve,hits):
     unknown=next((key for key in value if key not in _SELECTORS),None)
     if unknown is not None:raise EvidenceError("INVALID_SELECTION",f'"{unknown}" does not name a region. A region is '+_FORMS)
     if "radius" in value and "point" not in value:raise EvidenceError("INVALID_SELECTION","radius belongs to a point")
+    named="region_ids" in value;regions=value.pop("region_ids",None);owner=value.get("evidence_ref")
+    if named and not (isinstance(regions,list) and regions and all(isinstance(region,str) for region in regions) and isinstance(owner,str) and owner!="all"):
+        raise EvidenceError("INVALID_SELECTION","region_ids is a list of regions of the evidence whose ID is in evidence_ref beside it")
     if not value:raise EvidenceError("INVALID_SELECTION","The region names nothing. A region is "+_FORMS)
     value={key:item for key,item in value.items() if item!="all"}
     if not value:return _region("all",context,analysis,resolve,hits)
     result=None
     for key,item in value.items():
         if key=="radius":continue
-        if key in _NESTED:selected=_region(item,context,analysis,resolve,hits)
+        if key=="evidence_ref" and named:selected=_selection(item,context,resolve,regions)
+        elif key in _NESTED:selected=_region(item,context,analysis,resolve,hits)
         elif key in ("triangle_ids","source_triangles","source_triangle"):selected=_whole(_indices(item if isinstance(item,list) else [item],len(analysis["triangles"])))
         elif key=="source_members":selected=_members(item,len(analysis["triangles"]))
         elif key in ("box","bounds"):selected=_in_box(analysis,item,key)
@@ -699,9 +708,9 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
                             diagnostics.append(diagnostic("CAD_UNAVAILABLE","The empty CAD revision has no section geometry"));sections.append({"source":"cad","plane":plane,"curves":[],"points":[],"unavailable":"empty_cad"})
                         else:sections.append(_cad_section(revision["_shape"],plane))
             elif kind=="discrepancies":
-                cad_used=True;comparison=revision.get("comparison")
+                cad_used=True;comparison=None
                 empty=revision.get("_shape") is None
-                if selection and not empty and compare and query.get("freshness","refresh_or_partial")!="no_refresh":
+                if selection and not empty and compare:
                     # Compare in the region only, or its samples are spread over the whole part.
                     entire=len(selection)==len(analysis["triangles"]) and all(parts==[_FULL] for parts in selection.values())
                     comparison=compare("all" if entire else {"source_members":[_member(tid,parts) for tid,parts in sorted(selection.items())]})

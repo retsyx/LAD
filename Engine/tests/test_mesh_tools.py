@@ -141,7 +141,7 @@ class IterativeMeshToolTests(unittest.TestCase):
             calls=WorkerCalls(directory)
             _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh())
             for query in ({"kind":"measure","evidence_ref":"evidence-missing"},{"kind":"grow","seed":"evidence-missing"},
-                          {"kind":"combine","selections":["all","evidence-missing"]},{"kind":"discrepancies","scope":"evidence-missing","freshness":"no_refresh"}):
+                          {"kind":"combine","selections":["all","evidence-missing"]},{"kind":"discrepancies","scope":"evidence-missing"}):
                 with self.subTest(query=query):
                     _,refused,_=calls.call("inspect",contextAsset=opened["payload"]["context"],revisionAsset=opened["payload"]["revision"],queryAsset=query,evidenceAsset=[])
                     problem,=refused["diagnostics"];self.assertEqual((refused["status"],problem["code"]),("error","UNKNOWN_EVIDENCE"))
@@ -166,16 +166,21 @@ class IterativeMeshToolTests(unittest.TestCase):
                 calls=WorkerCalls(directory);assets=self.reconstruction(calls,mesh,shape,directory)
                 def ask(query,*evidence):return calls.call("inspect",**assets,queryAsset=query,evidenceAsset=list(evidence))[1]
                 dimple=ask({"kind":"select","triangle_ids":list(range(count))})["payload"]
-                regions=[{"selection":{"evidence_ref":dimple["id"]}},{"scope":dimple["id"]},{"evidence_ref":dimple["id"]},{"scope":{"triangle_ids":list(range(count))}}]
+                # The same dimple as one of two regions, beside the bottom of the plate.
+                both=ask({"kind":"select","triangle_ids":list(range(count+2))})["payload"];self.assertEqual([len(region["triangle_ids"]) for region in both["regions"]],[count,2])
+                part={"evidence_ref":both["id"],"region_ids":[both["regions"][0]["region_id"]]}
+                regions=[{"scope":part},{"selection":{"evidence_ref":dimple["id"]}},{"scope":dimple["id"]},{"evidence_ref":dimple["id"]},{"scope":{"triangle_ids":list(range(count))}}]
                 if not turned:regions+=[{"scope":{"bounds":bounds}},{"box":bounds},{"box":bounds,"normal":{"direction":[0,0,1],"angle":1}}]
                 for region in regions:
                     with self.subTest(turned=turned,region=list(region)):
-                        found=ask({"kind":"discrepancies",**region},dimple)["payload"]
+                        found=ask({"kind":"discrepancies",**region},dimple,both)["payload"]
                         # The preview takes 256 samples, and all of the dimple is more than 0.03 deep but 3% of it at the rim.
                         self.assertGreater(len(found["source_selection"]["triangle_ids"]),245);self.assertLess(max(found["source_selection"]["triangle_ids"]),count)
                         self.assertEqual(found["completeness"]["unprocessed_triangle_count"],count-256)
-                _,compared,_=calls.call("compare",options={"scope":{"evidence_ref":dimple["id"]}},**assets,evidenceAsset=[dimple]);samples=compared["payload"]["source_samples"]
-                self.assertGreaterEqual(len(samples),256)
+                samples=[]
+                for scope in ({"evidence_ref":dimple["id"]},part):
+                    _,compared,_=calls.call("compare",options={"scope":scope},**assets,evidenceAsset=[dimple,both]);found=compared["payload"]["source_samples"]
+                    self.assertGreaterEqual(len(found),256);samples+=found
                 for row in samples:
                     # The nearest CAD is the top of the plate, so the distance is the depth.
                     position=np.asarray(row["position"]);depth=10-(position-shift)@turn[:,2] if turned else 10-position[2]

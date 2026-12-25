@@ -70,20 +70,21 @@ Write the typed query to a workspace JSON file. Examples:
 {"kind":"combine","operation":"difference","selections":["evidence-...",{"triangle_ids":[0,1,2]}]}
 {"kind":"grow","seed":{"triangle_ids":[4182]},"max_geodesic_distance":8,"barriers":["boundary","nonmanifold","sharp_feature"]}
 {"kind":"section","source":"reference","plane":{"origin":[0,0,10],"normal":[0,0,1]}}
-{"kind":"discrepancies","freshness":"refresh_or_partial"}
+{"kind":"discrepancies","scope":{"evidence_ref":"evidence-...","region_ids":["region-..."]}}
 {"kind":"recognize","families":["torus","helical_sweep","rounded_rectangle_extrusion","concentric_spherical_shell"]}
 ```
 
 A query covers the whole part, or the region it names at its top level or as
-`selection` or `scope`: an evidence ID or `evidence_ref`, `triangle_ids`, `box`
-(`mode` is `intersects`, `inside` or `clip`, which cuts triangles at the box),
-`normal` (`angle` in radians; `oriented` for one direction only), `ray` with
-`origin` and `direction`, or `point` with `radius`. Several select what they have
-in common. `combine` takes a list of 1 to 32 regions: `union`, `intersection`,
-`difference` or `symmetric_difference`. CAD measurements and sections always
-cover the whole CAD. The `scope` of `lad_mesh_compare` takes the same forms and
-compares that part of the mesh to the CAD. Its `cad_face_refs`, a list of CAD faces
-as reports name them, also compares those faces to the mesh.
+`selection` or `scope`: an evidence ID or `evidence_ref` (with `region_ids`, only
+those of its `regions`), `triangle_ids`, `box` (`mode` is `intersects`, `inside` or
+`clip`, which cuts triangles at the box), `normal` (`angle` in radians; `oriented`
+for one direction only), `ray` with `origin` and `direction`, or `point` with
+`radius`. Several select what they have in common. `combine` takes a list of 1 to 32
+regions: `union`, `intersection`, `difference` or `symmetric_difference`. CAD
+measurements and sections always cover the whole CAD. The `scope` of
+`lad_mesh_compare` takes the same forms and compares that part of the mesh to the
+CAD. Its `cad_face_refs`, a list of CAD faces as reports name them, also compares
+those faces to the mesh.
 
 Any query also takes a `limit` of triangles and a `role`, a name for the evidence
 in a fit. `grow` and `shrink` take `sharp_angle` in radians and `coherence`, with
