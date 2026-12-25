@@ -941,16 +941,15 @@ final class CADAgentTools {
             }
             let involved = Set(pairs.flatMap { $0.flatMap { $0 } })
             let parts = artifact.parts
-            let shown = preview.assemblyPose?.positions ?? [:]
+            let shown = preview.assemblyPose?.positions ?? [:], requested = AssemblyMotion.sweep(from: from, to: to, steps: steps)
             let solving = Task.detached(priority: .userInitiated) { () throws -> [AssemblyPose?] in
                 // Each pose is reached from the last reachable one.
                 var current = try motion.move(parts: parts, from: shown, to: overrides.filter { $0.key != jointID }).positions
                 var poses = [AssemblyPose?]()
-                for step in 0..<steps {
+                for position in requested {
                     try Task.checkCancellation()
                     do {
-                        let pose = try motion.move(parts: parts, from: current,
-                                                   to: [jointID: from + (to - from) * Double(step) / Double(steps - 1)], driving: jointID)
+                        let pose = try motion.move(parts: parts, from: current, to: [jointID: position], driving: jointID)
                         current = pose.positions; poses.append(pose)
                     } catch is CancellationError { throw CancellationError() }
                     catch { poses.append(nil) }
@@ -966,7 +965,8 @@ final class CADAgentTools {
             let measured = try await engine.clearance(preview, pairs: pairs,
                 poses: reachable.map { $0.solidTransforms.filter { involved.contains($0.key) } }, python: python, threads: threads)
             try checkCancellation()
-            let positions = (0..<steps).map { from + (to - from) * Double($0) / Double(steps - 1) }
+            // Where rounding put the range just past a limit, the joint was at the limit.
+            let positions = zip(requested, poses).map { $1?.positions[jointID] ?? $0 }
             // Report only joints that actually move during the sweep.
             let moving = motion.joints.map(\.id).filter { id in
                 let values = reachable.compactMap { $0.positions[id] }

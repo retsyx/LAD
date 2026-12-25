@@ -14,6 +14,30 @@ final class AssemblyMotionTests: XCTestCase {
         XCTAssertEqual(pose.positions["hinge"], 90)
     }
 
+    func testSweptPositionsAreEvenlySpacedFromEndToEndAndNeverBeyond() {
+        var roundedBeyond = 0
+        for from in stride(from: -30, through: 30, by: 7) {
+            for to in stride(from: -29, through: 31, by: 3) {
+                for steps in [2, 3, 7, 73, 360, 361] {
+                    // In tenths, whose sums and fractions round. Each exact
+                    // position is one fraction of whole numbers.
+                    let start = Double(from) / 10, end = Double(to) / 10, last = steps - 1
+                    let positions = AssemblyMotion.sweep(from: start, to: end, steps: steps)
+                    XCTAssertEqual(positions.count, steps)
+                    XCTAssertEqual(positions.first, start)
+                    XCTAssertEqual(positions.last, end)
+                    XCTAssertTrue(positions.allSatisfy((min(start, end)...max(start, end)).contains), "\(start) to \(end) in \(steps)")
+                    for (step, position) in positions.enumerated() {
+                        XCTAssertEqual(position, Double(from * (last - step) + to * step) / Double(10 * last), accuracy: 1e-14)
+                    }
+                    if start + (end - start) != end { roundedBeyond += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(roundedBeyond, 0, "The cases must include ends that rounding misses")
+        XCTAssertEqual(AssemblyMotion.sweep(from: 0.8, to: 0.8, steps: 3), [0.8, 0.8, 0.8])
+    }
+
     func testSliderUsesConnectorAxisRatherThanWorldZ() throws {
         let motion = AssemblyMotion(grounded: ["base"], connectors: [
             .init(id: "base-axis", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),

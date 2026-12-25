@@ -552,6 +552,79 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         XCTAssertEqual(preview.assemblyPose?.positions["hinge"], 0)
     }
 
+    @MainActor
+    func testMotionSweepsReachBothEndsOfFractionalLimitsAndNothingBeyondThem() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly tool integration.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // The block is 3 mm from the stop. The follower ends its travel with
+        // it, but 0.8 * 0.1 is a rounding step above 0.08.
+        XCTAssertGreaterThan(0.8 * 0.1, 0.08)
+        let program = """
+        def rail(name,part,y): return {'id':name,'part':part,'origin':[0,y,0],'xAxis':[0,1,0],'zAxis':[1,0,0]}
+        motion={'grounded':['stop'],'connectors':[rail('a0','stop',0),rail('a1','block',0),rail('b0','stop',10),rail('b1','follower',10)],
+            'joints':[{'id':'slide','name':'Slide','type':'slider','parent':'a0','child':'a1','limits':[-0.4,0.8]},
+                      {'id':'follow','type':'slider','parent':'b0','child':'b1','limits':[-0.04,0.08]}],
+            'couplings':[{'id':'lever','type':'linear','driver':'slide','follower':'follow','ratio':0.1}]}
+        result=cq.Assembly(metadata={'lad_motion':motion})
+        result.add(cq.Solid.makeBox(2,2,2).translate((5,0,0)),name='Stop',metadata={'lad_id':'stop'})
+        result.add(cq.Solid.makeBox(2,2,2),name='Block',metadata={'lad_id':'block'})
+        result.add(cq.Solid.makeBox(2,2,2).translate((0,10,0)),name='Follower',metadata={'lad_id':'follower'})
+        """
+        let model = ModelSpec(title: "Slide", summary: "Fractional limits", units: "mm", script: program)
+        let engine = EngineService()
+        let preview = try await engine.buildPreview(model, python: EngineService.defaultPython, threads: 2)
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2,
+            current: model, currentPreview: preview, engine: engine)
+        func sweep(_ from: Double, _ to: Double, steps: Int) async throws -> (positions: [Double], unreachable: [Double], minimumAt: Double) {
+            let report = try content(try await tools.handle(name: "lad_check_motion", arguments: [
+                "joint": "slide", "from": from, "to": to, "steps": steps, "pairs": [["block", "stop"]]]))
+            let samples = try XCTUnwrap(report["samples"] as? [[String: Any]])
+            let positions = try samples.map { try XCTUnwrap($0["position"] as? Double) }
+            for (position, sample) in zip(positions, samples) {
+                XCTAssertEqual(try XCTUnwrap(sample["distances"] as? [Double])[0], 3 - position, accuracy: 1e-9)
+                let joints = try XCTUnwrap(sample["jointPositions"] as? [String: Double])
+                // Joints that stand still during the sweep are left out.
+                guard Set(positions).count > 1 else { continue }
+                XCTAssertEqual(joints["slide"], position, "Each sample must name the position it was checked at")
+                XCTAssertEqual(try XCTUnwrap(joints["follow"]), position / 10, accuracy: 1e-12)
+            }
+            return (positions, try XCTUnwrap(report["unreachablePositions"] as? [Double]),
+                    try XCTUnwrap((report["pairs"] as? [[String: Any]])?.first?["minimumAt"] as? Double))
+        }
+        for (from, to) in [(-0.4, 0.8), (0.8, -0.4)] {
+            let swept = try await sweep(from, to, steps: 73)
+            XCTAssertEqual(swept.unreachable, [])
+            XCTAssertEqual(swept.positions.count, 73)
+            XCTAssertEqual(swept.positions.first, from)
+            XCTAssertEqual(swept.positions.last, to)
+            XCTAssertEqual(swept.minimumAt, 0.8)
+        }
+        let still = try await sweep(0.8, 0.8, steps: 2)
+        XCTAssertEqual(still.positions, [0.8, 0.8])
+        XCTAssertEqual(still.unreachable, [])
+        // A position past the limit is not one that rounding put there.
+        let past = try await sweep(0.8, 0.80001, steps: 2)
+        XCTAssertEqual(past.positions, [0.8])
+        XCTAssertEqual(past.unreachable, [0.80001])
+        // A range that rounding put just past the limit was checked at the limit.
+        let rounded = try await sweep(0, (0.8).nextUp, steps: 2)
+        XCTAssertEqual(rounded.positions, [0, 0.8])
+        // So does a joint moved for a render, with what follows it.
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        for (position, reached) in [(0.8, 0.8), ((0.8).nextUp, 0.8), ((-0.4).nextDown, -0.4)] {
+            let render = try content(try await tools.handle(name: "lad_render", arguments: [
+                "jointPositions": ["slide": position], "width": 320, "height": 256]))
+            XCTAssertEqual((render["jointPositions"] as? [String: Double])?["slide"], reached)
+        }
+        do {
+            _ = try await tools.handle(name: "lad_render", arguments: ["jointPositions": ["slide": 0.80001], "width": 320, "height": 256])
+            XCTFail("The joint is limited to 0.8")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("motion limits"), error.localizedDescription) }
+    }
+
     private func assertVector(_ actual: [Double], _ expected: [Double], file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(actual.count, expected.count, file: file, line: line)
         for (a, b) in zip(actual, expected) { XCTAssertEqual(a, b, accuracy: 1e-6, file: file, line: line) }

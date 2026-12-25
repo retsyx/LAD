@@ -202,6 +202,16 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
 
     func validate(parts: [PartNode]) throws { _ = try graph(parts: parts) }
 
+    /// Evenly spaced positions, the first and last exactly the given ones and
+    /// none beyond them by rounding.
+    static func sweep(from start: Double, to end: Double, steps: Int) -> [Double] {
+        (0..<steps).map { step in
+            guard step < steps - 1 else { return end }
+            let position = start + (end - start) * Double(step) / Double(steps - 1)
+            return min(max(start, end), max(min(start, end), position))
+        }
+    }
+
     /// The joint that determines a follower's coordinate, or nil for an independent joint.
     func driver(of jointID: String) -> AssemblyJoint? {
         guard let coupling = couplings.first(where: { $0.follower == jointID }) else { return nil }
