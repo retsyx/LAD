@@ -45,7 +45,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from mesh_charts import CLEARANCES, Chart, Surface, outline_of
-from mesh_intervals import Intervals, Outline, norm_upper, up, upper
+from mesh_intervals import Intervals, Outline, down, norm_upper, up, upper
 from mesh_reference import triangle_distances
 
 
@@ -517,6 +517,14 @@ class _Unresolved(Exception):
     """A comparison that no further work can settle."""
 
 
+class _TooFar(Exception):
+    """A point of one side proven farther from the other than the bounds may be."""
+
+    def __init__(self, explanation, side, point, lower, distance):
+        super().__init__(explanation)
+        self.side, self.point, self.lower, self.distance = side, point, lower, distance
+
+
 _UNFINISHED = (
     "The upper bounds reached so far hold, but do not show agreement within the allowance, so this neither "
     "accepts nor rejects the result. First correct the largest discrepancies in a preview comparison. The check "
@@ -530,6 +538,9 @@ _UNFINISHED = (
 _BATCH = 4096
 _SIDES = np.array(((0, 1), (1, 2), (2, 0)))
 _DEPTH = 60
+# Rectangles that may be tried to prove one point too far from the result. Only
+# a few attempts may fail.
+_POINT_CELLS = 20_000
 # Both diagonals of a rectangle with corners 0-3 cover all of it. Trying both
 # avoids splitting a flat face only because the source took the other one.
 _HALVES = np.array(((0, 1, 2), (0, 2, 3), (0, 1, 3), (1, 2, 3)))
@@ -614,6 +625,23 @@ class _SourceTree:
         return item[child < count], child[child < count]
 
 
+def _distance_lower(point, triangles):
+    """Bound the distance from one enclosed point to each flat triangle from below.
+
+    The triangles are an array, or enclosures of their corners. All of a
+    triangle lies as far along any direction as its nearest corner does. The
+    projection only chooses the direction.
+    """
+    corners = [Intervals(triangles[..., i]) for i in range(3)] if isinstance(triangles, np.ndarray) else triangles
+    nominal = np.array([axis.mid()[0] for axis in point])
+    middle = np.stack([axis.mid() for axis in corners], axis=2)
+    _, nearest, _ = triangle_distances(nominal, middle)
+    direction = nominal - nearest
+    along = sum(((point[i] - corners[i]) * direction[:, i:i + 1] for i in range(3)), Intervals(0.0))
+    result = down(along.lo.min(axis=1) / norm_upper(direction.T))
+    return np.where(result > 0, result, 0.0)
+
+
 def _distance_upper(points, triangles):
     """Bound the distance from enclosed points to a point of each triangle.
 
@@ -689,7 +717,7 @@ class _Comparison:
     """Both directions of one comparison, with whatever has been bounded so far."""
 
     def __init__(self, vertices, corners, shape, faces, allowance, working, budget):
-        self.vertices, self.corners, self.shape = vertices, corners, shape
+        self.vertices, self.corners = vertices, corners
         self.allowance, self.working, self.budget = allowance, working, budget
         self.triangles = vertices[corners]
         self.charts = [Chart(face, _box(native, working), working, budget.clock)
@@ -697,6 +725,7 @@ class _Comparison:
         self.tree = None
         self.source_cells = self.result_cells = 0
         self.source_upper = self.result_upper = _INF
+        self.attempts, self.tried = 8, set()
 
     # Source to result
 
@@ -1051,61 +1080,140 @@ class _Comparison:
             self.tree = _SourceTree(self.triangles)
         return self.tree
 
-    # Hopeless cases
+    # Points proven too far away
 
     def _reject_source(self, cells):
-        """Stop when a point of the source is plainly too far from the result.
+        """Stop when a corner or the middle of a cell of the source is proven
+        too far from the result.
 
-        No number of cells would bring its bound within the allowance. Nothing
-        is accepted or measured here, so rounded distances will do.
+        No number of cells would bring its bound within the allowance.
         """
-        worst = np.argsort(-cells.upper)[:64]
-        centers = np.einsum("nij,njk->nk", cells.weights[worst] / 3, self.triangles[cells.origin[worst]])
-        weights = np.repeat(cells.weights[worst].mean(axis=1, keepdims=True), 3, axis=1)
-        points = _Cells(origin=cells.origin[worst], weights=weights, face=cells.face[worst].copy())
-        bounds = self._bound_source_cells(points)
+        worst = np.repeat(np.argsort(-cells.upper)[:32], 4)
+        weights = np.concatenate((cells.weights[worst[::4]], cells.weights[worst[::4]].mean(axis=1, keepdims=True)), axis=1).reshape(-1, 3)
+        places = _Cells(origin=cells.origin[worst], weights=np.repeat(weights[:, None], 3, axis=1), face=cells.face[worst])
+        bounds = self._bound_source_cells(places)
         for index in np.argsort(-bounds)[:4]:
-            if bounds[index] <= self._plainly_over():
+            if not bounds[index] > self._plainly_over():
                 return
-            distance = self._native_distance(centers[index])
-            if distance is not None and distance > self._plainly_over():
-                raise _Unresolved(self._too_far("reference", "result", centers[index], min(distance, bounds[index])))
+            self.reject_source(cells.origin[worst[index]], weights[index])
+
+    def reject_source(self, triangle, weights):
+        """The same for the point of one source triangle with about these weights."""
+        order = np.argsort(-np.asarray(weights, dtype=np.float64), kind="stable")
+        a, b, c = self.triangles[triangle][order]
+        v, w = (max(float(weights[corner]), 0.0) for corner in order[1:])
+        if up(v + w) > 1:
+            return
+        point = [Intervals(a[i:i + 1]) + (Intervals(b[i:i + 1]) - a[i]) * v + (Intervals(c[i:i + 1]) - a[i]) * w for i in range(3)]
+        place = tuple(float(axis.mid()[0]) for axis in point)
+        if place in self.tried:
+            return
+        self.tried.add(place)
+        lower, distance = self._distance_to_result(point)
+        self._reject("source", np.array([axis.mid()[0] for axis in point]), lower, distance)
 
     def _reject_result(self, cells):
         """The same for a point of the result."""
-        worst = np.argsort(-cells.upper)[:64]
-        middle = cells.corners[worst].mean(axis=1)
+        worst = np.argsort(-cells.upper)[:32]
+        places = np.concatenate((cells.corners[worst], cells.corners[worst].mean(axis=1, keepdims=True)), axis=1)
         for number in np.unique(cells.face[worst]).tolist():
-            chart = self.charts[number]
-            uv = middle[cells.face[worst] == number]
-            uv = uv[chart.outline.inside(uv[:, None])]
-            if not len(uv):
-                continue
-            points = np.stack([axis.mid() for axis in chart.evaluate(uv)], axis=1)
-            near = self.tree.nearest(points, self.working, self.budget.clock)[:, 0]
-            distance = np.sqrt(triangle_distances(points, self.tree.triangles[near], witnesses=False))
-            if distance.max() > self._plainly_over():
-                point = points[np.argmax(distance)]
-                distance = math.sqrt(triangle_distances(point, self.triangles, witnesses=False).min())
-                raise _Unresolved(self._too_far("result", "reference", point, distance))
+            self._reject_parameters(self.charts[number], places[cells.face[worst] == number].reshape(-1, 2))
+
+    def reject_result(self, number, point):
+        """The same for the place on one face nearest an approximate point."""
+        uv, _ = self.charts[number].nearest(np.asarray([point], dtype=np.float64))
+        self._reject_parameters(self.charts[number], uv)
+
+    def _reject_parameters(self, chart, uv):
+        """The same for the points of a face at those of these parameters proven to lie on it."""
+        uv = uv[chart.outline.inside(uv[:, None])]
+        if not len(uv):
+            return
+        points = chart.evaluate(uv)
+        nominal = np.stack([axis.mid() for axis in points], axis=1)
+        tree = self._source_tree()
+        distance = np.sqrt(triangle_distances(nominal, tree.triangles[tree.nearest(nominal, _INF, self.budget.clock)[:, 0]], witnesses=False))
+        index = int(np.argmax(distance))
+        distance = float(distance[index])
+        if distance > self._plainly_over():
+            point = [axis[index:index + 1] for axis in points]
+            # Boxes tell most triangles to be farther away than the nearest.
+            apart = np.max([np.maximum(down(self.triangles[..., i].min(axis=1) - axis.hi), down(axis.lo - self.triangles[..., i].max(axis=1)))
+                            for i, axis in enumerate(point)], axis=0)
+            lower = _distance_lower(point, self.triangles[~(apart > distance)]).min(initial=distance)
+            self._reject("result", nominal[index], float(lower), distance)
 
     def _plainly_over(self):
         return self.working * (1 + 1e-6) + 1e-12 * np.abs(self.vertices).max()
 
-    def _native_distance(self, point):
-        import cadquery as cq
-        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-        try:
-            faces = cq.Compound.makeCompound(self.shape.Faces())
-            solver = BRepExtrema_DistShapeShape(cq.Vertex.makeVertex(*map(float, point)).wrapped, faces.wrapped)
-            return float(solver.Value()) if solver.IsDone() and solver.NbSolution() else None
-        except Exception:
-            return None
-
-    def _too_far(self, one, other, point, distance):
+    def _reject(self, side, point, lower, distance):
+        if not lower > self.working:
+            return
         x, y, z = (f"{value:.6g}" for value in point)
-        return (f"At ({x}, {y}, {z}) the {one} is about {distance:.4g} mm from the {other}, "
-                f"which the allowance of {self.allowance:.4g} mm does not admit")
+        one, other = ("reference", "result") if side == "source" else ("result", "reference")
+        raise _TooFar(f"At ({x}, {y}, {z}) the {one} is about {distance:.4g} mm from the {other}, "
+                      f"which the allowance of {self.allowance:.4g} mm does not admit", side, point.tolist(), lower, distance)
+
+    def _distance_to_result(self, point):
+        """Bound the distance of one enclosed point from the result below, and estimate it.
+
+        The faces' parameters are cut into rectangles, each proven to lie off
+        its face, or about as far from the point as the nearest place found.
+        The bound is zero if that place is about within the allowance, or if
+        the proof takes too many rectangles.
+        """
+        nominal = np.array([axis.mid()[0] for axis in point])
+        low, high = (np.array([chart.box[side] for chart in self.charts]) for side in (0, 1))
+        boxes = np.linalg.norm(np.maximum(np.maximum(low - nominal, nominal - high), 0), axis=1)
+        near = _INF
+        for number in np.argsort(boxes, kind="stable").tolist():
+            if boxes[number] > near:
+                break
+            self.budget.clock()
+            uv, proven = self.charts[number].nearest(nominal[None])
+            if proven[0]:
+                near = min(near, float(upper(norm_upper([axis - own for axis, own in zip(self.charts[number].evaluate(uv), point)]))[0]))
+        if not near < _INF or not self.attempts:
+            return 0.0, near
+        roots = [np.reshape(chart.spline.rectangles(chart.face.bounds) if chart.spline is not None else chart.face.bounds, (-1, 4))
+                 for chart in self.charts]
+        cells = _Cells(corners=np.concatenate(roots)[:, ((0, 2), (1, 2), (1, 3), (0, 3))],
+                       face=np.repeat(np.arange(len(roots)), [len(own) for own in roots]))
+        lower, used = _INF, 0
+        while len(cells):
+            used += len(cells)
+            if not near > self._plainly_over():
+                return 0.0, near
+            if used > _POINT_CELLS or cells.depth.max() >= _DEPTH:
+                self.attempts -= 1
+                return 0.0, near
+            # The trims are enclosed only so closely, which may leave less to prove.
+            share = .9 if used < _POINT_CELLS / 20 else .5 if used < _POINT_CELLS / 4 else .1
+            enough = self.working + share * (near - self.working)
+            apart = np.full(len(cells), _INF)
+            for number in np.unique(cells.face).tolist():
+                self.budget.clock()
+                chart, index = self.charts[number], np.flatnonzero(cells.face == number)
+                hulls = cells.corners[index]
+                # Within a rectangle the surface stays within its curvature of
+                # two flat triangles between the corners.
+                corners = chart.evaluate(hulls.reshape(-1, 2))
+                flat = [_distance_lower(point, [axis[4 * np.arange(len(index))[:, None] + half] for axis in corners]) for half in _HALVES[:2]]
+                bound = down(np.minimum(*flat) - chart.curvature(hulls[:, 0], hulls[:, 2]))
+                close = np.flatnonzero(~(bound >= enough))
+                clear = ~chart.outline.touches(hulls[close])
+                clear[clear] = chart.outline.winding(hulls[close[clear], 0]) == 0
+                bound[close[clear]] = _INF
+                apart[index] = bound
+                # The first place found may be some way off, in a sharp corner of a face.
+                close = 4 * close[~clear, None] + np.arange(4)
+                proven = close[chart.outline.inside(hulls.reshape(-1, 1, 2)[close.ravel()]).reshape(close.shape)]
+                near = min(near, float(upper(norm_upper([axis[proven] - own for axis, own in zip(corners, point)])).min(initial=_INF)))
+            settled = apart >= enough
+            lower = min(lower, float(apart[settled].min(initial=_INF)))
+            cells = cells.select(~settled)
+            cells = self._halve_parameters(cells, np.arange(len(cells)))
+        return min(lower, near), near
 
 
 def _deviation(upper, cells, completed, margin):
@@ -1118,8 +1226,11 @@ def _deviation(upper, cells, completed, margin):
 
 
 def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
-           arithmetic_margin=0.0, deadline=None, welded=None) -> dict[str, Any]:
+           arithmetic_margin=0.0, deadline=None, welded=None, suspects=None) -> dict[str, Any]:
     """Bound both directed distances; fail closed on unsupported/incomplete work.
+
+    A point of either side proven farther from the other than the allowance
+    ends the work: the report is ``refuted`` and holds that lower bound.
 
     ``max_cells`` is the combined adaptive-cell budget and ``deadline`` the
     time.time() at which the work stops with the bounds reached so far.
@@ -1127,6 +1238,9 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
     for interval bounds. It is subtracted from the working acceptance threshold
     and reported. ``welded`` gives the triangles' distinct points and each
     triangle's three indices into them, when the caller already has them.
+    With ``suspects`` only those points are tried, and nothing is accepted:
+    ("source", triangle, weights of its corners) or ("result", face number,
+    position), all of which may be approximate.
     Topology and material obligations are the caller's responsibility.
     """
     triangles = np.asarray(mesh_triangles, dtype=np.float64)
@@ -1158,14 +1272,14 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
             "tested_result": "OCCT analytic or positive-weight spline support surfaces restricted by nominal UV trim wires",
             "coverage": "each source triangle is bounded over one face, or split until it is; a face is covered at once where the source triangles along it surround it, and elsewhere by parameter triangles or rectangles matched to single source triangles",
             "topology_and_material_verified": False,
-            "lower_bounds": "zero (no infeasibility claim from upper-bound failure)",
+            "lower_bounds": "zero, or the proven distance of one point beyond the allowance: every triangle, or every rectangle of the faces' parameters, lies at least that far from it",
             "supported_surfaces": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "bezier"],
             "supported_trims": ["line", "circle", "ellipse", "bspline", "bezier"],
             "representation_assumption": "caller checks native BRep/pcurve validity; gaps between the curves of a trim close straight, only within the tolerance of the corner they share, and trim_endpoint_physical_padding takes them off the allowance",
         },
     }
     def failure(message, code="INSUFFICIENT_VERIFICATION"):
-        return {"accepted": False, "report": report,
+        return {"accepted": False, "refuted": False, "report": report,
                 "issues": [{"code": code, "explanation": message}]}
     working = _down(max_deviation - arithmetic_margin)
     if working <= 0:
@@ -1200,6 +1314,10 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
         with np.errstate(all="ignore"):
             comparison = _Comparison(vertices, corners, shape, faces, max_deviation, working, budget)
             finished = ()
+            if suspects is not None:
+                for side, number, place in suspects:
+                    (comparison.reject_source if side == "source" else comparison.reject_result)(number, place)
+                return failure("None of the given points is proven too far away")
             try:
                 comparison.bound_source()
                 finished = ("source",)
@@ -1210,7 +1328,16 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
         if any(report[key]["upper_bound"] > max_deviation for key in
                ("source_to_result_deviation", "result_to_source_deviation")):
             return failure("Final outward rounding leaves the threshold unresolved")
-        return {"accepted": True, "report": report, "issues": []}
+        return {"accepted": True, "refuted": False, "report": report, "issues": []}
+    except _TooFar as error:
+        # The outline may run elsewhere by the padding, and the source by the margin.
+        lower = _down(error.lower - arithmetic_margin)
+        result = failure(str(error))
+        if lower > max_deviation:
+            report[f"{error.side}_to_{'result' if error.side == 'source' else 'source'}_deviation"]["lower_bound"] = lower
+            result["refuted"] = True
+            result["issues"][0].update(code="DEVIATION", side=error.side, position=error.point, distance=error.distance)
+        return result
     except _OutOfTime:
         return failure(f"Time ran out after {budget.used:,} cells of the continuous comparison. {_UNFINISHED}", "TIME_LIMIT")
     except _OutOfCells:

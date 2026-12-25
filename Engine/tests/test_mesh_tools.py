@@ -446,7 +446,7 @@ for vertex in edge.Vertices(): BRep_Builder().UpdateVertex(vertex.wrapped, .6)
             calls=WorkerCalls(directory)
             assets=self.accepted_part(calls,"result = cq.Workplane().box(2,3,4,centered=False)\n")
             for code,patch,reason in (
-                    ("STEP_READBACK_DIFFERS",mock.patch.object(worker,"write_verified_step",another_part),"observed_sharp_features"),
+                    ("STEP_READBACK_DIFFERS",mock.patch.object(worker,"write_verified_step",another_part),"about 0.4 mm from the result"),
                     ("STEP_READBACK_INCONCLUSIVE",mock.patch.object(mesh_bounds,"_Face",side_effect=mesh_bounds._Unsupported("This surface has no bound")),"This surface has no bound")):
                 with self.subTest(code=code),patch:
                     metadata,refused,folder=calls.call("export_step",**assets)

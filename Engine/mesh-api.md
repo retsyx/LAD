@@ -377,6 +377,8 @@ Numbers are estimates. Final checking uses conservative continuous enclosures
 for supported native surfaces/trims, plus structural, feature and representation
 checks. Unsupported enclosures, stale dependencies, exhausted budgets or a step
 that runs out of time yield `inconclusive`, with what was established until then.
+A point proven farther from the other side than the allowance gives `fail`, with
+its place and distance.
 Preview and local reports never issue a final pass.
 
 Sharp edges are compared separately, since distances hardly show a small missing

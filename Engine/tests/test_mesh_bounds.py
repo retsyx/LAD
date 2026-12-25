@@ -439,7 +439,11 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
                     with self.subTest(name, share=share, turned=placed is not None):
                         mesh, shape, exact_share = self.slanted(name, share * allowance, placed)
                         self.assertAlmostEqual(exact_share, 1, places=6)
-                        self.assertFalse(verification.verify(mesh, shape, allowance, max_cells=30000)['accepted'])
+                        result = verification.verify(mesh, shape, allowance, max_cells=30000)
+                        self.assertFalse(result['accepted'])
+                        self.assertTrue(result['refuted'])
+                        lower = max(result['report'][key]['lower_bound'] for key in ('source_to_result_deviation', 'result_to_source_deviation'))
+                        self.assertTrue(allowance < lower <= share * allowance * (1 + 1e-6))
 
     def test_a_drafted_boss_and_rib_pass_up_to_the_height_the_allowance_admits(self):
         # The same slanted planes end at another height. The middle of the top is
@@ -459,7 +463,9 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
                     self.assert_bounded_success(mesh, part(size, height, taper, raised), .1)
             for raised in (.101, .12, -.101):
                 with self.subTest(size=size, taper=taper, raised=raised):
-                    self.assertFalse(verification.verify(mesh, part(size, height, taper, raised), .1)['accepted'])
+                    result = verification.verify(mesh, part(size, height, taper, raised), .1)
+                    self.assertFalse(result['accepted'])
+                    self.assertTrue(result['refuted'])
 
     def test_a_moved_round_part_needs_few_cells(self):
         ball = cq.Workplane(cq.Solid.makeSphere(15, angleDegrees1=-90, angleDegrees2=90)).cut(cq.Workplane().circle(4).extrude(60, both=True)).val()
@@ -512,7 +518,106 @@ class ConservativeMeshVerificationTests(unittest.TestCase):
             with self.subTest(triangles=len(reference)):
                 result = verification.verify(reference, result_shape, 0.02, max_cells=200)
                 self.assertFalse(result['accepted'])
-                self.assertEqual(result['issues'][0]['code'], 'INSUFFICIENT_VERIFICATION')
+                self.assertTrue(result['refuted'])
+                self.assertEqual(result['issues'][0]['code'], 'DEVIATION')
+
+    def round_parts(self):
+        """Shapes by one radius with a mesh of each, the exact distance of a point
+        from their surface, and how far the mesh lies from it at most, about."""
+        def ball(point, r):
+            return abs(np.linalg.norm(point) - r)
+
+        def torus(point, r):
+            return abs(math.hypot(math.hypot(point[0], point[1]) - 20, point[2]) - r)
+
+        def rod(point, r):
+            radial, beyond = math.hypot(point[0], point[1]) - r, max(-point[2], point[2] - 30)
+            return math.hypot(max(radial, 0), max(beyond, 0)) if max(radial, beyond) > 0 else -max(radial, beyond)
+        for name, build, distance, r in (('ball', lambda r: cq.Solid.makeSphere(r, angleDegrees1=-90, angleDegrees2=90), ball, 20),
+                                         ('torus', lambda r: cq.Solid.makeTorus(20, r), torus, 5), ('rod', lambda r: cq.Solid.makeCylinder(r, 30), rod, 10)):
+            mesh = triangles(build(r), .02, .08)
+            middles = np.concatenate((mesh.mean(axis=1), (mesh + mesh[:, (1, 2, 0)]).reshape(-1, 3) / 2))
+            yield name, build, distance, r, mesh, 1.05 * max(distance(point, r) for point in middles)
+
+    def test_a_shape_too_far_away_is_refuted_at_a_place_and_by_no_more_than_its_distance(self):
+        allowance = .1
+        for name, build, distance, r, mesh, sagitta in self.round_parts():
+            for off in (.103, .15, .5, -.103, -.2):
+                with self.subTest(name, off=off):
+                    shape = build(r + off)
+                    result = verification.verify(mesh, shape, allowance, max_cells=300_000)
+                    self.assertFalse(result['accepted'])
+                    self.assertTrue(result['refuted'], result['issues'])
+                    issue, = result['issues']
+                    self.assertEqual(issue['code'], 'DEVIATION')
+                    x, y, z = (f'{value:.6g}' for value in issue['position'])
+                    self.assertIn(f'At ({x}, {y}, {z}) the {"reference" if issue["side"] == "source" else "result"} is about', issue['explanation'])
+                    lower = max(result['report'][key]['lower_bound'] for key in ('source_to_result_deviation', 'result_to_source_deviation'))
+                    self.assertGreater(lower, allowance)
+                    # The mesh lies within its sagitta of the surface that it was made from.
+                    self.assertLessEqual(lower, abs(off) + sagitta)
+                    if issue['side'] == 'source':
+                        self.assertAlmostEqual(issue['distance'], distance(issue['position'], r + off), places=6)
+                        self.assertLessEqual(lower, distance(issue['position'], r + off))
+                        self.assertGreater(lower, allowance + .8 * (issue['distance'] - allowance))
+                    else:
+                        self.assertLess(distance(issue['position'], r + off), 1e-9)
+
+    def test_a_place_beside_a_round_rim_is_refuted_as_far_as_the_rim_is_known(self):
+        # The excess, a hundredth of the allowance, is hardly more than the
+        # width in which the round outlines are enclosed.
+        nut = cq.Workplane().polygon(6, 20).extrude(9).faces('>Z').workplane().hole(8).val()
+        nut = nut.rotate((0, 0, 0), (1, 2, 3), 37).translate(cq.Vector(3.7, -11.3, 5.9))
+        mesh, moved = triangles(nut, .039, .5), nut.translate(cq.Vector(.6, -.48, .64) * .0455)
+        with mock.patch.object(verification._Comparison, '_distance_to_result', autospec=True,
+                               side_effect=verification._Comparison._distance_to_result) as tried:
+            result = verification.verify(mesh, moved, .065)
+        self.assertLess(tried.call_count, 4)
+        self.assertTrue(result['refuted'], result['issues'])
+        issue, = result['issues']
+        self.assertEqual(issue['side'], 'source')
+        distance = cq.Compound.makeCompound(moved.Faces()).distance(cq.Vertex.makeVertex(*issue['position']))
+        self.assertLess(distance, .0657)
+        self.assertTrue(.065 < result['report']['source_to_result_deviation']['lower_bound'] <= distance + 1e-9)
+
+    def test_no_point_refutes_a_shape_within_the_allowance(self):
+        rng = np.random.default_rng(66)
+        for name, build, distance, r, mesh, sagitta in self.round_parts():
+            self.assertLess(sagitta, .07)
+            shape = build(r + .95 * (.1 - sagitta))
+            chosen = rng.choice(len(mesh), 12)
+            suspects = [('source', triangle, weights) for triangle, weights in zip(chosen, rng.dirichlet(np.ones(3), 12))]
+            suspects += [('source', chosen[0], (1, 0, 0)), ('source', chosen[0], (.2, .9, .4)), ('source', chosen[0], (0, 0, 0))]
+            faces = len(shape.Faces())
+            suspects += [('result', i % faces, mesh[triangle].mean(axis=0) + rng.normal(size=3)) for i, triangle in enumerate(chosen)]
+            for given in (suspects, None):
+                with self.subTest(name, suspects=given is not None):
+                    result = verification.verify(mesh, shape, .1, max_cells=300_000, suspects=given)
+                    self.assertFalse(result['refuted'], result['issues'])
+                    # Points can only refute.
+                    self.assertEqual(result['accepted'], given is None)
+
+    def test_a_deviation_that_the_arithmetic_margin_covers_is_no_refutation(self):
+        box = cq.Solid.makeBox(2, 3, 4)
+        for off, refuted in ((.0295, False), (.0315, False), (.033, True)):
+            with self.subTest(off=off):
+                result = verification.verify(triangles(box), cq.Solid.makeBox(2, 3, 4 + off), .03, arithmetic_margin=.002)
+                self.assertFalse(result['accepted'])
+                self.assertEqual(result['refuted'], refuted)
+                lower = max(result['report'][key]['lower_bound'] for key in ('source_to_result_deviation', 'result_to_source_deviation'))
+                self.assertTrue(.03 < lower <= off - .002 if refuted else lower == 0)
+
+    def test_the_distance_to_a_triangle_is_never_overstated(self):
+        rng = np.random.default_rng(67)
+        for scale in (1e-3, 1, 1e4):
+            corners = rng.normal(size=(150, 3, 3)) * scale + 100 * scale
+            corners[::3, 2] = corners[::3, 0] * .5 + corners[::3, 1] * .5 + rng.normal(size=(50, 3)) * scale * 1e-6
+            point = rng.normal(size=3) * scale + 100 * scale
+            bounds = verification._distance_lower([verification.Intervals(point[i:i + 1]) for i in range(3)], corners)
+            for triangle, bound in zip(exact(corners), bounds.tolist()):
+                squared = squared_distance(exact(point), triangle)
+                self.assertLessEqual(Fraction(bound) ** 2, squared)
+                self.assertGreater(bound, .999 * math.sqrt(squared))
 
     def test_unsupported_parametric_surface_fails_without_a_faceted_or_sampled_fallback(self):
         from OCP.BRepAdaptor import BRepAdaptor_Curve

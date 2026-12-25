@@ -221,6 +221,35 @@ class IterativeComparisonTests(unittest.TestCase):
         result=compare(context,target(faceted,context),quality='final')
         self.assertNotEqual(result['acceptance'],'pass')
         self.assertEqual(next(c for c in result['representation_checks'] if c['kind']=='circular_tessellation_replay')['status'],'inconclusive')
+        # Bounds would cost time and could not make it pass.
+        self.assertEqual(result['geometry']['verification_issues'][0]['code'],'NOT_MEASURED')
+        self.assertIn('circular_tessellation_replay',result['geometry']['verification_issues'][0]['explanation'])
+        self.assertIsNone(result['geometry']['symmetric']['upper_bound'])
+
+    def test_a_final_comparison_fails_as_soon_as_a_distance_beyond_the_allowance_is_proven(self):
+        def ring(tube):return cq.Solid.makeTorus(20,tube,cq.Vector(1,2,3),cq.Vector(1,2,2))
+        shape=ring(5);context=context_for(shape,.2)
+        for off,acceptance in ((.02,'pass'),(.25,'fail'),(-.25,'fail')):
+            with self.subTest(off=off),mock.patch.object(mesh_compare,'_protected_checks',wraps=mesh_compare._protected_checks) as edges:
+                report=compare(context,target(ring(5+off),context),quality='final');geometry=report['geometry']
+                self.assertEqual(report['acceptance'],acceptance,geometry['verification_issues']);self.assertEqual(geometry['symmetric']['decision'],acceptance)
+                self.assertEqual(edges.called,acceptance=='pass')
+                if acceptance=='pass':continue
+                issue,=geometry['verification_issues'];self.assertEqual(issue['code'],'DEVIATION')
+                direction,other=(geometry[key] for key in (('mesh_to_cad','cad_to_mesh') if issue['side']=='source' else ('cad_to_mesh','mesh_to_cad')))
+                self.assertGreater(direction['lower_bound'],.2);self.assertEqual(geometry['symmetric']['lower_bound'],direction['lower_bound'])
+                self.assertLessEqual(direction['lower_bound'],issue['distance']);self.assertLess(issue['distance'],direction['sampled_max']+1e-6)
+                self.assertEqual(other['lower_bound'],0);self.assertEqual((direction['guarantee'],other['guarantee']),('partial_bounds','unavailable'))
+
+    def test_samples_beyond_the_allowance_that_cannot_be_proven_decide_nothing(self):
+        shape=cq.Solid.makeBox(2,3,4);context=context_for(shape,.03);item=target(shape,context)
+        far=mesh_compare._suspects
+        def exaggerated(report,refs,allowance):
+            for key in ('mesh_to_cad','cad_to_mesh'):
+                for sample in report['geometry'][key]['samples']:sample['distance']=1.
+            found=far(report,refs,allowance);self.assertEqual([side for side,*_ in found],['source']*3+['result']*3);return found
+        with mock.patch.object(mesh_compare,'_suspects',exaggerated):
+            self.assertEqual(compare(context,item,quality='final')['acceptance'],'pass')
 
     def test_ordinary_programs_pass_the_audit_whatever_calls_they_make(self):
         faces="result=cq.Solid.makeSolid(cq.Shell.makeShell([cq.Face.makeFromWires(cq.Wire.makePolygon([cq.Vector(*v[i]) for i in f],close=True)) for f in loops]))\n"

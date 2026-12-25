@@ -103,8 +103,11 @@ def _share(deadline,part):
     now=time.time();return now+(deadline-now)*part
 
 
+_OUT_OF_TIME="Time ran out before this check finished"
+
+
 def _unfinished(kind,**details):
-    return {"kind":kind,"status":"inconclusive","reason":"Time ran out before this check finished",**details}
+    return {"kind":kind,"status":"inconclusive","reason":_OUT_OF_TIME,**details}
 
 
 def _scope(context,source,scope,resolve):
@@ -820,12 +823,32 @@ def compare(context,target,scope="all",quality="preview",*,resolve_evidence=None
             "algorithm_versions":{"compare":"iterative-compare-1","bounds":"adaptive-outward-native-surfaces-3"},
             "reference_samples":source_coverage["sampling_fingerprint"]}}
     if quality=="final" and whole:
-        _final(context,shape,source,report,deadline,interim)
+        _final(context,shape,refs,source,report,deadline,interim)
     elif quality=="final":report["limitations"].append("A local comparison cannot approve whole-reconstruction acceptance")
     return _identified(report)
 
 
-def _final(context,shape,source,report,deadline,interim):
+def _suspects(report,refs,allowance):
+    """The samples farthest beyond the allowance. Their distances are estimates, so mesh_bounds has to prove one."""
+    def beyond(key):return heapq.nlargest(3,(s for s in report["geometry"][key]["samples"] if s.get("distance") is not None and s["distance"]>allowance),key=lambda s:s["distance"])
+    found=[(s["distance"],"source",s["triangle_id"],s["barycentric"]) for s in beyond("mesh_to_cad")]+[(s["distance"],"result",refs.index(s["cad_entity_ref"]),s["position"]) for s in beyond("cad_to_mesh")]
+    return [suspect for _,*suspect in sorted(found,key=lambda row:-row[0])]
+
+
+def _record_bounds(report,bounds):
+    report["methods_used"].append(bounds["report"]["error_verification_method"])
+    geometry=report["geometry"];directions=[geometry["mesh_to_cad"],geometry["cad_to_mesh"]]
+    for direction,name in zip(directions,("source_to_result_deviation","result_to_source_deviation")):
+        value=bounds["report"][name]
+        direction.update(lower_bound=value["lower_bound"],upper_bound=value["upper_bound"],guarantee="bounded" if value["complete"] else "partial_bounds" if value["lower_bound"] else "unavailable",continuous_coverage={"complete":value["complete"],"processed_cells":value["processed_cells"]},bound_method=value["method"])
+    uppers=[direction["upper_bound"] for direction in directions]
+    geometry["symmetric"]={"lower_bound":max(direction["lower_bound"] for direction in directions),"upper_bound":max(uppers) if all(v is not None for v in uppers) else None,
+                           "decision":"pass" if bounds["accepted"] else "fail" if bounds["refuted"] else "inconclusive","guarantee":"bounded" if bounds["accepted"] else "partial_bounds"}
+    geometry["verification_issues"]=bounds["issues"]
+    report["scope_completed"]["whole_continuous_cover"]=bool(bounds["accepted"])
+
+
+def _final(context,shape,refs,source,report,deadline,interim):
     policy=context.get("policy",{});checks=[]
     settings=_settings(context)
     def stands(explanation,*unfinished):
@@ -837,6 +860,14 @@ def _final(context,shape,source,report,deadline,interim):
     report["validity_checks"]=body["checks"]
     if body["status"]=="fail":report["acceptance"]="fail";return
     if shape is None or not shape.Faces():report["acceptance"]="fail";return
+    def measure(**options):
+        from mesh_bounds import verify
+        return verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=settings.get("final_max_cells",2_000_000),
+                      arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)),deadline=deadline,welded=(source.unique,source.indexed),**options)
+    suspects=_suspects(report,refs,float(context["max_deviation"]))
+    if suspects:
+        bounds=measure(suspects=suspects)
+        if bounds["refuted"]:_record_bounds(report,bounds);report["acceptance"]="fail";return
     audit_source,feature_source,conversion_stable=_original_analysis(context,source)
     audit=_source_audit(audit_source,settings,_share(deadline,.5));report["reference_assumptions"]["source_audit"]={**audit,"predicates_frame":"original represented source coordinates before positive uniform unit conversion","working_incidence_preserved":conversion_stable}
     interpretation=policy.get("reference_interpretation",{})
@@ -857,18 +888,12 @@ def _final(context,shape,source,report,deadline,interim):
     all_checks=list(report["validity_checks"])+report["representation_checks"]
     for key in ("completion_obligations","active_invariants","constraints"):all_checks.extend(c for c in report["feature_checks"][key] if c.get("mandatory",True))
     if any(c["status"]=="fail" for c in all_checks):report["acceptance"]="fail";return
-    from mesh_bounds import verify
+    # The program or the policy has to change before any pass, whatever the distances are.
+    unresolved=next((check for check in report["representation_checks"] if check["status"]!="pass" and check.get("reason")!=_OUT_OF_TIME),None)
+    if unresolved is not None:
+        report["geometry"]["verification_issues"]=[{"code":"NOT_MEASURED","explanation":f"The distances were sampled but not bounded, because the {unresolved['kind']} check does not pass yet."}]
+        report["acceptance"]="inconclusive";return
     stands("Time ran out during the continuous comparison, before it could report its bounds.")
-    bounds=verify(source.faces,shape.copy(mesh=False),float(context["max_deviation"]),max_cells=settings.get("final_max_cells",2_000_000),
-                  arithmetic_margin=float(context.get("conversion_arithmetic_margin",0)),deadline=deadline,welded=(source.unique,source.indexed))
-    report["methods_used"].append(bounds["report"]["error_verification_method"])
-    for key,name in (("mesh_to_cad","source_to_result_deviation"),("cad_to_mesh","result_to_source_deviation")):
-        value=bounds["report"][name];direction=report["geometry"][key]
-        direction.update(lower_bound=value.get("lower_bound"),upper_bound=value.get("upper_bound"),guarantee="bounded" if value.get("complete") else "unavailable",continuous_coverage={"complete":value.get("complete"),"processed_cells":value.get("processed_cells")},bound_method=value.get("method"))
-    lower=max(report["geometry"][k].get("lower_bound") or 0 for k in ("mesh_to_cad","cad_to_mesh"));uppers=[report["geometry"][k].get("upper_bound") for k in ("mesh_to_cad","cad_to_mesh")]
-    geometric_pass=bounds["accepted"];geometric_fail=lower>context["max_deviation"]
-    report["geometry"]["symmetric"]={"lower_bound":lower,"upper_bound":max(uppers) if all(v is not None for v in uppers) else None,"decision":"pass" if geometric_pass else "fail" if geometric_fail else "inconclusive","guarantee":"bounded" if geometric_pass else "partial_bounds"}
-    report["geometry"]["verification_issues"]=bounds.get("issues",[])
-    report["scope_completed"]["whole_continuous_cover"]=bool(geometric_pass)
+    bounds=measure();_record_bounds(report,bounds);geometric_pass=bounds["accepted"]
     if settings.get("require_material_difference",False):all_checks.append({"status":"inconclusive","kind":"signed_material_difference"});report["limitations"].append("Mandatory signed material-difference bounds are not implemented")
-    report["acceptance"]="fail" if geometric_fail else "pass" if geometric_pass and all(c["status"]=="pass" for c in all_checks) else "inconclusive"
+    report["acceptance"]="fail" if bounds["refuted"] else "pass" if geometric_pass and all(c["status"]=="pass" for c in all_checks) else "inconclusive"

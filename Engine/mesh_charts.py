@@ -222,6 +222,16 @@ class Chart(Surface):
             proven[index[on]] = True
         return uv, proven
 
+    def nearest(self, points):
+        """The same for points at any distance, at whose nearest trims it may take the place."""
+        uv, proven = self.witnesses(points)
+        index = np.flatnonzero(~proven)
+        if len(index):
+            beside, clearance = self.feet(uv[index])[2], self.clearance(1e-3)
+            uv[index] = self.move(beside, self.trims_near(beside, 4 * clearance), clearance, -1)
+            proven[index] = self.outline.inside(uv[index][:, None])
+        return uv, proven
+
     # Rounded guesses
 
     def clearance(self, fraction):
