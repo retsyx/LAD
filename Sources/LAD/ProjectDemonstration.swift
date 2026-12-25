@@ -311,6 +311,26 @@ struct ProjectDemonstrationVersion: Sendable {
         return union(solidBounds.keys.filter { !hidden.contains($0) }) ?? all
     }
 
+    /// The dimensions that read the distance between their ends where the
+    /// pose puts them. A part can come back to where a step measured it, as a
+    /// cam's follower does each turn, and stand elsewhere on the way.
+    func holding(_ dimensions: [ProjectDemonstrationDimension]) -> [ProjectDemonstrationDimension] {
+        guard !dimensions.isEmpty else { return [] }
+        let owners = ProjectDemonstrationTargets.partSolids(in: parts)
+        func placed(_ end: ProjectDemonstrationDimension.End) -> SIMD3<Double>? {
+            guard end.point.count == 3, let index = end.solidIndex,
+                  let solid = ProjectDemonstrationTargets.solid(index, partID: end.partID, owners: owners) else { return nil }
+            let point = SIMD4(ProjectDemonstration.vector(end.point), 1)
+            let shown = (solidTransforms[solid].flatMap(ViewportRigidTransform.matrix) ?? matrix_identity_double4x4) * point
+            return SIMD3(shown.x, shown.y, shown.z)
+        }
+        return dimensions.filter { dimension in
+            guard let from = placed(dimension.from), let to = placed(dimension.to) else { return true }
+            // Less than a dimension's last digit.
+            return abs(simd_distance(from, to) - dimension.value) < 0.005
+        }
+    }
+
     /// How far along its normal a plane moves to leave everything `frame`
     /// shows behind it: the design as built, and the shown parts where the
     /// pose and explode take them further. The margin is one percent of the
@@ -733,9 +753,13 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
         let eased = progress * progress * (3 - 2 * progress)
         let previous = index > 0 ? steps[index - 1] : nil
         // A dimension holds only at the pose it was measured at: on the way to
-        // a step, only those the previous step showed unchanged stay.
-        let dimensions = (step.dimensions ?? []).filter { dimension in
-            progress >= 1 || (previous?.dimensions ?? []).contains(dimension)
+        // a step, only those the previous step showed unchanged stay, while
+        // the pose keeps their distance.
+        var dimensions = step.dimensions ?? []
+        if progress < 1, !dimensions.isEmpty {
+            let shown = previous?.dimensions ?? []
+            dimensions.removeAll { !shown.contains($0) }
+            if let version { dimensions = version.holding(dimensions) }
         }
         var frame = ProjectDemonstrationFrame(step: index, stepProgress: stepProgress, transitionProgress: progress,
                                               caption: step.caption, highlight: step.highlight ?? [], dimensions: dimensions)

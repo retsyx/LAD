@@ -462,6 +462,7 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         XCTAssertEqual(state.scriptedHiddenSolids, [], "The first step shows every part.")
         state.advanceDemonstration(by: 2.5)
         XCTAssertEqual(state.scriptedHiddenSolids, [0])
+        try await waitForPose(state)
         let shown = state.jointPosition(slide)
         XCTAssertGreaterThan(shown, 0, "Motion shows the demonstration's pose.")
         XCTAssertLessThan(shown, 2)
@@ -481,6 +482,78 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         XCTAssertEqual(state.jointPosition(slide), 0, "Stopping gives back the user's pose.")
         state.hideParts([1])
         XCTAssertEqual(state.hiddenSolids, [1])
+        await state.prepareToQuit()
+    }
+
+    /// A follower a table indexes, as a Geneva wheel is, and the joints of a
+    /// closed mechanism are not halfway between two steps when their driver is.
+    @MainActor
+    func testMotionShowsFollowersAndClosedMechanismsWhereTheViewportDoes() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let geneva = AssemblyMotion(grounded: ["base"], connectors: [
+            .init(id: "a", part: "base", origin: [0, 0, 0]), .init(id: "b", part: "crank", origin: [0, 0, 0]),
+            .init(id: "c", part: "base", origin: [10, 0, 0]), .init(id: "d", part: "wheel", origin: [10, 0, 0])
+        ], joints: [.init(id: "turn", name: "Crank", type: .revolute, parent: "a", child: "b"),
+                    .init(id: "index", name: "Wheel", type: .revolute, parent: "c", child: "d")],
+           couplings: [.table(id: "geneva", driver: "turn", follower: "index", samples: [[0, 0], [240, 0]], period: 360, advance: 90)])
+        let parts = ["base", "crank", "wheel"].enumerated().map { PartNode(id: $1, name: $1, solidIndices: [$0]) }
+        try show([0, 360], of: "turn", geneva, parts: parts, in: fixture)
+        for (progress, crank, wheel) in [(0.25, 56.25, 0.0), (0.5, 180, 0), (0.75, 303.75, 47.8125), (1, 360, 90)] {
+            state.setDemonstrationMoment(ProjectDemonstrationMoment(step: 1, elapsed: progress))
+            try await waitForPose(state)
+            XCTAssertEqual(state.jointPosition(geneva.joints[0]), crank, accuracy: 1e-9)
+            XCTAssertEqual(state.jointPosition(geneva.joints[1]), wheel, accuracy: 1e-9, "The wheel rests until the crank has turned 240°.")
+            let matrix = state.viewportSolidTransforms[2] ?? AssemblyPose.identityTransform
+            XCTAssertEqual(atan2(matrix[4], matrix[0]) * 180 / .pi, wheel, accuracy: 1e-9, "The viewport's wheel.")
+        }
+
+        let linkage = PlanarLinkage.sliderCrank(at: 30), crank = linkage.motion.joints[0]
+        let slide = try XCTUnwrap(linkage.motion.joints.first { $0.id == "slide" })
+        let piston = try XCTUnwrap(linkage.parts.first { $0.id == "piston" }?.solidIndices.first)
+        try show([0, 90], of: "crank", linkage.motion, parts: linkage.parts, in: fixture)
+        for progress in [0.2, 0.5, 0.7] {
+            state.setDemonstrationMoment(ProjectDemonstrationMoment(step: 1, elapsed: progress))
+            try await waitForPose(state)
+            let travel = PlanarLinkage.pistonX(30 + state.jointPosition(crank)) - PlanarLinkage.pistonX(30)
+            XCTAssertEqual(state.jointPosition(slide), travel, accuracy: 1e-5, "The piston where the shown crank puts it.")
+            XCTAssertEqual((state.viewportSolidTransforms[piston] ?? AssemblyPose.identityTransform)[3], travel, accuracy: 1e-5, "The viewport's piston.")
+        }
+        state.endDemonstrationPlayback()
+        XCTAssertEqual(state.jointPosition(crank), 0, "Stopping gives back the user's pose.")
+        await state.prepareToQuit()
+    }
+
+    /// A cam's follower stands where it did after a full turn, so both steps
+    /// measure the same. On the way its dimension shows only while it holds.
+    @MainActor
+    func testADimensionLeavesWhileItsPartsStandElsewhere() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        let cam = AssemblyMotion(grounded: ["base"], connectors: [
+            .init(id: "a", part: "base", origin: [0, 0, 0]), .init(id: "b", part: "cam", origin: [0, 0, 0]),
+            .init(id: "c", part: "base", origin: [0, 0, 0]), .init(id: "d", part: "follower", origin: [0, 0, 0])
+        ], joints: [.init(id: "turn", name: "Cam", type: .revolute, parent: "a", child: "b"),
+                    .init(id: "lift", name: "Lift", type: .slider, parent: "c", child: "d")],
+           couplings: [.table(id: "profile", driver: "turn", follower: "lift", samples: [[0, 0], [90, 0], [180, 10], [270, 0]], period: 360)])
+        let parts = ["base", "cam", "follower"].enumerated().map { PartNode(id: $1, name: $1, solidIndices: [$0]) }
+        func end(_ solid: Int, _ point: [Double]) -> ProjectDemonstrationDimension.End {
+            .init(part: ProjectSelectedPart(partID: parts[solid].id, name: parts[solid].name, path: [parts[solid].name], solidIndex: solid), point: point)
+        }
+        let gap = ProjectDemonstrationDimension(label: "Gap", from: end(0, [0, 0, 1]), to: end(2, [0, 0, 3]), value: 2)
+        let still = ProjectDemonstrationDimension(from: end(0, [5, 0, 1]), to: end(1, [0, 0, 1]), value: 5)
+        try show([0, 360], of: "turn", cam, parts: parts, in: fixture, dimensions: [gap, still])
+        XCTAssertEqual(state.demonstrationDisplay?.frame.dimensions, [gap, still])
+        // The cam turns to 56.25°, 180°, 303.75° and 360°.
+        for (progress, shown) in [(0.25, [gap, still]), (0.5, [still]), (0.75, [gap, still]), (1, [gap, still])] {
+            state.setDemonstrationMoment(ProjectDemonstrationMoment(step: 1, elapsed: progress))
+            try await waitForPose(state)
+            XCTAssertEqual(state.demonstrationDisplay?.frame.dimensions, shown, "\(progress)")
+            XCTAssertEqual(state.viewportAgentHighlight.dimensions.map(\.text), shown.map(\.text), "\(progress)")
+        }
+        state.endDemonstrationPlayback()
         await state.prepareToQuit()
     }
 
@@ -672,6 +745,44 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         PreviewMesh(vertices: [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]], triangles: [[0, 1, 2], [0, 2, 3]], edges: [],
                     bounds: [-2, -2, 0, 2, 2, 0.5], volume: 1, area: 16, solids: 1, faces: 1, buildSeconds: 0, threads: 1,
                     stepPath: path, triangleSolids: [0, 0])
+    }
+
+    /// Waits until the viewport shows the demonstration's pose at its moment.
+    @MainActor
+    private func waitForPose(_ state: AppState) async throws {
+        func solved() -> Bool { state.demonstrationDisplay.map { $0.poseRequest == $0.frame.jointPositions } ?? false }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !solved(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(solved())
+    }
+
+    /// Shows a demonstration on an assembly moving like `motion`: a step at each of the driver's `positions`.
+    @MainActor
+    private func show(_ positions: [Double], of driver: String, _ motion: AssemblyMotion, parts: [PartNode], in fixture: Fixture,
+                      dimensions: [ProjectDemonstrationDimension] = []) throws {
+        let state = fixture.state
+        let revision = try XCTUnwrap(state.revisions.firstIndex { $0.id == fixture.secondID })
+        let message = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.singleID })
+        state.stopDemonstration()
+        var mesh = try XCTUnwrap(state.revisions[revision].preview)
+        mesh.solids = parts.count
+        mesh.parts = parts
+        mesh.assemblyMotion = motion
+        mesh.assemblyPose = try motion.solve(parts: parts)
+        state.revisions[revision].preview = mesh
+        state.revisions[revision].parts = parts
+        XCTAssertTrue(state.loadStoredRevision())
+        var demonstration = try ProjectDemonstration.resolve(title: "Turning", steps: positions.map {
+            ProjectDemonstrationStepSpec(jointPositions: [driver: $0], transition: $0 == positions[0] ? 0 : 1, hold: 1)
+        }, version: ProjectDemonstrationVersion(revisionID: fixture.secondID, parts: parts, preview: mesh, pose: mesh.assemblyPose)) {
+            try motion.move(parts: parts, from: $0, to: $1, driving: $2)
+        }
+        if !dimensions.isEmpty {
+            demonstration.scriptedAspects.append(.dimensions)
+            for index in demonstration.steps.indices { demonstration.steps[index].dimensions = dimensions }
+        }
+        state.messages[message].demonstrations = [demonstration]
+        XCTAssertTrue(state.showDemonstration(responseMessageID: fixture.singleID))
     }
 
     @MainActor

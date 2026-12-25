@@ -2553,9 +2553,11 @@ final class AppState {
         }
     }
 
-    /// The shown position: a demonstration's while it scripts the pose.
+    /// The shown position: a demonstration's while it scripts the pose. Its
+    /// solved pose has a follower and a closed mechanism's joints where the
+    /// viewport shows them, unlike positions eased between two steps.
     func jointPosition(_ joint: AssemblyJoint) -> Double {
-        if demonstrationScriptedAspects.contains(.pose), let shown = demonstrationDisplay?.frame.jointPositions?[joint.id] {
+        if demonstrationScriptedAspects.contains(.pose), let shown = demonstrationDisplay?.pose?.positions[joint.id] {
             return shown
         }
         return requestedJointPositions[joint.id] ?? assemblyPose?.positions[joint.id] ?? joint.position
