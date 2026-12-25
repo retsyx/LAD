@@ -45,6 +45,8 @@ final class SourceImportTests: XCTestCase {
             // Web addresses.
             ("See https://example.com/a/loads.json and D/loads.json", ["D/loads.json"]),
             ("M3 / M4 per https://example.com/-/loads.json and D/part.py", ["D/part.py"]),
+            ("See git+ssh://D/part.py, 2-https://D/part.py, x-file://D/part.py and D/loads.json", ["D/loads.json"]),
+            ("See -file://D/part.py and https:// D/loads.json", ["file://D/part.py", "D/loads.json"]),
             // Spaces in a path.
             ("Merge D/My Parts/old bracket.py and D/part.py", ["D/My Parts/old bracket.py", "D/part.py"]),
             ("Merge D/My Parts/v2.json files/rib.scad", ["D/My Parts/v2.json files/rib.scad"]),
@@ -89,9 +91,9 @@ final class SourceImportTests: XCTestCase {
     }
 
     /// Counts this thread's own time, as other tests share the processor.
-    func testFindingFilesInALongLineOfSlashesTakesNoTime() {
-        for text in ["a / b ", "/x.py ", "https://example.com/-/a.json ", "/"] {
-            let line = String(repeating: text, count: 50_000 / text.utf8.count), start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    func testFindingFilesInALongLineTakesNoTime() {
+        for text in ["a / b ", " /", "/x.py ", "https://example.com/-/a.json ", "/", "a.", "a-", ".py", "a://"] {
+            let line = String(repeating: text, count: 80_000 / text.utf8.count), start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             _ = SourceImport.references(in: line)
             XCTAssertLessThan(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9, 5, text)
         }

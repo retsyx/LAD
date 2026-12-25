@@ -234,7 +234,7 @@ enum SourceImport {
     static func references(in prompt: String, captured: [String: String]? = nil) -> [SourceReference] {
         let source = prompt as NSString
         let whole = NSRange(location: 0, length: source.length)
-        let remote = remoteAddress.matches(in: prompt, range: whole).reduce(into: IndexSet()) { $0.insert(integersIn: Range($1.range)!) }
+        let remote = remoteAddress.matches(in: prompt, range: whole).reduce(into: IndexSet()) { $0.insert(integersIn: Range($1.range(at: 1))!) }
         let ends = pathEnd.matches(in: prompt, range: whole).map { NSMaxRange($0.range) }
         var result: [SourceReference] = []
         var seen = Set<String>()
@@ -262,8 +262,11 @@ enum SourceImport {
         return result
     }
 
+    /// An address is the first group. What can precede "://" is looked at only
+    /// once, from its start, as text without spaces can be long.
     private static let remoteAddress = try! NSRegularExpression(
-        pattern: #"\b(?!file://)[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>“”‘’]+"#, options: .caseInsensitive)
+        pattern: #"(?<![A-Za-z0-9+.-])(?=[A-Za-z0-9+.-][A-Za-z0-9+.-]*://)[A-Za-z0-9+.-]*?\b(?!file://)([A-Za-z][A-Za-z0-9+.-]*://[^\s\"'`<>“”‘’][^\s\"'`<>“”‘’]*)"#,
+        options: .caseInsensitive)
     private static let pathStart = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}_/])(?:file://|~/|(?<!(?<![\p{L}\p{N}_.)\]}”’])\.{1,2})/)"#, options: .caseInsensitive)
     /// A source extension that no more of the file's name follows. The text of
