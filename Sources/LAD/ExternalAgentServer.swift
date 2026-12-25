@@ -10,7 +10,9 @@ final class ExternalAgentServer: ObservableObject {
     static let enabledKey = "externalAgentServerEnabled"
     static let portKey = "externalAgentServerPort"
     static let defaultPort: UInt16 = 47512
-    static let protocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
+    /// The versions in which a client begins with initialize, the latest first.
+    private static let initializedVersions = ["2025-11-25", "2025-06-18"]
+    static let protocolVersions = ["2026-07-28"] + initializedVersions
     static let instructions = "LAD is a native CAD service. List authorized designs with lad_projects, or explicitly create/open a design. Start a task against a projectID with lad_task_begin and a concise request. Several open designs with one projectID are copies of one another: pass the stateToken lad_projects lists for the intended one too, and check the name in the reply. Upload complete CadQuery/OCP Python programs and original reference inputs to that task's uploadURL using authenticated binary HTTP uploads; keep source contents out of prompts. Programs assign their final geometry to result. Programs may read lad.print, true only while building the design's 3D printing version, for printing-only geometry that keeps the same parts, and may pin a part's printing orientation with Assembly metadata lad_print_down (the outward world direction facing the build plate); review that version with lad_build print=true and lad_render printLayout=true. All file arguments are opaque task file IDs. Use lad_runtime, lad_build, lad_inspect/lad_measure, lad_validate and lad_render to iterate. Builds and color edits are speculative. Publish only a reviewed, validated candidate with lad_commit, passing the task's expectedStateToken, a unique idempotencyKey, and the title and summary the user will read unless lad_build had them. A conflict requires a fresh task and review against current state. Read saved versions through lad_versions/lad_version without changing the live design. Generated geometry must stay in the complete replayable program; lad_import is only for original external references or faithful conversions of user-provided inputs, never generated CAD exports. Optional downloads/installations require a fresh allowed lad_request_permission decision, remain user-managed and task-local, and cannot change LAD's bundled runtime. LAD does not execute shell commands for external clients. lad_render is independent of the viewport; lad_screenshot captures the explicitly bound design window. End tasks to release temporary files. Only committed programs, required original inputs and public activity records persist; generated images and STEP exports are temporary."
 
     @Published private(set) var isRunning = false
@@ -258,13 +260,15 @@ final class ExternalAgentServer: ObservableObject {
         if initializing, initializeVersion == nil {
             return Self.rpcError(id, code: -32602, message: "Initialization requires protocolVersion.", legacy: legacyError)
         }
-        guard let version = headerVersion ?? initializeVersion else {
+        guard let requestedVersion = headerVersion ?? initializeVersion else {
             return Self.rpcError(id, code: -32020, message: "The MCP-Protocol-Version header is required.", status: 400)
         }
         if let initializeVersion, let headerVersion, initializeVersion != headerVersion {
             return Self.rpcError(id, code: -32020, message: "The initialization version must match MCP-Protocol-Version.", status: 400,
                                  legacy: headerVersion != "2026-07-28")
         }
+        // Initialization offers a version in place of one LAD doesn't have, and the client leaves if it can't use it.
+        let version = headerVersion == nil && !Self.initializedVersions.contains(requestedVersion) ? Self.initializedVersions[0] : requestedVersion
         guard Self.protocolVersions.contains(version) else {
             return Self.rpcError(id, code: -32022, message: "Unsupported protocol version.", status: 400,
                                  data: ["supported": Self.protocolVersions, "requested": version], legacy: legacyError)

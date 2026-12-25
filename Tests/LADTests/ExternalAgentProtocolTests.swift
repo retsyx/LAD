@@ -54,6 +54,27 @@ final class ExternalAgentProtocolTests: XCTestCase {
     }
 
     @MainActor
+    func testInitializationOffersAVersionWhenTheRequestedOneIsUnknown() async throws {
+        let rig = try Rig()
+        defer { rig.close() }
+        // 2026-07-28 has no initialization; a client that begins with one needs an earlier version.
+        for (requested, offered) in [("2025-06-18", "2025-06-18"), ("2025-11-25", "2025-11-25"), ("2024-11-05", "2025-11-25"),
+                                     ("2025-03-26", "2025-11-25"), ("2026-07-28", "2025-11-25"), ("2099-01-01", "2025-11-25")] {
+            let params: [String: Any] = ["protocolVersion": requested, "capabilities": [:], "clientInfo": ["name": "Client", "version": "1"]]
+            // The version header comes with the requests after this one.
+            let response = await rig.server.handleMCP(try request("initialize", params: params, id: 0, version: "2025-11-25",
+                                                                  replacingHeaders: ["mcp-protocol-version": nil, "mcp-method": nil]), client: rig.client)
+            XCTAssertEqual(response.status, 200, requested)
+            let reply = try object(response)
+            XCTAssertEqual(reply["id"] as? Int, 0)
+            XCTAssertEqual((reply["result"] as? [String: Any])?["protocolVersion"] as? String, offered, requested)
+        }
+        let headed = await rig.server.handleMCP(try request("initialize", params: ["protocolVersion": "2099-01-01"], version: "2099-01-01"), client: rig.client)
+        XCTAssertEqual(headed.status, 400, "An unsupported version in the header is refused with every request.")
+        XCTAssertEqual(try errorCode(headed), -32022)
+    }
+
+    @MainActor
     func testMalformedIDsAndRequestsProduceProtocolErrorsWithoutNullModernIDs() async throws {
         let rig = try Rig()
         defer { rig.close() }
