@@ -190,6 +190,57 @@ class SectionTests(unittest.TestCase):
                 clip = self.ask("select", box={"min": low.tolist(), "max": high.tolist(), "mode": "clip"})["id"]
                 self.assert_outline(clip, plane, exact_area(corners, normal, box_sides(low, high)), 60)
 
+    def test_a_part_cut_at_the_section_plane_keeps_its_outline_there(self):
+        # The cut puts new corners on the walls, which rounding leaves on either side of the plane.
+        for case in range(40):
+            rng = np.random.default_rng(case)
+            vertices, triangles = prism(HOLES, 2, rng)
+            points = vertices * [1.5, .7, 3.1] + rng.uniform(-30, 30, 3).round(2)
+            if case % 2:
+                points[:, 2] = points[:, 2].astype(np.float32)
+            self.open(points, triangles)
+            low, high = points.min(axis=0), points.max(axis=0)
+            height = round(rng.uniform(low[2] + .1, high[2] - .1), 2)
+            for name, bottom, top in (("below", low[2] - 1, height), ("above", height, high[2] + 1), ("between", height - .05, height)):
+                box = {"min": [*low[:2].tolist(), float(bottom)], "max": [*high[:2].tolist(), float(top)], "mode": "clip"}
+                with self.subTest(case=case, height=height, part=name):
+                    self.assert_outline({"box": box}, {"origin": [0, 0, height], "normal": [0, 0, -2]}, 33 * 1.05, 6, loops=3)
+
+    def test_a_part_cut_at_the_section_plane_and_in_pieces_keeps_its_outline_in_any_pose(self):
+        for case in range(16):
+            rng = np.random.default_rng(case)
+            cells, loops = ((SQUARE, 1), (L_SHAPE, 1), (HOLES, 3))[case % 3]
+            size, turn = (1, .01, 200)[case % 3], rotation(rng)
+            shift = rng.uniform(-1, 1, 3) * size * (0, 10, 500)[case % 4 % 3]
+            vertices, triangles = prism(cells, 2, rng)
+            self.open(vertices * size @ turn.T + shift, triangles, .001 * size)
+            place = lambda x, y, z: (turn @ [x, y, z] * size + shift).tolist()
+            split = lambda part, plane: [{"source_members": region["source_members"]} for region in self.ask("partition", selection=part, separator=plane)["regions"]]
+            normal, height = turn[:, 2], rng.uniform(.2, 1.8)
+            plane = {"origin": place(0, 0, height), "normal": normal.tolist()}
+            # The same plane, given by another of its points and a longer normal.
+            again = {"origin": place(*rng.uniform(-4, 4, 2), height), "normal": (-7 * normal).tolist()}
+            above, below = split("all", plane)
+            pieces = [above, below]
+            for _ in range(2):
+                cut = {"origin": place(*rng.uniform(1.5, 4.5, 2), 1), "normal": rng.normal(size=3).tolist()}
+                pieces = [half for piece in pieces for half in split(piece, cut)]
+            pieced = self.ask("combine", selections=pieces)["id"]
+            elsewhere = {**plane, "origin": place(0, 0, height * .37)}
+            for name, part, given in (("above", above, plane), ("below", below, plane), ("below", below, again), ("below, lower", below, elsewhere),
+                                      ("pieced", pieced, plane), ("pieced", pieced, again), ("pieced, lower", pieced, elsewhere)):
+                with self.subTest(case=case, part=name, plane=given):
+                    self.assert_outline(part, given, len(cells) * size ** 2, size * 6, loops)
+
+    def test_a_corner_a_rounding_error_off_the_plane_is_not_in_it(self):
+        # Of a clipped triangle too, only the corners that clipping made count as in the plane they were cut at.
+        for third, points, curves in ((1 + math.ulp(1.), 0, 0), (1., 1, 0), (1 - 1e-9, 0, 1)):
+            self.open([[0, 0, 2], [2, 0, 2], [1, 0, third]], [[0, 1, 2]])
+            clipped = {"box": {"min": [0, -1, 0], "max": [2, 1, 1.5], "mode": "clip"}}
+            for region in ("all", clipped):
+                section = self.section(region, {"origin": [0, 0, 1], "normal": [0, 0, 1]})
+                self.assertEqual((len(section["points"]), len(section["curves"])), (points, curves))
+
     def test_parts_that_touch_at_a_corner_stay_apart(self):
         # Two opposite quarters of a square: their outlines share one point, where neither can be followed further.
         vertices, triangles = prism([(0, 0)], 1, np.random.default_rng(1))

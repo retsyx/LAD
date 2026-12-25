@@ -501,6 +501,25 @@ def _plane_members(analysis,selection,origin,normal,allowance):
     return members,vertices,max((float(max(-low[tid],high[tid])) for tid in members),default=0.),crossed
 
 
+def _met(points,distances):
+    """Where the outline of a polygon meets a plane, given its corners' distances from it."""
+    found=[]
+    for i in range(len(points)):
+        j=(i+1)%len(points);a,b=distances[i],distances[j]
+        if a==0:found.append(points[i])
+        if a*b<0:found.append(points[i]+float(a/(a-b))*(points[j]-points[i]))
+    return found
+
+
+def _runs(values,gap):
+    """A common value for each run of values that are no more than a gap apart."""
+    names={};first=last=-math.inf
+    for value in sorted(values):
+        if value-last>gap:first=value
+        names[value]=first;last=value
+    return names
+
+
 def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     origin=_vector(plane.get("origin"),"section origin");raw_normal=_vector(plane.get("normal"),"section normal");normal=_vector(plane.get("normal"),"section normal",True)
     x,y,normal=_frame(normal,plane.get("x_direction"));events={};segments=[];contacts=[];coplanar=[]
@@ -508,17 +527,20 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     if crossed and diagnostics is not None:
         diagnostics.append(diagnostic("SECTION_CROSSES_FLAT_REGION",f"The plane is slightly tilted against a flat region and up to {crossed:.3g} mm from it, so the section is a line across that region, not its outline",
                                       suggested_actions=["For the outline, section in the plane that lad_mesh_fit gives for the region"]))
-    def signed(tid,bary):
-        point=np.asarray(bary)@analysis["faces"][tid];offset=point-origin;value=float(offset@raw_normal)
-        bound=32*np.finfo(float).eps*float(np.sum(np.abs(offset*raw_normal))+np.sum(np.abs(point)*np.abs(raw_normal)))
-        if abs(value)>bound:return value
-        # Weighting exact distances of the corners keeps a point on a plane that holds them, however its weights are rounded.
-        return sum(Fraction(float(bary[j]))*sum((Fraction(float(analysis["faces"][tid,j,i]))-Fraction(float(origin[i])))*Fraction(float(raw_normal[i])) for i in range(3)) for j in range(3))
+    def rounded(points):
+        """The distances of points from the plane, and the most that rounding changes one."""
+        offsets=points-origin;return offsets@raw_normal,32*np.finfo(float).eps*float(((np.abs(offsets)+np.abs(points))@np.abs(raw_normal)).max())
     welded=analysis["welded_triangles"];corner_distances={}
     def corner_distance(tid,corner):
+        """Exact represented arithmetic is used for zero, without snapping a physical near-plane band into the requested section."""
         vertex=int(welded[tid,corner])
-        if vertex not in corner_distances:corner_distances[vertex]=0. if vertex in flat else signed(tid,_FULL[corner])
+        if vertex not in corner_distances:
+            point=analysis["faces"][tid,corner];(value,),bound=rounded(point[None])
+            if vertex in flat:value=0.
+            elif abs(value)<=bound:value=sum((Fraction(float(point[i]))-Fraction(float(origin[i])))*Fraction(float(raw_normal[i])) for i in range(3))
+            corner_distances[vertex]=value
         return corner_distances[vertex]
+    def lies(tid):return tid in members or all(corner_distance(tid,k)==0 for k in range(3))
     def span(tid,bary):
         """The corners between which a point lies, if all of them are in the plane."""
         corners=[k for k in range(3) if abs(bary[k])>_ROUNDING]
@@ -529,23 +551,41 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     # Two pieces that share a point each compute it, a few units in the last place apart.
     # Such runs of points become one. Whatever remains apart only adds a short stretch:
     # every line is divided at all the points on it, so what is left of the outline closes.
-    cuts={};inner={}
+    cuts={};inner={};lines={}
+    def mark(tid,bary):
+        edge,_first,last=along(tid,span(tid,bary));cuts.setdefault(edge,set()).add(float(bary[last]))
+    def line(tid,polygons):
+        """Where a clipped triangle meets the plane: the ends of its line there, and the shares of it that each piece covers.
+
+        The ends follow from the triangle's own corners alone. A piece cut at the plane has new corners
+        a few units in the last place away from it. They are on it: else the piece has no outline there.
+        """
+        distances=[corner_distance(tid,k) for k in range(3)];ends=_met(np.eye(3),distances);covered=[]
+        if not ends:return ends,covered,{}
+        true,bound=rounded(analysis["faces"][tid]);bound+=_ROUNDING*float(np.ptp(true));distances=np.array([float(d) for d in distances])
+        way=ends[-1]-ends[0];size=float(np.linalg.norm(way));edge=len(ends)==2 and distances.tolist().count(0)==2
+        # Pieces that meet on the line at a small angle to it part by more than rounding, but by nothing that has a size.
+        gap=_ROUNDING if edge or not size else min(1e-9/size,.25)
+        for polygon in polygons:
+            points=np.asarray(polygon,float);away=points@distances;away[np.minimum(np.abs(away),np.abs(points@true))<=bound]=0
+            shares=[float((point-ends[0])@way)/size**2 if size else 0. for point in _met(points,away)]
+            shares=[0. if share<=gap else 1. if share>=1-gap else share for share in shares]
+            if shares:covered.append((min(shares),max(shares)))
+        inside={share for shares in covered for share in shares if 0<share<1}
+        if not edge:return ends,covered,{0.:0.,1.:1.,**_runs(inside,gap)}
+        for share in inside:mark(tid,ends[0]+share*way)
+        return ends,covered,None
     for tid,polygons in selection.items():
         if polygons==[_FULL]:continue
+        if not lies(tid):lines[tid]=line(tid,polygons);continue
         for polygon in polygons:
             for bary in polygon:
                 corners=span(tid,bary)
-                if len(corners)==2:
-                    edge,_first,last=along(tid,corners);cuts.setdefault(edge,set()).add(float(bary[last]))
+                if len(corners)==2:mark(tid,bary)
                 elif len(corners)==3:
                     known=inner.setdefault(tid,[])
                     if not any(max(abs(p-q) for p,q in zip(bary,other))<=_ROUNDING for other in known):known.append(bary)
-    for edge,values in cuts.items():
-        names={};first=last=-math.inf
-        for value in sorted(values):
-            if value-last>_ROUNDING:first=value
-            names[value]=first;last=value
-        cuts[edge]=names
+    cuts={edge:_runs(values,_ROUNDING) for edge,values in cuts.items()}
     def key(tid,bary):
         corners=span(tid,bary)
         if corners:
@@ -575,28 +615,24 @@ def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
     def record(tid,identity,bary):
         events.setdefault(identity,{"position":(np.asarray(bary)@analysis["faces"][tid]).tolist(),"provenance":[]})["provenance"].append({"triangle_id":tid,"barycentric":np.asarray(bary).tolist()})
     for tid,polygons in selection.items():
-        within=tid in members or all(corner_distance(tid,k)==0 for k in range(3))
-        for polygon in polygons:
-            if within:coplanar.append({"triangle_id":tid,"barycentric_polygon":polygon});continue
-            # Exact represented arithmetic is used for zero, without snapping a
-            # physical near-plane band into the requested section.
-            bary=np.asarray(polygon,float)
-            distance=[corner_distance(tid,k) for k in range(3)] if polygon==_FULL else [0. if span(tid,b) else signed(tid,b) for b in bary]
-            found=[]
-            for i,j in zip(range(len(bary)),list(range(1,len(bary)))+[0]):
-                a,b=distance[i],distance[j]
-                if a==0:found.append(bary[i])
-                if a*b<0:found.append(bary[i]+float(a/(a-b))*(bary[j]-bary[i]))
-            unique={key(tid,b):b for b in found}
-            for identity,b in unique.items():record(tid,identity,b)
-            keys=list(unique)
-            if len(keys)==2:
-                parts=stretches(tid,*unique.values()) if all(span(tid,b) for b in unique.values()) else [tuple(unique.items())]
-                for ends in parts:
-                    for identity,b in ends:
-                        if identity not in unique:record(tid,identity,b)
-                    segments.append({"endpoints":[identity for identity,_ in ends],"triangle_id":tid,"barycentric_endpoints":[np.asarray(b).tolist() for _,b in ends]})
-            elif len(keys)==1:contacts.append(keys[0])
+        if lies(tid):coplanar.extend({"triangle_id":tid,"barycentric_polygon":polygon} for polygon in polygons);continue
+        if tid not in lines:
+            unique={key(tid,b):b for b in _met(np.eye(3),[corner_distance(tid,k) for k in range(3)])};points=list(unique.items())
+            parts=stretches(tid,*unique.values()) if len(points)==2 and all(span(tid,b) for _,b in points) else [points] if len(points)==2 else []
+        else:
+            ends,covered,names=lines[tid];points=[];parts={}
+            def at(share):
+                bary=ends[int(share)] if share in (0,1) else ends[0]+share*(ends[1]-ends[0])
+                return ("interior",int(tid),share) if names and 0<share<1 else key(tid,bary),bary
+            for low,high in covered:
+                if names:marks=[at(share) for share in sorted(set(names.values())) if names[low]<=share<=names[high]];found=zip(marks,marks[1:])
+                else:found=stretches(tid,at(low)[1],at(high)[1])
+                parts.update({(first[0],last[0]):[first,last] for first,last in found if first[0]!=last[0]})
+            parts=list(parts.values())
+            if not parts and covered:points=[at(covered[0][0])]
+        for identity,b in {**dict(points),**{identity:b for pair in parts for identity,b in pair}}.items():record(tid,identity,b)
+        for pair in parts:segments.append({"endpoints":[identity for identity,_ in pair],"triangle_id":tid,"barycentric_endpoints":[np.asarray(b).tolist() for _,b in pair]})
+        if len(points)==1:contacts.append(points[0][0])
     # Coplanar area boundaries retain multiplicity, suppressing only true internal
     # edges: of two selected coplanar source faces, and between pieces of one face.
     coplanar_edges={}
