@@ -192,7 +192,50 @@ final class ViewportDemonstrationCameraTests: XCTestCase {
         window.contentView = nil
     }
 
+    /// A scripted camera shows all it frames whatever shape the viewport has
+    /// or takes. One the user moved stays where it is.
+    @MainActor
+    func testAScriptedCameraFitsTheViewportAsItChangesShape() async throws {
+        let bounds = Self.version.bounds, sizes = [(640.0, 480.0), (300, 640), (500, 500), (170, 700), (900, 300)]
+        let fitted = try XCTUnwrap(ProjectDemonstrationCamera.fittedIsometric(bounds: bounds))
+        let corners = (0..<8).map { SIMD3(bounds[$0 & 1 == 0 ? 0 : 3], bounds[$0 & 2 == 0 ? 1 : 4], bounds[$0 & 4 == 0 ? 2 : 5]) }
+        for projection in ViewportProjectionMode.allCases {
+            for (width, height) in sizes {
+                let view = try makeView()
+                resize(view, width, height)
+                try await show(Shown(mesh: Self.version, key: "a", command: .view(user, section: nil)), in: view, projection: projection)
+                let before = view.cameraRig
+                try await show(Shown(mesh: Self.version, key: "a", demonstration: CADViewportDemonstrationView(camera: fitted)), in: view, projection: projection)
+                for (width, height) in [(width, height)] + sizes {
+                    resize(view, width, height)
+                    let context = "\(projection), \(width)×\(height)"
+                    // The sphere the camera is fitted to fills the narrower angle of view.
+                    let half = 19 * Double.pi / 180, narrower = atan(tan(half) * min(width / height, 1))
+                    XCTAssertEqual(view.cameraRig.distance, fitted.distance * sin(half) / sin(narrower), accuracy: 1e-9, context)
+                    for corner in corners {
+                        let point = view.cameraRig.project(corner, width: width, height: height)
+                        XCTAssertTrue((0...width).contains(point.x) && (0...height).contains(point.y), "\(point) \(context)")
+                    }
+                }
+                XCTAssertEqual(view.userCameraRig, before, "The user's camera is still held.")
+
+                try scroll(view)
+                let moved = view.cameraRig
+                for (width, height) in sizes {
+                    resize(view, width, height)
+                    XCTAssertEqual(view.cameraRig, moved, "The user moved it.")
+                }
+            }
+        }
+    }
+
     // MARK: Support
+
+    @MainActor
+    private func resize(_ view: CADSceneView, _ width: Double, _ height: Double) {
+        view.setFrameSize(NSSize(width: width, height: height))
+        view.layout()
+    }
 
     private var user: CameraRig {
         var rig = CameraRig()

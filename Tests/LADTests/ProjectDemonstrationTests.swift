@@ -264,7 +264,7 @@ final class ProjectDemonstrationTests: XCTestCase {
         // The shown parts fill viewports of any shape.
         let corners = (0..<8).map { SIMD3($0 & 1 == 0 ? 0.0 : 60, $0 & 2 == 0 ? -30.0 : 30, $0 & 4 == 0 ? 0.0 : 10) }
         for (width, height) in [(1_024.0, 768.0), (1_600, 900), (300, 600)] {
-            let rig = try XCTUnwrap(demonstration.framed(width: width, height: height).steps[1].camera).rig()
+            let rig = try XCTUnwrap(demonstration.steps[1].camera).rig(width: width, height: height)
             let points = corners.map { rig.project($0, width: width, height: height) }
             let xs = points.map(\.x), ys = points.map(\.y)
             XCTAssertTrue(xs.allSatisfy { (0...width).contains($0) } && ys.allSatisfy { (0...height).contains($0) }, "\(width)×\(height)")
@@ -297,17 +297,21 @@ final class ProjectDemonstrationTests: XCTestCase {
     func testCamerasMoveBackToFrameTheDesignInANarrowViewport() throws {
         let demonstration = try resolve([ProjectDemonstrationStepSpec(caption: "Fitted."),
                                          ProjectDemonstrationStepSpec(camera: camera(yaw: 1))])
-        XCTAssertEqual(demonstration.framed(width: 1_600, height: 900), demonstration, "A wide view keeps the fitted framing.")
-        XCTAssertEqual(demonstration.framed(width: 600, height: 600), demonstration)
-        let narrow = demonstration.framed(width: 400, height: 800)
+        let cameras = demonstration.steps.compactMap(\.camera)
+        XCTAssertEqual(cameras.count, 2)
+        for (width, height) in [(1_600.0, 900.0), (600, 600), (0, 0), (0, 600)] {
+            XCTAssertEqual(cameras.map { ProjectDemonstrationCamera($0.rig(width: width, height: height)) }, cameras,
+                           "A wide view keeps the fitted framing.")
+        }
+        let narrow = cameras.map { $0.rig(width: 400, height: 800) }
         let tangent = CameraRig().tangent, scale = sin(atan(tangent)) / sin(atan(tangent * 0.5))
-        XCTAssertEqual(narrow.steps[0].camera?.distance ?? 0, neutralCamera.distance * scale, accuracy: 1e-9,
+        XCTAssertEqual(narrow[0].distance, neutralCamera.distance * scale, accuracy: 1e-9,
                        "The fitted design fills the narrow view's width as it fills a wide view's height.")
-        XCTAssertEqual(narrow.steps[1].camera?.distance ?? 0, 120 * scale, accuracy: 1e-9)
-        XCTAssertEqual(demonstration.steps[1].camera?.target, [0, -40, 30], "An explicit camera keeps its exact meaning.")
-        XCTAssertEqual(narrow.steps.map { $0.camera?.yaw }, demonstration.steps.map { $0.camera?.yaw })
-        let overlay = try resolve([ProjectDemonstrationStepSpec(caption: "Overlay.")])
-        XCTAssertEqual(overlay.framed(width: 400, height: 800), overlay)
+        XCTAssertEqual(narrow[1].distance, 120 * scale, accuracy: 1e-9)
+        XCTAssertEqual(cameras[1].target, [0, -40, 30], "An explicit camera keeps its exact meaning.")
+        XCTAssertEqual(narrow.map(\.yaw), cameras.map(\.yaw))
+        let far = ProjectDemonstrationCamera(target: [0, 0, 0], yaw: 0, elevation: 0, distance: 900_000).rig(width: 400, height: 800)
+        XCTAssertEqual(far.distance, CameraRig.maximumCoordinate, accuracy: 1, "No further than the viewport's camera goes.")
     }
 
     func testStepTimesAndDuration() throws {

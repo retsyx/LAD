@@ -49,8 +49,26 @@ struct ProjectDemonstrationCamera: Codable, Sendable, Equatable {
         return rig
     }
 
-    /// The `lad_render` camera that renders this view.
-    var agentCamera: CADAgentCamera { CADAgentCamera.reproducing(rig()) }
+    /// How many times as far away a scripted camera stands in a
+    /// `width`×`height` view. Scripted cameras are fitted at 4:3, which frames
+    /// what each step shows within the height of any view at least as wide as
+    /// it is tall; a narrower view moves them back so the same framing fits
+    /// its width.
+    static func framing(width: Double, height: Double) -> Double {
+        let aspect = width / height
+        guard aspect.isFinite, aspect > 0, aspect < 1 else { return 1 }
+        let tangent = CameraRig().tangent
+        return sin(atan(tangent)) / sin(atan(tangent * aspect))
+    }
+
+    /// `base` showing this scripted camera's view, framed for a
+    /// `width`×`height` view as far out as one goes.
+    func rig(on base: CameraRig = CameraRig(), width: Double, height: Double) -> CameraRig {
+        var rig = rig(on: base)
+        rig.distance *= Self.framing(width: width, height: height)
+        rig.keepInRange()
+        return rig
+    }
 
     /// The isometric camera fitted to `bounds` at `width`×`height`, which a
     /// scripted camera starts from when the first step leaves it unset.
@@ -79,7 +97,7 @@ struct ProjectDemonstrationCameraRequest: Sendable, Equatable {
     var camera = CADAgentCamera()
 
     /// The camera framing `bounds` at 4:3 in perspective, which frames the
-    /// same at its target in either projection; `ProjectDemonstration.framed`
+    /// same at its target in either projection; `ProjectDemonstrationCamera.framing`
     /// fits other viewport shapes.
     func resolved(bounds: [Double]) throws -> ProjectDemonstrationCamera {
         var rig = try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig
@@ -427,20 +445,6 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
     }
 
     func scripts(_ aspect: ProjectDemonstrationAspect) -> Bool { scriptedAspects.contains(aspect) }
-
-    /// The demonstration framed for a `width`×`height` viewport. Scripted
-    /// cameras are fitted at 4:3, which frames what each step shows within
-    /// the height of any view at least as wide as it is tall; a narrower view
-    /// moves each camera back so the same framing fits its width.
-    func framed(width: Double, height: Double) -> ProjectDemonstration {
-        let aspect = width / height
-        guard scripts(.camera), aspect.isFinite, aspect > 0, aspect < 1 else { return self }
-        let tangent = CameraRig().tangent
-        let scale = sin(atan(tangent)) / sin(atan(tangent * aspect))
-        var framed = self
-        for index in framed.steps.indices { framed.steps[index].camera?.distance *= scale }
-        return framed
-    }
 
     // MARK: Resolution
 

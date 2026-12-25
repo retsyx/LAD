@@ -954,9 +954,18 @@ final class CADSceneView: NSView {
         cancelCameraTransition()
         zoomAnchor = nil
         needsInitialFit = false
-        rig = camera.rig(on: rig)
-        rig.keepInRange()
+        rig = demonstrationRig(camera)
         applyCamera()
+    }
+
+    /// A scripted camera as the viewport shows it at its size.
+    private func demonstrationRig(_ camera: ProjectDemonstrationCamera) -> CameraRig {
+        camera.rig(on: rig, width: projectionSize.width, height: projectionSize.height)
+    }
+
+    /// How many times as far away the viewport shows a scripted camera at its size.
+    var demonstrationFraming: Double {
+        ProjectDemonstrationCamera.framing(width: projectionSize.width, height: projectionSize.height)
     }
 
     /// Makes the shown demonstration camera and section the user's own, so
@@ -2236,7 +2245,10 @@ final class CADSceneView: NSView {
     override func layout() {
         super.layout()
         let sizeChanged = projectionSize != bounds.size
+        // A demonstration's camera fits the new size. One the user moved stays.
+        var scripted: ProjectDemonstrationCamera?
         if sizeChanged {
+            if let camera = shownDemonstrationCamera, rig == demonstrationRig(camera) { scripted = camera }
             cancelAssemblyGrab()
             endCameraTransition()
             projectionSize = bounds.size
@@ -2250,6 +2262,7 @@ final class CADSceneView: NSView {
             rig.fit(bounds: meshBounds, width: bounds.width, height: bounds.height)
             applyCamera()
         }
+        if let scripted { showDemonstrationCamera(scripted) }
         if sizeChanged {
             updateSectionManipulator()
             updateCallouts()

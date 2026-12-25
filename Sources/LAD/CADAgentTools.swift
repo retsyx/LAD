@@ -1813,7 +1813,8 @@ final class CADAgentTools {
                 throw LADError.message("The staged demonstration has steps 0 to \(staged.demonstration.steps.count - 1).")
             }
             shownDemonstration = staged.demonstration
-            let shown = try await demonstrationScene(staged, step: shownStep.step, progress: shownStep.progress, artifact: artifact)
+            let shown = try await demonstrationScene(staged, step: shownStep.step, progress: shownStep.progress, artifact: artifact,
+                                                     width: width, height: height)
             scene = shown
             if let shownCamera = shown.camera, !explicitCamera {
                 var reproduced = shownCamera
@@ -2126,7 +2127,7 @@ final class CADAgentTools {
         var frames = [(png: Data, label: String)]()
         var sectionOverlaps = [Int: Any]()
         for (index, step) in demonstration.steps.enumerated() {
-            let scene = try await demonstrationScene(staged, step: index, progress: 1, artifact: artifact)
+            let scene = try await demonstrationScene(staged, step: index, progress: 1, artifact: artifact, width: tile.width, height: tile.height)
             let captured = try await CADAgentRenderer.renderWithMetadata(preview: scene.exploded, display: .edges,
                 hiddenSolids: scene.hiddenSolids ?? [], solidColors: renderColors(for: artifact), width: tile.width,
                 height: tile.height, camera: scene.camera ?? CADAgentCamera(), sectionPlane: scene.section,
@@ -2624,7 +2625,8 @@ final class CADAgentTools {
 
     /// What a staged step shows `progress` of the way through its
     /// transition, in the artifact's solids. The first step eases in from the
-    /// fitted isometric view and the artifact's own pose.
+    /// fitted isometric view and the artifact's own pose. The camera fits the
+    /// image as it fits a viewport of that shape.
     private struct DemonstrationScene {
         var frame: ProjectDemonstrationFrame
         /// The artifact's preview at the frame's pose.
@@ -2648,8 +2650,8 @@ final class CADAgentTools {
         }
     }
 
-    private func demonstrationScene(_ staged: StagedDemonstration, step index: Int, progress: Double,
-                                    artifact: Artifact) async throws -> DemonstrationScene {
+    private func demonstrationScene(_ staged: StagedDemonstration, step index: Int, progress: Double, artifact: Artifact,
+                                    width: Int, height: Int) async throws -> DemonstrationScene {
         let demonstration = staged.demonstration, step = demonstration.steps[index]
         var preview = artifact.preview!
         // The frame playback shows at the same moment, from the fitted view.
@@ -2677,7 +2679,8 @@ final class CADAgentTools {
             revisionID: demonstration.revisionID, parts: nodes, preview: preview, pose: preview.assemblyPose))
         let highlight = ProjectDemonstrationTargets.highlight(frame.highlight, dimensions: frame.dimensions, nodes: nodes,
                                                               topology: preview.topology, solidCount: preview.solids)
-        return DemonstrationScene(frame: frame, preview: preview, camera: frame.camera?.agentCamera,
+        let shownCamera = frame.camera.map { CADAgentCamera.reproducing($0.rig(width: Double(width), height: Double(height))) }
+        return DemonstrationScene(frame: frame, preview: preview, camera: shownCamera,
             section: frame.section?.plane,
             hiddenSolids: frame.hiddenPartIDs.map { ProjectDemonstrationTargets.solids(ofParts: $0, in: nodes).subtracting(highlight.shownSolids) },
             ghostedSolids: ProjectDemonstrationTargets.solids(ofParts: frame.ghostedPartIDs ?? [], in: nodes),

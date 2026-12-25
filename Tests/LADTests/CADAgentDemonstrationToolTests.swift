@@ -729,6 +729,28 @@ final class CADAgentDemonstrationRenderTests: XCTestCase {
         XCTAssertLessThan(try difference(whole, leaving), 1e-4, "Nothing is cut any more as it ends.")
     }
 
+    /// A tall image shows what a tall viewport does.
+    @MainActor
+    func testATallImageFitsWhatAStepShows() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        _ = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Front", "steps": [["camera": ["view": "front"]]]])
+        let base: [String: Any] = ["demonstration": ["step": 0], "display": "shaded"]
+        let wide = try await tools.handle(name: "lad_render", arguments: base.merging(["width": 800, "height": 600]) { $1 })
+        let tall = try await tools.handle(name: "lad_render", arguments: base.merging(["width": 256, "height": 768]) { $1 })
+        let half = 19 * Double.pi / 180
+        let near = try XCTUnwrap(wide.metadata["cameraDistance"] as? Double), far = try XCTUnwrap(tall.metadata["cameraDistance"] as? Double)
+        XCTAssertEqual(far, near * sin(half) / sin(atan(tan(half) / 3)), accuracy: 1e-9)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(tall.image?.data)))
+        XCTAssertEqual(image.pixelsWide, 256)
+        // The boxes stand clear of both sides.
+        for x in [0, 255] {
+            let drawn = (0..<image.pixelsHigh).filter { (image.colorAt(x: x, y: $0)?.usingColorSpace(.sRGB)?.greenComponent ?? 1) > 0.2 }
+            XCTAssertEqual(drawn, [], "column \(x)")
+        }
+    }
+
     /// The mean absolute difference of two equally sized images' sRGB channels.
     private func difference(_ first: Data, _ second: Data) throws -> Double {
         let a = try XCTUnwrap(NSBitmapImageRep(data: first)), b = try XCTUnwrap(NSBitmapImageRep(data: second))

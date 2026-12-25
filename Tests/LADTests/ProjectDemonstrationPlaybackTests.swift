@@ -1,4 +1,5 @@
 import AppKit
+import simd
 import XCTest
 @testable import LAD
 
@@ -447,6 +448,94 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         state.advanceDemonstration(by: 2)
         view.scrollWheel(with: scroll)
         XCTAssertNotNil(state.demonstrationDisplay, "Camera input never stops a demonstration.")
+        await state.prepareToQuit()
+    }
+
+    /// The viewport can change shape at any time: with its window, full
+    /// screen or a pane beside it.
+    @MainActor
+    func testAScriptedCameraFitsTheViewportThroughoutADemonstration() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state, moves = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 600, height: 450))
+        state.viewportView = view
+        view.onCameraInput = { state.demonstrationCameraInput() }
+        func sync() {
+            view.update(mesh: state.displayedMesh, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                        demonstrationView: state.viewportDemonstrationView)
+        }
+        /// Shows the state in a viewport `width` wide.
+        func show(_ width: Double = 0) {
+            if width > 0 { view.setFrameSize(NSSize(width: width, height: 450)); view.layout() }
+            sync()
+        }
+        /// Every step's camera is scripted 5 from the box.
+        func assertFits(_ message: String, line: UInt = #line) {
+            for width in [600.0, 225, 900, 150] {
+                show(width)
+                let half = 19 * Double.pi / 180, narrower = atan(tan(half) * min(width / 450, 1))
+                XCTAssertEqual(view.cameraRig.distance, 5 * sin(half) / sin(narrower), accuracy: 1e-9, "\(message), \(width) wide", line: line)
+            }
+        }
+        func assertStays(_ before: CameraRig, _ message: String, line: UInt = #line) {
+            guard moves else { return }
+            show()
+            let shown = view.cameraRig
+            XCTAssertEqual(simd_distance(shown.target, before.target), 0, accuracy: 1e-9, message, line: line)
+            for (value, other) in [(shown.distance, before.distance), (shown.yaw, before.yaw), (shown.elevation, before.elevation)] {
+                XCTAssertEqual(value, other, accuracy: 1e-9, message, line: line)
+            }
+        }
+        for width in [600.0, 225] {
+            show(width)
+            let user = view.cameraRig
+            state.startDemonstration(responseMessageID: fixture.multipleID)
+            assertStays(user, "It starts from the user's camera.")
+            XCTAssertEqual(state.demonstrationDisplay?.demonstration, fixture.multiple)
+            state.advanceDemonstration(by: 1.5)
+            assertFits("The first step")
+            state.pauseDemonstration()
+            assertFits("Paused")
+
+            show(width)
+            var before = view.cameraRig
+            state.showDemonstrationStep(1)
+            assertStays(before, "The next step starts from the camera shown.")
+            state.advanceDemonstration(by: 0.4)
+            assertFits("The next step")
+            state.playDemonstration()
+            state.advanceDemonstration(by: 20)
+            XCTAssertEqual(state.demonstrationDisplay?.isAtEnd, true)
+            assertFits("The end")
+
+            show(width)
+            before = view.cameraRig
+            state.playDemonstration()
+            assertStays(before, "Play Again starts from the camera shown.")
+            state.advanceDemonstration(by: 1.5)
+            assertFits("Played again")
+
+            show(width)
+            view.scrollWheel(with: try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 40, wheel2: 0,
+                                                         wheel3: 0).flatMap(NSEvent.init(cgEvent:))))
+            let moved = view.cameraRig
+            // At once, and once the state has told the viewport that the user has the camera.
+            for size in [width == 600 ? 225 : 600, width] {
+                view.setFrameSize(NSSize(width: size, height: 450)); view.layout()
+                XCTAssertEqual(view.cameraRig, moved, "The user moved it.")
+                show(size)
+                XCTAssertEqual(view.cameraRig, moved, "The user moved it.")
+            }
+            state.playDemonstration()
+            assertStays(moved, "Play starts from the user's camera.")
+            state.advanceDemonstration(by: 0.4)
+            assertFits("Back from the user's camera")
+
+            state.endDemonstrationPlayback()
+            show(width)
+            XCTAssertEqual(ProjectDemonstrationCamera(view.userCameraRig), ProjectDemonstrationCamera(user), "Stop gives back the user's camera.")
+        }
         await state.prepareToQuit()
     }
 

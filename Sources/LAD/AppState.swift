@@ -2666,7 +2666,7 @@ final class AppState {
     @discardableResult
     func showDemonstration(responseMessageID: UUID, index: Int = 0, at time: Double = 0) -> Bool {
         guard canShowDemonstration(responseMessageID: responseMessageID, index: index),
-              var demonstration = demonstration(forResponse: responseMessageID, index: index) else { return false }
+              let demonstration = demonstration(forResponse: responseMessageID, index: index) else { return false }
         // The viewport keeps holding the user's camera and section from one
         // demonstration to the next, which starts from what is shown.
         let entry = demonstrationDisplay.map(shownDemonstrationEntry) ?? ProjectDemonstrationEntry(
@@ -2674,9 +2674,6 @@ final class AppState {
             section: viewportView?.userSectionPlane.map(ProjectRequestSection.init),
             jointPositions: requestedJointPositions)
         if demonstrationDisplay != nil { endDemonstration() }
-        if let size = viewportView?.bounds.size {
-            demonstration = demonstration.framed(width: Double(size.width), height: Double(size.height))
-        }
         demonstrationEntry = entry
         let start = demonstration.moment(at: time)
         demonstrationDisplay = ProjectDemonstrationDisplay(responseMessageID: responseMessageID, index: index,
@@ -2988,7 +2985,7 @@ final class AppState {
             display.cameraReturn = nil
         } else if display.leftScriptedCamera, display.demonstration.scripts(.camera), !reducesMotion,
                   let shown = viewportView?.cameraRig {
-            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
+            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(unframed(shown)),
                                                                     duration: demonstrationCameraReturnDuration)
         }
         display.leftScriptedCamera = false
@@ -3011,8 +3008,16 @@ final class AppState {
     /// orbits about the version it showed before when a demonstration starts
     /// by switching to its own.
     private func demonstrationEntryCamera(_ camera: CameraRig?) -> CameraRig? {
-        guard var camera, let mesh else { return camera }
+        guard var camera = camera.map(unframed), let mesh else { return camera }
         camera.adoptBounds(mesh.bounds(at: assemblyPose))
+        return camera
+    }
+
+    /// The scripted camera that the viewport shows as `camera`, once it has
+    /// moved it back to fit its shape.
+    private func unframed(_ camera: CameraRig) -> CameraRig {
+        var camera = camera
+        camera.distance /= viewportView?.demonstrationFraming ?? 1
         return camera
     }
 
@@ -3027,7 +3032,7 @@ final class AppState {
         guard var display = demonstrationDisplay, display.demonstration.steps.count > 1 else { return }
         let index = min(max(index, 0), display.demonstration.steps.count - 1)
         if display.demonstration.scripts(.camera), !reducesMotion, let shown = viewportView?.cameraRig {
-            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(shown),
+            display.cameraReturn = ProjectDemonstrationCameraReturn(from: ProjectDemonstrationCamera(unframed(shown)),
                                                                     duration: demonstrationCameraReturnDuration)
         }
         display.leftScriptedCamera = false
