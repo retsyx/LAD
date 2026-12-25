@@ -3,6 +3,13 @@ import AppKit
 import UniformTypeIdentifiers
 
 @main
+enum LADMain {
+    /// Nothing of LAD's is read or changed before it is known to be the only one.
+    @MainActor static func main() {
+        if LADInstance.shared.claim() { LADApp.main() } else { LADHandover.run(to: .shared) }
+    }
+}
+
 struct LADApp: App {
     @NSApplicationDelegateAdaptor(LADAppDelegate.self) private var delegate
 
@@ -253,10 +260,21 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
         NSWindow.allowsAutomaticWindowTabbing = false
         ExternalAgentServer.shared.configure(coordinator: projectWindows)
         projectWindows.finishLaunching()
+        receiveProjects()
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { AgentVendorChoicePrompt.presentIfNeeded() }
     }
     func application(_ application: NSApplication, open urls: [URL]) { projectWindows.openExternalProjects(at: urls) }
+    /// Another LAD was started, which passes on its designs. Without any, this
+    /// one does what a click on its Dock icon does.
+    private func receiveProjects() {
+        LADInstance.shared.receiveProjects { [projectWindows] projects in
+            guard projects.isEmpty else { return projectWindows.openExternalProjects(at: projects) }
+            _ = try? NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEReopenApplication),
+                                            targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
+                                            transactionID: AETransactionID(kAnyTransactionID)).sendEvent(options: .noReply, timeout: 0)
+        }
+    }
     func applicationDidBecomeActive(_ notification: Notification) {
         projectWindows.checkForNewerFiles()
         projectWindows.retryFailedSaves()
@@ -265,11 +283,12 @@ final class LADAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
+        LADInstance.shared.stopReceivingProjects()
         Task { @MainActor in
             let shouldQuit = ProjectRequestStopConfirmation.confirmQuit(projectWindows.projectsWithRequestsInProgress)
                 ? await projectWindows.prepareToQuit() : false
             if shouldQuit { ExternalAgentServer.shared.stop() }
-            else { isTerminating = false }
+            else { isTerminating = false; receiveProjects() }
             sender.reply(toApplicationShouldTerminate: shouldQuit)
         }
         return .terminateLater

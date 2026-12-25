@@ -12,6 +12,8 @@ The build-time payload preparation uses the pinned dependencies in `Engine/requi
 
 You can also open `Package.swift` in Xcode to work on the native target. `LAD_BUILD_CONFIGURATION=debug Scripts/build-app.sh` packages a debug build. LAD supports **Apple Silicon (arm64) only**, on macOS 14 or later. All build and release tooling targets that architecture.
 
+Only one LAD runs at a time for a macOS user. Another one, also from a different path, hands its designs to the running LAD, brings it to the front and quits. While the running LAD is quitting, the other waits and then runs.
+
 `Scripts/test.sh` runs the Swift tests in parallel, each test in a process of its own. A test therefore keeps the preferences it sets in memory (`TestPreferences`, handed to `AppState(defaults:)`) rather than in the standard domain the processes share. Each process also has a temporary folder of its own (`LADTestProcess`), deleted when it ends. A test that shows windows on screen first calls `TestScreen.hold()`, so that one test process at a time activates itself and makes its windows key.
 
 ## Downloadable releases
