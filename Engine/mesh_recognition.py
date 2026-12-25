@@ -1162,8 +1162,54 @@ def _rounded_profile(rectangle):
     return {"outer":{"segments":segments},"holes":[]}
 
 
-def rounded_extrusion_evidence(points,triangles,regions,scale,grain):
-    same=max(scale*5e-5,grain*7e-7);tri=points[triangles];features=[];seen=set();seeds=list(regions)
+def _directions_between_faces(regions,local,scale):
+    """The directions of the edges in which the flat faces around some points meet."""
+    nearby=[]
+    for plane in regions:
+        if not plane.get("plane"):continue
+        bounds=plane.get("bounds",{});lo=np.asarray(bounds.get("min",[-np.inf]*3));hi=np.asarray(bounds.get("max",[np.inf]*3))
+        if np.any(hi<local.min(axis=0)-scale*.01) or np.any(lo>local.max(axis=0)+scale*.01):continue
+        normal=np.asarray(plane["plane"]["normal"])
+        if not any(abs(float(normal@old))>1-1e-8 for old in nearby):nearby.append(normal)
+    candidates=[]
+    for first in nearby:
+        for second in nearby:
+            axis=np.cross(first,second);length=np.linalg.norm(axis)
+            if length<.2:continue
+            axis/=length
+            if not any(abs(float(axis@old))>1-1e-8 for old in candidates):candidates.append(axis)
+    return candidates
+
+
+def rounded_extrusion_evidence(points,triangles,regions,adjacency,scale,grain):
+    same=max(scale*5e-5,grain*7e-7);tri=points[triangles];features=[];seen=set();centers=tri.mean(axis=1)
+    vectors=np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]);vectors/=np.maximum(np.linalg.norm(vectors,axis=1)[:,None],1e-30)
+    def parallel(axis,local):
+        """The side facets around some points, wherever they lie along the axis."""
+        return np.flatnonzero((np.abs(vectors@axis)<.003)&np.all(centers>=local.min(axis=0)-scale*.002,axis=1)&np.all(centers<=local.max(axis=0)+scale*.002,axis=1))
+    def pooled(axis,local,owned):
+        """Record the profile of side facets that show all four of its corners."""
+        x,y,axis=_frame(axis);levels=local@axis;low,high=float(levels.min()),float(levels.max())
+        if high-low<scale*.005 or len(owned)<16:return False
+        samples=np.unique(tri[owned].reshape(-1,3),axis=0)
+        projected=np.column_stack((samples@x,samples@y))
+        fit=_rounded_rectangle(projected,scale,grain)
+        if fit is None:return False
+        a=fit["angle_radians"];rot=np.array([[math.cos(a),-math.sin(a)],[math.sin(a),math.cos(a)]])
+        q=(projected-fit["center"])@rot
+        corner=(np.abs(q[:,0])>fit["width"]/2-fit["corner_radius"]*.9)&(np.abs(q[:,1])>fit["height"]/2-fit["corner_radius"]*.9)
+        if len({tuple(np.sign(row)) for row in q[corner]})!=4 or corner.sum()<12:return False
+        key=tuple(np.round(np.r_[axis,fit["center"],fit["width"],fit["height"],fit["corner_radius"]],4))
+        if key in seen:return True
+        seen.add(key);identity="rounded-extrusion-"+canonical_digest(list(key))[:20];members=set(owned.tolist())
+        features.append({"id":identity,"kind":"rounded_rectangle_extrusion","region_ids":[entry["id"] for entry in regions if members&set(entry["triangle_ids"])],
+                         "axis":axis.tolist(),"x_direction":x.tolist(),
+                         "profile":_rounded_profile(fit),"dimensions":{k:fit[k] for k in ("center","width","height","corner_radius","angle_radians")},
+                         "parallel_side_triangle_ids":owned.tolist(),"observed_axial_interval":[low,high],
+                         "fit_error":{"source_profile_maximum":fit["sampled_maximum"],"estimated":True},
+                         "evidence_method":"axis-parallel bounded side facets across multiple axial positions; all four rounded corners observed",
+                         "construction_role":"localized subtractive profile; shell intersections bound visible wall extents and adjacent blends remain separate"})
+        return True
     corner_groups=[]
     for region in regions:
         model=region.get("analytic_model",{})
@@ -1173,66 +1219,37 @@ def rounded_extrusion_evidence(points,triangles,regions,scale,grain):
             if abs(float(axis@other))>1-5e-9 and abs(radius-size)<max(scale*1e-4,same):
                 values.append(region);break
         else:corner_groups.append((axis,radius,[region]))
-    for _,_,values in corner_groups:
-        if not 4<=len(values)<=12:continue
-        tids=sorted({tid for region in values for tid in region["triangle_ids"]})
-        local=tri[tids].reshape(-1,3)
-        if np.linalg.norm(np.ptp(local,axis=0))<scale*.35:
-            seeds.append({"surface_kind":"unresolved_curved","triangle_ids":tids,"id":"parallel-corner-constellation"})
+    # Four equal corners along one direction tell the direction of a profile by
+    # themselves. When other facets are among those near them, the profile is in
+    # the wall that joins the corners.
+    for axis,_,corners in corner_groups:
+        if len(corners)<4:continue
+        owner={tid:index for index,region in enumerate(corners) for tid in region["triangle_ids"]}
+        local=tri[list(owner)].reshape(-1,3)
+        if len(corners)<=12 and np.linalg.norm(np.ptp(local,axis=0))<scale*.35 and pooled(axis,local,parallel(axis,local)):continue
+        free=set(np.flatnonzero(np.abs(vectors@axis)<.003).tolist())|set(owner)
+        for region in corners:
+            front=[region["triangle_ids"][0]];wall=set()
+            while front:
+                current=front.pop()
+                if current in free:free.remove(current);wall.add(current);front.extend(adjacency[current])
+            if len({owner[tid] for tid in wall if tid in owner})<4:continue
+            local=tri[[tid for tid in wall if tid in owner]].reshape(-1,3)
+            if np.linalg.norm(np.ptp(local,axis=0))<scale*.35:pooled(axis,local,np.array(sorted(wall)))
     # Localized unresolved components are where a rounded cut can hide among
     # sphere intersections and blend surfaces; large body sections are not a
     # substitute for matching its repeated local profiles.
-    for region in seeds:
+    for region in regions:
         if region.get("surface_kind")!="unresolved_curved" or len(region["triangle_ids"])<100:continue
         local=tri[region["triangle_ids"]].reshape(-1,3)
         if np.linalg.norm(np.ptp(local,axis=0))>scale*.35:continue
-        nearby=[]
-        for plane in regions:
-            if not plane.get("plane"):continue
-            bounds=plane.get("bounds",{});lo=np.asarray(bounds.get("min",[-np.inf]*3));hi=np.asarray(bounds.get("max",[np.inf]*3))
-            if np.any(hi<local.min(axis=0)-scale*.01) or np.any(lo>local.max(axis=0)+scale*.01):continue
-            normal=np.asarray(plane["plane"]["normal"])
-            if not any(abs(float(normal@old))>1-1e-8 for old in nearby):nearby.append(normal)
-        candidates=[]
-        for first in nearby:
-            for second in nearby:
-                axis=np.cross(first,second);length=np.linalg.norm(axis)
-                if length<.2:continue
-                axis/=length
-                if not any(abs(float(axis@old))>1-1e-8 for old in candidates):candidates.append(axis)
-        if not candidates:continue
-        for axis in candidates[:4]:
-            x,y,axis=_frame(axis);levels=local@axis;low,high=float(levels.min()),float(levels.max())
-            if high-low<scale*.005:continue
+        for axis in _directions_between_faces(regions,local,scale)[:4]:
             # An opening cut into a curved shell need not have one unoccluded
             # section containing its complete profile. Pool only native side
             # facets parallel to the extrusion axis, retaining their 3D scope.
-            vectors=np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]);lengths=np.linalg.norm(vectors,axis=1)
-            vectors/=np.maximum(lengths[:,None],1e-30)
-            centers=tri.mean(axis=1)
-            mask=(np.abs(vectors@axis)<.003)&np.all(centers>=local.min(axis=0)-scale*.002,axis=1)&np.all(centers<=local.max(axis=0)+scale*.002,axis=1)
-            owned=np.flatnonzero(mask)
-            if len(owned)>=16:
-                samples=np.unique(tri[owned].reshape(-1,3),axis=0)
-                projected=np.column_stack((samples@x,samples@y))
-                fit=_rounded_rectangle(projected,scale,grain)
-                if fit is not None:
-                    a=fit["angle_radians"];rot=np.array([[math.cos(a),-math.sin(a)],[math.sin(a),math.cos(a)]])
-                    q=(projected-fit["center"])@rot
-                    corner=(np.abs(q[:,0])>fit["width"]/2-fit["corner_radius"]*.9)&(np.abs(q[:,1])>fit["height"]/2-fit["corner_radius"]*.9)
-                    signs={tuple(np.sign(row)) for row in q[corner]}
-                    if len(signs)==4 and corner.sum()>=12:
-                        key=tuple(np.round(np.r_[axis,fit["center"],fit["width"],fit["height"],fit["corner_radius"]],4))
-                        if key not in seen:
-                            seen.add(key);identity="rounded-extrusion-"+canonical_digest(list(key))[:20]
-                            source_regions=[entry["id"] for entry in regions if set(entry["triangle_ids"])&set(owned.tolist())]
-                            features.append({"id":identity,"kind":"rounded_rectangle_extrusion","region_ids":source_regions,"axis":axis.tolist(),"x_direction":x.tolist(),
-                                             "profile":_rounded_profile(fit),"dimensions":{k:fit[k] for k in ("center","width","height","corner_radius","angle_radians")},
-                                             "parallel_side_triangle_ids":owned.tolist(),"observed_axial_interval":[low,high],
-                                             "fit_error":{"source_profile_maximum":fit["sampled_maximum"],"estimated":True},
-                                             "evidence_method":"axis-parallel bounded side facets across multiple axial positions; all four rounded corners observed",
-                                             "construction_role":"localized subtractive profile; shell intersections bound visible wall extents and adjacent blends remain separate"})
-                            continue
+            if pooled(axis,local,parallel(axis,local)):continue
+            x,y,axis=_frame(axis);levels=local@axis;low,high=float(levels.min()),float(levels.max())
+            if high-low<scale*.005:continue
             found=[]
             for fraction in (.25,.375,.5,.625,.75):
                 level=low+(high-low)*fraction+scale*1.234e-7
@@ -1326,7 +1343,7 @@ def recognize(context, analysis, selection, families="auto", *, triangle_budget=
                                          else _region(group,points[triangles],areas,region["surface_kind"],region["plane"]))
                 regions=remaining+tori
     helices=helical_profile_evidence(points,triangles,normals,regions+hints,scale,grain) if "helical_sweep" in requested else []
-    rounded=rounded_extrusion_evidence(points,triangles,regions+hints,scale,grain) if "rounded_rectangle_extrusion" in requested else []
+    rounded=rounded_extrusion_evidence(points,triangles,regions+hints,adjacency,scale,grain) if "rounded_rectangle_extrusion" in requested else []
     records=[]
     def add(family,geometry,local_ids,error,interior=None,**details):
         local_ids=sorted(set(int(i) for i in local_ids))

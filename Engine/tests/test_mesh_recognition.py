@@ -543,6 +543,27 @@ class RecognitionTests(unittest.TestCase):
                     away=abs((found["angle_radians"]-a+math.pi/4)%(math.pi/2 if width==height else math.pi)-math.pi/4)
                     self.assertLess(away,1e-5)
 
+    def test_rounded_profiles_are_found_in_parts_turned_in_space(self):
+        """Their own corners tell their direction, and the wall that joins those what else is near."""
+        def block(width,height,radius,turn,at=(0,0,-8),length=30):
+            return cq.Workplane("XY").rect(width,height).extrude(length).edges("|Z").fillet(radius).rotate((0,0,0),(0,0,1),turn).translate(at)
+        plate,large=cq.Workplane("XY").box(70,70,12),cq.Workplane("XY").box(110,110,10)
+        pin=cq.Workplane("XY").circle(3).extrude(11).translate((0,0,-6))
+        parts={"pocket":(plate.cut(block(14,14,2.5,33)),[(14,14,2.5)]),"boss":(plate.union(block(20,9,2,52,(4,-7,0),16)),[(20,9,2)]),
+               "large plate":(large.cut(block(16,10,3,70)),[(16,10,3)]),"at the edge":(plate.cut(block(12,12,2.5,0,(28.5,0,-8))),[(12,12,2.5)]),
+               "around a pin":(plate.cut(block(20,16,3,25)).union(pin),[(20,16,3)]),
+               "side by side":(large.cut(block(12,12,2.5,20,(-10,0,-8))).cut(block(16,10,2.5,65,(10,0,-8))),[(12,12,2.5),(16,10,2.5)])}
+        for name,(part,expected) in parts.items():
+            for angle,turns in ((.3,(0,110)),(.12,(40,75,145))):
+                mesh=stl_mesh(part.val(),.1,angle);points=np.asarray(mesh["vertices"])
+                for turn in turns:
+                    with self.subTest(name=name,angle=angle,turn=turn):
+                        rotation=cq.Plane((0,0,0)).rotated((turn,turn*.6,turn*1.7));matrix=np.array([rotation.xDir.toTuple(),rotation.yDir.toTuple(),rotation.zDir.toTuple()])
+                        records=self.recognize(context({**mesh,"vertices":(points@matrix).astype(np.float32).astype(float).tolist()}),["rounded_rectangle_extrusion"])["recognition_records"]
+                        found=sorted(tuple(round(record["geometry"]["dimensions"][key],3) for key in ("width","height","corner_radius")) for record in records)
+                        self.assertEqual(found,expected)
+                        for record in records:self.assertGreater(abs(np.dot(record["geometry"]["direction"],matrix[2])),1-1e-9)
+
     def test_scope_clips_and_budget_never_widen_original_support(self):
         c=context(mesh_for(cq.Solid.makeBox(2,3,4)))
         result=inspect(c,{"id":"r0"},{"kind":"recognize","scope":"all","families":["plane"],"recognition_triangle_budget":2})
