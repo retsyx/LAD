@@ -171,6 +171,42 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(second.taskAudits.first?.status, "canceled")
     }
 
+    /// The user can recolor parts while a task goes on.
+    @MainActor
+    func testAScreenshotShowsTheColorsInTheWindowNow() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        let corners = [[0.0, 0, 0], [2, 0, 0], [2, 3, 0], [0, 3, 0], [0, 0, 4], [2, 0, 4], [2, 3, 4], [0, 3, 4]]
+        let faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+        var preview = candidate().preview
+        preview.vertices = corners
+        preview.triangles = faces
+        preview.triangleSolids = Array(repeating: 0, count: 12)
+        let revision = ProjectRevision(model: candidate().model, preview: preview, parts: preview.parts,
+                                       partColors: ["body": PartColor(red: 0.9, green: 0, blue: 0)])
+        state.revisions = [revision]
+        state.selectedRevisionID = revision.id
+        XCTAssertTrue(state.loadStoredRevision())
+        let viewport = CADSceneView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        state.viewportView = viewport
+        viewport.update(mesh: state.displayedMesh, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [])
+        while viewport.isPreparingCaptureResources { try await Task.sleep(for: .milliseconds(5)) }
+        let client = try fixture.server.access.create(name: "Viewer", capabilities: [.capture]).client
+        let begun = try await begin(fixture.server, state: state, client: client)
+        let task = try XCTUnwrap(begun["taskID"] as? String)
+        for color in [PartColor(red: 0, green: 0, blue: 0.9), PartColor(red: 0, green: 0.9, blue: 0)] {
+            state.setPartColor(color, for: "body")
+            let result = try await fixture.server.call(name: "lad_screenshot", arguments: ["taskID": task], client: client)
+            let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+            let png = try XCTUnwrap(content.compactMap { $0["data"] as? String }.first.flatMap { Data(base64Encoded: $0) })
+            let image = try XCTUnwrap(NSBitmapImageRep(data: png))
+            let middle = try XCTUnwrap(image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            XCTAssertLessThan(middle.redComponent, 0.4)
+            XCTAssertGreaterThan(color.blue > 0 ? middle.blueComponent : middle.greenComponent,
+                                 (color.blue > 0 ? middle.greenComponent : middle.blueComponent) + 0.3)
+        }
+    }
+
     @MainActor
     func testStaleCandidateCannotChangeHistoryAndCurrentColorCommitKeepsSelectedRevision() throws {
         let fixture = try makeFixture()

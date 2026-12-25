@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import XCTest
 @testable import LAD
 
@@ -49,6 +49,42 @@ final class AppStateAddedInformationTests: XCTestCase {
         XCTAssertEqual(state.revisions.last?.partColors, ["base": Self.blue, "lid": Self.green],
                        "The later answer's color replaces the earlier one's, but not the user's.")
         try await fixture.assertSaved(state)
+    }
+
+    /// The user recolors a part and says something about it while the agent works.
+    @MainActor
+    func testAScreenshotOfAddedInformationShowsTheColorsItWasSentWith() async throws {
+        let fixture = try AddedInformationFixture(tasks: ["""
+        ready(build(['base']))
+        """, """
+        steer=added()
+        wait('continue')
+        call('lad_set_part_colors', {'artifactID':'current','changes':[color('base',GREEN)]})
+        call('lad_screenshot', {'requestView':(ROOT/'continue').read_text()})
+        answer('Seen.')
+        go_on(steer)
+        answer('Seen again.')
+        finished(steer)
+        """])
+        defer { fixture.remove() }
+        let state = fixture.state()
+        defer { await state.prepareToQuit() }
+        try await fixture.run("Make a box.", in: state)
+        state.setPartColor(Self.red, for: "base")
+        state.prompt = "Which color is it?"; state.submit()
+        try await fixture.wait("The task accepts information.") { state.canSteerQueuedRequests }
+        state.setPartColor(Self.blue, for: "base")
+        try await fixture.sendNow("And now?", in: state)
+        let view = try XCTUnwrap(state.messages.last { $0.content == "And now?" }?.requestView)
+        try Data(view.id.uuidString.utf8).write(to: fixture.directory.appendingPathComponent("continue"), options: .atomic)
+        try await fixture.settle(state)
+        XCTAssertNil(state.error)
+
+        let event = try XCTUnwrap(state.taskAudits.flatMap(\.events).first { $0.title == "lad_screenshot" })
+        let image = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(event.imageData)))
+        // Inside the left face: the box's edges meet in the middle of the image.
+        let box = try XCTUnwrap(image.colorAt(x: image.pixelsWide * 3 / 8, y: image.pixelsHigh * 5 / 8)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(box.blueComponent, max(box.redComponent, box.greenComponent) + 0.2)
     }
 
     @MainActor

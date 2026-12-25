@@ -493,8 +493,8 @@ final class ExternalAgentServer: ObservableObject {
                       state.projectEditingID == snapshot.editingID, projects.contains(where: { $0 === state }) else { throw ProjectAgentError.unavailable }
                 let viewport = state.viewportView
                 let ownerWindow = viewport?.window ?? coordinator?.agentWindow(for: state)
-                var liveView: (@MainActor () -> ProjectRequestView?)?
-                if viewport != nil { liveView = { [weak state] in state?.capturedRequestView() } }
+                var liveView: (@MainActor () -> CADAgentTools.SeenView?)?
+                if viewport != nil { liveView = { [weak state] in state?.capturedAgentView() } }
                 let session = try ProjectAgentSession(id: id, python: python, threads: min(state.threads, max(1, ProcessInfo.processInfo.activeProcessorCount / 2)),
                     current: snapshot.current, currentPreview: snapshot.preview, versions: snapshot.versions,
                     partLayout: snapshot.partLayout, partColors: snapshot.partColors, materials: snapshot.materials, viewport: viewport,

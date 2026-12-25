@@ -64,7 +64,7 @@ final class ProjectAgentSession {
     init(id: UUID = UUID(), python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
          partColors: [String: PartColor] = [:], materials: CADPartMaterialContext = CADPartMaterialContext(),
-         viewport: CADSceneView? = nil, liveView: (@MainActor () -> ProjectRequestView?)? = nil,
+         viewport: CADSceneView? = nil, liveView: (@MainActor () -> CADAgentTools.SeenView?)? = nil,
          permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
          permissionWindow: NSWindow? = nil, hiddenSolids: Set<Int> = [],
          solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),

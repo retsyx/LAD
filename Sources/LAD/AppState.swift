@@ -1295,6 +1295,15 @@ final class AppState {
         return view
     }
 
+    /// The view now with its version, which can be newer than an agent's task or recolored since.
+    func capturedAgentView() -> CADAgentTools.SeenView? {
+        capturedRequestView().map { ($0, agentVersion(shownIn: $0)) }
+    }
+
+    private func agentVersion(shownIn view: ProjectRequestView) -> ProjectVersionContext.Version? {
+        versionContext.versions.first { $0.id == view.revisionID }
+    }
+
     var canBeginEditingQueuedRequests: Bool { !isReadingDraftAttachments }
 
     var canCommitQueuedRequest: Bool {
@@ -1434,9 +1443,9 @@ final class AppState {
             do {
                 let content = request.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "Use the attached source files as additional information for the current design request." : request.content
-                let origin = request.requestView.flatMap { view in self.revisions.first { $0.id == view.revisionID }?.model }
+                let origin = request.requestView.flatMap(self.agentVersion(shownIn:))
                 let turn = try await self.codex.steer(prompt: content, attachments: request.attachments ?? [],
-                                                      requestView: request.requestView, requestViewModel: origin)
+                                                      requestView: request.requestView, requestViewModel: origin?.model, requestViewVersion: origin)
                 guard self.projectSessionID == session, self.operationID == token, self.isSendingQueuedRequestID == id else { return }
                 // Keep the item in the queue until this acknowledgement. A
                 // final result may arrive while the steering RPC is in flight.

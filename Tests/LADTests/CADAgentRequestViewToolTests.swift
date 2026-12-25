@@ -213,6 +213,116 @@ final class CADAgentRequestViewToolTests: XCTestCase {
         XCTAssertEqual(unmapped(mapped.metadata), ["demonstrationDimensions": ["Gap 2 mm"]], "The replaced groups are not reported.")
     }
 
+    /// Colors the agent staged are its own proposal, which the user has not seen.
+    @MainActor
+    func testScreenshotsShowTheColorsTheUserSaw() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let green = PartColor(red: 0, green: 0.9, blue: 0)
+        let revision = ProjectRevision(model: fixture.model, preview: fixture.preview, parts: fixture.parts,
+                                       partColors: ["base": Self.blue, "lid": Self.red])
+        // The color editor was open on the lid when the second request was made.
+        let view = ProjectRequestView(revisionID: revision.id, viewport: Self.front)
+        let editing = ProjectRequestView(revisionID: revision.id, colorOverrides: ["lid": Self.blue], viewport: Self.front)
+        var live: CADAgentTools.SeenView?
+        func tools(_ views: [ProjectRequestView]) throws -> CADAgentTools {
+            let folder = fixture.directory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return try CADAgentTools(directory: folder, python: "/missing/python", threads: 1, current: fixture.model,
+                currentPreview: fixture.preview, engine: EngineService(), requestViews: views, liveView: { live },
+                versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id),
+                partLayout: PartLayout(nodes: fixture.parts), partColors: revision.partColors ?? [:])
+        }
+        /// The base's and the lid's color.
+        func colors(_ tools: CADAgentTools, _ name: String, _ arguments: [String: Any]) async throws -> [String] {
+            let image = try bitmap(try await tools.handle(name: name, arguments: arguments))
+            return try [-2.0, 2].map { x in
+                let color = try color(image, x: x, z: -0.5)
+                let channels = [("red", color.redComponent), ("green", color.greenComponent), ("blue", color.blueComponent)]
+                return channels.max { $0.1 < $1.1 }!.0
+            }
+        }
+        let staged = try tools([view, editing]), screenshot = ["requestView": view.id.uuidString]
+        for step in 0...1 {
+            let before = try await colors(staged, "lad_screenshot", screenshot)
+            XCTAssertEqual(before, ["blue", "red"], "\(step)")
+            let edited = try await colors(staged, "lad_screenshot", ["requestView": editing.id.uuidString])
+            XCTAssertEqual(edited, ["blue", "blue"], "\(step)")
+            _ = try await staged.handle(name: "lad_set_part_colors", arguments: ["artifactID": "current", "changes": [
+                ["partID": "base", "color": ["red": green.red, "green": green.green, "blue": green.blue]]]])
+        }
+        let proposed = try await colors(staged, "lad_render", ["requestView": view.id.uuidString, "artifactID": "current"])
+        XCTAssertEqual(proposed, ["green", "red"], "lad_render shows what the agent staged.")
+
+        // The view now has the design's colors now, and keeps them when the user goes on.
+        func see(_ colors: [String: PartColor]) -> ProjectRequestView {
+            var recolored = revision
+            recolored.partColors = colors
+            let view = ProjectRequestView(revisionID: revision.id, viewport: Self.front)
+            live = (view, ProjectVersionContext(revisions: [recolored], selectedRevisionID: revision.id).versions.first)
+            return view
+        }
+        let first = see(["base": Self.red, "lid": Self.blue])
+        let shown = try await colors(staged, "lad_screenshot", [:])
+        XCTAssertEqual(shown, ["red", "blue"])
+        _ = see(["base": Self.blue, "lid": Self.blue])
+        let next = try await colors(staged, "lad_screenshot", [:])
+        XCTAssertEqual(next, ["blue", "blue"])
+        let again = try await colors(staged, "lad_screenshot", ["requestView": first.id.uuidString])
+        XCTAssertEqual(again, ["red", "blue"])
+
+        // Without any view, the design is drawn from outside the window, as the user has it.
+        live = nil
+        let without = try tools([])
+        _ = try await without.handle(name: "lad_set_part_colors", arguments: ["artifactID": "current", "changes": ["base", "lid"].map {
+            ["partID": $0, "color": ["red": green.red, "green": green.green, "blue": green.blue]] }])
+        let image = try bitmap(try await without.handle(name: "lad_screenshot", arguments: [:]))
+        var drawn = Set<String>()
+        for y in stride(from: 0, to: image.pixelsHigh, by: 16) {
+            for x in stride(from: 0, to: image.pixelsWide, by: 16) {
+                let color = try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                if color.redComponent > color.greenComponent + 0.3 { drawn.insert("red") }
+                if color.blueComponent > color.greenComponent + 0.3 { drawn.insert("blue") }
+                if color.greenComponent > max(color.redComponent, color.blueComponent) + 0.1 { drawn.insert("green") }
+            }
+        }
+        XCTAssertEqual(drawn, ["red", "blue"])
+    }
+
+    /// An external task can be older than the version in its window.
+    @MainActor
+    func testAScreenshotOfTheWindowShowsAVersionMadeAfterTheTaskBegan() async throws {
+        try requireEngine()
+        let started = ProjectRevision(model: Self.model("result = cq.Workplane('XY').box(4, 4, 4)"))
+        let made = ProjectRevision(model: Self.model("result = cq.Workplane('XY').box(4, 4, 4).translate((10, 0, 0))"),
+                                   parts: [PartNode(id: "solid/0", name: "Box", solidIndices: [0])], partColors: ["solid/0": Self.red])
+        var seen = made
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: started.model,
+            currentPreview: nil, engine: EngineService(),
+            liveView: { (ProjectRequestView(revisionID: made.id, viewport: Self.front),
+                         ProjectVersionContext(revisions: [started, seen], selectedRevisionID: made.id).versions.last) },
+            versions: ProjectVersionContext(revisions: [started], selectedRevisionID: started.id))
+        let image = try bitmap(try await tools.handle(name: "lad_screenshot", arguments: [:]))
+        XCTAssertFalse(try isDrawn(image, x: 0, z: 0))
+        let box = try color(image, x: 10, z: 0)
+        XCTAssertGreaterThan(box.redComponent, box.blueComponent + 0.3)
+
+        // What a screenshot shows has the colors the version had then.
+        for step in 0..<6 {
+            seen.partColors = ["solid/0": step.isMultiple(of: 2) ? Self.blue : Self.red]
+            let shown = try await tools.handle(name: "lad_screenshot", arguments: [:])
+            let id = try XCTUnwrap(shown.metadata["artifactID"] as? String)
+            let view = try XCTUnwrap((shown.metadata["requestView"] as? [String: Any])?["id"] as? String)
+            let rendered = try await tools.handle(name: "lad_render", arguments: ["artifactID": id, "requestView": view])
+            for image in [shown, rendered] {
+                let box = try color(try bitmap(image), x: 10, z: 0)
+                XCTAssertEqual(box.blueComponent > box.redComponent, step.isMultiple(of: 2), "\(step)")
+            }
+        }
+    }
+
     /// Looks along +Y with 40 mm of the XZ plane from top to bottom.
     private static let front = ProjectRequestViewport(width: 400, height: 400, scale: 1, display: .shaded, grid: false,
         orthographic: true, target: [0, 0, 0], yaw: -.pi / 2, elevation: 0, roll: 0, distance: 20 / CameraRig().tangent)

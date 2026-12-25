@@ -14,7 +14,8 @@ final class CADAgentTools {
         var preview: PreviewMesh?
         var programURL: URL
         var metadataURL: URL
-        var versionID: UUID? = nil
+        /// The saved version it was built from, as it was then.
+        var version: ProjectVersionContext.Version? = nil
         var parts: [PartNode] = []
         var partLayout: PartLayout? = nil
         var partColors: [String: PartColor] = [:]
@@ -55,7 +56,9 @@ final class CADAgentTools {
     private var requestViews: [UUID: ProjectRequestView]
     private var latestRequestViewID: UUID?
     /// Captures the bound window's view now, for an external task's lad_screenshot.
-    private let liveView: (@MainActor () -> ProjectRequestView?)?
+    private let liveView: (@MainActor () -> SeenView?)?
+    /// The versions shown in views made after the task began, by view ID.
+    private var seenVersions: [UUID: ProjectVersionContext.Version] = [:]
     private weak var permissionWindow: NSWindow?
     private var permissionWindowWasBound: Bool
     private let hasPermissionViewport: Bool
@@ -113,7 +116,7 @@ final class CADAgentTools {
 
     init(directory: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
          engine: EngineService, viewport: CADSceneView? = nil, requestViews: [ProjectRequestView] = [],
-         liveView: (@MainActor () -> ProjectRequestView?)? = nil,
+         liveView: (@MainActor () -> SeenView?)? = nil,
          hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
@@ -280,7 +283,7 @@ final class CADAgentTools {
     func committableCandidate(artifactID: String, title: String? = nil, summary: String? = nil) async throws -> ProjectAgentCandidate {
         try checkCancellation()
         var description: (title: String, summary: String)?
-        if let artifact = artifacts[artifactID], artifact.versionID == nil, !artifact.print {
+        if let artifact = artifacts[artifactID], artifact.version == nil, !artifact.print {
             description = try self.description(of: artifact, title: title, summary: summary)
             if artifact.preview?.brepPath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
                 _ = try await build(artifact.model, id: artifactID)
@@ -344,7 +347,7 @@ final class CADAgentTools {
             throw AgentDeliveryRefusal(instructions: "This task has no build ‘\(artifactID)’. Build and validate the CAD candidate before committing it.",
                                        message: "The agent returned a design that it did not build.")
         }
-        guard artifact.versionID == nil else {
+        guard artifact.version == nil else {
             throw AgentDeliveryRefusal(instructions: "Historical builds use read-only saved input bindings. Register any required original reference files and build the final complete CAD program without versionID before committing it.",
                                        message: "The agent returned a saved version instead of a new design.")
         }
@@ -623,7 +626,7 @@ final class CADAgentTools {
                                   summary: try boundedText("summary", arguments, fallback: origin?.summary ?? "A new design.", maximum: 6_000),
                                   units: "mm", script: script, sourceSTEP: origin?.sourceSTEP,
                                   sourceName: origin?.sourceName, inputAssets: selected.isEmpty ? nil : selected)
-            let artifact = try await build(model, versionID: version?.id, print: printing,
+            let artifact = try await build(model, version: version, print: printing,
                                            hasTitle: origin != nil || arguments["title"] != nil, hasSummary: origin != nil || arguments["summary"] != nil)
             return try result(verificationStatus(summary(artifact), artifact))
         case "lad_import":
@@ -1056,9 +1059,9 @@ final class CADAgentTools {
             var view = try requestView(arguments)
             var source = "The user's viewport when the request was made"
             if view == nil, let liveView, let live = liveView() {
-                try live.validate()
-                registerRequestView(live)
-                view = live
+                try live.view.validate()
+                registerRequestView(live.view, on: live.version)
+                view = live.view
                 source = "The user's viewport now"
             }
             guard let view else {
@@ -1066,7 +1069,8 @@ final class CADAgentTools {
                     throw LADError.message("Pass requestView with a request view ID, such as this request's \(latest.uuidString).")
                 }
                 let artifact = try await artifact([:])
-                let png = try await CADAgentRenderer.renderPNG(preview: artifact.preview!, hiddenSolids: hiddenSolids, solidColors: renderColors(for: artifact))
+                let png = try await CADAgentRenderer.renderPNG(preview: artifact.preview!, hiddenSolids: hiddenSolids,
+                    solidColors: PartColorState.solidColors(in: artifact.parts, overrides: initialPartColors))
                 try checkCancellation()
                 let url = try workspace.write(png, path: "renders/\(UUID().uuidString).png")
                 return try imageResult(url, metadata: ["source": "LAD offscreen fallback; no viewport is available", "artifactID": artifact.id])
@@ -1134,7 +1138,7 @@ final class CADAgentTools {
         return value
     }
 
-    private func build(_ model: ModelSpec, id: String? = nil, versionID: UUID? = nil, preparedPreview: PreviewMesh? = nil,
+    private func build(_ model: ModelSpec, id: String? = nil, version: ProjectVersionContext.Version? = nil, preparedPreview: PreviewMesh? = nil,
                        print: Bool = false, validateInputs: Bool = false, hasTitle: Bool = false, hasSummary: Bool = false) async throws -> Artifact {
         let id = id ?? UUID().uuidString
         var preview: PreviewMesh
@@ -1147,7 +1151,7 @@ final class CADAgentTools {
             // The printing version must keep the ordinary build's parts.
             let design: PreviewMesh
             if let cached = validatedPreview(for: model) { design = cached }
-            else { design = try await build(model, versionID: versionID).preview! }
+            else { design = try await build(model, version: version).preview! }
             do { try PrintLayout.validateParts(of: preview, matching: design) }
             catch let failure as EngineBuildFailure { throw LADError.message(EngineFailureDiagnostic.repairText(for: failure)) }
         }
@@ -1156,8 +1160,7 @@ final class CADAgentTools {
         let metadataURL = workspace.root.appendingPathComponent("artifacts/\(id)/metadata.json")
         let defaults = Self.parts(in: preview)
         let previous = artifacts[id]
-        let version = versionID.flatMap { identity in versions.versions.first { $0.id == identity } }
-        let layout = previous?.partLayout ?? version?.partLayout ?? (versionID == nil ? partLayout : nil)
+        let layout = previous?.partLayout ?? version?.partLayout ?? (version == nil ? partLayout : nil)
             ?? previous.flatMap { $0.parts.isEmpty ? nil : PartLayout(nodes: $0.parts) }
         let resolvedLayout = layout.map {
             $0.remappingGenericParts(to: defaults).reconciled(with: defaults,
@@ -1170,19 +1173,19 @@ final class CADAgentTools {
             preview.assemblyPose = try await withTaskCancellationHandler(operation: { try await solving.value }, onCancel: { solving.cancel() })
             try checkCancellation()
         }
-        let inherited = previous?.partColors ?? (versionID != nil ? version?.partColors ?? [:]
+        let inherited = previous?.partColors ?? (version != nil ? version?.partColors ?? [:]
             : artifacts["current"]?.partColors ?? initialPartColors)
         let physicalIDs = Self.physicalIDs(in: nodes)
-        let patch = (previous?.colorChanges ?? (versionID == nil ? artifacts["current"]?.colorChanges ?? [] : []))
+        let patch = (previous?.colorChanges ?? (version == nil ? artifacts["current"]?.colorChanges ?? [] : []))
             .filter { physicalIDs.contains($0.partID) }
-        let inheritedMaterials = previous?.partMaterials ?? (versionID != nil ? version?.partMaterials ?? [:]
+        let inheritedMaterials = previous?.partMaterials ?? (version != nil ? version?.partMaterials ?? [:]
             : artifacts["current"]?.partMaterials ?? initialPartMaterials)
-        let materialPatch = (previous?.materialChanges ?? (versionID == nil ? artifacts["current"]?.materialChanges ?? [] : []))
+        let materialPatch = (previous?.materialChanges ?? (version == nil ? artifacts["current"]?.materialChanges ?? [] : []))
             .filter { physicalIDs.contains($0.partID) }
         // A repair's current design can have staged changes for parts its own
         // layout does not list yet, so a build applies the changes it inherits.
         var artifact = Artifact(id: id, model: model, preview: preview, programURL: programURL, metadataURL: metadataURL,
-            versionID: versionID, parts: nodes, partLayout: resolvedLayout,
+            version: version, parts: nodes, partLayout: resolvedLayout,
             partColors: Self.completePartColors(in: nodes, colors: Self.applying(patch, to: inherited)),
             colorChanges: patch,
             partMaterials: Self.applying(materialPatch, to: inheritedMaterials.filter { physicalIDs.contains($0.key) && $0.value.isValid }),
@@ -1459,7 +1462,7 @@ final class CADAgentTools {
         let id = try string("artifactID", arguments) ?? "current"
         if let artifact = artifacts[id] {
             return artifact.preview == nil
-                ? try await build(artifact.model, id: id, versionID: artifact.versionID, print: artifact.print) : artifact
+                ? try await build(artifact.model, id: id, version: artifact.version, print: artifact.print) : artifact
         }
         if id == "current", let current { return try await build(current, id: "current") }
         throw LADError.message(id == "current" ? "There is no current design. Build a CAD program first." : "The requested CAD artifact is unavailable in this task.")
@@ -1490,7 +1493,7 @@ final class CADAgentTools {
             result["jointPositions"] = preview.assemblyPose?.positions ?? Dictionary(uniqueKeysWithValues: motion.joints.map { ($0.id, $0.position) })
         }
         if let runtime = preview.runtime, let info = try? json(runtime) { result["runtime"] = info }
-        if let versionID = artifact.versionID { result["versionID"] = versionID.uuidString }
+        if let version = artifact.version { result["versionID"] = version.id.uuidString }
         if artifact.print { result["print"] = true }
         else if preview.printVersion == true { result["definesPrintVersion"] = true }
         if let pins = preview.printDown, !pins.isEmpty {
@@ -1605,8 +1608,13 @@ final class CADAgentTools {
 
     static let requestViewAspects: Set<String> = ["camera", "section", "hiddenParts", "selection", "pose", "grid", "demonstration"]
 
-    func registerRequestView(_ view: ProjectRequestView) {
+    /// A request view with its version as it was then: a version made or
+    /// recolored after the task began is not among the task's `versions`.
+    typealias SeenView = (view: ProjectRequestView, version: ProjectVersionContext.Version?)
+
+    func registerRequestView(_ view: ProjectRequestView, on version: ProjectVersionContext.Version? = nil) {
         requestViews[view.id] = view
+        seenVersions[view.id] = version
         latestRequestViewID = view.id
     }
 
@@ -1630,28 +1638,32 @@ final class CADAgentTools {
         return Set(list)
     }
 
+    private func version(shownIn view: ProjectRequestView) -> ProjectVersionContext.Version? {
+        seenVersions[view.id] ?? versions.versions.first { $0.id == view.revisionID }
+    }
+
     /// The geometry the user saw in a request view: its version's build, or
     /// that build's printing version. A repair's current design is not the
     /// selected version but the program LAD rejected.
     private func requestViewArtifact(_ view: ProjectRequestView) async throws -> Artifact {
-        guard let version = versions.versions.first(where: { $0.id == view.revisionID }) else {
+        guard let version = version(shownIn: view) else {
             throw LADError.message("The version request view \(view.id.uuidString) shows is not available in this task.")
         }
         var artifact: Artifact
         if version.id == versions.selectedRevisionID, let current = artifacts["current"], constructionMatches(current.model, version.model) {
             artifact = try await self.artifact(["artifactID": "current"])
         } else {
-            artifact = try await build(version.model, versionID: version.id)
+            artifact = try await build(version.model, version: version)
         }
         if view.printVersion == true, artifact.preview?.printVersion == true {
-            artifact = try await build(artifact.model, versionID: artifact.versionID, print: true)
+            artifact = try await build(artifact.model, version: artifact.version, print: true)
         }
         return artifact
     }
 
     /// A request view's native indices and anchors belong to this artifact's geometry.
     private func requestViewGeometryMatches(_ view: ProjectRequestView, _ artifact: Artifact) -> Bool {
-        guard let version = versions.versions.first(where: { $0.id == view.revisionID }),
+        guard let version = version(shownIn: view),
               constructionMatches(artifact.model, version.model) else { return false }
         return artifact.print == (view.printVersion == true) || artifact.preview?.printVersion != true
     }
@@ -2001,8 +2013,10 @@ final class CADAgentTools {
         let grid = view?.viewport?.grid == true && !omit.contains("grid")
         if grid { applied.insert("grid") }
         var colors = renderColors(for: artifact)
-        if source != nil, let overrides = view?.colorOverrides, !overrides.isEmpty {
-            colors = PartColorState.solidColors(in: artifact.parts, overrides: artifact.partColors.merging(overrides) { $1 })
+        if source != nil, let view {
+            // The colors the user saw, without those staged on the artifact.
+            colors = PartColorState.solidColors(in: artifact.parts,
+                overrides: (version(shownIn: view)?.partColors ?? [:]).merging(view.colorOverrides ?? [:]) { $1 })
         }
         var metadata: [String: Any] = ["artifactID": artifact.id, "view": preset, "projection": projection.rawValue,
                                        "display": display.rawValue, "width": width, "height": height,

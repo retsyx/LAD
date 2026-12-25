@@ -93,6 +93,7 @@ final class CodexService {
         var attachments: [SourceAttachment]
         var requestView: ProjectRequestView?
         var requestViewModel: ModelSpec?
+        var requestViewVersion: ProjectVersionContext.Version?
         /// As the task was sent it.
         var text: String
         var images: [String]
@@ -266,7 +267,7 @@ final class CodexService {
             defer { bridge.stop(); if activeBridge === bridge { activeBridge = nil } }
             for item in added {
                 try bridge.tools.registerReferenceAssets(item.requestViewModel?.inputAssets ?? [])
-                if let view = item.requestView { bridge.tools.registerRequestView(view) }
+                if let view = item.requestView { bridge.tools.registerRequestView(view, on: item.requestViewVersion) }
             }
             let currentPrompt = vendor == .claude && resumeID != nil ? await ClaudeExecutable.currentPromptArguments(for: executableURL) : []
             func arguments(resuming sessionID: String?) throws -> [String] {
@@ -793,7 +794,7 @@ final class CodexService {
     /// Adds references and user text to the same active turn. A successful
     /// acknowledgement remains valid if that turn completes immediately after it.
     func steer(prompt: String, attachments: [SourceAttachment] = [], requestView: ProjectRequestView? = nil,
-               requestViewModel: ModelSpec? = nil) async throws -> String {
+               requestViewModel: ModelSpec? = nil, requestViewVersion: ProjectVersionContext.Version? = nil) async throws -> String {
         guard let job = activeJob, job.canSteer, let directory = activeWorkspace else {
             throw CodexSteeringError.unavailable
         }
@@ -807,7 +808,7 @@ final class CodexService {
             }
         }
         try activeBridge?.tools.registerReferenceAssets(requestViewModel?.inputAssets ?? [])
-        if let requestView { activeBridge?.tools.registerRequestView(requestView) }
+        if let requestView { activeBridge?.tools.registerRequestView(requestView, on: requestViewVersion) }
         let request = try await Task.detached(priority: .userInitiated) {
             try Self.makeSteeringRequest(prompt: prompt, attachments: attachments, directory: directory,
                                          requestView: requestView, requestViewModel: requestViewModel)
@@ -816,7 +817,8 @@ final class CodexService {
         job.addWebPages(namedIn: prompt)
         let turn = try await job.steer(text: request.text, imagePaths: request.images)
         addedInformation.append(AddedInformation(prompt: prompt, attachments: attachments, requestView: requestView,
-                                                 requestViewModel: requestViewModel, text: request.text, images: request.images))
+                                                 requestViewModel: requestViewModel, requestViewVersion: requestViewVersion,
+                                                 text: request.text, images: request.images))
         return turn
     }
 

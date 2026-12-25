@@ -347,7 +347,7 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
         try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
         let now = ProjectRequestView(revisionID: revision.id, capturedAt: Date(timeIntervalSinceReferenceDate: 805_000_000.9998), hiddenSolids: [1])
         let live = try CADAgentTools(directory: external, python: "/missing/python", threads: 1, current: .bracket,
-            currentPreview: preview, engine: EngineService(), liveView: { now }, versions: versions)
+            currentPreview: preview, engine: EngineService(), liveView: { (now, nil) }, versions: versions)
         let screenshot = try await live.handle(name: "lad_screenshot", arguments: [:])
         XCTAssertEqual(screenshot.metadata["source"] as? String, "The user's viewport now")
         let report = try XCTUnwrap(screenshot.metadata["requestView"] as? [String: Any])
