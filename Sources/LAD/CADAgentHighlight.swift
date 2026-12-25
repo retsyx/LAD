@@ -90,8 +90,9 @@ extension ProjectDemonstrationTargets {
 /// A labelled highlight group's callout: a dot on the group, a leader and a
 /// label bubble above and to its left. A measured dimension: a line between
 /// two dots with its value in a bubble at the middle, or beside the line
-/// when it is too short to hold it. The viewport and agent captures draw the
-/// same callouts.
+/// when it is too short to hold it. A bubble that would cross the edge of the
+/// drawing moves inside. The viewport and agent captures draw the same
+/// callouts.
 enum CADAgentCallout {
     struct Placement: Equatable, Sendable {
         var label: String
@@ -110,14 +111,58 @@ enum CADAgentCallout {
         var marksEnd = true
     }
 
+    /// The side of its anchor a bubble is on.
+    enum Side { case over, above, below }
+
+    /// A place for a bubble, and the points it must leave uncovered there.
+    private struct Place {
+        var side: Side
+        var center: CGPoint
+        var marks: [CGPoint]
+    }
+
     /// Screen points from the anchor to the bubble's center.
     static let leader = CGVector(dx: -30, dy: 26)
     static let bubbleHeight: CGFloat = 18
+    /// Screen points between a bubble and the points it leaves uncovered, and
+    /// how many more it takes for a bubble to come back to a side it left.
+    private static let clearance: CGFloat = 5, returning: CGFloat = 11
     private static let textColor = CGColor(srgbRed: 0.027, green: 0.137, blue: 0.169, alpha: 1)
 
-    /// Draws into a context whose origin is bottom-left; sizes are screen
-    /// points multiplied by `scale`.
-    static func draw(_ placements: [Placement], dimensions: [DimensionPlacement] = [], in context: CGContext, scale: CGFloat) {
+    /// The place for a bubble whose anchor is in the drawing, moved inside
+    /// where it crosses the edge. The first of `places` is its usual one,
+    /// which it takes wherever it fits. Near an edge it leaves the side it had
+    /// only when it must, and comes back once there is ample room, so it does
+    /// not go back and forth as its anchor moves.
+    private static func place(_ places: [Place], bubble: CGSize, in drawing: CGRect, scale: CGFloat, keeping side: Side?) -> Place {
+        func rect(_ place: Place) -> CGRect {
+            CGRect(x: place.center.x - bubble.width / 2, y: place.center.y - bubble.height / 2, width: bubble.width, height: bubble.height)
+        }
+        if drawing.contains(rect(places[0])) { return places[0] }
+        func within(_ value: CGFloat, _ length: CGFloat, _ range: (low: CGFloat, high: CGFloat)) -> CGFloat {
+            let low = range.low + length / 2, high = range.high - length / 2
+            return low < high ? min(max(value, low), high) : (low + high) / 2
+        }
+        let moved = places.map { place in
+            var place = place
+            place.center = CGPoint(x: within(place.center.x, bubble.width, (drawing.minX, drawing.maxX)),
+                                   y: within(place.center.y, bubble.height, (drawing.minY, drawing.maxY)))
+            return place
+        }
+        func isClear(_ place: Place, by distance: CGFloat) -> Bool {
+            let covered = rect(place).insetBy(dx: -distance * scale, dy: -distance * scale)
+            return !place.marks.contains { drawing.contains($0) && covered.contains($0) }
+        }
+        return moved.first { isClear($0, by: side == nil || side == $0.side ? clearance : clearance + returning) }
+            ?? moved.first { isClear($0, by: clearance) } ?? moved[0]
+    }
+
+    /// Draws a drawing of `size` into a context whose origin is bottom-left;
+    /// sizes are screen points multiplied by `scale`. `sides` has the side of
+    /// each dimension's and then each callout's bubble, as last drawn and as
+    /// drawn now.
+    static func draw(_ placements: [Placement], dimensions: [DimensionPlacement] = [], in context: CGContext, size: CGSize,
+                     scale: CGFloat, sides: inout [Side]) {
         guard !placements.isEmpty || !dimensions.isEmpty else { return }
         let agent = CADAgentHighlight.color.cgColor
         let font = NSFont.systemFont(ofSize: 10.5 * scale, weight: .semibold)
@@ -125,6 +170,10 @@ enum CADAgentCallout {
         defer { context.restoreGState() }
         context.setStrokeColor(agent.copy(alpha: 0.9) ?? agent)
         context.setLineWidth(1.2 * scale)
+        // An anchor on the edge is still in the drawing.
+        let drawing = CGRect(origin: .zero, size: size).insetBy(dx: -1e-6, dy: -1e-6)
+        let last = sides
+        sides = []
         func stroke(_ from: CGPoint, _ to: CGPoint) {
             context.beginPath()
             context.move(to: from)
@@ -136,13 +185,22 @@ enum CADAgentCallout {
             context.setFillColor(agent)
             context.fillEllipse(in: CGRect(x: point.x - radius, y: point.y - radius, width: 2 * radius, height: 2 * radius))
         }
-        func label(_ string: String) -> (line: CTLine, bounds: CGRect, width: CGFloat) {
-            let text = NSAttributedString(string: string, attributes: [
+        func line(_ string: String) -> CTLine {
+            CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [
                 .font: font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor
-            ])
-            let line = CTLineCreateWithAttributedString(text)
-            let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
-            return (line, bounds, max(bubbleHeight * scale, bounds.width + 10 * scale))
+            ]))
+        }
+        /// Text wider than the drawing is cut short if its anchor is there to see.
+        func label(_ string: String, at anchor: CGPoint,
+                   cutting end: CTLineTruncationType) -> (line: CTLine, bounds: CGRect, width: CGFloat) {
+            var text = line(string), bounds = CTLineGetBoundsWithOptions(text, .useOpticalBounds)
+            let widest = size.width - 10 * scale
+            if bounds.width > widest, drawing.contains(anchor),
+               let cut = CTLineCreateTruncatedLine(text, Double(widest), end, line("\u{2026}")) {
+                text = cut
+                bounds = CTLineGetBoundsWithOptions(text, .useOpticalBounds)
+            }
+            return (text, bounds, max(bubbleHeight * scale, bounds.width + 10 * scale))
         }
         func bubble(_ text: (line: CTLine, bounds: CGRect, width: CGFloat), at center: CGPoint) {
             let height = bubbleHeight * scale
@@ -155,27 +213,41 @@ enum CADAgentCallout {
                                            y: center.y - text.bounds.height / 2 - text.bounds.minY)
             CTLineDraw(text.line, context)
         }
+        func beside(_ anchor: CGPoint, marks: [CGPoint] = []) -> [Place] {
+            [Side.above, .below].map { side in
+                Place(side: side, center: CGPoint(x: anchor.x + leader.dx * scale,
+                                                  y: anchor.y + (side == .above ? leader.dy : -leader.dy) * scale), marks: marks + [anchor])
+            }
+        }
+        func choose(_ places: [Place], for text: (line: CTLine, bounds: CGRect, width: CGFloat), at anchor: CGPoint) -> Place {
+            let chosen = !drawing.contains(anchor) ? places[0]
+                : place(places, bubble: CGSize(width: text.width, height: bubbleHeight * scale), in: drawing, scale: scale,
+                        keeping: sides.count < last.count ? last[sides.count] : nil)
+            sides.append(chosen.side)
+            return chosen
+        }
         for dimension in dimensions {
-            let text = label(dimension.text)
+            let middle = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: (dimension.start.y + dimension.end.y) / 2)
+            let text = label(dimension.text, at: middle, cutting: .start)
             stroke(dimension.start, dimension.end)
             if dimension.marksStart { dot(dimension.start) }
             if dimension.marksEnd { dot(dimension.end) }
-            let middle = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: (dimension.start.y + dimension.end.y) / 2)
             let length = hypot(dimension.end.x - dimension.start.x, dimension.end.y - dimension.start.y)
+            var places = beside(middle)
             if length >= text.width + 16 * scale {
-                bubble(text, at: middle)
-            } else {
-                let center = CGPoint(x: middle.x + leader.dx * scale, y: middle.y + leader.dy * scale)
-                stroke(middle, center)
-                bubble(text, at: center)
+                let ends = (dimension.marksStart ? [dimension.start] : []) + (dimension.marksEnd ? [dimension.end] : [])
+                places = [Place(side: .over, center: middle, marks: ends)] + beside(middle, marks: ends)
             }
+            let place = choose(places, for: text, at: middle)
+            if place.side != .over { stroke(middle, place.center) }
+            bubble(text, at: place.center)
         }
         for placement in placements {
-            let anchor = placement.anchor
-            let center = CGPoint(x: anchor.x + leader.dx * scale, y: anchor.y + leader.dy * scale)
-            stroke(anchor, center)
+            let anchor = placement.anchor, text = label(placement.label, at: anchor, cutting: .end)
+            let place = choose(beside(anchor), for: text, at: anchor)
+            stroke(anchor, place.center)
             dot(anchor)
-            bubble(label(placement.label), at: center)
+            bubble(text, at: place.center)
         }
     }
 
@@ -187,7 +259,9 @@ enum CADAgentCallout {
                                       space: space, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
                                           | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        draw(placements, dimensions: dimensions, in: context, scale: scale)
+        var sides = [Side]()
+        draw(placements, dimensions: dimensions, in: context, size: CGSize(width: image.width, height: image.height), scale: scale,
+             sides: &sides)
         return context.makeImage()
     }
 }
@@ -221,18 +295,25 @@ extension CADAgentCallout.DimensionPlacement {
 /// mouse events, so picking and navigation pass through.
 final class CADAgentCalloutView: NSView {
     var placements: [CADAgentCallout.Placement] = [] {
-        didSet { if placements != oldValue { needsDisplay = true } }
+        didSet {
+            if placements != oldValue { needsDisplay = true }
+            if placements.map(\.label) != oldValue.map(\.label) { sides = [] }
+        }
     }
     var dimensions: [CADAgentCallout.DimensionPlacement] = [] {
-        didSet { if dimensions != oldValue { needsDisplay = true } }
+        didSet {
+            if dimensions != oldValue { needsDisplay = true }
+            if dimensions.map(\.text) != oldValue.map(\.text) { sides = [] }
+        }
     }
+    private var sides = [CADAgentCallout.Side]()
 
     override var isFlipped: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        CADAgentCallout.draw(placements, dimensions: dimensions, in: context, scale: 1)
+        CADAgentCallout.draw(placements, dimensions: dimensions, in: context, size: bounds.size, scale: 1, sides: &sides)
     }
 
     override func isAccessibilityElement() -> Bool { true }

@@ -118,9 +118,9 @@ final class ViewportAgentHighlightTests: XCTestCase {
         XCTAssertGreaterThan(changed, 10, "The callout's label must be drawn in the render.")
 
         let image = NSBitmapImageRep(cgImage: try XCTUnwrap(CADAgentCallout.drawing(
-            [.init(label: "B", anchor: CGPoint(x: 60, y: 40))], scale: 2, over: try XCTUnwrap(labelled.image.cgImage))))
-        let dot = try XCTUnwrap(image.colorAt(x: 60, y: image.pixelsHigh - 1 - 40))
-        let bubble = try XCTUnwrap(image.colorAt(x: 60 - 60 + 12, y: image.pixelsHigh - 1 - (40 + 52)))
+            [.init(label: "B", anchor: CGPoint(x: 160, y: 40))], scale: 2, over: try XCTUnwrap(labelled.image.cgImage))))
+        let dot = try XCTUnwrap(image.colorAt(x: 160, y: image.pixelsHigh - 1 - 40))
+        let bubble = try XCTUnwrap(image.colorAt(x: 160 - 60 + 12, y: image.pixelsHigh - 1 - (40 + 52)))
         XCTAssertLessThan(difference(dot, CADAgentHighlight.color), 0.02, "The callout marks its anchor.")
         XCTAssertLessThan(difference(bubble, CADAgentHighlight.color), 0.02, "Callout sizes scale with the image.")
     }
@@ -149,6 +149,212 @@ final class ViewportAgentHighlightTests: XCTestCase {
             XCTAssertLessThan(difference(try color(dimension.end), CADAgentHighlight.color), 0.02, dimension.text)
             let bubble = CGPoint(x: (dimension.start.x + dimension.end.x) / 2, y: dimension.start.y + edge)
             XCTAssertLessThan(difference(try color(bubble), CADAgentHighlight.color), 0.02, dimension.text)
+        }
+    }
+
+    /// Anchors at and near every edge and corner of a small drawing, and in its middle.
+    private static let small = CGSize(width: 240, height: 160)
+    private static let anchors = [0.0, 20, 130, 237, 240].flatMap { x in
+        [0.0, 3, 80, 122, 130, 140, 160].map { y in CGPoint(x: x, y: y) }
+    }
+
+    /// A callout whose bubble would cross the edge is moved inside, where all
+    /// of it can be read, with its leader on its anchor. All others stay.
+    @MainActor
+    func testACalloutNearAnEdgeIsDrawnInside() throws {
+        for scale in [1.0, 2] {
+            for label in ["A", "Lid", "Mounting plate, lower one"] {
+                let open = try CalloutImage([.init(label: label, anchor: CGPoint(x: 300 * scale, y: 100 * scale))],
+                                            size: CGSize(width: 500, height: 200), scale: scale)
+                let text = try XCTUnwrap(open.text)
+                for anchor in Self.anchors {
+                    let name = "\(label) at \(anchor), scale \(scale)"
+                    let placement = CADAgentCallout.Placement(label: label, anchor: CGPoint(x: anchor.x * scale, y: anchor.y * scale))
+                    let drawn = try CalloutImage([placement], size: Self.small, scale: scale)
+                    XCTAssertEqual(drawn.ink, open.ink, accuracy: open.ink * 0.03, "All of the label is there: \(name)")
+                    guard let place = drawn.text else { XCTFail("No label: \(name)"); continue }
+                    // The bubble has 5 pt beside its text, and is 18 pt high.
+                    XCTAssertGreaterThan(place.minX, 4, name)
+                    XCTAssertLessThan(place.maxX, 236, name)
+                    XCTAssertGreaterThan(place.midY, 8, name)
+                    XCTAssertLessThan(place.midY, 152, name)
+                    drawn.checkLeader(from: anchor, name)
+                    let usual = text.offsetBy(dx: anchor.x - 300, dy: anchor.y - 100)
+                    if usual.minX > 6, usual.maxX < 234, usual.midY < 150 {
+                        XCTAssertEqual(place.midX, usual.midX, accuracy: 0.6, "It fits at its usual place: \(name)")
+                        XCTAssertEqual(place.midY, usual.midY, accuracy: 0.6, "It fits at its usual place: \(name)")
+                    } else {
+                        // No farther than it must, or on the other side of its anchor.
+                        XCTAssertEqual(place.midX, min(max(usual.midX, 5 + text.width / 2), 235 - text.width / 2), accuracy: 1.1, name)
+                        XCTAssertLessThanOrEqual(abs(place.midY - anchor.y), 27.5, name)
+                    }
+                }
+            }
+        }
+    }
+
+    /// What is anchored outside the drawing is drawn as if it went on there.
+    @MainActor
+    func testACalloutAnchoredOutsideKeepsItsPlace() throws {
+        let size = CGSize(width: 400, height: 300), larger = CGSize(width: 800, height: 700)
+        for anchor in [CGPoint(x: -4, y: 150), CGPoint(x: 404, y: 150), CGPoint(x: 410, y: 290), CGPoint(x: 200, y: -8), CGPoint(x: 200, y: 304)] {
+            let shift = CGVector(dx: 200, dy: 200), far = CGPoint(x: anchor.x + shift.dx, y: anchor.y + shift.dy)
+            let line = CGVector(dx: 70, dy: 3)
+            func dimension(_ middle: CGPoint) -> CADAgentCallout.DimensionPlacement {
+                .init(text: "8 mm", start: CGPoint(x: middle.x - line.dx, y: middle.y - line.dy),
+                      end: CGPoint(x: middle.x + line.dx, y: middle.y + line.dy))
+            }
+            for (inside, outside) in [(try CalloutImage([.init(label: "Lid", anchor: anchor)], size: size, scale: 1),
+                                       try CalloutImage([.init(label: "Lid", anchor: far)], size: larger, scale: 1)),
+                                      (try CalloutImage(dimensions: [dimension(anchor)], size: size, scale: 1),
+                                       try CalloutImage(dimensions: [dimension(far)], size: larger, scale: 1))] {
+                var changed = 0
+                for y in 0..<300 {
+                    for x in 0..<400 where difference(try inside.color(CGPoint(x: x, y: y)),
+                                                      try outside.color(CGPoint(x: x + 200, y: y + 200))) > 0.02 { changed += 1 }
+                }
+                XCTAssertEqual(changed, 0, "\(anchor)")
+            }
+        }
+    }
+
+    /// A dimension's value is moved inside too, without hiding where the line ends.
+    @MainActor
+    func testADimensionsValueNearAnEdgeIsDrawnInside() throws {
+        for scale in [1.0, 2] {
+            for text in scale == 1 ? ["8 mm", "Clearance 12.5 mm"] : ["Clearance 12.5 mm"] {
+                let open = try CalloutImage(dimensions: [.init(text: text, start: CGPoint(x: 50, y: 100), end: CGPoint(x: 950, y: 100))],
+                                            size: CGSize(width: 1_000, height: 200), scale: scale)
+                for line in [CGVector(dx: 80, dy: 0), CGVector(dx: 0, dy: 80), CGVector(dx: 6, dy: 0),
+                             CGVector(dx: 45, dy: 45)] {
+                    for middle in Self.anchors {
+                        let name = "\(text) at \(middle) along \(line), scale \(scale)"
+                        let start = CGPoint(x: middle.x - line.dx, y: middle.y - line.dy)
+                        let end = CGPoint(x: middle.x + line.dx, y: middle.y + line.dy)
+                        let placement = CADAgentCallout.DimensionPlacement(text: text, start: CGPoint(x: start.x * scale, y: start.y * scale),
+                                                                           end: CGPoint(x: end.x * scale, y: end.y * scale))
+                        let drawn = try CalloutImage(dimensions: [placement], size: Self.small, scale: scale)
+                        XCTAssertEqual(drawn.ink, open.ink, accuracy: open.ink * 0.03, "All of the value is there: \(name)")
+                        guard let place = drawn.text else { XCTFail("No value: \(name)"); continue }
+                        XCTAssertGreaterThan(place.minX, 4, name)
+                        XCTAssertLessThan(place.maxX, 236, name)
+                        XCTAssertGreaterThan(place.midY, 8, name)
+                        XCTAssertLessThan(place.midY, 152, name)
+                        let bubble = CGRect(x: place.minX - 5, y: place.midY - 9, width: place.width + 10, height: 18)
+                        // The value is over the middle of the line, or a leader joins them.
+                        if !bubble.insetBy(dx: -3, dy: -1).contains(middle) {
+                            drawn.checkLine(from: middle, to: CGPoint(x: place.midX, y: place.midY), name)
+                        }
+                        guard hypot(line.dx, line.dy) > 40 else { continue }
+                        for point in [start, end] where (1...239).contains(point.x) && (1...159).contains(point.y) {
+                            XCTAssertFalse(bubble.contains(point), "The end at \(point) is covered: \(name)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Text that cannot fit is cut short: a label at its end, a dimension
+    /// before its value.
+    @MainActor
+    func testTextWiderThanTheDrawingIsCutShort() throws {
+        let words = String(repeating: "\u{8231}", count: 24), size = CGSize(width: 256, height: 192), wide = CGSize(width: 1_000, height: 192)
+        for anchor in [CGPoint(x: 128, y: 100), CGPoint(x: 5, y: 100), CGPoint(x: 250, y: 185)] {
+            let label = try CalloutImage([.init(label: words, anchor: anchor)], size: size, scale: 1)
+            let dimension = CADAgentCallout.DimensionPlacement(text: "\(words) 12.5 mm", start: CGPoint(x: anchor.x - 3, y: anchor.y),
+                                                               end: CGPoint(x: anchor.x + 3, y: anchor.y))
+            let value = try CalloutImage(dimensions: [dimension], size: size, scale: 1)
+            for image in [label, value] {
+                let text = try XCTUnwrap(image.text)
+                XCTAssertGreaterThan(text.minX, 4, "\(anchor)")
+                XCTAssertLessThan(text.maxX, 252, "\(anchor)")
+                XCTAssertGreaterThan(text.width, 220, "It is as long as it can be.")
+                image.checkLine(from: anchor, to: CGPoint(x: text.midX, y: text.midY), "\(anchor)")
+            }
+            // The last 40 pt of the value are those of the whole text.
+            let whole = try CalloutImage(dimensions: [.init(text: dimension.text, start: CGPoint(x: 500, y: 100), end: CGPoint(x: 506, y: 100))],
+                                         size: wide, scale: 1)
+            let short = try XCTUnwrap(value.text), long = try XCTUnwrap(whole.text)
+            XCTAssertEqual(value.ink(in: CGRect(x: short.maxX - 40, y: 0, width: 41, height: 192)),
+                           whole.ink(in: CGRect(x: long.maxX - 40, y: 0, width: 41, height: 192)), accuracy: 12)
+            XCTAssertGreaterThan(value.ink(in: CGRect(x: short.maxX - 40, y: 0, width: 41, height: 192)), 60)
+        }
+    }
+
+    /// As the user orbits, a label near the top changes sides once, not back
+    /// and forth, and otherwise moves no faster than its anchor.
+    @MainActor
+    func testALabelInTheViewportDoesNotGoBackAndForth() throws {
+        let view = CADAgentCalloutView(frame: NSRect(x: 0, y: 0, width: 240, height: 160))
+        func height(_ text: String, x: Double, _ y: Double, dimension: Bool) throws -> Double {
+            if dimension {
+                view.dimensions = [.init(text: text, start: CGPoint(x: x - 3, y: y), end: CGPoint(x: x + 3, y: y))]
+            } else {
+                view.placements = [.init(label: text, anchor: CGPoint(x: x, y: y))]
+            }
+            return try XCTUnwrap(CalloutImage(view).text).midY
+        }
+        for (text, x, changes) in [("The lower lid", 120.0, true), ("The lid", 4, true), ("The lid", 120, false)] {
+            for dimension in [false, true] {
+                let name = "\(text) at \(x), \(dimension)"
+                view.placements = []; view.dimensions = []
+                let usual = try height(text, x: x, 100, dimension: dimension)
+                var last = usual, before = 100.0, flips = [Double]()
+                func move(to y: Double) throws {
+                    let next = try height(text, x: x, y, dimension: dimension)
+                    if abs(next - last) > abs(y - before) + 2 { flips.append(y) }
+                    last = next; before = y
+                }
+                for y in stride(from: 101.0, through: 160, by: 1) { try move(to: y) }
+                XCTAssertEqual(flips.count, changes ? 1 : 0, "On the way up: \(flips), \(name)")
+                // Around the place where it changed sides it now stays.
+                let turn = flips.first ?? 140
+                for step in 0..<12 { try move(to: turn + (step.isMultiple(of: 2) ? -4 : 4)) }
+                XCTAssertEqual(flips.count, changes ? 1 : 0, "Around \(turn): \(flips), \(name)")
+                for y in stride(from: turn + 4, through: 100, by: -1) { try move(to: y) }
+                XCTAssertEqual(flips.count, changes ? 2 : 0, "On the way down: \(flips), \(name)")
+                if let back = flips.last { XCTAssertGreaterThan(turn - back, 8, name) }
+                XCTAssertEqual(last, usual, name)
+            }
+        }
+        // Another label starts anew.
+        view.dimensions = []
+        view.placements = [.init(label: "The lower lid", anchor: CGPoint(x: 120, y: 159))]
+        XCTAssertLessThan(try XCTUnwrap(CalloutImage(view).text).midY, 140)
+        view.placements = [.init(label: "The lower box", anchor: CGPoint(x: 120, y: 130))]
+        XCTAssertGreaterThan(try XCTUnwrap(CalloutImage(view).text).midY, 140)
+    }
+
+    /// The viewport and an agent's image keep the labels of parts at their edges inside.
+    @MainActor
+    func testLabelsOfPartsAtTheEdgesStayInsideTheViewportAndRenders() async throws {
+        let preview = twoPlates()
+        // The left plate's middle is at the upper left corner of what is shown.
+        let camera = CADAgentCamera(target: [5.2, -6.7, 0], zoom: 1)
+        let highlight = CADAgentHighlight(groups: [.init(label: "The left plate", solids: [0])])
+        let view = try await makeView(preview: preview)
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [], projection: .isometric,
+                    agentHighlight: highlight)
+        try view.configureAgentView(named: "top", camera: camera)
+        let anchor = try XCTUnwrap(view.agentCalloutPlacements(width: 400, height: 300).first).anchor
+        XCTAssertTrue((1...30).contains(anchor.x) && (270...299).contains(anchor.y), "\(anchor)")
+        let callouts = try XCTUnwrap(view.subviews.compactMap { $0 as? CADAgentCalloutView }.first)
+        let shown = try CalloutImage(callouts)
+        let open = try CalloutImage([.init(label: "The left plate", anchor: CGPoint(x: 200, y: 150))], size: CGSize(width: 400, height: 300), scale: 1)
+        XCTAssertEqual(shown.ink, open.ink, accuracy: open.ink * 0.03)
+        let text = try XCTUnwrap(shown.text)
+
+        let captured = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: "top", projection: .isometric, width: 400,
+                                                                     height: 300, camera: camera, agentHighlight: highlight)
+        let plain = try await CADAgentRenderer.renderWithMetadata(preview: preview, view: "top", projection: .isometric, width: 400,
+                                                                  height: 300, camera: camera)
+        let image = try XCTUnwrap(NSBitmapImageRep(data: captured.png)), without = try XCTUnwrap(NSBitmapImageRep(data: plain.png))
+        // The bubble's ends, beside the text, show the agent color.
+        for x in [text.minX - 3, text.maxX + 3] {
+            let color = try XCTUnwrap(image.colorAt(x: Int(x), y: 299 - Int(text.midY)))
+            XCTAssertLessThan(difference(color, CADAgentHighlight.color), 0.05, "\(x)")
+            XCTAssertGreaterThan(difference(try XCTUnwrap(without.colorAt(x: Int(x), y: 299 - Int(text.midY))), CADAgentHighlight.color), 0.3)
         }
     }
 
@@ -421,6 +627,107 @@ final class ViewportAgentHighlightTests: XCTestCase {
                            edges: [], bounds: [-2, -2, -2, 2, 2, 2], volume: 72, area: 120, solids: 2, faces: 12,
                            buildSeconds: 0, threads: 1, stepPath: "/tmp/viewport-agent-highlight-boxes.step",
                            triangleSolids: [Int](repeating: 0, count: 12) + [Int](repeating: 1, count: 12))
+    }
+}
+
+/// Callouts on white, measured in points with a bottom-left origin.
+@MainActor
+private struct CalloutImage {
+    let image: NSBitmapImageRep
+    let scale: Double
+    /// How dark the text is, summed over the points it covers.
+    let ink: Double
+    /// Where there is text.
+    let text: CGRect?
+    private let darkness: [Double]
+
+    init(_ placements: [CADAgentCallout.Placement] = [], dimensions: [CADAgentCallout.DimensionPlacement] = [], size: CGSize,
+         scale: Double) throws {
+        let blank = try Self.context(size, scale: scale)
+        let drawn = try XCTUnwrap(CADAgentCallout.drawing(placements, dimensions: dimensions, scale: scale, over: try XCTUnwrap(blank.makeImage())))
+        try self.init(drawn, scale: scale)
+    }
+
+    /// What the viewport's own view draws.
+    init(_ view: CADAgentCalloutView) throws {
+        let context = try Self.context(view.bounds.size, scale: 1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        try self.init(try XCTUnwrap(context.makeImage()), scale: 1)
+    }
+
+    private static func context(_ size: CGSize, scale: Double) throws -> CGContext {
+        let context = try XCTUnwrap(CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale), bitsPerComponent: 8,
+            bytesPerRow: 0, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        return context
+    }
+
+    private init(_ drawn: CGImage, scale: Double) throws {
+        let context = try Self.context(CGSize(width: drawn.width, height: drawn.height), scale: 1)
+        context.draw(drawn, in: CGRect(x: 0, y: 0, width: drawn.width, height: drawn.height))
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        var darkness = [Double](repeating: 0, count: drawn.width * drawn.height)
+        var columns = (low: Int.max, high: -1), rows = (low: Int.max, high: -1)
+        for y in 0..<drawn.height {
+            for x in 0..<drawn.width {
+                // White and the agent color are both bright in blue, and so are their mixtures.
+                let value = max(0, 0.93 - Double(bytes[y * context.bytesPerRow + 4 * x + 2]) / 255) / 0.76
+                guard value > 0 else { continue }
+                darkness[(drawn.height - 1 - y) * drawn.width + x] = value
+                guard value > 0.25 else { continue }
+                columns = (min(columns.low, x), max(columns.high, x))
+                rows = (min(rows.low, drawn.height - 1 - y), max(rows.high, drawn.height - 1 - y))
+            }
+        }
+        image = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+        self.scale = scale
+        self.darkness = darkness
+        ink = darkness.reduce(0, +) / scale / scale
+        text = columns.high < 0 ? nil : CGRect(x: Double(columns.low) / scale, y: Double(rows.low) / scale,
+                                               width: Double(columns.high + 1 - columns.low) / scale, height: Double(rows.high + 1 - rows.low) / scale)
+    }
+
+    func ink(in area: CGRect) -> Double {
+        var sum = 0.0
+        for y in 0..<image.pixelsHigh {
+            for x in 0..<image.pixelsWide where area.contains(CGPoint(x: (Double(x) + 0.5) / scale, y: (Double(y) + 0.5) / scale)) {
+                sum += darkness[y * image.pixelsWide + x]
+            }
+        }
+        return sum / scale / scale
+    }
+
+    /// The color at a point, or beside it if the point is on the edge.
+    func color(_ point: CGPoint) throws -> NSColor {
+        let x = min(max(Int(point.x * scale), 0), image.pixelsWide - 1), y = min(max(Int(point.y * scale), 0), image.pixelsHigh - 1)
+        return try XCTUnwrap(image.colorAt(x: x, y: image.pixelsHigh - 1 - y))
+    }
+
+    private func isWhite(_ point: CGPoint) -> Bool { ((try? color(point))?.redComponent ?? 0) > 0.9 }
+
+    /// Nothing is missing from the line between two points.
+    func checkLine(from: CGPoint, to: CGPoint, _ name: String) {
+        for step in 0...40 {
+            let part = Double(step) / 40
+            let point = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+            let near = [(0.0, 0.0), (1, 0), (-1, 0), (0, 1), (0, -1)].map { CGPoint(x: point.x + $0.0, y: point.y + $0.1) }
+            XCTAssertFalse(near.allSatisfy(isWhite), "The line is broken at \(point): \(name)")
+        }
+    }
+
+    /// The anchor's dot is in the open, with a line from it to the text.
+    func checkLeader(from anchor: CGPoint, _ name: String) {
+        guard let text else { return }
+        checkLine(from: anchor, to: CGPoint(x: text.midX, y: text.midY), name)
+        let around = (0..<32).map { index -> CGPoint in
+            let angle = Double(index) * .pi / 16
+            return CGPoint(x: anchor.x + 4 * cos(angle), y: anchor.y + 4 * sin(angle))
+        }.filter { $0.x > 0 && $0.y > 0 && $0.x < Double(image.pixelsWide) / scale && $0.y < Double(image.pixelsHigh) / scale }
+        XCTAssertGreaterThan(around.filter(isWhite).count, around.count / 2, "The anchor is covered: \(name)")
     }
 }
 
