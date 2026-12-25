@@ -40,14 +40,14 @@ def stl_mesh(shape,deflection=.1,angle=.3,turned=False):
     return {"vertices":corners.astype(float).tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
 
 
-def moved(points,size=1.):
+def moved(points,size=1.,at=(13.7,-41.3,8.9)):
     """Points turned and shifted off every axis, in single precision."""
     axis=np.array([1,2,3])/math.sqrt(14);cross=np.cross(np.eye(3),axis)
-    points=np.asarray(points)@(np.eye(3)+math.sin(.7)*cross+(1-math.cos(.7))*cross@cross)+np.array([13.7,-41.3,8.9])*size
+    points=np.asarray(points)@(np.eye(3)+math.sin(.7)*cross+(1-math.cos(.7))*cross@cross)+np.array(at)*size
     return points.astype(np.float32).astype(float)
 
 
-def turned_mesh(profile,count,size=1.):
+def turned_mesh(profile,count,size=1.,at=(13.7,-41.3,8.9)):
     """The surface that a profile of (radius, height) describes around an axis, off every axis."""
     angles=2*math.pi*np.arange(count)/count
     rings=np.array([[[r*size*math.cos(a),r*size*math.sin(a),z*size] for a in angles] for r,z in profile])
@@ -57,7 +57,7 @@ def turned_mesh(profile,count,size=1.):
         a,b=level*count,(level+1)*count
         if first>1e-9:triangles.append(np.column_stack((a+here,a+there,b+here)))
         if second>1e-9:triangles.append(np.column_stack((a+there,b+there,b+here)))
-    corners=moved(rings.reshape(-1,3),size)[np.concatenate(triangles)].reshape(-1,3)
+    corners=moved(rings.reshape(-1,3),size,at)[np.concatenate(triangles)].reshape(-1,3)
     return {"vertices":corners.tolist(),"triangles":np.arange(len(corners)).reshape(-1,3).tolist()}
 
 
@@ -258,6 +258,87 @@ class RecognitionTests(unittest.TestCase):
                     self.assertEqual([len(record["triangle_ids"]) for record in found],[triangles])
                     self.assertAlmostEqual(found[0]["geometry"]["radius"]/size/radius,1,places=4)
 
+    def test_parts_far_from_the_origin_are_recognized_as_well_as_at_it(self):
+        """However coarse the numbers are there, in single precision or in text."""
+        ball=cq.Solid.makeSphere(5,angleDegrees1=-90,angleDegrees2=90)
+        block=cq.Workplane("XY").box(20,20,10).edges("|Z").fillet(3).faces(">Z").workplane().hole(6).val()
+        ring=cq.Solid.makeTorus(8,2)
+        plate=cq.Workplane("XY").box(60,60,10).cut(cq.Workplane("XY").rect(12,10).extrude(20).edges("|Z").fillet(2)).val()
+        screw=screw_mesh(3.)
+        parts={"ball":(["sphere"],stl_mesh(ball,.01,.1)),"block":(["plane","cylinder"],stl_mesh(block)),"ring":(["torus"],stl_mesh(ring,.03,.2)),
+               "plate":(["rounded_rectangle_extrusion"],stl_mesh(plate,.01,.1)),"screw":(["helical_sweep"],screw)}
+        text=lambda form:np.vectorize(lambda value:float(form%value))
+        single=lambda points:points
+        for name,(families,mesh) in parts.items():
+            points,triangles=np.asarray(mesh["vertices"],float),np.asarray(mesh["triangles"])
+            def found(at,written):
+                vertices=written(moved(points[triangles].reshape(-1,3),at=at))
+                records=self.recognize(context({"vertices":vertices.tolist(),"triangles":np.arange(len(vertices)).reshape(-1,3).tolist()}),families)["recognition_records"]
+                return sorted((record["family"],record["triangle_ids"],record["geometry"]) for record in records)
+            expected=found((0,0,0),single)
+            self.assertTrue(expected)
+            for at,written,step in (((300,200,0),single,2**-15),((1000,2000,-500),single,2**-13),((1000,2000,-500),text("%.4f"),1e-4),((0,0,0),text("%.4f"),1e-4),((300,200,0),text("%.6e"),1e-4)):
+                with self.subTest(name=name,at=at,step=step):
+                    records=found(at,written)
+                    self.assertEqual([record[:2] for record in records],[record[:2] for record in expected])
+                    for (_,_,geometry),(_,_,other) in zip(records,expected):
+                        for key in {"radius","major_radius","minor_radius","pitch"}&set(other):self.assertLess(abs(geometry[key]-other[key]),4*step)
+                        for key in ("width","height","corner_radius") if "dimensions" in other else ():self.assertLess(abs(geometry["dimensions"][key]-other["dimensions"][key]),4*step)
+
+    def test_shapes_that_nearly_match_are_told_apart_far_from_the_origin(self):
+        wall=lambda at,low,high:turned_mesh([(0,0),(low,0),(low+(high-low)/4,2.5),((low+high)/2,5),(high-(high-low)/4,7.5),(high,10),(0,10)],64,at=at)
+        def dome(at,rise):
+            size=(64+rise*rise)/(2*rise)
+            return turned_mesh([(0,0),(8,0),*((radius,4+math.sqrt(size*size-radius*radius)-(size-rise)) for radius in range(8,-1,-1))],48,at=at)
+        # Rounding moves a corner by up to 2.6e-5 mm at the first place and by 1.1e-4 mm at the second.
+        for at,apart in (((300,200,0),.002),((1000,2000,-500),.006)):
+            with self.subTest(at=at):
+                def largest(mesh,family):
+                    return max((len(record["triangle_ids"]) for record in self.recognize(context(mesh),[family])["recognition_records"]),default=0)
+                self.assertEqual(largest(wall(at,3,3),"cylinder"),512)
+                self.assertLess(largest(wall(at,3,3+apart),"cylinder"),64)
+                # All of the bulging top is 720 triangles.
+                self.assertLess(largest(dome(at,apart),"plane"),300)
+
+    def test_narrow_bands_far_from_the_origin_do_not_name_a_shape(self):
+        """A band that bends no more than the rounding lies on many tori, or on a cone as well."""
+        pin=cq.Workplane("XY").circle(3).extrude(20).union(cq.Workplane("XY").sphere(6).translate((0,0,24))).val()
+        rim=cq.Workplane("XY").circle(8).extrude(14).edges(">Z").fillet(.5).val()
+        for name,shape,angle,at in (("pin",pin,.12,(5000,-3000,100)),("pin",pin,.3,(20000,-3000,100)),("rim",rim,.12,(5000,-3000,100))):
+            points=np.asarray(stl_mesh(shape,.05,angle)["vertices"]);faces=points.reshape(-1,3,3)
+            area=np.linalg.norm(np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0]),axis=1)/2
+            for written in ("single","text"):
+                with self.subTest(name=name,at=at,written=written):
+                    vertices=(points+at).astype(np.float32).astype(float) if written=="single" else np.round(points+at,4)
+                    records=self.recognize(context({"vertices":vertices.tolist(),"triangles":np.arange(len(vertices)).reshape(-1,3).tolist()}))["recognition_records"]
+                    curved=[record for record in records if record["family"] in ("sphere","torus")]
+                    self.assertEqual([record["family"] for record in curved],["sphere" if name=="pin" else "torus"])
+                    geometry=curved[0]["geometry"]
+                    if name=="pin":
+                        self.assertAlmostEqual(geometry["radius"],6,delta=.002)
+                        # No triangle of the ball is missing.
+                        on_ball=(np.abs(np.linalg.norm(faces-(0,0,24),axis=2)-6)<1e-5).all(axis=1)&(area>1e-9)
+                        self.assertEqual(curved[0]["triangle_ids"],np.flatnonzero(on_ball).tolist())
+                    else:
+                        self.assertAlmostEqual(geometry["major_radius"],7.5,delta=.002);self.assertAlmostEqual(geometry["minor_radius"],.5,delta=.002)
+
+    def test_the_numbers_of_a_mesh_tell_how_they_were_rounded(self):
+        exact=np.random.default_rng(3).uniform(-1,1,(400,3))*[4,900,30]+[2,1100,0]
+        def rounding(values,**context):
+            return mesh_recognition._rounding(context,{"vertices":values,"welded_vertices":np.unique(values,axis=0)})
+        single=lambda values:float(np.spacing(np.float32(np.abs(values).max())))/2
+        written=lambda form:np.vectorize(lambda value:float(form%value))(exact)
+        self.assertEqual(rounding(exact),0)
+        rounded=exact.astype(np.float32).astype(float)
+        self.assertEqual(rounding(rounded),single(rounded))
+        for form,step in (("%.6e",1e-3),("%g",1e-2),("%.4f",1e-4),("%.3f",1e-3),("%.6f",1e-6),("%.9g",1e-5)):
+            with self.subTest(form=form):self.assertAlmostEqual(rounding(written(form)),step/2+single(exact),delta=1e-12)
+        # So few digits may be meant.
+        self.assertEqual(rounding(written("%.1f")),single(written("%.1f")))
+        self.assertEqual(rounding(np.zeros((3,3))),0)
+        # The file's own numbers count, in the units of the analysis.
+        self.assertAlmostEqual(rounding(rounded*25.4,original_vertices=rounded),25.4*single(rounded),delta=1e-15)
+
     def test_every_hole_of_a_plate_is_found(self):
         # (holes, segments, radii, distance between them, depth of every other one)
         plates=[(1,16,[2],6,0),(9,16,[2],6,0),(9,8,[2,2.2,2.5],6,3),(25,16,[2],4.1,0),(25,64,[1.5,1.7,2],4.5,2),(49,8,[1.5,1.8,2.1],6,0),(196,8,[2],6,3)]
@@ -456,7 +537,7 @@ class RecognitionTests(unittest.TestCase):
                                     for x,y,start in ((1,1,0),(-1,1,math.pi/2),(-1,-1,math.pi),(1,-1,3*math.pi/2))])
             for turn in np.arange(0,180,3.):
                 with self.subTest(width=width,radius=radius,turn=turn):
-                    a=math.radians(turn);found=mesh_recognition._rounded_rectangle(outline@np.array([[math.cos(a),math.sin(a)],[-math.sin(a),math.cos(a)]])+[3,-2],86.)
+                    a=math.radians(turn);found=mesh_recognition._rounded_rectangle(outline@np.array([[math.cos(a),math.sin(a)],[-math.sin(a),math.cos(a)]])+[3,-2],86.,86.)
                     self.assertIsNotNone(found)
                     self.assertLess(max(abs(found["width"]-width),abs(found["height"]-height),abs(found["corner_radius"]-radius)),1e-5)
                     away=abs((found["angle_radians"]-a+math.pi/4)%(math.pi/2 if width==height else math.pi)-math.pi/4)
