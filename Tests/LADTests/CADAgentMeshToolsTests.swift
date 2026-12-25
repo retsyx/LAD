@@ -130,6 +130,29 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertNil(delivered.model.sourceSTEP)
     }
 
+    /// As many characters as the tool's description allows, in any script.
+    @MainActor
+    func testTheReasonForAnIntermediateDeliveryIsMeasuredInCharacters() async throws {
+        let task = try await BoxTask()
+        let revision = try await task.commit(try await task.edit(task.start, task.box(1)), on: task.start)
+        let properties = try XCTUnwrap(try AgentToolCatalog.native()["lad_mesh_set_delivery"]?.inputSchema["properties"] as? [String: [String: Any]])
+        let longest = try XCTUnwrap(properties["reason"]?["maxLength"] as? Int)
+        let longestItem = try XCTUnwrap((properties["unresolved"]?["items"] as? [String: Any])?["maxLength"] as? Int)
+        func text(_ length: Int) -> String { String(String.UnicodeScalarView(String(repeating: "कि", count: length).unicodeScalars.prefix(length))) }
+        func deliver(_ reason: String, _ item: String) async throws -> String? {
+            try await task.call("lad_mesh_set_delivery", ["revisionID": revision, "mode": "intermediate", "reason": reason,
+                                                          "unresolved": Array(repeating: item, count: 8)])["disclosure"] as? String
+        }
+        let disclosure = try await deliver(text(longest), text(longestItem))
+        XCTAssertEqual(disclosure?.contains(text(longest)), true)
+        for (reason, item) in [(text(longest + 1), "Height"), ("Height", text(longestItem + 1))] {
+            do {
+                _ = try await deliver(reason, item)
+                XCTFail("Text longer than the tool's description allows was accepted")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("512 characters"), error.localizedDescription) }
+        }
+    }
+
     /// The process that runs an edit's program also writes its result and names
     /// the program it built, so LAD never takes a receipt from it, which would
     /// let its geometry stand for another design's program.

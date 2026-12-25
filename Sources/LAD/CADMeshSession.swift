@@ -384,10 +384,10 @@ final class CADMeshSession {
             switch mode {
             case "intermediate":
                 let reason = try text("reason", arguments).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !reason.isEmpty, reason.utf8.count <= 512,
+                guard !reason.isEmpty, reason.unicodeScalars.count <= 512,
                       let unresolved = arguments["unresolved"] as? [String], (1...8).contains(unresolved.count),
-                      unresolved.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 256 && !$0.contains("\0") }) else {
-                    throw LADError.message("Keeping an intermediate reconstruction requires a reason of at most 512 UTF-8 bytes and 1–8 nonempty unresolved items of at most 256 UTF-8 bytes each.")
+                      unresolved.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.unicodeScalars.count <= 256 && !$0.contains("\0") }) else {
+                    throw LADError.message("Keeping an intermediate reconstruction requires a reason of at most 512 characters and 1–8 nonempty unresolved items of at most 256 characters each.")
                 }
                 let intermediate = IntermediateDelivery(contextID: context, reason: reason, unresolved: unresolved)
                 choice = intermediate
