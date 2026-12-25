@@ -117,7 +117,7 @@ final class CADAgentBridgeTests: XCTestCase {
         }
         let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: response)) as? [String: Any])
         XCTAssertEqual(reply["isError"] as? Bool, true)
-        XCTAssertEqual((reply["content"] as? [[String: Any]])?.first?["text"] as? String, "The CAD tool request is invalid.")
+        XCTAssertEqual((reply["content"] as? [[String: Any]])?.first?["text"] as? String, "The number at arguments.offset in the CAD tool request is out of range.")
     }
 
     @MainActor

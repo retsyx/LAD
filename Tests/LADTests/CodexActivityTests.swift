@@ -101,6 +101,16 @@ final class CodexActivityTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(call.output).contains("true"))
     }
 
+    /// Codex passes on the numbers a model writes as they are. Foundation reads
+    /// one below the range of a double as an infinity.
+    func testArgumentsWithANumberOutOfRangeAreStillRecorded() throws {
+        let arguments = try JSONSerialization.jsonObject(with: Data(#"{"depth":-1e999}"#.utf8))
+        var starts: [String: Date] = [:]
+        let call = try XCTUnwrap(event(id: "mcp-1", kind: "mcpToolCall", fields: ["server": "shop", "tool": "order", "arguments": arguments],
+                                       starts: &starts))
+        XCTAssertTrue(try XCTUnwrap(call.input).contains("-inf"), call.input ?? "")
+    }
+
     func testFileSearchAndPlanEventsRetainPublicDetails() throws {
         var starts: [String: Date] = [:]
         let changes = [["path": "/workspace/program.py", "kind": "add"]]

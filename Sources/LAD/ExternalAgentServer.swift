@@ -410,6 +410,9 @@ final class ExternalAgentServer: ObservableObject {
                 if !Self.validToolArguments(arguments, schema: tool.inputSchema) {
                     return Self.rpcError(id, code: -32602, message: "The tool arguments do not match its input schema.", legacy: !modern)
                 }
+                // A schema can leave open what an object holds.
+                do { try CheckedJSON.check(arguments, named: "tool arguments") }
+                catch { return Self.rpcError(id, code: -32602, message: error.localizedDescription, legacy: !modern) }
                 do { result = try await call(name: name, arguments: arguments, client: client) }
                 catch {
                     result = Self.toolResult(["error": error.localizedDescription, "code": Self.errorCode(error)], isError: true)

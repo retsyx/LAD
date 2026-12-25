@@ -583,7 +583,7 @@ final class CADMeshSession {
         }
         guard let path = supplied as? String else { throw LADError.message("Use a workspace JSON file path.") }
         let bytes = try workspace.read(path, maximumBytes: 2_000_000)
-        let value = try JSONSerialization.jsonObject(with: bytes)
+        let value = try CheckedJSON.read(bytes, named: "JSON file passed as \(argument)")
         guard array ? value is [Any] : value is [String: Any] else { throw LADError.message("The reconstruction JSON file has an invalid root value.") }
         assets[name] = bytes; request[key] = name
     }

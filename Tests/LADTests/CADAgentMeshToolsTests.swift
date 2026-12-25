@@ -66,6 +66,23 @@ final class CADAgentMeshToolsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAnEditFileWithANumberOutOfRangeIsRefusedAndTheTaskGoesOn() async throws {
+        let task = try await BoxTask()
+        for (number, reason) in [
+            ("-1e999", "The number at tool.geometry.size[2] in the JSON file passed as editPath is out of range."),
+            ("1e999", "The JSON file passed as editPath cannot be read: A number is out of range or has too many digits around line 1, column 83.")
+        ] {
+            let edit = #"{"kind":"body","operation":"create","tool":{"family":"box","geometry":{"size":[2,3,"# + number + "]}}}"
+            do {
+                _ = try await task.edit(task.start, json: Data(edit.utf8))
+                XCTFail("\(number) was accepted")
+            } catch { XCTAssertEqual(error.localizedDescription, reason) }
+        }
+        let edited = try await task.edit(task.start, task.box(4))
+        XCTAssertNotNil(edited["artifactID"], String(describing: edited))
+    }
+
     /// The process that runs an edit's program also writes its result and names
     /// the program it built, so LAD never takes a receipt from it, which would
     /// let its geometry stand for another design's program.
@@ -411,5 +428,60 @@ final class CADAgentMeshToolsTests: XCTestCase {
 
     private func object(_ result: CADAgentToolResult) throws -> [String: Any] {
         result.metadata
+    }
+
+    /// A reconstruction of a 2 × 3 × 4 mm box.
+    @MainActor
+    private final class BoxTask {
+        let tools: CADAgentTools
+        private(set) var start = ""
+        private var context = ""
+        private let root: URL
+
+        init(current: ModelSpec? = nil) async throws {
+            guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+                throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for the native sandbox reconstruction workflow.")
+            }
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-reconstruction-box-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            tools = try CADAgentTools(directory: root, python: EngineService.defaultPython, threads: 2, current: current, currentPreview: nil,
+                                      engine: EngineService())
+            try JSONSerialization.data(withJSONObject: [
+                "vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
+                "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]
+            ]).write(to: root.appendingPathComponent("source.json"))
+            let opened = try await tools.handle(name: "lad_mesh_open_reference", arguments: ["path": "source.json", "units": "mm", "maxDeviation": 0.03]).metadata
+            context = try XCTUnwrap(opened["contextID"] as? String, String(describing: opened))
+            start = try XCTUnwrap(opened["revisionID"] as? String)
+        }
+
+        deinit { try? FileManager.default.removeItem(at: root) }
+
+        func box(_ height: Double) -> [String: Any] {
+            ["kind": "body", "operation": "create", "target_body": "body-main",
+             "tool": ["family": "box", "geometry": ["size": [2, 3, ["parameter": "height", "value": height]] as [Any]]] as [String: Any]]
+        }
+
+        func height(_ value: Double) -> [String: Any] { ["kind": "body", "operation": "update_parameters", "values": ["height": value]] }
+
+        func call(_ name: String, _ arguments: [String: Any]) async throws -> [String: Any] {
+            try await tools.handle(name: name, arguments: arguments.merging(["contextID": context]) { $1 }).metadata
+        }
+
+        func edit(_ revision: String, _ edit: [String: Any]) async throws -> [String: Any] {
+            let values = try await self.edit(revision, json: JSONSerialization.data(withJSONObject: edit))
+            XCTAssertEqual((values["payload"] as? [String: Any])?["commit_eligible"] as? Bool, true, String(describing: values))
+            return values
+        }
+
+        func edit(_ revision: String, json: Data) async throws -> [String: Any] {
+            try json.write(to: root.appendingPathComponent("edit.json"))
+            return try await call("lad_mesh_try_edit", ["revisionID": revision, "editPath": "edit.json"])
+        }
+
+        func commit(_ edited: [String: Any], on revision: String) async throws -> String {
+            let values = try await call("lad_mesh_commit", ["previewID": XCTUnwrap(edited["previewID"]), "expectedRevisionID": revision])
+            return try XCTUnwrap(values["revisionID"] as? String)
+        }
     }
 }

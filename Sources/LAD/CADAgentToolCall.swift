@@ -18,6 +18,7 @@ struct CADAgentToolResult {
     let isError: Bool
 
     init(metadata: [String: Any], image: Image? = nil, isError: Bool = false) throws {
+        try CheckedJSON.check(metadata, named: "result")
         let data = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys, .withoutEscapingSlashes])
         self.metadata = metadata
         text = String(decoding: data, as: UTF8.self)
@@ -92,7 +93,8 @@ struct CADAgentToolCall {
         }
         for key in tool.host.sourceDocuments {
             guard let path = arguments[key] as? String,
-                  let document = try JSONSerialization.jsonObject(with: workspace.read(path, maximumBytes: ProjectActivityFile.maximumBytes)) as? [String: Any],
+                  let document = try CheckedJSON.read(workspace.read(path, maximumBytes: ProjectActivityFile.maximumBytes),
+                                                      named: "JSON file passed as \(key)") as? [String: Any],
                   let program = document["programPath"] as? String else { continue }
             sources.append(program)
         }

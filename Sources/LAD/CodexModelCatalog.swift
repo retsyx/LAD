@@ -307,7 +307,7 @@ private final class CodexCatalogJob: AgentCatalogLookup, @unchecked Sendable {
                         let detail = String(CodexAppServerClient.errorMessage(error).prefix(512))
                         throw AgentCatalogError.failed(detail)
                     }
-                    guard let result = object["result"] else { throw AgentCatalogError.invalidResponse }
+                    guard let result = object["result"] as? [String: Any] else { throw AgentCatalogError.invalidResponse }
                     return try JSONSerialization.data(withJSONObject: result)
                 }
                 _ = try pipes.step(until: deadline) { data in

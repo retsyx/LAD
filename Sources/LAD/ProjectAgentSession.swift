@@ -269,7 +269,7 @@ final class ProjectAgentSession {
         for key in tool?.host.sourceDocuments ?? [] {
             guard let path = values[key] as? String else { continue }
             let bytes = try workspace.read(path, maximumBytes: 2_000_000)
-            guard var edit = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+            guard var edit = try CheckedJSON.read(bytes, named: "JSON file passed as \(key)") as? [String: Any] else {
                 throw LADError.message("Upload the mesh edit as a JSON object.")
             }
             if let identity = edit.removeValue(forKey: "programID") {

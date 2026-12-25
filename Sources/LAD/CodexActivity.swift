@@ -78,7 +78,7 @@ enum CodexActivity {
     }
 
     static func json(_ value: Any) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: value,
+        guard (try? CheckedJSON.check(value, named: "event")) != nil, let data = try? JSONSerialization.data(withJSONObject: value,
             options: [.sortedKeys, .prettyPrinted, .fragmentsAllowed, .withoutEscapingSlashes]) else { return String(describing: value) }
         return String(decoding: data, as: UTF8.self)
     }

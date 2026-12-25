@@ -194,7 +194,7 @@ class NativeBridge:
         if name not in TOOL_NAMES or not isinstance(arguments, dict):
             raise ValueError("Unknown LAD tool or invalid arguments.")
         identity = str(uuid.uuid4())
-        data = json.dumps({"id": identity, "name": name, "arguments": arguments}, separators=(",", ":")).encode()
+        data = json.dumps({"id": identity, "name": name, "arguments": arguments}, separators=(",", ":"), allow_nan=False).encode()
         if len(data) > MAX_MESSAGE_BYTES:
             raise ValueError("The LAD tool request is too large; use file references.")
         temporary = identity + ".tmp"

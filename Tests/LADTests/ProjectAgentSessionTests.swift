@@ -236,6 +236,25 @@ final class ProjectAgentSessionTests: XCTestCase {
         } catch { XCTAssertTrue(error.localizedDescription.contains("storage limit"), error.localizedDescription) }
     }
 
+    /// LAD writes a copy of the edit with its file IDs replaced by paths.
+    @MainActor
+    func testAnUploadedEditLADCannotWriteAgainIsRefused() async throws {
+        let task = try session()
+        defer { task.cancel() }
+        for (edit, reason) in [
+            (#"{"kind":"body","values":{"height":-1e999}}"#, "The number at values.height in the JSON file passed as editPath is out of range."),
+            (#"{"kind":"body","values":{"height":1e999}}"#,
+             "The JSON file passed as editPath cannot be read: A number is out of range or has too many digits around line 1, column 34.")
+        ] {
+            let file = try await task.uploadFile(data: Data(edit.utf8), name: "edit.json")
+            do {
+                _ = try await task.call(name: "lad_mesh_try_edit", arguments: ["contextID": "context", "revisionID": "revision",
+                                                                               "editPath": try XCTUnwrap(file["fileID"])])
+                XCTFail("The edit was accepted")
+            } catch { XCTAssertEqual(error.localizedDescription, reason) }
+        }
+    }
+
     @MainActor
     private func session() throws -> ProjectAgentSession {
         try ProjectAgentSession(python: "/missing/python", threads: 1, current: nil, currentPreview: nil)

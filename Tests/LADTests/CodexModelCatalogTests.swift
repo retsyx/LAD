@@ -91,6 +91,18 @@ final class CodexModelCatalogTests: XCTestCase {
         XCTAssertFalse(catalog.isLoading)
     }
 
+    @MainActor
+    func testAnAnswerThatIsNoObjectIsAnInvalidResponse() async throws {
+        for answer in ["null", "3", "[]"] {
+            let fake = try FakeCatalog(responses: [Data(#"{"id":2,"result":\#(answer)}"#.utf8)], configuration: nil)
+            defer { fake.remove() }
+            let catalog = CodexModelCatalog()
+            await catalog.refresh(executable: fake.executable.path)
+            XCTAssertEqual(catalog.error, AgentCatalogError.invalidResponse.localizedDescription, answer)
+            XCTAssertTrue(catalog.models.isEmpty)
+        }
+    }
+
     /// The hanging program's own child keeps its output open.
     @MainActor
     func testChoosingAnotherProgramStopsLookupWithoutWaitingForDescendantEOF() async throws {

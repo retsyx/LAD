@@ -930,6 +930,28 @@ final class ExternalAgentServerTests: XCTestCase {
     }
 
     @MainActor
+    func testAToolCallWithANumberOutOfRangeIsRefused() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        let client = try fixture.server.access.create(name: "Agent", capabilities: [.read, .build]).client
+        let begun = try await begin(fixture.server, state: state, client: client)
+        let task = try XCTUnwrap(begun["taskID"] as? String)
+        for (name, arguments, place) in [
+            ("lad_render", #""jointPositions":{"hinge":-1e999}"#, "jointPositions.hinge"),
+            ("lad_mesh_compare", #""contextID":"c","targetID":"t","scope":{"box":[0,-1e999]}"#, "scope.box[1]")
+        ] {
+            let body = #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"\#(name)","arguments":{"taskID":"\#(task)",\#(arguments)}}}"#
+            let response = await fixture.server.handleMCP(LoopbackHTTPRequest(method: "POST", target: "/mcp", headers: [
+                "content-type": "application/json", "accept": "*/*", "mcp-protocol-version": "2025-11-25"], body: Data(body.utf8)), client: client)
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            XCTAssertEqual(reply["id"] as? Int, 7)
+            let error = try XCTUnwrap(reply["error"] as? [String: Any], String(describing: reply))
+            XCTAssertEqual(error["code"] as? Int, -32602)
+            XCTAssertEqual(error["message"] as? String, "The number at \(place) in the tool arguments is out of range.")
+        }
+    }
+
+    @MainActor
     private func uploadProgram(_ source: String, task: [String: Any], token: String) async throws -> String {
         var upload = URLRequest(url: try XCTUnwrap(URL(string: "\(try XCTUnwrap(task["uploadURL"] as? String))?name=program.py")))
         upload.httpMethod = "POST"; upload.httpBody = Data(source.utf8); upload.timeoutInterval = 10

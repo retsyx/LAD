@@ -49,6 +49,15 @@ class BridgeWaitTests(unittest.TestCase):
             finally:
                 closer.join()
 
+    def test_a_number_json_cannot_hold_is_refused_before_a_request_is_made(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = bridge_folder(Path(directory))
+            (control / 'closed').write_text('host ended')  # Nothing answers.
+            for number in ('-1e999', '1e999'):
+                with self.assertRaisesRegex(ValueError, 'Out of range float'):
+                    NativeBridge(Path(directory)).call('lad_render', {'jointPositions': {'hinge': json.loads(number)}})
+            self.assertEqual(list((control / 'requests').iterdir()), [])
+
     def test_agent_exit_ends_a_pending_call(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
