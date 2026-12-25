@@ -370,7 +370,9 @@ final class PromptImageAttachmentTests: XCTestCase {
                 XCTAssertEqual(fixture.editor.string, text, "\(name), \(drops)")
             }
         }
-        let attachment = try await Task.detached { try PromptAttachmentInput.images([PromptImagePayload(data: svg)]).attachments() }.value
+        let attachment = try await reportingError {
+            try await Task.detached { try PromptAttachmentInput.images([PromptImagePayload(data: svg)]).attachments() }.value
+        }
         XCTAssertEqual(attachment.first?.name, "Pasted image.png")
     }
 
@@ -378,7 +380,7 @@ final class PromptImageAttachmentTests: XCTestCase {
     @MainActor
     func testADrawingIsReadableOnItsCard() async throws {
         let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M0 12H24" stroke="black" stroke-width="8"/></svg>"#.utf8)
-        let drawing = try await Task.detached { try SourceImport.imageAttachment(data: svg, name: "Icon.svg") }.value
+        let drawing = try await reportingError { try await Task.detached { try SourceImport.imageAttachment(data: svg, name: "Icon.svg") }.value }
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             let host = NSHostingView(rootView: CardStrip(state: CardFixture(images: [drawing])))
             host.sizingOptions = []

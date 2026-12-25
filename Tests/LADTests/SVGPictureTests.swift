@@ -184,7 +184,7 @@ final class SVGPictureTests: XCTestCase {
         for (name, svg, reason) in cases {
             let start = ContinuousClock.now
             do {
-                _ = try await attachment(Data(svg.utf8))
+                _ = try await attempt(Data(svg.utf8))
                 XCTFail("Drew \(name).")
             } catch { XCTAssertEqual(error.localizedDescription, reason, name) }
             XCTAssertLessThan(ContinuousClock.now - start, .seconds(8), "\(name) must not take until the time limit.")
@@ -229,11 +229,32 @@ final class SVGPictureTests: XCTestCase {
 
     private static let compressed = "H4sIAAAAAAACA23MSw6AIAwA0as0PYBF3BngMoKUBD+Bxnp8de96Xsb1K8O91b17ZJFzJlLVQafhaJmsMYZegaAlCnu0CJxKZvE4YnAtLfKbYC21emwpIgX3LcID5SM+KmoAAAA="
 
-    private func attachment(_ data: Data, name: String = "Drawing.svg") async throws -> SourceAttachment {
+    private func attachment(_ data: Data, name: String = "Drawing.svg",
+                            file: StaticString = #filePath, line: UInt = #line) async throws -> SourceAttachment {
+        try await reportingError(file: file, line: line) { try await attempt(data, name: name) }
+    }
+
+    /// For a file that may be refused, as the test expects.
+    private func attempt(_ data: Data, name: String = "Drawing.svg") async throws -> SourceAttachment {
         try await Task.detached { try SourceImport.imageAttachment(data: data, name: name) }.value
     }
 
-    private func picture(of svg: Data) async throws -> Picture { try Picture(await attachment(svg)) }
+    private func picture(of svg: Data, file: StaticString = #filePath, line: UInt = #line) async throws -> Picture {
+        try Picture(await attachment(svg, file: file, line: line))
+    }
+}
+
+/// Records why the body failed, then throws on. XCTest can report an error
+/// thrown out of a test after WebKit drew as an unrelated SwiftUI one
+/// ("InvalidTransition"), which hides why a drawing failed.
+func reportingError<Value>(isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line,
+                           _ body: () async throws -> Value) async throws -> Value {
+    do {
+        return try await body()
+    } catch {
+        XCTFail(error.localizedDescription, file: file, line: line)
+        throw error
+    }
 }
 
 /// The pixels of an attached image.

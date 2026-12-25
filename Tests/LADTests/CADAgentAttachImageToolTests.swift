@@ -59,7 +59,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         let drawing = Data(#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 1"><rect width="1" height="1" fill="red"/></svg>"#.utf8)
         for name in ["drawing.svg", "drawing"] {
             let file = try fixture.write(drawing, name)
-            _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": file.path, "title": "Hinge drawing"])
+            _ = try await reportingError { try await tools.handle(name: "lad_attach_image", arguments: ["path": file.path, "title": "Hinge drawing"]) }
             let attached = try XCTUnwrap(tools.responseImages().last)
             XCTAssertEqual(attached.name, "Hinge drawing.png")
             let picture = try Picture(attached)
