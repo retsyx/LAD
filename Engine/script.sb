@@ -65,6 +65,11 @@
 (deny file-write-acl)
 (allow process-exec (literal (param "PYTHON")) (literal (param "ENTRY_PYTHON")))
 (allow signal (target self))
+; File numbers follow one another, so a program could go through them and have
+; the system name every file: fsgetpath (427) and fsgetpath_ext (217) check no
+; path. By number, since a name that some version of macOS does not know would
+; make it refuse the whole profile.
+(deny syscall-unix (syscall-number 217 427))
 ; Other processes stay hidden: their arguments and environments can hold keys.
 ; (deny default) does not cover process-info, and either deny rule below without
 ; the other still lets a program read them.

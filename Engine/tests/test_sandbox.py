@@ -190,6 +190,28 @@ result = cq.Workplane('XY').box(1,2,3)
 """
         self.assertAlmostEqual(self.build(source.replace("FOUND", repr(found)))["volume"], 6)
 
+    def test_file_numbers_do_not_lead_to_paths(self):
+        source = """
+import ctypes, os, struct
+libc = ctypes.CDLL(None, use_errno=True)
+output = os.environ['LAD_MODEL_OUTPUT']
+volume = ctypes.create_string_buffer(4096)
+assert libc.statfs(os.fsencode(output), volume) == 0
+volume = volume.raw[48:56]  # f_fsid
+def path(call, number):
+    found = ctypes.create_string_buffer(4096)
+    call(found, ctypes.c_size_t(4096), volume, ctypes.c_uint64(number), ctypes.c_uint32(0))
+    return found.value
+calls = {name: getattr(libc, name) for name in ('fsgetpath', 'fsgetpath_ext') if hasattr(libc, name)}
+assert 'fsgetpath' in calls
+found = [(name, path(call, number)) for name, call in calls.items() for number in (PRIVATE_NUMBER, os.stat(output).st_ino)]
+assert not any(path for name, path in found), f'The sandbox names files by their numbers: {found}'
+result = cq.Workplane('XY').box(1,2,3)
+"""
+        with tempfile.NamedTemporaryFile(prefix="LAD-sandbox-test-") as private:
+            preview = self.build(source.replace("PRIVATE_NUMBER", str(os.stat(private.name).st_ino)))
+        self.assertAlmostEqual(preview["volume"], 6)
+
     def test_a_program_cannot_take_back_that_it_started(self):
         # LAD then no longer blames its own installation for a failure.
         source = """
