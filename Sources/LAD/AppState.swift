@@ -2313,9 +2313,9 @@ final class AppState {
     private var demonstrationHighlightAdditions: (solids: Set<Int>, features: [CADFeatureID]) {
         guard let highlight = demonstrationDisplay?.highlight else { return ([], []) }
         let solids = highlight.solids.intersection(Set(0..<currentSolidCount)).subtracting(hiddenSolids).subtracting(selectedSolids)
-        let topology = displayedMesh?.topology
+        let topology = displayedMesh?.topology, selected = Set(selectedFeatures)
         let features = highlight.features.filter {
-            !selectedFeatures.contains($0) && !hiddenSolids.contains($0.solidIndex) && topology?.contains($0) == true
+            !selected.contains($0) && !hiddenSolids.contains($0.solidIndex) && topology?.contains($0) == true
         }
         return (solids, features)
     }

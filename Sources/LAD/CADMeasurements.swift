@@ -15,14 +15,14 @@ struct CADFeatureID: Codable, Hashable, Sendable, Identifiable {
     var id: String { "\(kind.rawValue):\(solidIndex):\(localIndex)" }
 }
 
-struct CADVertex: Codable, Sendable {
+struct CADVertex: Codable, Sendable, Identifiable {
     var id: CADFeatureID
     var position: [Double]
     /// Bounds only seams, such as a sphere's pole; neither drawn nor picked.
     var seam: Bool? = nil
 }
 
-struct CADEdge: Codable, Sendable {
+struct CADEdge: Codable, Sendable, Identifiable {
     var id: CADFeatureID
     var type: String
     var length: Double
@@ -47,7 +47,7 @@ struct CADEdge: Codable, Sendable {
     var seam: Bool? = nil
 }
 
-struct CADFace: Codable, Sendable {
+struct CADFace: Codable, Sendable, Identifiable {
     var id: CADFeatureID
     var type: String
     var area: Double
@@ -82,15 +82,29 @@ struct CADTopology: Codable, Sendable {
     var faces: [CADFace]
     var parts: [CADPart]
 
-    func vertex(for id: CADFeatureID) -> CADVertex? { vertices.first { $0.id == id } }
-    func edge(for id: CADFeatureID) -> CADEdge? { edges.first { $0.id == id } }
-    func face(for id: CADFeatureID) -> CADFace? { faces.first { $0.id == id } }
+    func vertex(for id: CADFeatureID) -> CADVertex? { vertices.feature(id) }
+    func edge(for id: CADFeatureID) -> CADEdge? { edges.feature(id) }
+    func face(for id: CADFeatureID) -> CADFace? { faces.feature(id) }
     func contains(_ id: CADFeatureID) -> Bool {
         switch id.kind {
         case .vertex: return vertex(for: id) != nil
         case .edge: return edge(for: id) != nil
         case .face: return face(for: id) != nil
         }
+    }
+}
+
+private extension Array where Element: Identifiable, Element.ID == CADFeatureID {
+    /// A build lists its features by part and index, so one is found without
+    /// going through those of a dense design. Features measured in a pose come
+    /// in the order of the request.
+    func feature(_ id: CADFeatureID) -> Element? {
+        var low = startIndex, high = endIndex
+        while low < high {
+            let middle = (low + high) / 2, other = self[middle].id
+            if (other.solidIndex, other.localIndex) < (id.solidIndex, id.localIndex) { low = middle + 1 } else { high = middle }
+        }
+        return low < endIndex && self[low].id == id ? self[low] : first { $0.id == id }
     }
 }
 

@@ -1593,7 +1593,7 @@ final class CADSceneView: NSView {
         func point(_ value: [Double]) -> SIMD3<Float> { SIMD3(Float(value[0]), Float(value[1]), Float(value[2])) }
         switch feature.kind {
         case .edge:
-            guard let edge = topology.edges.first(where: { $0.id == feature }) else { return nil }
+            guard let edge = topology.edge(for: feature) else { return nil }
             let points = edge.polyline.filter { validFeaturePoint($0) }.map(point)
             guard points.count > 1 else { return nil }
             var segments = [SIMD3<Float>]()
@@ -1601,7 +1601,7 @@ final class CADSceneView: NSView {
             for (start, end) in zip(points, points.dropFirst()) { segments += [start, end] }
             return CADHighlightBuffers.Seeds(device: device, points: segments, primitive: .line)
         case .vertex:
-            guard let vertex = topology.vertices.first(where: { $0.id == feature }), validFeaturePoint(vertex.position) else { return nil }
+            guard let vertex = topology.vertex(for: feature), validFeaturePoint(vertex.position) else { return nil }
             return CADHighlightBuffers.Seeds(device: device, points: [point(vertex.position)], primitive: .point)
         case .face:
             return nil

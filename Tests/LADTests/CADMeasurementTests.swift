@@ -151,6 +151,51 @@ final class CADMeasurementTests: XCTestCase {
         XCTAssertNoThrow(try CADMeasurements.validateTopology(large))
     }
 
+    func testFeaturesAreFoundInAnyOrder() throws {
+        // As a build lists them, and as they are measured in a pose.
+        let built = CADTopology(
+            vertices: (0..<3).flatMap { solid in (0..<4).map { CADVertex(id: id(.vertex, $0, solid: solid), position: [Double(solid), Double($0), 0]) } },
+            edges: (0..<3).flatMap { solid in (0..<5).map { CADEdge(id: id(.edge, $0, solid: solid), type: "LINE", length: Double(10 * solid + $0), polyline: []) } },
+            faces: (0..<3).flatMap { solid in (0..<6).map { CADFace(id: id(.face, $0, solid: solid), type: "PLANE", area: Double(10 * solid + $0), center: [0, 0, 0]) } },
+            parts: [])
+        var posed = built
+        posed.vertices = [7, 2, 11, 0].map { built.vertices[$0] }
+        posed.edges = built.edges.reversed()
+        posed.faces = [5, 17, 3, 12, 8].map { built.faces[$0] }
+        var one = built
+        one.edges = [built.edges[7]]
+        for (name, topology) in [("built", built), ("posed", posed), ("one edge", one), ("none", CADTopology(vertices: [], edges: [], faces: [], parts: []))] {
+            for solid in -1...3 {
+                for local in -1...6 {
+                    let vertex = id(.vertex, local, solid: solid), edge = id(.edge, local, solid: solid), face = id(.face, local, solid: solid)
+                    XCTAssertEqual(topology.vertex(for: vertex)?.position, topology.vertices.first { $0.id == vertex }?.position, name)
+                    XCTAssertEqual(topology.edge(for: edge)?.length, topology.edges.first { $0.id == edge }?.length, name)
+                    XCTAssertEqual(topology.face(for: face)?.area, topology.faces.first { $0.id == face }?.area, name)
+                    XCTAssertEqual([vertex, edge, face].map(topology.contains),
+                                   [topology.vertices.map(\.id).contains(vertex), topology.edges.map(\.id).contains(edge), topology.faces.map(\.id).contains(face)], name)
+                    XCTAssertNil(topology.vertex(for: edge)); XCTAssertNil(topology.edge(for: face)); XCTAssertNil(topology.face(for: vertex))
+                }
+            }
+        }
+    }
+
+    func testFindingAFeatureOfADenseDesignDoesNotGoThroughTheOthers() {
+        let count = 200_000, prototype = preview().topology!.edges[1]
+        let topology = CADTopology(vertices: [], edges: (0..<count).map { index in
+            var edge = prototype
+            edge.id = id(.edge, index)
+            return edge
+        }, faces: [], parts: [])
+        // Going through them would take many times the limit.
+        let deadline = ContinuousClock.now + .seconds(2)
+        var found = 0
+        while found < 2_000, ContinuousClock.now < deadline {
+            XCTAssertTrue(topology.contains(id(.edge, count - 1 - found)))
+            found += 1
+        }
+        XCTAssertEqual(found, 2_000)
+    }
+
     func testTopologyAndMeasurementsAreNeverEmbeddedInProjectArchives() throws {
         let revision = ProjectRevision(model: .bracket, preview: preview())
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())
@@ -240,7 +285,7 @@ final class CADMeasurementTests: XCTestCase {
         XCTAssertEqual(angle.fullPrecisionValue, "12.6789°")
     }
 
-    private func id(_ kind: CADFeatureKind, _ index: Int) -> CADFeatureID { CADFeatureID(kind: kind, solidIndex: 0, localIndex: index) }
+    private func id(_ kind: CADFeatureKind, _ index: Int, solid: Int = 0) -> CADFeatureID { CADFeatureID(kind: kind, solidIndex: solid, localIndex: index) }
 
     private func values(_ report: CADMeasurementReport, _ key: String) throws -> [Double] {
         try XCTUnwrap(report.metrics.first { $0.id == key }, key).values
