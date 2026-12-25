@@ -66,10 +66,11 @@ final class AgentGuidanceTests: XCTestCase {
         defer { failing.remove() }
         try failing.saveThread(instructions: Self.old)
         // The app-server ends before it answers: the thread received nothing.
+        let unreached = try earlierSession(in: cache, vendor: .codex, session: "thread", guidance: nil)
         try failing.failNextResume()
-        for _ in 0..<2 {
+        for (key, service) in [(unreached, CodexService(sessions: cache)), (project, service)] {
             do {
-                try await request("Add a hole", service, project, failing.executable)
+                try await request("Add a hole", service, key, failing.executable)
                 XCTFail("The request must fail.")
             } catch {}
         }
@@ -92,13 +93,15 @@ final class AgentGuidanceTests: XCTestCase {
         do { try await running.value; XCTFail("The request must stop.") } catch {}
         stopping.endConversation()
 
-        for (key, thread) in [(project, failing), (other, slow)] {
+        for (key, thread, methods) in [(project, failing, ["thread/resume"]), (other, slow, ["thread/resume"]),
+                                       (unreached, nil, ["thread/resume", "thread/inject_items"])] {
             let again = try FakeCodex(responseJSON: Self.reply, delay: 0.01, resumable: true)
             defer { again.remove() }
-            try FileManager.default.copyItem(at: thread.modelContextURL, to: again.modelContextURL)
+            if let thread { try FileManager.default.copyItem(at: thread.modelContextURL, to: again.modelContextURL) }
+            else { try again.saveThread(instructions: Self.old) }
             let reopened = CodexService(sessions: AgentSessionCache(directory: cache.directory))
             try await request("Try again", reopened, key, again.executable)
-            XCTAssertEqual(try threadMethods(again), ["thread/resume"])
+            XCTAssertEqual(try threadMethods(again), methods)
             XCTAssertEqual(try again.modelInstructions().count, 2)
             reopened.endConversation()
         }
@@ -116,6 +119,26 @@ final class AgentGuidanceTests: XCTestCase {
         XCTAssertEqual(try threadMethods(fixture), ["thread/resume", "thread/inject_items", "thread/start", "thread/resume"])
         XCTAssertEqual(try fixture.modelInstructions(), [try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)])
         XCTAssertEqual(try fixture.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2)
+        service.endConversation()
+    }
+
+    @MainActor
+    func testASessionThatCodexFailsToUpdateIsKept() async throws {
+        let cache = AgentSessionCache(directory: try folder())
+        let fixture = try FakeCodex(responseJSON: Self.reply, delay: 0.01, resumable: true)
+        defer { fixture.remove() }
+        let project = try earlierSession(in: cache, vendor: .codex, session: "thread", guidance: nil)
+        try fixture.saveThread(instructions: Self.old)
+        let service = CodexService(sessions: cache)
+        try fixture.refuse("thread/inject_items", code: -32603, message: "failed to record items: No space left on device (os error 28)")
+        do {
+            try await request("Add a hole", service, project, fixture.executable)
+            XCTFail("The request must fail.")
+        } catch { XCTAssertEqual(error.localizedDescription, "failed to record items: No space left on device (os error 28)") }
+        try fixture.refuseNothing()
+        try await request("Add a hole", service, project, fixture.executable)
+        XCTAssertEqual(try threadMethods(fixture), ["thread/resume", "thread/inject_items", "thread/resume", "thread/inject_items"])
+        XCTAssertEqual(try fixture.modelInstructions().count, 2)
         service.endConversation()
     }
 

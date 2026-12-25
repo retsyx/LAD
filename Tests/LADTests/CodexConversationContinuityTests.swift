@@ -82,7 +82,7 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertEqual(result, .response("Ready."))
         let notice = try XCTUnwrap(capture.events.first { $0.title == "Earlier session not resumed" },
                                    "The task audit must show that the request continued in a new session.")
-        XCTAssertTrue(notice.output?.contains("No saved thread was found.") == true)
+        XCTAssertTrue(notice.output?.contains("no rollout found for thread id thread") == true)
         XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/start"])
         XCTAssertEqual(try fixture.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2,
                        "The request runs once, in the new conversation.")
@@ -94,6 +94,153 @@ final class CodexConversationContinuityTests: XCTestCase {
         XCTAssertNotEqual(replacement, original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
         try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    /// Only a session that does not exist is replaced at once. The other errors
+    /// are those of Codex 0.179.0, and can end without the session's loss.
+    @MainActor
+    func testASessionThatIsNotMissingIsKeptWhenItCannotBeResumed() async throws {
+        let refusals: [(Int, String)] = [
+            (-32603, "failed to read thread: Permission denied (os error 13)"),
+            (-32600, "failed to load configuration: invalid transport"),
+            (-32600, "session thread is archived. Run `codex unarchive thread` to unarchive it first."),
+            (-32600, "This chat uses model provider “gateway”, which is no longer configured."),
+            (-32603, "error resuming thread: Fatal error: Failed to initialize session: required MCP servers failed to initialize: lad"),
+            (-32600, "thread thread is closing; retry after it has closed"),
+        ]
+        for (code, message) in refusals {
+            let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
+            defer { fixture.remove() }
+            let service = CodexService(sessions: nil), capture = ConversationActivityCapture()
+            _ = try await service.generate(prompt: "Analyze the attached board", current: nil, history: [],
+                executable: fixture.executable.path, model: "", onProgress: { _ in })
+            let workspace = try workingDirectory(fixture)
+
+            try fixture.refuse("thread/resume", code: code, message: message)
+            do {
+                _ = try await service.generate(prompt: "Add mounting holes", current: nil, history: [],
+                    executable: fixture.executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) })
+                XCTFail("The request must fail: \(message)")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, message)
+            }
+            XCTAssertFalse(capture.events.contains { $0.title == "Earlier session not resumed" }, message)
+            XCTAssertEqual(try threadMethods(fixture).filter { $0 == "thread/start" }.count, 1, message)
+
+            try fixture.refuseNothing()
+            _ = try await service.generate(prompt: "Add mounting holes", current: nil, history: [],
+                executable: fixture.executable.path, model: "", onProgress: { _ in })
+            XCTAssertEqual(try fixture.threadRequest()["threadId"] as? String, "thread", message)
+            XCTAssertEqual(try workingDirectory(fixture), workspace, message)
+            try fixture.assertJobWasCleanedUp(ending: service)
+        }
+    }
+
+    /// A damaged session fails every time, so a design must not depend on it.
+    @MainActor
+    func testASessionThatCanNeverBeResumedIsReplacedAtTheNextRequest() async throws {
+        let fixture = try FakeCodex(responseJSON: try reply("Ready."), delay: 0.01, resumable: true)
+        defer { fixture.remove() }
+        let service = CodexService(), capture = ConversationActivityCapture()
+        func generate(_ prompt: String) async throws -> CodexProjectResult {
+            try await service.generate(prompt: prompt, current: nil, history: [], executable: fixture.executable.path, model: "",
+                onProgress: { _ in }, onActivity: { capture.append($0) })
+        }
+        _ = try await generate("Analyze the attached board")
+        let original = try workingDirectory(fixture)
+        try fixture.refuse("thread/resume", code: -32603, message: "failed to read thread: rollout is empty")
+        do {
+            _ = try await generate("Add mounting holes")
+            XCTFail("The first failure keeps the session.")
+        } catch { XCTAssertEqual(error.localizedDescription, "failed to read thread: rollout is empty") }
+        let result = try await generate("Add mounting holes")
+        XCTAssertEqual(result, .response("Ready."))
+        XCTAssertTrue(capture.events.contains { $0.title == "Session failed again" && $0.output?.contains("rollout is empty") == true })
+        XCTAssertEqual(try threadMethods(fixture), ["thread/start", "thread/resume", "thread/resume", "thread/start"])
+        XCTAssertNotEqual(try workingDirectory(fixture), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+
+        try fixture.refuseNothing()
+        _ = try await generate("Add a lid")
+        XCTAssertEqual(try threadMethods(fixture).last, "thread/resume", "The new session became the design's conversation.")
+        try fixture.assertJobWasCleanedUp(ending: service)
+    }
+
+    /// What keeps every session from starting is no reason to give one up.
+    @MainActor
+    func testASessionIsKeptWhenANewOneCannotStartEither() async throws {
+        for vendor in AgentVendor.allCases {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Unstartable-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let executable = directory.appendingPathComponent(vendor.rawValue), started = directory.appendingPathComponent("started")
+            try Data("""
+            #!/usr/bin/python3
+            import sys
+            if sys.argv[1:] == ['--version']: print('2.1.357 (Claude Code)'); sys.exit(0)
+            with open('\(started.path)', 'a') as file: file.write('started\\n')
+            sys.stderr.write('The configuration is damaged.\\n'); sys.exit(1)
+            """.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let cache = AgentSessionCache(directory: directory.appendingPathComponent("Agents"))
+            let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+            let earlier = try AgentConversation(vendor: vendor, in: cache.directory)
+            earlier.sessionID = "session-0"
+            cache.store(earlier, for: project)
+            let service = CodexService(sessions: cache)
+            // The second failure in a row also tries a new session, the third does not.
+            for (request, starts) in [(1, 1), (2, 3), (3, 4)] {
+                do {
+                    _ = try await service.generate(vendor: vendor, project: project, prompt: "Add mounting holes", current: nil,
+                        history: [], executable: executable.path, model: "", onProgress: { _ in })
+                    XCTFail("\(vendor.rawValue), request \(request)")
+                } catch { XCTAssertTrue(error.localizedDescription.contains("The configuration is damaged."), "\(error)") }
+                XCTAssertEqual(try String(contentsOf: started, encoding: .utf8).split(separator: "\n").count, starts, "\(vendor.rawValue), request \(request)")
+                XCTAssertEqual(cache.entries.map(\.sessionID), ["session-0"], "\(vendor.rawValue), request \(request)")
+            }
+            service.endConversation()
+        }
+    }
+
+    /// Claude Code itself reports a damaged session as one it does not have.
+    /// Whatever else keeps it from resuming one ends its process.
+    @MainActor
+    func testAClaudeSessionThatIsNotMissingIsKeptUntilANewOneTakesTheRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-Unresumable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("claude")
+        try Data("""
+        #!/usr/bin/python3
+        import json, sys
+        if sys.argv[1:] == ['--version']: print('2.1.357 (Claude Code)'); sys.exit(0)
+        if '--resume' in sys.argv: sys.stderr.write('Error: the session cannot be read.\\n'); sys.exit(1)
+        def send(item): print(json.dumps(item), flush=True)
+        frame = json.loads(sys.stdin.readline())
+        send({'type': 'system', 'subtype': 'init', 'session_id': 'session-1', 'mcp_servers': [{'name': 'lad', 'status': 'connected'}]})
+        send({'type': 'command_lifecycle', 'command_uuid': frame['uuid'], 'state': 'started'})
+        output = {'status': 'message', 'message': 'Ready.', 'model': None}
+        send({'type': 'result', 'subtype': 'success', 'is_error': False, 'structured_output': output, 'num_turns': 1})
+        for line in sys.stdin: pass
+        """.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let cache = AgentSessionCache(directory: directory.appendingPathComponent("Agents"))
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let earlier = try AgentConversation(vendor: .claude, in: cache.directory)
+        earlier.sessionID = "session-0"
+        cache.store(earlier, for: project)
+        let service = CodexService(sessions: cache)
+        func generate() async throws -> CodexProjectResult {
+            try await service.generate(vendor: .claude, project: project, prompt: "Add mounting holes", current: nil, history: [],
+                executable: executable.path, model: "", onProgress: { _ in })
+        }
+        do { _ = try await generate(); XCTFail("The first failure keeps the session.") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("the session cannot be read"), "\(error)") }
+        XCTAssertEqual(cache.entries.map(\.sessionID), ["session-0"])
+        let result = try await generate()
+        XCTAssertEqual(result, .response("Ready."))
+        XCTAssertEqual(cache.entries.map(\.sessionID), ["session-1"])
+        service.endConversation()
     }
 
     /// Claude Code ends without reading a request that needs a session it does

@@ -436,10 +436,7 @@ final class CodexAppServerJob: @unchecked Sendable {
                 return
             }
             if request.purpose == .interrupt { return }
-            // The app-server refused to resume the saved thread or to update its
-            // instructions, so nothing has started. Failures before it answers
-            // leave the thread to resume.
-            if request.purpose == .threadStart || request.purpose == .instructionsUpdate, resumeThreadID != nil {
+            if resumeThreadID != nil, Self.isThreadUnavailable(error, purpose: request.purpose) {
                 throw AgentConversationUnavailable(reason: .missing, detail: message)
             }
             throw CodexError.failed(message)
@@ -508,6 +505,18 @@ final class CodexAppServerJob: @unchecked Sendable {
             }
             request.continuation?.resume(returning: accepted)
         case .interrupt: break
+        }
+    }
+
+    /// Whether Codex refused to resume the thread because it does not have it,
+    /// which it says only in words, or to update its instructions because this
+    /// release cannot. Other errors, such as a file that cannot be read or a
+    /// damaged configuration, leave the thread to resume.
+    private static func isThreadUnavailable(_ error: [String: Any], purpose: Purpose) -> Bool {
+        switch purpose {
+        case .threadStart: return (error["message"] as? String)?.contains("no rollout found for thread id") == true
+        case .instructionsUpdate: return [-32600, -32601, -32602].contains(error["code"] as? Int)
+        default: return false
         }
     }
 

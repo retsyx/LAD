@@ -202,7 +202,7 @@ final class AgentConversation: @unchecked Sendable {
     /// did not reach the session. The session's knowledge ends at the latest
     /// user message up to this one; nil while every request reached it.
     var unreceivedAfter: UUID?
-    /// Requests in a row that the session received and then failed.
+    /// Requests in a row that failed in the session or could not resume it.
     var failedRequests = 0
     /// The digest of the guidance the session received last (`AgentGuidance`);
     /// nil when it is not known.

@@ -22,6 +22,8 @@ struct FakeCodex {
     /// While this file exists, the next thread/resume exits the app-server
     /// before it answers.
     let failNextResumeURL: URL
+    /// While this file exists, the app-server refuses the request it names.
+    let refusalURL: URL
     /// What the thread's model sees, as Codex 0.179 keeps it: a thread gives
     /// the developer instructions of its first turn, and ignores those of a
     /// later resume until it compacts its context. Items that a client injects
@@ -61,6 +63,7 @@ struct FakeCodex {
         steeringURL = directory.appendingPathComponent("steering.jsonl")
         steeringReleaseURL = directory.appendingPathComponent("steering-release")
         failNextResumeURL = directory.appendingPathComponent("fail-next-resume")
+        refusalURL = directory.appendingPathComponent("refusal.json")
         modelContextURL = directory.appendingPathComponent("model-context.json")
         compactNextTurnURL = directory.appendingPathComponent("compact-next-turn")
         turnSettingsURL = directory.appendingPathComponent("turn-settings.jsonl")
@@ -68,7 +71,7 @@ struct FakeCodex {
             "inputPath": inputURL.path, "argumentsPath": argumentsURL.path, "capturePath": captureURL.path,
             "workingPath": workingDirectoryURL.path, "threadPath": threadRequestURL.path,
             "turnPath": turnRequestURL.path, "rpcPath": rpcRequestsURL.path, "steeringPath": steeringURL.path,
-            "steeringReleasePath": steeringReleaseURL.path, "failResumePath": failNextResumeURL.path,
+            "steeringReleasePath": steeringReleaseURL.path, "failResumePath": failNextResumeURL.path, "refusalPath": refusalURL.path,
             "contextPath": modelContextURL.path, "compactPath": compactNextTurnURL.path,
             "settingsPath": turnSettingsURL.path,
             "delay": delay, "steeringMode": steeringMode, "resumable": resumable, "injectsItems": injectsItems,
@@ -106,6 +109,13 @@ struct FakeCodex {
     func failNextResume() throws {
         try Data().write(to: failNextResumeURL)
     }
+
+    /// From now on the app-server answers this method with an error.
+    func refuse(_ method: String, code: Int, message: String) throws {
+        try JSONSerialization.data(withJSONObject: ["method": method, "error": ["code": code, "message": message]]).write(to: refusalURL)
+    }
+
+    func refuseNothing() throws { try FileManager.default.removeItem(at: refusalURL) }
 
     func compactNextTurn() throws {
         try Data().write(to: compactNextTurnURL)
@@ -370,7 +380,10 @@ try:
         record(CONFIG['rpcPath'],request,True)
         if 'id' not in request:continue
         identity=request['id'];method=request.get('method');params=request.get('params',{})
-        if method=='initialize':reply(identity,{})
+        refusal=pathlib.Path(CONFIG['refusalPath'])
+        refusal=json.loads(refusal.read_text()) if refusal.exists() else {}
+        if method==refusal.get('method'):frame({'id':identity,'error':refusal['error']})
+        elif method=='initialize':reply(identity,{})
         elif method=='config/read':reply(identity,{'config':{}})
         elif method=='thread/start':
             record(CONFIG['threadPath'],params)
@@ -388,7 +401,7 @@ try:
             thread_instructions=params.get('developerInstructions','')
             use_settings(params)
             if CONFIG['resumable'] and params.get('threadId')==thread_id:reply(identity,{'thread':{'id':thread_id}})
-            else:frame({'id':identity,'error':{'code':-32600,'message':'No saved thread was found.'}})
+            else:frame({'id':identity,'error':{'code':-32600,'message':'no rollout found for thread id %s'%params.get('threadId')}})
         elif method=='thread/inject_items' and CONFIG['injectsItems']:
             save_context(model_context()+[[entry['role'],entry['content'][0]['text']] for entry in params['items']])
             reply(identity,{})

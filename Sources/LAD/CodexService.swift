@@ -234,7 +234,7 @@ final class CodexService {
 
         let userTexts = history.filter { $0.role == "user" }.map(\.content) + (repairing ? [] : [prompt])
 
-        // How the latest attempt's agent ended a request it took in.
+        // How the latest attempt's agent ended.
         var agentOutcome: TaskOutcome?
 
         func runTurn(in conversation: AgentConversation, adding added: [AddedInformation] = []) async throws -> CodexProjectResult {
@@ -501,7 +501,7 @@ final class CodexService {
                     // the design's next request continues it.
                     let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
                     record(job, guidance: guidance, in: conversation, project: project, outcome: outcome)
-                    if job.receivedRequest { agentOutcome = outcome }
+                    agentOutcome = outcome
                     guard let error = error as? CodexError else { throw error }
                     let diagnostic = error.localizedDescription
                     let lower = diagnostic.lowercased()
@@ -563,8 +563,8 @@ final class CodexService {
             conversation = fresh
             return try await runTask(in: fresh, adding: addedInformation)
         } catch let failure where agentOutcome == .failed && continuing.failedRequests >= 2 {
-            // The session keeps failing requests it takes in. A new session
-            // that completes this one replaces it; otherwise it continues.
+            // The session keeps failing its requests, or cannot be resumed. A new
+            // session that completes this one replaces it; otherwise it continues.
             try Task.checkCancellation()
             await additionsSettle()
             onActivity(ProjectActivityEvent(id: "server:conversation:\(UUID().uuidString)", category: "lifecycle",
@@ -628,11 +628,12 @@ final class CodexService {
             conversation.guidance = guidance.digest
             // The session works: it completed a response in this task.
             if !job.earlierResponses.isEmpty { conversation.failedRequests = 0 }
-            switch outcome {
-            case .completed: conversation.failedRequests = 0
-            case .failed: conversation.failedRequests += 1
-            case .stopped: break
-            }
+        }
+        switch outcome {
+        case .completed: conversation.failedRequests = 0
+        // Also when the agent could not resume it for the request.
+        case .failed where conversation.sessionID != nil: conversation.failedRequests += 1
+        case .failed, .stopped: break
         }
         if self.conversation === conversation, let project { sessions?.store(conversation, for: project) }
     }
