@@ -218,16 +218,58 @@ final class ViewportNavigationTests: XCTestCase {
         view.rightMouseUp(with: try event(.rightMouseUp, x: 340, y: 190))
     }
 
+    /// Every view that input can reach is one that an agent can reproduce.
+    @MainActor
+    func testInputStopsWhereACameraArgumentWould() async throws {
+        for projection in ViewportProjectionMode.allCases {
+            let view = try await readyView(projection: projection)
+            func assertInRange(_ step: String, atLimit: Bool, line: UInt = #line) throws {
+                let viewport = try XCTUnwrap(view.requestViewport())
+                let reach = simd_reduce_max(simd_max(simd_abs(viewport.rig.position), simd_abs(viewport.rig.target)))
+                XCTAssertLessThanOrEqual(reach, 1_000_000, "\(projection) \(step)", line: line)
+                if atLimit { XCTAssertGreaterThan(reach, 999_999, "\(projection) \(step)", line: line) }
+                XCTAssertNoThrow(try CADAgentCamera.reproducing(viewport.rig).validate(), line: line)
+                XCTAssertNoThrow(try ProjectRequestView(revisionID: UUID(), viewport: viewport).validate(), line: line)
+            }
+            let zoomOut = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                                wheel1: -200, wheel2: 0, wheel3: 0))
+            for _ in 0..<20 { view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: zoomOut))) }
+            try assertInRange("scroll", atLimit: true)
+            view.rightMouseDown(with: try event(.rightMouseDown, x: 40, y: 440))
+            for step in 1...40 {
+                view.rightMouseDragged(with: try event(.rightMouseDragged, x: 40 + CGFloat(step) * 12, y: 440 - CGFloat(step) * 5))
+                try assertInRange("orbit", atLimit: false)
+            }
+            view.rightMouseUp(with: try event(.rightMouseUp, x: 520, y: 240))
+            for face in [ViewportCubeFace.top, .front, .right] {
+                view.selectOrientationCubeFace(face)
+                try assertInRange("face", atLimit: false)
+                for _ in 0..<20 { view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: zoomOut))) }
+                view.otherMouseDown(with: try event(.otherMouseDown, x: 20, y: 200))
+                view.otherMouseDragged(with: try event(.otherMouseDragged, x: 620, y: 300))
+                view.otherMouseUp(with: try event(.otherMouseUp, x: 620, y: 300))
+                try assertInRange("pan", atLimit: true)
+            }
+            for action in [ViewportCommand.Action.isometric, .bottom, .back, .left] {
+                view.update(mesh: Self.square, mode: .edges, grid: false, command: ViewportCommand(action),
+                            selectedSolids: [], hiddenSolids: [], projection: projection)
+                try assertInRange("command", atLimit: false)
+                XCTAssertGreaterThan(view.cameraRig.distance, 250_000, "\(projection) \(action) must not zoom in to the target.")
+            }
+        }
+    }
+
+    private static let square = PreviewMesh(vertices: [[-10, -10, 0], [10, -10, 0], [10, 10, 0], [-10, 10, 0]],
+        triangles: [[0, 1, 2], [0, 2, 3]], edges: [[-10, -10, 0, 10, -10, 0]],
+        bounds: [-10, -10, 0, 10, 10, 0], volume: 1, area: 400, solids: 1, faces: 1,
+        buildSeconds: 0, threads: 1, stepPath: "/tmp/viewport-navigation-test",
+        triangleSolids: [0, 0], edgeSolids: [0])
+
     @MainActor
     private func readyView(projection: ViewportProjectionMode = .perspective) async throws -> CADSceneView {
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
-        let preview = PreviewMesh(vertices: [[-10, -10, 0], [10, -10, 0], [10, 10, 0], [-10, 10, 0]],
-            triangles: [[0, 1, 2], [0, 2, 3]], edges: [[-10, -10, 0, 10, -10, 0]],
-            bounds: [-10, -10, 0, 10, 10, 0], volume: 1, area: 400, solids: 1, faces: 1,
-            buildSeconds: 0, threads: 1, stepPath: "/tmp/viewport-navigation-test",
-            triangleSolids: [0, 0], edgeSolids: [0])
-        view.update(mesh: preview, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+        view.update(mesh: Self.square, mode: .edges, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
                     projection: projection)
         view.layout()
         let deadline = ContinuousClock.now + .seconds(10)

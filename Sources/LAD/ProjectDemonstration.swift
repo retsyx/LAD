@@ -63,7 +63,7 @@ struct ProjectDemonstrationCamera: Codable, Sendable, Equatable {
     }
 
     var isValid: Bool {
-        target.count == 3 && target.allSatisfy { $0.isFinite && abs($0) <= CADAgentCamera.maximumCoordinate } &&
+        target.count == 3 && target.allSatisfy { $0.isFinite && abs($0) <= CameraRig.maximumCoordinate } &&
             [yaw, elevation, roll].allSatisfy { $0.isFinite && abs($0) <= 1e6 } &&
             distance.isFinite && distance > 0 && distance <= 1e9
     }
@@ -82,7 +82,10 @@ struct ProjectDemonstrationCameraRequest: Sendable, Equatable {
     /// same at its target in either projection; `ProjectDemonstration.framed`
     /// fits other viewport shapes.
     func resolved(bounds: [Double]) throws -> ProjectDemonstrationCamera {
-        ProjectDemonstrationCamera(try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig)
+        var rig = try camera.resolved(view: view, bounds: bounds, width: 1_024, height: 768, orthographic: false).rig
+        // As far out as the viewport can show it.
+        rig.keepInRange()
+        return ProjectDemonstrationCamera(rig)
     }
 }
 
@@ -605,7 +608,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 throw LADError.message("Step \(number) has an invalid camera, section or pose.")
             }
             guard (step.explodeOffsets ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.value.count == 3 &&
-                      $0.value.allSatisfy { $0.isFinite && abs($0) <= CADAgentCamera.maximumCoordinate } }) else {
+                      $0.value.allSatisfy { $0.isFinite && abs($0) <= CameraRig.maximumCoordinate } }) else {
                 throw LADError.message("Step \(number) has an invalid explode offset.")
             }
             for group in step.highlight ?? [] {
@@ -616,7 +619,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             }
             func end(_ end: ProjectDemonstrationDimension.End) -> Bool {
                 (end.part == nil) != (end.feature == nil) && end.point.count == 3 &&
-                    end.point.allSatisfy { $0.isFinite && abs($0) <= CADAgentCamera.maximumCoordinate }
+                    end.point.allSatisfy { $0.isFinite && abs($0) <= CameraRig.maximumCoordinate }
             }
             guard (step.dimensions ?? []).count <= ProjectDemonstrationDimension.maximumPerStep,
                   (step.dimensions ?? []).allSatisfy({ dimension in

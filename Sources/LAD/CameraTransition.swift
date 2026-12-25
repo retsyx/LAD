@@ -34,6 +34,7 @@ struct CameraTransition {
         let relative = offset(from) * (1 - amount) + offset(to) * amount
         rig.target = rig.orbitCenter + rig.distance
             * (rig.right * relative.x + rig.up * relative.y + rig.backward * relative.z)
+        rig.keepInRange(orAsFarAs: [from, to])
         return rig
     }
 }

@@ -2416,7 +2416,7 @@ final class CADAgentTools {
             spec.explode = try list.map { item in
                 guard let group = item as? [String: Any], let offset = group["offset"] as? [Any], offset.count == 3,
                       let numbers = offset as? [NSNumber], numbers.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() &&
-                          $0.doubleValue.isFinite && abs($0.doubleValue) <= CADAgentCamera.maximumCoordinate }) else {
+                          $0.doubleValue.isFinite && abs($0.doubleValue) <= CameraRig.maximumCoordinate }) else {
                     throw LADError.message("Each explode group is {parts, offset} with an [x, y, z] offset in millimetres.")
                 }
                 try allowed(group, ["parts", "offset"])

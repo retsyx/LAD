@@ -955,6 +955,7 @@ final class CADSceneView: NSView {
         zoomAnchor = nil
         needsInitialFit = false
         rig = camera.rig(on: rig)
+        rig.keepInRange()
         applyCamera()
     }
 
@@ -2026,6 +2027,7 @@ final class CADSceneView: NSView {
             var restored = camera
             restored.usesOrthographicProjection = rig.usesOrthographicProjection
             restored.adoptBounds(fittingBounds)
+            restored.keepInRange()
             rig = restored
             if let section { retainedSectionPlane = section }
             applyCamera()
@@ -2048,6 +2050,7 @@ final class CADSceneView: NSView {
         case .top: rig.yaw = -.pi / 2; rig.elevation = .pi / 2 - 0.00001
         case .bottom: rig.yaw = -.pi / 2; rig.elevation = -.pi / 2 + 0.00001
         }
+        rig.keepInRange()
         applyCamera()
     }
 

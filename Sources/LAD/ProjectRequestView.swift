@@ -274,7 +274,7 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         if let viewport {
             guard [viewport.width, viewport.height].allSatisfy({ $0.isFinite && (1...100_000).contains($0) }),
                   viewport.scale.isFinite, (0.25...16).contains(viewport.scale),
-                  viewport.target.count == 3, vector(viewport.target),
+                  viewport.target.count == 3, viewport.target.allSatisfy({ finite($0, within: 1e9) }),
                   [viewport.yaw, viewport.elevation, viewport.roll].allSatisfy({ finite($0, within: 1e6) }),
                   viewport.distance.isFinite, viewport.distance > 0, viewport.distance <= 1e9 else { throw invalid() }
             if let section = viewport.section {

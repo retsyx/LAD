@@ -13,10 +13,12 @@ struct CADAgentCamera: Sendable, Equatable {
     /// Magnification relative to automatic fit, or the explicitly supplied eye.
     /// Perspective dollies; orthographic keeps the eye and changes its scale.
     var zoom: Double = 1
+    /// How far from the origin the position and target can be on each axis.
+    /// Only a view of a design too large for the camera's usual range needs more.
+    private(set) var maximumCoordinate = CameraRig.maximumCoordinate
 
     static let minimumZoom = 0.000001
     static let maximumZoom = 1_000_000.0
-    static let maximumCoordinate = 1_000_000.0
 
     var isCustom: Bool {
         yawDegrees != nil || elevationDegrees != nil || rollDegrees != 0 ||
@@ -33,8 +35,10 @@ struct CADAgentCamera: Sendable, Equatable {
         level.yaw = atan2(backward.y, backward.x)
         level.elevation = atan2(backward.z, hypot(backward.x, backward.y))
         let roll = atan2(-simd_dot(rig.right, level.up), simd_dot(rig.right, level.right))
-        return CADAgentCamera(rollDegrees: roll * 180 / .pi, position: [position.x, position.y, position.z],
-                              target: [target.x, target.y, target.z])
+        var camera = CADAgentCamera(rollDegrees: roll * 180 / .pi, position: [position.x, position.y, position.z],
+                                    target: [target.x, target.y, target.z])
+        camera.maximumCoordinate = max(camera.maximumCoordinate, simd_reduce_max(simd_max(simd_abs(position), simd_abs(target))))
+        return camera
     }
 
     func validate() throws {
@@ -47,7 +51,7 @@ struct CADAgentCamera: Sendable, Equatable {
             throw LADError.message("Camera zoom must be between 0.000001 and 1,000,000; 1 uses the automatic fit or explicit camera position.")
         }
         for point in [position, target].compactMap({ $0 }) {
-            guard point.count == 3, point.allSatisfy({ $0.isFinite && abs($0) <= Self.maximumCoordinate }) else {
+            guard point.count == 3, point.allSatisfy({ $0.isFinite && abs($0) <= maximumCoordinate }) else {
                 throw LADError.message("Camera positions and targets must contain three finite millimetre coordinates between −1,000,000 and 1,000,000.")
             }
         }
