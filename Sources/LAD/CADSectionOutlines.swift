@@ -47,9 +47,11 @@ struct CADSectionOutlines {
         let height: Double
         /// How far it strays from the displayed outline, at most.
         let stray: Double
+        /// How far it may be from the exact outline.
+        let doubt: Double
 
         init(outline: Int, triangle: Int?, side: Int, start: SIMD2<Double>, startNormal: SIMD2<Double>, end: SIMD2<Double>,
-             endNormal: SIMD2<Double>, moved: Double) {
+             endNormal: SIMD2<Double>, moved: Double, doubt: Double) {
             self.outline = outline
             self.triangle = triangle
             self.side = side
@@ -62,6 +64,7 @@ struct CADSectionOutlines {
             height = !isBent ? 0 : 0.6 * max(abs(simd_dot(chord, startNormal)), abs(simd_dot(chord, endNormal)))
                 / (1 + simd_length(startNormal + endNormal) / 2)
             stray = height + moved
+            self.doubt = doubt
         }
 
         /// `share` is the place on the chord that the point lies beside.
@@ -204,7 +207,7 @@ struct CADSectionOutlines {
             nodes.append(Node(place: place))
             return nodes.count - 1
         }
-        var ends = [(start: (node: Int, normal: SIMD2<Double>), end: (node: Int, normal: SIMD2<Double>), side: Int, triangle: Int?)]()
+        var ends = [(start: (node: Int, normal: SIMD2<Double>), end: (node: Int, normal: SIMD2<Double>), side: Int, triangle: Int?, doubt: Double)]()
         ends.reserveCapacity(segments.count)
         var bends = [Double]()
         bends.reserveCapacity(segments.count)
@@ -218,6 +221,8 @@ struct CADSectionOutlines {
                 let error = 0.1 * max(abs(simd_dot(chord, first.normal)), abs(simd_dot(chord, second.normal))) * (1 - simd_dot(first.normal, second.normal))
                 first.inset += error
                 second.inset += error
+                first.doubt += 4 * error
+                second.doubt += 4 * error
             }
             first.bend = simd_dot(second.normal - first.normal, chord) / simd_length_squared(chord)
             second.bend = first.bend
@@ -229,7 +234,7 @@ struct CADSectionOutlines {
             nodes[end].add(second, of: index)
             bends.append(first.bend)
             ends.append(((start, first.normal), (end, second.normal), side,
-                         patch.isRound || patch.isSmooth && !isGentle(first.normal, second.normal) ? segment.triangle : nil))
+                         patch.isRound || patch.isSmooth && !isGentle(first.normal, second.normal) ? segment.triangle : nil, max(first.doubt, second.doubt)))
         }
         let distances = nodes.map { $0.distance }
         for index in nodes.indices { nodes[index].place += distances[index] }
@@ -271,12 +276,13 @@ struct CADSectionOutlines {
         }
 
         let insets = nodes.map { $0.inset }, first = arcs.count
-        for (start, end, side, triangle) in ends {
+        for (start, end, side, triangle, doubt) in ends {
             let from = nodes[start.node].place + insets[start.node], to = nodes[end.node].place + insets[end.node]
             guard from != to else { continue }
             arcs.append(Arc(outline: outlines.count, triangle: triangle, side: side, start: from, startNormal: start.normal, end: to, endNormal: end.normal,
                             moved: max(simd_length(distances[start.node]) + simd_length(insets[start.node]),
-                                       simd_length(distances[end.node]) + simd_length(insets[end.node]))))
+                                       simd_length(distances[end.node]) + simd_length(insets[end.node])),
+                            doubt: doubt))
         }
         outlines.append(Outline(place: place, owner: owner, source: source, arcs: first..<arcs.count))
     }
@@ -290,6 +296,8 @@ struct CADSectionOutlines {
         /// How far the surface is along `normal`, and how far to draw it in.
         var distance = 0.0
         var inset: Double
+        /// How far the surface may be from there.
+        var doubt: Double
         var normal: SIMD2<Double>
         /// How unevenly the surface bends over the triangle, in millimeters.
         var skew = 0.0
@@ -405,9 +413,9 @@ struct CADSectionOutlines {
                 side = SIMD2(min(one, two), max(one, two))
             }
             // The surface all but lies in the plane, where its outline is anyone's guess.
-            guard slope > 1e-3 else { return SurfacePoint(inset: inset, normal: slope > 0 ? across / slope : SIMD2(1, 0), side: side) }
+            guard slope > 1e-3 else { return SurfacePoint(inset: inset, doubt: 1_000 * inset, normal: slope > 0 ? across / slope : SIMD2(1, 0), side: side) }
             // A distance from the surface is longer within the plane that crosses it.
-            var found = SurfacePoint(inset: (inset + 0.05 * skew) / slope, normal: across / slope, skew: skew, side: side)
+            var found = SurfacePoint(inset: (inset + 0.05 * skew) / slope, doubt: (inset + 0.2 * skew) / slope, normal: across / slope, skew: skew, side: side)
             guard !isFlat else { return found }
             func rise(_ from: Int, _ to: Int, _ lean: SIMD2<Double>) -> Double {
                 let (start, end) = (reach[from] * lean.x, reach[to] * lean.y)
@@ -417,7 +425,12 @@ struct CADSectionOutlines {
             // The way there, and how the normal turns on it.
             let way = found.normal.x * horizontal + found.normal.y * vertical
             let along = SIMD3(way.x, way.y, way.z) - slope * normal, turn = turning(along: along, from: blended, whole: whole)
-            let distance = 2 * height / (slope + max(0, slope * slope + 2 * simd_dot(along, turn) * height).squareRoot())
+            // The slope at which the surface meets the plane there. The less it
+            // is, the farther an error reaches, and the more it differs from
+            // the slope here, the more depends on how evenly the surface bends.
+            let steepness = max(0, slope * slope + 2 * simd_dot(along, turn) * height).squareRoot()
+            let distance = 2 * height / (slope + steepness)
+            found.doubt = (inset + 0.2 * skew) / max(1e-3, min(slope, steepness)) + 4 * abs(distance) * abs(slope - steepness) / max(slope, steepness)
             guard abs(distance) < simd_length(places.1 - places.0) + simd_length(places.2 - places.0) else { return found }
             found.distance = distance
             let turned = inPlane(normal + distance * turn)
@@ -579,9 +592,9 @@ struct CADSectionOutlines {
                 var from = arc.start
                 func go(to point: SIMD2<Double>) {
                     if from.y < point.y {
-                        edges.append(.init(start: from, end: point, change: arc.side))
+                        edges.append(.init(start: from, end: point, change: arc.side, doubt: arc.doubt))
                     } else if from.y > point.y {
-                        edges.append(.init(start: point, end: from, change: -arc.side))
+                        edges.append(.init(start: point, end: from, change: -arc.side, doubt: arc.doubt))
                     }
                     from = point
                 }

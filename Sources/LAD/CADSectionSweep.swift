@@ -22,6 +22,8 @@ struct CADSectionSweep {
         let start, end: SIMD2<Double>
         var owner = 0
         var change = 0
+        /// How far the exact outline may still be from the edge.
+        var doubt = 0.0
 
         /// Exact at both ends, so that edges sharing an end meet there.
         func x(at y: Double) -> Double {
@@ -33,6 +35,8 @@ struct CADSectionSweep {
 
     struct Trapezoid {
         let bottomLeft, bottomRight, topRight, topLeft: SIMD2<Double>
+        /// The doubts of the edges at its sides.
+        var leftDoubt = 0.0, rightDoubt = 0.0
     }
 
     /// The most edges visited, in all rows, and trapezoids found.
@@ -268,7 +272,8 @@ struct CADSectionSweep {
         guard left.openRight >= 0 else { return nil }
         let right = edges[left.openRight], bottom = left.openBottom, top = left.openTop
         let area = Trapezoid(bottomLeft: SIMD2(left.edge.x(at: bottom), bottom), bottomRight: SIMD2(right.x(at: bottom), bottom),
-                             topRight: SIMD2(right.x(at: top), top), topLeft: SIMD2(left.edge.x(at: top), top))
+                             topRight: SIMD2(right.x(at: top), top), topLeft: SIMD2(left.edge.x(at: top), top),
+                             leftDoubt: left.edge.doubt, rightDoubt: right.doubt)
         let low = area.bottomRight.x - area.bottomLeft.x, high = area.topRight.x - area.topLeft.x
         let longest = max(low, high, simd_length(area.topLeft - area.bottomLeft), simd_length(area.topRight - area.bottomRight))
         return (low + high) * 0.5 * (top - bottom) > tolerance * longest ? area : nil

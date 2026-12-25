@@ -1073,6 +1073,7 @@ final class CADSceneView: NSView {
             requestedSolidTransforms == solidTransforms
                 ? SolidPose(transforms: solidTransforms, matrices: solidMatrices) : validatedPose(requestedSolidTransforms)
         }
+        sectionCaps.viewportHeight = bounds.height
         sectionCaps.update(plane: sectionPlane, mesh: sectionMesh, transforms: pose?.matrices ?? [:],
                            hidden: hiddenSolids, partOwners: sectionPartOwners, mode: mode,
                            renderer: preparesRendererResources ? renderer : nil,
@@ -1841,6 +1842,7 @@ final class CADSceneView: NSView {
         // then supplies their occluding depth.
         let partialSolids = style.partialSolids, layered = style.composesPartialOpacity
         let previousPartial = previous?.partialSolids ?? [], previousLayered = previous?.composesPartialOpacity ?? false
+        sectionCaps.isSeenThrough = mode == .wireframe || layered
         let coloredLegacyWire = !hasOwnedEdges && mode == .wireframe && !solidColors.isEmpty
         for node in edgeNode.childNodes {
             let solid = solidIndex(of: node, prefix: "edges:")
@@ -2356,6 +2358,7 @@ final class CADSceneView: NSView {
         for node in edgeNode.childNodes {
             if let geometry = node.geometry { CADStrokeGeometry.setViewportHeight(bounds.height, on: geometry) }
         }
+        sectionCaps.viewportHeight = bounds.height
     }
 
     override func updateTrackingAreas() {

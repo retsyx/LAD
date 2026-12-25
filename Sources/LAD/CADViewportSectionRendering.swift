@@ -6,6 +6,7 @@ import simd
 enum CADViewportSectionRendering {
     private static let planeKey = "cadSectionPlane"
     private static let hatchAxisKey = "cadSectionHatchAxis"
+    private static let viewportHeightKey = "cadStripViewportHeight"
     private static let clipping = """
     #pragma arguments
     float4 cadSectionPlane;
@@ -54,20 +55,93 @@ enum CADViewportSectionRendering {
     /// one plane differ in depth by the rounding of their corners, 1/256 of a
     /// pixel, times the plane's slope. Half a pixel exceeds that until the cut
     /// is all but edge-on. Moving along the view ray keeps the drawn position.
-    private static let lifting = """
-    #pragma body
+    private static let lifting = "#pragma body\n" + lift(byPixels: "0.5")
+
+    private static func lift(byPixels pixels: String) -> String { """
     float4 cadView = scn_node.modelViewTransform * _geometry.position;
     bool cadParallel = scn_frame.projectionTransform[3][3] > 0.5;
     float cadPixel = 2.0 * (cadParallel ? 1.0 : abs(cadView.z)) * scn_frame.inverseResolution.y
         / max(abs(scn_frame.projectionTransform[1][1]), 1e-8);
-    float cadLift = 0.5 * cadPixel + 2e-6 * abs(cadView.z);
+    float cadLift = \(pixels) * cadPixel + 2e-6 * abs(cadView.z);
     if (cadParallel) {
         cadView.z += cadLift;
     } else {
         cadView.xyz *= 1.0 - cadLift / max(abs(cadView.z), 1e-8);
     }
     _geometry.position = scn_node.inverseModelViewTransform * cadView;
+    """ }
+
+    /// The least width of an overlap on screen, in points. A line of two
+    /// pixels, as this is on a display without Retina, always covers one of
+    /// them whole, wherever it falls. It also outdoes the edges, of 1.6.
+    static let leastOverlapWidth: CGFloat = 2
+
+    /// Widens a strip to `leastOverlapWidth` where the overlap is narrower on
+    /// screen, and leaves nothing of it elsewhere. It grows within the plane
+    /// of the cut, so parts hide it as they hide the cut. Seen from the side
+    /// it would have to grow without end: from a slope of 1 to 8 on, it gets
+    /// narrower like the cut itself.
+    private static let widening = """
+    #pragma arguments
+    float cadStripViewportHeight;
+    #pragma body
+    float cadSide = _geometry.texcoords[0].x, cadKind = _geometry.texcoords[0].y;
+    float2 cadWidths = _geometry.texcoords[1];
+    float cadLength = _geometry.texcoords[2].x;
+    float3 cadAlong = _geometry.normal;
+    float3 cadAcross = cross(float3(_geometry.texcoords[2].y, _geometry.texcoords[3]), cadAlong);
+    float3 cadViewAlong = (scn_node.modelViewTransform * float4(cadAlong, 0.0)).xyz;
+    float3 cadViewAcross = (scn_node.modelViewTransform * float4(cadAcross, 0.0)).xyz;
+    // At this end and at the other, how far in the plane it is across the
+    // strip and along it for the least width on screen, and how far along to
+    // go for each step across to move at right angles to the strip there.
+    float3 cadLeast[2];
+    for (int cadEnd = 0; cadEnd < 2; ++cadEnd) {
+        float3 cadPlace = (scn_node.modelViewTransform * float4(_geometry.position.xyz + cadEnd * cadLength * cadAlong, 1.0)).xyz;
+        bool cadFlat = scn_frame.projectionTransform[3][3] > 0.5;
+        float cadDepth = cadFlat ? 1.0 : max(abs(cadPlace.z), 1e-8);
+        float2 cadRay = cadFlat ? float2(0.0) : cadPlace.xy / cadDepth;
+        float2 cadU = cadViewAlong.xy + cadRay * cadViewAlong.z, cadV = cadViewAcross.xy + cadRay * cadViewAcross.z;
+        float cadFacing = max(abs(cadU.x * cadV.y - cadU.y * cadV.x), 1e-8);
+        float cadLengthOfU = max(length(cadU), 1e-8), cadBreadth = min(cadLengthOfU / cadFacing, 8.0);
+        cadLeast[cadEnd].xy = float2(cadBreadth, min(1.0 / cadLengthOfU, 8.0)) * cadDepth * 2.0 * \(Double(leastOverlapWidth))
+            / (max(cadStripViewportHeight, 1.0) * max(abs(scn_frame.projectionTransform[1][1]), 1e-8));
+        cadLeast[cadEnd].z = clamp(-dot(cadU, cadV) / (cadLengthOfU * cadLengthOfU), -8.0 / cadBreadth, 8.0 / cadBreadth);
+    }
+    float cadShort = cadLeast[0].x - cadWidths.x, cadOtherShort = cadLeast[1].x - cadWidths.y;
+    float cadWay = 0.0, cadWidth = 0.0, cadLean = cadLeast[0].z;
+    if (cadKind > 1.5) {
+        if (cadShort > 0.0 && cadLeast[0].y > cadLength) {
+            cadWidth = cadLeast[0].x;
+            cadWay = 0.5 * (cadLength - cadLeast[0].y);
+        }
+    } else if (cadShort > 0.0) {
+        cadWidth = cadLeast[0].x;
+        cadWay = -0.5 * cadKind * cadLeast[0].y;
+    } else if (cadOtherShort > 0.0) {
+        // Only as far as the overlap is too narrow.
+        float cadShare = cadShort / (cadShort - cadOtherShort);
+        cadWay = cadShare * cadLength;
+        cadWidth = mix(cadLeast[0].x, cadLeast[1].x, cadShare);
+        cadLean = mix(cadLeast[0].z, cadLeast[1].z, cadShare);
+    }
+    _geometry.position.xyz += cadWay * cadAlong + 0.5 * cadSide * cadWidth * (cadAcross + cadLean * cadAlong);
+
     """
+
+    /// Strips draw over the overlaps they widen, and those over the caps. The
+    /// walls that end at a cut are clipped by the middle of each pixel, so
+    /// seen at a slant they still rise a few pixels above it in others, right
+    /// where parts meet. Nothing else is in front of a cut that is seen from
+    /// its open side.
+    static func widen(_ material: SCNMaterial, lifted: Bool) {
+        let isOpen = "dot(cross(cadViewAlong, cadViewAcross), cadParallel ? float3(0.0, 0.0, 1.0) : -cadView.xyz) > 0.0"
+        material.shaderModifiers = [.geometry: widening + (lifted ? lift(byPixels: "(\(isOpen) ? 8.0 : 1.0)") : "")]
+    }
+
+    static func setViewportHeight(_ height: CGFloat, on material: SCNMaterial) {
+        material.setValue(NSNumber(value: Double(height.isFinite ? max(1, height) : 1)), forKey: viewportHeightKey)
+    }
 
     static func hatch(_ material: SCNMaterial, linesOnly: Bool = false, lifted: Bool = false) {
         material.shaderModifiers = [.fragment: linesOnly ? hatchLines : hatching]
@@ -88,6 +162,9 @@ enum CADViewportSectionRendering {
         let fragment = modifiers?[.fragment]
         if fragment == hatching || fragment == hatchLines, let value = source.value(forKey: hatchAxisKey) {
             destination.setValue(value, forKey: hatchAxisKey)
+        }
+        if modifiers?[.geometry]?.hasPrefix(widening) == true, let value = source.value(forKey: viewportHeightKey) {
+            destination.setValue(value, forKey: viewportHeightKey)
         }
     }
 
@@ -114,19 +191,25 @@ final class CADViewportSectionCaps {
         /// Whether every overlap of parts in the cut is hatched. Otherwise
         /// parts that look clear may overlap.
         let marksOverlaps: Bool
+        /// Draws overlaps where they are too narrow to see.
+        fileprivate let strips: SCNGeometry?
         fileprivate let depth: SCNGeometry?
         fileprivate let hatchAxis: SIMD4<Float>
+        fileprivate let isWire: Bool
 
-        fileprivate init(geometry: SCNGeometry?, depth: SCNGeometry?, hatchAxis: SIMD4<Float>, marksOverlaps: Bool) {
+        fileprivate init(geometry: SCNGeometry?, strips: SCNGeometry?, depth: SCNGeometry?, hatchAxis: SIMD4<Float>, isWire: Bool, marksOverlaps: Bool) {
             self.geometry = geometry
+            self.strips = strips
             self.depth = depth
             self.hatchAxis = hatchAxis
+            self.isWire = isWire
             self.marksOverlaps = marksOverlaps
         }
     }
 
     private struct MaterialKey: Hashable {
-        let interference: Bool
+        enum Shows { case parts, overlaps, strips }
+        let shows: Shows
         let wire: Bool
     }
 
@@ -145,6 +228,7 @@ final class CADViewportSectionCaps {
     /// A depth-only copy of the cap, which occludes partially opaque parts
     /// behind it in shaded and edge displays.
     private let depthNode = SCNNode()
+    private let stripNode = SCNNode()
     private let depthMaterial = SCNMaterial()
     private var capMaterials: [MaterialKey: SCNMaterial] = [:]
     private(set) var shown: Cap?
@@ -153,6 +237,21 @@ final class CADViewportSectionCaps {
         didSet {
             guard depthRecess != oldValue else { return }
             CADTranslucency.recess(depthMaterial, by: depthRecess)
+        }
+    }
+    /// The view's height in points, which the least width of overlaps follows.
+    var viewportHeight: CGFloat = 1 {
+        didSet {
+            guard viewportHeight != oldValue else { return }
+            for (key, material) in capMaterials where key.shows == .strips { CADViewportSectionRendering.setViewportHeight(viewportHeight, on: material) }
+        }
+    }
+    /// Whether some parts show what is behind them, and so the cut from
+    /// behind. Others hide it there, all but a strip wider than the part itself.
+    var isSeenThrough = true {
+        didSet {
+            guard isSeenThrough != oldValue else { return }
+            for (key, material) in capMaterials where key.shows == .strips { material.isDoubleSided = isSeenThrough }
         }
     }
     private var task: Task<Void, Never>?
@@ -164,6 +263,8 @@ final class CADViewportSectionCaps {
         depthNode.categoryBitMask = CADViewportCategory.opaqueVisibility
         depthNode.renderingOrder = CADTranslucency.opaqueDepthRenderingOrder
         node.addChildNode(depthNode)
+        stripNode.categoryBitMask = CADViewportCategory.sectionStrips
+        node.addChildNode(stripNode)
         depthMaterial.lightingModel = .constant
         depthMaterial.colorBufferWriteMask = []
         depthMaterial.isDoubleSided = true
@@ -178,6 +279,9 @@ final class CADViewportSectionCaps {
             for material in cap.geometry?.materials ?? [] { CADViewportSectionRendering.setHatchAxis(cap.hatchAxis, on: material) }
         }
         node.geometry = cap?.geometry
+        stripNode.geometry = cap?.strips
+        // Without depth, what is drawn last is in front: here not the outlines and edges.
+        stripNode.renderingOrder = cap?.isWire == true ? 2 : 0
         depthNode.geometry = cap?.depth
     }
 
@@ -210,18 +314,19 @@ final class CADViewportSectionCaps {
             let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
             let geometry = result.flatMap { $0.vertexCount == 0 ? nil : self?.geometry($0, wire: request.wire) }
+            let strips = result.flatMap { $0.strips.isEmpty ? nil : self?.strips($0, wire: request.wire) }
             let depth = geometry.flatMap { self?.depthCopy(of: $0) }
             var ready = result != nil
             if let geometry, let renderer = request.renderer {
                 ready = await withCheckedContinuation { continuation in
-                    renderer.prepare([geometry] + (depth.map { [$0] } ?? [])) { continuation.resume(returning: $0) }
+                    renderer.prepare([geometry, strips, depth].compactMap(\.self)) { continuation.resume(returning: $0) }
                 }
             }
             guard !Task.isCancelled, let self else { return }
             self.task = nil
             self.startNext()
-            request.present(request.plane, Cap(geometry: ready ? geometry : nil, depth: ready ? depth : nil,
-                                               hatchAxis: result?.hatchAxis ?? .zero,
+            request.present(request.plane, Cap(geometry: ready ? geometry : nil, strips: ready ? strips : nil, depth: ready ? depth : nil,
+                                               hatchAxis: result?.hatchAxis ?? .zero, isWire: request.wire,
                                                marksOverlaps: ready && result?.marksOverlaps == true))
         }
     }
@@ -236,19 +341,26 @@ final class CADViewportSectionCaps {
     }
 
     /// Wire caps outline the cut without hatching or depth; interference is
-    /// always filled and hatched.
-    private func material(interference: Bool, wire: Bool) -> SCNMaterial {
-        let key = MaterialKey(interference: interference, wire: wire)
+    /// always filled, and hatched where it is wide enough for that.
+    private func material(_ shows: MaterialKey.Shows, wire: Bool) -> SCNMaterial {
+        let key = MaterialKey(shows: shows, wire: wire)
         if let material = capMaterials[key] { return material }
         let material = SCNMaterial()
         material.lightingModel = .constant
-        material.diffuse.contents = interference
-            ? NSColor(srgbRed: 0.92, green: 0.22, blue: 0.23, alpha: 1)
-            : NSColor(srgbRed: 0.59, green: 0.61, blue: 0.64, alpha: 1)
+        material.diffuse.contents = shows == .parts
+            ? NSColor(srgbRed: 0.59, green: 0.61, blue: 0.64, alpha: 1)
+            : NSColor(srgbRed: 0.92, green: 0.22, blue: 0.23, alpha: 1)
         material.isDoubleSided = true
         material.readsFromDepthBuffer = !wire
         material.writesToDepthBuffer = !wire
-        if interference || !wire { CADViewportSectionRendering.hatch(material, linesOnly: wire, lifted: interference && !wire) }
+        switch shows {
+        case .parts: if !wire { CADViewportSectionRendering.hatch(material) }
+        case .overlaps: CADViewportSectionRendering.hatch(material, linesOnly: wire, lifted: !wire)
+        case .strips:
+            CADViewportSectionRendering.widen(material, lifted: !wire)
+            CADViewportSectionRendering.setViewportHeight(viewportHeight, on: material)
+            material.isDoubleSided = isSeenThrough
+        }
         capMaterials[key] = material
         return material
     }
@@ -266,14 +378,33 @@ final class CADViewportSectionCaps {
         var materials = [SCNMaterial]()
         if !cap.materialIndices.isEmpty {
             elements.append(element(cap.materialIndices, lines: wire))
-            materials.append(material(interference: false, wire: wire))
+            materials.append(material(.parts, wire: wire))
         }
         if !cap.overlapIndices.isEmpty {
             elements.append(element(cap.overlapIndices, lines: false))
-            materials.append(material(interference: true, wire: wire))
+            materials.append(material(.overlaps, wire: wire))
         }
         let geometry = SCNGeometry(sources: [vertices], elements: elements)
         geometry.materials = materials
+        return geometry
+    }
+
+    private func strips(_ cap: CADSectionCapMesh, wire: Bool) -> SCNGeometry {
+        typealias Corner = CADSectionCapMesh.StripCorner
+        let stride = MemoryLayout<Corner>.stride, count = cap.strips.count / stride
+        func source(_ semantic: SCNGeometrySource.Semantic, _ components: Int, at offset: Int?) -> SCNGeometrySource {
+            SCNGeometrySource(data: cap.strips, semantic: semantic, vectorCount: count, usesFloatComponents: true,
+                              componentsPerVector: components, bytesPerComponent: 4, dataOffset: offset ?? 0, dataStride: stride)
+        }
+        let geometry = SCNGeometry(sources: [source(.vertex, 3, at: MemoryLayout<Corner>.offset(of: \.place)),
+                                             source(.normal, 3, at: MemoryLayout<Corner>.offset(of: \.along)),
+                                             source(.texcoord, 2, at: MemoryLayout<Corner>.offset(of: \.sideAndKind)),
+                                             source(.texcoord, 2, at: MemoryLayout<Corner>.offset(of: \.widths)),
+                                             source(.texcoord, 2, at: MemoryLayout<Corner>.offset(of: \.lengthAndNormalX)),
+                                             source(.texcoord, 2, at: MemoryLayout<Corner>.offset(of: \.normalYZ))],
+                                   elements: [SCNGeometryElement(data: CADSectionCapMesh.quads(0..<count), primitiveType: .triangles,
+                                                                 primitiveCount: count / 2, bytesPerIndex: MemoryLayout<UInt32>.size)])
+        geometry.materials = [material(.strips, wire: wire)]
         return geometry
     }
 }
@@ -285,10 +416,26 @@ struct CADSectionCapMesh: Sendable {
     private(set) var materialIndices = Data()
     /// Triangles where parts overlap, which lie on those of the parts.
     private(set) var overlapIndices = Data()
+    /// Four corners for each strip where parts overlap, for overlaps too narrow to see.
+    private(set) var strips = Data()
     /// Whether every overlap in the cut was found.
     private(set) var marksOverlaps = false
     let hatchAxis: SIMD4<Float>
     var vertexCount: Int { vertices.count / MemoryLayout<SIMD3<Float>>.stride }
+
+    /// Both corners at one end of a strip lie on its middle line, from where
+    /// the shader moves them apart.
+    struct StripCorner {
+        let place: (Float, Float, Float)
+        /// The way to the other end, of length 1.
+        let along: (Float, Float, Float)
+        /// 1 or -1 for the side as seen on that way, and 1 if the overlap goes on behind this end, 2 if the strip is a whole one.
+        let sideAndKind: SIMD2<Float>
+        /// The overlap's width at this end and at the other.
+        let widths: SIMD2<Float>
+        /// The strip's length, and the normal of the plane.
+        let lengthAndNormalX, normalYZ: SIMD2<Float>
+    }
 
     /// Bounds the work and memory of one cut. A mesh of a million triangles,
     /// the most LAD displays, stays within it unless edges cross without end,
@@ -427,6 +574,8 @@ struct CADSectionCapMesh: Sendable {
             if let overlaps = try CADSectionInterference.overlaps(in: owned, tolerance: coordinateTolerance, limit: Self.limit) {
                 for area in overlaps { corners.append(contentsOf: basis.corners(of: area)) }
                 overlapIndices = Self.quads(count..<corners.count)
+                let narrow = try CADSectionOverlapStrips.strips(of: overlaps, tolerance: coordinateTolerance, limit: Self.limit)
+                strips = Self.data(narrow.flatMap { basis.corners(of: $0, normal: plane.normal) })
             } else {
                 isComplete = false
             }
@@ -437,7 +586,7 @@ struct CADSectionCapMesh: Sendable {
 
     private static func data<T>(_ values: [T]) -> Data { values.withUnsafeBufferPointer { Data(buffer: $0) } }
 
-    private static func quads(_ corners: Range<Int>) -> Data {
+    fileprivate static func quads(_ corners: Range<Int>) -> Data {
         var indices = [UInt32]()
         indices.reserveCapacity(corners.count / 4 * 6)
         for corner in stride(from: UInt32(corners.lowerBound), to: UInt32(corners.upperBound), by: 4) {
@@ -467,6 +616,21 @@ struct CADSectionCapMesh: Sendable {
 
         func corners(of area: CADSectionSweep.Trapezoid) -> [SIMD3<Float>] {
             [world(area.bottomLeft), world(area.bottomRight), world(area.topRight), world(area.topLeft)]
+        }
+
+        func corners(of strip: CADSectionOverlapStrips.Strip, normal: SIMD3<Double>) -> [StripCorner] {
+            let way = strip.end - strip.start, length = simd_length(way)
+            let along = SIMD3<Float>((way.x * horizontal + way.y * vertical) / length), normal = SIMD3<Float>(normal)
+            func corner(_ side: Float, atStart: Bool) -> StripCorner {
+                let place = world(atStart ? strip.start : strip.end), along = atStart ? along : -along
+                let widths = SIMD2<Float>(SIMD2(strip.startWidth, strip.endWidth)), beyond = atStart ? strip.beyondStart : strip.beyondEnd
+                return StripCorner(place: (place.x, place.y, place.z), along: (along.x, along.y, along.z),
+                                   sideAndKind: SIMD2(atStart ? side : -side, strip.isWhole ? 2 : beyond == .more ? 1 : 0),
+                                   widths: atStart ? widths : SIMD2(widths.y, widths.x),
+                                   lengthAndNormalX: SIMD2(Float(length), normal.x), normalYZ: SIMD2(normal.y, normal.z))
+            }
+            // Counterclockwise as seen from the cut's open side.
+            return [corner(1, atStart: true), corner(-1, atStart: true), corner(-1, atStart: false), corner(1, atStart: false)]
         }
     }
 

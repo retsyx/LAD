@@ -32,9 +32,11 @@ enum CADViewportCategory {
     /// Depth-only copies of opaque solids and section caps, which occlude
     /// partially opaque faces and edges.
     static let opaqueVisibility = 4_096
+    /// Narrow overlaps in a cut, widened as they are drawn. Hit testing finds the caps they lie on.
+    static let sectionStrips = 8_192
 
-    static let opaqueScene = faces | decorations | featureFaces | probe | sectionCaps
-    static let translucentDecorations = visibility | decorations | probe | sectionCaps
+    static let opaqueScene = faces | decorations | featureFaces | probe | sectionCaps | sectionStrips
+    static let translucentDecorations = visibility | decorations | probe | sectionCaps | sectionStrips
     static let translucentAccumulation = faces | featureAccumulation
     static let translucentRevealage = revealage
     static let partialDecorationScene = visibility | opaqueVisibility | partialDecorations | probe

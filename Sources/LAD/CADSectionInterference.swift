@@ -22,8 +22,8 @@ enum CADSectionInterference {
         for item in overlapping {
             let owner = owners[item.owner] ?? owners.count
             owners[item.owner] = owner
-            edges.append(.init(start: item.area.bottomLeft, end: item.area.topLeft, owner: owner, change: 1))
-            edges.append(.init(start: item.area.bottomRight, end: item.area.topRight, owner: owner, change: -1))
+            edges.append(.init(start: item.area.bottomLeft, end: item.area.topLeft, owner: owner, change: 1, doubt: item.area.leftDoubt))
+            edges.append(.init(start: item.area.bottomRight, end: item.area.topRight, owner: owner, change: -1, doubt: item.area.rightDoubt))
         }
         var fill = Fill(owners: owners.count)
         return try CADSectionSweep.trapezoids(between: edges, filling: &fill, tolerance: tolerance, limit: &limit)

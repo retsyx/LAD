@@ -66,7 +66,10 @@ struct RoundTestParts {
                 for triangle in [[corner, corner + 1, corner + width + 1], [corner, corner + width + 1, corner + width]] {
                     let places = triangle.map { index in (0..<3).map { positions[Int(index) * 3 + $0] } }
                     guard places[0] != places[1], places[1] != places[2], places[2] != places[0] else { continue }
-                    indices += triangle
+                    // Seen from outside, corners go around counterclockwise.
+                    let (a, b, c) = (SIMD3(places[0]), SIMD3(places[1]), SIMD3(places[2])), first = Int(triangle[0]) * 3
+                    let isOutward = simd_dot(simd_cross(b - a, c - a), SIMD3(normals[first..<first + 3])) >= 0
+                    indices += isOutward ? triangle : [triangle[0], triangle[2], triangle[1]]
                     owners.append(count)
                     faces.append(types.count)
                 }
