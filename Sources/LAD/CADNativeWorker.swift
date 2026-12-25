@@ -36,19 +36,26 @@ actor CADNativeWorker {
     private weak var root: EngineBuildArtifacts?
     private let idleTimeout: Duration
     private let cancellationGrace: Duration
+    /// Waits out `idleTimeout`; tests end the wait themselves.
+    private let idleWait: @Sendable (Duration) async throws -> Void
     private var server: CADNativeServer?
     private var busy = false
     private var waiters: [(id: Int, continuation: CheckedContinuation<Void, Error>)] = []
     private var nextID = 0
     private var runningID: Int?
+    /// Stops the worker once it was idle for `idleTimeout`. It exists only
+    /// while a worker waits for its next request, which ends it, so there is
+    /// never more than one.
     private var idleTask: Task<Void, Never>?
     /// Worker processes started, for diagnostics and regression tests.
     private(set) var launches = 0
 
-    init(temporaryDirectory: URL, idleTimeout: Duration = .seconds(120), cancellationGrace: Duration = .seconds(2)) {
+    init(temporaryDirectory: URL, idleTimeout: Duration = .seconds(120), cancellationGrace: Duration = .seconds(2),
+         idleWait: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.temporaryDirectory = temporaryDirectory
         self.idleTimeout = idleTimeout
         self.cancellationGrace = cancellationGrace
+        self.idleWait = idleWait
     }
 
     deinit {
@@ -70,7 +77,6 @@ actor CADNativeWorker {
     func perform(folder: URL, threads: Int, python: String, limits: EngineResourceLimits = .standard) async throws -> Reply {
         try await acquire()
         guard !Task.isCancelled else { release(); throw CancellationError() }
-        idleTask?.cancel(); idleTask = nil
         let server: CADNativeServer
         do { server = try running(python: python) } catch { release(); throw error }
         let id = newID()
@@ -97,7 +103,7 @@ actor CADNativeWorker {
             catch { result = .failure(error) }
             watch.cancel()
             handoff.resume(with: result)
-            await self?.finished(id: id, server: server)
+            await self?.finished(id: id)
         }
         let grace = cancellationGrace
         return try await withTaskCancellationHandler {
@@ -113,7 +119,7 @@ actor CADNativeWorker {
 
     /// Stop the worker now. The next request starts a new one.
     func stop() {
-        idleTask?.cancel(); idleTask = nil
+        endIdleTask()
         server?.terminate()
         server = nil
     }
@@ -134,9 +140,8 @@ actor CADNativeWorker {
         return created
     }
 
-    private func finished(id: Int, server finishedServer: CADNativeServer) {
+    private func finished(id: Int) {
         if runningID == id { runningID = nil }
-        if server === finishedServer, !finishedServer.isRunning { server = nil }
         release()
     }
 
@@ -150,7 +155,7 @@ actor CADNativeWorker {
 
     /// Wait for this request's turn. A canceled caller gives up its place.
     private func acquire() async throws {
-        guard busy else { busy = true; return }
+        guard busy else { busy = true; endIdleTask(); return }
         let id = newID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -170,16 +175,19 @@ actor CADNativeWorker {
     private func release() {
         guard waiters.isEmpty else { waiters.removeFirst().continuation.resume(); return }
         busy = false
-        guard server != nil else { return }
-        let timeout = idleTimeout
+        guard isRunning else { server = nil; return }
+        let timeout = idleTimeout, wait = idleWait
         idleTask = Task { [weak self] in
-            do { try await Task.sleep(for: timeout) } catch { return }
-            await self?.stopIfIdle()
+            do { try await wait(timeout) } catch { return }
+            await self?.stopIfStillIdle()
         }
     }
 
-    private func stopIfIdle() {
-        guard !busy else { return }
+    private func endIdleTask() { idleTask?.cancel(); idleTask = nil }
+
+    /// Runs in the idle task, which a request may have ended as its time ran out.
+    private func stopIfStillIdle() {
+        guard !Task.isCancelled else { return }
         stop()
     }
 }

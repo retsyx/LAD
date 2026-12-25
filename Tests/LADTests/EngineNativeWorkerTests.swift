@@ -77,6 +77,172 @@ final class EngineNativeWorkerTests: XCTestCase {
         XCTAssertEqual(launches, 1)
     }
 
+    /// The idle timers a worker starts. One ends when the worker cancels it,
+    /// or when the test lets its time run out.
+    private final class IdleTimers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: [Int: CheckedContinuation<Void, Error>] = [:]
+        private var running = Set<Int>()
+        private var held = false
+        private var started = 0
+
+        func wait() async throws {
+            let id = lock.withLock { started += 1; running.insert(started); return started }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    lock.lock()
+                    guard running.contains(id) else { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
+                    waiting[id] = continuation
+                    lock.unlock()
+                }
+            } onCancel: {
+                lock.lock()
+                guard !held else { lock.unlock(); return }
+                running.remove(id)
+                let continuation = waiting.removeValue(forKey: id)
+                lock.unlock()
+                continuation?.resume(throwing: CancellationError())
+            }
+        }
+
+        /// From now on the running timer has run out, but the worker has not
+        /// heard of it: canceling it comes too late.
+        func hold() { lock.withLock { held = true } }
+
+        /// Let the time of the oldest running timer run out.
+        func runOut() {
+            lock.lock()
+            held = false
+            let id = running.min() ?? 0
+            running.remove(id)
+            let continuation = waiting.removeValue(forKey: id)
+            lock.unlock()
+            continuation?.resume()
+        }
+
+        /// Of `started` timers, `count` still run once the canceled ones ended.
+        func assertRunning(_ count: Int, of started: Int, _ message: String = "", line: UInt = #line) async throws {
+            func state() -> [Int] { lock.withLock { [running.count, waiting.count, self.started] } }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while state() != [count, count, started], ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(state(), [count, count, started], message, line: line)
+        }
+    }
+
+    /// The worker has one idle timer while it waits for its next request, and
+    /// none during a request or once it ended.
+    func testOnlyAnIdleWorkerHasATimerAndOnlyOne() async throws {
+        try requireRuntime()
+        let python = try await CADRuntimeManager.resolvePython(EngineService.defaultPython)
+        let timers = IdleTimers()
+        let worker = CADNativeWorker(temporaryDirectory: try folder(), cancellationGrace: .milliseconds(50),
+                                     idleWait: { _ in try await timers.wait() })
+        func request(_ operation: String = "runtime") async throws -> EngineBuildArtifacts {
+            let request = try await worker.requestFolder()
+            try Data(#"{"operation":"\#(operation)"}"#.utf8).write(to: request.folder.appendingPathComponent("request.json"))
+            return request
+        }
+        @discardableResult
+        func perform(_ request: EngineBuildArtifacts) async throws -> String {
+            try await worker.perform(folder: request.folder, threads: 1, python: python).status
+        }
+        /// A request that never ends, as nobody writes the pipe it reads.
+        func stuck() async throws -> (request: EngineBuildArtifacts, task: Task<String, Error>, pid: pid_t) {
+            let others = Set(EngineProcessGuardTests.children(of: getpid()))
+            let request = try await worker.requestFolder()
+            XCTAssertEqual(mkfifo(request.folder.appendingPathComponent("request.json").path, 0o600), 0)
+            let task = Task { try await perform(request) }
+            while await !worker.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+            return (request, task, Set(EngineProcessGuardTests.children(of: getpid())).subtracting(others).first ?? 0)
+        }
+        func performCanceled() async throws {
+            let request = try await request()
+            let canceled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await perform(request)
+            }
+            do { _ = try await canceled.value; XCTFail("A canceled request must not report a result.") }
+            catch { XCTAssertTrue(error is CancellationError) }
+        }
+
+        try await perform(request())
+        try await timers.assertRunning(1, of: 1)
+        try await performCanceled()
+        try await timers.assertRunning(1, of: 2, "A request canceled before it starts leaves no earlier timer.")
+
+        let together = try await [request(), request("unknown"), request()]
+        let statuses = try await withThrowingTaskGroup(of: String.self) { group in
+            for request in together { group.addTask { try await perform(request) } }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        XCTAssertEqual(statuses.sorted(), ["complete", "complete", "error"])
+        try await timers.assertRunning(1, of: 3, "Requests that follow each other at once leave one timer after the last.")
+        var launches = await worker.launches
+        XCTAssertEqual(launches, 1)
+
+        // Canceled as it runs, with another request waiting behind it.
+        let abandoned = try await stuck()
+        try await timers.assertRunning(0, of: 3, "A worker at work has no timer.")
+        let waiting = try await request()
+        let behind = Task { try await perform(waiting) }
+        try await performCanceled()
+        abandoned.task.cancel()
+        _ = await abandoned.task.result
+        let status = try await behind.value
+        XCTAssertEqual(status, "complete")
+        try await timers.assertRunning(1, of: 4)
+        launches = await worker.launches
+        XCTAssertEqual(launches, 2)
+
+        await worker.stop()
+        try await timers.assertRunning(0, of: 4, "A stopped worker has no timer.")
+        let dying = try await stuck()
+        XCTAssertGreaterThan(dying.pid, 0)
+        Darwin.kill(dying.pid, SIGKILL)
+        _ = await dying.task.result
+        try await timers.assertRunning(0, of: 4, "A worker that ended during a request has no timer.")
+
+        let others = Set(EngineProcessGuardTests.children(of: getpid()))
+        try await perform(request())
+        for pid in Set(EngineProcessGuardTests.children(of: getpid())).subtracting(others) { Darwin.kill(pid, SIGKILL) }
+        while await worker.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        try await performCanceled()
+        try await timers.assertRunning(0, of: 5, "A request canceled before it starts leaves no timer for a worker that ended.")
+
+        try await perform(request())
+        try await timers.assertRunning(1, of: 6)
+        timers.runOut()
+        while await worker.isRunning { try await Task.sleep(for: .milliseconds(5)) }
+        launches = await worker.launches
+        XCTAssertEqual(launches, 5)
+    }
+
+    /// The time of the timer runs out just as another request begins, and the
+    /// worker hears of it only after that request.
+    func testATimerThatRanOutAsARequestBeganDoesNotStopTheWorkerAfterIt() async throws {
+        try requireRuntime()
+        let python = try await CADRuntimeManager.resolvePython(EngineService.defaultPython)
+        let timers = IdleTimers()
+        let worker = CADNativeWorker(temporaryDirectory: try folder(), idleWait: { _ in try await timers.wait() })
+        for number in 1...2 {
+            let request = try await worker.requestFolder()
+            try Data(#"{"operation":"runtime"}"#.utf8).write(to: request.folder.appendingPathComponent("request.json"))
+            _ = try await worker.perform(folder: request.folder, threads: 1, python: python)
+            if number == 1 {
+                try await timers.assertRunning(1, of: 1)
+                timers.hold()
+            }
+        }
+        timers.runOut()
+        for _ in 0..<50 {
+            guard await worker.isRunning else { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let running = await worker.isRunning
+        XCTAssertTrue(running, "The worker is idle for only a moment.")
+        await worker.stop()
+    }
+
     /// A request over its time or memory limit fails clearly without stopping
     /// the requests after it.
     @MainActor
