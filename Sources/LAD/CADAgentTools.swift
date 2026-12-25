@@ -269,21 +269,21 @@ final class CADAgentTools {
 
     /// Rebuilds a committable candidate whose display cache was evicted, then
     /// applies the same checks as `validatedCandidate`.
-    func committableCandidate(artifactID: String) async throws
-        -> (model: ModelSpec, preview: PreviewMesh, colorChanges: [CADPartColorChange], materials: CADPartMaterialPatch) {
+    func committableCandidate(artifactID: String) async throws -> ProjectAgentCandidate {
         try checkCancellation()
         if let artifact = artifacts[artifactID], artifact.versionID == nil, !artifact.print,
            artifact.preview?.brepPath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
             _ = try await build(artifact.model, id: artifactID)
         }
-        var candidate = try validatedCandidate(artifactID: artifactID)
+        let candidate = try validatedCandidate(artifactID: artifactID)
         do {
-            candidate.preview = try await engine.verified(candidate.preview, python: python, threads: threads)
+            let preview = try await engine.verified(candidate.preview, python: python, threads: threads)
             try checkCancellation()
-            _ = try await validatedPrintVersion(for: candidate.model, design: candidate.preview)
+            let printPreview = try await validatedPrintVersion(for: candidate.model, design: preview)
+            return ProjectAgentCandidate(model: candidate.model, preview: preview, printPreview: printPreview,
+                                         colorChanges: candidate.colorChanges, materials: candidate.materials)
         }
         catch let failure as EngineBuildFailure { throw LADError.message(EngineFailureDiagnostic.repairText(for: failure)) }
-        return candidate
     }
 
     /// External agents commit a named candidate, never arbitrary source paired

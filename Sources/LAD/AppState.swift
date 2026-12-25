@@ -5784,6 +5784,12 @@ extension AppState {
         }
         guard projectActivity.isRunningExternal(id: taskID) else { throw ProjectAgentError.unavailable }
         try ProjectStore.validateModel(candidate.model)
+        // The printing views and export reuse the validated printing version, which
+        // is kept only if a design version keeps the build it belongs to.
+        let build = Self.printKey(candidate.preview)
+        let printPreview = printVersions[build] == nil ? candidate.printPreview : nil
+        if let printPreview { printVersions[build] = printPreview }
+        defer { if printPreview != nil { prunePrintGeometries() } }
         let revisionID: UUID
         if artifactID == "current", let selectedRevisionID, current == candidate.model {
             try applyAgentPartColorChanges(candidate.colorChanges, to: selectedRevisionID,
@@ -5799,6 +5805,7 @@ extension AppState {
                 materialChanges: candidate.materials.changes, previousMaterials: partMaterials,
                 startedMaterials: snapshot.materials.assignments)
         }
+        if let printPreview { storeViewportGeometry(printPreview, for: candidate.model, print: true) }
         addProjectMaterials(candidate.materials.definitions)
         projectActivity.recordExternalCommit(taskID: taskID, revisionID: revisionID, key: key, artifactID: artifactID)
         error = nil

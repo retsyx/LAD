@@ -5,6 +5,8 @@ import Foundation
 struct ProjectAgentCandidate {
     let model: ModelSpec
     let preview: PreviewMesh
+    /// The 3D printing version the same program builds, if it defines one.
+    var printPreview: PreviewMesh? = nil
     let colorChanges: [CADPartColorChange]
     var materials = CADPartMaterialPatch()
 }
@@ -178,9 +180,7 @@ final class ProjectAgentSession {
     func candidate(artifactID: String) async throws -> ProjectAgentCandidate {
         try checkAvailable()
         guard !isBusy else { throw LADError.message("Wait for this task's running CAD operation before committing.") }
-        let value = try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID) }
-        return ProjectAgentCandidate(model: value.model, preview: value.preview, colorChanges: value.colorChanges,
-                                     materials: value.materials)
+        return try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID) }
     }
 
     func bindPermissionWindow(_ window: NSWindow) throws {
