@@ -12,14 +12,14 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import mesh_compare
 from mesh_compare import compare,check_requirements,audit_body,geometry_digest
 from mesh_bounds import verify
-from worker import _shape_measurements
+from worker import _shape_measurements,exact_bounds
 
 
 def context_for(shape,delta=.03,explicit=True):
     vertices,triangles=shape.copy(mesh=False).tessellate(.03,.35)
     points=np.asarray([p.toTuple() for p in vertices]);indices=np.asarray(triangles,int)
     digest=hashlib.sha256(points.tobytes()+indices.tobytes()).hexdigest()
-    return {'id':'context-'+digest[:16],'source_hash':digest,'units':'mm','vertices':points.tolist(),'triangles':indices.tolist(),'max_deviation':delta,'measure_shape':_shape_measurements,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}} if explicit else {}}
+    return {'id':'context-'+digest[:16],'source_hash':digest,'units':'mm','vertices':points.tolist(),'triangles':indices.tolist(),'max_deviation':delta,'measure_shape':_shape_measurements,'measure_bounds':exact_bounds,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}} if explicit else {}}
 
 
 def target(shape,context,**values):
@@ -33,7 +33,7 @@ def cylinder_reference(count=24):
         a,b=ring[i],ring[(i+1)%count];c,d=a+[0,0,2],b+[0,0,2]
         faces.extend([[a,b,d],[a,d,c],[[0,0,0],b,a],[[0,0,2],c,d]])
     vertices=np.asarray(faces).reshape(-1,3)
-    return {'id':'coarse-cylinder','source_hash':'coarse-cylinder-source','units':'mm','vertices':vertices.tolist(),'triangles':np.arange(len(vertices)).reshape(-1,3).tolist(),'max_deviation':.03,'measure_shape':_shape_measurements,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}}}
+    return {'id':'coarse-cylinder','source_hash':'coarse-cylinder-source','units':'mm','vertices':vertices.tolist(),'triangles':np.arange(len(vertices)).reshape(-1,3).tolist(),'max_deviation':.03,'measure_shape':_shape_measurements,'measure_bounds':exact_bounds,'policy':{'reference_interpretation':{'material':'oriented_closed_boundary','nesting':'single_component'}}}
 
 
 class IterativeComparisonTests(unittest.TestCase):
@@ -92,6 +92,27 @@ class IterativeComparisonTests(unittest.TestCase):
         volume=abs((points[:,0]*after[:,1]-after[:,0]*points[:,1]).sum())/2*5
         result=check_requirements(context,target(shape,context),[{'id':'volume','kind':'volume','minimum':volume*(1-1e-5),'maximum':volume*(1+1e-5)}])[0]
         self.assertEqual(result['status'],'pass',(result,volume))
+
+    def test_bounds_are_those_of_the_surfaces_whatever_mesh_or_tolerance_the_part_carries(self):
+        from OCP.ShapeFix import ShapeFix_ShapeTolerance
+        turns=(cq.Location(),cq.Location(cq.Vector(12.5,-7,33),cq.Vector(1,2,3),40),cq.Location(cq.Vector(-100,50,3),cq.Vector(3,-1,1),77))
+        # How far each part reaches from its middle along an axis of the space, by the cosine between that axis and its own.
+        parts={'ball':(cq.Solid.makeSphere(20,cq.Vector(),cq.Vector(0,0,1),-90,90),lambda cosine:np.full(3,20.)),
+               'torus':(cq.Solid.makeTorus(20,4),lambda cosine:20*np.sqrt(1-cosine**2)+4),
+               'cylinder':(cq.Solid.makeCylinder(10,30,cq.Vector(0,0,-15)),lambda cosine:10*np.sqrt(1-cosine**2)+15*abs(cosine))}
+        for name,(part,reach) in parts.items():
+            for turn,location in enumerate(turns):
+                middle,tip=(np.asarray(cq.Vertex.makeVertex(0,0,z).moved(location).toTuple()) for z in (0,1));reached=reach(tip-middle)
+                for state in ('exact','meshed','loose'):
+                    with self.subTest(part=name,turn=turn,state=state):
+                        shape=part.moved(location).copy(mesh=False)
+                        if state=='meshed':shape.mesh(3,1)
+                        if state=='loose':ShapeFix_ShapeTolerance().SetTolerance(shape.wrapped,.01)
+                        context=context_for(cq.Solid.makeBox(1,1,1))
+                        verdict=lambda reached:check_requirements(context,{'shape':shape},[{'id':'e','kind':'bounds','minimum':(middle-reached).tolist(),'maximum':(middle+reached).tolist()}])[0]
+                        fits=verdict(reached);self.assertEqual(fits['status'],'pass',fits)
+                        np.testing.assert_allclose([fits['observed']['minimum'],fits['observed']['maximum']],[middle-reached,middle+reached],rtol=0,atol=2e-8)
+                        self.assertEqual(verdict(reached-1e-5)['status'],'fail')
 
     def test_positive_box_and_step_readback_have_full_bounded_pass(self):
         import tempfile

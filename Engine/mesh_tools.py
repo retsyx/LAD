@@ -390,7 +390,7 @@ def _perform(spec,directory,output,threads,worker,results):
         result=envelope(context,{"context":context,"revision":revision})
     else:
         context=attach_reference(read_json(directory,spec["contextAsset"]),directory,spec.get("referenceAsset"))
-        context["measure_shape"]=worker._shape_measurements
+        context["measure_shape"],context["measure_bounds"]=worker._shape_measurements,worker.exact_bounds
         revision=read_json(directory,spec["revisionAsset"]) if spec.get("revisionAsset") else {}
         if revision and (revision.get("context_ref")!=context["id"] or revision.get("source_hash")!=context["source_hash"]):
             raise ValueError("Revision belongs to another reference context")

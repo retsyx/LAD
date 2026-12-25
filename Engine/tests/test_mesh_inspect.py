@@ -13,7 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import mesh_inspect
 from mesh_fit import fit
 from mesh_inspect import inspect
-from worker import _shape_measurements
+from worker import _shape_measurements,exact_bounds
 
 
 def context(vertices,triangles):
@@ -298,11 +298,15 @@ class InspectTests(unittest.TestCase):
         result=inspect(c,revision,{"kind":"section","source":"both","plane":{"origin":[0,0,1],"normal":[0,0,1]}})
         self.assertEqual(result["status"],"ok",result)
         self.assertTrue(result["payload"]["sections"][1]["curves"])
-        measured=inspect({**c,"measure_shape":_shape_measurements},revision,{"kind":"measure","source":"cad"})
+        measured=inspect({**c,"measure_shape":_shape_measurements,"measure_bounds":exact_bounds},revision,{"kind":"measure","source":"cad"})
         self.assertAlmostEqual(measured["payload"]["cad_measurements"]["volume"],8)
         self.assertAlmostEqual(measured["payload"]["cad_measurements"]["area"],24)
         self.assertEqual(measured["payload"]["cad_measurements"]["centroid"],list(shape.Center().toTuple()))
         self.assertAlmostEqual(shape.Volume(),8)
+        # A coarse mesh left on the part doesn't change its extents.
+        ball=cq.Solid.makeSphere(20,cq.Vector(),cq.Vector(0,0,1),-90,90).rotate(cq.Vector(),cq.Vector(1,2,3),40);ball.mesh(3,1)
+        measured=inspect({**c,"measure_shape":_shape_measurements,"measure_bounds":exact_bounds},{"id":"r1","_shape":ball},{"kind":"measure","source":"cad"})["payload"]["cad_measurements"]["bounds"]
+        np.testing.assert_allclose([measured["min"],measured["max"]],[[-20]*3,[20]*3],rtol=0,atol=2e-8)
 
     def test_cad_section_measures_a_flat_ellipse(self):
         import cadquery as cq

@@ -722,10 +722,10 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
                 cad_used=True;shape=revision.get("_shape")
                 if shape is None:diagnostics.append(diagnostic("CAD_UNAVAILABLE","The empty revision has no native CAD measurements"))
                 else:
-                    bounds=shape.BoundingBox();measure=context["measure_shape"];area,centroid=measure(shape);volume=None
+                    bounds=context["measure_bounds"](shape);measure=context["measure_shape"];area,centroid=measure(shape);volume=None
                     if shape.Solids():volume,centroid=measure(shape,volume=True)
                     cad_measurements={"area":area,"volume":volume,"centroid":centroid,
-                                      "bounds":{"min":[bounds.xmin,bounds.ymin,bounds.zmin],"max":[bounds.xmax,bounds.ymax,bounds.zmax]},
+                                      "bounds":{"min":bounds[:3],"max":bounds[3:]},
                                       "method":"native_analytic_integrals","guarantee":"kernel_numeric","scope":"whole CAD revision","cad_revision":revision["id"]}
         if region=={}:diagnostics.append(diagnostic("EMPTY_SELECTION","The region contains no triangle of the reference, so this answers for nothing",severity="info"))
         elif kind in ("combine","shrink") and not selection:diagnostics.append(diagnostic("EMPTY_SELECTION","No triangle is left in the result",severity="info"))

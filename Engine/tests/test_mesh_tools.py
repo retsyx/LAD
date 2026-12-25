@@ -340,6 +340,18 @@ result = cq.Assembly().add(cq.Workplane().add(lower).union(cq.Workplane().add(up
             program=commit({"kind":"body","operation":"update_parameters","values":{"rest":3}});self.assertEqual(accepted(),"pass")
             commit(replace,program);self.assertEqual(accepted(),"pass")
 
+    def test_a_mesh_drawn_on_a_part_does_not_change_whether_it_fits_its_bounds(self):
+        ball=b"import cadquery as cq\nresult = cq.Workplane().sphere(20)\n"
+        policy={"active_invariants":[{"id":"envelope","kind":"bounds","minimum":[-20]*3,"maximum":[20]*3}]}
+        for name,program in {"drawn by the preview":ball,"drawn by the program":ball+b"result.val().mesh(3, 1)\n"}.items():
+            with self.subTest(mesh=name),tempfile.TemporaryDirectory() as directory:
+                calls=WorkerCalls(directory)
+                _,opened,_=calls.call("open_reference",options={"units":"mm","max_deviation":.03},sourceAsset=box_mesh(),policyAsset=policy)
+                _,tried,_=calls.call("try_edit",contextAsset=opened["payload"]["context"],revisionAsset=opened["payload"]["revision"],
+                                     editAsset={"kind":"body","operation":"program_replace"},programAsset=program)
+                checks=tried["payload"]["active_invariant_checks"]+tried["payload"]["quick_comparison"]["after"]["feature_checks"]["active_invariants"]
+                self.assertEqual([check["status"] for check in checks],["pass","pass"],checks)
+
     def test_a_design_of_many_flat_faces_is_committed_through_typed_edits(self):
         """Three prisms with 16 sides leave 42 faces, which look like the facets of a ball."""
         outline=[[5*math.cos(math.pi*(i+.5)/8),5*math.sin(math.pi*(i+.5)/8)] for i in range(16)]

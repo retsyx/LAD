@@ -22,7 +22,7 @@ from test_mesh_recognition import context as recognized, mesh_for, screw_mesh
 import worker
 
 
-CONTEXT = {'id': 'context-1', 'units': 'mm', 'max_deviation': .01, 'measure_shape': worker._shape_measurements}
+CONTEXT = {'id': 'context-1', 'units': 'mm', 'max_deviation': .01, 'measure_shape': worker._shape_measurements, 'measure_bounds': worker.exact_bounds}
 EMPTY = {'id': 'r0', 'script': None, 'state': {'body_ids': []}}
 DOCUMENT = (ENGINE / 'mesh-api.md').read_text()
 PROGRAM = ('plate_solid = cq.Solid.makeBox(4, 5, 6)\npin_solid = cq.Solid.makeCylinder(1, 2, cq.Vector(9, 9, 0))\n'

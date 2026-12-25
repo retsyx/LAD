@@ -322,7 +322,8 @@ def _cylinder_requirement(shape,requirement):
     from OCP.GeomAbs import GeomAbs_Cylinder,GeomAbs_Line
     from OCP.BRepTools import BRepTools_WireExplorer
     from OCP.BRepAdaptor import BRepAdaptor_Curve2d
-    from OCP.Bnd import Bnd_Box2d
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box,Bnd_Box2d
     from OCP.BndLib import BndLib_Add2dCurve
     origin=_numbers(requirement.get("origin",[0,0,0]));axis=_numbers(requirement["axis"]);scale=float(np.max(np.abs(axis)))
     if scale==0:raise ValueError("Feature axis must be nonzero")
@@ -388,7 +389,9 @@ def _cylinder_requirement(shape,requirement):
         if wall is None:
             return _result_requirement(requirement,"inconclusive" if cut else "fail","Something is cut out of the cylindrical wall within the required axial extent" if cut else "Exposed cylindrical wall does not cover the required axial extent",observed_intervals=merged,candidate_faces=cut)
     if requirement.get("through",requirement["kind"]=="through_bore"):
-        bounds=shape.BoundingBox();corners=np.asarray([[x,y,z] for x in (bounds.xmin,bounds.xmax) for y in (bounds.ymin,bounds.ymax) for z in (bounds.zmin,bounds.zmax)])
+        # At least as large as the part, whatever mesh the shape may carry.
+        box=Bnd_Box();BRepBndLib.Add_s(shape.wrapped,box,False);limits=np.reshape(box.Get(),(2,3))
+        corners=np.asarray([[x,y,z] for x in limits[:,0] for y in limits[:,1] for z in limits[:,2]])
         axial=(corners-origin)@axis;span=max(float(np.ptp(axial)),radius,1);low=float(axial.min())-span;high=float(axial.max())+span
         material=[[low+a,low+b] for a,b in _material_along(shape,[origin+axis*low],axis*(high-low))]
         if material and wall is None:return _result_requirement(requirement,"fail","Material obstructs the full bore centerline",observed_intervals=merged)
@@ -450,10 +453,10 @@ def check_requirements(context,target,requirements):
                 status="fail" if value<low-tol or value>high+tol else "inconclusive" if abs(value-low)<=tol or abs(value-high)<=tol else "pass"
                 results.append(_result_requirement(requirement,status,observed=value,units=context["units"]+"^3",method="OCCT native volume integrals with declared tolerance",tolerance=tol))
             elif kind=="bounds":
-                low=_numbers(requirement["minimum"]);high=_numbers(requirement["maximum"]);b=shape.BoundingBox();actual_low=np.asarray([b.xmin,b.ymin,b.zmin]);actual_high=np.asarray([b.xmax,b.ymax,b.zmax]);tol=float(requirement.get("tolerance",1e-6))
+                low=_numbers(requirement["minimum"]);high=_numbers(requirement["maximum"]);actual_low,actual_high=np.reshape(context["measure_bounds"](shape),(2,3));tol=float(requirement.get("tolerance",1e-6))
                 if np.any(high<low) or not math.isfinite(tol) or tol<=0:raise ValueError("minimum must not exceed maximum, and tolerance must be positive")
                 status="pass" if np.all(actual_low>=low-tol) and np.all(actual_high<=high+tol) else "fail"
-                results.append(_result_requirement(requirement,status,observed={"minimum":actual_low.tolist(),"maximum":actual_high.tolist()},method="native analytic bounding box containment",tolerance=tol))
+                results.append(_result_requirement(requirement,status,observed={"minimum":actual_low.tolist(),"maximum":actual_high.tolist()},method="extents of the exact surfaces and edges",tolerance=tol))
             else:results.append(_cylinder_requirement(shape,requirement))
         except (ValueError,KeyError,TypeError) as error:results.append(_result_requirement(requirement,"inconclusive",str(error)))
         except Exception as error:results.append(_result_requirement(requirement,"inconclusive",f"Native requirement check did not complete: {error}"))
