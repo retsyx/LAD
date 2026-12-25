@@ -37,7 +37,8 @@ final class CADAgentLibraryToolTests: XCTestCase {
         let directory = try temporaryDirectory()
         let live = LiveLibrary()
         let datasheets = try live.library.addFolder(named: "Datasheets", in: nil, by: .user)
-        try live.library.addDocument(named: "Motor.pdf", data: Self.pdf, in: datasheets, by: .user)
+        try live.library.addDocument(named: "Motor.pdf", data: Self.pdf, in: datasheets, by: .user,
+                                     at: Date(timeIntervalSinceReferenceDate: 805_000_000.9998))
         let tools = try CADAgentTools(directory: directory, python: "/missing/python", threads: 1, current: nil,
                                       currentPreview: nil, engine: EngineService(), library: live.connection)
         let workspace = try CADAgentWorkspace(directory: directory)
@@ -54,7 +55,7 @@ final class CADAgentLibraryToolTests: XCTestCase {
         XCTAssertEqual(items.compactMap { $0["path"] as? String }, ["Datasheets/Motor.pdf"])
         XCTAssertEqual(items.last?["kind"] as? String, "document")
         XCTAssertEqual(items.last?["addedBy"] as? String, "user")
-        XCTAssertNotNil(items.last?["modifiedAt"] as? String)
+        XCTAssertEqual(items.last?["modifiedAt"] as? String, "2026-07-06T03:06:40Z", "Written as in the files staged for the agent.")
         XCTAssertEqual(items.last?["byteCount"] as? Int, Self.pdf.count)
         XCTAssertNil(items.last?["readPath"], "Listing copies nothing.")
 

@@ -106,6 +106,43 @@ final class CodexFileContextTests: XCTestCase {
         }
     }
 
+    /// Every file names the same moment with the same text, so an agent can
+    /// match by it. The times here end just before a full second, which some
+    /// formatters round up and others cut off.
+    func testEveryFileWritesTheDateOfAMessageAsTheSameText() throws {
+        // 2026-07-06 03:06:40 UTC, and a day and a second later.
+        let asked = Date(timeIntervalSinceReferenceDate: 805_000_000.9998), answered = asked.addingTimeInterval(86_401)
+        let view = ProjectRequestView(revisionID: UUID(), capturedAt: asked, parts: [
+            ProjectSelectedPart(partID: "case-lid", name: "Lid", path: ["Case", "Lid"], solidIndex: 0)])
+        var image = attachment("photo.png", content: "")
+        image.imageData = Data([1, 2, 3])
+        let demonstration = ProjectDemonstration(title: "Lid", revisionID: view.revisionID, scriptedAspects: [.highlight],
+            steps: [ProjectDemonstrationStep(transition: 0, hold: 2)])
+        let question = ChatMessage(role: "user", content: "Where is the lid?", date: asked, attachments: [image], requestView: view)
+        let answer = ChatMessage(role: "assistant", content: "Here.", date: answered, phase: "response", demonstrations: [demonstration])
+        try withDirectory { directory in
+            _ = try CodexFileContext.prepare(current: .bracket, history: [question, answer], attachments: [], directory: directory,
+                                             requestView: view, requestViewModel: .bracket)
+            let context = directory.appendingPathComponent("context")
+            func read(_ path: String) throws -> Any {
+                try JSONSerialization.jsonObject(with: Data(contentsOf: context.appendingPathComponent(path)))
+            }
+            func records(_ path: String) throws -> [[String: Any]] { try XCTUnwrap(try read(path) as? [[String: Any]]) }
+            let conversation = try String(contentsOf: context.appendingPathComponent("conversation.jsonl"), encoding: .utf8)
+                .split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+            XCTAssertEqual(conversation.map { $0["date"] as? String }, ["2026-07-06T03:06:40Z", "2026-07-07T03:06:41Z"])
+            XCTAssertEqual(try records("images.json").map { $0["messageDate"] as? String }, ["2026-07-06T03:06:40Z"])
+            XCTAssertEqual(try records("request-views.json").map { $0["messageDate"] as? String }, ["2026-07-06T03:06:40Z"])
+            XCTAssertEqual(try records("demonstrations.json").map { $0["messageDate"] as? String }, ["2026-07-07T03:06:41Z"])
+            for path in ["request-view.json", "request-views/\(question.id.uuidString)/request-view.json"] {
+                let staged = try XCTUnwrap((try read(path) as? [String: Any])?["requestView"] as? [String: Any])
+                XCTAssertEqual(staged["capturedAt"] as? String, "2026-07-06T03:06:40Z", path)
+            }
+        }
+        let version = ProjectVersionContext(revisions: [ProjectRevision(model: .bracket, date: asked)], selectedRevisionID: nil).versions[0]
+        XCTAssertEqual(CADAgentVersionFiles.metadata(version)["date"] as? String, "2026-07-06T03:06:40Z")
+    }
+
     private func permissions(_ url: URL) throws -> Int {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         return try XCTUnwrap(attributes[.posixPermissions] as? NSNumber).intValue & 0o777

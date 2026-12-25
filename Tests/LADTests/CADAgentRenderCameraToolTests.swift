@@ -345,12 +345,14 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
         // An external task's screenshot records the bound window's view now.
         let external = root.appendingPathComponent("external")
         try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
-        let now = ProjectRequestView(revisionID: revision.id, hiddenSolids: [1])
+        let now = ProjectRequestView(revisionID: revision.id, capturedAt: Date(timeIntervalSinceReferenceDate: 805_000_000.9998), hiddenSolids: [1])
         let live = try CADAgentTools(directory: external, python: "/missing/python", threads: 1, current: .bracket,
             currentPreview: preview, engine: EngineService(), liveView: { now }, versions: versions)
         let screenshot = try await live.handle(name: "lad_screenshot", arguments: [:])
         XCTAssertEqual(screenshot.metadata["source"] as? String, "The user's viewport now")
-        XCTAssertEqual((screenshot.metadata["requestView"] as? [String: Any])?["id"] as? String, now.id.uuidString)
+        let report = try XCTUnwrap(screenshot.metadata["requestView"] as? [String: Any])
+        XCTAssertEqual(report["id"] as? String, now.id.uuidString)
+        XCTAssertEqual(report["capturedAt"] as? String, "2026-07-06T03:06:40Z", "Written as in the view's file.")
         let render = try await live.handle(name: "lad_render", arguments: ["requestView": now.id.uuidString, "artifactID": "current"])
         XCTAssertEqual(render.metadata["hiddenSolidIndices"] as? [Int], [1])
     }

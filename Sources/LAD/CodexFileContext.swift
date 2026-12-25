@@ -1,6 +1,13 @@
 import CryptoKit
 import Foundation
 
+extension Date {
+    /// How every file and tool result for an agent writes a date, so that one
+    /// moment has the same text in all of them. `ISO8601DateFormatter` can
+    /// round it up to the next second.
+    var agentText: String { formatted(.iso8601) }
+}
+
 /// Only these references belong in a Codex request. Complete design contents
 /// remain in private local files for Codex to inspect.
 struct CodexSourceReference: Codable, Sendable {
@@ -189,8 +196,6 @@ struct CodexFileContext: Sendable {
             // geometry stays with LAD's worker; programs use imported_model.
             model.sourceSTEP = nil
             model.inputAssets = nil
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             let url = context.appendingPathComponent("current-model.json")
             try write(encoder.encode(model), to: url)
             modelPath = url.path
@@ -267,9 +272,6 @@ struct CodexFileContext: Sendable {
             }
             let manifest = currentImages.map { reference($0, message: nil) }
                 + historicalImages.map { reference($0.attachment, message: $0.message) }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(manifest)
             guard data.count <= maximumContextBytes else {
                 throw LADError.message("The image reference index exceeds the design limit.")
@@ -281,7 +283,7 @@ struct CodexFileContext: Sendable {
         var layoutPath: String?
         if let partLayout {
             let url = context.appendingPathComponent("parts-layout.json")
-            try write(JSONEncoder().encode(partLayout), to: url)
+            try write(encoder.encode(partLayout), to: url)
             layoutPath = url.path
         }
         var assetsPath: String?
@@ -314,9 +316,7 @@ struct CodexFileContext: Sendable {
                                      partLayoutPath: layoutPath, inputAssetsPath: assetsPath)
         let conversation = savedConversation(history)
         if !conversation.isEmpty {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            encoder.dateEncodingStrategy = .iso8601
+            let encoder = Self.encoder
             var data = Data()
             for message in conversation {
                 try Task.checkCancellation()
@@ -443,9 +443,14 @@ struct CodexFileContext: Sendable {
         return try workspace.write(try encoder.encode(file), path: folder + "/request-view.json").path
     }
 
-    private static var encoder: JSONEncoder {
+    /// Encodes every file for the agent.
+    static var encoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(date.agentText)
+        }
         return encoder
     }
 }

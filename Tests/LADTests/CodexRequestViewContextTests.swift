@@ -15,7 +15,7 @@ final class CodexRequestViewContextTests: XCTestCase {
             requestView: selection, requestViewModel: origin)
         let request = try text(try fixture.turnRequest())
         let path = try reference("REQUEST VIEW FILE:", in: request)
-        let file = try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
+        let file = try decoder.decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
         XCTAssertEqual(file.requestView, selection)
         XCTAssertEqual(file.originRecipeStatus, "available")
         XCTAssertFalse(file.originMatchesCurrent)
@@ -57,12 +57,12 @@ final class CodexRequestViewContextTests: XCTestCase {
         let reopened = try ProjectStore.decode(ProjectStore.encode(project))
         let files = try CodexFileContext.prepare(current: .bracket, history: reopened.messages, attachments: [], directory: root,
             revisionModels: Dictionary(uniqueKeysWithValues: reopened.revisions.map { ($0.id, $0.model) }))
-        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+        let manifest = try decoder.decode([CodexRequestViewHistoryReference].self,
             from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
         XCTAssertEqual(manifest.map(\.messageID), messages.map(\.id))
         XCTAssertEqual(manifest.map(\.revisionID), [revision.id, revision.id])
         let staged = try manifest.map {
-            try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: $0.requestViewPath)))
+            try decoder.decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: $0.requestViewPath)))
         }
         XCTAssertEqual(staged.map(\.requestView), [selection, selection])
         XCTAssertEqual(Set(staged.compactMap { $0.originModel?.readPath }).count, 1,
@@ -107,13 +107,13 @@ final class CodexRequestViewContextTests: XCTestCase {
             revisionModels: Dictionary(uniqueKeysWithValues: revisions.map { ($0.id, $0.model) }), inputs: inputs)
         XCTAssertEqual(inputs.hashedBytes, 300_000, "There are three distinct inputs of 100,000 bytes.")
 
-        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+        let manifest = try decoder.decode([CodexRequestViewHistoryReference].self,
             from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
         XCTAssertEqual(manifest.map(\.messageID), messages.map(\.id))
         var paths = Set<String>()
         for (index, path) in ([try XCTUnwrap(files.requestViewPath)] + manifest.map(\.requestViewPath)).enumerated() {
             let model = index == 0 ? revisions[1].model : revisions[(index - 1) % revisions.count].model
-            let staged = try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+            let staged = try decoder.decode(CodexRequestViewFile.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
             XCTAssertEqual(staged.originRecipeStatus, "available")
             XCTAssertEqual(staged.originMatchesCurrent, model.title == "Several inputs")
             let recipe = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(staged.originModel?.readPath)))
@@ -197,7 +197,7 @@ final class CodexRequestViewContextTests: XCTestCase {
         for view in views {
             let file = folder.appendingPathComponent("request-views/\(view)/request-view.json")
             guard FileManager.default.fileExists(atPath: file.path) else { continue }
-            XCTAssertNoThrow(try JSONDecoder().decode(CodexRequestViewFile.self, from: Data(contentsOf: file)))
+            XCTAssertNoThrow(try decoder.decode(CodexRequestViewFile.self, from: Data(contentsOf: file)))
         }
     }
 
@@ -207,9 +207,9 @@ final class CodexRequestViewContextTests: XCTestCase {
         let selection = target()
         let message = ChatMessage(role: "user", content: "That selected face", requestView: selection)
         let files = try CodexFileContext.prepare(current: .bracket, history: [message], attachments: [], directory: root)
-        let manifest = try JSONDecoder().decode([CodexRequestViewHistoryReference].self,
+        let manifest = try decoder.decode([CodexRequestViewHistoryReference].self,
             from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(files.requestViewManifestPath))))
-        let file = try JSONDecoder().decode(CodexRequestViewFile.self,
+        let file = try decoder.decode(CodexRequestViewFile.self,
             from: Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(manifest.first?.requestViewPath))))
         XCTAssertEqual(file.requestView, selection)
         XCTAssertNil(file.originModel)
@@ -248,7 +248,7 @@ final class CodexRequestViewContextTests: XCTestCase {
             let request = try text(params)
             let path = try reference("REQUEST VIEW FILE:", in: request)
             paths.append(path)
-            let file = try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
+            let file = try decoder.decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path))
             XCTAssertEqual(file.requestView, expected)
             XCTAssertFalse(file.originMatchesCurrent)
             XCTAssertFalse(request.contains("SELECTION_NAME_STAYS_LOCAL"))
@@ -265,13 +265,13 @@ final class CodexRequestViewContextTests: XCTestCase {
     func testRequestWithoutSelectionStagesItsViewWithoutChangingTurnInputKinds() async throws {
         let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
         defer { fixture.remove() }
-        let empty = ProjectRequestView(revisionID: UUID(), parts: [], features: [])
+        let empty = ProjectRequestView(revisionID: UUID(), capturedAt: Date(timeIntervalSinceReferenceDate: 123), parts: [], features: [])
         _ = try await CodexService().generate(prompt: "Create a block", current: nil, history: [],
             executable: fixture.executable.path, model: "", onProgress: { _ in }, requestView: empty, requestViewModel: .bracket)
         let params = try fixture.turnRequest()
         let request = try text(params)
         let path = try reference("REQUEST VIEW FILE:", in: request)
-        XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, empty)
+        XCTAssertEqual(try decoder.decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, empty)
         XCTAssertTrue(request.contains("request view \(empty.id.uuidString)"))
         XCTAssertTrue(request.contains("nothing selected"))
         XCTAssertFalse(request.contains("Its selection"))
@@ -289,7 +289,7 @@ final class CodexRequestViewContextTests: XCTestCase {
             requestView: target(), requestViewModel: .bracket)
         let request = try text(try fixture.turnRequest())
         let path = try reference("REQUEST VIEW FILE:", in: request)
-        XCTAssertTrue(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).originMatchesCurrent)
+        XCTAssertTrue(try decoder.decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).originMatchesCurrent)
         XCTAssertTrue(request.contains("Its selection was made on the current design.\n"))
         let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
         XCTAssertTrue(instructions.contains("When the request says the selection was made on the current design, verify topology"))
@@ -299,7 +299,7 @@ final class CodexRequestViewContextTests: XCTestCase {
     func testRequestNamesTheDemonstrationShownWhenItWasMade() async throws {
         let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
         defer { fixture.remove() }
-        var view = ProjectRequestView(revisionID: UUID(), parts: [], features: [])
+        var view = ProjectRequestView(revisionID: UUID(), capturedAt: Date(timeIntervalSinceReferenceDate: 123), parts: [], features: [])
         let response = UUID()
         view.demonstration = ProjectRequestDemonstration(responseMessageID: response, demonstrationID: "lid-only", step: 2,
                                                          ghostedPartIDs: ["case-lid"])
@@ -312,7 +312,7 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertTrue(instructions.contains("drawn by lad_screenshot and lad_render through the view"))
         XCTAssertFalse(request.contains("lad_screenshot"), "How to see a request view is in the design instructions.")
         let path = try reference("REQUEST VIEW FILE:", in: request)
-        XCTAssertEqual(try JSONDecoder().decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)
+        XCTAssertEqual(try decoder.decode(CodexRequestViewFile.self, from: fixture.capturedData(at: path)).requestView, view)
     }
 
     @MainActor
@@ -336,7 +336,7 @@ final class CodexRequestViewContextTests: XCTestCase {
         XCTAssertFalse(request.contains("SECOND_TITLE_STAYS_LOCAL"))
         XCTAssertFalse(request.contains("CAPTION_STAYS_LOCAL"))
         let path = try reference("SAVED DEMONSTRATION MANIFEST FILE:", in: request)
-        let manifest = try JSONDecoder().decode([CodexDemonstrationReference].self, from: fixture.capturedData(at: path))
+        let manifest = try decoder.decode([CodexDemonstrationReference].self, from: fixture.capturedData(at: path))
         XCTAssertEqual(manifest.map(\.responseMessageID), [answer.id, answer.id], "Only responses with demonstrations are listed.")
         XCTAssertEqual(manifest.map(\.demonstrationID), [nil, "base"], "Each of a response's demonstrations is listed, in order.")
         XCTAssertEqual(try JSONDecoder().decode(ProjectDemonstration.self, from: fixture.capturedData(at: manifest[1].demonstrationPath)),
@@ -355,6 +355,12 @@ final class CodexRequestViewContextTests: XCTestCase {
         _ = try await CodexService().generate(prompt: "Make it thicker", current: .bracket, history: [history[0]],
             executable: quiet.executable.path, model: "", onProgress: { _ in })
         XCTAssertFalse(try text(try quiet.turnRequest()).contains("SAVED DEMONSTRATION MANIFEST FILE"))
+    }
+
+    private var decoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
     }
 
     private func target(revisionID: UUID = UUID()) -> ProjectRequestView {

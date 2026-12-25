@@ -1998,7 +1998,7 @@ final class CADAgentTools {
         }
         if let view {
             var report: [String: Any] = ["id": view.id.uuidString, "revisionID": view.revisionID.uuidString,
-                                         "capturedAt": ISO8601DateFormatter().string(from: view.capturedAt),
+                                         "capturedAt": view.capturedAt.agentText,
                                          "applied": applied.sorted()]
             if let shown = view.demonstration {
                 var demonstration: [String: Any] = ["responseMessageID": shown.responseMessageID.uuidString, "step": shown.step]
@@ -2272,15 +2272,9 @@ final class CADAgentTools {
         return try result(metadata)
     }
 
-    private static let libraryDates: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
     private func libraryEntry(_ item: ProjectLibraryItem, in library: ProjectLibrary) -> [String: Any] {
         var entry: [String: Any] = ["path": library.path(of: item.id) ?? item.name, "kind": item.isFolder ? "folder" : "document",
-                                    "modifiedAt": Self.libraryDates.string(from: item.modifiedAt), "addedBy": item.addedBy.rawValue]
+                                    "modifiedAt": item.modifiedAt.agentText, "addedBy": item.addedBy.rawValue]
         if !item.isFolder { entry["byteCount"] = item.byteCount; entry["sha256"] = item.sha256 }
         return entry
     }

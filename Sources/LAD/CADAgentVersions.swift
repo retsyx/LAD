@@ -16,12 +16,10 @@ enum CADAgentVersionFiles {
     }
 
     static func metadata(_ version: ProjectVersionContext.Version) -> [String: Any] {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var info: [String: Any] = ["versionID": version.id.uuidString, "versionNumber": version.number,
                                    "version": version.label, "isCurrent": version.isCurrent,
                                    "title": version.model.title, "summary": String(version.model.summary.prefix(400)),
-                                   "date": formatter.string(from: version.date)]
+                                   "date": version.date.agentText]
         if let name = version.name { info["name"] = name }
         return info
     }
@@ -35,8 +33,8 @@ enum CADAgentVersionFiles {
         var inputSizes: [String: Int] = [:]
         func path(_ relative: String) throws -> String { try workspace.url(relative).path }
         func encoded<T: Encodable>(_ value: T) throws -> Data {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+            let encoder = CodexFileContext.encoder
+            encoder.outputFormatting.insert(.prettyPrinted)
             return try encoder.encode(value)
         }
         func object(_ value: Any) throws -> Data {
