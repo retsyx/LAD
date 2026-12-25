@@ -49,18 +49,13 @@ final class CADAgentTools {
     private let permissionDesign: AgentPermissionDesign
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
-    private weak var viewport: CADSceneView?
     /// What the user saw and selected with each request, by request view ID.
     private var requestViews: [UUID: ProjectRequestView]
     private var latestRequestViewID: UUID?
-    /// Captures the bound window's view now, for an external task's lad_screenshot.
+    /// Captures what the user sees now, for an external task's lad_screenshot.
     private let liveView: (@MainActor () -> SeenView?)?
     /// The versions shown in views made after the task began, by view ID.
     private var seenVersions: [UUID: ProjectVersionContext.Version] = [:]
-    private weak var permissionWindow: NSWindow?
-    private var permissionWindowWasBound: Bool
-    private let hasPermissionViewport: Bool
-    private var hasExplicitPermissionWindow: Bool
     private let hiddenSolids: Set<Int>
     private let partLayout: PartLayout?
     private let initialPartColors: [String: PartColor]
@@ -111,13 +106,13 @@ final class CADAgentTools {
     private var reconstructionArtifacts = Set<String>()
 
     init(directory: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
-         engine: EngineService, viewport: CADSceneView? = nil, requestViews: [ProjectRequestView] = [],
+         engine: EngineService, requestViews: [ProjectRequestView] = [],
          liveView: (@MainActor () -> SeenView?)? = nil,
          hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:],
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
-         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil, permissionWindow: NSWindow? = nil,
+         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
          library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = [],
          stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         workspace = try CADAgentWorkspace(directory: directory)
@@ -133,14 +128,9 @@ final class CADAgentTools {
         self.engine = engine
         self.permissionController = permissionController ?? .shared
         self.permissionDesign = permissionDesign ?? AgentPermissionDesign()
-        self.viewport = viewport
         self.requestViews = Dictionary(requestViews.map { ($0.id, $0) }) { _, latest in latest }
         latestRequestViewID = requestViews.last?.id
         self.liveView = liveView
-        self.permissionWindow = permissionWindow ?? viewport?.window
-        permissionWindowWasBound = self.permissionWindow != nil
-        hasPermissionViewport = viewport != nil
-        hasExplicitPermissionWindow = permissionWindow != nil
         self.hiddenSolids = hiddenSolids
         self.partLayout = partLayout
         let currentParts = partLayout?.nodes ?? Self.parts(in: currentPreview)
@@ -457,19 +447,6 @@ final class CADAgentTools {
     /// Nothing waits for the user's answer any more.
     func cancelPermissionRequest() { permissionRequest?.task.cancel() }
 
-    func bindPermissionWindow(_ window: NSWindow) throws {
-        try checkCancellation()
-        guard !hasExplicitPermissionWindow || permissionWindow === window else {
-            throw LADError.message("This task's permission request belongs to a different design window.")
-        }
-        if let owningViewportWindow = viewport?.window, owningViewportWindow !== window {
-            throw LADError.message("Use this task's owning design window for permission requests.")
-        }
-        permissionWindow = window
-        permissionWindowWasBound = true
-        hasExplicitPermissionWindow = true
-    }
-
     func handle(name: String, arguments: [String: Any]) async throws -> CADAgentToolResult {
         let result: CADAgentToolResult
         do { result = try await perform(name: name, arguments: arguments) }
@@ -508,25 +485,16 @@ final class CADAgentTools {
             let reason = try AgentToolText.lines(required("reason", arguments), named: "reason", maximum: 2_000)
             guard permissionRequest == nil else { throw LADError.message("A permission request is already pending for this task.") }
             let controller = permissionController
-            let owner: NSWindow?
-            if hasExplicitPermissionWindow {
-                guard let window = permissionWindow else { throw CancellationError() }
-                owner = window
-            } else if hasPermissionViewport {
-                if !permissionWindowWasBound, let window = viewport?.window {
-                    permissionWindow = window
-                    permissionWindowWasBound = true
-                }
-                guard let window = permissionWindow, viewport?.window === window else { throw CancellationError() }
-                owner = window
-            } else { owner = nil }
             let id = UUID()
             let access = networkAccess?.access(for: operation, by: controller)
             let consequence = access != nil ? "Allowing also enables network access for the rest of this design task." : nil
             let design = permissionDesign
             let request = Task {
-                try await controller.request(operation: operation, reason: reason, consequence: consequence, design: design,
-                                             access: access, window: owner)
+                let windows = design.windows?()
+                // Never ask in another design's window, or outside any.
+                guard windows?.isEmpty != true else { throw CancellationError() }
+                return try await controller.request(operation: operation, reason: reason, consequence: consequence, design: design,
+                                                    access: access, window: windows?.first)
             }
             permissionRequest = (id, request)
             let pendingChanged = onPermissionPending

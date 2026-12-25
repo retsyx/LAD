@@ -227,7 +227,7 @@ final class CADAgentBridgeTests: XCTestCase {
     @MainActor
     private func makeBridge(workspace: URL, capture: BridgeActivityCapture, python: String, engine: EngineService? = nil) throws -> CADAgentBridge {
         try CADAgentBridge(workspace: workspace, python: python, threads: 2, current: nil, currentPreview: nil,
-                           engine: engine ?? EngineService(), viewport: nil, hiddenSolids: [], solidColors: [:],
+                           engine: engine ?? EngineService(), hiddenSolids: [], solidColors: [:],
                            onActivity: { capture.append($0) })
     }
 

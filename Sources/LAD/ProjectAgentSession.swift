@@ -64,10 +64,9 @@ final class ProjectAgentSession {
     init(id: UUID = UUID(), python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
          partColors: [String: PartColor] = [:], materials: CADPartMaterialContext = CADPartMaterialContext(),
-         viewport: CADSceneView? = nil, liveView: (@MainActor () -> CADAgentTools.SeenView?)? = nil,
+         liveView: (@MainActor () -> CADAgentTools.SeenView?)? = nil,
          permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
-         permissionWindow: NSWindow? = nil, hiddenSolids: Set<Int> = [],
-         solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
+         hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
          storageLimit: Int = maximumStoredBytes,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in }) throws {
         self.id = id
@@ -80,10 +79,10 @@ final class ProjectAgentSession {
             workspace = try CADAgentWorkspace(directory: folder)
             workspaceURL = workspace.root
             tools = try CADAgentTools(directory: folder, python: python, threads: max(1, threads),
-                current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), viewport: viewport, liveView: liveView,
+                current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), liveView: liveView,
                 hiddenSolids: hiddenSolids, solidColors: solidColors, versions: versions,
                 partLayout: partLayout, partColors: partColors, materials: materials,
-                permissionController: permissionController, permissionDesign: permissionDesign, permissionWindow: permissionWindow)
+                permissionController: permissionController, permissionDesign: permissionDesign)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
@@ -181,11 +180,6 @@ final class ProjectAgentSession {
         try checkAvailable()
         guard !isBusy else { throw LADError.message("Wait for this task's running CAD operation before committing.") }
         return try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID, title: title, summary: summary) }
-    }
-
-    func bindPermissionWindow(_ window: NSWindow) throws {
-        try checkAvailable()
-        try tools.bindPermissionWindow(window)
     }
 
     func call(name: String, arguments: [String: Any]) async throws -> ProjectAgentToolResult {

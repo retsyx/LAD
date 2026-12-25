@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// How a design answers its agents' requests for permission.
 enum AgentPermissionPolicy: String, Codable, CaseIterable, Sendable {
@@ -93,8 +93,13 @@ final class AgentPermissionDesign {
     fileprivate(set) var file: AgentConversationKey?
     fileprivate var choiceWithoutFile = AgentPermissionPolicy.ask
     fileprivate var onEnd: (@Sendable () -> Void)?
+    /// The windows that show the design, the one used last first. Without
+    /// this, its questions show outside any window.
+    var windows: (@MainActor () -> [NSWindow])?
 
     nonisolated init() {}
+
+    init(windows: (@MainActor () -> [NSWindow])?) { self.windows = windows }
 
     deinit { onEnd?() }
 

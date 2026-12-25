@@ -13,7 +13,7 @@ final class ExternalAgentServer: ObservableObject {
     /// The versions in which a client begins with initialize, the latest first.
     private static let initializedVersions = ["2025-11-25", "2025-06-18"]
     static let protocolVersions = ["2026-07-28"] + initializedVersions
-    static let instructions = "LAD is a native CAD service. List authorized designs with lad_projects, or explicitly create/open a design. Start a task against a projectID with lad_task_begin and a concise request. Several open designs with one projectID are copies of one another: pass the stateToken lad_projects lists for the intended one too, and check the name in the reply. Upload complete CadQuery/OCP Python programs and original reference inputs to that task's uploadURL using authenticated binary HTTP uploads; keep source contents out of prompts. Programs assign their final geometry to result. Programs may read lad.print, true only while building the design's 3D printing version, for printing-only geometry that keeps the same parts, and may pin a part's printing orientation with Assembly metadata lad_print_down (the outward world direction facing the build plate); review that version with lad_build print=true and lad_render printLayout=true. All file arguments are opaque task file IDs. Use lad_runtime, lad_build, lad_inspect/lad_measure, lad_validate and lad_render to iterate. Builds and color edits are speculative. Publish only a reviewed, validated candidate with lad_commit, passing the task's expectedStateToken, a unique idempotencyKey, and the title and summary the user will read unless lad_build had them. A conflict requires a fresh task and review against current state. Read saved versions through lad_versions/lad_version without changing the live design. Generated geometry must stay in the complete replayable program; lad_import is only for original external references or faithful conversions of user-provided inputs, never generated CAD exports. Optional downloads/installations require a fresh allowed lad_request_permission decision, remain user-managed and task-local, and cannot change LAD's bundled runtime. LAD does not execute shell commands for external clients. lad_render is independent of the viewport; lad_screenshot captures the explicitly bound design window. End tasks to release temporary files. Only committed programs, required original inputs and public activity records persist; generated images and STEP exports are temporary."
+    static let instructions = "LAD is a native CAD service. List authorized designs with lad_projects, or explicitly create/open a design. Start a task against a projectID with lad_task_begin and a concise request. Several open designs with one projectID are copies of one another: pass the stateToken lad_projects lists for the intended one too, and check the name in the reply. Upload complete CadQuery/OCP Python programs and original reference inputs to that task's uploadURL using authenticated binary HTTP uploads; keep source contents out of prompts. Programs assign their final geometry to result. Programs may read lad.print, true only while building the design's 3D printing version, for printing-only geometry that keeps the same parts, and may pin a part's printing orientation with Assembly metadata lad_print_down (the outward world direction facing the build plate); review that version with lad_build print=true and lad_render printLayout=true. All file arguments are opaque task file IDs. Use lad_runtime, lad_build, lad_inspect/lad_measure, lad_validate and lad_render to iterate. Builds and color edits are speculative. Publish only a reviewed, validated candidate with lad_commit, passing the task's expectedStateToken, a unique idempotencyKey, and the title and summary the user will read unless lad_build had them. A conflict requires a fresh task and review against current state. Read saved versions through lad_versions/lad_version without changing the live design. Generated geometry must stay in the complete replayable program; lad_import is only for original external references or faithful conversions of user-provided inputs, never generated CAD exports. Optional downloads/installations require a fresh allowed lad_request_permission decision, remain user-managed and task-local, and cannot change LAD's bundled runtime. LAD does not execute shell commands for external clients. lad_render is independent of the viewport; lad_screenshot shows what the user sees in the design's window now. End tasks to release temporary files. Only committed programs, required original inputs and public activity records persist; generated images and STEP exports are temporary."
 
     @Published private(set) var isRunning = false
     @Published private(set) var endpoint: String?
@@ -69,14 +69,11 @@ final class ExternalAgentServer: ObservableObject {
         let snapshot: ProjectAgentSnapshot
         let clientID: UUID
         weak var state: AppState?
-        weak var ownerWindow: NSWindow?
-        var windowObserver: NSObjectProtocol?
         /// Not counting time the Mac sleeps, during which its agent can do nothing either.
         var lastUsed = SuspendingClock.now
         init(session: ProjectAgentSession, snapshot: ProjectAgentSnapshot, clientID: UUID, state: AppState) {
             self.session = session; self.snapshot = snapshot; self.clientID = clientID; self.state = state
         }
-        deinit { if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) } }
     }
 
     init(defaults: UserDefaults = .standard, coordinator: ProjectWindowCoordinator? = nil) {
@@ -505,25 +502,14 @@ final class ExternalAgentServer: ObservableObject {
                 try Task.checkCancellation()
                 guard generation == epoch, let refreshed = access.current(current.id), isAuthorized(refreshed, for: state),
                       state.projectEditingID == snapshot.editingID, projects.contains(where: { $0 === state }) else { throw ProjectAgentError.unavailable }
-                let viewport = state.viewportView
-                let ownerWindow = viewport?.window ?? coordinator?.agentWindow(for: state)
-                var liveView: (@MainActor () -> CADAgentTools.SeenView?)?
-                if viewport != nil { liveView = { [weak state] in state?.capturedAgentView() } }
                 let session = try ProjectAgentSession(id: id, python: python, threads: min(state.threads, max(1, ProcessInfo.processInfo.activeProcessorCount / 2)),
                     current: snapshot.current, currentPreview: snapshot.preview, versions: snapshot.versions,
-                    partLayout: snapshot.partLayout, partColors: snapshot.partColors, materials: snapshot.materials, viewport: viewport,
-                    liveView: liveView,
-                    permissionController: state.permissions, permissionDesign: state.permissionDesign, permissionWindow: ownerWindow, hiddenSolids: snapshot.hiddenSolids, solidColors: snapshot.solidColors,
+                    partLayout: snapshot.partLayout, partColors: snapshot.partColors, materials: snapshot.materials,
+                    liveView: { [weak state] in state?.capturedAgentView() },
+                    permissionController: state.permissions, permissionDesign: state.permissionDesign, hiddenSolids: snapshot.hiddenSolids, solidColors: snapshot.solidColors,
                     inputCache: state.inputCache,
                     onActivity: { [weak state] event in MainActor.assumeIsolated { state?.recordTaskEvent(event, taskID: id) } })
                 tasks[id] = AgentTask(session: session, snapshot: snapshot, clientID: current.id, state: state)
-                if let window = ownerWindow {
-                    tasks[id]?.ownerWindow = window
-                    tasks[id]?.windowObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
-                        object: window, queue: .main) { [weak self] _ in
-                            Task { @MainActor in self?.endTask(id, status: "canceled") }
-                        }
-                }
                 state.onProjectAgentInvalidated = { [weak self, weak state] in
                     guard let state else { return }; self?.cancelTasks(for: state)
                 }
@@ -597,17 +583,8 @@ final class ExternalAgentServer: ObservableObject {
             let id = try uuid("taskID", arguments), task = try authorizedTask(id, client: current)
             try requireRunning(task)
             if tool.host.requestsPermission {
-                guard let state = task.state,
-                      let window = task.ownerWindow ?? coordinator?.agentWindow(for: state) else {
+                guard let state = task.state, coordinator?.windows(showing: state).isEmpty == false else {
                     throw ProjectAgentError.conflict("Wait for this design's window to open before requesting an agent permission.")
-                }
-                try task.session.bindPermissionWindow(window)
-                if task.ownerWindow == nil {
-                    task.ownerWindow = window
-                    task.windowObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
-                        object: window, queue: .main) { [weak self] _ in
-                            Task { @MainActor in self?.endTask(id, status: "canceled") }
-                        }
                 }
             }
             // A question waits for the user and takes no processing.

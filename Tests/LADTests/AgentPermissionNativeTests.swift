@@ -374,6 +374,32 @@ final class AgentPermissionNativeTests: XCTestCase {
     }
 
     @MainActor
+    func testTheQuestionMovesToAnotherWindowOfItsDesignWhenItsOwnCloses() async throws {
+        TestScreen.hold()
+        try requireWindowServer()
+        let dock = DockAttention(), design = AgentPermissionDesign()
+        let controller = AgentPermissionController(presenter: dock.presenter())
+        let windows = ["First", "Second"].map { makeWindow(title: "\($0) window permission test") }
+        defer { windows.forEach { $0.close() } }
+        design.windows = { windows }
+        let probe = NativePermissionProbe(controller: controller, operation: "Use a helper", reason: "Analyze a reference", design: design, owner: windows[0])
+        defer { probe.task?.cancel() }
+        try await waitUntil { windows[0].attachedSheet?.isVisible == true }
+
+        windows[0].close()
+        try await waitUntil { windows[1].attachedSheet?.isVisible == true }
+        let sheet = try XCTUnwrap(windows[1].attachedSheet)
+        try await waitUntil { self.permissionWindows() == [sheet] }
+        XCTAssertNil(probe.result)
+        XCTAssertEqual(dock.pending, 1)
+        try button(titled: "Allow", in: sheet).performClick(nil)
+        try await waitUntil { probe.result != nil }
+        XCTAssertEqual(try XCTUnwrap(probe.result).get(), AgentPermissionDecision(allowed: true, source: .user, rememberedPolicy: nil))
+        XCTAssertEqual(dock.pending, 0)
+        try await waitUntil { self.permissionWindows().isEmpty }
+    }
+
+    @MainActor
     func testRequestMadeForAMinimizedWindowIsAsked() async throws {
         TestScreen.hold()
         try requireWindowServer()

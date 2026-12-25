@@ -237,26 +237,39 @@ final class AgentPermissionController: ObservableObject {
     @objc private func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         closedWindows.add(window)
-        // Cancel the owner's whole queue before advancing, so a second request
+        leave(window)
+    }
+
+    /// The window closes, or goes on with another design. Its questions go to
+    /// another window of their design, and end with the last one.
+    func leave(_ window: NSWindow) {
+        // Settle the window's whole queue before advancing, so a second request
         // cannot briefly present another sheet on the window while it closes.
-        for id in queue where pending[id]?.prompt.window === window {
-            finish(id, result: .failure(CancellationError()), advanceQueue: false)
+        for id in queue {
+            guard let request = pending[id], request.prompt.window === window else { continue }
+            guard let other = request.design.windows?().first(where: { $0 !== window }) else {
+                finish(id, result: .failure(CancellationError()), advanceQueue: false)
+                continue
+            }
+            request.prompt.window = other
+            if activeID == id { withdraw() }
         }
         advance()
+    }
+
+    private func withdraw() {
+        let shown = presentation
+        activeID = nil
+        presentation = nil
+        // Remove state before dismissal: AppKit can synchronously report the
+        // aborted sheet, and a test presenter may call back during dismissal.
+        shown?.dismiss()
     }
 
     private func finish(_ id: UUID, result: Result<AgentPermissionDecision, Error>, advanceQueue: Bool = true) {
         guard let request = pending.removeValue(forKey: id) else { return }
         queue.removeAll { $0 == id }
-        let shown: AgentPermissionPresentation?
-        if activeID == id {
-            activeID = nil
-            shown = presentation
-            presentation = nil
-        } else { shown = nil }
-        // Remove state before dismissal: AppKit can synchronously report the
-        // aborted sheet, and a test presenter may call back during dismissal.
-        shown?.dismiss()
+        if activeID == id { withdraw() }
         if let access = request.access, case .success(let decision) = result, decision.allowed {
             // A change of the choice from here on finds it and takes it back.
             objectWillChange.send()

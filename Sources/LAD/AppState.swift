@@ -13,6 +13,8 @@ final class AppState {
     var taskAudits: [ProjectTaskAudit] { projectActivity.tasks }
     var activityImages: ProjectActivityImages { projectActivity.images }
     @ObservationIgnored weak var viewportView: CADSceneView?
+    /// One in each window that shows the design.
+    @ObservationIgnored private let viewports = NSHashTable<CADSceneView>.weakObjects()
     var revisions: [ProjectRevision] = [] {
         didSet {
             if !ProjectReconciliation.sameDesign(oldValue, revisions) { agentStateGeneration &+= 1 }
@@ -461,7 +463,7 @@ final class AppState {
     static let retainedRevisionPreviews = 4
     private var recentPreviewRevisionIDs: [UUID] = []
     private var projectSessionID = UUID() {
-        didSet { startInputCache(); startsProject = true; permissionDesign = AgentPermissionDesign() }
+        didSet { startInputCache(); startsProject = true; permissionDesign = AgentPermissionDesign(windows: permissionDesign.windows) }
     }
     /// What the design's permission choice belongs to. Its agents, and external
     /// ones working in it, follow the choice.
@@ -1298,9 +1300,18 @@ final class AppState {
         return view
     }
 
+    /// The viewport in use is the one of the window used last.
+    func addViewport(_ view: CADSceneView) {
+        viewports.add(view)
+        if view.window?.isKeyWindow == true || viewportView == nil { viewportView = view }
+    }
+
+    func useViewport(in window: NSWindow) { viewportView = viewports.allObjects.first { $0.window === window } }
+
     /// The view now with its version, which can be newer than an agent's task or recolored since.
     func capturedAgentView() -> CADAgentTools.SeenView? {
-        capturedRequestView().map { ($0, agentVersion(shownIn: $0)) }
+        guard viewportView != nil else { return nil }
+        return capturedRequestView().map { ($0, agentVersion(shownIn: $0)) }
     }
 
     private func agentVersion(shownIn view: ProjectRequestView) -> ProjectVersionContext.Version? {
@@ -1744,7 +1755,7 @@ final class AppState {
                                                     materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                     onMessage: { commentary("project", $0) }, onActivity: { toolActivity("project", $0) },
                                                     python: runtime, threads: cores, engine: engine, currentPreview: previousPreview,
-                                                    viewport: viewportView, hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
+                                                    hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
                                                     onSteeringAvailability: { [weak self] available in
                     Task { @MainActor in
                         guard let self, self.operationID == token else { return }
@@ -1839,7 +1850,7 @@ final class AppState {
                     let repairResult = try await codex.generate(vendor: vendor, project: agentConversationKey, prompt: repairRequest, repairing: true, current: spec, history: messages, attachments: sources, partLayout: previousLayout, partColors: previousColors,
                                                      materials: materialContext, executable: path, model: modelName, reasoningEffort: effort, onProgress: progress,
                                                      onMessage: { commentary("repair", $0) }, onActivity: { toolActivity("repair", $0) },
-                                                     python: runtime, threads: cores, engine: engine, viewport: viewportView,
+                                                     python: runtime, threads: cores, engine: engine,
                                                      hiddenSolids: previousHiddenSolids, solidColors: previousSolidColors,
                                                      onSteeringAvailability: { [weak self] available in
                         Task { @MainActor in

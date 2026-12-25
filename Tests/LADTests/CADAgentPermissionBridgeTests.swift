@@ -265,7 +265,7 @@ private final class PermissionBridgeFixture {
         root = try EngineArtifact.canonicalDirectory(directory)
         let capture = capture
         bridge = try CADAgentBridge(workspace: root, python: "/unavailable/permission-test-cad-python", threads: 1,
-            current: nil, currentPreview: nil, engine: EngineService(), viewport: nil, hiddenSolids: [], solidColors: [:],
+            current: nil, currentPreview: nil, engine: EngineService(), hiddenSolids: [], solidColors: [:],
             onActivity: { capture.append($0) }, permissionController: controller, permissionDesign: design)
         guard let python = [EngineService.defaultPython, "/usr/bin/python3", "/opt/homebrew/bin/python3"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else {

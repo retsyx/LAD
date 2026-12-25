@@ -1880,7 +1880,7 @@
   },
   {
     "name": "lad_screenshot",
-    "description": "Return the user's LAD viewport as a PNG image attachment, reconstructed from a request view: what the user saw when making that request, on the version they saw. For an external task, omit requestView to capture the bound design window now; the result's requestView ID then also works with lad_render. Uses an explicitly disclosed offscreen fallback when no viewport is available.",
+    "description": "Return the user's LAD viewport as a PNG image attachment, reconstructed from a request view: what the user saw when making that request, on the version they saw. For an external task, omit requestView to show what the user sees now; the result's requestView ID then also works with lad_render. Uses an explicitly disclosed offscreen fallback when no viewport is available.",
     "inputSchema": {
       "type": "object",
       "properties": {

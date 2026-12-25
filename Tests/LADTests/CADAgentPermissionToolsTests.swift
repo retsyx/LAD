@@ -1,5 +1,4 @@
 import AppKit
-import SceneKit
 import XCTest
 @testable import LAD
 
@@ -121,9 +120,9 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         let owner = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         owner.isReleasedWhenClosed = false
         defer { owner.close() }
-        let viewport = CADSceneView(frame: owner.contentView!.bounds)
-        owner.contentView = viewport
-        let tools = try fixture.tools(viewport: viewport)
+        var windows = [owner]
+        fixture.design.windows = { windows }
+        let tools = try fixture.tools()
         let pending = Task { try await tools.handle(name: "lad_request_permission", arguments: [
             "operation": "  Install an optional analysis helper  ", "reason": "  Inspect a supplied reference  "
         ]) }
@@ -138,10 +137,10 @@ final class CADAgentPermissionToolsTests: XCTestCase {
         XCTAssertTrue(output["rememberedPolicy"] is NSNull)
         XCTAssertEqual(fixture.controller.choice(for: fixture.design), .ask)
 
-        viewport.removeFromSuperview()
+        windows = []
         do {
-            _ = try await tools.handle(name: "lad_request_permission", arguments: ["operation": "Another operation", "reason": "Its design view is detached"])
-            XCTFail("A detached owning view must not fall back to another window or a standalone prompt.")
+            _ = try await tools.handle(name: "lad_request_permission", arguments: ["operation": "Another operation", "reason": "Its design has no window"])
+            XCTFail("A design without a window must not ask in another window or outside any.")
         } catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
         XCTAssertEqual(fixture.presenter.prompts.count, 1)
     }
@@ -271,9 +270,9 @@ final class CADAgentPermissionToolsTests: XCTestCase {
             controller = AgentPermissionController(presenter: presenter)
         }
 
-        func tools(viewport: CADSceneView? = nil) throws -> CADAgentTools {
+        func tools() throws -> CADAgentTools {
             try CADAgentTools(directory: root, python: "/unavailable/permission-test-python", threads: 1,
-                              current: nil, currentPreview: nil, engine: EngineService(), viewport: viewport,
+                              current: nil, currentPreview: nil, engine: EngineService(),
                               permissionController: controller, permissionDesign: design)
         }
 

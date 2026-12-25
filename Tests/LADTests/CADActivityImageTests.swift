@@ -11,7 +11,7 @@ final class CADActivityImageTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let events = ActivityImageCapture()
         let bridge = try CADAgentBridge(workspace: root, python: "/missing/python", threads: 1,
-            current: .bracket, currentPreview: box(), engine: EngineService(), viewport: nil,
+            current: .bracket, currentPreview: box(), engine: EngineService(),
             hiddenSolids: [], solidColors: [:], onActivity: { events.append($0) })
         defer { bridge.stop() }
         bridge.start()

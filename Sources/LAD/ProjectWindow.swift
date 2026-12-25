@@ -132,8 +132,9 @@ final class ProjectWindowCoordinator: ObservableObject {
         }
     }
 
-    func agentWindow(for state: AppState) -> NSWindow? {
-        focusOrder.reversed().compactMap { id in entries[id]?.state === state ? windows[id]?.window : nil }.first
+    /// The one used last first.
+    func windows(showing state: AppState) -> [NSWindow] {
+        focusOrder.reversed().compactMap { id in entries[id]?.state === state ? windows[id]?.window : nil }
     }
 
     func createAgentProject() throws -> AppState {
@@ -512,7 +513,12 @@ final class ProjectWindowCoordinator: ObservableObject {
             entries[id] = Entry(session: session, sourceURL: source, inheritedAliases: aliases)
             session.sourceURL = source
             session.state = incoming
-            if !hasWindow(for: outgoing) { outgoing.setActiveProject(false) }
+            moveViewport(of: outgoing)
+            if let window = windows[id]?.window { outgoing.permissions.leave(window) }
+            if !hasWindow(for: outgoing) {
+                outgoing.onProjectAgentInvalidated?()
+                outgoing.setActiveProject(false)
+            }
             focus(id)
         }
         let replacement = Replacement(token: token, state: outgoing, task: task)
@@ -555,9 +561,11 @@ final class ProjectWindowCoordinator: ObservableObject {
             updateActiveStates()
             recordOpenWindows()
         }
+        if let entry { moveViewport(of: entry.state) }
         guard let entry, !hasWindow(for: entry.state) else { return }
         if !isQuitting { entry.state.setActiveProject(false) }
         guard !isQuitting else { return }
+        entry.state.onProjectAgentInvalidated?()
         entry.state.cancelForClosing(preservingAssemblyMotion: true)
         let token = UUID()
         var aliases = Set<URL>()
@@ -784,6 +792,12 @@ final class ProjectWindowCoordinator: ObservableObject {
         return aliases
     }
 
+    /// A window stopped showing the design. Agents and dialogs of the design go
+    /// on with the viewport of another.
+    private func moveViewport(of state: AppState) {
+        if let window = windows(showing: state).first { state.useViewport(in: window) }
+    }
+
     private func hasWindow(for state: AppState) -> Bool { entries.values.contains { $0.state === state } }
 
     private func hasOtherWindow(for state: AppState, excluding id: UUID) -> Bool {
@@ -807,6 +821,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         let activeState = activeID.flatMap { entries[$0]?.state }
         for state in uniqueStates() {
             state.setActiveProject(state === activeState)
+            state.permissionDesign.windows = { [weak self, weak state] in state.flatMap { self?.windows(showing: $0) } ?? [] }
             state.saveTargetRefusal = { [weak self, weak state] url in state.flatMap { self?.refusal(toSave: $0, over: url) } }
         }
     }

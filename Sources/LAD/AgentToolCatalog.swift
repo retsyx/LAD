@@ -8,7 +8,7 @@ struct AgentTool: @unchecked Sendable {
         var capability: ExternalAgentCapability
         /// The tool returns the exact PNG it rendered, which is saved with its activity event.
         var returnsImage = false
-        /// The tool asks the user in the task's owning design window.
+        /// The tool asks the user in a window that shows the task's design.
         var requestsPermission = false
         /// The task's mesh reconstruction session serves the tool.
         var reconstruction = false

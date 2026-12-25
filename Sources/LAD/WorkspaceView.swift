@@ -430,7 +430,7 @@ private struct WorkspaceViewer: View {
                         onExportFaceDXF: { state.exportFaceDXF($0) },
                         onViewReady: { view in
                             viewportReference.bindViewport(view)
-                            if view.window?.isKeyWindow == true || state.viewportView == nil { state.viewportView = view }
+                            state.addViewport(view)
                         },
                         assemblyGrabbingEnabled: state.canManipulateAssembly,
                         onAssemblyGrabBegan: { solid, point, projection in
