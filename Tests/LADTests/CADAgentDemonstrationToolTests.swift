@@ -63,6 +63,74 @@ final class CADAgentDemonstrationToolTests: XCTestCase {
     }
 
     @MainActor
+    func testTheContactSheetIsDrawnAwayFromTheMainThread() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools(), sheets = SheetRecorder()
+        tools.composeSheet = { try sheets.compose($0, $1, $2) }
+        let result = try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Slide", "steps": [
+            ["caption": "The lid — “à la carte” 日本 👍", "highlight": [["parts": ["lid"]]]], ["jointPositions": ["slide": 3]]] as [[String: Any]]])
+        let sheet = try XCTUnwrap(sheets.all.first)
+        XCTAssertFalse(sheet.onMainThread)
+        XCTAssertEqual(sheet.frames.map(\.label), ["Step 0 · The lid — “à la carte” 日本 👍", "Step 1"])
+        // The main thread draws the very same picture.
+        XCTAssertEqual(result.image?.data, try CADAgentContactSheet.compose(sheet.frames, tileWidth: sheet.width, tileHeight: sheet.height))
+    }
+
+    @MainActor
+    func testACallThatEndsWhileItsContactSheetIsDrawnStagesNothing() async throws {
+        for stopsTask in [false, true] {
+            let fixture = try DemonstrationToolFixture()
+            defer { fixture.remove() }
+            let tools = try fixture.tools(), sheets = SheetRecorder(holding: "Held")
+            tools.composeSheet = { try sheets.compose($0, $1, $2) }
+            let call = Task { try await tools.handle(name: "lad_demonstrate", arguments: ["title": "Held", "steps": [["caption": "Held"]]]) }
+            try await waitUntil { sheets.isHolding }
+            if stopsTask { tools.cancel() } else { call.cancel() }
+            sheets.release()
+            do {
+                _ = try await call.value
+                XCTFail("A call that ended returned a demonstration.")
+            } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+            if !stopsTask { XCTAssertEqual(tools.demonstrations(), []) }
+            let renders = fixture.directory.appendingPathComponent("renders")
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: renders.path)) ?? [], [])
+        }
+    }
+
+    @MainActor
+    func testADemonstrationStagedWhileAnothersSheetIsDrawnKeepsBothApart() async throws {
+        let fixture = try DemonstrationToolFixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools(), sheets = SheetRecorder(holding: "First")
+        tools.composeSheet = { try sheets.compose($0, $1, $2) }
+        func stage(_ title: String) async throws -> CADAgentToolResult {
+            try await tools.handle(name: "lad_demonstrate", arguments: ["id": title, "title": title, "steps": [["caption": title, "highlight": [["parts": ["lid"]]]]]])
+        }
+        let first = Task { try await stage("First") }
+        try await waitUntil { sheets.isHolding }
+        let second = try await stage("Second")
+        XCTAssertEqual(tools.demonstrations().map(\.title), ["Second"])
+        sheets.release()
+        let results = [try await first.value, second]
+        XCTAssertEqual(tools.demonstrations().map(\.title), ["Second", "First"])
+        for (result, title) in zip(results, ["First", "Second"]) {
+            XCTAssertEqual(result.metadata["title"] as? String, title)
+            let sheet = try XCTUnwrap(sheets.all.first { $0.frames.map(\.label) == ["Step 0 · " + title] })
+            XCTAssertEqual(result.image?.data, try CADAgentContactSheet.compose(sheet.frames, tileWidth: sheet.width, tileHeight: sheet.height))
+        }
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw LADError.message("The contact sheet was not drawn.") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @MainActor
     func testAStepsCameraFramesWhatItShowsAsLadRenderDoes() async throws {
         let fixture = try DemonstrationToolFixture()
         defer { fixture.remove() }
@@ -882,6 +950,35 @@ final class AppStateDemonstrationCommitTests: XCTestCase {
         if state.isWorking { state.cancel() }
         XCTAssertNil(state.error)
         return (state, revision.id, fixture)
+    }
+}
+
+/// Draws contact sheets as LAD does, and holds the one with a given caption
+/// until told to go on, or for 5 seconds on the main thread, which could not tell it.
+private final class SheetRecorder: @unchecked Sendable {
+    struct Sheet {
+        var frames: [(png: Data, label: String)]
+        var width: Int, height: Int
+        var onMainThread: Bool
+    }
+    private let lock = NSLock(), released = DispatchSemaphore(value: 0)
+    private let held: String?
+    private var sheets = [Sheet](), holding = false
+
+    init(holding caption: String? = nil) { held = caption }
+
+    var all: [Sheet] { lock.withLock { sheets } }
+    var isHolding: Bool { lock.withLock { holding } }
+    func release() { released.signal() }
+
+    func compose(_ frames: [(png: Data, label: String)], _ width: Int, _ height: Int) throws -> Data {
+        let onMainThread = Thread.isMainThread
+        lock.withLock { sheets.append(Sheet(frames: frames, width: width, height: height, onMainThread: onMainThread)) }
+        if let held, frames.contains(where: { $0.label.hasSuffix(held) }) {
+            lock.withLock { holding = true }
+            _ = released.wait(timeout: .now() + (onMainThread ? 5 : 60))
+        }
+        return try CADAgentContactSheet.compose(frames, tileWidth: width, tileHeight: height)
     }
 }
 

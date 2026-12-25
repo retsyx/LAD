@@ -101,6 +101,9 @@ final class CADAgentTools {
     /// built-in design task lets the Mac sleep meanwhile; external clients
     /// leave this unset.
     var onPermissionPending: (@MainActor (_ pending: Bool) -> Void)?
+    /// Draws a demonstration's contact sheet, away from the main actor.
+    var composeSheet: @Sendable (_ frames: [(png: Data, label: String)], _ tileWidth: Int, _ tileHeight: Int) throws -> Data
+        = { try CADAgentContactSheet.compose($0, tileWidth: $1, tileHeight: $2) }
     private var cancelled = false
     /// Background verification failures not yet reported to the agent.
     private var verificationFailures: [[String: Any]] = []
@@ -2124,7 +2127,9 @@ final class CADAgentTools {
             sectionOverlaps[index] = captured.metadata["sectionOverlaps"]
             frames.append((captured.png, "Step \(index)" + (step.caption.map { " · " + $0 } ?? "")))
         }
-        let sheet = try CADAgentContactSheet.compose(frames, tileWidth: tile.width, tileHeight: tile.height)
+        let composing = Task.detached(priority: .userInitiated) { [composeSheet, frames] in try composeSheet(frames, tile.width, tile.height) }
+        let sheet = try await withTaskCancellationHandler(operation: { try await composing.value }, onCancel: { composing.cancel() })
+        try checkCancellation()
         // Another call may have staged meanwhile; the list stays within its limits.
         var list = artifacts[artifact.id]?.demonstrations ?? []
         try Self.checkRoom(for: id, title: demonstration.title, among: list)

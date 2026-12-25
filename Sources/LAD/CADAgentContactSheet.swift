@@ -36,6 +36,7 @@ enum CADAgentContactSheet {
         ]
         let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
         for (index, frame) in frames.enumerated() {
+            try Task.checkCancellation()
             guard let source = CGImageSourceCreateWithData(frame.png as CFData, nil),
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 throw LADError.message("LAD could not read a demonstration frame.")
