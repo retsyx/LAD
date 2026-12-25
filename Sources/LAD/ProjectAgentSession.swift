@@ -83,6 +83,7 @@ final class ProjectAgentSession {
                 hiddenSolids: hiddenSolids, solidColors: solidColors, versions: versions,
                 partLayout: partLayout, partColors: partColors, materials: materials,
                 permissionController: permissionController, permissionDesign: permissionDesign)
+            tools.helpWording = ExternalAgentText.translated
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
@@ -194,7 +195,8 @@ final class ProjectAgentSession {
         let running = Task { try await work() }
         stopOperation = { running.cancel() }
         defer { isBusy = false; stopOperation = nil }
-        return try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() }
+        do { return try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() } }
+        catch { throw ExternalAgentText.translated(error) }
     }
 
     private func perform(name: String, arguments: [String: Any]) async throws -> ProjectAgentToolResult {
@@ -239,7 +241,7 @@ final class ProjectAgentSession {
 
     private func resolvedArguments(tool: AgentTool?, arguments: [String: Any]) throws -> [String: Any] {
         var values = arguments
-        guard values["taskID"] == nil else { throw LADError.message("Route this request to its chosen task before executing it.") }
+        guard values["taskID"] == nil else { throw LADError.message("Route this call to its chosen task before executing it.") }
         if let program = values.removeValue(forKey: "programID") {
             guard values["programPath"] == nil else { throw LADError.message("Provide one program file ID.") }
             values["programPath"] = program
@@ -299,20 +301,16 @@ final class ProjectAgentSession {
         if let object = value as? [String: Any] {
             var transformed: [String: Any] = [:]
             for (key, child) in object.sorted(by: { $0.key < $1.key }) {
-                if key == "workspace" || key == "pythonExecutable" { continue }
-                if key == "externalTools" {
-                    transformed[key] = "External tools are user-managed. Request a current allowed decision from lad_request_permission before each new optional download or dependency installation. The permission tool executes nothing. Use an isolated temporary environment for approved client-side work and upload required original reference files. Never modify LAD's shared CAD runtime or original inputs. Final CAD programs must replay using bundled dependencies and explicitly registered original references only. Generated design geometry must remain in the complete replayable program."
-                    continue
-                }
-                transformed[key == "programPath" ? "programID" : key] = try externalized(child)
+                if key == "workspace" || key == "pythonExecutable" || child as? String == "task_workspace" { continue }
+                // A saved program stays as it is.
+                transformed[key == "programPath" ? "programID" : key] = key == "script" ? child : try externalized(child)
             }
             return transformed
         }
         if let list = value as? [Any] { return try list.map(externalized) }
-        if let path = value as? String, path.hasPrefix(workspace.root.path + "/") {
-            return try register(path, uploaded: false).id
-        }
-        return value
+        guard let text = value as? String else { return value }
+        if text.hasPrefix(workspace.root.path + "/") { return try register(text, uploaded: false).id }
+        return ExternalAgentText.translated(text)
     }
 
     private func register(_ path: String, uploaded: Bool, identity: String = UUID().uuidString, contentDigest: String? = nil) throws -> File {

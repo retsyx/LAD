@@ -413,7 +413,9 @@ files, original-reference arguments and assigned export paths; `nativeOnly`
 keeps tools such as `lad_demonstrate`, `lad_attach_image` and the library tools out of the external interface, and
 `nativeOnlyArguments` keeps arguments such as `lad_render`'s staged
 `demonstration` step out of its schema there. Agents
-never see it. When enabled in Settings,
+never see it. Descriptions, results and errors are written for LAD's own agent;
+`ExternalAgentText` puts those that name its workspace, its response or its own
+tools into words that are true for an external agent. When enabled in Settings,
 the app also serves MCP Streamable HTTP at `http://127.0.0.1:<port>/mcp`
 (default port 47512). The external interface uses per-client credentials,
 explicit design/task IDs, an isolated worker per task, binary file uploads,

@@ -2,14 +2,14 @@
 
 The reference, evidence, fits, previews and revisions belong to this agent task.
 All CAD construction remains complete editable CadQuery/OCP Python. A private
-reconstruction commit does not replace the design window. Return the reviewed
-complete program through LAD's normal final CAD response when appropriate.
+reconstruction commit does not replace the design window.
+Return the reviewed complete program through LAD's normal final CAD response when appropriate.
 
 ## Start and iterate
 
 `lad_mesh_open_reference(path, units, maxDeviation, sourceKind="unknown", policyPath?)`
-opens an STL or `{vertices:[[x,y,z],...], triangles:[[i,j,k],...]}` JSON file in
-the workspace. It returns `contextID`, empty `revisionID` and `branchID`.
+opens an STL or `{vertices:[[x,y,z],...], triangles:[[i,j,k],...]}`
+JSON file in the workspace. It returns `contextID`, empty `revisionID` and `branchID`.
 Source units are explicit (`mm`, `cm`, `m`, `um`, `in`, `ft`). The returned
 context declares working coordinates in **millimeters**, with the original axes
 and origin. All subsequent queries, fits, edit dimensions and residuals use mm.

@@ -31,7 +31,7 @@ final class AgentToolCatalogTests: XCTestCase {
     /// another build of the same program.
     func testAgentsAreToldThatADesignSavesWhatWasStagedOnTheArtifactItDelivers() throws {
         let rule = "the artifact whose artifactID it delivers"
-        for catalog in [try AgentToolCatalog.native(), try AgentToolCatalog.external()] {
+        for (catalog, rule) in [(try AgentToolCatalog.native(), rule), (try AgentToolCatalog.external(), "the artifact whose artifactID it names")] {
             for name in ["lad_set_part_colors", "lad_set_part_materials", "lad_demonstrate"] {
                 guard let tool = catalog[name] else { continue }
                 XCTAssertTrue(tool.description.contains(rule), "\(name): \(tool.description)")

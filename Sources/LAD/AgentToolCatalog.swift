@@ -128,7 +128,7 @@ enum AgentToolCatalog {
     }
 
     private static func externalTool(_ native: AgentTool) throws -> AgentTool {
-        var schema = native.inputSchema
+        var schema = translated(native.inputSchema) as? [String: Any] ?? [:]
         guard var properties = schema["properties"] as? [String: Any] else {
             throw LADError.message("LAD's CAD tool catalog is invalid.")
         }
@@ -154,14 +154,18 @@ enum AgentToolCatalog {
         required.append("taskID")
         schema["properties"] = properties
         schema["required"] = required
-        let description = native.description.replacingOccurrences(of: "programPath", with: "programID")
-            .replacingOccurrences(of: "local paths", with: "opaque file IDs")
-            .replacingOccurrences(of: "workspace path", with: "task file ID")
-            .replacingOccurrences(of: "successful final response", with: "successful lad_commit")
-            .replacingOccurrences(of: "final response", with: "lad_commit")
-            .replacingOccurrences(of: "including requestView or demonstration", with: "including requestView")
+        let description = ExternalAgentText.translated(native.description)
             + " External task files use opaque upload/download IDs. Builds and color edits are speculative until lad_commit."
         return AgentTool(name: native.name, description: description, inputSchema: schema,
                          annotations: native.annotations, host: native.host)
+    }
+
+    /// The schema with its descriptions in an external agent's words.
+    private static func translated(_ schema: Any) -> Any {
+        if let list = schema as? [Any] { return list.map(translated) }
+        guard let object = schema as? [String: Any] else { return schema }
+        return Dictionary(uniqueKeysWithValues: object.map { key, value in
+            (key, key == "description" ? (value as? String).map(ExternalAgentText.translated) ?? translated(value) : translated(value))
+        })
     }
 }

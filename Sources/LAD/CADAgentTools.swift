@@ -91,6 +91,8 @@ final class CADAgentTools {
     /// allowed decision enables it for the rest of its request. External clients
     /// own their own network and leave this unset.
     var networkAccess: AgentNetworkAccess?
+    /// Puts the documents LAD gives its own agent into the words of another.
+    var helpWording: (String) -> String = { $0 }
     /// Reports whether this task is waiting for a permission decision. A
     /// built-in design task lets the Mac sleep meanwhile; external clients
     /// leave this unset.
@@ -470,7 +472,8 @@ final class CADAgentTools {
             // runtime for its first build meanwhile.
             engine.prepareBuildWorker(python: python)
             if runtime == nil { runtime = try await engine.runtimeInfo(python: python, threads: threads) }
-            let meshHelp = try workspace.write(Data(contentsOf: ResourcePaths.root.appendingPathComponent("Engine/mesh-api.md")), path: "context/mesh-api.md")
+            let help = try String(contentsOf: ResourcePaths.root.appendingPathComponent("Engine/mesh-api.md"), encoding: .utf8)
+            let meshHelp = try workspace.write(Data(helpWording(help).utf8), path: "context/mesh-api.md")
             return try result(["pythonExecutable": python, "runtime": try json(runtime!), "threads": threads,
                                "workspace": workspace.root.path,
                                "meshAPIHelpPath": meshHelp.path,
