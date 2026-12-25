@@ -101,6 +101,23 @@ final class CodexActivityTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(call.output).contains("true"))
     }
 
+    /// Codex sends each of a call's fields, and null for those it has no value for.
+    func testAFailedExternalMCPCallShowsItsErrorAndNullFieldsShowNothing() throws {
+        func call(_ fields: String) throws -> ProjectActivityEvent {
+            let item = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fields.utf8)) as? [String: Any])
+            var starts: [String: Date] = [:]
+            return try XCTUnwrap(event(id: "external", kind: "mcpToolCall", completed: true, fields: item, starts: &starts))
+        }
+        let refused = try call(#"{"server":"shop","tool":"order","arguments":null,"status":"failed","result":null,"error":{"message":"user rejected MCP tool call"}}"#)
+        XCTAssertEqual(refused.status, "failed")
+        XCTAssertEqual(refused.output, "{\n  \"message\" : \"user rejected MCP tool call\"\n}")
+        XCTAssertNil(refused.input)
+        let silent = try call(#"{"server":"shop","tool":"order","arguments":{},"status":"failed","result":null,"error":null}"#)
+        XCTAssertEqual(silent.status, "failed")
+        XCTAssertNil(silent.output)
+        XCTAssertNil(ClaudeCodeJob.resultText(NSNull()), "Both agents' records read alike.")
+    }
+
     /// Codex passes on the numbers a model writes as they are. Foundation reads
     /// one below the range of a double as an infinity.
     func testArgumentsWithANumberOutOfRangeAreStillRecorded() throws {

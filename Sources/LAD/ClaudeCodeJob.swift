@@ -687,7 +687,7 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
     static func resultText(_ content: Any?) -> String? {
         if let text = content as? String { return text }
         guard let blocks = content as? [[String: Any]] else {
-            return content.map { CodexActivity.json(CodexActivity.sanitize($0)) }
+            return CodexActivity.value(content).map { CodexActivity.json(CodexActivity.sanitize($0)) }
         }
         return blocks.map { block -> String in
             switch block["type"] as? String {

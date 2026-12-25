@@ -26,11 +26,11 @@ enum CodexActivity {
             guard server != ownServer else { return nil }
             category = "tool"
             title = "\(server) · \(item["tool"] as? String ?? "Tool")"
-            input = item["arguments"].map { json(sanitize($0)) }
-            output = (item["result"] ?? item["error"]).map { json(sanitize($0)) }
+            input = value(item["arguments"]).map { json(sanitize($0)) }
+            output = (value(item["result"]) ?? value(item["error"])).map { json(sanitize($0)) }
         case "fileChange":
             category = "file_change"; title = "Workspace file changes"
-            input = item["changes"].map { json(sanitize($0)) }; output = nil
+            input = value(item["changes"]).map { json(sanitize($0)) }; output = nil
         case "webSearch":
             // Codex searches the web and reads its pages with one tool.
             let page = (item["action"] as? [String: Any])?["url"] as? String
@@ -48,7 +48,7 @@ enum CodexActivity {
         starts[id] = started
         let rawStatus = item["status"] as? String
         let status: String
-        let hasError = item["error"].map { !($0 is NSNull) } ?? false
+        let hasError = value(item["error"]) != nil
         if rawStatus == "canceled" || rawStatus == "cancelled" { status = "canceled" }
         else if rawStatus == "interrupted" { status = "interrupted" }
         else if rawStatus == "failed" || hasError || (item["exitCode"] as? Int).map({ $0 != 0 }) == true { status = "failed" }
@@ -59,6 +59,9 @@ enum CodexActivity {
         return ProjectActivityEvent(id: id, date: started, category: category, title: title, status: status,
                                     input: input, output: output, durationSeconds: duration)
     }
+
+    /// A field's value. Agents send a field without one as null.
+    static func value(_ field: Any?) -> Any? { field is NSNull ? nil : field }
 
     static func sanitize(_ value: Any) -> Any {
         if let text = value as? String, text.hasPrefix("data:image/") || text.hasPrefix("data:audio/") {
