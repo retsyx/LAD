@@ -183,8 +183,10 @@ enum CADRuntimeInstaller {
         if manager.fileExists(atPath: destination.path) { try manager.removeItem(at: destination) }
         try manager.moveItem(at: staging, to: destination)
         promoted = true
-        try warmBytecode(python: python, directory: destination, payloadHash: payload.sha256)
+        // The runtime is complete. If LAD quits while the bytecode is written,
+        // the next start continues instead of installing it again.
         try payload.sha256.write(to: marker, atomically: true, encoding: .utf8)
+        try warmBytecode(python: python, directory: destination, payloadHash: payload.sha256)
         completed = true
         RuntimeUse.shared.retain(destination)
         return python.path
@@ -256,14 +258,23 @@ enum CADRuntimeInstaller {
 
     private static func warmBytecode(python: URL, directory: URL, payloadHash: String) throws {
         let marker = directory.appendingPathComponent(".bytecode-ready")
-        let identity = "1:\(payloadHash)"
+        let identity = "2:\(payloadHash)"
         guard (try? String(contentsOf: marker, encoding: .utf8)) != identity else { return }
-        // Warm the installed CAD dependency tree once, including existing runtimes
-        // from earlier app builds. -I ignores ambient Python settings; omit -B
-        // here so imports can cache bytecode in this private installation.
-        // Ordinary CAD workers continue to disable writes. No bundle files change.
-        try run(python, ["-I", "-c", "import cadquery as cq, OCP, numpy, ssl, venv; assert cq.Workplane('XY').box(2,3,4).val().Volume() > 23.99"],
-                in: directory, allowBytecodeWrites: true)
+        // Workers never write bytecode, so what is missing here is compiled again
+        // at every start of one. Compile all modules, whether or not the engine
+        // imports them today; only the packages' own tests are left out. An
+        // interrupted run continues where it stopped, and existing runtimes
+        // from earlier app builds are completed. The processes of a pool would
+        // stay behind when `run` ends a compilation that takes too long.
+        // -I ignores ambient Python settings. No bundle files change.
+        let script = """
+        import compileall, re, sysconfig
+        library = sysconfig.get_path("stdlib")
+        compileall.compile_dir(library, quiet=2, rx=re.compile(re.escape(library) + "/(.+/)?tests?/"))
+        import cadquery as cq
+        assert cq.Workplane("XY").box(2, 3, 4).val().Volume() > 23.99
+        """
+        try run(python, ["-I", "-c", script], in: directory, allowBytecodeWrites: true)
         try identity.write(to: marker, atomically: true, encoding: .utf8)
     }
 

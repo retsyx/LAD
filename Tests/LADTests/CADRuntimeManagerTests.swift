@@ -106,26 +106,49 @@ final class CADRuntimeManagerTests: XCTestCase {
         // A new process/manager must reuse a complete installation without its
         // archive, network, source checkout interpreter or environment setup.
         try FileManager.default.removeItem(at: copiedPayload.appendingPathComponent("payload.tar.gz"))
-        // Existing installations lacking the warmup marker are upgraded offline.
-        try FileManager.default.removeItem(at: bytecodeMarker)
+        // An installation whose bytecode an earlier version of LAD prepared is
+        // completed offline.
+        let hash = try CADRuntimePayload.load(from: payload).sha256
+        try "1:\(hash)".write(to: bytecodeMarker, atomically: true, encoding: .utf8)
+        let scipy = installed.appendingPathComponent("python/lib/python\(version)/site-packages/scipy/__pycache__")
+        try FileManager.default.removeItem(at: scipy)
         let reopened = CADRuntimeManager(payloadDirectory: copiedPayload, installationRoot: root)
         let reopenedPath = try await reopened.ensureReady()
         XCTAssertEqual(reopenedPath, paths[0])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: bytecodeMarker.path))
+        XCTAssertEqual(try String(contentsOf: bytecodeMarker, encoding: .utf8), "2:\(hash)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scipy.path))
+        // No worker compiles a module of the runtime, whatever the engine imports.
         let process = Process(), output = Pipe()
         process.executableURL = python
         process.arguments = ["-I", "-B", "-c", """
-        import builtins, sys
-        original_compile = builtins.compile
-        def check_compile(source, filename, *args, **kwargs):
-            if filename.endswith('.py'):
-                raise AssertionError('Unexpected source compilation: ' + filename)
-            return original_compile(source, filename, *args, **kwargs)
-        builtins.compile = check_compile
-        import cadquery
+        import ast, importlib, sys, sysconfig
+        from importlib.util import cache_from_source
+        from pathlib import Path
+        library = Path(sysconfig.get_path("stdlib"))
+        for file in library.rglob("*.py"):
+            if not {"test", "tests"} & set(file.relative_to(library).parts[:-1]):
+                assert Path(cache_from_source(str(file))).exists(), f"No bytecode for {file}"
+        compiled = []
+        sys.addaudithook(lambda event, args: compiled.append(args[1]) if event == "compile" and str(args[1]).endswith(".py") else None)
+        engine = Path(sys.argv[1])
+        own = {file.stem for file in engine.glob("*.py")}
+        for file in sorted(engine.glob("*.py")):
+            for node in ast.walk(ast.parse(file.read_text())):
+                if isinstance(node, ast.Import):
+                    names = [(name.name, None) for name in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [(node.module, name.name) for name in node.names]
+                else:
+                    continue
+                for module, member in names:
+                    if module.split(".")[0] in own: continue
+                    imported = importlib.import_module(module)
+                    if member and not hasattr(imported, member): importlib.import_module(f"{module}.{member}")
+        assert "scipy" in sys.modules and "cadquery" in sys.modules
+        assert not compiled, compiled
         print(sys.base_prefix)
-        print(cadquery.__file__)
-        """]
+        print(sys.modules["cadquery"].__file__)
+        """, ResourcePaths.root.appendingPathComponent("Engine").path]
         process.environment = ["PATH": "/usr/bin:/bin"]
         process.standardOutput = output
         try process.run()
@@ -136,6 +159,41 @@ final class CADRuntimeManagerTests: XCTestCase {
             let resolved = URL(fileURLWithPath: String(line)).resolvingSymlinksInPath().path
             XCTAssertTrue(resolved.hasPrefix(installed.resolvingSymlinksInPath().path), text)
         }
+    }
+
+    func testAnInstallationInterruptedWhileItsBytecodeIsWrittenIsKept() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // This interpreter makes the environment, and then lists what is
+        // installed when it is asked to write the bytecode.
+        let bin = folder.appendingPathComponent("python/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let python = bin.appendingPathComponent("python3")
+        try Data("""
+        #!/bin/sh
+        if [ "$4" = venv ]; then
+            for last; do :; done
+            mkdir -p "$last/bin" && cp "$0" "$last/bin/python"
+        else
+            ls -A > installed.txt
+        fi
+        """.utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+        let archive = folder.appendingPathComponent("payload.tar.gz"), tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-czf", archive.path, "-C", folder.path, "python"]
+        try tar.run()
+        tar.waitUntilExit()
+        let hash = SHA256.hash(data: try Data(contentsOf: archive)).map { String(format: "%02x", $0) }.joined()
+        try writeManifest(in: folder, sha256: hash)
+        let root = folder.appendingPathComponent("Runtimes")
+        _ = try CADRuntimeInstaller.install(payloadDirectory: folder, installationRoot: root)
+        let installed = root.appendingPathComponent("test-runtime"), seen = installed.appendingPathComponent("installed.txt")
+        XCTAssertTrue(try String(contentsOf: seen, encoding: .utf8).split(separator: "\n").contains(".ready"))
+        // The next start needs no archive to write what is still missing.
+        for file in [archive, seen, installed.appendingPathComponent(".bytecode-ready")] { try FileManager.default.removeItem(at: file) }
+        _ = try CADRuntimeInstaller.install(payloadDirectory: folder, installationRoot: root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: seen.path))
     }
 
     @MainActor
@@ -229,7 +287,7 @@ final class CADRuntimeManagerTests: XCTestCase {
         try Data("#!/bin/sh\n".utf8).write(to: python)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
         let hash = String(repeating: "0", count: 64)
-        for (marker, contents) in [(".ready", hash), (".bytecode-ready", "1:\(hash)")] {
+        for (marker, contents) in [(".ready", hash), (".bytecode-ready", "2:\(hash)")] {
             let url = runtime.appendingPathComponent(marker)
             try contents.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.modificationDate: lastUsed], ofItemAtPath: url.path)
@@ -244,9 +302,10 @@ final class CADRuntimeManagerTests: XCTestCase {
         return folder
     }
 
-    private func writeManifest(in folder: URL, identifier: String = "test-runtime", architecture: String = CADRuntimePayload.hostArchitecture) throws {
+    private func writeManifest(in folder: URL, identifier: String = "test-runtime", architecture: String = CADRuntimePayload.hostArchitecture,
+                               sha256: String = String(repeating: "0", count: 64)) throws {
         let payload = CADRuntimePayload(formatVersion: 1, identifier: identifier, architecture: architecture,
-                                        pythonVersion: "3.11.18", archive: "payload.tar.gz", sha256: String(repeating: "0", count: 64))
+                                        pythonVersion: "3.11.18", archive: "payload.tar.gz", sha256: sha256)
         try JSONEncoder().encode(payload).write(to: folder.appendingPathComponent("manifest.json"))
     }
 }

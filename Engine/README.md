@@ -19,11 +19,12 @@ CAD payload under `.build/cad-runtime/arm64`. The app
 provisions its own versioned runtime under `~/Library/Application Support/LAD/Runtimes`
 from that payload and does not depend on the checkout.
 
-Provisioning warms CadQuery and its dependencies once in the private installed
-runtime, generating bytecode caches before marking it ready. Existing installs
-without the warmup marker are warmed offline on their next use. Ordinary CAD
-workers read those caches while keeping bytecode writes disabled; caches are
-not included in the downloadable payload.
+Provisioning compiles every Python module of the private installed runtime to
+bytecode once, except the packages' own tests, and checks that CadQuery builds a
+solid. An interrupted run continues at the next start, and existing installs with
+an older warmup marker are completed offline. Ordinary CAD workers read that
+bytecode but never write any, so a module without it is compiled again at every
+start of a worker. Bytecode is not included in the downloadable payload.
 
 Each process holds a shared lock on its runtime's `.in-use` file and refreshes
 its `.last-used` marker. After the current runtime is ready, a low-priority pass
