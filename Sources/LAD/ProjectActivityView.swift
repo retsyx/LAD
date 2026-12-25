@@ -342,9 +342,9 @@ struct ProjectActivityEventView: View {
             HStack {
                 Text(label).font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.muted)
                 Spacer()
-                CopyButton(text: text, label: "Copy \(label.lowercased())")
+                CopyButton(label: "Copy \(label.lowercased())") { event.readable(text) }
             }
-            ProjectActivityText(text: text).frame(height: 160)
+            ProjectActivityText(text: text, event: event).frame(height: 160)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
         }
     }
@@ -371,11 +371,81 @@ private enum ProjectActivityAppearance {
 /// searchable without laying out the entire log as SwiftUI view fragments.
 private struct ProjectActivityText: NSViewRepresentable {
     var text: String
+    /// Set for a call's input or output, which it can make readable.
+    var event: ProjectActivityEvent?
+
+    /// Shows a tool's text within the pane's width, and other text, such as a
+    /// command's output or a source file, line by line.
+    @MainActor
+    final class Coordinator {
+        private let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        private var shown: String?
+        private var layout: Task<Void, Never>?
+
+        deinit { layout?.cancel() }
+
+        func show(_ text: String, of event: ProjectActivityEvent?, in scroll: NSScrollView) {
+            guard shown != text else { return }
+            shown = text
+            layout?.cancel()
+            guard let event, event.category == "tool" else { return set(text, hanging: nil, in: scroll) }
+            // Long results take too long for the main thread.
+            guard text.utf8.count > 100_000 else { return set(readable: event.laidOut(text), text, of: event, in: scroll) }
+            layout = Task { [weak self, weak scroll] in
+                let readable = await Task.detached(priority: .userInitiated) { event.laidOut(text) }.value
+                guard !Task.isCancelled, let self, let scroll else { return }
+                set(readable: readable, text, of: event, in: scroll)
+            }
+        }
+
+        private func set(readable: String?, _ text: String, of event: ProjectActivityEvent, in scroll: NSScrollView) {
+            let wraps = event.isLADTool && text.utf8.count <= ProjectActivityToolText.maximumLength
+            set(readable ?? text, hanging: readable != nil ? 2 : wraps ? 0 : nil, in: scroll)
+        }
+
+        /// Wrapped lines hang by some characters more than they are indented;
+        /// nil doesn't wrap them.
+        private func set(_ text: String, hanging: Int?, in scroll: NSScrollView) {
+            guard let view = scroll.documentView as? NSTextView, let container = view.textContainer else { return }
+            let unlimited = CGFloat.greatestFiniteMagnitude
+            scroll.hasHorizontalScroller = hanging == nil
+            view.isHorizontallyResizable = hanging == nil
+            container.widthTracksTextView = hanging != nil
+            view.autoresizingMask = hanging == nil ? [] : [.width]
+            if hanging == nil { container.size = NSSize(width: unlimited, height: unlimited) }
+            else { view.setFrameSize(NSSize(width: scroll.contentSize.width, height: view.frame.height)) }
+            view.string = text
+            if let hanging { hang(view, by: hanging) }
+            view.sizeToFit()
+        }
+
+        private func hang(_ view: NSTextView, by characters: Int) {
+            guard let storage = view.textStorage else { return }
+            let text = storage.string as NSString, column = font.maximumAdvancement.width
+            var styles: [Int: NSParagraphStyle] = [:], start = 0
+            storage.beginEditing()
+            while start < text.length {
+                let line = text.lineRange(for: NSRange(location: start, length: 0))
+                var indentation = 0
+                while indentation < min(line.length, 32), text.character(at: start + indentation) == 32 { indentation += 1 }
+                let style = styles[indentation] ?? {
+                    let style = NSMutableParagraphStyle()
+                    style.headIndent = CGFloat(indentation + characters) * column
+                    return style
+                }()
+                styles[indentation] = style
+                storage.addAttribute(.paragraphStyle, value: style, range: line)
+                start = NSMaxRange(line)
+            }
+            storage.endEditing()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
         scroll.borderType = .noBorder
         let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 160))
         view.isEditable = false
@@ -387,19 +457,14 @@ private struct ProjectActivityText: NSViewRepresentable {
         view.backgroundColor = .textBackgroundColor
         view.textContainerInset = NSSize(width: 8, height: 8)
         view.isVerticallyResizable = true
-        view.isHorizontallyResizable = true
         view.minSize = NSSize(width: 0, height: 160)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        view.textContainer?.widthTracksTextView = false
-        view.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         scroll.documentView = view
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView, view.string != text else { return }
-        view.string = text
-        view.sizeToFit()
+        context.coordinator.show(text, of: event, in: scroll)
     }
 }
 
@@ -422,8 +487,8 @@ enum ProjectActivityTranscript {
     static func text(for event: ProjectActivityEvent) -> String {
         var lines = ["\(event.date.formatted(date: .abbreviated, time: .standard)) · \(event.category) · \(event.title) · \(event.status)"]
         if let duration = event.durationSeconds { lines.append("Duration: \(duration) s") }
-        if let input = event.input, !input.isEmpty { lines.append("Input:\n\(input)") }
-        if let output = event.output, !output.isEmpty { lines.append("Output:\n\(output)") }
+        if let input = event.input, !input.isEmpty { lines.append("Input:\n\(event.readable(input))") }
+        if let output = event.output, !output.isEmpty { lines.append("Output:\n\(event.readable(output))") }
         for file in event.files ?? [] {
             lines.append("File: \(file.name)\nPath: \(file.path)\n\(String(decoding: file.data, as: UTF8.self))")
         }
