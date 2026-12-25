@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -239,6 +240,46 @@ class InspectTests(unittest.TestCase):
         self.refused(c,{"kind":"measure","evidence_ref":"evidence-gone","region_ids":ids},"UNKNOWN_EVIDENCE","evidence-gone")
         for wrong in ({"region_ids":ids},{"evidence_ref":record["id"],"region_ids":[]},{"evidence_ref":record["id"],"region_ids":ids[0]},{"evidence_ref":record["id"],"region_ids":[1]},{"evidence_ref":record["id"],"region_ids":None},{"evidence_ref":"all","region_ids":ids},{"evidence_ref":record,"region_ids":ids}):
             with self.subTest(wrong=wrong):self.refused(c,{"kind":"measure","scope":wrong},"INVALID_SELECTION","region_ids is a list of regions of the evidence whose ID is in evidence_ref beside it")
+
+    def test_a_value_of_the_wrong_type_is_answered_with_the_field_and_what_belongs_there(self):
+        c=box_context();record=self.ask(c,{"kind":"select","box":{"min":[0,0,0],"max":[1,1,2],"mode":"clip"}});plane={"origin":[0,0,1],"normal":[0,0,1],"x_direction":[1,0,0]}
+        copied={key:record[key] for key in ("source_hash","context_ref","selection","source_selection")}
+        regions={"box":{"min":[0,0,0],"max":[2,2,1],"mode":"clip"},"normal":{"direction":[0,0,1],"angle":.1,"oriented":True},"ray":{"origin":[1,.5,5],"direction":[0,0,-1]},
+                 "point":[1,.5,2.1],"radius":.5,"triangle_ids":[0,2],"evidence_ref":record["id"],"region_ids":[record["regions"][0]["region_id"]],"source_members":record["selection"]["source_members"][:1]}
+        apart=[{key:regions[key]} for key in ("box","normal","ray","triangle_ids","source_members","evidence_ref")]+[{"point":regions["point"],"radius":.5},{"evidence_ref":record["id"],"region_ids":regions["region_ids"]}]
+        queries=[{"kind":"select","scope":region} for region in (*apart,copied,{"kind":"box",**regions["box"]},{"predicate":apart[1]})]
+        queries+=[{"kind":"partition","separator":plane},{"kind":"section","plane":plane,"source":"both"},{"kind":"section","planes":[plane]},{"kind":"measure","source":"reference","limit":12},
+                  {"kind":"grow","seed":[2],"distance":1,"barriers":["boundary"],"sharp_angle":1,"coherence":{"normal_change":1,"plane":plane,"distance":1}},{"kind":"shrink","scope":[2,3],"max_geodesic_distance":0},
+                  {"kind":"combine","selections":[[2],[3]],"operation":"union"},{"kind":"discrepancies","minimum_residual":0},{"kind":"recognize","families":["plane"],"recognition_triangle_budget":9},{"kind":"select","cad_entities":["body-main"]}]
+        def changed(value):
+            """The value with something else in each place in turn, and the names that lead there."""
+            for wrong in (3,-1,1.5,10**400,"x",None,True,[],{},[1],["x"],[[1]],[None],{"a":1},[{}],[[["1","0","0"]]*3]):yield [],wrong
+            for key,item in value.items() if isinstance(value,dict) else enumerate(value) if isinstance(value,list) else ():
+                for path,other in changed(item):
+                    copied=copy.copy(value);copied[key]=other;yield [key,*path],copied
+        raw=[];known=mesh_inspect.diagnostic;asked=0
+        def noted(code,message,**details):
+            error=sys.exc_info()[1]
+            if error is not None and not isinstance(error,mesh_inspect.EvidenceError):raw.append((query,error))
+            return known(code,message,**details)
+        import cadquery as cq
+        revision={"id":"r1","body_ids":["body-main"],"_shape":cq.Solid.makeBox(2,2,2)}
+        with mock.patch.object(mesh_inspect,"diagnostic",noted):
+            for query in [query for valid in queries for _,query in changed(valid)]:
+                result=inspect(c,revision,query,self.records.__getitem__,compare=lambda _:{"source_samples":[]});asked+=1
+                self.assertIn(result["status"],("ok","partial","error"))
+        self.assertEqual(raw,[]);self.assertGreater(asked,2000)
+        bare={"origin":[0,0,1]}
+        for query,word in (({"kind":"partition","separator":[0,0,1]},"separator must be an object with origin and normal"),({"kind":"partition","separator":bare},"separator normal"),({"kind":"partition","separator":{}},"separator origin"),
+                           ({"kind":"section"},"plane"),({"kind":"section","plane":bare},"section plane normal"),({"kind":"section","source":"cad","plane":bare},"section plane normal"),({"kind":"section","plane":{**plane,"x_direction":1}},"x_direction"),
+                           ({"kind":"section","planes":plane},"planes must be a list"),({"kind":"grow","seed":[2],"barriers":"boundary"},"barriers must be a list"),({"kind":"grow","seed":[2],"barriers":[["boundary"]]},"barriers must be a list"),
+                           ({"kind":"grow","seed":[2],"coherence":{"plane":bare}},"coherence plane normal"),({"kind":"grow","seed":[2],"coherence":{"normal_change":"1"}},"normal_change"),
+                           ({"kind":"grow","seed":[2],"coherence":[1]},"coherence must be an object with normal_change"),({"kind":"grow","seed":[2],"coherence":{"angle":1}},'"angle"'),
+                           ({"kind":"recognize","families":[["plane"]]},"families must be"),({"kind":"measure","limit":"all"},"limit must be"),({"kind":"select","normal":{"direction":[0,0,1],"oriented":"no"}},"oriented must be true or false")):
+            with self.subTest(query=query):self.refused(c,query,"INVALID_QUERY",word)
+        for query,word in (({"kind":"select","selection":{**copied,"selection":[2]}},"selection"),
+                           ({"kind":"select","source_members":[{"triangle_id":0,"barycentric_polygons":[["a"]]}]},"three nonnegative weights"),({"kind":"select","source_members":[{"triangle_id":0,"barycentric_polygons":[]}]},"barycentric_polygons")):
+            with self.subTest(query=query):self.refused(c,query,"INVALID_SELECTION",word)
 
     def refused(self,c,query,code,word):
         result=inspect(c,{"id":"r1","body_ids":["body-main"]},query,self.records.__getitem__)

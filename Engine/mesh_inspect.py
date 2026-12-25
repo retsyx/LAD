@@ -40,9 +40,10 @@ def diagnostic(code,message,*,severity="warning",recoverable=True,**extra):
 
 
 def _finite(value,name,nonnegative=False):
-    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or nonnegative and value<0:
-        raise EvidenceError("INVALID_QUERY",f"{name} must be a finite {'nonnegative ' if nonnegative else ''}number")
-    return float(value)
+    try:number=math.nan if isinstance(value,bool) or not isinstance(value,(int,float)) else float(value)
+    except OverflowError:number=math.inf
+    if not math.isfinite(number) or nonnegative and number<0:raise EvidenceError("INVALID_QUERY",f"{name} must be a finite {'nonnegative ' if nonnegative else ''}number")
+    return number
 
 
 def _vector(value,name,unit=False):
@@ -53,6 +54,12 @@ def _vector(value,name,unit=False):
         if length<1e-15:raise EvidenceError("INVALID_QUERY",f"{name} must be nonzero")
         result/=length
     return result
+
+
+def _plane(value,name):
+    """A plane's origin, and its normal as given and with length 1. One copied from a fit has more fields."""
+    if not isinstance(value,dict):raise EvidenceError("INVALID_QUERY",f"{name} must be an object with origin and normal")
+    return _vector(value.get("origin"),f"{name} origin"),_vector(value.get("normal"),f"{name} normal"),_vector(value.get("normal"),f"{name} normal",True)
 
 
 def _frame(normal,x_direction=None):
@@ -169,10 +176,12 @@ def _selection(record,context,resolve,regions=None):
         missing=next((region for region in regions if region not in known),None)
         if missing is not None:raise EvidenceError("INVALID_SELECTION",f'This evidence has no region "{missing[:80]}"; it has '+(", ".join(list(known)[:32]) or "none"))
         return _members([member for region in dict.fromkeys(regions) for member in known[region]],len(context["triangles"]))
-    selected=record.get("selection",{});members=selected.get("source_members")
+    selected,listed=(record.get(key,{}) for key in ("selection","source_selection"))
+    if not isinstance(selected,dict) or not isinstance(listed,dict):raise EvidenceError("INVALID_SELECTION","The selection and source_selection of an evidence record are objects. Name the evidence by its ID instead of a copy")
+    members=selected.get("source_members")
     if not members and selected.get("cad_members"):raise EvidenceError("INVALID_SELECTION","This evidence selects CAD entities and no triangles of the reference")
     if members is None:
-        ids=record.get("triangle_ids",record.get("source_triangles",record.get("source_selection",{}).get("triangle_ids")))
+        ids=record.get("triangle_ids",record.get("source_triangles",listed.get("triangle_ids")))
         if ids is None:raise EvidenceError("INVALID_SELECTION","The evidence record names no triangles")
         return _whole(_indices(ids,len(context["triangles"])))
     return _members(members,len(context["triangles"]))
@@ -185,11 +194,12 @@ def _members(members,count):
         tid=member.get("triangle_id");_indices([tid],count)
         if not {"barycentric_polygons","barycentric_polygon"}&set(member):result.setdefault(tid,[]).append(_FULL);continue
         polygons=member.get("barycentric_polygons",[member.get("barycentric_polygon")])
-        if not isinstance(polygons,list):raise EvidenceError("INVALID_SELECTION","Invalid barycentric polygons")
+        if not isinstance(polygons,list) or not polygons:raise EvidenceError("INVALID_SELECTION","barycentric_polygons must be a list of the polygons that are selected of a triangle")
         for polygon in polygons:
-            array=np.asarray(polygon,float)
-            if array.ndim!=2 or array.shape[1:]!=(3,) or len(array)<3 or not np.isfinite(array).all() or array.min()<-1e-10 or np.max(np.abs(array.sum(axis=1)-1))>1e-9:
-                raise EvidenceError("INVALID_SELECTION","Clipped selections require finite simplex coordinates")
+            try:array=np.asarray(polygon)
+            except ValueError:array=np.zeros(0)  # Rows of unequal length.
+            if array.dtype.kind not in "iuf" or array.ndim!=2 or array.shape[1:]!=(3,) or len(array)<3 or not np.isfinite(array).all() or array.min()<-1e-10 or np.max(np.abs(array.sum(axis=1)-1))>1e-9:
+                raise EvidenceError("INVALID_SELECTION","A barycentric polygon must be a list of three or more corners, each with three nonnegative weights that add up to 1")
         result.setdefault(tid,[]).extend(copy.deepcopy(polygons))
     return result
 
@@ -358,8 +368,10 @@ def _facing(analysis,normal):
     normal=_fields(normal,"normal",("direction","angle","oriented"))
     direction=_vector(normal.get("direction"),"normal direction",True);angle=_finite(normal.get("angle",.1),"normal angle",True)
     if angle>math.pi:raise EvidenceError("INVALID_QUERY","The normal angle is in radians, at most pi")
+    oriented=normal.get("oriented",False)
+    if not isinstance(oriented,bool):raise EvidenceError("INVALID_QUERY","oriented must be true or false")
     dot=analysis["normals"]@direction
-    if not normal.get("oriented",False):dot=np.abs(dot)
+    if not oriented:dot=np.abs(dot)
     return _whole(np.flatnonzero((dot>=math.cos(angle))&(analysis["areas"]>0)))
 
 
@@ -417,8 +429,10 @@ def _query_region(context,analysis,query,resolve,hits):
 def _grow(context,analysis,query,selection,shrink=False):
     distance=_finite(query.get("distance",query.get("max_geodesic_distance",analysis["scale"])),"growth distance",True)
     barriers=query.get("barriers",["boundary","nonmanifold","sharp_feature"])
-    if not isinstance(barriers,list) or set(barriers)-{"boundary","nonmanifold","sharp_feature"}:raise EvidenceError("INVALID_QUERY","Unknown growth barrier")
-    angle=_finite(query.get("sharp_angle",math.pi/6),"sharp angle",True);coherence=query.get("coherence",{})
+    if not isinstance(barriers,list) or any(barrier not in ("boundary","nonmanifold","sharp_feature") for barrier in barriers):raise EvidenceError("INVALID_QUERY","barriers must be a list of boundary, nonmanifold and sharp_feature")
+    angle=_finite(query.get("sharp_angle",math.pi/6),"sharp_angle",True);coherence=_fields(query.get("coherence",{}),"coherence",("normal_change","plane","distance"),"INVALID_QUERY")
+    turn=math.cos(_finite(coherence["normal_change"],"coherence normal_change",True)) if "normal_change" in coherence else -math.inf
+    level=_plane(coherence["plane"],"coherence plane") if "plane" in coherence else None;near=_finite(coherence.get("distance",0),"coherence distance",True)
     reference=np.mean(analysis["normals"][sorted(selection)],axis=0) if selection else np.zeros(3)
     if np.linalg.norm(reference)>0:reference/=np.linalg.norm(reference)
     stopped=[];selected=set(selection);adj=analysis["adjacency"];crossed="nonmanifold" not in barriers
@@ -446,11 +460,9 @@ def _grow(context,analysis,query,selection,shrink=False):
             dot=float(np.clip(analysis["normals"][current]@analysis["normals"][neighbor],-1,1))
             if "sharp_feature" in barriers and dot<math.cos(angle):
                 stopped.append({"triangles":[current,neighbor],"reason":"sharp_feature"});continue
-            if "normal_change" in coherence and float(analysis["normals"][neighbor]@reference)<math.cos(_finite(coherence["normal_change"],"coherence angle",True)):
+            if float(analysis["normals"][neighbor]@reference)<turn:
                 stopped.append({"triangles":[current,neighbor],"reason":"anchored_normal_coherence"});continue
-            if "plane" in coherence:
-                plane=coherence["plane"];normal=_vector(plane["normal"],"coherence plane normal",True);origin=_vector(plane["origin"],"coherence plane origin")
-                if np.max(np.abs((analysis["faces"][neighbor]-origin)@normal))>_finite(coherence.get("distance",0),"coherence distance",True):continue
+            if level and np.max(np.abs((analysis["faces"][neighbor]-level[0])@level[2]))>near:continue
             new=cost+float(np.linalg.norm(analysis["centroids"][current]-analysis["centroids"][neighbor]))
             if new<seen.get(neighbor,math.inf):seen[neighbor]=new;heapq.heappush(heap,(new,neighbor))
     if shrink:return {tid:parts for tid,parts in selection.items() if tid not in visited},stopped
@@ -589,8 +601,8 @@ def _halves(analysis,selection,origin,normal):
 
 
 def _source_sections(analysis,selection,plane,allowance=0.,diagnostics=None):
-    origin=_vector(plane.get("origin"),"section origin");raw_normal=_vector(plane.get("normal"),"section normal");normal=_vector(plane.get("normal"),"section normal",True)
-    x,y,normal=_frame(normal,plane.get("x_direction"));events={};segments=[];contacts=[];coplanar=[]
+    origin,raw_normal,normal=_plane(plane,"section plane");x_direction=plane.get("x_direction")
+    x,y,normal=_frame(normal,None if x_direction is None else _vector(x_direction,"section plane x_direction"));events={};segments=[];contacts=[];coplanar=[]
     members,flat,deviation,crossed=_plane_members(analysis,selection,origin,normal,allowance)
     if crossed and diagnostics is not None:
         diagnostics.append(diagnostic("SECTION_CROSSES_FLAT_REGION",f"The plane is slightly tilted against a flat region and up to {crossed:.3g} mm from it, so the section is a line across that region, not its outline",
@@ -761,7 +773,7 @@ def _cad_section(shape,plane):
     from OCP.GCPnts import GCPnts_AbscissaPoint
     from OCP.gp import gp_Pln,gp_Pnt,gp_Dir
     import cadquery as cq
-    origin=_vector(plane["origin"],"section origin");normal=_vector(plane["normal"],"section normal",True)
+    origin,_,normal=_plane(plane,"section plane")
     algorithm=BRepAlgoAPI_Section(shape.wrapped,gp_Pln(gp_Pnt(*origin),gp_Dir(*normal)),False);algorithm.SetNonDestructive(True);algorithm.Build()
     if not algorithm.IsDone():raise EvidenceError("NUMERICAL_FAILURE","Native CAD section failed")
     edges=cq.Shape.cast(algorithm.Shape()).Edges();result=[]
@@ -791,7 +803,7 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
         region=_query_region(context,analysis,query,resolve_evidence,hits);selection=region or {}
         if kind=="select" and "cad_entities" in query:
             refs=query["cad_entities"]
-            if not isinstance(refs,list) or not refs or not all(isinstance(ref,str) for ref in refs):raise EvidenceError("INVALID_QUERY","CAD selection requires explicit semantic entity references")
+            if not isinstance(refs,list) or not refs or not all(isinstance(ref,str) for ref in refs):raise EvidenceError("INVALID_QUERY","cad_entities must be a list of body, feature or construction IDs")
             state=revision.get("state",revision);available=revision.get("entities",{})
             body_ids=state.get("body_ids",[]);features=state.get("features",{});constructions=state.get("constructions",{})
             for ref in refs:
@@ -811,13 +823,14 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
         elif kind!="select":
             if kind=="partition":
                 separator=query.get("separator")
-                if separator:
-                    origin=_vector(separator["origin"],"partition plane origin");normal=_vector(separator["normal"],"partition plane normal",True)
+                if separator is not None:
+                    origin,_,normal=_plane(separator,"separator")
                     partition_groups=[part for part in _halves(analysis,selection,origin,normal) if part]
                 else:partition_groups=[{i:selection[i] for i in group} for group in connected_components(selection,analysis["adjacency"])]
             elif kind=="section":
                 planes=query.get("planes",[query.get("plane")]);source=query.get("source","reference")
-                if not isinstance(planes,list) or not 1<=len(planes)<=policy["max_planes"] or not all(isinstance(p,dict) for p in planes):raise EvidenceError("INVALID_QUERY","Section planes exceed the declared query policy or are invalid")
+                if not isinstance(planes,list) or not 1<=len(planes)<=policy["max_planes"]:raise EvidenceError("INVALID_QUERY",f"planes must be a list of 1 to {policy['max_planes']} planes")
+                for plane in planes:_plane(plane,"section plane")
                 for plane in planes:
                     if source in ("reference","source","both"):sections.append(_source_sections(analysis,selection,plane,context.get("max_deviation",0),diagnostics))
                     if source in ("cad","both"):
@@ -859,7 +872,7 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
         if region=={}:diagnostics.append(diagnostic("EMPTY_SELECTION","The region contains no triangle of the reference, so this answers for nothing",severity="info"))
         elif kind in ("combine","shrink") and not selection:diagnostics.append(diagnostic("EMPTY_SELECTION","No triangle is left in the result",severity="info"))
         maximum=query.get("limit",policy["max_triangles"])
-        if type(maximum) is not int or not 1<=maximum<=policy["max_triangles"]:raise EvidenceError("INVALID_QUERY","Selection limit exceeds query_policy.max_triangles or is invalid")
+        if type(maximum) is not int or not 1<=maximum<=policy["max_triangles"]:raise EvidenceError("INVALID_QUERY",f"limit must be a whole number of triangles from 1 to {policy['max_triangles']}")
         omitted=[]
         if len(selection)>maximum:
             keys=sorted(selection);omitted=keys[maximum:];selection={i:selection[i] for i in keys[:maximum]}
@@ -891,7 +904,9 @@ def inspect(context,revision,query,resolve_evidence=None,compare=None):
                  "dependencies":dependencies,"units":context.get("units","mm"),"provenance":provenance}
         if kind=="recognize":
             from mesh_recognition import recognize
-            recognized=recognize(context,analysis,selection,query.get("families","auto"),triangle_budget=query.get("recognition_triangle_budget",100000))
+            families=query.get("families","auto")
+            if not isinstance(families,str) and not (isinstance(families,list) and families and all(isinstance(family,str) for family in families)):raise EvidenceError("INVALID_QUERY",'families must be "auto" or a list of family names')
+            recognized=recognize(context,analysis,selection,families,triangle_budget=query.get("recognition_triangle_budget",100000))
             diagnostics.extend(recognized.pop("recognition_diagnostics"))
             payload.update(recognized)
             payload["completeness"]["complete"] &= not payload["recognition_unknown_triangle_ids"]
