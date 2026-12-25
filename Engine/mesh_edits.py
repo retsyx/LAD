@@ -18,7 +18,7 @@ import re
 import sys
 
 from assembly_motion import MAX_NAME_CHARACTERS, TEXT_FORMATS
-from mesh_compare import REQUIREMENT_KEYS
+from mesh_compare import REQUIREMENT_KEYS, check_requirement, requirement_definitions
 
 
 VERSION = 'program-edits-1'
@@ -859,20 +859,24 @@ def _operand(tool, state, resolve_fit, target, operation):
     return expression, realization
 
 
-def check_requirement_keys(record, name):
-    """Refuse a key that a requirement does not take, since without a misspelled limit it checks less.
-
-    A kind that LAD does not check stays unresolved, whatever its keys.
-    """
+def check_requirement_record(record, name, definitions=()):
+    """Refuse an entry of a requirement list that checks less than it says, or that could never be checked."""
+    if not isinstance(record, dict):
+        if not isinstance(record, str) or record not in definitions:
+            _need(name, "an object with id and kind, or the ID of one of the policy's requirement_definitions, which has "
+                  + (', '.join(list(definitions)[:32]) or 'no records'), record)
+        return
     kind = record.get('kind')
-    if 'kind' not in record:
-        _only(record, f'{name}.', 'a requirement', _REQUIREMENT, {key for keys in REQUIREMENT_KEYS.values() for key in keys})
-    elif isinstance(kind, str) and kind in REQUIREMENT_KEYS:
+    if isinstance(kind, str) and kind in REQUIREMENT_KEYS:
         also = ('value',) if kind == 'body_count' and 'count' not in record else ('through',) if 'axis' in REQUIREMENT_KEYS[kind] else ()
         _only(record, f'{name}.', kind, (*_REQUIREMENT, *REQUIREMENT_KEYS[kind]), also)
+    try:
+        check_requirement(record)
+    except ValueError as error:
+        _fail('INVALID_EDIT', f'{name}.{error}')
 
 
-def _merge_requirements(state, edit, prefix=''):
+def _merge_requirements(state, edit, definitions, prefix=''):
     # Omission never disables an established obligation or invariant.  The
     # initial vocabulary only adds/replaces records by an explicit stable ID.
     for name in _REQUIREMENTS:
@@ -888,11 +892,10 @@ def _merge_requirements(state, edit, prefix=''):
                 identity = _identity(record, where)
                 existing = [v for v in old if (v if isinstance(v, str) else v.get('id')) == identity]
                 if not existing:
+                    check_requirement_record(record, where, definitions)
                     old.append(record)
                 continue
-            if not isinstance(record, dict):
-                _need(where, "an object with id and kind, or the ID of one of the policy's requirement_definitions", record)
-            check_requirement_keys(record, where)
+            check_requirement_record(record, where, definitions)
             identity = _identity(record.get('id'), f'{where}.id')
             matches = [i for i, value in enumerate(old) if (value if isinstance(value, str) else value.get('id')) == identity]
             if matches and old[matches[0]] != record:
@@ -1068,7 +1071,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
     grouped = edit.get('operation') == 'group'
     if grouped:
         _only(edit, 'group: ', 'group', _GROUP)
-        _merge_requirements(state, edit, 'group: ')
+        _merge_requirements(state, edit, requirement_definitions(context), 'group: ')
     edits = edit.get('edits') if grouped else [edit]
     if not isinstance(edits, list) or not 1 <= len(edits) <= 64:
         _need('group: edits', 'a list of 1 to 64 edits', edits, 'RESOURCE_LIMIT' if isinstance(edits, list) and edits else 'INVALID_EDIT')
@@ -1077,7 +1080,7 @@ def compile_edit(context, revision, edit, resolve_fit=None):
             _need(f'group: edits[{index}]', 'an object with kind and operation', operation)
         kind, action = operation.get('kind'), operation.get('operation')
         try:
-            _merge_requirements(state, operation)
+            _merge_requirements(state, operation, requirement_definitions(context))
             if kind not in ('body', 'construction'):
                 if 'edits' in operation and not grouped:
                     _need('operation', 'group for an edit with edits', action)

@@ -13,7 +13,7 @@ import math
 import time
 
 import numpy as np
-from mesh_inspect import _FULL,_analysis,_region
+from mesh_inspect import _FULL,_analysis,_policy_fields,_region
 from mesh_reference import (ReferenceMesh, canonical_digest, connected_components, reference,
                             triangle_distances, triangle_ranges)
 
@@ -325,16 +325,12 @@ def _cylinder_requirement(shape,requirement):
     from OCP.BRepBndLib import BRepBndLib
     from OCP.Bnd import Bnd_Box,Bnd_Box2d
     from OCP.BndLib import BndLib_Add2dCurve
-    origin=_numbers(requirement.get("origin",[0,0,0]));axis=_numbers(requirement["axis"]);scale=float(np.max(np.abs(axis)))
-    if scale==0:raise ValueError("Feature axis must be nonzero")
-    axis=axis/scale;axis/=np.linalg.norm(axis);radius=float(requirement["radius"]);tolerance=float(requirement.get("tolerance",1e-6))
-    if not math.isfinite(radius) or radius<=0 or not math.isfinite(tolerance) or tolerance<=0:raise ValueError("Feature radius/tolerance must be positive")
+    origin=_numbers(requirement.get("origin",[0,0,0]));axis=_numbers(requirement["axis"]);axis=axis/np.max(np.abs(axis))
+    axis/=np.linalg.norm(axis);radius=float(requirement["radius"]);tolerance=float(requirement.get("tolerance",1e-6))
     bore=requirement["kind"] in {"bore","through_bore"};patches=[];incomplete=[];turn=max(1e-7,tolerance/max(radius,1))
     side=np.eye(3)[int(np.argmin(np.abs(axis)))];side-=axis*(side@axis);side/=np.linalg.norm(side);across=np.cross(axis,side)
     desired=requirement.get("axial_range")
-    if desired is not None:
-        desired=np.sort(_numbers(desired,2))
-        if desired[1]==desired[0]:raise ValueError("axial_range must be two different numbers")
+    if desired is not None:desired=np.sort(_numbers(desired,2))
     for index,face in enumerate(shape.Faces()):
         adaptor=BRepAdaptor_Surface(face.wrapped)
         if adaptor.GetType()!=GeomAbs_Cylinder:continue
@@ -407,24 +403,37 @@ def _cylinder_requirement(shape,requirement):
 
 # The keys each kind of requirement reads as numbers, with their count, and those it needs.
 _FEATURE_KEYS={"axis":3,"radius":0,"origin":3,"axial_range":2,"tolerance":0},("axis","radius")
-_REQUIREMENT_KEYS={"body_count":({},()),"volume":({"tolerance":0},()),"bounds":({"minimum":3,"maximum":3,"tolerance":0},("minimum","maximum")),
+_REQUIREMENT_KEYS={"body_count":({},()),"volume":({"minimum":0,"maximum":0,"tolerance":0},()),"bounds":({"minimum":3,"maximum":3,"tolerance":0},("minimum","maximum")),
                    "cylinder":_FEATURE_KEYS,"bore":_FEATURE_KEYS,"through_bore":_FEATURE_KEYS}
 # All that each kind says besides what every requirement has.
-REQUIREMENT_KEYS={kind:tuple(numbers) for kind,(numbers,_) in _REQUIREMENT_KEYS.items()}|{"body_count":("count",),"volume":("minimum","maximum","tolerance")}
+REQUIREMENT_KEYS={kind:tuple(numbers) or ("count",) for kind,(numbers,_) in _REQUIREMENT_KEYS.items()}
 
 
-def _check_keys(requirement):
-    """Name the key of a requirement that is missing or can't be read, and what belongs there."""
+def check_requirement(requirement):
+    """Refuse a requirement that no part could ever be checked against, and name the key at fault and what belongs there."""
     kind=requirement.get("kind")
-    if not isinstance(kind,str) or kind not in _REQUIREMENT_KEYS:raise ValueError("kind must be one of "+", ".join(_REQUIREMENT_KEYS))
+    if not isinstance(kind,str) or kind not in _REQUIREMENT_KEYS:raise ValueError("kind "+"is missing; it "*(kind is None)+"must be one of "+", ".join(_REQUIREMENT_KEYS))
     keys,needed=_REQUIREMENT_KEYS[kind]
     for key,count in keys.items():
-        value=requirement.get(key);expected={0:"a number",2:"two different numbers",3:"three numbers [x, y, z]"}[count]
+        value=requirement.get(key);expected="a positive number" if key in ("radius","tolerance") else {0:"a number",2:"two different numbers",3:"three numbers [x, y, z]"}[count]
         if value is None and key in needed:raise ValueError(f"{key} is missing; it must be {expected}")
         if key not in requirement or value is None and key=="axial_range":continue
-        try:array=np.asarray(value,float)
-        except (ValueError,TypeError,OverflowError):array=np.empty(0)
-        if array.shape!=((count,) if count else ()) or not np.isfinite(array).all():raise ValueError(f"{key} must be {expected}")
+        try:array=np.asarray(value)
+        except ValueError:array=np.empty(0)
+        if array.shape!=((count,) if count else ()) or array.dtype.kind not in "iuf" or not np.isfinite(array).all() or expected.startswith("a positive") and array<=0 or count==2 and array[0]==array[1]:
+            raise ValueError(f"{key} must be {expected}")
+    if "axis" in keys and not np.any(requirement["axis"]):raise ValueError("axis must not be [0, 0, 0]")
+    if {"minimum","maximum"}<=set(requirement) and np.any(np.greater(requirement["minimum"],requirement["maximum"])):raise ValueError("minimum must not exceed maximum")
+    if kind=="body_count":
+        count=requirement.get("count",requirement.get("value"))
+        if type(count) is not int or count<1:raise ValueError("count must be a positive integer")
+    if type(requirement.get("mandatory",True)) is not bool:raise ValueError("mandatory must be true or false")
+
+
+def requirement_definitions(context):
+    """The policy's own requirements, by the ID that stands for each of them in a list."""
+    records=context.get("policy",{}).get("requirement_definitions",{})
+    return {record["id"]:record for record in records} if isinstance(records,list) else records
 
 
 def check_requirements(context,target,requirements):
@@ -433,28 +442,23 @@ def check_requirements(context,target,requirements):
     shape=_shape(target.get("shape") if isinstance(target,dict) else target);results=[]
     for requirement in requirements:
         if isinstance(requirement,str):
-            definitions=context.get("policy",{}).get("requirement_definitions",{})
-            if isinstance(definitions,list):definitions={r.get("id"):r for r in definitions if isinstance(r,dict)}
-            if not isinstance(definitions,dict) or requirement not in definitions:
+            definitions=requirement_definitions(context)
+            if requirement not in definitions:
                 results.append({"id":requirement,"kind":"reference","mandatory":True,"status":"inconclusive","reason":"Unresolved requirement reference"});continue
             requirement={**definitions[requirement],"id":requirement}
         if not isinstance(requirement,dict):raise ValueError("A requirement must be an object or stable ID")
         kind=requirement.get("kind")
         if shape is None or shape.isNull() or not shape.Solids():results.append(_result_requirement(requirement,"fail","Required solid is absent"));continue
         try:
-            _check_keys(requirement)
+            check_requirement(requirement)
             if kind=="body_count":
-                count=requirement.get("count",requirement.get("value"))
-                if type(count) is not int or count<1:raise ValueError("count must be a positive integer")
-                actual=len(shape.Solids());results.append(_result_requirement(requirement,"pass" if actual==count else "fail",observed=actual,expected=count))
+                count=requirement.get("count",requirement.get("value"));actual=len(shape.Solids());results.append(_result_requirement(requirement,"pass" if actual==count else "fail",observed=actual,expected=count))
             elif kind=="volume":
                 value=sum(context["measure_shape"](s,volume=True)[0] for s in shape.Solids());low=requirement.get("minimum",-math.inf);high=requirement.get("maximum",math.inf);tol=float(requirement.get("tolerance",1e-8))
-                if any(isinstance(requirement[k],bool) or not isinstance(requirement[k],(int,float)) or not math.isfinite(requirement[k]) for k in ("minimum","maximum") if k in requirement) or not math.isfinite(tol) or tol<=0 or low>high:raise ValueError("minimum and maximum must be numbers in increasing order, and tolerance a positive number")
                 status="fail" if value<low-tol or value>high+tol else "inconclusive" if abs(value-low)<=tol or abs(value-high)<=tol else "pass"
                 results.append(_result_requirement(requirement,status,observed=value,units=context["units"]+"^3",method="OCCT native volume integrals with declared tolerance",tolerance=tol))
             elif kind=="bounds":
                 low=_numbers(requirement["minimum"]);high=_numbers(requirement["maximum"]);actual_low,actual_high=np.reshape(context["measure_bounds"](shape),(2,3));tol=float(requirement.get("tolerance",1e-6))
-                if np.any(high<low) or not math.isfinite(tol) or tol<=0:raise ValueError("minimum must not exceed maximum, and tolerance must be positive")
                 status="pass" if np.all(actual_low>=low-tol) and np.all(actual_high<=high+tol) else "fail"
                 results.append(_result_requirement(requirement,status,observed={"minimum":actual_low.tolist(),"maximum":actual_high.tolist()},method="extents of the exact surfaces and edges",tolerance=tol))
             else:results.append(_cylinder_requirement(shape,requirement))
@@ -477,21 +481,14 @@ def audit_body(shape,*,face_budget=2048):
 def _settings(context):
     outer=context.get("policy",{})
     values=outer.get("compare_policy",context.get("compare_policy",{}))
-    if not isinstance(values,dict):raise ValueError("compare_policy must be an object")
     if "compare_policy" in outer and "compare_policy" in context and values!=context["compare_policy"]:raise ValueError("Inconsistent comparison policy dependencies")
-    allowed={"preview_samples","final_max_cells","native_si_face_budget","sharp_feature_degrees","feature_pair_budget","source_audit","require_material_difference"}
-    if set(values)-allowed:raise ValueError("Unsupported comparison settings: "+", ".join(sorted(set(values)-allowed)))
-    ranges={"preview_samples":(16,2048),"final_max_cells":(1,2_000_000),"native_si_face_budget":(1,20000),"feature_pair_budget":(1,2_000_000)}
-    for key,(low,high) in ranges.items():
-        if key in values and (type(values[key]) is not int or not low<=values[key]<=high):raise ValueError(f"{key} must be an integer from {low} to {high}")
+    _policy_fields(values,"compare_policy",{"preview_samples":(16,2048),"final_max_cells":(1,2_000_000),"native_si_face_budget":(1,20000),"feature_pair_budget":(1,2_000_000)},
+                   ("sharp_feature_degrees","source_audit","require_material_difference"))
     if "sharp_feature_degrees" in values:
         v=values["sharp_feature_degrees"]
-        if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<v<180:raise ValueError("sharp_feature_degrees must be between 0 and 180")
-    if "require_material_difference" in values and type(values["require_material_difference"]) is not bool:raise ValueError("require_material_difference must be boolean")
-    audit=values.get("source_audit",{})
-    if not isinstance(audit,dict) or set(audit)-{"max_node_pairs","max_candidate_pairs","max_exact_pairs","max_issues"}:raise ValueError("Unsupported source-audit settings")
-    for key,value in audit.items():
-        if type(value) is not int or not 1<=value<=10_000_000:raise ValueError("Source-audit budgets must be positive bounded integers")
+        if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<v<180:raise ValueError("compare_policy.sharp_feature_degrees must be between 0 and 180")
+    if "require_material_difference" in values and type(values["require_material_difference"]) is not bool:raise ValueError("compare_policy.require_material_difference must be true or false")
+    _policy_fields(values.get("source_audit",{}),"compare_policy.source_audit",dict.fromkeys(("max_node_pairs","max_candidate_pairs","max_exact_pairs","max_issues"),(1,10_000_000)))
     return values
 
 

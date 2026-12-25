@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
 
 import cadquery as cq
@@ -526,9 +527,8 @@ class RefusalTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, re.escape(f'requirement_definitions[{place}].axial_rang: ')):
                 open_reference(None, units='mm', max_deviation=.01, policy={'requirement_definitions': definitions})
         self.assertIn('active_invariants[0].radius: volume has no "radius"', self.refusal({**EDITS[0], 'active_invariants': [{'id': 'a', 'kind': 'volume', 'radius': 1}]}))
-        # Texts, other names, and all that a kind has which LAD does not check.
-        records = [{**bore, 'name': 'Bore', 'description': 'For the pin', 'note': 'H7', 'mandatory': False, 'through': True}, {'id': 'one', 'kind': 'body_count', 'value': 1},
-                   {'id': 'finish', 'kind': 'surface_finish', 'roughness': 3.2}, {'id': 'later', 'description': 'Round the edges'}]
+        # Texts and other names.
+        records = [{**bore, 'name': 'Bore', 'description': 'For the pin', 'note': 'H7', 'mandatory': False, 'through': True}, {'id': 'one', 'kind': 'body_count', 'value': 1}]
         plan = compiled({**EDITS[0], 'completion_obligations': records})
         self.assertEqual(plan['completion_obligations'], records)
         # What a revision has already is not judged again.
@@ -542,20 +542,109 @@ class RefusalTests(unittest.TestCase):
         count, bounds, volume, bore = REQUIREMENTS['active_invariants']
         for record, expected in [
                 (changed(bore, ('axis',)), 'axis is missing; it must be three numbers [x, y, z]'),
-                (changed(bore, ('radius',)), 'radius is missing; it must be a number'),
-                (changed(bore, ('radius',), [3]), 'radius must be a number'),
+                (changed(bore, ('axis',), [0, 0, 0]), 'axis must not be [0, 0, 0]'),
+                (changed(bore, ('axis',), [0, 0, '1']), 'axis must be three numbers [x, y, z]'),
+                (changed(bore, ('radius',)), 'radius is missing; it must be a positive number'),
+                (changed(bore, ('radius',), [3]), 'radius must be a positive number'),
+                (changed(bore, ('radius',), 0), 'radius must be a positive number'),
+                (changed(bore, ('radius',), True), 'radius must be a positive number'),
                 (changed(bore, ('origin',), None), 'origin must be three numbers [x, y, z]'),
                 (changed(bore, ('axial_range',), 8), 'axial_range must be two different numbers'),
-                (changed(bore, ('tolerance',), 'loose'), 'tolerance must be a number'),
+                (changed(bore, ('axial_range',), [8, 8]), 'axial_range must be two different numbers'),
+                (changed(bore, ('tolerance',), 'loose'), 'tolerance must be a positive number'),
+                (changed(bore, ('tolerance',), 0), 'tolerance must be a positive number'),
                 (changed(bounds, ('minimum',)), 'minimum is missing; it must be three numbers [x, y, z]'),
                 (changed(bounds, ('maximum',), 20), 'maximum must be three numbers [x, y, z]'),
-                (changed(volume, ('tolerance',), {}), 'tolerance must be a number'),
-                (changed(volume, ('minimum',), 'x'), 'minimum and maximum must be numbers in increasing order'),
+                (changed(bounds, ('maximum',), [20, 20, -1]), 'minimum must not exceed maximum'),
+                (changed(volume, ('tolerance',), {}), 'tolerance must be a positive number'),
+                (changed(volume, ('minimum',), 'x'), 'minimum must be a number'),
+                (changed(volume, ('minimum',), 3001), 'minimum must not exceed maximum'),
                 (changed(count, ('count',)), 'count must be a positive integer'),
-                (changed(count, ('kind',)), 'kind must be one of body_count, volume, bounds, cylinder, bore, through_bore'),
-                (changed(count, ('kind',), ['bore']), 'kind must be one of body_count')]:
-            with self.subTest(expected=expected):
+                (changed(count, ('count',), 1.5), 'count must be a positive integer'),
+                (changed(count, ('mandatory',), 'no'), 'mandatory must be true or false'),
+                (changed(count, ('kind',)), 'kind is missing; it must be one of body_count, volume, bounds, cylinder, bore, through_bore'),
+                (changed(count, ('kind',), ['bore']), 'kind must be one of body_count'),
+                (changed(count, ('kind',), 'surface_finish'), 'kind must be one of body_count, volume, bounds, cylinder, bore, through_bore')]:
+            with self.subTest(expected=expected, record=record):
                 self.assertIn(expected, reason(record))
+                # It is refused where it arrives, rather than block every commit after it.
+                self.assertIn(f'constraints[0].{expected}', self.refusal({**EDITS[0], 'constraints': [record]}))
+                for key, place in (('active_invariants', '[0]'), ('completion_obligations', '[0]'), ('requirement_definitions', '[0]')):
+                    with self.assertRaises(ValueError) as caught:
+                        open_reference(None, units='mm', max_deviation=.01, policy={key: [record]})
+                    self.assertEqual(str(caught.exception).split('; it takes')[0], f'{key}{place}.{reason(record)}')
+
+    def test_the_limits_of_a_policy_are_those_of_the_document_and_checked_on_opening(self):
+        settings = {'fit_policy': ('sample_budget', 'max_candidates'), 'query_policy': ('max_triangles', 'max_growth_visits', 'max_planes'),
+                    'compare_policy': ('preview_samples', 'final_max_cells', 'native_si_face_budget', 'feature_pair_budget'),
+                    'compare_policy.source_audit': ('max_node_pairs', 'max_candidate_pairs', 'max_exact_pairs', 'max_issues')}
+        text = DOCUMENT[DOCUMENT.index('`fit_policy` supports'):]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'triangle.json'
+            path.write_text(json.dumps({'vertices': [[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'triangles': [[0, 1, 2]]}))
+            def opened(policy):
+                return open_reference(path, units='mm', max_deviation=.01, policy=policy)[0]['policy']
+            def refused(policy, expected):
+                with self.subTest(policy=policy), self.assertRaises(ValueError) as caught:
+                    opened(policy)
+                self.assertEqual(str(caught.exception), expected)
+            for section, names in settings.items():
+                for name in names:
+                    low, high = map(int, re.search(rf'`{name}`.*?\((\d+)–(\d+)', text, re.S).groups())
+                    def policy(value):
+                        for key in reversed((*section.split('.'), name)):
+                            value = {key: value}
+                        return value
+                    for value in (low, high):
+                        self.assertEqual(opened(policy(value)), policy(value))
+                    for value in (low-1, high+1, float(low), str(low)):
+                        refused(policy(value), f'{section}.{name} must be an integer from {low} to {high}')
+            whole = {'reference_interpretation': {'material': 'oriented_closed_boundary', 'nesting': 'explicit'}, 'fit_policy': {'distance_tolerance': .1, 'allow_partial': True},
+                     'compare_policy': {'sharp_feature_degrees': 20, 'require_material_difference': True}, 'requirement_definitions': [REQUIREMENTS['active_invariants'][0]],
+                     'completion_obligations': ['one-body'], 'active_invariants': REQUIREMENTS['active_invariants']}
+            self.assertEqual(opened(whole), whole)
+            self.assertEqual(opened({'reference_interpretation': {'material': 'unknown'}})['reference_interpretation'], {'material': 'unknown'})
+            fields = 'reference_interpretation, completion_obligations, active_invariants, requirement_definitions, fit_policy, query_policy, compare_policy'
+            for name in fields.split(', '):
+                self.assertIn(f'`{name}`', DOCUMENT)
+            for policy, expected in [
+                    ([], f'The policy must be an object with {fields}'),
+                    ({'constraints': []}, f'The policy has no "constraints"; it takes {fields}'),
+                    ({'seed': 1}, f'The policy has no "seed"; it takes {fields}'),
+                    ({'active_invariants': {}}, 'active_invariants must be a list of at most 256 requirements'),
+                    ({'active_invariants': [REQUIREMENTS['active_invariants'][0]]*257}, 'active_invariants must be a list of at most 256 requirements'),
+                    ({'reference_interpretation': {'material': 'solid', 'nesting': 'explicit'}}, 'reference_interpretation.material must be oriented_closed_boundary or unknown'),
+                    ({'reference_interpretation': {'nesting': 'explicit'}}, 'reference_interpretation.material must be oriented_closed_boundary or unknown'),
+                    ({'reference_interpretation': {'material': 'oriented_closed_boundary'}}, 'reference_interpretation.nesting must be single_component or explicit'),
+                    ({'reference_interpretation': {'materials': 'unknown'}}, 'reference_interpretation has no "materials"; it takes material, nesting'),
+                    ({'fit_policy': {'tolerance': 1}}, 'fit_policy has no "tolerance"; it takes sample_budget, max_candidates, distance_tolerance, allow_partial'),
+                    ({'fit_policy': {'distance_tolerance': 0}}, 'fit_policy.distance_tolerance must be a positive number'),
+                    ({'fit_policy': {'allow_partial': 'yes'}}, 'fit_policy.allow_partial must be true or false'),
+                    ({'query_policy': None}, 'query_policy must be an object with max_triangles, max_growth_visits, max_planes'),
+                    ({'compare_policy': {'sample_budget': 16}}, 'compare_policy has no "sample_budget"; it takes preview_samples, final_max_cells, native_si_face_budget, feature_pair_budget, sharp_feature_degrees, source_audit, require_material_difference'),
+                    ({'compare_policy': {'sharp_feature_degrees': 180}}, 'compare_policy.sharp_feature_degrees must be between 0 and 180'),
+                    ({'compare_policy': {'require_material_difference': 1}}, 'compare_policy.require_material_difference must be true or false'),
+                    ({'compare_policy': {'source_audit': {'max_pairs': 1}}}, 'compare_policy.source_audit has no "max_pairs"; it takes max_node_pairs, max_candidate_pairs, max_exact_pairs, max_issues')]:
+                refused(policy, expected)
+
+    def test_the_id_of_a_shared_requirement_names_one(self):
+        shared = {'requirement_definitions': {'bore': REQUIREMENTS['active_invariants'][-1]}}
+        expected = "must be an object with id and kind, or the ID of one of the policy's requirement_definitions, which has "
+        for policy, known in ({}, 'no records'), (shared, 'bore'):
+            for record in ('boer', 7, None):
+                with self.subTest(known=known, record=record):
+                    place = 'active_invariants[0] ' + 'is missing; it ' * (record is None)
+                    with self.assertRaises(ValueError) as caught:
+                        open_reference(None, units='mm', max_deviation=.01, policy={**policy, 'active_invariants': [record]})
+                    self.assertEqual(str(caught.exception), place + expected + known)
+                    with self.assertRaises(EditError) as caught:
+                        compile_edit({**CONTEXT, 'policy': policy}, EMPTY, {**EDITS[0], 'active_invariants': [record]})
+                    self.assertIn(place + expected + known, str(caught.exception))
+        plan = compile_edit({**CONTEXT, 'policy': shared}, EMPTY, {**EDITS[0], 'active_invariants': ['bore']})
+        self.assertEqual(plan['active_invariants'], ['bore'])
+        for definitions in ('bore', [{'kind': 'body_count', 'count': 1}], {'bore': 'through_bore'}):
+            with self.subTest(definitions=definitions), self.assertRaisesRegex(ValueError, 'requirement_definitions must be an object with the records by ID, or a list of records with an id'):
+                open_reference(None, units='mm', max_deviation=.01, policy={'requirement_definitions': definitions})
 
 
 if __name__ == '__main__':

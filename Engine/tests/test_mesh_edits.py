@@ -636,7 +636,7 @@ class ProgramEditTests(unittest.TestCase):
             compile_edit(CONTEXT, empty_revision(), edit)
 
     def test_ordinary_edit_omission_cannot_disable_existing_active_invariants(self):
-        invariant = {'id': 'preserve-axis', 'kind': 'cylinder', 'radius': 2}
+        invariant = {'id': 'preserve-axis', 'kind': 'cylinder', 'axis': [0, 0, 1], 'radius': 2}
         base = empty_revision(active_invariants=[invariant], constraints=[{'id': 'fixed-width', 'kind': 'fixed', 'value': 10}])
         plan = compile_edit(CONTEXT, base, box_create())
         self.assertEqual(plan['active_invariants'], [invariant])

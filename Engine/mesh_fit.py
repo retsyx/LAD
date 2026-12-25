@@ -13,7 +13,7 @@ import math
 import numpy as np
 from scipy.optimize import least_squares
 
-from mesh_inspect import EvidenceError,_analysis,_selection,_frame,diagnostic
+from mesh_inspect import EvidenceError,_analysis,_policy_fields,_selection,_frame,diagnostic
 from mesh_recognition import ROUND_TURN
 from mesh_reference import angular_interval,canonical_digest
 
@@ -36,6 +36,8 @@ WIDEST_STEP,WIDEST_FACET=math.radians(61),math.radians(88)
 AMBIGUOUS_STEP,AMBIGUOUS_FACET=math.radians(41),math.radians(63)
 # Every recognized feature is an answer of its own. Only a faceted mesh has more flats than these.
 MOST_FEATURES=256
+# The most evidence records of one fit, as lad_mesh_fit declares.
+MOST_EVIDENCE=32
 
 
 def _unit(vector):
@@ -1234,25 +1236,27 @@ def _ranked(items,misfit,complexity,resolution,unresolved=lambda item:0):
     return result
 
 
+def _fit_policy(context):
+    policy=_policy_fields(context.get("fit_policy",context.get("policy",{}).get("fit_policy",{})),"fit_policy",{"sample_budget":(16,10_000),"max_candidates":(1,16)},("distance_tolerance","allow_partial"))
+    tolerance=policy.get("distance_tolerance",1)
+    if isinstance(tolerance,bool) or not isinstance(tolerance,(int,float)) or not 0<tolerance<math.inf:raise EvidenceError("INVALID_POLICY","fit_policy.distance_tolerance must be a positive number")
+    if type(policy.get("allow_partial",False)) is not bool:raise EvidenceError("INVALID_POLICY","fit_policy.allow_partial must be true or false")
+    return policy
+
+
 def fit(context,evidence_records,families="auto",constraints=()):
     provenance={"context_ref":context.get("id") if isinstance(context,dict) else None,"source_hash":context.get("source_hash") if isinstance(context,dict) else None,
-                "dependency_revisions":[],"parameters":{"families":families,"constraints":constraints},"algorithm_versions":{"fit":VERSION},"seed":context.get("seed",0) if isinstance(context,dict) else 0}
+                "dependency_revisions":[],"parameters":{"families":families,"constraints":constraints},"algorithm_versions":{"fit":VERSION}}
     try:
-        analysis=_analysis(context);policy=context.get("fit_policy",context.get("policy",{}).get("fit_policy",{}))
-        if not isinstance(policy,dict):raise EvidenceError("INVALID_POLICY","fit_policy must be an object")
-        if set(policy)-{"sample_budget","max_candidates","distance_tolerance","allow_partial"}:raise EvidenceError("INVALID_POLICY","Unknown fit_policy field")
-        if type(policy.get("allow_partial",False)) is not bool:raise EvidenceError("INVALID_POLICY","allow_partial must be boolean")
-        maximum=policy.get("sample_budget",2048);limit=policy.get("max_candidates",3)
-        if type(maximum) is not int or not 16<=maximum<=10000 or type(limit) is not int or not 1<=limit<=16:raise EvidenceError("INVALID_POLICY","Fit sample budget must be16..10000 and candidate count1..16")
+        analysis=_analysis(context);policy=_fit_policy(context);maximum=policy.get("sample_budget",2048);limit=policy.get("max_candidates",3)
         records=evidence_records if isinstance(evidence_records,list) else [evidence_records]
-        if not 1<=len(records)<=16 or not all(isinstance(record,dict) for record in records):raise EvidenceError("INVALID_EVIDENCE","Fit requires1..16 immutable evidence records")
+        if not 1<=len(records)<=MOST_EVIDENCE or not all(isinstance(record,dict) for record in records):raise EvidenceError("INVALID_EVIDENCE",f"A fit takes 1 to {MOST_EVIDENCE} evidence records")
         requested=set(SUPPORTED|RECOGNIZED) if families=="auto" else {families} if isinstance(families,str) else set(families)
         diagnostics=[diagnostic("UNSUPPORTED_FAMILY",f"No implemented fitter for {name}") for name in requested-(SUPPORTED|RECOGNIZED)]
         requested &= SUPPORTED|RECOGNIZED
-        if not isinstance(constraints,(list,tuple)) or len(constraints)>128:raise EvidenceError("INVALID_CONSTRAINT","Constraints must be a bounded list")
+        if not isinstance(constraints,(list,tuple)) or len(constraints)>128:raise EvidenceError("INVALID_CONSTRAINT","Constraints must be a list of at most 128")
         dependencies=[];options=[];all_data=[];supports={};partial=policy.get("allow_partial",False)
         tolerance=float(policy.get("distance_tolerance",max(float(context.get("max_deviation",0)),analysis["scale"]*1e-6)))
-        if not math.isfinite(tolerance) or tolerance<=0:raise EvidenceError("INVALID_POLICY","Local fitting tolerance must be finite positive")
         if all("recognition_records" in record for record in records):
             result=_recognized_candidates(context,records,requested,constraints,limit,tolerance,provenance)
             result["diagnostics"]=diagnostics+result["diagnostics"]

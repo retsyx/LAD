@@ -19,7 +19,8 @@ physical allowance. Source normals are recomputed from triangle coordinates.
 
 1. `lad_mesh_inspect(contextID, revisionID, queryPath)` creates reusable evidence.
 2. `lad_mesh_fit(contextID, revisionID, evidenceIDs, families="auto", constraintsPath?)`
-   returns alternative geometric explanations with stable candidate/member IDs.
+   takes 1 to 32 evidence IDs and returns alternative geometric explanations with
+   stable candidate/member IDs.
 3. `lad_mesh_try_edit(contextID, revisionID, editPath, programPath?)` stages an
    explicit construction and gives automatic before/after preview comparison.
    `quick_comparison.after` reports the edited state; `before_comparison_id`
@@ -78,9 +79,17 @@ A query covers the whole part, or the region it names at its top level or as
 (`mode` is `intersects`, `inside` or `clip`, which cuts triangles at the box),
 `normal` (`angle` in radians; `oriented` for one direction only), `ray` with
 `origin` and `direction`, or `point` with `radius`. Several select what they have
-in common. `combine` takes a list of regions: `union`, `intersection`,
+in common. `combine` takes a list of 1 to 32 regions: `union`, `intersection`,
 `difference` or `symmetric_difference`. CAD measurements and sections always
-cover the whole CAD. The `scope` of `lad_mesh_compare` takes the same forms.
+cover the whole CAD. The `scope` of `lad_mesh_compare` takes the same forms and
+compares that part of the mesh to the CAD. Its `cad_face_refs`, a list of CAD faces
+as reports name them, also compares those faces to the mesh.
+
+Any query also takes a `limit` of triangles and a `role`, a name for the evidence
+in a fit. `grow` and `shrink` take `sharp_angle` in radians and `coherence`, with
+`normal_change` in radians or a `plane` and `distance`, `partition` a `separator`
+plane, `section` a list of `planes`, `discrepancies` a `minimum_residual`, and
+`select` `cad_entities`, a list of body, feature or construction IDs.
 
 Recognition is optional. It searches the selected source for bounded regional
 explanations rather than constructing or unioning a proposed solid. Each result
@@ -187,7 +196,7 @@ A `revolution` is fitted to all of the selected surface, without sections. Trian
 that do not turn about its axis, such as those of a flat, a keyway or an off-center
 hole, are reported in the same way as `NOT_ONE_REVOLUTION`.
 
-Constraints JSON is an array. A fixed constraint uses `kind:"fixed"`,
+Constraints JSON is an array of up to 128. A fixed constraint uses `kind:"fixed"`,
 `parameter`, `value`, and `member` or `evidence_ref` (the target is optional for
 one-member fits). Relationships use `kind:"coaxial" | "parallel" |
 "perpendicular" | "equal_radius" | "concentric"` with `members:[id,id]`.
@@ -320,20 +329,23 @@ records to these lists, but not change or remove one:
 {"active_invariants":[{"id":"one-body","kind":"body_count","count":1},{"id":"envelope","kind":"bounds","minimum":[0,0,0],"maximum":[20,20,8]},{"id":"material","kind":"volume","minimum":2900,"maximum":3000},{"id":"bore","kind":"through_bore","origin":[10,10,0],"axis":[0,0,1],"radius":3,"tolerance":0.01,"axial_range":[0,8]}]}
 ```
 
-`cylinder` and `bore` take the keys of `through_bore`, and `bounds` and `volume`
-also a `tolerance`. `origin`, `tolerance`, `axial_range` and each limit of a
-volume are optional. The wall of the bore must cover the whole `axial_range`. A
+`cylinder` and `bore` take the keys of `through_bore`. A part may exceed its
+`bounds` by a `tolerance`; a `volume` within its `tolerance` of a limit is
+`inconclusive`. `origin`, `tolerance`, `axial_range` and each limit of a volume
+are optional. The wall of the bore must cover the whole `axial_range`. A
 `through_bore` needs a free axis through the whole part, or with an `axial_range`
-a bore that opens at both ends of that wall, whatever lies beyond. Other kinds
-remain unresolved. `"mandatory":false` keeps a record from deciding final
-acceptance; `name`, `description` and `note` are text.
-A string in a list is the ID of a record in the policy's `requirement_definitions`,
-an object with the records by ID.
+a bore that opens at both ends of that wall, whatever lies beyond. There are no
+other kinds. `"mandatory":false` keeps a record from deciding final acceptance;
+`name`, `description` and `note` are text. A string in a list is the ID of a record
+in the policy's `requirement_definitions`, an object with the records by ID or a
+list of them.
 
-Reference `policyPath` can declare `reference_interpretation`, requirement lists,
-and bounded `fit_policy`, `query_policy`, `compare_policy` settings. Unsupported
-mandatory predicates or ambiguous material/nesting assumptions prevent final
-acceptance. They do not falsely establish that reconstruction is impossible.
+The JSON object at `policyPath` can have `completion_obligations` and
+`active_invariants`, each a list of up to 256 records, `requirement_definitions`,
+`reference_interpretation`, `fit_policy`, `query_policy` and `compare_policy`. It
+is checked in full when the reference is opened and cannot be changed later.
+Ambiguous material/nesting assumptions prevent final acceptance. They do not
+falsely establish that reconstruction is impossible.
 
 For a justified single closed source boundary, the interpretation record is:
 
@@ -348,10 +360,12 @@ inconclusive.
 
 `fit_policy` supports `sample_budget` (16–10000), `max_candidates` (1–16), local
 `distance_tolerance` and Boolean `allow_partial`. `query_policy` supports
-`max_triangles`, `max_growth_visits` (1–1000000) and `max_planes` (1–64).
+`max_triangles` and `max_growth_visits` (1–1000000 each) and `max_planes` (1–64).
 `compare_policy` supports `preview_samples` (16–2048), `final_max_cells`
-(1–2000000), `native_si_face_budget` (1–20000), `feature_pair_budget`,
-`sharp_feature_degrees`, bounded `source_audit` work and optional mandatory
+(1–2000000), `native_si_face_budget` (1–20000), `feature_pair_budget`
+(1–2000000, default 1000000), `sharp_feature_degrees` (between 0 and 180),
+`source_audit`, an object with `max_node_pairs`, `max_candidate_pairs`,
+`max_exact_pairs` and `max_issues` (1–10000000 each), and optional mandatory
 `require_material_difference` (currently unsupported, hence inconclusive).
 These work/fit controls never change the final source allowance. Returned
 diagnostics identify exhausted or unprocessed work.

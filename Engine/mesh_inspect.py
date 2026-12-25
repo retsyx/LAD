@@ -64,16 +64,18 @@ def _frame(normal,x_direction=None):
     return x,np.cross(normal,x),normal
 
 
+def _policy_fields(policy,name,limits,others=()):
+    """A policy's settings: whole numbers with these limits, and others that the caller checks."""
+    _fields(policy,name,(*limits,*others),"INVALID_POLICY")
+    for key,(low,high) in limits.items():
+        if key in policy and (type(policy[key]) is not int or not low<=policy[key]<=high):raise EvidenceError("INVALID_POLICY",f"{name}.{key} must be an integer from {low} to {high}")
+    return policy
+
+
 def _query_policy(context):
-    policy=context.get("query_policy",context.get("policy",{}).get("query_policy",{}))
-    limits={"max_triangles":(1,1_000_000,1_000_000),"max_planes":(1,64,64),"max_growth_visits":(1,1_000_000,1_000_000)}
-    if not isinstance(policy,dict) or set(policy)-set(limits):raise EvidenceError("INVALID_POLICY","Unknown query_policy field")
-    result={}
-    for key,(low,high,default) in limits.items():
-        value=policy.get(key,default)
-        if type(value) is not int or not low<=value<=high:raise EvidenceError("INVALID_POLICY",f"{key} must be an integer from {low} to {high}")
-        result[key]=value
-    return result
+    limits={"max_triangles":(1,1_000_000),"max_growth_visits":(1,1_000_000),"max_planes":(1,64)}
+    policy=_policy_fields(context.get("query_policy",context.get("policy",{}).get("query_policy",{})),"query_policy",limits)
+    return {key:policy.get(key,high) for key,(_,high) in limits.items()}
 
 
 def _analysis(context):
@@ -251,11 +253,11 @@ def _closest_triangle(point,face):
     return min(candidates,key=lambda bary:float(np.linalg.norm(point-bary@face)))
 
 
-def _fields(value,name,allowed):
+def _fields(value,name,allowed,code="INVALID_SELECTION"):
     """An object's fields. An unknown one is an error: ignored, it would change the answer unnoticed."""
-    if not isinstance(value,dict):raise EvidenceError("INVALID_SELECTION",f"{name} must be an object with "+", ".join(allowed))
+    if not isinstance(value,dict):raise EvidenceError(code,f"{name} must be an object with "+", ".join(allowed))
     unknown=next((key for key in value if key not in allowed),None)
-    if unknown is not None:raise EvidenceError("INVALID_SELECTION",f'{name} has no "{unknown}"; it takes '+", ".join(allowed))
+    if unknown is not None:raise EvidenceError(code,f'{name} has no "{unknown}"; it takes '+", ".join(allowed))
     return value
 
 
@@ -641,7 +643,7 @@ def _cad_section(shape,plane):
 def inspect(context,revision,query,resolve_evidence=None,compare=None):
     """Answer a query. `compare` measures a region against the CAD revision, for discrepancies."""
     provenance={"context_ref":context.get("id") if isinstance(context,dict) else None,"source_hash":context.get("source_hash") if isinstance(context,dict) else None,
-                "dependency_revisions":[],"parameters":copy.deepcopy(query),"algorithm_versions":{"inspect":VERSION},"numerical_policy":"binary64 measurements; no final acceptance claim","seed":0}
+                "dependency_revisions":[],"parameters":copy.deepcopy(query),"algorithm_versions":{"inspect":VERSION},"numerical_policy":"binary64 measurements; no final acceptance claim"}
     try:
         analysis=_analysis(context);policy=_query_policy(context)
         if not isinstance(query,dict):raise EvidenceError("INVALID_QUERY","Inspection query must be an object")

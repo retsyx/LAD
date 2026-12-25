@@ -65,8 +65,7 @@ def envelope(context,payload,status="ok",diagnostics=(),dependencies=()):
             "provenance":{"context_ref":context.get("id"),"source_hash":context.get("source_hash"),
                           "dependency_revisions":list(dependencies),"parameters":{},
                           "algorithm_versions":{"toolbox":VERSION},
-                          "numerical_policy":"represented binary64; estimates and conservative bounds distinguished",
-                          "seed":context.get("seed",0)}}
+                          "numerical_policy":"represented binary64; estimates and conservative bounds distinguished"}}
 
 
 def _mesh(path,data):
@@ -92,26 +91,36 @@ def _mesh(path,data):
     return vertices,triangles
 
 
+def _check_policy(policy):
+    """Refuse what no later step could use. A reference keeps its policy, so this is the last time to correct it."""
+    from mesh_compare import _settings,requirement_definitions
+    from mesh_edits import check_requirement_record
+    from mesh_fit import _fit_policy
+    from mesh_inspect import _fields,_query_policy
+    lists=("completion_obligations","active_invariants");shared="requirement_definitions"
+    _fields(policy,"The policy",("reference_interpretation",*lists,shared,"fit_policy","query_policy","compare_policy"),"INVALID_POLICY")
+    interpretation=_fields(policy.get("reference_interpretation",{}),"reference_interpretation",("material","nesting"),"INVALID_POLICY")
+    for key,known in (("material",("oriented_closed_boundary","unknown")),("nesting",("single_component","explicit"))):
+        optional=not interpretation or key=="nesting" and interpretation["material"]=="unknown"
+        if interpretation.get(key) not in (*known,*[None]*optional):raise ValueError(f"reference_interpretation.{key} must be {' or '.join(known)}")
+    records=policy.get(shared,{});named=records.items() if isinstance(records,dict) else enumerate(records) if isinstance(records,list) else [(0,None)]
+    for place,record in named:
+        if not isinstance(record,dict) or isinstance(records,list) and not isinstance(record.get("id"),str):raise ValueError(f"{shared} must be an object with the records by ID, or a list of records with an id")
+        check_requirement_record(record,f"{shared}[{json.dumps(place)}]")
+    for key in lists:
+        records=policy.get(key,[])
+        if not isinstance(records,list) or len(records)>256:raise ValueError(f"{key} must be a list of at most 256 requirements")
+        for index,record in enumerate(records):check_requirement_record(record,f"{key}[{index}]",requirement_definitions({"policy":policy}))
+    for check in (_fit_policy,_query_policy,_settings):check({"policy":policy})
+
+
 def open_reference(path,*,units,max_deviation,source_kind="unknown",policy=None):
     import numpy as np
-    from mesh_edits import check_requirement_keys
     if units not in UNIT_RATIOS:raise ValueError("Declare supported source units: mm, cm, m, um, in or ft")
     if isinstance(max_deviation,bool) or not isinstance(max_deviation,(int,float)) or not math.isfinite(max_deviation) or max_deviation<0:
         raise ValueError("Maximum deviation must be finite and nonnegative")
     if source_kind not in {"unknown","cad_tessellation","scan"}:raise ValueError("Invalid source kind")
-    policy=copy.deepcopy(policy or {})
-    if not isinstance(policy,dict):raise ValueError("Reference policy must be an object")
-    allowed={"reference_interpretation","completion_obligations","active_invariants","requirement_definitions","fit_policy","query_policy","compare_policy","seed"}
-    if set(policy)-allowed:raise ValueError("Unknown reference policy fields")
-    for key in ("completion_obligations","active_invariants"):
-        if not isinstance(policy.get(key,[]),list) or len(policy.get(key,[]))>256:raise ValueError("Requirement lists exceed their budget")
-    for key in ("completion_obligations","active_invariants","requirement_definitions"):
-        records=policy.get(key,[])
-        for place,record in records.items() if isinstance(records,dict) else enumerate(records if isinstance(records,list) else ()):
-            if isinstance(record,dict):check_requirement_keys(record,f"{key}[{json.dumps(place)}]")
-    for key in ("reference_interpretation","fit_policy","query_policy","compare_policy"):
-        if not isinstance(policy.get(key,{}),dict):raise ValueError("Policy fields must be JSON objects")
-    if type(policy.get("seed",0)) is not int or not 0<=policy.get("seed",0)<=2**32-1:raise ValueError("Invalid deterministic seed")
+    policy=copy.deepcopy({} if policy is None else policy);_check_policy(policy)
     data=path.read_bytes()
     vertices,triangles=_mesh(path,data)
     n,d=UNIT_RATIOS[units];factor=n/d
@@ -144,7 +153,7 @@ def open_reference(path,*,units,max_deviation,source_kind="unknown",policy=None)
              "geometry":{"vertex_count":len(normalized),"triangle_count":len(triangles),
                          "digest":geometry_digest(normalized,triangles),"original_vertices":(n,d)!=(1,1)},
              "source_transform":{"scale_ratio":[n,d],"working_frame":"original axes and origin in millimeters"},
-             "conversion_arithmetic_margin":conversion_error,"policy":policy,"seed":policy.get("seed",0),
+             "conversion_arithmetic_margin":conversion_error,"policy":policy,
              "bounds":{"min":normalized.min(axis=0).tolist(),"max":normalized.max(axis=0).tolist(),
                        "diagonal":float(np.linalg.norm(normalized.max(axis=0)-normalized.min(axis=0)))},
              "algorithm_version":VERSION,"completion_obligations":policy.get("completion_obligations",[]),

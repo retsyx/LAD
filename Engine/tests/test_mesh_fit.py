@@ -311,6 +311,15 @@ class FitTests(unittest.TestCase):
         self.assertEqual(result["status"],"ok",result)
         self.assertAlmostEqual(result["payload"][0]["members"][0]["geometry"]["radius"],5,places=5)
 
+    def test_a_fit_takes_as_many_records_as_its_tool_offers(self):
+        engine=Path(__file__).resolve().parents[1];tools=json.loads((engine/"agent-tools.json").read_text())
+        most=next(tool for tool in tools if tool["name"]=="lad_mesh_fit")["inputSchema"]["properties"]["evidenceIDs"]["maxItems"];self.assertIn(f"takes 1 to {most} evidence IDs",(engine/"mesh-api.md").read_text())
+        radii=[2+.05*k for k in range(most)]
+        c,records,_=side_by_side(*(moved(cylinder_wall(radius),[k%8*10,k//8*10,0]) for k,radius in enumerate(radii)),seed=3)
+        result=fit(c,records,families=["cylinder"]);self.assertEqual(result["status"],"ok",result["diagnostics"])
+        np.testing.assert_allclose([member["geometry"]["radius"] for member in result["payload"][0]["members"]],radii,atol=1e-4)
+        refused=fit(c,records+records[:1]);self.assertEqual((refused["status"],refused["diagnostics"][0]["message"]),("error",f"A fit takes 1 to {most} evidence records"))
+
     def test_joint_counterbore_is_one_alternative_with_shared_axis(self):
         a,ta=cylinder_wall(2,5);b,tb=cylinder_wall(3,3,origin=(0,0,5));c=ctx(a+b,ta+[[i+len(a) for i in t] for t in tb])
         first=evidence(c,{"kind":"select","triangle_ids":list(range(len(ta)))});second=evidence(c,{"kind":"select","triangle_ids":list(range(len(ta),len(ta)+len(tb)))})
