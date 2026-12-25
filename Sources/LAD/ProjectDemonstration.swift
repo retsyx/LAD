@@ -100,6 +100,11 @@ struct ProjectDemonstrationHighlightGroup: Codable, Sendable, Equatable {
 
     static let maximumLabelLength = 24
 
+    /// Whether a text can label a highlight or a dimension.
+    static func isLabel(_ text: String) -> Bool {
+        !text.isEmpty && text.count <= maximumLabelLength && ProjectDemonstration.isOneLine(text)
+    }
+
     /// Part IDs of the highlighted parts and of the parts owning highlighted features.
     var partIDs: Set<String> { Set(parts.map(\.partID)).union(features.compactMap(\.partID)) }
 }
@@ -612,7 +617,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
                 throw LADError.message("Step \(number) has an invalid explode offset.")
             }
             for group in step.highlight ?? [] {
-                guard group.label.map({ text($0, maximum: ProjectDemonstrationHighlightGroup.maximumLabelLength) }) ?? true,
+                guard group.label.map(ProjectDemonstrationHighlightGroup.isLabel) ?? true,
                       !group.parts.isEmpty || !group.features.isEmpty else {
                     throw LADError.message("Step \(number) has an empty highlight or a label longer than \(ProjectDemonstrationHighlightGroup.maximumLabelLength) characters.")
                 }
@@ -623,7 +628,7 @@ struct ProjectDemonstration: Codable, Sendable, Equatable {
             }
             guard (step.dimensions ?? []).count <= ProjectDemonstrationDimension.maximumPerStep,
                   (step.dimensions ?? []).allSatisfy({ dimension in
-                      dimension.label.map { text($0, maximum: ProjectDemonstrationHighlightGroup.maximumLabelLength) } ?? true &&
+                      dimension.label.map(ProjectDemonstrationHighlightGroup.isLabel) ?? true &&
                           end(dimension.from) && end(dimension.to) && dimension.value.isFinite && dimension.value >= 0
                   }) else {
                 throw LADError.message("Step \(number) has more than \(ProjectDemonstrationDimension.maximumPerStep) dimensions, an unmeasured one or a label longer than \(ProjectDemonstrationHighlightGroup.maximumLabelLength) characters.")

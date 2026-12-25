@@ -432,6 +432,32 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// Characters that show nothing themselves belong to the labels of many languages.
+    @MainActor
+    func testARequestIsSentWhateverTheShownLabelsRead() async throws {
+        for label in ["\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}", "Soft\u{00AD}hyphen", "\u{2067}\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{2069}",
+                      String(repeating: "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", count: 12)] {
+            let fixture = try Fixture()
+            defer { fixture.cleanUp() }
+            let state = fixture.state
+            let index = try XCTUnwrap(state.messages.firstIndex { $0.id == fixture.singleID })
+            state.messages[index].demonstrations?[0].steps[0].highlight?[0].label = label
+            try state.messages[index].demonstrations?[0].validate()
+            state.startDemonstration(responseMessageID: fixture.singleID)
+            XCTAssertEqual(state.viewportAgentHighlight.groups.map(\.label), [label])
+            state.prompt = "What is that?"
+            state.isWorking = true
+            state.submit()
+            XCTAssertNil(state.error, label.debugDescription)
+            XCTAssertEqual(state.queuedRequests.last?.requestView?.demonstration?.highlight?.map(\.label), [label])
+            let saved = try ProjectStore.decode(ProjectStore.encode(LADProject(messages: [], revisions: [], selectedRevisionID: nil,
+                                                                               queuedRequests: state.queuedRequests)))
+            XCTAssertEqual(saved.queuedRequests?.last?.requestView, state.queuedRequests.last?.requestView)
+            state.cancel()
+            await state.prepareToQuit()
+        }
+    }
+
     // MARK: Viewport
 
     @MainActor

@@ -241,15 +241,15 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
     func validate() throws {
         if let positions = jointPositions {
             guard positions.count <= 8_192, positions.allSatisfy({
-                !$0.key.isEmpty && $0.key.utf8.count <= 1_024 && $0.value.isFinite && abs($0.value) <= 1e9
+                PartNaming.isID($0.key) && $0.value.isFinite && abs($0.value) <= 1e9
             }) else { throw LADError.message("The saved request view has invalid assembly positions.") }
         }
         func invalid() -> LADError { .message("The saved request view is invalid.") }
-        func text(_ value: String, maximum: Int = 1_024) -> Bool {
-            !value.isEmpty && value.utf8.count <= maximum && !NameText.holdsRefusedCharacters(value)
+        func type(_ value: String) -> Bool {
+            !value.isEmpty && value.utf8.count <= 64 && !NameText.holdsRefusedCharacters(value)
         }
         func path(_ values: [String]) -> Bool {
-            !values.isEmpty && values.count <= 64 && values.allSatisfy { text($0) }
+            !values.isEmpty && values.count <= 64 && values.allSatisfy(PartNaming.isName)
         }
         func vector(_ values: [Double]?, count: Int = 3, within limit: Double = 1_000_000.1) -> Bool {
             values.map { $0.count == count && $0.allSatisfy { $0.isFinite && abs($0) <= limit } } ?? true
@@ -257,11 +257,20 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         func nonnegative(_ value: Double?) -> Bool { value.map { $0.isFinite && $0 >= 0 } ?? true }
         func anchor(_ value: ProjectSelectionAnchor?) -> Bool {
             guard let value else { return true }
-            return (value.geometryType.map { text($0, maximum: 64) } ?? true) &&
+            return (value.geometryType.map(type) ?? true) &&
                 [value.position, value.normal, value.axis, value.direction, value.startPoint, value.endPoint].allSatisfy { vector($0) } &&
                 vector(value.center, within: CADMeasurements.sizeLimit) &&
                 [value.radius, value.majorRadius, value.minorRadius, value.length, value.area, value.volume].allSatisfy(nonnegative) &&
                 vector(value.bounds, count: 6) && (value.bounds.map { bounds in (0..<3).allSatisfy { bounds[$0] <= bounds[$0 + 3] } } ?? true)
+        }
+        func target(_ part: ProjectSelectedPart) -> Bool {
+            part.solidIndex >= 0 && part.solidIndex < 1_000_000 && PartNaming.isID(part.partID) && PartNaming.isName(part.name) &&
+                path(part.path) && anchor(part.anchor)
+        }
+        func target(_ feature: ProjectSelectedFeature) -> Bool {
+            feature.id.solidIndex >= 0 && feature.id.solidIndex < 1_000_000 && feature.id.localIndex >= 0 &&
+                feature.id.localIndex < 1_000_000 && (feature.partID.map(PartNaming.isID) ?? true) && PartNaming.isName(feature.partName) &&
+                path(feature.partPath) && anchor(feature.anchor)
         }
         func finite(_ value: Double, within limit: Double) -> Bool { value.isFinite && abs(value) <= limit }
         func direction(_ values: [Double]) -> Bool {
@@ -269,9 +278,9 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         }
         guard (hiddenSolids ?? []).count <= Self.maximumParts, Set(hiddenSolids ?? []).count == (hiddenSolids ?? []).count,
               (hiddenSolids ?? []).allSatisfy({ (0..<1_000_000).contains($0) }),
-              (hiddenPartIDs ?? []).count <= Self.maximumParts, (hiddenPartIDs ?? []).allSatisfy({ text($0) }),
+              (hiddenPartIDs ?? []).count <= Self.maximumParts, (hiddenPartIDs ?? []).allSatisfy(PartNaming.isID),
               (colorOverrides ?? [:]).count <= Self.maximumParts,
-              (colorOverrides ?? [:]).allSatisfy({ text($0.key) && $0.value.isValid }) else { throw invalid() }
+              (colorOverrides ?? [:]).allSatisfy({ PartNaming.isID($0.key) && $0.value.isValid }) else { throw invalid() }
         if let viewport {
             guard [viewport.width, viewport.height].allSatisfy({ $0.isFinite && (1...100_000).contains($0) }),
                   viewport.scale.isFinite, (0.25...16).contains(viewport.scale),
@@ -284,14 +293,6 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
             }
         }
         if let demonstration {
-            func target(_ part: ProjectSelectedPart) -> Bool {
-                part.solidIndex >= 0 && part.solidIndex < 1_000_000 && text(part.partID) && text(part.name) && path(part.path) && anchor(part.anchor)
-            }
-            func target(_ feature: ProjectSelectedFeature) -> Bool {
-                feature.id.solidIndex >= 0 && feature.id.solidIndex < 1_000_000 && feature.id.localIndex >= 0 &&
-                    feature.id.localIndex < 1_000_000 && (feature.partID.map { text($0) } ?? true) && text(feature.partName) &&
-                    path(feature.partPath) && anchor(feature.anchor)
-            }
             let groups = demonstration.highlight ?? []
             func end(_ end: ProjectDemonstrationDimension.End) -> Bool {
                 (end.part.map(target) ?? true) && (end.feature.map(target) ?? true) && (end.part == nil) != (end.feature == nil)
@@ -299,28 +300,25 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
             }
             let dimensions = demonstration.dimensions ?? []
             guard dimensions.count <= ProjectDemonstrationDimension.maximumPerStep,
-                  dimensions.allSatisfy({ $0.value.isFinite && $0.value >= 0 && ($0.label.map { text($0, maximum: 256) } ?? true)
+                  dimensions.allSatisfy({ $0.value.isFinite && $0.value >= 0 && ($0.label.map(ProjectDemonstrationHighlightGroup.isLabel) ?? true)
                       && end($0.from) && end($0.to) }),
                   (demonstration.explodeOffsets ?? [:]).count <= Self.maximumParts,
-                  (demonstration.explodeOffsets ?? [:]).allSatisfy({ text($0.key) && vector($0.value) }) else { throw invalid() }
+                  (demonstration.explodeOffsets ?? [:]).allSatisfy({ PartNaming.isID($0.key) && vector($0.value) }) else { throw invalid() }
             guard (0..<ProjectDemonstration.maximumSteps).contains(demonstration.step),
                   demonstration.demonstrationID.map(ProjectDemonstration.isValidID) ?? true,
                   groups.count <= Self.maximumParts,
                   groups.reduce(0, { $0 + $1.parts.count + $1.features.count }) <= Self.maximumParts + Self.maximumFeatures,
                   groups.allSatisfy({ group in
-                      (group.label.map { text($0, maximum: 256) } ?? true) &&
+                      (group.label.map(ProjectDemonstrationHighlightGroup.isLabel) ?? true) &&
                           group.parts.allSatisfy(target) && group.features.allSatisfy(target)
                   }),
                   (demonstration.ghostedPartIDs ?? []).count <= Self.maximumParts,
-                  (demonstration.ghostedPartIDs ?? []).allSatisfy({ text($0) }) else { throw invalid() }
+                  (demonstration.ghostedPartIDs ?? []).allSatisfy(PartNaming.isID) else { throw invalid() }
         }
         guard capturedAt.timeIntervalSinceReferenceDate.isFinite,
               parts.count <= Self.maximumParts, features.count <= Self.maximumFeatures,
               Set(parts.map(\.solidIndex)).count == parts.count,
               Set(features.map(\.id)).count == features.count,
-              parts.allSatisfy({ $0.solidIndex >= 0 && $0.solidIndex < 1_000_000 && text($0.partID) && text($0.name) && path($0.path) && anchor($0.anchor) }),
-              features.allSatisfy({ $0.id.solidIndex >= 0 && $0.id.solidIndex < 1_000_000 &&
-                  $0.id.localIndex >= 0 && $0.id.localIndex < 1_000_000 &&
-                  ($0.partID.map { text($0) } ?? true) && text($0.partName) && path($0.partPath) && anchor($0.anchor) }) else { throw invalid() }
+              parts.allSatisfy(target), features.allSatisfy(target) else { throw invalid() }
     }
 }

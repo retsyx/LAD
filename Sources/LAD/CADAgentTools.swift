@@ -2478,7 +2478,7 @@ final class CADAgentTools {
             var label: String?
             if let raw = values["label"] {
                 let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
-                guard let text = raw as? String, !text.isEmpty, text.count <= maximum, ProjectDemonstration.isOneLine(text) else {
+                guard let text = raw as? String, ProjectDemonstrationHighlightGroup.isLabel(text) else {
                     throw LADError.message("A dimension label must be one line of at most \(maximum) characters.")
                 }
                 label = text
@@ -2579,7 +2579,7 @@ final class CADAgentTools {
             var label: String?
             if let raw = values["label"] {
                 let maximum = ProjectDemonstrationHighlightGroup.maximumLabelLength
-                guard let text = raw as? String, !text.isEmpty, text.count <= maximum, ProjectDemonstration.isOneLine(text) else {
+                guard let text = raw as? String, ProjectDemonstrationHighlightGroup.isLabel(text) else {
                     throw LADError.message("A highlight label must be one line of at most \(maximum) characters.")
                 }
                 label = text

@@ -39,22 +39,41 @@ final class PartNamingTests: XCTestCase {
         _ = try motion.solve(parts: [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: part, name: "Arm", solidIndices: [1])])
     }
 
+    /// A request that names a part and a joint everywhere its view can.
+    private func request(id: String = "part", name: String = "Part") throws {
+        let part = ProjectSelectedPart(partID: id, name: name, path: ["Folder", name], solidIndex: 0)
+        let feature = ProjectSelectedFeature(id: CADFeatureID(kind: .face, solidIndex: 0, localIndex: 0), partID: id, partName: name,
+                                             partPath: ["Folder", name])
+        var view = ProjectRequestView(revisionID: UUID(), parts: [part], features: [feature], jointPositions: [id: 1], hiddenPartIDs: [id],
+                                      colorOverrides: [id: PartColor(red: 1, green: 0, blue: 0)])
+        view.demonstration = ProjectRequestDemonstration(responseMessageID: UUID(), step: 0,
+            highlight: [ProjectDemonstrationHighlightGroup(parts: [part], features: [feature])], ghostedPartIDs: [id],
+            dimensions: [ProjectDemonstrationDimension(from: .init(part: part, point: [0, 0, 0]), to: .init(feature: feature, point: [1, 0, 0]),
+                                                       value: 1)],
+            explodeOffsets: [id: [1, 0, 0]])
+        try view.validate()
+    }
+
     func testNamesAndIDsFollowTheSharedCases() throws {
         let cases = try cases()
         for name in cases.names.accepted.map(\.value) {
             XCTAssertNoThrow(try hierarchy(name: name), name.debugDescription)
+            XCTAssertNoThrow(try request(name: name), name.debugDescription)
             XCTAssertNoThrow(try motion(name: name), name.debugDescription)
         }
         for name in cases.names.refused.map(\.value) {
             XCTAssertThrowsError(try hierarchy(name: name), name.debugDescription)
+            XCTAssertThrowsError(try request(name: name), name.debugDescription)
             XCTAssertThrowsError(try motion(name: name), name.debugDescription)
         }
         for id in cases.ids.accepted.map(\.value) {
             XCTAssertNoThrow(try hierarchy(id: id), id.debugDescription)
+            XCTAssertNoThrow(try request(id: id), id.debugDescription)
             XCTAssertNoThrow(try motion(joint: id, connector: id, part: id), id.debugDescription)
         }
         for id in cases.ids.refused.map(\.value) {
             XCTAssertThrowsError(try hierarchy(id: id), id.debugDescription)
+            XCTAssertThrowsError(try request(id: id), id.debugDescription)
             for motion in [{ try self.motion(joint: id) }, { try self.motion(connector: id) }, { try self.motion(part: id) }] {
                 XCTAssertThrowsError(try motion(), id.debugDescription)
             }
@@ -68,6 +87,15 @@ final class PartNamingTests: XCTestCase {
                                    ({ try self.motion(joint: "\u{200D}") }, names), ({ try self.motion(connector: "a\nb") }, names)] {
             XCTAssertThrowsError(try refused()) { XCTAssertEqual($0.localizedDescription, message) }
         }
+    }
+
+    /// Finder gives Korean names in a decomposed form that takes three times the bytes.
+    func testALongDecomposedNameAndIDCanBeSentWithARequest() throws {
+        let name = String(repeating: "\u{AC01}", count: 160).decomposedStringWithCanonicalMapping
+        let id = String(repeating: "\u{AC01}", count: 341).decomposedStringWithCanonicalMapping
+        XCTAssertEqual([name.unicodeScalars.count, name.utf8.count, id.utf8.count], [480, 1_440, 3_069])
+        XCTAssertNoThrow(try hierarchy(id: id, name: name))
+        XCTAssertNoThrow(try request(id: id, name: name))
     }
 
     func testOnlyTheListedCharactersAreRefused() throws {

@@ -196,6 +196,32 @@ final class ProjectDemonstrationTests: XCTestCase {
         XCTAssertThrowsError(try resolve([ProjectDemonstrationStepSpec(caption: "Two\u{2028}lines")]))
     }
 
+    func testEveryLabelADemonstrationTakesCanBeSentWithARequest() throws {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
+        func check(_ label: String) -> (staged: Bool, sent: Bool, dimensionStaged: Bool, dimensionSent: Bool) {
+            func passes(highlight: [ProjectDemonstrationHighlightGroup]? = nil, dimensions: [ProjectDemonstrationDimension]? = nil) -> (Bool, Bool) {
+                let demonstration = ProjectDemonstration(title: "Lid", revisionID: revisionID, scriptedAspects: [.highlight, .dimensions],
+                    steps: [ProjectDemonstrationStep(transition: 0, hold: 1, highlight: highlight, dimensions: dimensions)])
+                var view = ProjectRequestView(revisionID: revisionID)
+                view.demonstration = ProjectRequestDemonstration(responseMessageID: UUID(), step: 0, highlight: highlight, dimensions: dimensions)
+                return ((try? demonstration.validate()) != nil, (try? view.validate()) != nil)
+            }
+            let highlight = passes(highlight: [ProjectDemonstrationHighlightGroup(label: label, parts: [part("lid", solid: 1)])])
+            let dimension = passes(dimensions: [ProjectDemonstrationDimension(label: label, from: .init(part: part("lid", solid: 1), point: [0, 0, 0]),
+                to: .init(part: part("pcb", solid: 3), point: [1, 0, 0]), value: 1)])
+            return (highlight.0, highlight.1, dimension.0, dimension.1)
+        }
+        for label in ["Lid", "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}", "Soft\u{00AD}hyphen",
+                      "\u{200F}\u{05E9}\u{05DC}\u{05D5}\u{05DD}", "\u{2067}\u{05E9}\u{05DC}\u{05D5}\u{05DD}\u{2069} (M3)", "M3\u{2060}\u{00D7}8",
+                      String(repeating: family, count: 24), String(repeating: "\u{0928}\u{093F}", count: 24)] {
+            XCTAssertTrue(check(label) == (true, true, true, true), label.debugDescription)
+        }
+        for label in ["", "Two\nlines", "Two\r\nlines", "Two\u{0085}lines", "Two\u{2028}lines", "Two\u{2029}paragraphs", "Tab\there", "Bell\u{0007}",
+                      "Null\0", String(repeating: "n", count: 25)] {
+            XCTAssertTrue(check(label) == (false, false, false, false), label.debugDescription)
+        }
+    }
+
     func testAStepsCameraFramesThePartsItShowsWhereItShowsThem() throws {
         let solids: [Int: [Double]] = [0: [-60, -40, 0, 0, 40, 20], 1: [-60, -40, 20, 0, 40, 36], 2: [0, -10, 0, 10, 10, 10],
                                        3: [10, -30, 0, 60, 30, 5]]
