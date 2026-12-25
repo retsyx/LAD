@@ -343,6 +343,7 @@ coordinates without changing the candidate or live design. `lad_inspect` reports
 exact native properties at the artifact's current pose, fetching only its
 requested page. Summary metadata identifies construction bounds as `builtBounds`
 while an assembly is posed; current per-part bounds come from native inspection.
+`lad_export_step` writes the built geometry whatever the pose.
 
 For Python programs ending in a Compound, the worker can infer preview
 labels from exact `cq.Shape` or single-value `cq.Workplane` aliases left in the

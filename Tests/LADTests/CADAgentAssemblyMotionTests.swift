@@ -128,7 +128,7 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         let readback = try await engine.buildPreview(.init(title: "Readback", summary: "Export validation", units: "mm",
             script: "result=imported_model", sourceSTEP: data), python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(readback.solids, 1)
-        assertVector(readback.bounds, bounds)
+        assertVector(readback.bounds, [8, -2, 0, 12, 2, 5])
         XCTAssertEqual(preview.assemblyPose?.positions["hinge"], 45)
 
         var revision = ProjectRevision(model: model, parts: preview.parts)
@@ -147,6 +147,121 @@ final class CADAgentAssemblyMotionTests: XCTestCase {
         let historicalPart = try XCTUnwrap((historicalParts["items"] as? [[String: Any]])?.first)
         assertVector(try XCTUnwrap(historicalPart["bounds"] as? [Double]), [0, -2, -12, 5, 2, -8])
         XCTAssertEqual(preview.assemblyPose?.positions["hinge"], 45)
+    }
+
+    @MainActor
+    func testExportsHaveEveryPartWhereTheProgramBuiltItAtAnyPose() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for native assembly tool integration.")
+        }
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        /// An arm that turns about the origin and a block, in a folder, that
+        /// slides along X. The arm is thicker in the 3D printing version.
+        func mechanism(hinge: Double, slide: Double) -> ModelSpec {
+            ModelSpec(title: "Mechanism", summary: "A hinge and a slider", units: "mm", script: """
+            rail={'origin':[0,30,0],'xAxis':[0,1,0],'zAxis':[1,0,0]}
+            motion={'grounded':['base'],'connectors':[
+                {'id':'base-pin','part':'base','origin':[0,0,0]},{'id':'arm-pin','part':'arm','origin':[0,0,0]},
+                {'id':'base-rail','part':'base',**rail},{'id':'block-rail','part':'block',**rail}],
+                'joints':[{'id':'hinge','type':'revolute','parent':'base-pin','child':'arm-pin','position':\(hinge),'limits':[0,90]},
+                          {'id':'slide','type':'slider','parent':'base-rail','child':'block-rail','position':\(slide),'limits':[0,50]}]}
+            carriage=cq.Assembly(name='Carriage',metadata={'lad_id':'carriage'})
+            carriage.add(cq.Solid.makeBox(4,5,6).translate((0,30,0)),name='Block',metadata={'lad_id':'block'})
+            result=cq.Assembly(name='Mechanism',metadata={'lad_id':'mechanism','lad_motion':motion})
+            result.add(cq.Solid.makeBox(10,10,2).translate((-20,-20,0)),name='Base',metadata={'lad_id':'base'})
+            result.add(cq.Solid.makeBox(20,2,4 if lad.print else 3).translate((1,-1,0)),name='Arm',metadata={'lad_id':'arm'})
+            result.add(carriage)
+            """)
+        }
+        let built: [(volume: Double, bounds: [Double])] = [
+            (200, [-20, -20, 0, -10, -10, 2]), (120, [1, -1, 0, 21, 1, 3]), (120, [0, 30, 0, 4, 35, 6])]
+        let engine = EngineService(), python = EngineService.defaultPython
+        let colors = ["arm": PartColor(red: 1, green: 0, blue: 0, alpha: 0.5), "block": PartColor(red: 0, green: 0, blue: 1)]
+        func tools(_ name: String, current: ModelSpec? = nil, preview: PreviewMesh? = nil,
+                   versions: ProjectVersionContext = .empty) throws -> CADAgentTools {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            if let current { try Data(current.script.utf8).write(to: folder.appendingPathComponent("program.py")) }
+            return try CADAgentTools(directory: folder, python: python, threads: 2, current: preview == nil ? nil : current,
+                currentPreview: preview, engine: engine, versions: versions, partColors: preview == nil ? [:] : colors)
+        }
+        /// All of a STEP file but its header, which holds the time.
+        func export(_ tools: CADAgentTools, _ artifactID: String = "current", _ solids: [Int]? = nil) async throws -> String {
+            var arguments: [String: Any] = ["artifactID": artifactID, "path": "exports/\(UUID()).step"]
+            if let solids { arguments["solidIndices"] = solids }
+            let exported = try content(try await tools.handle(name: "lad_export_step", arguments: arguments))
+            let data = try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(exported["path"] as? String)))
+            XCTAssertEqual(exported["byteCount"] as? Int, data.count)
+            XCTAssertEqual(exported["solidIndices"] as? [Int], solids ?? [0, 1, 2])
+            let text = String(decoding: data, as: UTF8.self)
+            return String(text[try XCTUnwrap(text.range(of: "DATA;")).upperBound...])
+        }
+        /// The shapes, names, folders and places in a STEP file, then its
+        /// colors. OpenCascade numbers the uses of parts over all files it
+        /// writes, and lists colors in any order.
+        func comparable(_ step: String) throws -> [String] {
+            let step = step.replacingOccurrences(of: "NEXT_ASSEMBLY_USAGE_OCCURRENCE\\('[0-9]+'", with: "NEXT_ASSEMBLY_USAGE_OCCURRENCE(''",
+                                                 options: .regularExpression)
+            let colors = try XCTUnwrap(step.range(of: "#[0-9]+ = MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION", options: .regularExpression)).lowerBound
+            return [String(step[..<colors])] + step[colors...].replacingOccurrences(of: "#[0-9]+|\\s", with: "", options: .regularExpression)
+                .components(separatedBy: ";").sorted()
+        }
+        func assertParts(_ step: String, _ expected: [(volume: Double, bounds: [Double])], line: UInt = #line) async throws {
+            let file = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;" + step
+            let parts = try await engine.buildPreview(.init(title: "Readback", summary: "Exported parts", units: "mm",
+                script: "result=imported_model", sourceSTEP: Data(file.utf8)), python: python, threads: 2).topology?.parts ?? []
+            XCTAssertEqual(parts.count, expected.count, line: line)
+            for (part, expected) in zip(parts, expected) {
+                XCTAssertEqual(part.volume, expected.volume, accuracy: 1e-6, line: line)
+                assertVector(part.bounds, expected.bounds, line: line)
+                assertVector(part.centroid, (0..<3).map { (expected.bounds[$0] + expected.bounds[$0 + 3]) / 2 }, line: line)
+            }
+        }
+        // The same design with every joint at rest.
+        let rest = mechanism(hinge: 0, slide: 0), started = mechanism(hinge: 30, slide: 7)
+        let still = try await engine.buildPreview(rest, python: python, threads: 2)
+        XCTAssertEqual(still.assemblyPose?.solidTransforms, [:])
+        let atRest = try tools("rest", current: rest, preview: still)
+        let selections = [nil, [1], [2], [1, 2]]
+        var expected = [String]()
+        for solids in selections { expected.append(try await export(atRest, "current", solids)) }
+        try await assertParts(expected[0], built)
+        try await assertParts(expected[1], [built[1]])
+        try await assertParts(expected[2], [built[2]])
+
+        // The design as the user posed it.
+        var posed = try await engine.buildPreview(started, python: python, threads: 2)
+        XCTAssertEqual(posed.assemblyPose?.solidTransforms.keys.sorted(), [1, 2])
+        posed.assemblyPose = try XCTUnwrap(posed.assemblyMotion).solve(parts: try XCTUnwrap(posed.parts), positions: ["hinge": 90, "slide": 40])
+        let current = try tools("current", current: started, preview: posed)
+        for (solids, expected) in zip(selections, expected) {
+            let step = try await export(current, "current", solids)
+            XCTAssertEqual(try comparable(step), try comparable(expected), "The export of \(solids ?? []) must not depend on the pose")
+        }
+        try await assertParts(export(current), built)
+        try await assertParts(export(current, "current", [1]), [built[1]])
+
+        // A new build is at the positions its program starts the joints in,
+        // and a saved version at those it was saved with.
+        var revision = ProjectRevision(model: started, parts: posed.parts)
+        revision.jointPositions = ["hinge": 90, "slide": 40]
+        let candidates = try tools("candidates", current: started,
+                                   versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: nil))
+        for (arguments, hinge) in [([:], 30.0), (["versionID": revision.id.uuidString], 90)] {
+            let build = try content(try await candidates.handle(name: "lad_build", arguments: arguments.merging(["programPath": "program.py"]) { $1 }))
+            XCTAssertEqual((build["jointPositions"] as? [String: Double])?["hinge"], hinge)
+            let id = try XCTUnwrap(build["artifactID"] as? String)
+            try await assertParts(export(candidates, id), built)
+            try await assertParts(export(candidates, id, [2]), [built[2]])
+        }
+        let printing = try content(try await candidates.handle(name: "lad_build", arguments: ["programPath": "program.py", "print": true]))
+        let printingID = try XCTUnwrap(printing["artifactID"] as? String)
+        if MTLCreateSystemDefaultDevice() != nil {
+            _ = try await candidates.handle(name: "lad_render", arguments: ["artifactID": printingID, "printLayout": true, "width": 320, "height": 256])
+        }
+        try await assertParts(export(candidates, printingID), [built[0], (160, [1, -1, 0, 21, 1, 4]), built[2]])
+        XCTAssertEqual(posed.assemblyPose?.positions["hinge"], 90)
     }
 
     @MainActor

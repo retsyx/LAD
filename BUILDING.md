@@ -249,7 +249,7 @@ Every Codex design task has these LAD tools available by default, with instructi
 | `lad_render` | Return a PNG image to Codex from a chosen standard view, projection, shading and optional part subset |
 | `lad_check_motion` | Sweep a mechanism joint and report exact clearance, contact and interference between moving parts |
 | `lad_screenshot` | Return an image of the current live LAD viewport; disclose an offscreen fallback if no view is attached |
-| `lad_export_step` | Export complete or selected geometry with the artifact's current part names, folders and colors into the task workspace |
+| `lad_export_step` | Export complete or selected geometry, each part where the program builds it whatever the pose, with the artifact's current part names, folders and colors into the task workspace |
 | `lad_import` | Register validated pre-existing STEP/BREP or closed STL/OBJ reference inputs, with optional provenance snapshots |
 
 Codex can inspect and change current part colors, including their opacity, without rebuilding geometry. Each part has one color, regardless of who set it; the last successful assignment applies. Color tools use stable physical part IDs, support folder assignments and neutral default colors, and remain speculative until a successful final response. Current color-only changes use a normal conversational response; a geometry replacement uses the colors staged on the build it delivers. Other candidate and historical color changes remain isolated. New candidates retain existing current colors by stable ID, while historical replays use that saved version's current colors. `cq.Color(r,g,b)` and `cq.Color(r,g,b,a)` assembly values supply initial colors for new parts.

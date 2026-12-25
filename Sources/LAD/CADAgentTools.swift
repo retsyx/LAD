@@ -1047,8 +1047,9 @@ final class CADAgentTools {
             if let requested = indices, let previous, previous.preview == nil, !previous.parts.isEmpty {
                 indices = try Self.remappedExportIndices(requested, from: previous.parts, to: artifact.parts)
             }
+            // Every part where the program built it, whatever pose the artifact is in.
             let data = try await engine.exportSTEP(preview, solidIndices: indices, solidColors: renderColors(for: artifact),
-                                                   names: stepNames(for: artifact), python: python, threads: threads)
+                                                   solidTransforms: [:], names: stepNames(for: artifact), python: python, threads: threads)
             try checkCancellation()
             let relative = try string("path", arguments) ?? "exports/\(artifact.id).step"
             let url = try workspace.write(data, path: relative)
