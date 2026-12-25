@@ -282,6 +282,8 @@ final class EngineService {
     var inputCache: CADValidatedInputCache
     /// Ceilings for this engine's sandboxed programs and native requests.
     var resourceLimits = EngineResourceLimits.standard
+    /// The clock of their time limits, which tests replace.
+    var awakeTime = AwakeTime.now
     /// The exact checks of one preview, which everyone who needs them shares.
     private final class Verification {
         let path: String
@@ -961,7 +963,7 @@ final class EngineService {
         let python = try await CADRuntimeManager.resolvePython(python)
         let reply: CADNativeWorker.Reply
         let limits = resourceLimits
-        do { reply = try await worker.perform(folder: folder, threads: max(1, min(256, threads)), python: python, limits: limits) }
+        do { reply = try await worker.perform(folder: folder, threads: max(1, min(256, threads)), python: python, limits: limits, now: awakeTime) }
         catch is CancellationError { throw CancellationError() }
         catch let overrun as CADNativeWorker.Overrun {
             let time = limits.nativeRequestTime.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
@@ -1093,9 +1095,9 @@ final class EngineService {
         defer { if job === running { job = nil } }
         let beside = whileRunning.map { action in Task.detached(priority: .userInitiated) { await action(folder) } }
         defer { beside?.cancel() }
-        let time = resourceLimits.processTime
+        let time = resourceLimits.processTime, awakeTime = awakeTime
         let end = try await withTaskCancellationHandler {
-            try await running.run(for: time)
+            try await running.run(for: time, by: awakeTime)
         } onCancel: {
             running.cancel()
         }
@@ -1489,25 +1491,26 @@ private final class EngineProcessJob: @unchecked Sendable {
         lock.withLock { watched = (limits, staged + limits.outputEntries) }
     }
 
-    /// How the program ended; throws when LAD stopped it.
-    func run(for time: Duration) async throws -> EngineProcessEnd {
+    /// How the program ended; throws when LAD stopped it, as after `time` by
+    /// the clock `now`.
+    func run(for time: Duration, by now: @escaping @Sendable () -> Duration) async throws -> EngineProcessEnd {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 defer { try? workerInput.close() }
                 do {
                     if !lock.withLock({ launched }) { try start() }
-                    let deadline = Date().addingTimeInterval(time / .seconds(1))
+                    let deadline = now() + time
                     let watched = lock.withLock { self.watched }
-                    var nextScan = Date()
+                    var nextScan = now()
                     while process.isRunning {
-                        if Date() >= deadline {
+                        if now() >= deadline {
                             lock.lock(); timedOut = true; lock.unlock()
                             cancel()
                         }
                         // Memory and writes are one cheap query; the folder is walked less often.
                         if let watched, lock.withLock({ !cancelled }) {
-                            let scan = Date() >= nextScan
-                            if scan { nextScan = Date().addingTimeInterval(0.25) }
+                            let scan = now() >= nextScan
+                            if scan { nextScan = now() + .milliseconds(250) }
                             if let failure = exceeded(watched, scanningFolder: scan) {
                                 lock.withLock { if !cancelled { overrun = failure } }
                                 cancel()

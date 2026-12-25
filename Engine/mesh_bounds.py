@@ -553,8 +553,8 @@ class _Budget:
         self.cells, self.deadline, self.used = cells, deadline, 0
 
     def clock(self):
-        # The app ends the engine by the wall clock, asleep or awake.
-        if self.deadline is not None and time.time() >= self.deadline:
+        # The app's clock, which stands still while the Mac sleeps.
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             raise _OutOfTime
 
     def spend(self, cells):
@@ -1233,7 +1233,7 @@ def verify(mesh_triangles, shape, max_deviation, *, max_cells=2_000_000,
     ends the work: the report is ``refuted`` and holds that lower bound.
 
     ``max_cells`` is the combined adaptive-cell budget and ``deadline`` the
-    time.time() at which the work stops with the bounds reached so far.
+    time.monotonic() at which the work stops with the bounds reached so far.
     ``arithmetic_margin`` is additional physical padding, never a replacement
     for interval bounds. It is subtracted from the working acceptance threshold
     and reported. ``welded`` gives the triangles' distinct points and each

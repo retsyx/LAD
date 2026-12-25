@@ -197,7 +197,7 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
                              leaf_size=8, batch_size=4096, deadline=None):
     """Return complete/incomplete audit and original zero-based triangle pairs.
 
-    `deadline` is the time.time() at which it stops, incomplete.
+    `deadline` is the time.monotonic() at which it stops, incomplete.
 
     Points and indices should be exactly welded by the caller when source
     adjacency is to be recognized.  Degenerate triangles are retained by the
@@ -227,7 +227,7 @@ def audit_self_intersections(points, triangles, *, max_node_pairs=4_000_000,
                 'method': 'filtered_exact_dyadic_bvh_triangle_intersections',
                 'work': dict(stats), **({'reason': reason} if reason else {})}
     def late():
-        return deadline is not None and time.time() >= deadline
+        return deadline is not None and time.monotonic() >= deadline
     if not len(triangles):
         return result()
     if late():

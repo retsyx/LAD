@@ -73,8 +73,9 @@ actor CADNativeWorker {
 
     /// Perform the request staged as `request.json` in `folder`, one from
     /// `requestFolder()`. Results and any error report stay in that folder.
-    /// The time limit starts when the request's turn comes.
-    func perform(folder: URL, threads: Int, python: String, limits: EngineResourceLimits = .standard) async throws -> Reply {
+    /// The time limit, counted by `now`, starts when the request's turn comes.
+    func perform(folder: URL, threads: Int, python: String, limits: EngineResourceLimits = .standard,
+                 now: @escaping @Sendable () -> Duration = AwakeTime.now) async throws -> Reply {
         try await acquire()
         guard !Task.isCancelled else { release(); throw CancellationError() }
         let server: CADNativeServer
@@ -84,10 +85,10 @@ actor CADNativeWorker {
         let request = folder.appendingPathComponent("request.json")
         let handoff = ResultHandoff<Reply>()
         let watch = Task { [weak self] in
-            let deadline = ContinuousClock.now + limits.nativeRequestTime
+            let deadline = now() + limits.nativeRequestTime
             while (try? await Task.sleep(for: .milliseconds(30))) != nil {
                 let overrun: Overrun
-                if ContinuousClock.now >= deadline { overrun = .time }
+                if now() >= deadline { overrun = .time }
                 else if (server.usage?.memoryBytes ?? 0) > limits.memoryBytes { overrun = .memory }
                 else { continue }
                 handoff.resume(with: .failure(overrun))

@@ -513,7 +513,7 @@ def never_returns(*arguments, **options):
     ctypes.PyDLL(None).sleep(600)
 setattr({"mesh_compare": mesh_compare, "worker": worker}[place], function, never_returns)
 request = json.loads(Path(sys.argv[2]).read_text())
-request["deadline"] = time.time() + mesh_tools.LAST_SECONDS + 4
+request["deadline"] = time.monotonic() + mesh_tools.LAST_SECONDS + 4
 Path(sys.argv[2]).write_text(json.dumps(request))
 worker.run(Path(sys.argv[2]), Path(sys.argv[3]), 1, defer_step=True)
 sys.exit(7)
@@ -541,13 +541,18 @@ sys.exit(7)
                 self.assertEqual(record["diagnostics"][0]["code"],"TIME_LIMIT")
                 self.assertIn("nothing from it was kept",record["diagnostics"][0]["message"])
 
+    def test_deadlines_come_from_the_clock_of_the_app(self):
+        # It stands still while the Mac sleeps, when nothing can be computed.
+        before=time.clock_gettime_ns(time.CLOCK_UPTIME_RAW);now=time.monotonic_ns();after=time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
+        self.assertLessEqual(before-1000,now);self.assertLessEqual(now,after+1000)
+
     def test_a_finished_operation_no_longer_ends_its_process(self):
         program="""
 import sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import mesh_tools
-with mesh_tools._Results(Path(sys.argv[2]), time.time() + mesh_tools.LAST_SECONDS + 1) as results:
+with mesh_tools._Results(Path(sys.argv[2]), time.monotonic() + mesh_tools.LAST_SECONDS + 1) as results:
     results.interim(mesh_tools.envelope({}, None))
 time.sleep(2)
 sys.exit(7)

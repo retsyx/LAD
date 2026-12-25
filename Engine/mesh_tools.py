@@ -310,7 +310,7 @@ def _refused_export(context,verified):
 
 
 def _exit_at(moment):
-    """End this process successfully at a time.time(); returns a way not to.
+    """End this process successfully at a time.monotonic(); returns a way not to.
 
     Native calls hold the interpreter, so neither a Python thread nor a signal
     handler could do it. The system's timer calls _exit by itself.
@@ -319,11 +319,11 @@ def _exit_at(moment):
     system=ctypes.CDLL(None)
     pointer,number=ctypes.c_void_p,ctypes.c_uint64
     system.dispatch_get_global_queue.restype=system.dispatch_source_create.restype=pointer
-    system.dispatch_walltime.restype=number
+    system.dispatch_time.restype=number
     queue=pointer(system.dispatch_get_global_queue(ctypes.c_long(0),ctypes.c_ulong(0)))
     kind=pointer(ctypes.addressof(ctypes.c_char.in_dll(system,"_dispatch_source_type_timer")))
     timer=pointer(system.dispatch_source_create(kind,number(0),number(0),queue))
-    start=number(system.dispatch_walltime(None,ctypes.c_int64(max(0,int((moment-time.time())*1e9)))))
+    start=number(system.dispatch_time(number(0),ctypes.c_int64(max(0,int((moment-time.monotonic())*1e9)))))
     system.dispatch_source_set_timer(timer,start,number(2**64-1),number(0))
     # The handler's only argument is the timer's context: null, so status 0.
     system.dispatch_source_set_event_handler_f(timer,ctypes.cast(system._exit,pointer))
@@ -375,7 +375,8 @@ def execute(spec,directory,output,threads=1,*,worker):
     `worker` is the running worker module, which supplies the CAD build,
     validation and preview pipeline. Never import it here: run as a script it
     is __main__, and importing worker would load a second copy of its state.
-    The spec's `deadline` is the time.time() at which the app ends this process.
+    The spec's `deadline` is the time.monotonic() at which the app ends this
+    process. Neither goes on while the Mac sleeps.
     """
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     with _Results(output,spec.get("deadline")) as results:

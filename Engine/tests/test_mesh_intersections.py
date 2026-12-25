@@ -236,7 +236,7 @@ class MeshIntersectionTests(unittest.TestCase):
         stages = set()
         for limit in range(60):
             seconds = iter(range(10 ** 9))
-            with mock.patch('mesh_intersections.time.time', lambda: float(next(seconds))):
+            with mock.patch('mesh_intersections.time.monotonic', lambda: float(next(seconds))):
                 result = audit_self_intersections(points, triangles, deadline=float(limit), batch_size=64)
             if result['status'] == 'complete':
                 break

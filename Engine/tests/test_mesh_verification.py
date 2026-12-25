@@ -185,7 +185,7 @@ class KnownDeviationTests(unittest.TestCase):
         for limit in [1, 2, 3, 5, 8, 12, *range(16, 1000, 16)]:
             # Each look at the clock takes a second.
             seconds = iter(range(10 ** 9))
-            with mock.patch.object(verification.time, "time", lambda: float(next(seconds))):
+            with mock.patch.object(verification.time, "monotonic", lambda: float(next(seconds))):
                 result = verification.verify(vertices[triangles], cone, .1, deadline=float(limit))
             if result["accepted"]:
                 break

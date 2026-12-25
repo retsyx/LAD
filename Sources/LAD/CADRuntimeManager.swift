@@ -308,9 +308,9 @@ enum CADRuntimeInstaller {
                                "MPLCONFIGDIR": temporary.path, "XDG_CACHE_HOME": temporary.path]
         if allowBytecodeWrites { process.environment?.removeValue(forKey: "PYTHONDONTWRITEBYTECODE") }
         try process.run()
-        let deadline = Date().addingTimeInterval(600)
+        let deadline = AwakeTime.now() + .seconds(600)
         while process.isRunning {
-            if Date() > deadline {
+            if AwakeTime.now() > deadline {
                 process.terminate()
                 Thread.sleep(forTimeInterval: 0.2)
                 if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }

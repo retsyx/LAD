@@ -396,7 +396,7 @@ for t in triangles:
             # Each look at the clock takes a second, wherever it happens.
             seconds=iter(range(10**9));interim=[]
             mesh_compare._reference(context)._audit=None
-            with mock.patch('time.time',lambda:float(next(seconds))):
+            with mock.patch('time.monotonic',lambda:float(next(seconds))):
                 report=compare(context,item,quality='final',deadline=float(limit),interim=interim.append)
             if limit==0:
                 self.assertEqual(report['reference_assumptions']['source_audit']['intersection_audit']['reason'],'time_limit')
@@ -414,7 +414,7 @@ for t in triangles:
             if report['acceptance']=='pass':break
         self.assertEqual(report['acceptance'],'pass')
         self.assertLessEqual({'native_self_interference','reference_material_interpretation','observed_sharp_features','circular_tessellation_replay'},finished)
-        late=compare(context,item,quality='final',deadline=time.time()-1)
+        late=compare(context,item,quality='final',deadline=time.monotonic()-1)
         self.assertEqual({check['kind']:check['status'] for check in late['validity_checks']}['native_self_interference'],'pass')
         self.assertTrue(all(sample['distance'] is None for sample in late['source_samples']))
         self.assertEqual(late['geometry']['mesh_to_cad']['continuous_coverage'],{'complete':False,'processed_cells':0})

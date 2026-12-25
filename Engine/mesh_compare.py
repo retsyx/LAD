@@ -94,13 +94,13 @@ class _Source:
 
 
 def _late(deadline):
-    return deadline is not None and time.time()>=deadline
+    return deadline is not None and time.monotonic()>=deadline
 
 
 def _share(deadline,part):
     """The end of a step that may use only part of the time left."""
     if deadline is None:return None
-    now=time.time();return now+(deadline-now)*part
+    now=time.monotonic();return now+(deadline-now)*part
 
 
 _OUT_OF_TIME="Time ran out before this check finished"
@@ -763,7 +763,7 @@ def _identified(report):
 def compare(context,target,scope="all",quality="preview",*,resolve_evidence=None,deadline=None,interim=lambda report:None):
     """Compare a reference with a CAD target. The scope names a region like an inspection query does.
 
-    A final comparison stops at `deadline`, a time.time(), with what it has
+    A final comparison stops at `deadline`, a time.monotonic(), with what it has
     established. Native checks cannot be stopped: before one, `interim`
     receives the report that stands if it takes too long.
     """

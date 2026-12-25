@@ -669,19 +669,20 @@ geometry. Python's `faulthandler` writes the stacks to stderr as the process
 crashes, from which the app names the program's line. A worker ended by any other
 signal, such as SIGKILL when memory runs out, says nothing about the design.
 
-The native process runner enforces a 10-minute deadline and cancellation with
-SIGKILL. Mesh operations are told the deadline: a final comparison stops
-measuring 45 seconds before it, and 10 seconds before it the process ends with
-the result written so far, even inside a native call. The runner also stops a
-program that writes more than 8 GB, plus room for each imported input's copy,
-that adds more than 10,000 entries to its build directory or makes a folder
-there the app cannot list, or whose memory footprint exceeds three quarters of
-the Mac's physical memory. Writes are macOS's count for the process, which
-includes resource forks and files since deleted or rewritten; the sandbox denies
-reserving space without writing it. Real designs write up to about 120 MB, twice
-what they leave. The app deletes the directory whatever the program did to its
-contents: the sandbox keeps the program from changing the directory's mode, its
-lease file and access control lists.
+The native process runner enforces a 10-minute deadline, which doesn't count
+time the Mac sleeps, and cancellation with SIGKILL. Mesh operations are told the
+deadline: a final comparison stops measuring 45 seconds before it, and 10
+seconds before it the process ends with the result written so far, even inside a
+native call. The runner also stops a program that writes more than 8 GB, plus
+room for each imported input's copy, that adds more than 10,000 entries to its
+build directory or makes a folder there the app cannot list, or whose memory
+footprint exceeds three quarters of the Mac's physical memory. Writes are
+macOS's count for the process, which includes resource forks and files since
+deleted or rewritten; the sandbox denies reserving space without writing it.
+Real designs write up to about 120 MB, twice what they leave. The app deletes
+the directory whatever the program did to its contents: the sandbox keeps the
+program from changing the directory's mode, its lease file and access control
+lists.
 
 No engine process outlives LAD, whether LAD quits, crashes or is force-quit, and
 whatever the program does. `EngineProcessGuard` launches each one through a shell

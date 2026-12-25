@@ -236,7 +236,7 @@ final class CADMeshSession {
         request["options"] = options
         // The process starts after this and gets all of its time, so it can
         // leave what it has found before the engine would end it.
-        request["deadline"] = Date().addingTimeInterval(engine.resourceLimits.processTime / .seconds(1)).timeIntervalSince1970
+        request["deadline"] = (engine.awakeTime() + engine.resourceLimits.processTime) / .seconds(1)
         let output = try await engine.meshOperation(request: json(request), files: assets, clones: clones, python: python, threads: threads)
         try Task.checkCancellation()
         let metadata = output.metadata, workerRecordData = output.record, nativeData = output.native

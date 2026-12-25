@@ -11,7 +11,8 @@ struct EngineResourceLimits: Sendable, Equatable {
     var outputEntries: Int
     /// Its process's physical memory footprint, as for the native worker's.
     var memoryBytes: UInt64
-    /// How long one CAD process may take, which mesh operations are told.
+    /// How long one CAD process may take, which mesh operations are told. Like
+    /// the next limit, it counts `AwakeTime`.
     var processTime: Duration = .seconds(600)
     /// How long one native request may take. The largest real designs export in
     /// seconds and verify within two minutes on a busy Mac, but a motion check
@@ -29,6 +30,14 @@ struct EngineResourceLimits: Sendable, Equatable {
     static func inputCopyBytes(forInputs sizes: [Int]) -> Int {
         sizes.reduce(0) { $0 + min(ProjectStore.maximumSTEPBytes, 64 * $1 + 4_000_000) }
     }
+}
+
+/// The time the Mac was awake since it started. A process does nothing while
+/// the Mac sleeps, so a limit on its work must not count that time, as `Date`
+/// and `ContinuousClock` do. The worker reads the same clock as Python's
+/// `time.monotonic()`.
+enum AwakeTime {
+    static let now: @Sendable () -> Duration = { .nanoseconds(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
 }
 
 /// What macOS charges to one running process.
