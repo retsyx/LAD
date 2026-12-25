@@ -21,7 +21,7 @@ final class ExternalAgentServer: ObservableObject {
     let access: ExternalAgentAccess
     private let defaults: UserDefaults
     private weak var coordinator: ProjectWindowCoordinator?
-    private var server: LoopbackHTTPServer?
+    private(set) var server: LoopbackHTTPServer?
     private var startTask: Task<Void, Never>?
     private var expiryTask: Task<Void, Never>?
     private var tasks: [UUID: AgentTask] = [:]
@@ -99,6 +99,11 @@ final class ExternalAgentServer: ObservableObject {
                 guard let self else { return Self.httpError(503, "The LAD server is unavailable.") }
                 return await self.handle(request)
             })
+            listener.onFailure = { [weak self] error in
+                guard let self, self.epoch == generation else { return }
+                self.stop()
+                self.error = "The local MCP server stopped: \(error.localizedDescription)"
+            }
             self.server = listener
             do {
                 let boundPort = try await listener.start(port: port)

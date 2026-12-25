@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Network
 import SwiftUI
 import XCTest
 @testable import LAD
@@ -1300,6 +1301,47 @@ final class ExternalAgentServerTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSettingsTellWhyTheServerStoppedByItself() async throws {
+        let fixture = try makeFixture()
+        let state = try fixture.addProject()
+        let client = try fixture.server.access.create(name: "Working", capabilities: [.build]).client
+        try await fixture.start()
+        _ = try await begin(fixture.server, state: state, client: client)
+        let window = try showSettings(fixture.server)
+        try await Task.sleep(for: .milliseconds(300))
+        func red(_ name: String) throws -> Int {
+            try [NSAppearance.Name.aqua, .darkAqua].map { appearance in
+                window.appearance = NSAppearance(named: appearance)
+                window.displayIfNeeded()
+                return try drawn(XCTUnwrap(window.contentView), scale: 1, name: "\(name)-\(appearance.rawValue)").count { red, green, blue in
+                    red - green > 90 && red - blue > 90
+                }
+            }.min() ?? 0
+        }
+        let running = try red("running")
+        // Nothing known makes the system end it, so its report is made up.
+        for failure in [NWListener.State.failed(.posix(.ENETDOWN)), .cancelled] {
+            let endpoint = try XCTUnwrap(fixture.server.endpoint)
+            try XCTUnwrap(fixture.server.server?.listener?.stateUpdateHandler)(failure)
+            try await waitUntil { !fixture.server.isRunning }
+            XCTAssertNil(fixture.server.endpoint)
+            XCTAssertTrue(fixture.server.enabled)
+            let error = try XCTUnwrap(fixture.server.error)
+            XCTAssertTrue(error.hasPrefix("The local MCP server stopped: ") && error.contains(failure == .cancelled ? "canceled" : "Network is down"), error)
+            XCTAssertThrowsError(try fixture.server.configuration(token: "client-token"))
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertGreaterThan(try red("stopped"), running + 100, "The reason shows in Settings.")
+
+            fixture.server.enabled = false
+            fixture.server.enabled = true
+            try await waitUntil { fixture.server.isRunning }
+            XCTAssertEqual(fixture.server.endpoint, endpoint)
+            XCTAssertNil(fixture.server.error)
+        }
+        XCTAssertEqual(state.taskAudits.map(\.status), ["canceled"])
+    }
+
     /// As in Settings, with labels in a color nothing else has.
     @MainActor
     private func showSettings(_ server: ExternalAgentServer) throws -> NSWindow {
@@ -1321,9 +1363,24 @@ final class ExternalAgentServerTests: XCTestCase {
         return window.contentView.map { found(in: $0) } ?? []
     }
 
-    /// How far the magenta labels beside these switches reach, over all their lines.
+    /// The colors a view draws, each from 0 to 255.
+    private struct Drawing {
+        let bitmap: NSBitmapImageRep
+        func color(_ x: Int, _ y: Int) -> (red: Int, green: Int, blue: Int) {
+            let first = bitmap.bitmapFormat.contains(.alphaFirst) ? 1 : 0
+            let pixel = bitmap.bitmapData! + y * bitmap.bytesPerRow + x * bitmap.bitsPerPixel / 8 + first
+            return (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+        }
+        func count(_ matches: (Int, Int, Int) -> Bool) -> Int {
+            (0..<bitmap.pixelsHigh).reduce(0) { count, y in
+                count + (0..<bitmap.pixelsWide).count { x in let color = color(x, y); return matches(color.red, color.green, color.blue) }
+            }
+        }
+    }
+
+    /// With `LAD_RENDER_DIR` set, the image is written to that folder.
     @MainActor
-    private func labelSizes(of rows: [NSSwitch], in host: NSView, scale: CGFloat) throws -> [NSSize] {
+    private func drawn(_ host: NSView, scale: CGFloat, name: String) throws -> Drawing {
         let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
@@ -1332,13 +1389,19 @@ final class ExternalAgentServerTests: XCTestCase {
         bitmap.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: bitmap)
         if let folder = ProcessInfo.processInfo.environment["LAD_RENDER_DIR"] {
-            let name = "settings-\(Int(scale))x-\(host.effectiveAppearance.name.rawValue).png"
-            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("settings-\(name).png"))
         }
-        let data = try XCTUnwrap(bitmap.bitmapData), first = bitmap.bitmapFormat.contains(.alphaFirst) ? 1 : 0
+        XCTAssertNotNil(bitmap.bitmapData)
+        return Drawing(bitmap: bitmap)
+    }
+
+    /// How far the magenta labels beside these switches reach, over all their lines.
+    @MainActor
+    private func labelSizes(of rows: [NSSwitch], in host: NSView, scale: CGFloat) throws -> [NSSize] {
+        let drawing = try drawn(host, scale: scale, name: "\(Int(scale))x-\(host.effectiveAppearance.name.rawValue)"), bitmap = drawing.bitmap
         func isLabel(_ x: Int, _ y: Int) -> Bool {
-            let pixel = y * bitmap.bytesPerRow + x * bitmap.bitsPerPixel / 8 + first
-            return Int(data[pixel]) - Int(data[pixel + 1]) > 90 && Int(data[pixel + 2]) - Int(data[pixel + 1]) > 90
+            let color = drawing.color(x, y)
+            return color.red - color.green > 90 && color.blue - color.green > 90
         }
         let frames = rows.map { $0.convert($0.bounds, to: host) }
         return frames.indices.map { index in

@@ -197,10 +197,12 @@ final class LoopbackHTTPServer {
     private let transferTime: Duration
     private let admit: Admission?
     private let handler: Handler
-    private var listener: NWListener?
+    private(set) var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
     private var connections: [UUID: Connection] = [:]
     private(set) var port: UInt16?
+    /// Called when the system ends the listener after it started.
+    var onFailure: ((Error) -> Void)?
     private let maximumConnections = 16
     /// Stopped listeners that still hold their ports, for some milliseconds.
     private static var closing = 0
@@ -245,18 +247,12 @@ final class LoopbackHTTPServer {
                     self.port = port
                     self.startup?.resume(returning: port)
                     self.startup = nil
-                case .failed(let error):
-                    self.startup?.resume(throwing: error)
-                    self.startup = nil
-                    self.stop()
+                case .failed(let error): self.fail(error)
                 case .waiting(let error):
                     // A local port conflict must fail startup promptly rather
                     // than wait forever for an unrelated listener to exit.
-                    guard self.startup != nil else { return }
-                    self.startup?.resume(throwing: error)
-                    self.startup = nil
-                    self.stop()
-                case .cancelled: self.stop()
+                    if self.startup != nil { self.fail(error) }
+                case .cancelled: self.fail(NWError.posix(.ECANCELED))
                 default: break
                 }
             }
@@ -270,6 +266,14 @@ final class LoopbackHTTPServer {
         } onCancel: {
             Task { @MainActor [weak self] in self?.stop() }
         }
+    }
+
+    private func fail(_ error: Error) {
+        let started = startup == nil
+        startup?.resume(throwing: error)
+        startup = nil
+        stop()
+        if started { onFailure?(error) }
     }
 
     func stop() {
