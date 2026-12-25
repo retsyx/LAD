@@ -63,6 +63,78 @@ final class ProjectDemonstrationDockTests: XCTestCase {
         await state.prepareToQuit()
     }
 
+    /// However many steps a demonstration has, each can be chosen, and the
+    /// title and every button stay in the panel. Few steps have a bar each.
+    @MainActor
+    func testStepsLeaveRoomForTheTitleAndButtons() async throws {
+        TestScreen.hold()
+        let (state, revisionID) = try loadedState()
+        let step = ProjectDemonstrationStep(caption: "The lid slides on the base.", transition: 0, hold: 60)
+        func respond(steps: Int, several: Bool) -> UUID {
+            let demonstration = ProjectDemonstration(title: "How the lid closes on its base", revisionID: revisionID, scriptedAspects: [],
+                                                     steps: Array(repeating: step, count: steps))
+            let other = ProjectDemonstration(id: "other", title: "The hook", revisionID: revisionID, scriptedAspects: [], steps: [step])
+            let response = ChatMessage(role: "assistant", content: "Here.", phase: "response", demonstrations: several ? [demonstration, other] : [demonstration])
+            state.messages += [ChatMessage(role: "user", content: "Show how the lid closes."), response]
+            return response.id
+        }
+        let shown = [4, 8, 9, 20, 50, 64].flatMap { count in [false, true].map { (count: count, several: $0, id: respond(steps: count, several: $0)) } }
+        // The narrowest viewport, and one wider than the panel gets.
+        for width in [1080, 1900] as [CGFloat] {
+            let host = NSHostingView(rootView: WorkspaceView(state: state))
+            let window = FixedSizeWindow(contentRect: NSRect(x: 60, y: 120, width: width, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderFrontRegardless()
+            defer { window.close() }
+            for (count, several, id) in shown {
+                let context = "\(count) steps\(several ? " of one of several" : ""), \(Int(width)) points wide"
+                var bars = [ClosedRange<CGFloat>](), panel = CGRect.zero
+                for scale in [1, 2] as [CGFloat] {
+                    // At its end every step is filled.
+                    XCTAssertTrue(state.showDemonstration(responseMessageID: id, at: 60 * Double(count)))
+                    let drawing = try await draw(host, scale: scale), viewport = drawing.viewport
+                    panel = try XCTUnwrap(drawing.box(drawing.dockArea, where: Drawing.isAgent), "No control is drawn, \(context)").0
+                    XCTAssertEqual(panel.width, min(viewport.width - 60, 620), accuracy: 1, context)
+                    XCTAssertEqual(panel.midX, viewport.midX, accuracy: 1, context)
+                    // Buttons are 26 points wide, and the panel's edge 12 from the last.
+                    let row = CGRect(x: panel.minX, y: panel.maxY - 35, width: panel.width, height: 26)
+                    func part(_ start: CGFloat, _ width: CGFloat) -> CGRect { CGRect(x: start, y: row.minY, width: width, height: row.height) }
+                    for (name, center) in [("Previous", panel.minX + 25), ("Next", panel.minX + 89), ("Keep", panel.maxX - 55), ("Stop", panel.maxX - 25)] {
+                        let icon = try XCTUnwrap(drawing.box(part(center - 13, 26), where: Drawing.isText), "\(name), \(context)").0
+                        XCTAssertEqual(icon.midX, center, accuracy: 1.5, "\(name), \(context)")
+                    }
+                    bars = drawing.runs(from: panel.minX + 104, to: panel.maxX - 4, y: panel.maxY - 22, where: Drawing.isAgent)
+                    XCTAssertTrue(bars.count == count || bars.count == 1, "\(bars.count) bars, \(context)")
+                    let last = try XCTUnwrap(bars.last).upperBound
+                    let texts = try XCTUnwrap(drawing.box(part(last + 1, panel.maxX - 72 - last), where: Drawing.isMuted), context).0
+                    XCTAssertGreaterThan(texts.minX, last + 8, "The steps leave the count alone, \(context)")
+                    // The count alone is up to 42 points wide.
+                    XCTAssertGreaterThan(texts.width, 85, "The title follows the count, \(context)")
+                    if count == 4, !several {
+                        for (bar, next) in zip(bars, bars.dropFirst()) { XCTAssertEqual(next.lowerBound - bar.upperBound, 4, accuracy: 1, context) }
+                        for bar in bars { XCTAssertEqual(bar.upperBound - bar.lowerBound, 40, accuracy: 1, context) }
+                    }
+                }
+                // Each step where it is drawn, or its share of the one bar.
+                let all = bars[0].lowerBound...(bars.last ?? bars[0]).upperBound, y = panel.maxY - 22
+                for index in count > 20 && several ? [0, count / 2, count - 1] : Array(0..<count) {
+                    let x = bars.count == count ? (bars[index].lowerBound + bars[index].upperBound) / 2
+                        : all.lowerBound + (all.upperBound - all.lowerBound) * (CGFloat(index) + 0.5) / CGFloat(count)
+                    try await click(CGPoint(x: x, y: y), in: host) { state.demonstrationDisplay?.frame.step == index }
+                    XCTAssertEqual(state.demonstrationDisplay?.frame.step, index, context)
+                }
+                guard !several else { continue }
+                try await click(CGPoint(x: panel.maxX - 130, y: y), in: host) { state.conversationFocus?.messageID == id }
+                XCTAssertEqual(state.conversationFocus?.messageID, id, "Show response, \(context)")
+                try await click(CGPoint(x: panel.maxX - 25, y: y), in: host) { state.demonstrationDisplay == nil }
+                XCTAssertNil(state.demonstrationDisplay, "Stop, \(context)")
+            }
+            state.stopDemonstration()
+        }
+        await state.prepareToQuit()
+    }
+
     /// Stop stays under the pointer where it is drawn, below the caption.
     @MainActor
     func testStopWorksBelowASingleStepsCaption() async throws {
@@ -84,12 +156,7 @@ final class ProjectDemonstrationDockTests: XCTestCase {
         XCTAssertNotNil(dock.caption)
         let title = try XCTUnwrap(dock.title)
         // The cross is the last thing in the row.
-        let point = host.convert(NSPoint(x: title.maxX - 3, y: title.midY), to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
-        }
-        for _ in 0..<100 where state.demonstrationDisplay != nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await click(CGPoint(x: title.maxX - 3, y: title.midY), in: host) { state.demonstrationDisplay == nil }
         XCTAssertNil(state.demonstrationDisplay)
         await state.prepareToQuit()
     }
@@ -121,26 +188,34 @@ final class ProjectDemonstrationDockTests: XCTestCase {
     @MainActor
     private func dock(showing responseID: UUID, of state: AppState, in host: NSView, scale: CGFloat) async throws -> Dock {
         XCTAssertTrue(state.showDemonstration(responseMessageID: responseID))
-        for _ in 0..<5 {
-            host.layoutSubtreeIfNeeded()
-            host.window?.displayIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        func find(_ view: NSView) -> CADSceneView? { (view as? CADSceneView) ?? view.subviews.lazy.compactMap(find).first }
-        let viewport = try XCTUnwrap(find(host)), area = host.convert(viewport.bounds, from: viewport)
-        let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-            bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
-        bitmap.size = host.bounds.size
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let data = try XCTUnwrap(bitmap.bitmapData)
-        // The lower half of the viewport, above its bar of pickers.
-        let columns = Int(area.minX * scale)..<Int(area.maxX * scale), rows = Int((area.maxY - 280) * scale)..<Int((area.maxY - 52) * scale)
-        func box(_ rows: Range<Int>, where matches: (Int, Int, Int) -> Bool) -> (CGRect, Int)? {
+        let drawing = try await draw(host, scale: scale), area = drawing.dockArea
+        let outline = try XCTUnwrap(drawing.box(area, where: Drawing.isAgent), "No control is drawn.").0
+        // The row of controls takes the panel's last 38 points.
+        let boundary = max(outline.maxY - 38, area.minY)
+        let above = CGRect(x: area.minX, y: area.minY, width: area.width, height: boundary - area.minY)
+        let row = CGRect(x: area.minX, y: boundary, width: area.width, height: outline.maxY - boundary)
+        let caption = drawing.box(above, where: Drawing.isText)
+        return Dock(outline: outline, caption: caption?.0, captionInk: caption?.1 ?? 0, title: drawing.box(row, where: Drawing.isText)?.0)
+    }
+
+    /// The window as drawn, in the host's points.
+    private struct Drawing {
+        var bitmap: NSBitmapImageRep
+        var scale: CGFloat
+        var viewport: CGRect
+
+        /// The lower half of the viewport, above its bar of pickers.
+        var dockArea: CGRect { CGRect(x: viewport.minX, y: viewport.maxY - 280, width: viewport.width, height: 228) }
+
+        static func isText(_ red: Int, _ green: Int, _ blue: Int) -> Bool { min(red, green, blue) > 150 && max(red, green, blue) - min(red, green, blue) < 30 }
+        static func isMuted(_ red: Int, _ green: Int, _ blue: Int) -> Bool { min(red, green, blue) > 75 && blue - red < 45 }
+        static func isAgent(_ red: Int, _ green: Int, _ blue: Int) -> Bool { blue - red > 60 }
+
+        /// The pixels in `area` that match, and how many.
+        func box(_ area: CGRect, where matches: (Int, Int, Int) -> Bool) -> (CGRect, Int)? {
+            guard let data = bitmap.bitmapData else { return nil }
             var box = CGRect.null, count = 0
-            for y in rows { for x in columns {
+            for y in Int(area.minY * scale)..<Int(area.maxY * scale) { for x in Int(area.minX * scale)..<Int(area.maxX * scale) {
                 let pixel = data + y * bitmap.bytesPerRow + x * bitmap.samplesPerPixel
                 guard matches(Int(pixel[0]), Int(pixel[1]), Int(pixel[2])) else { continue }
                 box = box.union(CGRect(x: CGFloat(x) / scale, y: CGFloat(y) / scale, width: 1 / scale, height: 1 / scale))
@@ -148,11 +223,48 @@ final class ProjectDemonstrationDockTests: XCTestCase {
             } }
             return count > 0 ? (box, count) : nil
         }
-        func isText(_ red: Int, _ green: Int, _ blue: Int) -> Bool { min(red, green, blue) > 150 && max(red, green, blue) - min(red, green, blue) < 30 }
-        let outline = try XCTUnwrap(box(rows) { red, _, blue in blue - red > 60 }, "No control is drawn.").0
-        // The row of controls takes the panel's last 38 points.
-        let boundary = Int((outline.maxY - 38) * scale), last = Int(outline.maxY * scale)
-        let caption = boundary > rows.lowerBound ? box(rows.lowerBound..<boundary, where: isText) : nil
-        return Dock(outline: outline, caption: caption?.0, captionInk: caption?.1 ?? 0, title: box(max(boundary, rows.lowerBound)..<last, where: isText)?.0)
+
+        /// The stretches of matching pixels in the row at `y`.
+        func runs(from start: CGFloat, to end: CGFloat, y: CGFloat, where matches: (Int, Int, Int) -> Bool) -> [ClosedRange<CGFloat>] {
+            guard let data = bitmap.bitmapData else { return [] }
+            var runs = [ClosedRange<CGFloat>](), first: Int?
+            for x in Int(start * scale)...Int(end * scale) {
+                let pixel = data + Int(y * scale) * bitmap.bytesPerRow + x * bitmap.samplesPerPixel
+                let inside = x < Int(end * scale) && matches(Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+                if inside, first == nil { first = x }
+                if !inside, let start = first { runs.append(CGFloat(start) / scale...CGFloat(x) / scale); first = nil }
+            }
+            return runs
+        }
+    }
+
+    @MainActor
+    private func draw(_ host: NSView, scale: CGFloat) async throws -> Drawing {
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            host.window?.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        func find(_ view: NSView) -> CADSceneView? { (view as? CADSceneView) ?? view.subviews.lazy.compactMap(find).first }
+        let viewport = try XCTUnwrap(find(host))
+        let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * scale), pixelsHigh: Int(host.bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
+        bitmap.size = host.bounds.size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return Drawing(bitmap: bitmap, scale: scale, viewport: host.convert(viewport.bounds, from: viewport))
+    }
+
+    /// Clicks at `point` of the host and waits for `done`.
+    @MainActor
+    private func click(_ point: CGPoint, in host: NSView, until done: () -> Bool) async throws {
+        let window = try XCTUnwrap(host.window), location = host.convert(point, to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                              windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+        }
+        for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(20)) }
     }
 }

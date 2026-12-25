@@ -355,41 +355,37 @@ struct ProjectDemonstrationDock: View {
                 .help(display.isPlaying ? "Pause" : ended ? "Play again" : "Play")
                 .accessibilityLabel(display.isPlaying ? "Pause" : ended ? "Play again" : "Play")
                 transportButton("forward.end.fill", label: "Next step") { state.stepDemonstration(by: 1) }
-                HStack(spacing: 4) {
-                    ForEach(0..<count, id: \.self) { index in
-                        let filled = index < step ? 1 : index == step ? display.frame.stepProgress : 0
-                        Button { state.showDemonstrationStep(index) } label: {
-                            Capsule().fill(Color.white.opacity(0.16))
-                                .overlay(alignment: .leading) {
-                                    GeometryReader { bar in
-                                        Capsule().fill(Palette.agent).frame(width: bar.size.width * filled)
-                                    }
-                                }
-                                .frame(height: 3)
-                                .frame(minWidth: 4, maxWidth: 40, minHeight: 16)
-                                .contentShape(Rectangle())
+                // Steps too many for a bar each share one.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        steps(display) { index in
+                            bar(filled: index < step ? 1 : index == step ? display.frame.stepProgress : 0)
+                                .frame(minWidth: 4, idealWidth: 4, maxWidth: 40, minHeight: 16)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Step \(index + 1)")
-                        .accessibilityAddTraits(index == step ? .isSelected : [])
                     }
+                    bar(filled: (Double(step) + display.frame.stepProgress) / Double(count))
+                        .frame(minHeight: 16)
+                        .overlay { HStack(spacing: 0) { steps(display) { _ in Color.clear } } }
                 }
                 .padding(.leading, 10).padding(.trailing, 8)
                 // The title menu of several demonstrations shares the room.
                 .layoutPriority(hasSiblings(display) ? 0 : 1)
-                Text("\(step + 1) / \(count)")
+                // As wide as at the last step, so the steps keep their places.
+                Text("\(count) / \(count)").hidden()
+                    .overlay(alignment: .trailing) {
+                        Text("\(step + 1) / \(count)").accessibilityLabel("Step \(step + 1) of \(count)")
+                    }
                     .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Palette.muted)
                     .fixedSize()
                     .padding(.leading, 2).padding(.trailing, 6)
-                    .accessibilityLabel("Step \(step + 1) of \(count)")
                 if hasSiblings(display) {
                     titleMenu(display, font: .system(size: 11), color: Palette.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(minWidth: Self.minimumTitleWidth, maxWidth: .infinity, alignment: .leading)
                 } else {
                     Button { state.revealDemonstrationResponse() } label: {
                         Text(demonstration.title).font(.system(size: 11)).foregroundStyle(Palette.muted)
                             .lineLimit(1).truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(minWidth: Self.minimumTitleWidth, maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -401,6 +397,30 @@ struct ProjectDemonstrationDock: View {
                 stopButton
             }
         }
+    }
+
+    /// What the title keeps beside the steps, however many there are.
+    private static let minimumTitleWidth: CGFloat = 70
+
+    /// A button for each of the demonstration's steps, drawn as `label`.
+    private func steps<Label: View>(_ display: ProjectDemonstrationDisplay, @ViewBuilder label: @escaping (Int) -> Label) -> some View {
+        ForEach(0..<display.demonstration.steps.count, id: \.self) { index in
+            Button { state.showDemonstrationStep(index) } label: { label(index).contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Step \(index + 1)")
+                .accessibilityAddTraits(index == display.frame.step ? .isSelected : [])
+        }
+    }
+
+    /// A thin bar filled from its leading end.
+    private func bar(filled: Double) -> some View {
+        Capsule().fill(Color.white.opacity(0.16))
+            .overlay(alignment: .leading) {
+                GeometryReader { bar in
+                    Capsule().fill(Palette.agent).frame(width: bar.size.width * filled)
+                }
+            }
+            .frame(height: 3)
     }
 
     /// A step's caption over the demonstration's controls, as wide as they
