@@ -790,6 +790,58 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertEqual(state.taskAudits.last?.status, "interrupted")
     }
 
+    /// A worker that is stopped stands for one that loads or calculates, for
+    /// as long as it takes to see that nobody waits for it.
+    @MainActor
+    func testEndingATaskOrClosingItsDesignStopsWhatItsCallWaitsFor() async throws {
+        guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
+            throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for builds over the external endpoint.")
+        }
+        let fixture = try makeFixture()
+        let python = try await CADRuntimeManager.resolvePython(EngineService.defaultPython)
+        let issued = try fixture.server.access.create(name: "Leaving", capabilities: [.build])
+        try await fixture.start()
+        for (tool, worker) in [("lad_build", "--await-build"), ("lad_runtime", "--serve")] {
+            for closing in [false, true] {
+                let what = "\(tool), \(closing ? "design closed" : "task ended")"
+                let state = try fixture.addProject(python: python)
+                let task = try await begin(fixture.server, state: state, client: issued.client)
+                let taskID = try XCTUnwrap(task["taskID"] as? String)
+                var arguments = ["taskID": taskID]
+                if tool == "lad_build" {
+                    // A worker for the next build starts loading as this one ends.
+                    arguments["programID"] = try await uploadProgram("result = cq.Solid.makeBox(1, 1, 1)\n", task: task, token: issued.token)
+                    arguments.merge(["title": "Box", "summary": "A box."]) { $1 }
+                    _ = try await fixture.server.call(name: tool, arguments: arguments, client: issued.client)
+                }
+                let earlier = tool == "lad_build" ? [] : try programProcesses(worker)
+                var stopped = Set<String>()
+                func stopWorker() async throws {
+                    try await waitUntil { stopped = try self.programProcesses(worker).subtracting(earlier); return !stopped.isEmpty }
+                    for process in stopped { Darwin.kill(try XCTUnwrap(pid_t(process)), SIGSTOP) }
+                }
+                if tool == "lad_build" {
+                    try await stopWorker()
+                    arguments["programID"] = try await uploadProgram("result = cq.Solid.makeBox(2, 3, 4)\n", task: task, token: issued.token)
+                }
+                let left = expectation(description: "The call ends, \(what)")
+                let call = Task {
+                    defer { left.fulfill() }
+                    return try await fixture.server.call(name: tool, arguments: arguments, client: issued.client)
+                }
+                if tool == "lad_runtime" { try await stopWorker() }
+                try await waitUntil { state.taskAudits.first?.events.last { $0.title == tool }?.status == "running" }
+                if closing { await state.prepareToQuit() }
+                else { _ = try await fixture.server.call(name: "lad_task_end", arguments: ["taskID": taskID], client: issued.client) }
+                await fulfillment(of: [left], timeout: 15)
+                try await waitUntil { try self.programProcesses(worker).isDisjoint(with: stopped) }
+                for process in stopped where try programProcesses(worker).contains(process) { Darwin.kill(try XCTUnwrap(pid_t(process)), SIGKILL) }
+                if case .failure(let error) = await call.result { XCTAssertTrue(error is CancellationError, "\(what): \(error)") }
+                else { XCTFail("The call of an ended task has a result, \(what).") }
+            }
+        }
+    }
+
     /// A commit waits while LAD prepares the preview of a design just opened.
     @MainActor
     func testACommitWaitsForThePreviewUnlessItsClientLeaves() async throws {
@@ -909,10 +961,10 @@ final class ExternalAgentServerTests: XCTestCase {
     }
 
     /// The processes that run a design's program, or wait to run the next one.
-    private func programProcesses() throws -> Set<String> {
+    private func programProcesses(_ mode: String = "--(await-build|request)") throws -> Set<String> {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "worker.py --(await-build|request)"]
+        process.arguments = ["-P", String(ProcessInfo.processInfo.processIdentifier), "-f", "worker.py \(mode)"]
         process.standardOutput = output
         try process.run()
         let list = output.fileHandleForReading.readDataToEndOfFile()

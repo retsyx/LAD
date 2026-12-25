@@ -56,6 +56,8 @@ final class ProjectAgentSession {
     private var generatedGeometryDigests = Set<String>()
     private(set) var isBusy = false
     private(set) var isCancelled = false
+    /// Cancels the running operation, whose result nobody needs once the task ends.
+    private var stopOperation: (() -> Void)?
 
     init(id: UUID = UUID(), python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
@@ -176,9 +178,7 @@ final class ProjectAgentSession {
     func candidate(artifactID: String) async throws -> ProjectAgentCandidate {
         try checkAvailable()
         guard !isBusy else { throw LADError.message("Wait for this task's running CAD operation before committing.") }
-        isBusy = true
-        defer { isBusy = false }
-        let value = try await tools.committableCandidate(artifactID: artifactID)
+        let value = try await operation { [tools] in try await tools.committableCandidate(artifactID: artifactID) }
         return ProjectAgentCandidate(model: value.model, preview: value.preview, colorChanges: value.colorChanges,
                                      materials: value.materials)
     }
@@ -191,8 +191,19 @@ final class ProjectAgentSession {
     func call(name: String, arguments: [String: Any]) async throws -> ProjectAgentToolResult {
         try checkAvailable()
         guard !isBusy else { throw LADError.message("A CAD operation is already running in this task.") }
+        return try await operation { [self] in try await perform(name: name, arguments: arguments) }
+    }
+
+    /// Run one operation, which ends with the task as well as with its caller.
+    private func operation<Value>(_ work: @escaping @MainActor () async throws -> Value) async throws -> Value {
         isBusy = true
-        defer { isBusy = false }
+        let running = Task { try await work() }
+        stopOperation = { running.cancel() }
+        defer { isBusy = false; stopOperation = nil }
+        return try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() }
+    }
+
+    private func perform(name: String, arguments: [String: Any]) async throws -> ProjectAgentToolResult {
         let tool = try AgentToolCatalog.native()[name]
         let call = CADAgentToolCall(tools: tools, workspace: workspace, onActivity: onActivity)
         defer { noteRemovedFiles() }
@@ -226,6 +237,7 @@ final class ProjectAgentSession {
     func cancel() {
         guard !isCancelled else { return }
         isCancelled = true
+        stopOperation?()
         tools.cancel()
         files.removeAll(); fileIDsByPath.removeAll(); removedFiles.removeAll(); generatedGeometryDigests.removeAll(); storedBytes = 0
         try? FileManager.default.removeItem(at: workspaceURL)

@@ -1021,8 +1021,11 @@ final class EngineService {
         cancel()
         let token = UUID()
         generation = token
-        // Deferred-STEP builds of the same runtime use the prepared worker.
+        // Deferred-STEP builds of the same runtime use the prepared worker,
+        // which a cancellation ends even while it still loads the runtime.
         let prepared = scriptMode && deferSTEP ? takePreparedWorker(python: python) : nil
+        job = prepared?.job
+        defer { if let prepared, job === prepared.job { job = nil } }
         let artifacts: EngineBuildArtifacts
         do { artifacts = try prepared?.artifacts ?? EngineBuildArtifacts.create(in: temporaryDirectory, token: token, containsSTEP: !deferSTEP) }
         catch { prepared?.job.discard(); throw error }
@@ -1051,15 +1054,26 @@ final class EngineService {
             var options: [String: Any] = ["threads": workerThreads, "deferStep": true, "verifyLater": verifyLater]
             options["validatedHash"] = hash
             let data = try JSONSerialization.data(withJSONObject: options)
-            do {
-                try await Task.detached(priority: .userInitiated) { try prepared.job.begin(options: data, at: prepared.start) }.value
+            let began = await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    (try? prepared.job.begin(options: data, at: prepared.start)) != nil
+                }.value
+            } onCancel: {
+                prepared.job.cancel()
+            }
+            let canceled = token != generation || Task.isCancelled
+            if began, !canceled {
                 task = prepared.job
                 preparedBuilds += 1
-            } catch {
-                // Its process ended while waiting; launch this build normally.
+            } else {
                 prepared.job.discard()
             }
+            guard !canceled else {
+                prepareBuildWorker(python: python)
+                throw CancellationError()
+            }
         }
+        // A prepared worker's process can end while it waits.
         if task == nil {
             let python = try await CADRuntimeManager.resolvePython(python)
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
