@@ -140,11 +140,13 @@ final class ProjectWindowOpeningTests: XCTestCase {
 
     func testControlsLookOffOnlyWhenOpeningTakesLong() async throws {
         try requireScreen()
+        // Long enough for a slow Mac to draw the window several times first.
+        let slowOpening = Duration.seconds(3)
         for dark in [true, false] {
             let fixture = try OpeningFixture(self)
             let source = try fixture.design(named: "Bracket")
             let state = fixture.state(), arrives = fixture.hold(source)
-            let window = fixture.show(state, dark: dark)
+            let window = fixture.show(state, dark: dark, slowOpening: slowOpening)
             // Without a blinking insertion point.
             window.makeFirstResponder(nil)
             let opened = ContinuousClock.now
@@ -156,13 +158,13 @@ final class ProjectWindowOpeningTests: XCTestCase {
             while true {
                 try await Task.sleep(for: .milliseconds(20))
                 let frame = try Drawing(window)
-                guard ContinuousClock.now - opened < .seconds(1) else { break }
+                guard ContinuousClock.now - opened < slowOpening else { break }
                 frames += 1
                 for (name, area) in areas { XCTAssertEqual(frame.pixels(in: area), first.pixels(in: area), "\(name), dark: \(dark)") }
             }
             XCTAssertGreaterThan(frames, 0)
 
-            try await fixture.waitUntilControlsLookOff(window)
+            try await fixture.waitUntilControlsLookOff(window, after: slowOpening)
             let off = try Drawing(window)
             for (name, area) in areas {
                 XCTAssertLessThan(off.contrast(in: area) * 5, first.contrast(in: area) * 4, "\(name), dark: \(dark)")
@@ -282,9 +284,10 @@ final class OpeningFixture {
     }
 
     /// The design's window as it ships.
-    func show(_ state: AppState, dark: Bool = true, size: NSSize = NSSize(width: 1280, height: 780)) -> NSWindow {
+    func show(_ state: AppState, dark: Bool = true, size: NSSize = NSSize(width: 1280, height: 780),
+              slowOpening: Duration = .seconds(1)) -> NSWindow {
         _ = NSApplication.shared
-        let host = NSHostingView(rootView: WorkspaceView(state: state).frame(minWidth: 1080, minHeight: 700)
+        let host = NSHostingView(rootView: WorkspaceView(state: state, slowOpening: slowOpening).frame(minWidth: 1080, minHeight: 700)
             .preferredColorScheme(.dark).tint(Palette.accent))
         host.sizingOptions = []
         let window = KeyWindow(contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: size),
@@ -465,8 +468,8 @@ final class OpeningFixture {
         while states.contains(where: \.isReadingPromptAttachments) { try? await Task.sleep(for: .milliseconds(15)) }
     }
 
-    func waitUntilControlsLookOff(_ window: NSWindow) async throws {
-        try await Task.sleep(for: .milliseconds(1200))
+    func waitUntilControlsLookOff(_ window: NSWindow, after slowOpening: Duration = .seconds(1)) async throws {
+        try await Task.sleep(for: slowOpening + .milliseconds(200))
         await settle(window)
     }
 

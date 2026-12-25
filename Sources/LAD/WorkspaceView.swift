@@ -169,10 +169,13 @@ struct WorkspaceView: View {
     @State private var conversationSearch: ConversationSearchController
     @State private var demonstrationFilter: ConversationDemonstrationFilter
     @State private var opensSlowly = false
+    /// How long a design can take to open before the controls look off.
+    private let slowOpening: Duration
 
     init(state: AppState, conversationSearch: ConversationSearchController? = nil,
-         demonstrationFilter: ConversationDemonstrationFilter? = nil) {
+         demonstrationFilter: ConversationDemonstrationFilter? = nil, slowOpening: Duration = .seconds(1)) {
         self.state = state
+        self.slowOpening = slowOpening
         _conversationSearch = State(initialValue: conversationSearch ?? ConversationSearchController())
         _demonstrationFilter = State(initialValue: demonstrationFilter ?? ConversationDemonstrationFilter())
     }
@@ -204,7 +207,7 @@ struct WorkspaceView: View {
         .environment(\.looksOff, opensSlowly && !state.acceptsInput)
         .task(id: state.acceptsInput) {
             opensSlowly = false
-            guard !state.acceptsInput, (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            guard !state.acceptsInput, (try? await Task.sleep(for: slowOpening)) != nil else { return }
             opensSlowly = true
         }
         .focusedSceneValue(\.conversationSearch, conversationSearch)
