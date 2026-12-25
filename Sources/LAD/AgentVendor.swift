@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import os
 
 /// The installed agent that performs a project's design requests. Each project
 /// records its agent together with that agent's model and reasoning choice.
@@ -198,6 +197,16 @@ final class AgentConversation: @unchecked Sendable {
     var sessionID: String?
     /// Set while the session cache refers to the workspace.
     var keepsWorkspace = false
+    /// The design whose conversation it is; nil if it has no file, and once
+    /// another conversation replaced this one.
+    var project: AgentConversationKey?
+    /// Whether an open design continues it. The agent of a request that was
+    /// stopped by closing the design can still be ending.
+    var isOpen = false
+    /// Whether a request works in the session and its workspace, and the
+    /// requests waiting for it to end.
+    @MainActor private var isWorking = false
+    @MainActor private var waiting: [CheckedContinuation<Void, Never>] = []
     /// The last message the design had saved before the first request that
     /// did not reach the session. The session's knowledge ends at the latest
     /// user message up to this one; nil while every request reached it.
@@ -213,7 +222,6 @@ final class AgentConversation: @unchecked Sendable {
     init(vendor: AgentVendor, in directory: URL = FileManager.default.temporaryDirectory) throws {
         self.vendor = vendor
         workspace = directory.appendingPathComponent("LAD-\(vendor.displayName)-\(UUID().uuidString)", isDirectory: true)
-        Self.uses.withLock { $0[workspace.lastPathComponent, default: 0] += 1 }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
@@ -224,29 +232,31 @@ final class AgentConversation: @unchecked Sendable {
         self.workspace = workspace
         self.sessionID = sessionID
         keepsWorkspace = true
-        Self.uses.withLock { $0[workspace.lastPathComponent, default: 0] += 1 }
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    /// How many conversations use each workspace. A design that was closed and
-    /// opened again has a second one while the first one's task is still ending.
-    private static let uses = OSAllocatedUnfairLock(initialState: [String: Int]())
+    /// Returns when no other request works in the session. A stopped one does
+    /// until its agent ended, for about a second at most, and only then is it
+    /// known whether there is a session to continue.
+    @MainActor func beginRequest() async {
+        guard isWorking else { isWorking = true; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    @MainActor func endRequest() {
+        if waiting.isEmpty { isWorking = false } else { waiting.removeFirst().resume() }
+    }
 
     /// A kept workspace keeps only the agent's own files and environments:
     /// LAD restages its folders for every request, and the task's temporary
     /// files end with the conversation.
     deinit {
-        let name = workspace.lastPathComponent
-        let isUsed = Self.uses.withLock { uses in
-            uses[name] = uses[name].flatMap { $0 > 1 ? $0 - 1 : nil }
-            return uses[name] != nil
-        }
         let directory = workspace.deletingLastPathComponent()
         if !keepsWorkspace {
             // Its name is its own, so it can also be removed where it is.
             if !AgentWorkspaceRemoval.discard(workspace, in: directory) { AgentWorkspaceRemoval.removeLater(workspace) }
-        } else if !isUsed {
+        } else {
             for name in Self.restagedFolders + ["tmp"] {
                 AgentWorkspaceRemoval.discard(workspace.appendingPathComponent(name), in: directory)
             }

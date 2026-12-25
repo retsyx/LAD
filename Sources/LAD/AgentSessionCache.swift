@@ -49,6 +49,10 @@ final class AgentSessionCache {
     private let now: @Sendable () -> Date
     /// Most recently used first.
     private(set) var entries: [Entry] = []
+    /// The conversations still in memory: those of open designs, and of closed
+    /// ones whose agent is still ending.
+    private var conversations: [InMemory] = []
+    private struct InMemory { weak var conversation: AgentConversation? }
     private var indexURL: URL { directory.appendingPathComponent("sessions.json") }
 
     /// No conversation uses an unreferenced workspace before the cache that
@@ -77,7 +81,18 @@ final class AgentSessionCache {
     func conversation(for key: AgentConversationKey, vendor: AgentVendor) -> AgentConversation? {
         var changed = prune()
         defer { if changed { save() } }
-        guard let index = entries.firstIndex(where: { $0.key == key }) else { return nil }
+        let index = entries.firstIndex { $0.key == key }
+        let workspace = index.map { entries[$0].workspace }
+        if let conversation = conversations.lazy.compactMap(\.conversation).first(where: {
+            $0.project == key || $0.workspace.lastPathComponent == workspace
+        }) {
+            // Another open design continues it, so this one needs its own.
+            guard !conversation.isOpen else { return nil }
+            if conversation.vendor == vendor { return conversation }
+            conversation.project = nil
+            conversation.keepsWorkspace = false
+        }
+        guard let index else { return nil }
         let entry = entries[index]
         // A design keeps one conversation with one agent.
         if entry.vendor == vendor, let conversation = try? AgentConversation(vendor: vendor,
@@ -86,6 +101,7 @@ final class AgentSessionCache {
             conversation.failedRequests = entry.failedRequests ?? 0
             conversation.guidance = entry.guidance
             conversation.webPages = entry.webPages ?? []
+            use(conversation, for: key)
             return conversation
         }
         entries.remove(at: index)
@@ -93,9 +109,18 @@ final class AgentSessionCache {
         return nil
     }
 
+    /// The conversation is this design's from now on, also before the agent has
+    /// a session to keep.
+    func use(_ conversation: AgentConversation, for key: AgentConversationKey) {
+        conversation.project = key
+        conversations.removeAll { $0.conversation == nil || $0.conversation === conversation }
+        conversations.append(InMemory(conversation: conversation))
+    }
+
     /// Keeps the conversation's session for the design's next opening, under
     /// the design's current file; a renamed design keeps its workspace.
     func store(_ conversation: AgentConversation, for key: AgentConversationKey) {
+        use(conversation, for: key)
         guard let sessionID = conversation.sessionID else { return }
         let workspace = conversation.workspace.lastPathComponent
         entries.removeAll { $0.key == key || $0.workspace == workspace }

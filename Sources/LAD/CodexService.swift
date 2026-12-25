@@ -81,7 +81,9 @@ final class CodexService {
     private var activeJob: AgentTaskJob?
     private var activeWorkspace: URL?
     /// The open design's continuing agent conversation, if one has started.
-    private var conversation: AgentConversation?
+    private var conversation: AgentConversation? {
+        didSet { oldValue?.isOpen = false; conversation?.isOpen = true }
+    }
     /// This Mac's record of designs' conversations; without it a conversation
     /// lasts only while its design is open.
     private let sessions: AgentSessionCache?
@@ -239,6 +241,7 @@ final class CodexService {
         let continuing = try conversation ?? project.flatMap { sessions?.conversation(for: $0, vendor: vendor) }
             ?? newConversation(vendor)
         conversation = continuing
+        if let project { sessions?.use(continuing, for: project) }
 
         let userTexts = history.filter { $0.role == "user" }.map(\.content) + (repairing ? [] : [prompt])
 
@@ -246,13 +249,17 @@ final class CodexService {
         var agentOutcome: TaskOutcome?
 
         func runTurn(in conversation: AgentConversation, adding added: [AddedInformation] = []) async throws -> CodexProjectResult {
+            await conversation.beginRequest()
+            defer { conversation.endRequest() }
+            await additionsSettle()
+            try Task.checkCancellation()
             let directory = conversation.workspace
             let resumeID = conversation.sessionID
             agentOutcome = nil
             if resumeID != nil, conversation.unreceivedAfter == nil, let last = history.last?.id {
                 // Until the session takes this request in, its knowledge ends before it.
                 conversation.unreceivedAfter = last
-                if self.conversation === conversation, let project { sessions?.store(conversation, for: project) }
+                if let project = conversation.project { sessions?.store(conversation, for: project) }
             }
             let bridge: CADAgentBridge
             do {
@@ -517,10 +524,10 @@ final class CodexService {
                     data = try await withTaskCancellationHandler {
                         try await job.run(input: Data(text.utf8), imagePaths: input.images)
                     } onCancel: { job.cancel() }
-                    record(job, guidance: guidance, in: conversation, project: project, outcome: .completed)
+                    record(job, guidance: guidance, in: conversation, outcome: .completed)
                     agentOutcome = .completed
                 } catch is AgentNetworkAccessRevoked {
-                    record(job, guidance: guidance, in: conversation, project: project, outcome: .stopped)
+                    record(job, guidance: guidance, in: conversation, outcome: .stopped)
                     try Task.checkCancellation()
                     guard !stopsAfterDelivery else { throw CancellationError() }
                     if job.receivedRequest { input = ("", []); opens = false }
@@ -537,7 +544,7 @@ final class CodexService {
                     // Stopped and failed tasks leave the agent's session intact, so
                     // the design's next request continues it.
                     let outcome: TaskOutcome = error is CodexError ? .failed : .stopped
-                    record(job, guidance: guidance, in: conversation, project: project, outcome: outcome)
+                    record(job, guidance: guidance, in: conversation, outcome: outcome)
                     agentOutcome = outcome
                     guard case CodexError.signInRequired(let detail) = error else { throw error }
                     throw CodexError.signInRequired("Configuration and sign-in are required. Complete setup in your installed app or CLI, then try again.\n\n\(String(detail.suffix(1_600)))")
@@ -582,8 +589,8 @@ final class CodexService {
         } catch let unavailable as AgentConversationUnavailable where continuing.sessionID != nil {
             // A resumed session that is gone, full or refused cannot take this
             // request; a new one can. A new session would fail the same way.
-            try Task.checkCancellation()
             await additionsSettle()
+            try Task.checkCancellation()
             let title = switch unavailable.reason {
             case .missing: "Earlier session not resumed"
             case .full: "Session context full"
@@ -594,12 +601,13 @@ final class CodexService {
                 output: String(unavailable.detail.suffix(2_400)) + "\n\nThe request continues in a new session."))
             let fresh = try newConversation(vendor)
             conversation = fresh
+            if let project { sessions?.use(fresh, for: project) }
             return try await runTask(in: fresh, adding: addedInformation)
         } catch let failure where agentOutcome == .failed && continuing.failedRequests >= 2 {
             // The session keeps failing its requests, or cannot be resumed. A new
             // session that completes this one replaces it; otherwise it continues.
-            try Task.checkCancellation()
             await additionsSettle()
+            try Task.checkCancellation()
             onActivity(ProjectActivityEvent(id: "server:conversation:\(UUID().uuidString)", category: "lifecycle",
                 title: "Session failed again", status: "failed",
                 output: String(failure.localizedDescription.suffix(2_400)) + "\n\nThe request runs once more in a new session."))
@@ -618,7 +626,7 @@ final class CodexService {
                     if addedInformation.count > carried.count, continuing.unreceivedAfter == nil {
                         continuing.unreceivedAfter = history.last?.id
                     }
-                    if self.conversation === continuing, let project { sessions?.store(continuing, for: project) }
+                    if let project = continuing.project { sessions?.store(continuing, for: project) }
                 }
                 throw error
             }
@@ -663,10 +671,10 @@ final class CodexService {
 
     /// Notes how the task left the agent's thread or session. The design's
     /// conversation keeps it for the next request, and on this Mac for the
-    /// design's next opening.
-    private func record(_ job: AgentTaskJob, guidance: AgentGuidance, in conversation: AgentConversation, project: AgentConversationKey?,
-                        outcome: TaskOutcome) {
-        if let id = job.conversationID { conversation.sessionID = id }
+    /// design's next opening, also when closing the design stopped the task.
+    private func record(_ job: AgentTaskJob, guidance: AgentGuidance, in conversation: AgentConversation, outcome: TaskOutcome) {
+        // The agent does not keep a session that took no request.
+        if job.receivedRequest, let id = job.conversationID { conversation.sessionID = id }
         if !job.foundWebPages.isEmpty { conversation.webPages = job.foundWebPages }
         if job.receivedRequest {
             conversation.unreceivedAfter = nil
@@ -680,7 +688,7 @@ final class CodexService {
         case .failed where conversation.sessionID != nil: conversation.failedRequests += 1
         case .failed, .stopped: break
         }
-        if self.conversation === conversation, let project { sessions?.store(conversation, for: project) }
+        if let project = conversation.project { sessions?.store(conversation, for: project) }
     }
 
     /// Makes a new session that completed a request the design's session kept
@@ -706,6 +714,7 @@ final class CodexService {
     /// once no task still uses it.
     private func discard(_ conversation: AgentConversation) {
         conversation.keepsWorkspace = false
+        conversation.project = nil
         sessions?.forget(conversation)
         if self.conversation === conversation { self.conversation = nil }
     }

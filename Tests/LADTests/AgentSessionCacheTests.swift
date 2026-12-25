@@ -187,6 +187,38 @@ final class AgentSessionCacheTests: XCTestCase {
         XCTAssertNil(cache.conversation(for: project, vendor: .codex), "A design keeps one conversation with one agent.")
     }
 
+    /// Its agent can still be ending when a design is closed and opened again.
+    /// Two conversations in one workspace would work in it at once.
+    @MainActor
+    func testAWorkspaceHasOneConversationInMemory() throws {
+        let cache = AgentSessionCache(directory: try cacheDirectory())
+        let project = AgentConversationKey(path: "/Designs/Bracket.lad", projectID: UUID())
+        let copy = AgentConversationKey(path: "/Designs/Mount.lad", projectID: project.projectID)
+        for session in [nil, "s1"] {
+            let first = try AgentConversation(vendor: .codex, in: cache.directory)
+            first.isOpen = true
+            first.sessionID = session
+            cache.store(first, for: project)
+            XCTAssertEqual(cache.entries.count, session == nil ? 0 : 1)
+            XCTAssertNil(cache.conversation(for: project, vendor: .codex), "Another window continues it.")
+            first.isOpen = false
+            XCTAssertTrue(cache.conversation(for: project, vendor: .codex) === first)
+
+            // Saved as another file, it leaves the first file's design without one.
+            cache.use(first, for: copy)
+            first.isOpen = true
+            XCTAssertNil(cache.conversation(for: project, vendor: .codex))
+            XCTAssertNil(cache.conversation(for: copy, vendor: .codex))
+
+            // The other agent replaces it, whatever becomes of its request.
+            first.isOpen = false
+            XCTAssertNil(cache.conversation(for: copy, vendor: .claude))
+            XCTAssertNil(first.project)
+            XCTAssertFalse(first.keepsWorkspace)
+            XCTAssertNil(cache.conversation(for: copy, vendor: .codex))
+        }
+    }
+
     @MainActor
     private func conversation(in cache: AgentSessionCache, session: String) throws -> AgentConversation {
         let conversation = try AgentConversation(vendor: .codex, in: cache.directory)

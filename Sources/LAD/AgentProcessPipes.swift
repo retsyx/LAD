@@ -181,15 +181,16 @@ final class AgentProcessPipes {
     }
 
     /// Close input, ask the process to exit and kill it if it is still running
-    /// half a second later. `terminate` lets a job synchronize with its own
-    /// cancellation.
+    /// half a second later. A killed process that the system cannot end does
+    /// nothing any more, so nothing waits for it longer than a second.
+    /// `terminate` lets a job synchronize with its own cancellation.
     func shutdown(terminate: () -> Void) {
         try? input.fileHandleForWriting.close()
         terminate()
         if !hasExited, exitSignal.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
             Darwin.kill(process.processIdentifier, SIGKILL)
+            _ = exitSignal.wait(timeout: .now() + 1)
         }
-        process.waitUntilExit()
         try? output.fileHandleForReading.close()
         try? errors.fileHandleForReading.close()
     }

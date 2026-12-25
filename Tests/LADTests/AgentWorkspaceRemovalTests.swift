@@ -45,22 +45,6 @@ final class AgentWorkspaceRemovalTests: XCTestCase {
         try assertUntouched(outside)
     }
 
-    /// Its task can still be ending when a design is closed and opened again.
-    func testAConversationThatEndsLeavesTheFoldersOfTheSameWorkspaceReopened() async throws {
-        let directory = try folder()
-        var first: AgentConversation? = try AgentConversation(vendor: .codex, in: directory)
-        first?.keepsWorkspace = true
-        let workspace = try XCTUnwrap(first).workspace
-        var second: AgentConversation? = try AgentConversation(vendor: .codex, workspace: workspace, sessionID: "s1")
-        try second?.prepareForRequest()
-        try manager.createDirectory(at: workspace.appendingPathComponent("context"), withIntermediateDirectories: false)
-        first = nil
-        XCTAssertEqual(contents(workspace), [".cache", "context", "tmp"])
-        second = nil
-        XCTAssertEqual(contents(workspace), [".cache"])
-        try await waitUntilEmpty(directory, but: [workspace.lastPathComponent])
-    }
-
     func testWhatARemovalLeftIsRemovedWhenTheCacheLoadsAgain() async throws {
         let directory = try folder(), outside = try folder(named: "outside")
         let cache = AgentSessionCache(directory: directory)
