@@ -368,6 +368,37 @@ for t in triangles:
         self.assertGreater(a['geometry']['mesh_to_cad']['area_weighted_rms'],b['geometry']['mesh_to_cad']['area_weighted_rms'])
         self.assertEqual(before,[BRep_Tool.Triangulation_s(f.wrapped,TopLoc_Location()) is None for f in original.Faces()])
 
+    def test_large_triangles_are_sampled_all_over_and_the_same_way_every_time(self):
+        plate=cq.Workplane().box(100,60,10,centered=False);boss=plate.faces('>Z').workplane().center(-20,5).circle(6).extrude(12).val()
+        grid=np.stack(np.meshgrid(np.arange(1,100,2),np.arange(1,60,2)),axis=-1).reshape(-1,2)
+        for name,shape,free in (('plate',plate.val(),np.full(len(grid),True)),('finely drawn boss',boss,np.hypot(grid[:,0]-30,grid[:,1]-35)>7)):
+            with self.subTest(name):
+                context=context_for(shape);report=compare(context,target(shape,context))
+                # Discs of 0.4 of this radius around 256 places have the area of the surface.
+                reach=2.5*math.sqrt(sum(face.Area() for face in shape.Faces())/256/math.pi)
+                for rows in (report['source_samples'],report['geometry']['cad_to_mesh']['samples']):
+                    positions=np.asarray([row['position'] for row in rows]);self.assertGreaterEqual(len(rows),256)
+                    self.assertGreaterEqual(len(np.unique(positions.round(6),axis=0)),256);self.assertEqual(len({row['id'] for row in rows}),len(rows))
+                    for height in (0,10):
+                        there=positions[np.abs(positions[:,2]-height)<1e-6][:,:2];apart=np.linalg.norm(grid[free][:,None]-there[None],axis=2).min(axis=1)
+                        self.assertLess(apart.max(),reach)
+                self.assertEqual(compare(context,target(shape,context))['source_samples'],report['source_samples'])
+
+    def test_a_shallow_pocket_in_a_large_face_is_found_wherever_it_is(self):
+        plate=cq.Workplane().box(100,60,10,centered=False).cut(cq.Workplane('XY',origin=(88,48,0)).circle(5).extrude(20)).val();context=context_for(plate,.05)
+        for x in range(12,76,9):
+            for y in (12,30,48):
+                with self.subTest(x=x,y=y):
+                    direction=compare(context,target(plate.cut(cq.Solid.makeCylinder(9,.5,cq.Vector(x,y,9.5))),context))['geometry']['mesh_to_cad']
+                    self.assertTrue(direction['residual_regions']);self.assertLessEqual(direction['sampled_max'],.5+1e-6)
+
+    def test_the_mean_deviation_of_a_coarse_cylinder_is_the_exact_one(self):
+        context=cylinder_reference();report=compare(context,target(cq.Solid.makeCylinder(1,2),context))
+        # 24 flat sides 2 high, between two flat ends. Their middle is cos(pi/24) from the axis.
+        near,half=math.cos(math.pi/24),math.sin(math.pi/24);across=(np.arange(100000)+.5)/100000*half
+        side=np.mean((1-np.hypot(near,across))**2);areas=np.asarray([24*2*half*2,2*24*near*half])
+        self.assertAlmostEqual(report['geometry']['mesh_to_cad']['area_weighted_rms']/math.sqrt(side*areas[0]/areas.sum()),1,delta=.03)
+
     def test_interior_rational_bulge_is_not_certified_from_matching_corners(self):
         from OCP.Geom import Geom_BezierSurface
         from OCP.TColgp import TColgp_Array2OfPnt

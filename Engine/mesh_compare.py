@@ -117,6 +117,28 @@ def _scope(context,source,scope,resolve):
     return np.asarray(ids,int),clipped,False,{"source_triangle_ids":ids,"cad_face_refs":refs,"source_selection_rule":"samples lie in the selected region, also within clipped triangles","target_rule":"source points search the complete exposed CAD boundary; reverse CAD scope remains explicit"}
 
 
+def _spread(areas,corners,budget):
+    """Samples in proportion to area, spread over the inside of each triangle: the triangle and barycentric weights of each.
+
+    `corners` gives the corners of the triangles with these indices.
+
+    A triangle with n samples has one in each of n strips of equal area, from the
+    far corner to the shortest side. Steps of the golden ratio set the places
+    along the strips, so that neighbours lie apart whatever n is. Where they start
+    differs, or triangles with only one sample would all have it in the middle,
+    where the facets of a round surface are farthest from it.
+    """
+    total=float(areas.sum())
+    if not total>0:
+        picks=np.linspace(0,len(areas)-1,min(budget,len(areas)),dtype=int);return picks,np.full((len(picks),3),1/3),0.
+    picks=np.searchsorted(np.cumsum(areas),(np.arange(budget)+.5)*total/budget);rows=np.arange(budget)
+    first=np.searchsorted(picks,picks);place=rows-first;count=np.bincount(picks)[picks]
+    down=np.sqrt((place+.5+((.5+first*.5698402909980532)%1-.5)/count)/count);across=(.5+first*.7548776662466927+place*(math.sqrt(5)-1)/2)%1
+    points=corners(picks);far=np.argmin(np.linalg.norm(np.roll(points,-1,axis=1)-np.roll(points,1,axis=1),axis=2),axis=1)
+    weights=np.empty((budget,3));weights[rows,far]=1-down;weights[rows,(far+1)%3]=down*(1-across);weights[rows,(far+2)%3]=down*across
+    return picks,weights,total/budget
+
+
 def _source_samples(source,ids,budget,clipped):
     if not len(ids):return []
     # Whole triangles, or for a clipped one the triangles of its selected parts.
@@ -128,11 +150,9 @@ def _source_samples(source,ids,budget,clipped):
     def sample(cell,bary,stratum,weight):
         if corners is not None:bary=(np.asarray(bary)@corners[cell]).tolist()
         tid=int(cells[cell]);return {"triangle_id":tid,"barycentric":bary,"position":(np.asarray(bary)@source.faces[tid]).tolist(),"stratum":stratum,"area_weight":weight}
-    total=float(areas.sum());count=min(budget,len(cells)*3)
-    picks=np.searchsorted(np.cumsum(areas),(np.arange(count)+.5)*total/count) if total>0 else np.linspace(0,len(cells)-1,count,dtype=int)
-    # Interior barycentrics change deterministically within each triangle,
-    # including centroids. They never substitute vertices for area evidence.
-    rows=[sample(cell,[1/3,1/3,1/3] if index%3==0 else [.6,.2,.2] if index%3==1 else [.2,.6,.2],"area",total/count) for index,cell in enumerate(picks)]
+    # Interior points never substitute vertices for area evidence.
+    picks,barys,weight=_spread(areas,lambda picks:source.faces[cells[picks]] if corners is None else corners[picks]@source.faces[cells[picks]],budget)
+    rows=[sample(cell,bary,"area",weight) for cell,bary in zip(picks.tolist(),barys.tolist())]
     largest={}
     for cell,tid in enumerate(cells.tolist()):
         if tid not in largest or areas[cell]>areas[largest[tid]]:largest[tid]=cell
@@ -175,27 +195,26 @@ def _cad_samples(shape,refs,budget,span):
             node_ids=poly.Triangle(index).Get();points=np.asarray([poly.Node(i).Transformed(transform).Coord() for i in node_ids]);area=float(np.linalg.norm(np.cross(points[1]-points[0],points[2]-points[0]))/2)
             cells.append((fi,index,node_ids,points,area,poly,adaptor))
     if not cells:return [],{"complete":False,"reason":"No sampling cells"}
-    areas=np.asarray([c[4] for c in cells]);total=float(areas.sum());count=min(budget,len(cells))
-    picks=np.searchsorted(np.cumsum(areas),(np.arange(count)+.5)*total/count) if total>0 else np.arange(count)
-    selected=[(int(i),total/count,"area") for i in picks]
+    picks,barys,weight=_spread(np.asarray([c[4] for c in cells]),lambda picks:np.asarray([cells[i][3] for i in picks]),budget)
+    selected=[(i,bary,weight,"area") for i,bary in zip(picks.tolist(),barys)]
     face_cells={}
     for i,c in enumerate(cells):face_cells.setdefault(c[0],[]).append(i)
     ordered=sorted(face_cells,key=lambda fi:-sum(cells[i][4] for i in face_cells[fi]))
     for fi in ordered[:max(1,budget//2)]:
         choices=face_cells[fi]
-        selected.append((max(choices,key=lambda i:cells[i][4]),0.,"face_guard"))
+        selected.append((max(choices,key=lambda i:cells[i][4]),np.full(3,1/3),0.,"face_guard"))
     rows=[]
-    for index,weight,stratum in selected:
+    for index,bary,weight,stratum in selected:
         fi,triangle,node_ids,points,area,poly,adaptor=cells[index];face=faces[fi]
-        point=points.mean(axis=0);uv=None
+        point=bary@points;uv=None
         if poly.HasUVNodes():
-            uv=np.asarray([poly.UVNode(i).Coord() for i in node_ids]).mean(axis=0)
+            uv=bary@np.asarray([poly.UVNode(i).Coord() for i in node_ids])
             classifier=BRepClass_FaceClassifier(face.wrapped,gp_Pnt2d(*uv),1e-9)
             if classifier.State() in (TopAbs_IN,TopAbs_ON):point=np.asarray(adaptor.Value(*uv).Coord())
             else:uv=None
         if uv is None:
             distance,witness,_=_nearest_cad(point,face,[face],[refs[fi]]);point=np.asarray(witness)
-        rows.append({"id":"cad-sample-"+canonical_digest([refs[fi],triangle,stratum])[:20],"cad_entity_ref":refs[fi],"position":point.tolist(),"uv":uv.tolist() if uv is not None else None,"stratum":stratum,"area_weight":weight})
+        rows.append({"id":"cad-sample-"+canonical_digest([refs[fi],triangle,bary.tolist(),stratum])[:20],"cad_entity_ref":refs[fi],"position":point.tolist(),"uv":uv.tolist() if uv is not None else None,"stratum":stratum,"area_weight":weight})
     return rows,{"complete":False,"method":"isolated acceleration triangulation chooses UV/trim-valid native surface samples; no meshing-error certificate","sampling_deflection":max(span/180,.002),"sampled_face_refs":sorted({r["cad_entity_ref"] for r in rows}),"face_count":len(faces)}
 
 

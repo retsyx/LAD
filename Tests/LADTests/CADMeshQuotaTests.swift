@@ -231,7 +231,9 @@ final class CADMeshQuotaTests: XCTestCase {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             session = CADMeshSession(workspace: try CADAgentWorkspace(directory: root), recordLimit: recordLimit, nativeLimit: nativeLimit, fileLimit: fileLimit)
             try write(Self.box(size: size, height: 4), "source.json")
-            try write(["reference_interpretation": ["material": "oriented_closed_boundary", "nesting": "single_component"]], "policy.json")
+            // Few samples keep a comparison about as small as the other records, so that the limits of these tests decide between them.
+            try write(["reference_interpretation": ["material": "oriented_closed_boundary", "nesting": "single_component"],
+                       "compare_policy": ["preview_samples": 48]], "policy.json")
         }
 
         deinit { try? FileManager.default.removeItem(at: root) }
