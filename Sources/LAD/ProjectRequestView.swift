@@ -251,14 +251,15 @@ struct ProjectRequestView: Codable, Sendable, Equatable, Identifiable {
         func path(_ values: [String]) -> Bool {
             !values.isEmpty && values.count <= 64 && values.allSatisfy { text($0) }
         }
-        func vector(_ values: [Double]?, count: Int = 3) -> Bool {
-            values.map { $0.count == count && $0.allSatisfy { $0.isFinite && abs($0) <= 1_000_000.1 } } ?? true
+        func vector(_ values: [Double]?, count: Int = 3, within limit: Double = 1_000_000.1) -> Bool {
+            values.map { $0.count == count && $0.allSatisfy { $0.isFinite && abs($0) <= limit } } ?? true
         }
         func nonnegative(_ value: Double?) -> Bool { value.map { $0.isFinite && $0 >= 0 } ?? true }
         func anchor(_ value: ProjectSelectionAnchor?) -> Bool {
             guard let value else { return true }
             return (value.geometryType.map { text($0, maximum: 64) } ?? true) &&
-                [value.position, value.center, value.normal, value.axis, value.direction, value.startPoint, value.endPoint].allSatisfy { vector($0) } &&
+                [value.position, value.normal, value.axis, value.direction, value.startPoint, value.endPoint].allSatisfy { vector($0) } &&
+                vector(value.center, within: CADMeasurements.sizeLimit) &&
                 [value.radius, value.majorRadius, value.minorRadius, value.length, value.area, value.volume].allSatisfy(nonnegative) &&
                 vector(value.bounds, count: 6) && (value.bounds.map { bounds in (0..<3).allSatisfy { bounds[$0] <= bounds[$0 + 3] } } ?? true)
         }

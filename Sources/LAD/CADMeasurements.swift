@@ -167,13 +167,15 @@ enum CADMeasurements {
         func coordinates(_ values: [Double]) -> Bool { values.allSatisfy { abs($0) <= coordinateLimit } }
         func point(_ values: [Double]) -> Bool { values.count == 3 && coordinates(values) }
         func optionalPoint(_ values: [Double]?) -> Bool { values.map(point) ?? true }
+        // The center of an almost flat arc is far from the design.
+        func center(_ values: [Double]) -> Bool { values.count == 3 && values.allSatisfy { abs($0) <= sizeLimit } }
         func size(_ value: Double) -> Bool { value >= 0 && value <= sizeLimit }
         func positive(_ value: Double) -> Bool { value > 0 && value <= sizeLimit }
         func optionalPositive(_ value: Double?) -> Bool { value.map(positive) ?? true }
         return topology.vertices.allSatisfy({ point($0.position) }) &&
             topology.edges.allSatisfy({ edge in
                 size(edge.length) && edge.polyline.allSatisfy(point) && optionalPositive(edge.radius) && optionalPositive(edge.diameter) &&
-                optionalPositive(edge.majorRadius) && optionalPositive(edge.minorRadius) && optionalPoint(edge.center) && optionalPoint(edge.axis) &&
+                optionalPositive(edge.majorRadius) && optionalPositive(edge.minorRadius) && (edge.center.map(center) ?? true) && optionalPoint(edge.axis) &&
                 optionalPoint(edge.direction) && optionalPoint(edge.startPoint) && optionalPoint(edge.endPoint) &&
                 optionalPoint(edge.middle) &&
                 (edge.sweepDegrees.map { $0 >= 0 && $0 <= 360.0001 } ?? true)

@@ -151,6 +151,37 @@ final class CADMeasurementTests: XCTestCase {
         XCTAssertNoThrow(try CADMeasurements.validateTopology(large))
     }
 
+    func testTheCenterOfAnAlmostFlatArcIsFarFromTheDesign() throws {
+        // A crown of 0.1 over 1,000: the radius is (500² + 0.1²) / 0.2.
+        let radius = 1_250_000.05, center = [0, 20.1 - 1_250_000.05, 0]
+        var mesh = preview()
+        mesh.topology!.edges[0] = CADEdge(id: id(.edge, 0), type: "CIRCLE", length: 1_000.0000266666, polyline: [[-500, 20, 0], [0, 20.1, 0], [500, 20, 0]],
+                                          radius: radius, diameter: 2 * radius, center: center, axis: [0, 0, 1], startPoint: [-500, 20, 0],
+                                          endPoint: [500, 20, 0], middle: [0, 20.1, 0], sweepDegrees: 0.0458366, closed: false)
+        XCTAssertNoThrow(try CADMeasurements.validateTopology(mesh))
+        let report = try CADMeasurements.report(mesh, features: [id(.edge, 0)], solids: [])
+        XCTAssertEqual(try values(report, "edge:0:0:radius"), [radius])
+        XCTAssertEqual(try values(report, "edge:0:0:center"), center)
+        XCTAssertEqual(try values(report, "edge:0:0:chord"), [1_000])
+
+        func assertRefused(_ name: String, _ change: (inout CADTopology) -> Void) {
+            var invalid = mesh
+            change(&invalid.topology!)
+            XCTAssertThrowsError(try CADMeasurements.validateTopology(invalid), name)
+        }
+        // What lies on the geometry stays within the coordinates of a design.
+        assertRefused("start") { $0.edges[0].startPoint = center }
+        assertRefused("end") { $0.edges[0].endPoint = center }
+        assertRefused("middle") { $0.edges[0].middle = center }
+        assertRefused("polyline") { $0.edges[0].polyline[1] = center }
+        assertRefused("vertex") { $0.vertices[0].position = center }
+        assertRefused("face") { $0.faces[1].center = center }
+        for huge in [1e25, 1e200, .infinity, .nan] {
+            for axis in 0..<3 { assertRefused("center \(huge)") { $0.edges[0].center![axis] = huge } }
+        }
+        assertRefused("two coordinates") { $0.edges[0].center = [0, 0] }
+    }
+
     func testFeaturesAreFoundInAnyOrder() throws {
         // As a build lists them, and as they are measured in a pose.
         let built = CADTopology(

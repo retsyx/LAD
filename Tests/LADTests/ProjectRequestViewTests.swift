@@ -81,6 +81,27 @@ final class ProjectRequestViewTests: XCTestCase {
         }
     }
 
+    func testAnAlmostFlatArcCanBeSelectedForARequest() throws {
+        // Its center is far away, though its ends and all else are on the design.
+        let radius = 1_250_000.05, center = [0, 20.1 - 1_250_000.05, 0]
+        var mesh = preview()
+        mesh.topology!.edges[0] = CADEdge(id: feature(.edge), type: "CIRCLE", length: 1_000.0000266666, polyline: [[-500, 20, 0], [500, 20, 0]],
+                                          radius: radius, center: center, axis: [0, 0, 1], startPoint: [-500, 20, 0], endPoint: [500, 20, 0])
+        let selection = ProjectRequestView.capture(revisionID: UUID(), preview: mesh, nodes: hierarchy(), selectedSolids: [], selectedNodeIDs: [],
+                                                   selectedFeatures: [feature(.edge)])
+        XCTAssertNoThrow(try selection.validate())
+        let project = LADProject(messages: [ChatMessage(role: "user", content: "Flatten this edge", requestView: selection)], revisions: [], selectedRevisionID: nil)
+        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages[0].requestView?.features[0].anchor?.center, center)
+        var invalid = selection
+        invalid.features[0].anchor?.startPoint = center
+        XCTAssertThrowsError(try invalid.validate())
+        for coordinate in [1e25, .infinity, .nan] {
+            invalid = selection
+            invalid.features[0].anchor?.center = [0, coordinate, 0]
+            XCTAssertThrowsError(try invalid.validate())
+        }
+    }
+
     func testInvalidSelectionsCannotEnterAProjectArchive() throws {
         let original = try XCTUnwrap(ProjectRequestView.capture(revisionID: UUID(), preview: preview(),
             nodes: hierarchy(), selectedSolids: [0], selectedNodeIDs: [], selectedFeatures: [feature(.vertex)]))
