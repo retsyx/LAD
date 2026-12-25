@@ -79,16 +79,21 @@ enum SourceImport {
 
     /// Keeps the image's exact bytes, whatever its format or orientation, and
     /// names it after the format they hold. TIFF and BMP are usually
-    /// uncompressed, so they become an upright PNG. No image payload is
-    /// converted into prompt text.
+    /// uncompressed, so they become an upright PNG. An SVG becomes a PNG of
+    /// its drawing, for which this must run in the background. No image
+    /// payload is converted into prompt text.
     static func imageAttachment(data: Data, name: String = "Pasted image", path: String? = nil) throws -> SourceAttachment {
-        let info = try imageSource(data)
+        let named = UTType(filenameExtension: ((path ?? name) as NSString).pathExtension)
+        var data = data
+        if isSVG(data, named: named) {
+            guard data.count <= maximumImageFileBytes else { throw imageIsTooLarge }
+            data = try png(SVGPicture.draw(data))
+        }
+        let info = try imageSource(data, named: named)
         let bytes: Data
         let ext: String
         if info.type != .tiff, info.type != .bmp {
-            guard data.count <= maximumImageFileBytes else {
-                throw LADError.message("Choose an image no larger than \(maximumImageFileBytes / 1_048_576) MiB.")
-            }
+            guard data.count <= maximumImageFileBytes else { throw imageIsTooLarge }
             guard let suffix = info.type == .jpeg ? "jpg" : info.type.preferredFilenameExtension else {
                 throw LADError.message("The image's format is not supported.")
             }
@@ -103,15 +108,7 @@ enum SourceImport {
             guard let image = thumbnail(info.source, maximumDimension: max(info.width, info.height)) else {
                 throw LADError.message("The image could not be decoded.")
             }
-            let encoded = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil) else {
-                throw LADError.message("The image could not be prepared for the prompt.")
-            }
-            CGImageDestinationAddImage(destination, image, nil)
-            guard CGImageDestinationFinalize(destination) else {
-                throw LADError.message("The image could not be prepared for the prompt.")
-            }
-            bytes = encoded as Data
+            bytes = try png(image)
             ext = "png"
             guard bytes.count <= maximumImageFileBytes else {
                 throw LADError.message("This image is larger than \(maximumImageFileBytes / 1_048_576) MiB as a PNG. Attach it as a JPEG or HEIC file instead.")
@@ -168,19 +165,45 @@ enum SourceImport {
         }
     }
 
-    private static func imageSource(_ data: Data) throws -> (source: CGImageSource, type: UTType, width: Int, height: Int) {
-        guard !data.isEmpty, data.count <= maximumUncompressedImageFileBytes else {
-            throw LADError.message("Choose an image no larger than \(maximumImageFileBytes / 1_048_576) MiB.")
+    private static let imageIsTooLarge = LADError.message("Choose an image no larger than \(maximumImageFileBytes / 1_048_576) MiB.")
+
+    private static func isSVG(_ data: Data, named: UTType?) -> Bool {
+        guard !data.isEmpty, CGImageSourceCreateWithData(data as CFData, nil).flatMap(CGImageSourceGetType) == nil else { return false }
+        return named?.conforms(to: .svg) == true || SVGPicture.isSVG(data)
+    }
+
+    private static func png(_ image: CGImage) throws -> Data {
+        let encoded = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil) else {
+            throw LADError.message("The image could not be prepared for the prompt.")
         }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw LADError.message("The image could not be prepared for the prompt.")
+        }
+        return encoded as Data
+    }
+
+    /// `named` is the type the image's name stands for.
+    private static func imageSource(_ data: Data, named: UTType?) throws -> (source: CGImageSource, type: UTType, width: Int, height: Int) {
+        guard !data.isEmpty else { throw LADError.message("The image is empty.") }
+        guard data.count <= maximumUncompressedImageFileBytes else { throw imageIsTooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0, let sourceType = CGImageSourceGetType(source),
-              let type = UTType(sourceType as String), type.conforms(to: .image),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let type = UTType(sourceType as String), type.conforms(to: .image) else {
+            let decoded = CGImageSourceCopyTypeIdentifiers() as? [String] ?? []
+            guard let named, named.conforms(to: .image), !decoded.contains(named.identifier) else {
+                throw LADError.message("The file is damaged or not an image.")
+            }
+            throw LADError.message("LAD can't read this kind of image: \(named.localizedDescription ?? named.identifier). Attach it as a PNG or JPEG instead.")
+        }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
-              let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
-              width > 0, height > 0, width <= maximumImageDimension, height <= maximumImageDimension,
-              width <= maximumImagePixels / height else {
-            throw LADError.message("The image is unreadable or exceeds the supported image dimensions.")
+              let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue, width > 0, height > 0 else {
+            throw LADError.message("The image is damaged.")
+        }
+        guard width <= maximumImageDimension, height <= maximumImageDimension, width <= maximumImagePixels / height else {
+            throw LADError.message("The image is \(width.formatted()) × \(height.formatted()) pixels. Choose one with at most \(maximumImageDimension.formatted()) on a side and \(maximumImagePixels / 1_000_000) million in all.")
         }
         let orientation = (properties[kCGImagePropertyOrientation as String] as? NSNumber)?.intValue ?? 1
         guard (1...8).contains(orientation) else { throw LADError.message("The image has invalid orientation metadata.") }

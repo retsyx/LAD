@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import UniformTypeIdentifiers
 import XCTest
 @testable import LAD
 
@@ -147,6 +148,33 @@ final class SourceImportTests: XCTestCase {
         }
         XCTAssertThrowsError(try SourceImport.load(urls: [URL(string: "https://example.com/part.fs")!]))
         XCTAssertThrowsError(try SourceImport.load(urls: [URL(string: "file://other-computer/tmp/part.fs")!]))
+    }
+
+    /// macOS counts many formats as images that it doesn't decode.
+    @MainActor
+    func testAnImageThatCannotBeAttachedIsRefusedForItsOwnReason() async throws {
+        let directory = try temporaryDirectory(), png = try ImageAttachmentTestImage.png(.systemRed)
+        // The size in a PNG's header, with the header's checksum.
+        func resized(_ header: [UInt8]) -> Data { png.prefix(16) + Data(header) + png.dropFirst(33) }
+        let damaged = "The file is damaged or not an image."
+        let images: [(String, Data, String)] = [
+            ("part.ai", Data("%PDF-1.6\n%âãÏÓ\n".utf8), "LAD can't read this kind of image: \(try XCTUnwrap(UTType("com.adobe.illustrator.ai-image")?.localizedDescription)). Attach it as a PNG or JPEG instead."),
+            ("part.xbm", Data("#define part_width 8\n".utf8), "LAD can't read this kind of image: \(try XCTUnwrap(UTType("public.xbitmap-image")?.localizedDescription)). Attach it as a PNG or JPEG instead."),
+            ("notes.png", Data("not an image".utf8), damaged), ("short.jpg", Data([0xFF]), damaged), ("empty.png", Data(), "The image is empty."),
+            ("empty.svg", Data(), "The image is empty."),
+            ("wide.png", resized([0, 0, 0x4E, 0x20, 0, 0, 0, 10, 8, 6, 0, 0, 0, 0x51, 0x73, 0x6E, 0x4D]),
+             "The image is \(20_000.formatted()) × 10 pixels. Choose one with at most \(16_384.formatted()) on a side and 64 million in all."),
+            ("text.svg", Data("not a drawing".utf8), "The SVG could not be drawn. It is damaged or not an SVG drawing.")
+        ]
+        for (name, bytes, reason) in images {
+            let file = directory.appendingPathComponent(name)
+            try bytes.write(to: file)
+            XCTAssertTrue(SourceImport.isImageURL(file), name)
+            do {
+                _ = try await Task.detached { try SourceImport.load(urls: [file]) }.value
+                XCTFail("Loaded \(name).")
+            } catch { XCTAssertEqual(error.localizedDescription, "\(reason)\n\n\(file.resolvingSymlinksInPath().path)") }
+        }
     }
 
     func testRejectsDirectoriesPipesAndOversizeSourcesWithoutBlocking() throws {

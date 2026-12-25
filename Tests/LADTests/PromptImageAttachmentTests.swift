@@ -322,6 +322,85 @@ final class PromptImageAttachmentTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(below).redComponent, 0.35)
     }
 
+    /// Programs that draw put SVG on the clipboard. An SVG file is an image too,
+    /// wherever it is pasted or dropped.
+    @MainActor
+    func testAPastedOrDroppedSVGIsAttached() async throws {
+        let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#.utf8)
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("Icon.svg"), compressed = directory.appendingPathComponent("Icon.svgz")
+        try svg.write(to: file)
+        try svg.write(to: compressed)
+        let type = NSPasteboard.PasteboardType("public.svg-image")
+        let markup = String(decoding: svg, as: UTF8.self)
+        for (name, items, images, files, text) in [
+            ("SVG data", [[(type, svg as Any)]], [svg], [], ""),
+            ("SVG data and its uncompressed picture", [[(.tiff, Data("a picture".utf8)), (type, svg)]], [svg], [], ""),
+            ("SVG data and a picture", [[(type, svg), (.png, try png(.systemRed))]], [try png(.systemRed)], [], ""),
+            ("SVG data and text", [[(type, svg), (.string, markup)]], [], [], markup),
+            ("SVG files", [[(.fileURL, file.absoluteString)], [(.fileURL, compressed.absoluteString)]], [], [file, compressed], "")
+        ] as [(String, [[(NSPasteboard.PasteboardType, Any)]], [Data], [URL], String)] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            Copied(name: name, items: items).write(to: board)
+            for drops in [false, true] {
+                let fixture = NativeEditorFixture()
+                defer { fixture.close() }
+                var received: [Data] = [], attached: [URL] = []
+                if drops {
+                    fixture.region.readText = { fixture.editor.string }
+                    fixture.region.writeText = { fixture.editor.string = $0 }
+                    fixture.region.onAttachImages = { received += $0.map(\.data) }
+                    fixture.region.onAttachFiles = { attached += $0 }
+                    let drag = PromptImageDraggingInfo(pasteboard: board, window: fixture.window)
+                    XCTAssertEqual(fixture.region.draggingEntered(drag), .copy, name)
+                    XCTAssertTrue(fixture.region.performDragOperation(drag), name)
+                } else {
+                    fixture.editor.onAttachImages = { received += $0.map(\.data) }
+                    fixture.editor.onAttachFiles = { attached += $0 }
+                    let preferred = try XCTUnwrap(board.availableType(from: fixture.editor.readablePasteboardTypes), name)
+                    XCTAssertTrue(fixture.editor.readSelection(from: board, type: preferred), name)
+                }
+                XCTAssertEqual(received, images, "\(name), \(drops)")
+                XCTAssertEqual(attached, files, "\(name), \(drops)")
+                XCTAssertEqual(fixture.editor.string, text, "\(name), \(drops)")
+            }
+        }
+        let attachment = try await Task.detached { try PromptAttachmentInput.images([PromptImagePayload(data: svg)]).attachments() }.value
+        XCTAssertEqual(attachment.first?.name, "Pasted image.png")
+    }
+
+    /// Black lines on nothing would vanish on a dark window.
+    @MainActor
+    func testADrawingIsReadableOnItsCard() async throws {
+        let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M0 12H24" stroke="black" stroke-width="8"/></svg>"#.utf8)
+        let drawing = try await Task.detached { try SourceImport.imageAttachment(data: svg, name: "Icon.svg") }.value
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let host = NSHostingView(rootView: CardStrip(state: CardFixture(images: [drawing])))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 160, height: 160), styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            // The 112 pt card is centered 74 pt from the left and 80 pt from the top edge.
+            func brightness(_ bitmap: NSBitmapImageRep, y: CGFloat) -> CGFloat {
+                let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+                return bitmap.colorAt(x: Int(74 * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
+            }
+            let deadline = ContinuousClock.now + .seconds(10)
+            var rendered = try bitmap(host)
+            while brightness(rendered, y: 40) < 0.95, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+                rendered = try bitmap(host)
+            }
+            for y in [40.0, 55, 105, 120] { XCTAssertGreaterThan(brightness(rendered, y: y), 0.95, "\(appearance.rawValue) \(y)") }
+            for y in [68.0, 80, 92] { XCTAssertLessThan(brightness(rendered, y: y), 0.05, "\(appearance.rawValue) \(y)") }
+        }
+    }
+
     @MainActor
     func testPreviewExtractionUsesArchiveBytesAndCleansItsPrivateFile() throws {
         let image = try SourceImport.imageAttachment(data: png(.systemBlue), name: "Reference", path: "/no-longer-existing/reference.png")

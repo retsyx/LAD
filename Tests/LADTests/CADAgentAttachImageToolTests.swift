@@ -56,6 +56,16 @@ final class CADAgentAttachImageToolTests: XCTestCase {
         let photo = try fixture.write(ImageAttachmentTestImage.rotatedHEIC, "photo.heic")
         _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": photo.path, "title": "Worn hinge"])
         XCTAssertEqual(tools.responseImages().last?.name, "Worn hinge.heic")
+        let drawing = Data(#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 1"><rect width="1" height="1" fill="red"/></svg>"#.utf8)
+        for name in ["drawing.svg", "drawing"] {
+            let file = try fixture.write(drawing, name)
+            _ = try await tools.handle(name: "lad_attach_image", arguments: ["path": file.path, "title": "Hinge drawing"])
+            let attached = try XCTUnwrap(tools.responseImages().last)
+            XCTAssertEqual(attached.name, "Hinge drawing.png")
+            let picture = try Picture(attached)
+            XCTAssertEqual([picture.color((0.25, 0.5)), picture.color((0.75, 0.5))], [[255, 0, 0], [255, 255, 255]])
+            _ = try await tools.handle(name: "lad_attach_image", arguments: ["title": "Hinge drawing"])
+        }
         try SourceImport.validateAttachments(tools.responseImages())
 
         // One emoji is 18 bytes: after 56 of them and 12 letters, ".png" ends at the limit and ".heic" passes it.

@@ -27,7 +27,7 @@ enum PromptAttachmentPasteboard {
     static let imageTypes: [NSPasteboard.PasteboardType] = [
         .png, NSPasteboard.PasteboardType("public.jpeg"),
         NSPasteboard.PasteboardType("public.heic"), NSPasteboard.PasteboardType("public.heif"),
-        NSPasteboard.PasteboardType("com.compuserve.gif"), .tiff, NSPasteboard.PasteboardType("com.microsoft.bmp")
+        NSPasteboard.PasteboardType("com.compuserve.gif"), NSPasteboard.PasteboardType("public.svg-image"), .tiff, NSPasteboard.PasteboardType("com.microsoft.bmp")
     ]
     static let draggedTypes: [NSPasteboard.PasteboardType] = [.fileURL] + imageTypes
 

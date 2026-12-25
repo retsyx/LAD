@@ -1619,7 +1619,7 @@
         "path": {
           "type": "string",
           "minLength": 1,
-          "description": "PNG, JPEG or other image file in the task workspace, such as the path a lad_render result reports or an image you made. Omit it to remove the attached image with this title."
+          "description": "PNG, JPEG, SVG or other image file in the task workspace, such as the path a lad_render result reports or an image you made. Omit it to remove the attached image with this title."
         },
         "title": {
           "type": "string",

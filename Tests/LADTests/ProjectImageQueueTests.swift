@@ -82,6 +82,30 @@ final class ProjectImageQueueTests: XCTestCase {
         XCTAssertEqual(saved.queuePaused, true)
     }
 
+    /// The file may be gone when the request is sent, and no agent reads SVG.
+    @MainActor
+    func testAnAttachedSVGIsQueuedAndSavedAsAPicture() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let state = fixture.state
+        state.isWorking = true
+        let file = fixture.directory.appendingPathComponent("Bracket.svg")
+        try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M4 12H20" stroke="black" stroke-width="2"/></svg>"#.utf8).write(to: file)
+        state.attachSourceFiles(urls: [file])
+        let deadline = ContinuousClock.now + .seconds(60)
+        while state.isReadingPromptAttachments, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(state.error)
+        state.submit()
+        try FileManager.default.removeItem(at: file)
+        await state.prepareToQuit()
+        let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
+        let image = try XCTUnwrap(saved.queuedRequests?.first?.attachments?.first)
+        XCTAssertEqual(image.name, "Bracket.png")
+        XCTAssertEqual(image.path, file.resolvingSymlinksInPath().path)
+        let picture = try Picture(image)
+        XCTAssertEqual([picture.color((0.5, 0.5)), picture.color((0.5, 0.2))], [[0, 0, 0], [255, 255, 255]])
+    }
+
     @MainActor
     private struct Fixture {
         let directory: URL
