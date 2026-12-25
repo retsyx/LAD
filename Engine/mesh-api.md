@@ -368,6 +368,9 @@ inconclusive.
 `source_audit`, an object with `max_node_pairs`, `max_candidate_pairs`,
 `max_exact_pairs` and `max_issues` (1–10000000 each), and optional mandatory
 `require_material_difference` (currently unsupported, hence inconclusive).
+`polygon_sides`, such as `[8,24]`, declares outlines with so many sides to be
+polygons by design. Otherwise flat sides that lie as close to one circle as the
+facets of a round surface leave the final check `inconclusive`.
 These work/fit controls never change the final source allowance. Returned
 diagnostics identify exhausted or unprocessed work.
 

@@ -486,11 +486,13 @@ def _settings(context):
     values=outer.get("compare_policy",context.get("compare_policy",{}))
     if "compare_policy" in outer and "compare_policy" in context and values!=context["compare_policy"]:raise ValueError("Inconsistent comparison policy dependencies")
     _policy_fields(values,"compare_policy",{"preview_samples":(16,2048),"final_max_cells":(1,2_000_000),"native_si_face_budget":(1,20000),"feature_pair_budget":(1,2_000_000)},
-                   ("sharp_feature_degrees","source_audit","require_material_difference"))
+                   ("sharp_feature_degrees","source_audit","require_material_difference","polygon_sides"))
     if "sharp_feature_degrees" in values:
         v=values["sharp_feature_degrees"]
         if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<v<180:raise ValueError("compare_policy.sharp_feature_degrees must be between 0 and 180")
     if "require_material_difference" in values and type(values["require_material_difference"]) is not bool:raise ValueError("compare_policy.require_material_difference must be true or false")
+    sides=values.get("polygon_sides",[])
+    if not isinstance(sides,list) or len(sides)>64 or any(type(count) is not int or count<3 for count in sides):raise ValueError("compare_policy.polygon_sides must be a list of up to 64 whole numbers from 3")
     _policy_fields(values.get("source_audit",{}),"compare_policy.source_audit",dict.fromkeys(("max_node_pairs","max_candidate_pairs","max_exact_pairs","max_issues"),(1,10_000_000)))
     return values
 
@@ -666,12 +668,37 @@ def _requirements(context,target,key):
     return result
 
 
-def _circular_strip_check(source,shape,deadline=None):
+def _chords(sides,radius,allowance,tolerance):
+    """Which flat sides may be chords of a round surface, and how far the farthest lies from the circle through their corners.
+
+    The sides are given by the places of their corners about the circle's
+    centre. A chord is no farther from the circle than the allowance. If it is one
+    of more than twelve in a full turn, it may be twice as far, since a round
+    surface halfway between corners and middles then still passes. And three or
+    more chords follow each other. The chamfers of a square block, whose corners
+    also lie on one circle, stand alone.
+    """
+    arcs=[];same=4*tolerance/radius
+    for index,places in sides.items():
+        angles=np.sort(np.arctan2(places[:,1],places[:,0]));angles=angles[(angles-np.roll(angles,1))%(2*math.pi)>same]
+        if len(angles)!=2:continue
+        start,width=(angles[0],angles[1]-angles[0]) if angles[1]-angles[0]<=math.pi else (angles[1],angles[0]-angles[1]+2*math.pi)
+        depth=radius*(1-math.cos(width/2))
+        if depth<=allowance*(2 if width<2*math.pi/12.5 else 1):arcs.append((index,start,start+width,depth))
+    if not arcs:return [],0.
+    _,starts,ends,depths=map(np.asarray,zip(*arcs));follows=np.abs((starts-ends[:,None]+math.pi)%(2*math.pi)-math.pi)<=same
+    linked=follows|follows.T;runs=[group for group in connected_components(range(len(arcs)),[np.flatnonzero(row).tolist() for row in linked]) if len(group)>=3]
+    chosen=[number for group in runs for number in group]
+    return sorted(arcs[number][0] for number in chosen),float(max((depths[number] for number in chosen),default=0.))
+
+
+def _circular_strip_check(source,shape,allowance,polygons=(),deadline=None):
     """Do not approve replayed circular tessellation strips as compact CAD.
 
     Co-circular source contours do not prove original intent. A polygonal result
     in this ambiguous case remains inconclusive, rather than a false accusation
-    that every many-sided mechanical profile is a faceted reconstruction.
+    that every many-sided mechanical profile is a faceted reconstruction. The
+    policy can declare the numbers of sides that polygons have by design.
     """
     tolerance=max(source.span*3e-6,1e-10);supports=[];seen=set();directions={}
     for normal,area in zip(source.normals,source.areas):
@@ -701,7 +728,7 @@ def _circular_strip_check(source,shape,deadline=None):
             while queue:
                 current=queue.pop()
                 for neighbor in rim[current]&remaining:remaining.remove(neighbor);queue.append(neighbor);group.append(neighbor)
-            if len(group)<8 or any(len(rim[v])!=2 for v in group):continue
+            if len(group)<8 or len(group) in polygons or any(len(rim[v])!=2 for v in group):continue
             points=source.unique[group];origin=points.mean(axis=0);basis=np.eye(3)[int(np.argmin(np.abs(axis)))];x=basis-axis*float(axis@basis);x/=np.linalg.norm(x);y=np.cross(axis,x)
             xy=np.column_stack(((points-origin)@x,(points-origin)@y));matrix=np.column_stack((2*xy,np.ones(len(xy))))
             fitted,_,rank,_=np.linalg.lstsq(matrix,np.sum(xy*xy,axis=1),rcond=None)
@@ -709,7 +736,7 @@ def _circular_strip_check(source,shape,deadline=None):
             if rank<3 or radius2<=0:continue
             radius=math.sqrt(radius2);center=origin+x*fitted[0]+y*fitted[1]
             if np.max(np.abs(np.linalg.norm(xy-fitted[:2],axis=1)-radius))>tolerance:continue
-            strips=[]
+            sides={}
             for index,face in enumerate(shape.Faces()):
                 if face.geomType()!="PLANE":continue
                 vertices=np.asarray([v.toTuple() for v in face.Vertices()])
@@ -717,9 +744,15 @@ def _circular_strip_check(source,shape,deadline=None):
                 offset=vertices-center;z=offset@axis
                 if np.ptp(z)<=tolerance or min(z)<-tolerance or max(z)>high-low+tolerance:continue
                 radial=np.linalg.norm(offset-z[:,None]*axis,axis=1)
-                if np.max(np.abs(radial-radius))<=tolerance:strips.append(index+1)
-            if len(strips)>=3:supports.append({"axis":axis.tolist(),"circle_center":center.tolist(),"radius":radius,"source_rim_vertex_count":len(group),"candidate_planar_strip_faces":strips})
-    return {"kind":"circular_tessellation_replay","status":"inconclusive" if supports else "pass","suspect_supports":supports,"reason":"Co-circular source rims are replayed as many planar axial strips; independent polygonal-feature intent is required" if supports else None,"method":"source rim incidence/circle evidence plus actual exposed planar strip geometry; face count alone is not used"}
+                if np.max(np.abs(radial-radius))<=tolerance:sides[index+1]=np.column_stack((offset@x,offset@y))
+            strips,depth=_chords(sides,radius,allowance,tolerance)
+            if strips:supports.append({"axis":axis.tolist(),"circle_center":center.tolist(),"radius":radius,"source_rim_vertex_count":len(group),"candidate_planar_strip_faces":strips,"distance_from_circle":depth})
+    reason=None
+    if supports:
+        first=supports[0];place=", ".join(f"{round(value,6)+0:.6g}" for value in first["circle_center"]);counts=sorted({support["source_rim_vertex_count"] for support in supports})
+        reason=(f"{len(first['candidate_planar_strip_faces'])} flat sides around ({place}) lie within {first['distance_from_circle']:.3g} mm of a circle of radius {first['radius']:.6g} mm, as the facets of a round surface do. "
+                f"If the design is round there, build the round surface. If it is meant to have these flat sides, open the mesh again with \"polygon_sides\":{counts} in the policy's compare_policy and build the design there")
+    return {"kind":"circular_tessellation_replay","status":"inconclusive" if supports else "pass","suspect_supports":supports,"reason":reason,"method":"source rim incidence/circle evidence plus actual exposed planar strips no farther from the circle than the chords of an acceptable round surface; face count alone is not used"}
 
 
 def _identified(report):
@@ -884,7 +917,7 @@ def _final(context,shape,refs,source,report,deadline,interim):
         checks.append({"kind":"interpreted_source_topology","status":"pass" if expected==observed and count==audit["component_count"] else "fail","source_euler_characteristics":expected,"cad_euler_characteristics":observed,"expected_body_count":audit["component_count"],"actual_body_count":count})
         report["feature_checks"]["observed_features"]=_protected_checks(feature_source,shape,context,_share(deadline,.5));checks.append(report["feature_checks"]["observed_features"])
     report["validity_checks"].extend(checks)
-    circular=_circular_strip_check(feature_source,shape,_share(deadline,.5));report["representation_checks"].append(circular)
+    circular=_circular_strip_check(feature_source,shape,float(context["max_deviation"]),settings.get("polygon_sides",()),_share(deadline,.5));report["representation_checks"].append(circular)
     all_checks=list(report["validity_checks"])+report["representation_checks"]
     for key in ("completion_obligations","active_invariants","constraints"):all_checks.extend(c for c in report["feature_checks"][key] if c.get("mandatory",True))
     if any(c["status"]=="fail" for c in all_checks):report["acceptance"]="fail";return

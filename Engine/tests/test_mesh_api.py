@@ -600,7 +600,7 @@ class RefusalTests(unittest.TestCase):
                     for value in (low-1, high+1, float(low), str(low)):
                         refused(policy(value), f'{section}.{name} must be an integer from {low} to {high}')
             whole = {'reference_interpretation': {'material': 'oriented_closed_boundary', 'nesting': 'explicit'}, 'fit_policy': {'distance_tolerance': .1, 'allow_partial': True},
-                     'compare_policy': {'sharp_feature_degrees': 20, 'require_material_difference': True}, 'requirement_definitions': [REQUIREMENTS['active_invariants'][0]],
+                     'compare_policy': {'sharp_feature_degrees': 20, 'require_material_difference': True, 'polygon_sides': [8, 24]}, 'requirement_definitions': [REQUIREMENTS['active_invariants'][0]],
                      'completion_obligations': ['one-body'], 'active_invariants': REQUIREMENTS['active_invariants']}
             self.assertEqual(opened(whole), whole)
             self.assertEqual(opened({'reference_interpretation': {'material': 'unknown'}})['reference_interpretation'], {'material': 'unknown'})
@@ -621,9 +621,10 @@ class RefusalTests(unittest.TestCase):
                     ({'fit_policy': {'distance_tolerance': 0}}, 'fit_policy.distance_tolerance must be a positive number'),
                     ({'fit_policy': {'allow_partial': 'yes'}}, 'fit_policy.allow_partial must be true or false'),
                     ({'query_policy': None}, 'query_policy must be an object with max_triangles, max_growth_visits, max_planes'),
-                    ({'compare_policy': {'sample_budget': 16}}, 'compare_policy has no "sample_budget"; it takes preview_samples, final_max_cells, native_si_face_budget, feature_pair_budget, sharp_feature_degrees, source_audit, require_material_difference'),
+                    ({'compare_policy': {'sample_budget': 16}}, 'compare_policy has no "sample_budget"; it takes preview_samples, final_max_cells, native_si_face_budget, feature_pair_budget, sharp_feature_degrees, source_audit, require_material_difference, polygon_sides'),
                     ({'compare_policy': {'sharp_feature_degrees': 180}}, 'compare_policy.sharp_feature_degrees must be between 0 and 180'),
                     ({'compare_policy': {'require_material_difference': 1}}, 'compare_policy.require_material_difference must be true or false'),
+                    ({'compare_policy': {'polygon_sides': 8}}, 'compare_policy.polygon_sides must be a list of up to 64 whole numbers from 3'),
                     ({'compare_policy': {'source_audit': {'max_pairs': 1}}}, 'compare_policy.source_audit has no "max_pairs"; it takes max_node_pairs, max_candidate_pairs, max_exact_pairs, max_issues')]:
                 refused(policy, expected)
 

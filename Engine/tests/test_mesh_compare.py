@@ -219,12 +219,48 @@ class IterativeComparisonTests(unittest.TestCase):
         context=cylinder_reference();ring=[[math.cos(2*math.pi*i/24),math.sin(2*math.pi*i/24)] for i in range(24)]
         faceted=cq.Workplane('XY').polyline(ring).close().extrude(2).val()
         result=compare(context,target(faceted,context),quality='final')
-        self.assertNotEqual(result['acceptance'],'pass')
-        self.assertEqual(next(c for c in result['representation_checks'] if c['kind']=='circular_tessellation_replay')['status'],'inconclusive')
+        self.assertEqual(result['acceptance'],'inconclusive')
+        check=self.circular(result);self.assertEqual(check['status'],'inconclusive')
+        self.assertEqual(len(check['suspect_supports'][0]['candidate_planar_strip_faces']),24)
+        self.assertAlmostEqual(check['suspect_supports'][0]['distance_from_circle'],1-math.cos(math.pi/24),places=6)
+        self.assertIn('"polygon_sides":[24]',check['reason']);self.assertIn('build the round surface',check['reason'])
         # Bounds would cost time and could not make it pass.
         self.assertEqual(result['geometry']['verification_issues'][0]['code'],'NOT_MEASURED')
         self.assertIn('circular_tessellation_replay',result['geometry']['verification_issues'][0]['explanation'])
         self.assertIsNone(result['geometry']['symmetric']['upper_bound'])
+        # Declared as intended, it is an ordinary prism.
+        context['policy']['compare_policy']={'polygon_sides':[6,24]}
+        self.assertEqual(compare(context,target(faceted,context),quality='final')['acceptance'],'pass')
+        for wrong in (24,[2],[24.],[True],['24'],list(range(3,68))):
+            context['policy']['compare_policy']={'polygon_sides':wrong}
+            with self.subTest(polygon_sides=wrong),self.assertRaisesRegex(ValueError,'polygon_sides'):compare(context,target(faceted,context))
+
+    @staticmethod
+    def circular(report):return next(c for c in report['representation_checks'] if c['kind']=='circular_tessellation_replay')
+
+    def test_flat_sides_farther_from_their_circle_than_the_allowance_are_no_facets(self):
+        def ring(angles,radius):return cq.Workplane().polyline([(radius*math.cos(a),radius*math.sin(a)) for a in angles]).close()
+        def polygon(count,radius):return ring([2*math.pi*i/count for i in range(count)],radius)
+        turned=lambda part:part.val().located(cq.Location(cq.Vector(7,-3,11),cq.Vector(1,2,3),37))
+        block=lambda size,chamfer:turned(cq.Workplane().box(size,size,10).edges('|Z').chamfer(chamfer))
+        sagitta=lambda count,radius:radius*(1-math.cos(math.pi/count))
+        # A round surface through these corners, or halfway to the middles of many sides, could not pass.
+        for name,part in {'octagonal bar':turned(polygon(8,10).extrude(30)),'octagon, just outside':turned(polygon(8,.103/sagitta(8,1)).extrude(5)),
+                          'dodecagon, just outside':turned(polygon(12,.103/sagitta(12,1)).extrude(5)),'chamfered block':block(40,5),'slightly chamfered block':block(40,.2),
+                          'sixteen sides, just outside':turned(polygon(16,.206/sagitta(16,1)).extrude(5)),
+                          'octagonal hole':turned(cq.Workplane().box(60,40,6).cut(polygon(8,5).extrude(20,both=True)))}.items():
+            with self.subTest(name):
+                context=context_for(part,.1);report=compare(context,target(part,context),quality='final')
+                self.assertEqual(self.circular(report)['status'],'pass',self.circular(report));self.assertEqual(report['acceptance'],'pass')
+        # Two flats of a bar do not make its other sides less round.
+        flats=[side*math.pi+angle for side in (0,1) for angle in np.linspace(.4,math.pi-.4,20)]
+        for name,part in {'round bar in 64 facets':turned(polygon(64,20).extrude(30)),'in 200 facets':turned(polygon(200,20).extrude(5)),
+                          'octagon, just inside':turned(polygon(8,.097/sagitta(8,1)).extrude(5)),'sixteen sides, just inside':turned(polygon(16,.194/sagitta(16,1)).extrude(5)),
+                          'facets with two flats':turned(ring(flats,10).extrude(20)),
+                          'faceted hole':turned(cq.Workplane().box(60,40,6).cut(polygon(32,5).extrude(20,both=True)))}.items():
+            with self.subTest(name):
+                context=context_for(part,.1);report=compare(context,target(part,context),quality='final')
+                self.assertEqual(self.circular(report)['status'],'inconclusive');self.assertEqual(report['acceptance'],'inconclusive')
 
     def test_a_final_comparison_fails_as_soon_as_a_distance_beyond_the_allowance_is_proven(self):
         def ring(tube):return cq.Solid.makeTorus(20,tube,cq.Vector(1,2,3),cq.Vector(1,2,2))
