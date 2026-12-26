@@ -48,11 +48,11 @@ final class CADStrokeSurfaceTests: XCTestCase {
         XCTAssertTrue(surfaces.allSatisfy { $0.second == .zero })
     }
 
-    func testOwnershipRequiresBothCompleteMappingsOrNeither() {
+    func testOwnershipRequiresBothCompleteMappings() {
         let original = makeMesh(vertices: [[0, 0, 0], [2, 0, 0], [0, 3, 0]],
             triangles: [[0, 1, 2]], edges: [[0, 0, 0, 2, 0, 0]])
         XCTAssertEqual(CADStrokeSurface.matching(original)[0].first, SIMD3(0, 0, 1))
-        for (edges, triangles) in [([0], nil), (nil, [0]), ([], [0]), ([0], []), ([-1], [0]), ([0], [-1]), ([1], [1])] as [([Int]?, [Int]?)] {
+        for (edges, triangles) in [(nil, nil), ([0], nil), (nil, [0]), ([], [0]), ([0], []), ([-1], [0]), ([0], [-1]), ([1], [1])] as [([Int]?, [Int]?)] {
             var mesh = original
             mesh.edgeSolids = edges; mesh.triangleSolids = triangles
             XCTAssertEqual(CADStrokeSurface.matching(mesh)[0].first, .zero)
@@ -164,6 +164,7 @@ final class CADStrokeSurfaceTests: XCTestCase {
 
     private func makeMesh(vertices: [[Double]], triangles: [[Int]], edges: [[Double]], solids: Int = 1) -> PreviewMesh {
         PreviewMesh(vertices: vertices, triangles: triangles, edges: edges, bounds: [0, 0, 0, 2, 3, 4],
-            volume: 0, area: 0, solids: solids, faces: 0, buildSeconds: 0, threads: 1, stepPath: "")
+            volume: 0, area: 0, solids: solids, faces: 0, buildSeconds: 0, threads: 1, stepPath: "",
+            triangleSolids: [Int](repeating: 0, count: triangles.count), edgeSolids: [Int](repeating: 0, count: edges.count))
     }
 }

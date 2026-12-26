@@ -14,8 +14,8 @@ struct CADViewportPreparedMesh: Sendable {
     let faceIndices: [CADFeatureID: [Int32]]
     let faceBounds: [CADFeatureID: CADSilhouetteBatching.Bounds]
     let solidBounds: [Int: [Double]]
+    /// The edges of each solid that has any.
     let edges: [Int: CADStrokeGeometry.Prepared]
-    let hasOwnedEdges: Bool
 
     static func requiresBackgroundPreparation(_ mesh: PreviewMesh) -> Bool {
         // Bound every collection traversed even for synthetic previews whose
@@ -89,14 +89,14 @@ struct CADViewportPreparedMesh: Sendable {
         }
 
         let segmentCount = mesh.edgePoints.count.isMultiple(of: 6) ? min(mesh.edgeSegmentCount, 250_000) : 0
-        let owners = try validOwners(mesh.edgeSolids, count: mesh.edgeSegmentCount, solids: mesh.solids)
+        guard let owners = try validOwners(mesh.edgeSolids ?? [], count: mesh.edgeSegmentCount, solids: mesh.solids) else { return nil }
         let (surfaces, joins) = try CADStrokeSurface.matchingDisplay(mesh)
         // Group segment indices by owner; the stroke buffers read the packed
         // points directly.
         var edgeGroups = [Int: [Int]]()
         for index in 0..<segmentCount {
             if index.isMultiple(of: 256) { try Task.checkCancellation() }
-            edgeGroups[owners?[index] ?? -1, default: []].append(index)
+            edgeGroups[owners[index], default: []].append(index)
         }
         var edges = [Int: CADStrokeGeometry.Prepared]()
         for (solid, segments) in edgeGroups {
@@ -106,7 +106,7 @@ struct CADViewportPreparedMesh: Sendable {
         try Task.checkCancellation()
         return Self(mesh: mesh, vertexData: vertexData, normalData: normalData, vertexCount: vertexCount,
                     groups: groups, faceIDsBySolid: faceIDsBySolid, faceIndices: faceIndices, faceBounds: faceBounds,
-                    solidBounds: solidBounds, edges: edges, hasOwnedEdges: owners != nil)
+                    solidBounds: solidBounds, edges: edges)
     }
 
     private static func validBounds(_ bounds: [Double]) -> Bool {
@@ -120,7 +120,7 @@ struct CADViewportPreparedMesh: Sendable {
         guard Self.validBounds(mesh.bounds) else { return nil }
         return Self(mesh: mesh, vertexData: vertexData, normalData: normalData, vertexCount: vertexCount,
                     groups: groups, faceIDsBySolid: faceIDsBySolid, faceIndices: faceIndices, faceBounds: faceBounds,
-                    solidBounds: solidBounds, edges: edges, hasOwnedEdges: hasOwnedEdges)
+                    solidBounds: solidBounds, edges: edges)
     }
 
     /// Buffers another view or capture already prepared for this preview.

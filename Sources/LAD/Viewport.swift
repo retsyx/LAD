@@ -316,7 +316,6 @@ final class CADSceneView: NSView {
     /// How far opaque depth copies sit behind their surfaces in partial opacity passes.
     private var depthRecess: Float = 0.01
     private var ownedEdgeSolids = Set<Int>()
-    private var hasOwnedEdges = false
     private struct RightMouseGesture {
         let start: NSPoint
         var previous: NSPoint
@@ -1248,7 +1247,6 @@ final class CADSceneView: NSView {
         edgeNode.geometry = nil
         edgeNode.childNodes.forEach { $0.removeFromParentNode() }
         ownedEdgeSolids.removeAll()
-        hasOwnedEdges = false
         hasModel = false
         solidBounds.removeAll()
         originalMeshBounds.removeAll()
@@ -1667,7 +1665,7 @@ final class CADSceneView: NSView {
         frame.sectionPlane = presentedSectionPlane?.equation ?? .zero
         if let style = appliedStyle, style.composesPartialOpacity {
             frame.partialOpacity = true
-            frame.partialEdges = style.mode == .edges && hasOwnedEdges
+            frame.partialEdges = style.mode == .edges
         }
         let projection = assemblyGrabProjection(viewportSize: CGSize(width: width, height: height))
         let pixels = SIMD2(Double(width), Double(height))
@@ -1820,16 +1818,14 @@ final class CADSceneView: NSView {
     private func installEdges(_ prepared: CADViewportPreparedMesh) {
         edgeNode.geometry = nil
         edgeNode.childNodes.forEach { $0.removeFromParentNode() }
-        ownedEdgeSolids.removeAll()
-        hasOwnedEdges = prepared.hasOwnedEdges
+        ownedEdgeSolids = Set(prepared.edges.keys)
         for solid in prepared.edges.keys.sorted() {
             let node = SCNNode(geometry: CADStrokeGeometry.make(prepared.edges[solid]!, color: Self.edgeInk,
                 viewportHeight: bounds.height))
-            node.name = solid < 0 ? "legacy-edges" : "edges:\(solid)"
+            node.name = "edges:\(solid)"
             node.categoryBitMask = CADViewportCategory.decorations
             node.renderingOrder = 1
             edgeNode.addChildNode(node)
-            if solid >= 0 { ownedEdgeSolids.insert(solid) }
         }
     }
 
@@ -1846,23 +1842,17 @@ final class CADSceneView: NSView {
         let partialSolids = style.partialSolids, layered = style.composesPartialOpacity
         let previousPartial = previous?.partialSolids ?? [], previousLayered = previous?.composesPartialOpacity ?? false
         sectionCaps.isSeenThrough = mode == .wireframe || layered
-        let coloredLegacyWire = !hasOwnedEdges && mode == .wireframe && !solidColors.isEmpty
         for node in edgeNode.childNodes {
-            let solid = solidIndex(of: node, prefix: "edges:")
-            let hidden = solid.map { hiddenSolids.contains($0) } ?? (!hiddenSolids.isEmpty || coloredLegacyWire)
-            let partial = solid.map(partialSolids.contains) ?? false
+            guard let solid = solidIndex(of: node, prefix: "edges:") else { continue }
+            let hidden = hiddenSolids.contains(solid), partial = partialSolids.contains(solid)
             if let previous, previous.mode == mode,
-               (solid.map { previous.hidden.contains($0) } ?? (!previous.hidden.isEmpty ||
-                    (!hasOwnedEdges && previous.mode == .wireframe && !previous.colors.isEmpty))) == hidden,
-               (solid.map(previousPartial.contains) ?? false) == partial,
-               mode != .wireframe || solid.map({ previous.colors[$0]?.opaque == solidColors[$0]?.opaque }) != false {
+               previous.hidden.contains(solid) == hidden, previousPartial.contains(solid) == partial,
+               mode != .wireframe || previous.colors[solid]?.opaque == solidColors[solid]?.opaque {
                 continue
             }
-            // Older projects have one combined edge buffer. Never keep that
-            // buffer visible after hiding a part, since its lines include it.
             node.isHidden = hidden
             node.categoryBitMask = partial ? CADViewportCategory.partialDecorations : CADViewportCategory.decorations
-            let ink = mode == .wireframe ? solid.flatMap { assignedColor(for: $0) } ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
+            let ink = mode == .wireframe ? assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 : Self.edgeInk
             if let geometry = node.geometry {
                 for material in geometry.materials {
@@ -1886,8 +1876,7 @@ final class CADSceneView: NSView {
                previous.hidden.contains(solid) == hiddenSolids.contains(solid),
                previousPartial.contains(solid) == partial, previousLayered == layered,
                previous.colors[solid] == solidColors[solid] || ((selected || hovered || previous.hovered == solid
-                    || agent || previous.tintsAgent(of: solid)) && previous.opacity(of: solid) == style.opacity(of: solid)),
-               hasOwnedEdges || (previous.hidden.isEmpty == hiddenSolids.isEmpty && previous.colors.isEmpty == solidColors.isEmpty) {
+                    || agent || previous.tintsAgent(of: solid)) && previous.opacity(of: solid) == style.opacity(of: solid)) {
                 // A part hover or agent highlight only retints the existing material.
                 if partHighlight(selected: selected, hovered: previous.hovered == solid, agent: previous.tintsAgent(of: solid)) != highlight
                     || (highlight == nil && previous.colors[solid] != solidColors[solid]) {
@@ -1896,12 +1885,9 @@ final class CADSceneView: NSView {
                 }
                 continue
             }
-            // Native analytic wire edges are preferred. Fall back to each
-            // solid's triangle wireframe when edge ownership is unavailable,
-            // so hidden legacy solids cannot leave ghost edges behind.
-            let needsTriangleWire = hasOwnedEdges ? !ownedEdgeSolids.contains(solid)
-                : !hiddenSolids.isEmpty || coloredLegacyWire || edgeNode.childNodes.isEmpty
-            node.isHidden = hiddenSolids.contains(solid) || (mode == .wireframe && !needsTriangleWire)
+            // Native analytic wire edges are preferred. A solid without any
+            // shows its triangle wireframe.
+            node.isHidden = hiddenSolids.contains(solid) || (mode == .wireframe && ownedEdgeSolids.contains(solid))
             node.categoryBitMask = partial ? CADViewportCategory.partialFaces : CADViewportCategory.faces
             node.geometry?.firstMaterial?.fillMode = mode == .wireframe ? .lines : .fill
             // Let interior parts show through the filled surfaces. Restore

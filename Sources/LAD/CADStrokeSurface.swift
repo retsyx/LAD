@@ -27,18 +27,10 @@ struct CADStrokeSurface: Sendable {
         let segmentCount = mesh.edgeSegmentCount, triangleCount = mesh.triangleCount
         var result = [CADStrokeSurface](repeating: CADStrokeSurface(), count: segmentCount)
         guard segmentCount > 0, triangleCount > 0 else { return result }
-        let edgeOwners: [Int]?, triangleOwners: [Int]?
-        switch (mesh.edgeSolids, mesh.triangleSolids) {
-        case (nil, nil): edgeOwners = nil; triangleOwners = nil
-        case (.some(let edges), .some(let triangles)):
-            guard edges.count == segmentCount, triangles.count == triangleCount,
-                  mesh.solids > 0 else { return result }
-            edgeOwners = edges; triangleOwners = triangles
-        default:
-            // Mixing known and unknown ownership can attach a coincident
-            // neighboring part's plane to the wrong CAD edge.
-            return result
-        }
+        // Without both owners, a coincident neighboring part's plane could be
+        // attached to the wrong CAD edge.
+        guard let edgeOwners = mesh.edgeSolids, edgeOwners.count == segmentCount,
+              let triangleOwners = mesh.triangleSolids, triangleOwners.count == triangleCount else { return result }
 
         let edges = mesh.edgePoints
         var requested: [Segment: Int] = [:]
@@ -46,8 +38,8 @@ struct CADStrokeSurface: Sendable {
         var aliases = [Int](repeating: -1, count: segmentCount)
         for index in 0..<segmentCount {
             if index.isMultiple(of: 256) { try checkCancellation() }
-            let owner = edgeOwners?[index] ?? 0, base = index * 6
-            guard owner >= 0, edgeOwners == nil || owner < mesh.solids,
+            let owner = edgeOwners[index], base = index * 6
+            guard owner >= 0, owner < mesh.solids,
                   let start = Point(edges[base], edges[base + 1], edges[base + 2]),
                   let end = Point(edges[base + 3], edges[base + 4], edges[base + 5]), start != end else { continue }
             let segment = Segment(start, end, owner: owner)
@@ -64,8 +56,8 @@ struct CADStrokeSurface: Sendable {
         let indices = mesh.triangleIndices
         for index in 0..<triangleCount {
             if index.isMultiple(of: 256) { try checkCancellation() }
-            let owner = triangleOwners?[index] ?? 0
-            guard owner >= 0, triangleOwners == nil || owner < mesh.solids else { continue }
+            let owner = triangleOwners[index]
+            guard owner >= 0, owner < mesh.solids else { continue }
             let a = Int(indices[index * 3]), b = Int(indices[index * 3 + 1]), c = Int(indices[index * 3 + 2])
             guard a < points.count, b < points.count, c < points.count,
                   let pa = points[a], let pb = points[b], let pc = points[c] else { continue }

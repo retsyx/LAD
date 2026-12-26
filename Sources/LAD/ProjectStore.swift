@@ -324,10 +324,9 @@ enum ProjectStore {
                 throw invalid("Embedded preview solid selection data is invalid.")
             }
         }
-        if let mapping = mesh.edgeSolids {
-            guard mapping.count == mesh.edgeSegmentCount, mapping.allSatisfy({ $0 >= 0 && $0 < mesh.solids }) else {
-                throw invalid("Embedded preview edge ownership is invalid.")
-            }
+        let edgeOwners = mesh.edgeSolids ?? []
+        guard edgeOwners.count == mesh.edgeSegmentCount, edgeOwners.allSatisfy({ $0 >= 0 && $0 < mesh.solids }) else {
+            throw invalid("Embedded preview edge ownership is invalid.")
         }
         if let parts = mesh.parts { try validatePartHierarchy(parts, solidCount: mesh.solids) }
         if let motion = mesh.assemblyMotion { try motion.validate(parts: mesh.parts ?? []) }

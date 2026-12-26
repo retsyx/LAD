@@ -43,6 +43,7 @@ final class ProjectStoreTests: XCTestCase {
 
     func testRejectsInvalidPartOwnershipHierarchyAndVisibility() throws {
         let corruptions: [(inout ProjectRevision) -> Void] = [
+            { $0.preview?.edgeSolids = nil },
             { $0.preview?.edgeSolids = [0] },
             { $0.preview?.edgeSolids = [0, 1] },
             { $0.preview?.parts = [] },
@@ -73,7 +74,8 @@ final class ProjectStoreTests: XCTestCase {
                     edges: [[0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0]],
                     bounds: [0, 0, 0, 1, 1, 1], volume: 1.0 / 6, area: 2.366,
                     solids: 1, faces: 4, buildSeconds: 0.25, threads: 8,
-                    stepPath: "/private/tmp/previous-machine/model.step", triangleSolids: [0, 0, 0, 0])
+                    stepPath: "/private/tmp/previous-machine/model.step", triangleSolids: [0, 0, 0, 0],
+                    edgeSolids: [0, 0])
     }
 
     private func project() -> LADProject {

@@ -75,7 +75,7 @@ final class PartHierarchyDepthTests: XCTestCase {
                                triangles: [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]], edges: [[0, 0, 0, 1, 0, 0]],
                                bounds: [0, 0, 0, 1, 1, 1], volume: 1.0 / 6, area: 2.366, solids: 1, faces: 4, buildSeconds: 0.25,
                                threads: 8, stepPath: "/private/tmp/model.step", triangleSolids: [0, 0, 0, 0],
-                               parts: [PartNode(id: "marker", name: "Part", solidIndices: [0])])
+                               edgeSolids: [0], parts: [PartNode(id: "marker", name: "Part", solidIndices: [0])])
         mesh.vertexNormals = [0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1]
         let url = try mesh.writeWorkerResult(to: folder)
         let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])

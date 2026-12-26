@@ -13,7 +13,8 @@ final class ProjectThumbnailTests: XCTestCase {
             triangles: [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
             edges: [[0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1]],
             bounds: [0, 0, 0, 1, 1, 1], volume: 1.0 / 6, area: 2.366, solids: 1, faces: 4,
-            buildSeconds: 0, threads: 1, stepPath: "/tmp/thumbnail-fixture/model.step")
+            buildSeconds: 0, threads: 1, stepPath: "/tmp/thumbnail-fixture/model.step",
+            edgeSolids: [0, 0, 0])
         let bytes = try await ProjectThumbnail.render(preview: preview, projection: .perspective,
             display: .edges, hiddenSolids: [], solidColors: [:])
         let image = try XCTUnwrap(NSBitmapImageRep(data: bytes))

@@ -140,30 +140,6 @@ final class ViewportColorTests: XCTestCase {
     }
 
     @MainActor
-    func testLatestColorsDuringPreparationReachLegacyPerSolidWireframe() async throws {
-        let view = try makeView()
-        let preview = mesh(ownedEdges: false)
-        view.update(mesh: preview, mode: .wireframe, grid: false, command: nil,
-                    selectedSolids: [], hiddenSolids: [], solidColors: [0: coral])
-        XCTAssertTrue(view.isPreparingResources)
-        view.update(mesh: preview, mode: .wireframe, grid: false, command: nil,
-                    selectedSolids: [], hiddenSolids: [], solidColors: [0: teal])
-        try await waitForPreparation(view)
-        let first = try node("solid:0", in: view)
-        XCTAssertFalse(first.isHidden)
-        XCTAssertFalse(try node("solid:1", in: view).isHidden)
-        XCTAssertTrue(try node("legacy-edges", in: view).isHidden)
-        XCTAssertEqual(first.geometry?.firstMaterial?.fillMode, .lines)
-        try assertColor(try XCTUnwrap(first.geometry?.firstMaterial), equals: teal)
-
-        view.update(mesh: preview, mode: .wireframe, grid: false, command: nil,
-                    selectedSolids: [], hiddenSolids: [])
-        XCTAssertFalse(try node("legacy-edges", in: view).isHidden)
-        XCTAssertTrue(first.isHidden)
-        XCTAssertTrue(try node("solid:1", in: view).isHidden)
-    }
-
-    @MainActor
     private func makeView() throws -> CADSceneView {
         _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         return CADSceneView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
@@ -191,7 +167,7 @@ final class ViewportColorTests: XCTestCase {
         XCTAssertEqual(color.blueComponent, CGFloat(expected.blue), accuracy: 1e-6, file: file, line: line)
     }
 
-    private func mesh(ownedEdges: Bool = true) -> PreviewMesh {
+    private func mesh() -> PreviewMesh {
         PreviewMesh(vertices: [[-3, -1, 0], [-1, -1, 0], [-1, 1, 0], [-3, 1, 0],
                                [1, -1, 0], [3, -1, 0], [3, 1, 0], [1, 1, 0]],
                     triangles: [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
@@ -199,6 +175,6 @@ final class ViewportColorTests: XCTestCase {
                             [1, -1, 0, 3, -1, 0], [3, -1, 0, 3, 1, 0]],
                     bounds: [-3, -1, 0, 3, 1, 0], volume: 1, area: 8, solids: 2, faces: 2,
                     buildSeconds: 0, threads: 1, stepPath: "/tmp/viewport-colors-test.step",
-                    triangleSolids: [0, 0, 1, 1], edgeSolids: ownedEdges ? [0, 0, 1, 1] : nil)
+                    triangleSolids: [0, 0, 1, 1], edgeSolids: [0, 0, 1, 1])
     }
 }

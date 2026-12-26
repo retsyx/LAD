@@ -180,25 +180,30 @@ final class ViewportPartsTests: XCTestCase {
     }
 
     @MainActor
-    func testLegacyWireframeDoesNotLeaveHiddenPartsInCombinedEdgeBuffer() throws {
+    func testSolidWithoutEdgesShowsItsTrianglesInWireframe() throws {
         let view = makeView()
-        view.update(mesh: mesh(owners: nil), mode: .wireframe, grid: false, command: nil,
-                    selectedSolids: [], hiddenSolids: [0])
-        XCTAssertTrue(try node("legacy-edges", in: view).isHidden)
+        view.update(mesh: mesh(owners: [0, 0, 0, 0]), mode: .wireframe, grid: false, command: nil,
+                    selectedSolids: [], hiddenSolids: [])
+        XCTAssertFalse(try node("edges:0", in: view).isHidden)
         XCTAssertTrue(try node("solid:0", in: view).isHidden)
-        let visible = try node("solid:1", in: view)
-        XCTAssertFalse(visible.isHidden)
-        XCTAssertEqual(visible.geometry?.firstMaterial?.fillMode, .lines)
+        let withoutEdges = try node("solid:1", in: view)
+        XCTAssertFalse(withoutEdges.isHidden)
+        XCTAssertEqual(withoutEdges.geometry?.firstMaterial?.fillMode, .lines)
+
+        view.update(mesh: mesh(owners: [0, 0, 0, 0]), mode: .wireframe, grid: false, command: nil,
+                    selectedSolids: [], hiddenSolids: [1])
+        XCTAssertFalse(try node("edges:0", in: view).isHidden)
+        XCTAssertTrue(withoutEdges.isHidden)
     }
 
-    @MainActor
-    func testInvalidEdgeOwnersUseSafeLegacyVisibility() throws {
-        let view = makeView()
-        view.update(mesh: mesh(owners: [0]), mode: .edges, grid: false, command: nil,
-                    selectedSolids: [], hiddenSolids: [1])
-        XCTAssertTrue(try node("legacy-edges", in: view).isHidden)
-        XCTAssertFalse(try node("solid:0", in: view).isHidden)
-        XCTAssertTrue(try node("solid:1", in: view).isHidden)
+    func testEdgesNeedValidOwners() throws {
+        XCTAssertEqual(try XCTUnwrap(CADViewportPreparedMesh.prepare(mesh())).edges.keys.sorted(), [0, 1])
+        for owners in [nil, [], [0], [0, 0, 1, 2], [0, 0, 1, -1]] as [[Int]?] {
+            XCTAssertNil(try CADViewportPreparedMesh.prepare(mesh(owners: owners)), "\(String(describing: owners))")
+        }
+        var withoutEdges = mesh(owners: nil)
+        withoutEdges.edges = []
+        XCTAssertEqual(try XCTUnwrap(CADViewportPreparedMesh.prepare(withoutEdges)).edges.count, 0)
     }
 
     @MainActor
