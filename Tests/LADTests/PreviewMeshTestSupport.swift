@@ -107,17 +107,15 @@ extension CADStrokeSurface {
 }
 
 extension EngineService {
-    /// Re-import STEP output for verification, without a generated program.
-    func previewSTEP(_ stepData: Data, parts: [PartNode]?, python: String, threads: Int) async throws -> PreviewMesh {
-        let output = try await run(python: python, threads: threads, scriptMode: false, action: "regenerate this design’s preview") { folder in
-            try Self.validateSTEP(stepData)
-            try stepData.write(to: folder.appendingPathComponent("preview.step"), options: .atomic)
-            var payload: [String: Any] = ["operation": "preview", "stepAsset": "preview.step"]
-            if let parts {
-                payload["parts"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(parts))
-            }
-            try JSONSerialization.data(withJSONObject: payload).write(to: folder.appendingPathComponent("request.json"), options: .atomic)
-        }
-        return try await readPreview(output, deferSTEP: false)
+    /// What a design that imports a STEP file shows.
+    func previewSTEP(_ stepData: Data, python: String, threads: Int) async throws -> PreviewMesh {
+        try await buildPreview(ModelSpec(title: "Imported STEP", summary: "An exported file, read back.", units: "mm",
+                                         script: "result = imported_model", sourceSTEP: stepData, sourceName: "exported.step"),
+                               python: python, threads: threads, validateInputs: true)
+    }
+
+    /// The STEP file of the design a program builds.
+    func buildSTEP(_ spec: ModelSpec, python: String, threads: Int) async throws -> Data {
+        try await exportSTEP(buildPreview(spec, python: python, threads: threads), python: python, threads: threads)
     }
 }

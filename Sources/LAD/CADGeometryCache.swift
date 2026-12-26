@@ -83,7 +83,7 @@ final class CADGeometryCache: @unchecked Sendable {
             let key = Self.key(for: spec, print: print, python: python)
             let entry = directory.appendingPathComponent(key, isDirectory: true)
             guard FileManager.default.fileExists(atPath: entry.appendingPathComponent(Self.resultName).path),
-                  let artifacts = try? EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID(), containsSTEP: false)
+                  let artifacts = try? EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID())
             else { return nil }
             do {
                 let current = try lock.withLock {

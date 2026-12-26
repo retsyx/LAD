@@ -32,8 +32,8 @@ final class STEPExportCacheTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let released = "released-\(UUID())", retained = "retained-\(UUID())"
-        var first: EngineBuildArtifacts? = try EngineBuildArtifacts.create(in: root, token: UUID(), containsSTEP: false)
-        let second = try EngineBuildArtifacts.create(in: root, token: UUID(), containsSTEP: false)
+        var first: EngineBuildArtifacts? = try EngineBuildArtifacts.create(in: root, token: UUID())
+        let second = try EngineBuildArtifacts.create(in: root, token: UUID())
         STEPExportCache.shared.store([Data("ISO-10303-21;".utf8)], for: released, owner: try XCTUnwrap(first).folder)
         STEPExportCache.shared.store([Data("ISO-10303-21;".utf8)], for: retained, owner: second.folder)
         defer { STEPExportCache.shared.removeAll(ownedBy: second.folder) }

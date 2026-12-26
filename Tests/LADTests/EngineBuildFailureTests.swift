@@ -14,9 +14,9 @@ final class EngineBuildFailureTests: XCTestCase {
     }
 
     func testWorkerDiagnosticsClassifyFailuresAndKeepTheirMessages() {
-        func failure(_ text: String, reported: Bool = true, kind: String? = "design", sandboxed: Bool = true) -> EngineBuildFailure {
+        func failure(_ text: String, reported: Bool = true, kind: String? = "design") -> EngineBuildFailure {
             let report = reported ? text.components(separatedBy: "LAD CAD engine:").last?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-            return EngineBuildFailure(action: "build this design", sandboxed: sandboxed,
+            return EngineBuildFailure(action: "build this design",
                                       diagnostic: .init(text: text, report: report, kind: reported ? kind : nil))
         }
         let design = failure("LAD CAD engine: Design failed STEP verification before acceptance.")
@@ -34,7 +34,6 @@ final class EngineBuildFailureTests: XCTestCase {
         let sandbox = failure("sandbox-exec: sandbox_apply: Operation not permitted", reported: false)
         XCTAssertEqual(sandbox.kind, .sandbox)
         XCTAssertTrue(sandbox.localizedDescription.hasPrefix("The macOS sandbox could not start this design."))
-        XCTAssertEqual(failure("sandbox-exec: sandbox_apply: Operation not permitted", reported: false, sandboxed: false).kind, .engine)
         // The worker's classification decides, not the wording.
         for environment in ["LAD CAD engine: [Errno 1] Operation not permitted: '/Users'",
                             "LAD CAD engine: Fillet failed"] {
@@ -83,7 +82,7 @@ final class EngineBuildFailureTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = try EngineArtifact.canonicalDirectory(root)
         func assertFailure(_ log: String, signal: Int32 = SIGSEGV, _ kind: EngineBuildFailure.Kind, _ text: String, line: UInt = #line) {
-            let failure = EngineBuildFailure(action: "build this design", sandboxed: true,
+            let failure = EngineBuildFailure(action: "build this design",
                                              diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: log, signal: signal))
             XCTAssertEqual(failure.kind, kind, line: line)
             XCTAssertEqual(failure.message, "The CAD engine could not build this design.\n\n\(text)", line: line)

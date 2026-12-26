@@ -71,10 +71,9 @@ final class CADValidatedInputCacheTests: XCTestCase {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to run native CAD engine tests.")
         }
         let python = EngineService.defaultPython
-        let box = try await EngineService().build(ModelSpec(title: "Box", summary: "Shared input.", units: "mm",
-                                                            script: "result = cq.Solid.makeBox(10, 10, 10)"),
-                                                  python: python, threads: 2)
-        let step = try Data(contentsOf: URL(fileURLWithPath: box.stepPath))
+        let step = try await EngineService().buildSTEP(ModelSpec(title: "Box", summary: "Shared input.", units: "mm",
+                                                                 script: "result = cq.Solid.makeBox(10, 10, 10)"),
+                                                       python: python, threads: 2)
         func spec(_ script: String) -> ModelSpec {
             ModelSpec(title: "Imported box", summary: "Imports the shared input.", units: "mm", script: script,
                       inputAssets: [CADInputAsset(id: "part", name: "part.step", format: "step", data: step)])

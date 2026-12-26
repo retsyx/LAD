@@ -65,7 +65,7 @@ final class EngineSTEPColorTests: XCTestCase {
         let subsetPalette = try await palette(subset)
         assertContains(blue, in: subsetPalette)
         XCTAssertFalse(contains(red, in: subsetPalette), "Subset colors must use original native indices, not renumbered positions.")
-        let imported = try await EngineService().previewSTEP(subset, parts: nil, python: EngineService.defaultPython, threads: 2)
+        let imported = try await EngineService().previewSTEP(subset, python: EngineService.defaultPython, threads: 2)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: imported.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(imported.solids, 1)
         XCTAssertEqual(imported.volume, 30, accuracy: 1e-7)
@@ -103,44 +103,21 @@ final class EngineSTEPColorTests: XCTestCase {
     }
 
     @MainActor
-    func testExplicitColorsBypassPreviouslyGeneratedWholeSTEPBytes() async throws {
+    func testPrintingPlacementHasItsOwnColorAndSubsetCache() async throws {
         try requireRuntime()
         let service = EngineService()
-        let preview = try await service.build(assembly(), python: EngineService.defaultPython, threads: 2)
-        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
-        let original = try Data(contentsOf: URL(fileURLWithPath: preview.stepPath))
-        let direct = try await service.exportSTEP(preview, python: "/missing/python", threads: 1)
-        XCTAssertEqual(direct, original, "An internal geometry-only export may still reuse exact original STEP bytes.")
-        let colored = try await service.exportSTEP(preview, solidColors: [0: red, 1: blue],
-                                                   python: EngineService.defaultPython, threads: 2)
-        XCTAssertNotEqual(colored, original)
-        let colors = try await palette(colored)
-        assertContains(red, in: colors)
-        assertContains(blue, in: colors)
-        try FileManager.default.removeItem(atPath: try XCTUnwrap(preview.brepPath))
-        do {
-            _ = try await service.exportSTEP(preview, solidColors: [0: green, 1: blue],
-                                             python: EngineService.defaultPython, threads: 2)
-            XCTFail("A new color variant needs native geometry rather than returning stale raw STEP bytes.")
-        } catch EngineExportError.nativeArtifactUnavailable {}
-    }
-
-    @MainActor
-    func testPrintingPlacementBypassesOriginalSTEPAndHasSeparateColorAndSubsetCache() async throws {
-        try requireRuntime()
-        let service = EngineService()
-        let preview = try await service.build(assembly(), python: EngineService.defaultPython, threads: 2)
-        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
+        let preview = try await service.buildPreview(assembly(), python: EngineService.defaultPython, threads: 2)
         let native = URL(fileURLWithPath: try XCTUnwrap(preview.brepPath))
+        defer { try? FileManager.default.removeItem(at: native.deletingLastPathComponent()) }
         let nativeBefore = try Data(contentsOf: native)
-        let original = try await service.exportSTEP(preview, python: "/missing/python", threads: 1)
+        let original = try await service.exportSTEP(preview, python: EngineService.defaultPython, threads: 2)
         let orientations = try await service.printOrientations(preview, solids: [0, 1], python: EngineService.defaultPython, threads: 2)
         let plate = PrintLayout.transforms(for: [0, 1], orientations: orientations)
         let subsetPlate = PrintLayout.transforms(for: [1], orientations: orientations)
         let arranged = try await service.exportSTEP(preview, solidTransforms: plate,
                                                     python: EngineService.defaultPython, threads: 2)
-        XCTAssertNotEqual(arranged, original, "Printing arrangement must bypass original-coordinate STEP bytes.")
-        let imported = try await EngineService().previewSTEP(arranged, parts: nil, python: EngineService.defaultPython, threads: 2)
+        XCTAssertNotEqual(arranged, original, "A printing arrangement must not reuse the export with the parts in place.")
+        let imported = try await EngineService().previewSTEP(arranged, python: EngineService.defaultPython, threads: 2)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: imported.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(imported.solids, 2)
         XCTAssertEqual(imported.volume, preview.volume, accuracy: 1e-6)
@@ -156,7 +133,7 @@ final class EngineSTEPColorTests: XCTestCase {
         let subsetPalette = try await palette(subset)
         assertContains(blue, in: subsetPalette)
         XCTAssertFalse(contains(red, in: subsetPalette))
-        let importedSubset = try await EngineService().previewSTEP(subset, parts: nil, python: EngineService.defaultPython, threads: 2)
+        let importedSubset = try await EngineService().previewSTEP(subset, python: EngineService.defaultPython, threads: 2)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: importedSubset.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(importedSubset.solids, 1)
         XCTAssertEqual(importedSubset.volume, 30, accuracy: 1e-6)
@@ -216,8 +193,7 @@ final class EngineSTEPColorTests: XCTestCase {
                 let palette = try await palette(files[index])
                 assertContains(expectedColor, in: palette)
                 XCTAssertFalse(contains(index == 0 ? red : blue, in: palette))
-                let imported = try await EngineService().previewSTEP(files[index], parts: nil,
-                    python: EngineService.defaultPython, threads: 2)
+                let imported = try await EngineService().previewSTEP(files[index], python: EngineService.defaultPython, threads: 2)
                 defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: imported.stepPath).deletingLastPathComponent()) }
                 XCTAssertEqual(imported.solids, 1)
                 XCTAssertEqual(imported.volume, index == 0 ? 30 : 24, accuracy: 1e-6)

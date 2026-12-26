@@ -170,7 +170,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
 
         /// Keeps geometry a version of the model loads without a worker.
         func cacheGeometry(of model: ModelSpec) async throws {
-            let artifacts = try EngineBuildArtifacts.create(in: directory, token: UUID(), containsSTEP: false)
+            let artifacts = try EngineBuildArtifacts.create(in: directory, token: UUID())
             let brep = artifacts.folder.appendingPathComponent("model.brep")
             try Data("DBRep_DrawableShape\n\nCASCADE Topology V3\n".utf8).write(to: brep)
             let preview = PreviewMesh(vertices: [[0, 0, 0], [0.2, 0, 0], [0, 0.2, 0]], triangles: [[0, 1, 2]], edges: [[0, 0, 0, 0.2, 0, 0]],

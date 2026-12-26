@@ -195,7 +195,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         let bounds = try XCTUnwrap(report.metrics.first { $0.id == "parts:minimum" }?.values)
         for (actual, expected) in zip(bounds, [-4.0,10,0]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
         let step = try await engine.exportSTEP(preview, solidIndices: [arm], python: python, threads: 1)
-        let restored = try await engine.previewSTEP(step, parts: nil, python: python, threads: 1)
+        let restored = try await engine.previewSTEP(step, python: python, threads: 1)
         for (actual, expected) in zip(restored.bounds, [10.0,0,0,12,4,6]) { XCTAssertEqual(actual, expected, accuracy: 1e-6) }
         preview.assemblyPose = try motion.solve(parts: preview.parts!, positions: ["hinge": 0])
         let rest = try await engine.exportSTEP(preview, solidIndices: [arm], python: "/missing/python", threads: 1)
@@ -239,7 +239,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
             return url
         }
         func bounds(_ url: URL) async throws -> [[Double]] {
-            let parts = try await engine.previewSTEP(Data(contentsOf: url), parts: nil, python: python, threads: 2).topology?.parts
+            let parts = try await engine.previewSTEP(Data(contentsOf: url), python: python, threads: 2).topology?.parts
             return try XCTUnwrap(parts).map(\.bounds).sorted { $0[0] < $1[0] }
         }
         func check(_ actual: [[Double]], _ expected: [[Double]], _ context: String, line: UInt = #line) {
@@ -372,7 +372,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
             XCTAssertEqual(state.assemblyPose?.positions, ["hinge": angle], name)
             XCTAssertEqual(state.revisions[0].jointPositions, ["hinge": angle], name)
         }
-        let exported = try await EngineService().previewSTEP(Data(contentsOf: file), parts: nil, python: EngineService.defaultPython, threads: 2)
+        let exported = try await EngineService().previewSTEP(Data(contentsOf: file), python: EngineService.defaultPython, threads: 2)
         for (bound, expected) in zip(exported.bounds, [-10.0, 0, 0, 12, 4, 6]) { XCTAssertEqual(bound, expected, accuracy: 1e-6) }
         await state.prepareToQuit()
     }

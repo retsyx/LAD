@@ -248,7 +248,7 @@ final class CADRuntimeManagerTests: XCTestCase {
         XCTAssertFalse(report.metrics.isEmpty)
         XCTAssertNotNil(report.metrics.first { $0.id == "pair:distance" })
         let step = try await engine.exportSTEP(preview, python: python, threads: 2)
-        let imported = try await engine.previewSTEP(step, parts: preview.parts, python: python, threads: 2)
+        let imported = try await engine.previewSTEP(step, python: python, threads: 2)
         XCTAssertEqual(imported.volume, preview.volume, accuracy: 1e-5)
         let workspace = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: workspace) }

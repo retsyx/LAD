@@ -31,7 +31,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
     func testPreviewCopiesRetainArtifactsAndCodableDoesNotGrantOwnership() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID())
         let folder = try XCTUnwrap(owner?.folder)
         var first: PreviewMesh? = preview(artifacts: try XCTUnwrap(owner))
         var second = first
@@ -51,7 +51,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
     func testNestedFolderKeepsItsParentUntilReleased() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        var parent: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        var parent: EngineBuildArtifacts? = try .create(in: root, token: UUID())
         let outer = try XCTUnwrap(parent?.folder)
         var child: EngineBuildArtifacts? = try .create(inside: try XCTUnwrap(parent), token: UUID())
         XCTAssertEqual(try XCTUnwrap(child).folder.deletingLastPathComponent().path, outer.path)
@@ -64,7 +64,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
     func testWorkerInheritedLeasePreventsCleanupAfterHostOwnerIsReleased() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID())
         let folder = try XCTUnwrap(owner?.folder)
         let input = try XCTUnwrap(owner).workerInput()
         let worker = Process()
@@ -89,7 +89,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
     func testAFolderWhoseLeaseIsHeldAsItIsReleasedGoesOnceTheLeaseIsFree() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID())
         let folder = try XCTUnwrap(owner?.folder)
         let held = try XCTUnwrap(owner).workerInput()
         owner = nil
@@ -127,7 +127,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
             XCTAssertEqual(chflags(inner.path, UInt32(UF_APPEND)), 0)
             XCTAssertEqual(chmod(hidden.path, 0o300), 0)
         }
-        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+        var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID())
         let folder = try XCTUnwrap(owner?.folder)
         try litter(folder)
         try Data(count: 1).write(to: folder.appendingPathComponent("model.brep"))
@@ -151,7 +151,7 @@ final class EngineBuildArtifactsTests: XCTestCase {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
         for _ in 0..<20 {
-            var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID(), containsSTEP: false)
+            var owner: EngineBuildArtifacts? = try .create(in: root, token: UUID())
             let folder = try XCTUnwrap(owner?.folder)
             for number in 0..<200 { try Data().write(to: folder.appendingPathComponent("file-\(number)")) }
             let marker = folder.appendingPathComponent(".lad-build-lease").path

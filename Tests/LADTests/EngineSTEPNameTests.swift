@@ -46,16 +46,6 @@ final class EngineSTEPNameTests: XCTestCase {
         } catch EngineExportError.nativeArtifactUnavailable {}
     }
 
-    @MainActor
-    func testAnExportWithNamesIsNotTheFileThatVerifiedTheDesign() async throws {
-        let (service, preview) = try await built(verified: true)
-        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
-        let names = STEPItem(design: "Lamp", parts: [part("Lid", 0), part("Pin", 1)])
-        let exported = try await service.exportSTEP(preview, names: names, python: EngineService.defaultPython, threads: 2)
-        let tree = try await stepTree(exported)
-        XCTAssertEqual(tree, "Lamp{Lid, Pin}")
-    }
-
     private func part(_ name: String, _ solid: Int) -> PartNode {
         PartNode(id: "solid/\(solid)", name: name, solidIndices: [solid])
     }
@@ -65,7 +55,7 @@ final class EngineSTEPNameTests: XCTestCase {
     }
 
     @MainActor
-    private func built(verified: Bool = false) async throws -> (EngineService, PreviewMesh) {
+    private func built() async throws -> (EngineService, PreviewMesh) {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 for tests of names in STEP files.")
         }
@@ -75,7 +65,6 @@ final class EngineSTEPNameTests: XCTestCase {
         result.add(cq.Solid.makeBox(2,3,4), name='First')
         result.add(cq.Solid.makeBox(5,2,3), name='Second', loc=cq.Location((20,7,9)))
         """)
-        return (service, try await verified ? service.build(model, python: EngineService.defaultPython, threads: 2)
-                                            : service.buildPreview(model, python: EngineService.defaultPython, threads: 2))
+        return (service, try await service.buildPreview(model, python: EngineService.defaultPython, threads: 2))
     }
 }

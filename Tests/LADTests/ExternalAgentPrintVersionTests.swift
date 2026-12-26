@@ -118,7 +118,7 @@ final class ExternalAgentPrintVersionTests: XCTestCase {
     /// A candidate with a printing version whose build folder goes with its last copy.
     private func candidate(_ name: String, colors: [CADPartColorChange] = []) throws -> (candidate: ProjectAgentCandidate, printFolder: Folder) {
         func preview(_ height: Double) throws -> PreviewMesh {
-            let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID(), containsSTEP: false)
+            let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID())
             var preview = BoxPreview.make([[0, 0, 0, 10, 10, height]], path: artifacts.folder.appendingPathComponent("model").path)
             preview.brepPath = artifacts.folder.appendingPathComponent("model.brep").path
             preview.parts = [PartNode(id: "body", name: "Body", solidIndices: [0])]

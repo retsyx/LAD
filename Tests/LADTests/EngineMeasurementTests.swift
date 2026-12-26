@@ -31,7 +31,7 @@ final class EngineMeasurementTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(mixed.metrics.first { $0.id == "parts:count" }?.values.first), 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: preview.stepPath), "Measurement must not create STEP")
         let selected = try await service.exportSTEP(preview, solidIndices: [1], python: EngineService.defaultPython, threads: 4)
-        let exported = try await service.previewSTEP(selected, parts: nil, python: EngineService.defaultPython, threads: 2)
+        let exported = try await service.previewSTEP(selected, python: EngineService.defaultPython, threads: 2)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: exported.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(exported.solids, 1)
         XCTAssertEqual(exported.volume, 1, accuracy: 1e-9)
@@ -65,7 +65,7 @@ final class EngineMeasurementTests: XCTestCase {
         let service = EngineService(), python = EngineService.defaultPython
         let built = try await service.buildPreview(model, python: python, threads: 2)
         let step = try await service.exportSTEP(built, python: python, threads: 2)
-        let imported = try await service.previewSTEP(step, parts: nil, python: python, threads: 2)
+        let imported = try await service.previewSTEP(step, python: python, threads: 2)
         defer { for preview in [built, imported] { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) } }
         for (name, preview) in [("built", built), ("imported", imported)] {
             let topology = try XCTUnwrap(preview.topology)

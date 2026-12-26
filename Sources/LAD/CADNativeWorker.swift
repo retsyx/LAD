@@ -136,7 +136,7 @@ actor CADNativeWorker {
 
     private func scratchRoot() throws -> EngineBuildArtifacts {
         if let root { return root }
-        let created = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID(), containsSTEP: false)
+        let created = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID())
         root = created
         return created
     }

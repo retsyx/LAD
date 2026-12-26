@@ -50,8 +50,8 @@ the native build.
 With `--defer-step`, builds remove the verification STEP and write `result.json`
 and a private session `model.brep`, with no retained STEP file. The native BREP excludes triangulations and
 normals; it is temporary worker IPC, never a project asset. Once the app has
-decoded a build, it deletes everything in the scratch folder except `model.brep`
-(and `model.step` when present). It keeps display data in memory for the few most
+decoded a build, it deletes everything in the scratch folder except `model.brep`.
+It keeps display data in memory for the few most
 recently displayed revisions; older ones load from the app's local viewport
 geometry cache or replay their program when shown again. Cache keys cover the
 program's replay inputs and the runtime; each entry records the bundled engine

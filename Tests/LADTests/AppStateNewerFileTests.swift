@@ -1386,7 +1386,7 @@ final class AppStateNewerFileTests: XCTestCase {
         /// A version whose geometry displays from the cache, without an engine.
         func cachedModel(_ script: String) async throws -> ModelSpec {
             let model = ModelSpec(title: "Design", summary: "Fixture.", units: "mm", script: script)
-            let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID(), containsSTEP: false)
+            let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID())
             let brep = artifacts.folder.appendingPathComponent("model.brep")
             try Data("DBRep_DrawableShape\n\nCASCADE Topology V3\n".utf8).write(to: brep)
             var preview = PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: parts.map { _ in [0, 1, 2] },

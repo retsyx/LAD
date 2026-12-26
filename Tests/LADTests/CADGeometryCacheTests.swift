@@ -353,9 +353,8 @@ final class CADGeometryCacheTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_ENGINE_TESTS=1 to build and cache designs with the native CAD runtime.")
         }
-        let box = try await EngineService().build(model("result = cq.Solid.makeBox(10, 10, 10)"),
-                                                  python: EngineService.defaultPython, threads: 2)
-        let step = try Data(contentsOf: URL(fileURLWithPath: box.stepPath))
+        let step = try await EngineService().buildSTEP(model("result = cq.Solid.makeBox(10, 10, 10)"),
+                                                       python: EngineService.defaultPython, threads: 2)
         let inputs = [CADInputAsset(id: "part", name: "part.step", format: "step", data: step)]
         let shared = model("result = imported_assets['part']", inputs: inputs)
         // It also keeps replacing the copy and asking for it to be taken until
@@ -446,7 +445,7 @@ final class CADGeometryCacheTests: XCTestCase {
 
     /// A validated single-triangle build with its own native solid file.
     private func preview() throws -> PreviewMesh {
-        let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID(), containsSTEP: false)
+        let artifacts = try EngineBuildArtifacts.create(in: FileManager.default.temporaryDirectory, token: UUID())
         let brep = artifacts.folder.appendingPathComponent("model.brep")
         try Data("DBRep_DrawableShape\n\nCASCADE Topology V3\n".utf8).write(to: brep)
         return PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [[0, 1, 2]],

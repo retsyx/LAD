@@ -68,13 +68,13 @@ final class CADValidatedInputCache: @unchecked Sendable {
     /// Keep the copy a worker wrote for a newly imported input in `folder`,
     /// where no program may have run yet.
     func store(_ key: Key, from produced: URL, in folder: URL) {
-        guard let file = try? EngineArtifact.boundaries(produced, in: folder, headerBytes: Self.marker.count),
+        guard let file = try? EngineArtifact.header(produced, in: folder, bytes: Self.marker.count),
               file.header == Self.marker, file.size <= maximumBytes else { return }
         lock.withLock {
             guard entries[key] == nil else { return }
             do {
                 if storage == nil {
-                    storage = try EngineBuildArtifacts.create(in: root, token: UUID(), containsSTEP: false)
+                    storage = try EngineBuildArtifacts.create(in: root, token: UUID())
                 }
                 guard let storage else { return }
                 let name = UUID().uuidString + Self.suffix

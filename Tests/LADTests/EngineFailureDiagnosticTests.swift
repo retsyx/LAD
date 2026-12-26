@@ -54,7 +54,7 @@ final class EngineFailureDiagnosticTests: XCTestCase {
             let report: [String: Any] = ["formatVersion": 1, "failureKind": "design", "message": "Assembly metadata lad_id must be unique: 'lid'.",
                                          "userMessage": "Two parts have the same ID: 'lid'."]
             try JSONSerialization.data(withJSONObject: report).write(to: folder.appendingPathComponent("error.json"))
-            let failure = EngineBuildFailure(action: "build this design", sandboxed: true,
+            let failure = EngineBuildFailure(action: "build this design",
                                              diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: "LAD CAD engine: Assembly metadata lad_id"))
             XCTAssertTrue(failure.isRepairable)
             XCTAssertEqual(failure.message, "The CAD engine could not build this design.\n\nLAD CAD engine: Two parts have the same ID: 'lid'.")

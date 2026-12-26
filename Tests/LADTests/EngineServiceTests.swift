@@ -34,8 +34,7 @@ final class EngineServiceTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let cache = CADValidatedInputCache(root: root)
-        let reference = try await EngineService().build(.bracket, python: EngineService.defaultPython, threads: 2)
-        let step = try Data(contentsOf: URL(fileURLWithPath: reference.stepPath))
+        let step = try await EngineService().buildSTEP(.bracket, python: EngineService.defaultPython, threads: 2)
         let engine = EngineService(inputCache: cache)
         func build(_ offset: Int) async throws -> PreviewMesh {
             try await engine.buildPreview(ModelSpec(title: "Inputs", summary: "Imported inputs.", units: "mm",
@@ -171,12 +170,10 @@ final class EngineServiceTests: XCTestCase {
         XCTAssertEqual(cached, data)
         let shared = try await EngineService().exportSTEP(preview, python: "/nonexistent/python", threads: 1)
         XCTAssertEqual(shared, data, "Every engine shares one bounded export cache.")
-        let imported = try await EngineService().previewSTEP(data, parts: preview.parts,
-                                                            python: EngineService.defaultPython, threads: 2)
+        let imported = try await EngineService().previewSTEP(data, python: EngineService.defaultPython, threads: 2)
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: imported.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(imported.solids, preview.solids)
         XCTAssertEqual(imported.volume, preview.volume, accuracy: 0.00001)
-        XCTAssertEqual(imported.parts, preview.parts)
         for (actual, expected) in zip(imported.bounds, preview.bounds) {
             XCTAssertEqual(actual, expected, accuracy: 0.00001)
         }
@@ -200,7 +197,7 @@ final class EngineServiceTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["LAD_TEST_NATIVE_STEP"] else { throw XCTSkip("Set LAD_TEST_NATIVE_STEP to a native KiCad STEP export for the complete import check.") }
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let spec = ModelSpec(title: "Native PCB", summary: "Exact native KiCad assembly.", units: "mm", script: "result = imported_model", sourceSTEP: data, sourceName: "pcb.step")
-        let mesh = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        let mesh = try await EngineService().buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         XCTAssertGreaterThan(mesh.solids, 1)
         XCTAssertGreaterThan(mesh.faces, 10)
         XCTAssertGreaterThan(mesh.volume, 0)
@@ -210,17 +207,18 @@ final class EngineServiceTests: XCTestCase {
     @MainActor
     func testNativeSTEPSourceSupportsLaterScriptRefinement() async throws {
         try requireRuntime()
-        let original = try await EngineService().build(.bracket, python: EngineService.defaultPython, threads: 2)
-        let data = try Data(contentsOf: URL(fileURLWithPath: original.stepPath))
+        let service = EngineService()
+        let original = try await service.buildPreview(.bracket, python: EngineService.defaultPython, threads: 2)
+        let data = try await service.exportSTEP(original, python: EngineService.defaultPython, threads: 2)
         let spec = ModelSpec(title: "Refined native model", summary: "Original exact geometry translated by 100 mm.", units: "mm", script: "result = imported_model.translate((100, 0, 0))", sourceSTEP: data, sourceName: "source.step")
-        let moved = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        let moved = try await service.buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(moved.volume, original.volume, accuracy: 0.001)
         XCTAssertEqual(moved.bounds[0], original.bounds[0] + 100, accuracy: 0.0001)
         XCTAssertEqual(moved.solids, original.solids)
     }
 
     @MainActor
-    func testSavedSTEPRegeneratesPreviewWithStablePartOwnershipAndExactBytes() async throws {
+    func testAnExportedAssemblyKeepsEveryPartInPlace() async throws {
         try requireRuntime()
         let program = """
         shared = cq.Solid.makeBox(3, 4, 5)
@@ -232,20 +230,13 @@ final class EngineServiceTests: XCTestCase {
         result.add(enclosure)
         result.add(pcb, name='PCB', loc=cq.Location((40, 0, 0)), metadata={'lad_id':'pcb'})
         """
-        let spec = ModelSpec(title: "Saved assembly", summary: "Named parts with nested locations and multiple PCB solids.", units: "mm", script: program)
+        let spec = ModelSpec(title: "Exported assembly", summary: "Named parts with nested locations and multiple PCB solids.", units: "mm", script: program)
         let service = EngineService()
-        let original = try await service.build(spec, python: EngineService.defaultPython, threads: 2)
-        let step = try Data(contentsOf: URL(fileURLWithPath: original.stepPath))
-        // No ModelSpec, Python program, source asset, or original build folder
-        // is supplied to the regeneration path.
-        try FileManager.default.removeItem(at: URL(fileURLWithPath: original.stepPath).deletingLastPathComponent())
-        let regenerated = try await service.previewSTEP(step, parts: original.parts, python: EngineService.defaultPython, threads: 4)
-        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: regenerated.stepPath).deletingLastPathComponent()) }
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: regenerated.stepPath)), step)
-        XCTAssertEqual(regenerated.parts, original.parts)
-        XCTAssertEqual(regenerated.solids, 4)
-        XCTAssertEqual(regenerated.threads, 4)
-        XCTAssertEqual(regenerated.volume, original.volume, accuracy: 0.0001)
+        let original = try await service.buildPreview(spec, python: EngineService.defaultPython, threads: 2)
+        let step = try await service.exportSTEP(original, python: EngineService.defaultPython, threads: 2)
+        let imported = try await service.previewSTEP(step, python: EngineService.defaultPython, threads: 2)
+        XCTAssertEqual(imported.solids, 4)
+        XCTAssertEqual(imported.volume, original.volume, accuracy: 0.0001)
         func bounds(_ mesh: PreviewMesh, owner: Int) -> [Double] {
             let vertices = zip(mesh.triangles, mesh.triangleSolids ?? []).filter { $0.1 == owner }
                 .flatMap { triangle, _ in triangle.map { mesh.vertices[$0] } }
@@ -253,16 +244,16 @@ final class EngineServiceTests: XCTestCase {
                 (0..<3).map { axis in vertices.map { $0[axis] }.max()! }
         }
         for owner in 0..<original.solids {
-            for (actual, expected) in zip(bounds(regenerated, owner: owner), bounds(original, owner: owner)) {
+            for (actual, expected) in zip(bounds(imported, owner: owner), bounds(original, owner: owner)) {
                 XCTAssertEqual(actual, expected, accuracy: 0.0001)
             }
         }
     }
 
     @MainActor
-    func testPreviewRejectsInvalidSTEPBeforeLaunchingPython() async throws {
+    func testBuildRejectsInvalidSourceSTEPBeforeLaunchingPython() async throws {
         do {
-            _ = try await EngineService().previewSTEP(Data("invalid STEP".utf8), parts: nil, python: "/nonexistent/python", threads: 2)
+            _ = try await EngineService().previewSTEP(Data("invalid STEP".utf8), python: "/nonexistent/python", threads: 2)
             XCTFail("Invalid STEP data should be rejected before launching the CAD process")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("STEP design is invalid"))
@@ -319,12 +310,13 @@ final class EngineServiceTests: XCTestCase {
         try requireRuntime()
         let source = ResourcePaths.root.appendingPathComponent("Examples/lofted-shell.json")
         let spec = try JSONDecoder().decode(ModelSpec.self, from: Data(contentsOf: source))
-        let mesh = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        let service = EngineService()
+        let mesh = try await service.buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(mesh.solids, 2)
         XCTAssertGreaterThan(mesh.volume, 125)
         XCTAssertEqual(Set(mesh.triangleSolids ?? []), Set([0, 1]))
-        let step = try String(contentsOfFile: mesh.stepPath, encoding: .utf8)
-        XCTAssertTrue(step.hasPrefix("ISO-10303-21;"))
+        let step = try await service.exportSTEP(mesh, python: EngineService.defaultPython, threads: 2)
+        XCTAssertTrue(step.starts(with: Data("ISO-10303-21;".utf8)))
     }
 
     @MainActor
@@ -337,12 +329,12 @@ final class EngineServiceTests: XCTestCase {
         """
         let spec = ModelSpec(title: "Vehicle bracket", summary: "A bracket kept in vehicle coordinates.", units: "mm", script: program)
         let engine = EngineService()
-        let mesh = try await engine.build(spec, python: EngineService.defaultPython, threads: 2)
+        let mesh = try await engine.buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         for (actual, expected) in zip(mesh.bounds, [8090.000268, -3006.000134, -2.5, 8110.000268, -2994.000134, 2.5]) {
             XCTAssertEqual(actual, expected, accuracy: 1e-6)
         }
-        let step = try Data(contentsOf: URL(fileURLWithPath: mesh.stepPath))
-        let imported = try await engine.previewSTEP(step, parts: mesh.parts, python: EngineService.defaultPython, threads: 2)
+        let step = try await engine.exportSTEP(mesh, python: EngineService.defaultPython, threads: 2)
+        let imported = try await engine.previewSTEP(step, python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(imported.solids, 1)
     }
 
@@ -358,7 +350,7 @@ final class EngineServiceTests: XCTestCase {
                              inputAssets: [CADInputAsset(id: "external", name: String(repeating: "n", count: 252) + ".obj",
                                                          format: "obj", data: Data(tetrahedron.utf8))])
         XCTAssertNoThrow(try ProjectStore.validateModel(spec))
-        let mesh = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        let mesh = try await EngineService().buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(mesh.volume, 36, accuracy: 1e-9)
     }
 
@@ -411,7 +403,7 @@ final class EngineServiceTests: XCTestCase {
 
             let step = try await engine.exportSTEP(preview, python: EngineService.defaultPython, threads: 2)
             XCTAssertTrue(step.starts(with: Data("ISO-10303-21;".utf8)))
-            let transferred = try await engine.previewSTEP(step, parts: preview.parts, python: EngineService.defaultPython, threads: 2)
+            let transferred = try await engine.previewSTEP(step, python: EngineService.defaultPython, threads: 2)
             XCTAssertEqual(transferred.solids, preview.solids)
             XCTAssertEqual(transferred.volume, preview.volume, accuracy: max(1e-6, preview.volume * 1e-6))
             for (actual, expected) in zip(transferred.bounds, preview.bounds) {
@@ -477,7 +469,7 @@ final class EngineServiceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: canary) }
         let program = try Self.sandboxProbe(canary)
         let spec = ModelSpec(title: "Isolated CAD program", summary: "Sandbox verification box.", units: "mm", script: program)
-        let mesh = try await EngineService().build(spec, python: EngineService.defaultPython, threads: 2)
+        let mesh = try await EngineService().buildPreview(spec, python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual(mesh.solids, 1)
         XCTAssertEqual(mesh.volume, 1_000, accuracy: 0.001)
     }

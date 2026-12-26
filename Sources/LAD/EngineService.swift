@@ -53,14 +53,14 @@ struct EngineBuildFailure: LocalizedError {
     }
 
     /// Classify a worker that exited unsuccessfully while performing `action`.
-    init(action: String, sandboxed: Bool, diagnostic: EngineFailureDiagnostic.Diagnostic) {
+    init(action: String, diagnostic: EngineFailureDiagnostic.Diagnostic) {
         let text = diagnostic.text
         // Only what cannot come from a program is evidence about LAD itself.
         let isLADs = !diagnostic.programRan && diagnostic.kind != "design"
         if isLADs, text.contains("No module named") {
             self.init(kind: .runtime, message: "LAD’s CAD runtime is incomplete. Reinstall LAD and try again.\n\n\(text.suffix(1_200))",
                       report: diagnostic.report)
-        } else if isLADs, sandboxed, text.contains("sandbox_apply") || text.contains("sandbox-exec:") {
+        } else if isLADs, text.contains("sandbox_apply") || text.contains("sandbox-exec:") {
             self.init(kind: .sandbox, message: "The macOS sandbox could not start this design. Restart LAD outside an enclosing sandbox and try again.\n\n\(text.suffix(1_200))",
                       report: diagnostic.report)
         } else {
@@ -352,10 +352,6 @@ final class EngineService {
         CADRuntimeManager.defaultPythonPath
     }
 
-    func build(_ spec: ModelSpec, python: String, threads: Int) async throws -> PreviewMesh {
-        try await buildModel(spec, python: python, threads: threads, deferSTEP: false)
-    }
-
     /// Validate the result, or reuse a matching saved validation hash.
     /// Retain the original native solid without keeping generated STEP bytes.
     /// `print` builds the program's 3D printing version (`lad.print`).
@@ -367,8 +363,17 @@ final class EngineService {
     func buildPreview(_ spec: ModelSpec, print: Bool = false, python: String, threads: Int,
                       validatedHash: String? = nil, verifyLater: Bool = false,
                       validateInputs: Bool = false, checking: Bool = false) async throws -> PreviewMesh {
-        try await buildModel(spec, print: print, python: python, threads: threads, deferSTEP: true, validatedHash: validatedHash,
-                             verifyLater: verifyLater, validateInputs: validateInputs, checking: checking)
+        let copies = ValidatedInputCopies(cache: inputCache, runtime: python)
+        let inputs = [spec.sourceSTEP?.count].compactMap { $0 } + (spec.inputAssets ?? []).map(\.data.count)
+        let output = try await run(python: python, threads: threads, validatedHash: validatedHash,
+                                   verifyLater: verifyLater, inputCopyBytes: EngineResourceLimits.inputCopyBytes(forInputs: inputs),
+                                   whileRunning: { await copies.keep(from: $0) }) { folder in
+            try Self.stageProgram(spec, print: print, validateInputs: validateInputs, checking: checking, into: folder) { data, format, stem in
+                copies.stage(data, format: format, stem: stem, in: folder)
+            }.write(to: folder)
+            copies.awaitHandOver(in: folder)
+        }
+        return try await readPreview(output)
     }
 
     /// Start the checks a preview deferred, unless they already started. They
@@ -452,22 +457,6 @@ final class EngineService {
         verified.validatedHash = receipt
         verified.pendingValidationHash = nil
         return verified
-    }
-
-    private func buildModel(_ spec: ModelSpec, print: Bool = false, python: String, threads: Int, deferSTEP: Bool,
-                            validatedHash: String? = nil, verifyLater: Bool = false,
-                            validateInputs: Bool = false, checking: Bool = false) async throws -> PreviewMesh {
-        let copies = ValidatedInputCopies(cache: inputCache, runtime: python)
-        let inputs = [spec.sourceSTEP?.count].compactMap { $0 } + (spec.inputAssets ?? []).map(\.data.count)
-        let output = try await run(python: python, threads: threads, scriptMode: true, deferSTEP: deferSTEP, validatedHash: validatedHash,
-                                   verifyLater: verifyLater, inputCopyBytes: EngineResourceLimits.inputCopyBytes(forInputs: inputs),
-                                   whileRunning: { await copies.keep(from: $0) }) { folder in
-            try Self.stageProgram(spec, print: print, validateInputs: validateInputs, checking: checking, into: folder) { data, format, stem in
-                copies.stage(data, format: format, stem: stem, in: folder)
-            }.write(to: folder)
-            copies.awaitHandOver(in: folder)
-        }
-        return try await readPreview(output, deferSTEP: deferSTEP)
     }
 
     /// Stage a program's imported geometry beside a request in `folder` and
@@ -577,7 +566,7 @@ final class EngineService {
     /// clones instead of copying their bytes through memory.
     func meshOperation(request: Data, files: [String: Data], clones: [String: URL] = [:],
                        python: String, threads: Int) async throws -> MeshOutput {
-        let output = try await run(python: python, threads: threads, scriptMode: true, deferSTEP: true,
+        let output = try await run(python: python, threads: threads,
                                    action: "inspect or revise the mesh reconstruction") { folder in
             for name in Array(files.keys) + Array(clones.keys) {
                 guard name == URL(fileURLWithPath: name).lastPathComponent, !name.isEmpty else {
@@ -613,7 +602,7 @@ final class EngineService {
             }
             return (metadata, record, native, step, object["native_preview"] as? Bool == true, reference)
         }.value
-        var preview = values.4 ? try await readPreview(output, deferSTEP: true) : nil
+        var preview = values.4 ? try await readPreview(output) : nil
         // The process that ran the program also reports which program that
         // was, so its geometry is never proof of what a program builds.
         preview?.validatedHash = nil
@@ -645,17 +634,6 @@ final class EngineService {
         }
         let selection: [Int]? = solidIndices.flatMap { $0.count == preview.solids ? nil : $0.sorted() }
         let colors = solidColors.keys.sorted().map { STEPExportColor(solidIndex: $0, color: solidColors[$0]!) }
-        // Raw bytes retain their original coordinates and carry no requested display colors or names.
-        // Placement, current colors and names must be written from native geometry.
-        if transforms.isEmpty, selection == nil, colors.isEmpty, names == nil, let artifacts = preview.buildArtifacts, artifacts.containsSTEP,
-           preview.stepPath == artifacts.folder.appendingPathComponent("model.step").path {
-            let source = URL(fileURLWithPath: preview.stepPath)
-            return try await Task.detached(priority: .userInitiated) {
-                let data = try EngineArtifact.read(source, in: source.deletingLastPathComponent(), maximumBytes: ProjectStore.maximumSTEPBytes)
-                try Self.validateSTEP(data)
-                return data
-            }.value
-        }
         if let path = preview.brepPath, let artifacts = preview.buildArtifacts,
            path == artifacts.folder.appendingPathComponent("model.brep").path {
             let cacheKey = STEPExportKey(nativePath: path, selection: selection, colors: colors, transforms: transforms, names: names)
@@ -959,8 +937,8 @@ final class EngineService {
     nonisolated private static func stageNative(_ source: NativeSource, into folder: URL) throws -> EngineWorkerRequest.NativeSource {
         try withExtendedLifetime(source.artifacts) {
             let marker = Data("DBRep_DrawableShape\n".utf8)
-            guard let header = try? EngineArtifact.boundaries(source.url, in: source.url.deletingLastPathComponent(),
-                                                              headerBytes: marker.count),
+            guard let header = try? EngineArtifact.header(source.url, in: source.url.deletingLastPathComponent(),
+                                                          bytes: marker.count),
                   header.header == marker,
                   copyfile(source.url.path, folder.appendingPathComponent("source.brep").path, nil,
                            copyfile_flags_t(COPYFILE_CLONE)) == 0 else {
@@ -995,20 +973,20 @@ final class EngineService {
         }
         catch let ended as CADNativeWorker.Ended {
             // This worker runs no program, but its checks work on what one made.
-            let failure = EngineBuildFailure(action: action, sandboxed: true,
+            let failure = EngineBuildFailure(action: action,
                 diagnostic: EngineFailureDiagnostic.ended(by: ended.signal, at: designFailures ? .result : nil))
             if designFailures { throw failure }
             throw LADError.message(failure.message)
         }
         catch {
             // A worker the sandbox could not start fails as a build would.
-            let failure = EngineBuildFailure(action: action, sandboxed: true, diagnostic: .init(text: error.localizedDescription))
+            let failure = EngineBuildFailure(action: action, diagnostic: .init(text: error.localizedDescription))
             if failure.kind == .sandbox { throw failure }
             throw LADError.message("The CAD engine could not \(action).\n\n\(error.localizedDescription)")
         }
         try Task.checkCancellation()
         guard reply.status == "complete" else {
-            let failure = EngineBuildFailure(action: action, sandboxed: true,
+            let failure = EngineBuildFailure(action: action,
                                              diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: reply.message ?? ""))
             if designFailures { throw failure }
             throw LADError.message(failure.message)
@@ -1017,18 +995,14 @@ final class EngineService {
     }
 
     nonisolated static func validateSTEP(_ data: Data) throws {
-        try validateSTEP(size: data.count, header: data.prefix(512), footer: data.suffix(512))
-    }
-
-    nonisolated private static func validateSTEP(size: Int, header: Data, footer: Data) throws {
-        guard size > 0, size <= ProjectStore.maximumSTEPBytes,
-              String(decoding: header, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("ISO-10303-21;"),
-              String(decoding: footer, as: UTF8.self).contains("END-ISO-10303-21;") else {
+        guard !data.isEmpty, data.count <= ProjectStore.maximumSTEPBytes,
+              String(decoding: data.prefix(512), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("ISO-10303-21;"),
+              String(decoding: data.suffix(512), as: UTF8.self).contains("END-ISO-10303-21;") else {
             throw LADError.message("The STEP design is invalid or exceeds 512 MB.")
         }
     }
 
-    struct RunResult: Sendable {
+    private struct RunResult: Sendable {
         var artifacts: EngineBuildArtifacts
         var token: UUID
         var folder: URL { artifacts.folder }
@@ -1037,7 +1011,7 @@ final class EngineService {
     /// A sandboxed program is stopped once it exceeds `resourceLimits`;
     /// `inputCopyBytes` adds room for the copies of imported inputs it writes.
     /// `whileRunning` runs beside it, canceled once it ends.
-    func run(python: String, threads: Int, scriptMode: Bool, deferSTEP: Bool = false, validatedHash: String? = nil,
+    private func run(python: String, threads: Int, validatedHash: String? = nil,
                      verifyLater: Bool = false, action: String = "build this design", inputCopyBytes: Int = 0,
                      whileRunning: (@Sendable (URL) async -> Void)? = nil,
                      prepare: @escaping @Sendable (URL) throws -> Void) async throws -> RunResult {
@@ -1045,13 +1019,13 @@ final class EngineService {
         cancel()
         let token = UUID()
         generation = token
-        // Deferred-STEP builds of the same runtime use the prepared worker,
-        // which a cancellation ends even while it still loads the runtime.
-        let prepared = scriptMode && deferSTEP ? takePreparedWorker(python: python) : nil
+        // A build of the same runtime uses the prepared worker, which a
+        // cancellation ends even while it still loads the runtime.
+        let prepared = takePreparedWorker(python: python)
         job = prepared?.job
         defer { if let prepared, job === prepared.job { job = nil } }
         let artifacts: EngineBuildArtifacts
-        do { artifacts = try prepared?.artifacts ?? EngineBuildArtifacts.create(in: temporaryDirectory, token: token, containsSTEP: !deferSTEP) }
+        do { artifacts = try prepared?.artifacts ?? EngineBuildArtifacts.create(in: temporaryDirectory, token: token) }
         catch { prepared?.job.discard(); throw error }
         let folder = artifacts.folder
         defer { withExtendedLifetime(artifacts) {} }
@@ -1061,7 +1035,7 @@ final class EngineService {
             staged = try await Task.detached(priority: .userInitiated) {
                 try prepare(folder)
                 // A program's own files are measured beyond what LAD staged.
-                guard scriptMode, case let .count(entries) = EngineOutputEntries(of: folder) else { return nil }
+                guard case let .count(entries) = EngineOutputEntries(of: folder) else { return nil }
                 return entries
             }.value
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
@@ -1089,18 +1063,15 @@ final class EngineService {
         if task == nil {
             let python = try await CADRuntimeManager.resolvePython(python)
             guard token == generation, !Task.isCancelled else { throw CancellationError() }
-            var arguments = ["--request", request.path, "--output", folder.path, "--threads", String(workerThreads)]
-                + (deferSTEP ? ["--defer-step"] : [])
+            var arguments = ["--request", request.path, "--output", folder.path, "--threads", String(workerThreads), "--defer-step"]
             if let hash { arguments.append("--validated-hash=\(hash)") }
-            if deferSTEP, verifyLater { arguments.append("--verify-later") }
-            task = try Self.workerJob(python: python, sandboxed: scriptMode, arguments: arguments, artifacts: artifacts)
+            if verifyLater { arguments.append("--verify-later") }
+            task = try Self.workerJob(python: python, arguments: arguments, artifacts: artifacts)
         }
         let running = task!
-        if scriptMode {
-            var limits = resourceLimits
-            limits.outputBytes += inputCopyBytes
-            running.watch(limits, above: staged ?? 0)
-        }
+        var limits = resourceLimits
+        limits.outputBytes += inputCopyBytes
+        running.watch(limits, above: staged ?? 0)
         job = running
         defer { if job === running { job = nil } }
         let beside = whileRunning.map { action in Task.detached(priority: .userInitiated) { await action(folder) } }
@@ -1111,32 +1082,25 @@ final class EngineService {
         } onCancel: {
             running.cancel()
         }
-        if scriptMode, deferSTEP { prepareBuildWorker(python: python) }
+        prepareBuildWorker(python: python)
         guard token == generation, !Task.isCancelled else { throw CancellationError() }
         job = nil
         guard end.succeeded else {
             let logData = try? EngineArtifact.tail(folder.appendingPathComponent("stderr.log"), in: folder, maximumBytes: 65_536)
             let log = logData.map { String(decoding: $0, as: UTF8.self) } ?? ""
-            throw EngineBuildFailure(action: action, sandboxed: scriptMode,
+            throw EngineBuildFailure(action: action,
                                      diagnostic: EngineFailureDiagnostic.read(in: folder, stderr: log, signal: end.signal))
         }
         return RunResult(artifacts: artifacts, token: token)
     }
 
-    /// A worker process for `arguments`, in the program sandbox when `sandboxed`.
+    /// A worker process for `arguments`, in the program sandbox.
     /// `handOver` is the app's end of the FIFO that gives a prepared worker its build.
-    private static func workerJob(python: String, sandboxed: Bool, arguments: [String],
+    private static func workerJob(python: String, arguments: [String],
                                   artifacts: EngineBuildArtifacts, handOver: FileHandle? = nil) throws -> EngineProcessJob {
         let folder = artifacts.folder
         let launch = try workerLaunch(python: python)
-        let executable: URL
-        let launchArguments: [String]
-        if sandboxed {
-            (executable, launchArguments) = try sandboxedCommand(launch, output: folder, arguments: arguments)
-        } else {
-            executable = launch.runtime
-            launchArguments = [launch.worker.path] + arguments
-        }
+        let (executable, launchArguments) = try sandboxedCommand(launch, output: folder, arguments: arguments)
         let environment = try workerEnvironment(folder: folder, launch: launch)
         return try EngineProcessJob(executable: executable, arguments: launchArguments, artifacts: artifacts,
                                     environment: environment, handOver: handOver)
@@ -1163,7 +1127,7 @@ final class EngineService {
                     + ["-f", profile.path, launch.interpreter.path, launch.worker.path] + arguments)
     }
 
-    /// Start a sandboxed worker for this engine's next deferred-STEP build, so
+    /// Start a sandboxed worker for this engine's next build, so
     /// Python and CadQuery are loaded before that build is requested. Each
     /// worker still runs one program; an unused one stops after five minutes.
     func prepareBuildWorker(python: String) {
@@ -1174,12 +1138,12 @@ final class EngineService {
             defer { isPreparingWorker = false }
             do {
                 let resolved = try await CADRuntimeManager.resolvePython(python)
-                let artifacts = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID(), containsSTEP: false)
+                let artifacts = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID())
                 let start = artifacts.folder.appendingPathComponent("start")
                 guard mkfifo(start.path, 0o600) == 0 else { return }
                 let descriptor = Darwin.open(start.path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
                 guard descriptor >= 0 else { return }
-                let job = try Self.workerJob(python: resolved, sandboxed: true,
+                let job = try Self.workerJob(python: resolved,
                                              arguments: ["--await-build", start.path, "--output", artifacts.folder.path],
                                              artifacts: artifacts, handOver: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
                 try await Task.detached(priority: .utility) { try job.start() }.value
@@ -1206,7 +1170,7 @@ final class EngineService {
         return worker
     }
 
-    func readPreview(_ output: RunResult, deferSTEP: Bool) async throws -> PreviewMesh {
+    private func readPreview(_ output: RunResult) async throws -> PreviewMesh {
         let folder = output.folder, artifacts = output.artifacts
         let resultURL = folder.appendingPathComponent("result.json")
         let decoding = Task.detached(priority: .userInitiated) {
@@ -1215,25 +1179,14 @@ final class EngineService {
             guard URL(fileURLWithPath: result.stepPath).path == folder.appendingPathComponent("model.step").path else {
                 throw LADError.message("CAD engine returned an unexpected STEP asset path.")
             }
-            if let path = result.brepPath {
-                guard path == folder.appendingPathComponent("model.brep").path else {
-                    throw LADError.message("CAD engine returned an unexpected native solid path.")
-                }
-                try Self.validateNativeSolid(in: folder)
+            guard result.brepPath == folder.appendingPathComponent("model.brep").path else {
+                throw LADError.message("CAD engine returned an unexpected native solid path.")
             }
-            if deferSTEP {
-                guard result.brepPath == folder.appendingPathComponent("model.brep").path else {
-                    throw LADError.message("CAD engine returned an unexpected native solid path.")
-                }
-                guard !FileManager.default.fileExists(atPath: result.stepPath) else {
-                    throw LADError.message("CAD engine unexpectedly exported STEP while preparing a preview.")
-                }
-            } else {
-                let step = try EngineArtifact.boundaries(folder.appendingPathComponent("model.step"), in: folder,
-                                                         headerBytes: 512, footerBytes: 512)
-                try Self.validateSTEP(size: step.size, header: step.header, footer: step.footer)
+            try Self.validateNativeSolid(in: folder)
+            guard !FileManager.default.fileExists(atPath: result.stepPath) else {
+                throw LADError.message("CAD engine unexpectedly exported STEP while preparing a preview.")
             }
-            artifacts.discardAll(except: ["model.brep", "model.step"])
+            artifacts.discardAll(except: ["model.brep"])
             return result
         }
         var mesh = try await withTaskCancellationHandler { try await decoding.value }
@@ -1278,8 +1231,7 @@ final class EngineService {
     /// `folder/model.brep` is a native solid file.
     nonisolated static func validateNativeSolid(in folder: URL) throws {
         let marker = Data("DBRep_DrawableShape\n".utf8)
-        let brep = try EngineArtifact.boundaries(folder.appendingPathComponent("model.brep"), in: folder,
-                                                 headerBytes: marker.count)
+        let brep = try EngineArtifact.header(folder.appendingPathComponent("model.brep"), in: folder, bytes: marker.count)
         guard brep.header == marker else {
             throw LADError.message("CAD engine did not return native solid geometry.")
         }
@@ -1372,26 +1324,18 @@ enum EngineArtifact {
         return try file.read(upToCount: maximumBytes) ?? Data()
     }
 
-    /// Inspect format markers without retaining the native geometry payload.
-    /// Both ranges come from the same safely opened descriptor, including when
-    /// a short file's header and footer overlap.
-    static func boundaries(_ url: URL, in folder: URL, headerBytes: Int, footerBytes: Int = 0) throws
-        -> (size: Int, header: Data, footer: Data) {
+    /// Inspect a format marker without retaining the native geometry payload.
+    static func header(_ url: URL, in folder: URL, bytes: Int) throws -> (size: Int, header: Data) {
         let (file, size) = try openRegular(url, in: folder)
         defer { try? file.close() }
-        guard size > 0, headerBytes >= 0, footerBytes >= 0 else {
-            throw LADError.message("CAD engine design asset is empty or has invalid marker ranges.")
-        }
-        let headerCount = min(headerBytes, Int(size)), footerCount = min(footerBytes, Int(size))
-        let header = try file.read(upToCount: headerCount) ?? Data()
-        try file.seek(toOffset: UInt64(size - Int64(footerCount)))
-        let footer = footerCount == 0 ? Data() : try file.read(upToCount: footerCount) ?? Data()
+        guard size > 0 else { throw LADError.message("CAD engine design asset is empty.") }
+        let count = min(bytes, Int(size))
+        let header = try file.read(upToCount: count) ?? Data()
         var finalInfo = stat()
-        guard header.count == headerCount, footer.count == footerCount,
-              Darwin.fstat(file.fileDescriptor, &finalInfo) == 0, finalInfo.st_size == size else {
+        guard header.count == count, Darwin.fstat(file.fileDescriptor, &finalInfo) == 0, finalInfo.st_size == size else {
             throw LADError.message("The CAD engine design asset changed while it was being checked.")
         }
-        return (Int(size), header, footer)
+        return (Int(size), header)
     }
 
     static func openRegular(_ url: URL, in folder: URL) throws -> (FileHandle, Int64) {
