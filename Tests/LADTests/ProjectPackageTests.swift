@@ -699,6 +699,97 @@ final class ProjectPackageTests: XCTestCase {
         XCTAssertThrowsError(try ProjectStore.read(from: url))
     }
 
+    /// Each case changes one thing in a saved design. Records that name a
+    /// changed one get its new hash, so only the check in question refuses it.
+    @MainActor
+    func testRefusesSizesAndPathsBeyondItsLimits() throws {
+        let url = try temporaryPackage()
+        var value = ProjectPackageFixture.project()
+        // Only activity shows this image, so reading leaves it on disk.
+        let image = try ImageAttachmentTestImage.png(.systemRed)
+        value.taskAudits?[0].events.append(ProjectActivityEvent(id: "render-2", date: ProjectPackageFixture.date(6), category: "tool",
+                                                                title: "lad_render", status: "completed", image: ProjectActivityImage(image)))
+        try ProjectStore.write(value, to: url)
+        let saved = try snapshot(url), assets = try assetCatalog(url)
+        let raw = SHA256.hexDigest(ProjectPackageFixture.png), compressed = SHA256.hexDigest(ProjectPackageFixture.step)
+        let activityImage = SHA256.hexDigest(image)
+        XCTAssertEqual([raw, compressed, activityImage].map { assets[$0]?["codec"] as? String }, ["raw", "zlib", "raw"])
+
+        func object(_ path: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent(path))) as? [String: Any])
+        }
+        /// `path` gets the record's hash in place of "HASH".
+        func store(_ record: [String: Any], at path: String) throws -> [String: Any] {
+            let bytes = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]), hash = SHA256.hexDigest(bytes)
+            let path = path.replacingOccurrences(of: "HASH", with: hash)
+            try bytes.write(to: url.appendingPathComponent(path))
+            return ["path": path, "sha256": hash]
+        }
+        func alterAsset(_ hash: String, _ field: String, _ change: Any) throws {
+            var manifest = try object("project.json")
+            let path = try XCTUnwrap(reference(manifest, "catalog")["path"] as? String), bucket = String(hash.prefix(2))
+            var index = try object(path), buckets = try reference(index, "buckets")
+            var entries = try object(XCTUnwrap(reference(buckets, bucket)["path"] as? String)), asset = try reference(entries, hash)
+            asset[field] = change
+            entries[hash] = asset
+            buckets[bucket] = try store(entries, at: "catalog/assets-\(bucket)-HASH.json")
+            index["buckets"] = buckets
+            manifest["catalog"] = try store(index, at: path)
+            _ = try store(manifest, at: "project.json")
+        }
+        /// Moves the conversation's index, whose contents stay valid.
+        func moveConversation(to path: String) throws {
+            var manifest = try object("project.json")
+            let index = try object(XCTUnwrap(reference(manifest, "conversation")["path"] as? String))
+            try FileManager.default.createDirectory(at: url.appendingPathComponent("conversation/index-", isDirectory: true), withIntermediateDirectories: true)
+            manifest["conversation"] = try store(index, at: path)
+            _ = try store(manifest, at: "project.json")
+        }
+        func setSize(_ size: Int, of path: String) throws {
+            let file = try FileHandle(forWritingTo: url.appendingPathComponent(path))
+            defer { try? file.close() }
+            try file.truncate(atOffset: UInt64(size))
+        }
+        func count(_ hash: String, _ field: String) throws -> Int { try XCTUnwrap(assets[hash]?[field] as? Int) }
+
+        let conversation = try XCTUnwrap(reference(root(url), "conversation")["path"] as? String)
+        let limit = ProjectStore.maximumFileBytes
+        let cases: [(name: String, reason: String, change: () throws -> Void)] = [
+            ("no change but new hashes", "", { try alterAsset(raw, "byteCount", count(raw, "byteCount")) }),
+            ("a large manifest", "A design file exceeds its size limit.", { try setSize(ProjectPackage.maximumRootBytes + 1, of: "project.json") }),
+            ("a large record", "A design file exceeds its size limit.", { try setSize(ProjectPackage.maximumMetadataRecordBytes + 1, of: conversation) }),
+            ("a longer asset file", "A saved asset has an inconsistent size.",
+             { try setSize(count(raw, "storedByteCount") + 1, of: "assets/sha256/\(raw.prefix(2))/\(raw)") }),
+            ("another stored size", "A saved asset has an inconsistent size.",
+             { try alterAsset(compressed, "storedByteCount", count(compressed, "storedByteCount") - 1) }),
+            ("another size of a raw asset", "A saved asset has an inconsistent size.", { try alterAsset(raw, "byteCount", count(raw, "byteCount") + 1) }),
+            ("a smaller expanded size", "A compressed design asset is invalid.", { try alterAsset(compressed, "byteCount", count(compressed, "byteCount") - 1) }),
+            ("a larger expanded size", "A compressed design asset is invalid.", { try alterAsset(compressed, "byteCount", count(compressed, "byteCount") + 1) }),
+            ("a negative size", "A saved asset descriptor is invalid.", { try alterAsset(compressed, "byteCount", -1) }),
+            ("an expanded size over the limit", "A saved asset descriptor is invalid.", { try alterAsset(compressed, "byteCount", limit + 1) }),
+            ("a stored size over the limit", "A saved asset descriptor is invalid.", { try alterAsset(compressed, "storedByteCount", limit + 1) }),
+            ("the file of another asset", "A saved asset descriptor is invalid.", { try alterAsset(raw, "path", XCTUnwrap(assets[compressed]?["path"])) }),
+            ("assets over the limit together", "Saved assets exceed the design size limit.", {
+                try alterAsset(activityImage, "codec", "zlib")
+                try alterAsset(activityImage, "byteCount", limit)
+            }),
+            ("a record elsewhere in the package", "A design record reference is invalid.", { try moveConversation(to: "activity/index-1.json") }),
+            ("a third index", "A record filename has an inconsistent hash.", { try moveConversation(to: "conversation/index-3.json") }),
+            ("an index in another folder", "An index slot is invalid.", { try moveConversation(to: "conversation/index-/index-1.json") }),
+            ("a record outside the package", "A design package contains an invalid file path.",
+             { try moveConversation(to: "conversation/index-/../../../outside-HASH.json") })
+        ]
+        for (name, reason, change) in cases {
+            for (path, bytes) in saved { try bytes.write(to: url.appendingPathComponent(path)) }
+            try change()
+            ProjectPackage.clearSessionCache()
+            if reason.isEmpty { XCTAssertNoThrow(try ProjectStore.read(from: url), name); continue }
+            XCTAssertThrowsError(try ProjectStore.read(from: url), name) {
+                XCTAssertEqual($0.localizedDescription, "Invalid LAD design. \(reason)", name)
+            }
+        }
+    }
+
     func testThumbnailsAreOptionalAndCopiesCanRetainValidImage() throws {
         let url = try temporaryPackage()
         let value = project()

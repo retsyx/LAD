@@ -262,16 +262,6 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertNoThrow(try roundtrip(value))
     }
 
-    func testRejectsOversizeFileBeforeReadingItsContents() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-oversize-\(UUID()).lad")
-        FileManager.default.createFile(atPath: file.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: file) }
-        let handle = try FileHandle(forWritingTo: file)
-        try handle.truncate(atOffset: UInt64(ProjectStore.maximumFileBytes + 1))
-        try handle.close()
-        XCTAssertThrowsError(try ProjectStore.read(from: file))
-    }
-
     private func source(_ content: String = "FeatureScript 2500;\n// Source dimensions: 64 × 42 mm\n") -> SourceAttachment {
         SourceAttachment(name: "enclosure.fs", path: "/source/no-longer-present/enclosure.fs", content: content,
                          sha256: SHA256.hexDigest(Data(content.utf8)))
