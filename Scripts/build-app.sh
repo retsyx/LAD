@@ -79,6 +79,10 @@ fi
 # A fresh assembly never retains deleted resources or old runtime payloads.
 if [[ -e "$APP" ]]; then rm -rf "$APP"; fi
 mv "$ASSEMBLED" "$APP"
+if [[ "$CONFIG" == release && -z "${LAD_APP_SYMBOLS_OUTPUT:-}" ]]; then
+    # Keep the debug symbols of the five most recent local builds.
+    ls -dt "$ROOT"/.build/app-symbols/release.?????? | tail -n +6 | while IFS= read -r OLD; do rm -rf "$OLD"; done
+fi
 if [[ "${LAD_REGISTER_APP:-1}" == 1 ]]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
 fi
