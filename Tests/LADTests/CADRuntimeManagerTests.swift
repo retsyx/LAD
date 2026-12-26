@@ -217,6 +217,13 @@ final class CADRuntimeManagerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: seen.path))
     }
 
+    /// `Scripts/test.sh` runs this test before the others, to install the runtime.
+    @MainActor
+    func testTheRuntimeOfTheTestsIsReady() async throws {
+        let python = try await CADRuntimeManager.shared.ensureReady()
+        XCTAssertEqual(python, EngineService.defaultPython)
+    }
+
     @MainActor
     func testManagedRuntimeBuildsMeasuresAndExportsInsideNativeSandbox() async throws {
         guard ProcessInfo.processInfo.environment["LAD_RUN_ENGINE_TESTS"] == "1" else {
