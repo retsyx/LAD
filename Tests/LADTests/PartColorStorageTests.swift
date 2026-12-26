@@ -3,15 +3,14 @@ import XCTest
 @testable import LAD
 
 final class PartColorStorageTests: XCTestCase {
-    func testZIPRoundtripRetainsRevisionColorsAndProjectRecentColorsWithoutDisplayData() throws {
+    func testRoundtripRetainsRevisionColorsAndProjectRecentColorsWithoutDisplayData() throws {
         var original = project()
         original.revisions[0].partColors = ["case": PartColor.curated[0], "lid": PartColor.curated[3]]
         original.revisions[1].partColors = ["case": PartColor.curated[7], "lid": PartColor.curated[12]]
         original.recentPartColors = [PartColor.curated[12], PartColor.curated[7], PartColor.curated[0]]
-        let data = try ProjectStore.encode(original)
-        XCTAssertEqual(data.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
+        let saved = try SavedProject(original)
 
-        let restored = try ProjectStore.decode(data)
+        let restored = try saved.read()
         XCTAssertEqual(restored.revisions.map(\.partColors), original.revisions.map(\.partColors))
         XCTAssertEqual(restored.recentPartColors, original.recentPartColors)
         XCTAssertEqual(restored.revisions.map(\.partLayout), original.revisions.map(\.partLayout))
@@ -20,17 +19,17 @@ final class PartColorStorageTests: XCTestCase {
         XCTAssertEqual(restored.showGrid, false)
         XCTAssertTrue(restored.revisions.allSatisfy { $0.preview == nil })
 
-        let manifest = try archive(data)
-        XCTAssertEqual((manifest["recentPartColors"] as? [[String: Any]])?.count, 3)
-        let revisions = try XCTUnwrap(manifest["revisions"] as? [[String: Any]])
+        let records = try saved.records()
+        XCTAssertEqual((records["recentPartColors"] as? [[String: Any]])?.count, 3)
+        let revisions = try XCTUnwrap(records["revisions"] as? [[String: Any]])
         XCTAssertTrue(revisions.allSatisfy { ($0["partColors"] as? [String: Any])?.count == 2 })
         XCTAssertTrue(revisions.allSatisfy { $0["preview"] == nil && $0["stepData"] == nil })
-        let assets = try XCTUnwrap(manifest["assets"] as? [String: String])
+        let assets = try XCTUnwrap(records["assets"] as? [String: Data])
         var uncolored = original
         for index in uncolored.revisions.indices { uncolored.revisions[index].partColors = nil }
         uncolored.recentPartColors = nil
-        let uncoloredManifest = try archive(ProjectStore.encode(uncolored))
-        let uncoloredAssets = try XCTUnwrap(uncoloredManifest["assets"] as? [String: String])
+        let uncoloredRecords = try SavedProject(uncolored).records()
+        let uncoloredAssets = try XCTUnwrap(uncoloredRecords["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 1, "Both revisions share the same CAD program asset")
         XCTAssertEqual(assets, uncoloredAssets, "Colors are document metadata and must not add file assets")
     }
@@ -45,12 +44,12 @@ final class PartColorStorageTests: XCTestCase {
 
         var value = project()
         value.revisions[0].partColors = ["case": translucent, "lid": PartColor(red: 1, green: 0, blue: 0, alpha: 0)]
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.revisions[0].partColors, value.revisions[0].partColors)
         for alpha in [-0.01, 1.01, Double.nan, Double.infinity] {
             var invalid = project()
             invalid.revisions[0].partColors = ["case": PartColor(red: 0.2, green: 0.4, blue: 0.6, alpha: alpha)]
-            XCTAssertThrowsError(try ProjectStore.encode(invalid), "Alpha \(alpha) must not be saved")
+            XCTAssertThrowsError(try SavedProject(invalid), "Alpha \(alpha) must not be saved")
         }
     }
 
@@ -59,13 +58,13 @@ final class PartColorStorageTests: XCTestCase {
         for id in invalidIDs {
             var value = project()
             value.revisions[0].partColors = [id: PartColor.curated[0]]
-            XCTAssertThrowsError(try ProjectStore.encode(value), "Color for \(id) must not be saved")
+            XCTAssertThrowsError(try SavedProject(value), "Color for \(id) must not be saved")
         }
         var value = project()
         // The Case assembly itself owns solid 0 and must be colorable even
         // though the Lid is nested below it.
         value.revisions[0].partColors = ["case": PartColor.curated[1]]
-        XCTAssertNoThrow(try ProjectStore.encode(value))
+        XCTAssertNoThrow(try SavedProject(value))
     }
 
     func testInvalidComponentsAndRecentListsCannotBeSaved() throws {
@@ -78,52 +77,48 @@ final class PartColorStorageTests: XCTestCase {
         for color in invalid {
             var value = project()
             value.revisions[0].partColors = ["lid": color]
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
             value.revisions[0].partColors = nil
             value.recentPartColors = [color]
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
         var value = project()
         value.recentPartColors = [PartColor.curated[0], PartColor.curated[0]]
-        XCTAssertThrowsError(try ProjectStore.encode(value))
+        XCTAssertThrowsError(try SavedProject(value))
         value.recentPartColors = Array(PartColor.curated.prefix(PartColor.maximumRecentCount + 1))
-        XCTAssertThrowsError(try ProjectStore.encode(value))
+        XCTAssertThrowsError(try SavedProject(value))
     }
 
     func testReaderRejectsCorruptColorMetadata() throws {
         var value = project()
         value.revisions[0].partColors = ["lid": PartColor.curated[0]]
-        let validManifest = try archive(ProjectStore.encode(value))
+        let validRecords = try SavedProject(value).records()
         for (id, color) in [("missing", ["red": 0.3, "green": 0.4, "blue": 0.5]),
                             ("lid", ["red": 2.0, "green": 0.4, "blue": 0.5])] {
-            var changed = validManifest
+            var changed = validRecords
             var revisions = try XCTUnwrap(changed["revisions"] as? [[String: Any]])
             revisions[0]["partColors"] = [id: color]
             changed["revisions"] = revisions
-            XCTAssertThrowsError(try ProjectStore.decode(ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))))
+            try assertRefused(changed)
         }
-        var changed = validManifest
+        var changed = validRecords
         changed["recentPartColors"] = [["red": 0.3, "green": 0.4, "blue": 0.5],
                                        ["red": 0.3, "green": 0.4, "blue": 0.5]]
-        XCTAssertThrowsError(try ProjectStore.decode(ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))))
+        try assertRefused(changed)
     }
 
     func testProjectsWithoutColorMetadataRemainUncoloredAndDoNotInheritRecents() throws {
         let untouched = project()
-        let manifest = try archive(ProjectStore.encode(untouched))
-        XCTAssertNil(manifest["recentPartColors"])
-        XCTAssertTrue((manifest["revisions"] as? [[String: Any]])?.allSatisfy { $0["partColors"] == nil } == true)
+        let records = try SavedProject(untouched).records()
+        XCTAssertNil(records["recentPartColors"])
+        XCTAssertTrue((records["revisions"] as? [[String: Any]])?.allSatisfy { $0["partColors"] == nil } == true)
         var colored = project()
         colored.recentPartColors = [PartColor.curated[4]]
         colored.revisions[1].partColors = ["lid": PartColor.curated[4]]
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(colored)).recentPartColors, colored.recentPartColors)
-        let restored = try ProjectStore.decode(ProjectStore.encode(untouched))
+        XCTAssertEqual(try SavedProject(colored).read().recentPartColors, colored.recentPartColors)
+        let restored = try SavedProject(untouched).read()
         XCTAssertNil(restored.recentPartColors)
         XCTAssertTrue(restored.revisions.allSatisfy { $0.partColors == nil })
-    }
-
-    private func archive(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
     }
 
     private func project() -> LADProject {

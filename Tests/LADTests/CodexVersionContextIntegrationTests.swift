@@ -10,8 +10,8 @@ final class CodexVersionContextIntegrationTests: XCTestCase {
         defer { harness.remove() }
         let revisions = historicalRevisions()
         let selected = revisions[0]
-        let archive = try ProjectStore.encode(LADProject(messages: [], revisions: revisions, selectedRevisionID: selected.id))
-        let reopened = try ProjectStore.decode(archive)
+        let package = try SavedProject(LADProject(messages: [], revisions: revisions, selectedRevisionID: selected.id))
+        let reopened = try package.read()
         let capture = VersionActivityCapture()
         let service = CodexService()
         let result = try await service.generate(prompt: "Explain how v3 differs from this version.", current: selected.model,

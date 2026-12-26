@@ -60,12 +60,12 @@ final class CodexImageInputTests: XCTestCase {
             history.append(ChatMessage(role: "user", content: "Saved reference \(index)", attachments: [attachment]))
         }
         // One binary payload may appear in several messages, but it should
-        // occupy just one extracted task file, as it does in the ZIP archive.
+        // occupy just one extracted task file, as it does in the saved design.
         history.append(ChatMessage(role: "user", content: "Reuse the first view", attachments: history[0].attachments))
         let current = try image("Current view.png", red: 240)
         var project = LADProject(messages: history, revisions: [], selectedRevisionID: nil)
         project.draftAttachments = [current]
-        let reopened = try ProjectStore.decode(ProjectStore.encode(project))
+        let reopened = try SavedProject(project).read()
         try FileManager.default.removeItem(at: original)
 
         let fixture = try FakeCodex(responseJSON: readyResponse(), delay: 0.02)
@@ -116,7 +116,7 @@ final class CodexImageInputTests: XCTestCase {
         let attachments = try SourceImport.load(urls: [originalURL])
         var project = LADProject(messages: [], revisions: [], selectedRevisionID: nil)
         project.draftAttachments = attachments
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         let reopened = try XCTUnwrap(restored.draftAttachments)
         try FileManager.default.removeItem(at: originalURL)
 

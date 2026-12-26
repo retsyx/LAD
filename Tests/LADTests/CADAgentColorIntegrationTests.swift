@@ -57,7 +57,7 @@ final class CADAgentColorIntegrationTests: XCTestCase {
         var revision = ProjectRevision(model: model, preview: preview, partLayout: PartLayout(nodes: parts), parts: parts)
         revision.partColors = try PartColorState.applyingPhysical(changes: patch,
             to: PartColorState.resolved(in: parts, overrides: [:]), in: parts)
-        let restored = try ProjectStore.decode(ProjectStore.encode(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)))
+        let restored = try SavedProject(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)).read()
         XCTAssertEqual(restored.revisions[0].partColors?["red"], blue)
         XCTAssertEqual(restored.revisions[0].partColors?["green"], parts.flatMap(\.flattened).first { $0.id == "green" }?.color)
         XCTAssertEqual(restored.revisions[0].parts, parts)

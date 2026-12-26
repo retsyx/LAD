@@ -268,7 +268,7 @@ final class CADAgentAttachImageToolTests: XCTestCase {
             XCTAssertNil(state.messages.first { $0.role == "user" }?.attachments, "The request itself had no images.")
 
             let project = LADProject(messages: state.messages, revisions: state.revisions, selectedRevisionID: state.selectedRevisionID)
-            let restored = try ProjectStore.decode(ProjectStore.encode(project))
+            let restored = try SavedProject(project).read()
             XCTAssertEqual(restored.messages.last?.attachments, response.attachments, "The images are saved with the design.")
         }
     }

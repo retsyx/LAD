@@ -58,7 +58,7 @@ final class CodexFinalMetadataTests: XCTestCase {
         XCTAssertNil(service.validatedPreview(for: accepted), "The validated geometry handoff is single use.")
         let revision = ProjectRevision(model: accepted)
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.revisions.first?.model, accepted, "An accepted final design must survive portable saving.")
         try codex.assertJobWasCleanedUp(ending: service)
     }

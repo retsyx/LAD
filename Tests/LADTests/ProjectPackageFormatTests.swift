@@ -181,6 +181,23 @@ final class ProjectPackageFormatTests: XCTestCase {
                        String(decoding: try XCTUnwrap(copy["project.json"]).bytes, as: UTF8.self))
     }
 
+    /// Tests change one record of a saved design and expect LAD to refuse it,
+    /// which says something only if LAD opens the unchanged records.
+    func testRecordsOfASavedDesignWrittenBackUnchangedOpenAsTheSameDesign() throws {
+        func records(_ project: LADProject) throws -> NSDictionary {
+            var records = try SavedProject(project).records()
+            records["commitID"] = nil
+            return records as NSDictionary
+        }
+        let original = ProjectPackageFixture.project()
+        let restored = try SavedProject(records: SavedProject(original).records()).read()
+        XCTAssertEqual(try records(restored), try records(original))
+        let text = try SavedProject(original).text()
+        for field in ["scriptAsset", "partLayout", "content", "eventChunks", "inputAsset", "storedByteCount"] {
+            XCTAssertTrue(text.contains("\"\(field)\""), field)
+        }
+    }
+
     func testSignedZeroAndExtremeNumbersRoundTripExactly() throws {
         var project = ProjectPackageFixture.project()
         let tiny = Double.leastNonzeroMagnitude, huge = Double.greatestFiniteMagnitude

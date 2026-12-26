@@ -204,8 +204,6 @@ When two Macs change a design at the same time, iCloud makes one version current
 
 Try `Examples/Mounting Bracket.lad`: it includes two complete modeling recipes and four conversation messages. `Examples/*.json` are CadQuery program examples, not complete designs.
 
-For a one-time conversion of development archives, run `Scripts/migrate-projects.sh stage SOURCE_DIRECTORY STAGING_DIRECTORY --thumbnails`. Staging leaves the source archives untouched, verifies all metadata and exact asset bytes after reading the new packages, and writes `migration-report.json`. After reviewing the report and quitting LAD, run `Scripts/migrate-projects.sh publish SOURCE_DIRECTORY STAGING_DIRECTORY BACKUP_DIRECTORY`. Publication verifies each source hash again, preserves the original as a `.lad.zip` backup, and replaces it with the validated package at the same path. The converter is opt-in development tooling; normal LAD opening has no archive fallback.
-
 ## Architecture
 
 Developer naming uses **Project** for LAD documents and their internal state: source filenames, types, data structures, helpers, variables, tests, preference keys, and scene identifiers. The interface calls the same document a **Design** (for example, `ProjectWindowCoordinator` implements **New Design**). Keep this terminology boundary when adding code; external API/protocol identifiers and user-authored content retain their own names. Files keep the `.lad` suffix and top-level `project.json` filename.

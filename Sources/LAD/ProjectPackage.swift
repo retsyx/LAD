@@ -891,7 +891,7 @@ enum ProjectPackage {
         }
     }
 
-    /// Tests and one-time development conversion can discard process caches.
+    /// Tests can discard process caches.
     static func clearSessionCache() {
         cacheLock.lock()
         let discarded = sessions
@@ -1053,7 +1053,7 @@ enum ProjectPackage {
         sections.catalog = descriptors
 
         let document = ProjectArchive.Document(
-            formatVersion: ProjectArchive.formatVersion, messages: messages.records, revisions: revisions,
+            messages: messages.records, revisions: revisions,
             selectedRevisionID: manifest.selectedRevisionID, projectID: manifest.projectID, codexSettings: manifest.codexSettings,
             projectName: manifest.projectName, showGrid: manifest.showGrid,
             printVersionView: manifest.printVersionView, printLayoutView: manifest.printLayoutView,
@@ -1063,8 +1063,8 @@ enum ProjectPackage {
             library: manifest.library, libraryExpandedFolderIDs: manifest.libraryExpandedFolderIDs,
             saveNewCopiesLibrary: manifest.saveNewCopiesLibrary, taskAudits: tasks.isEmpty ? nil : tasks,
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
-            draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused, assets: bytes)
-        var project = try ProjectArchive.restore(document, images: images, verifiedAssets: true)
+            draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused)
+        var project = try ProjectArchive.restore(document, assets: bytes, images: images)
         try ProjectStore.validate(project)
         project.fileOrigin = ProjectFileOrigin(url: url, data: data)
         // Canonical record bytes rebuild a chunk once one of its records changes.

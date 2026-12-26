@@ -18,7 +18,7 @@ final class EngineServiceTests: XCTestCase {
         final.summary = "A different final description after reviewing the validated candidate."
         let revision = ProjectRevision(model: final, validatedHash: hash)
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
-        let saved = try ProjectStore.decode(ProjectStore.encode(project)).revisions[0]
+        let saved = try SavedProject(project).read().revisions[0]
         let replay = try await engine.buildPreview(saved.model, python: EngineService.defaultPython, threads: 2,
                                                   validatedHash: saved.validatedHash)
         XCTAssertEqual(replay.validatedHash, hash,
@@ -412,7 +412,7 @@ final class EngineServiceTests: XCTestCase {
 
             let revision = ProjectRevision(model: spec, validatedHash: receipt)
             let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
-            let saved = try XCTUnwrap(ProjectStore.decode(ProjectStore.encode(project)).revisions.first)
+            let saved = try XCTUnwrap(SavedProject(project).read().revisions.first)
             XCTAssertEqual(saved.model.script, spec.script)
             XCTAssertNil(saved.preview)
             let replay = try await engine.buildPreview(saved.model, python: EngineService.defaultPython, threads: 2,

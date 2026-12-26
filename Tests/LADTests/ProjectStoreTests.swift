@@ -18,9 +18,8 @@ final class ProjectStoreTests: XCTestCase {
         value.revisions[1].hiddenSolids = [0]
         value.messages.append(ChatMessage(role: "assistant", content: "I’m checking the shell clearance.", phase: "commentary"))
         value.messages.append(ChatMessage(role: "assistant", content: "Model ready. Shell clearance is validated.", phase: "final_answer"))
-        let data = try ProjectStore.encode(value)
-        XCTAssertEqual(data.prefix(4), Data([0x50, 0x4B, 0x03, 0x04]))
-        let restored = try ProjectStore.decode(data)
+        let saved = try SavedProject(value)
+        let restored = try saved.read()
         XCTAssertEqual(restored.revisions[1].parts, parts)
         XCTAssertNil(restored.revisions[1].preview)
         XCTAssertEqual(restored.revisions[1].partLayout, layout)
@@ -37,19 +36,32 @@ final class ProjectStoreTests: XCTestCase {
             var value = project()
             value.revisions[0].parts = parts
             value.revisions[0].partLayout = PartLayout(nodes: parts, collapsedNodeIDs: collapsed)
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
     }
 
     func testRejectsInvalidPartOwnershipHierarchyAndVisibility() throws {
+        let hierarchies = [
+            [PartNode(id: "one", name: "Part", solidIndices: [1])],
+            [PartNode(id: "one", name: "Part", solidIndices: [0, 0])],
+            [PartNode(id: "same", name: "Folder", solidIndices: [], children: [PartNode(id: "same", name: "Part", solidIndices: [0])])]
+        ]
+        for parts in [[]] + hierarchies {
+            var mesh = preview()
+            mesh.parts = parts
+            XCTAssertThrowsError(try ProjectStore.validatePreview(mesh))
+        }
+        for owners in [nil, [0], [0, 1]] {
+            var mesh = preview()
+            mesh.edgeSolids = owners
+            XCTAssertThrowsError(try ProjectStore.validatePreview(mesh))
+        }
+        for parts in hierarchies {
+            var value = project()
+            value.revisions[1].parts = parts
+            XCTAssertThrowsError(try SavedProject(value))
+        }
         let corruptions: [(inout ProjectRevision) -> Void] = [
-            { $0.preview?.edgeSolids = nil },
-            { $0.preview?.edgeSolids = [0] },
-            { $0.preview?.edgeSolids = [0, 1] },
-            { $0.preview?.parts = [] },
-            { $0.preview?.parts = [PartNode(id: "one", name: "Part", solidIndices: [1])] },
-            { $0.preview?.parts = [PartNode(id: "one", name: "Part", solidIndices: [0, 0])] },
-            { $0.preview?.parts = [PartNode(id: "same", name: "Folder", solidIndices: [], children: [PartNode(id: "same", name: "Part", solidIndices: [0])])] },
             { $0.partLayout = PartLayout(nodes: [PartNode(id: "part", name: "Part", solidIndices: [])]) },
             { $0.hiddenSolids = [-1] },
             { $0.hiddenSolids = [1] },
@@ -58,7 +70,7 @@ final class ProjectStoreTests: XCTestCase {
         for corrupt in corruptions {
             var value = project()
             corrupt(&value.revisions[1])
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
         var nested = PartNode(id: "body", name: "Body", solidIndices: [0])
         for i in 0..<34 { nested = PartNode(id: "folder-\(i)", name: "Folder", solidIndices: [], children: [nested]) }
@@ -93,15 +105,14 @@ final class ProjectStoreTests: XCTestCase {
     }
 
     private func roundtrip(_ project: LADProject) throws -> LADProject {
-        try ProjectStore.decode(ProjectStore.encode(project))
+        try SavedProject(project).read()
     }
 
     func testCompleteProjectRoundtripPreservesAllHistoryAndCADInstructions() throws {
         let original = project()
-        let data = try ProjectStore.encode(original)
-        let payload = try ProjectZIP.decode(data)
-        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("previous-machine"))
-        let restored = try ProjectStore.decode(data)
+        let saved = try SavedProject(original)
+        XCTAssertFalse(try saved.text().contains("previous-machine"))
+        let restored = try saved.read()
         XCTAssertEqual(restored.formatVersion, 1)
         XCTAssertEqual(restored.messages, original.messages)
         XCTAssertEqual(restored.selectedRevisionID, original.selectedRevisionID)
@@ -135,35 +146,16 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertTrue(decoded.revisions.allSatisfy { $0.preview == nil })
     }
 
-    func testProjectZIPCompressesSourceAssetsAndPreservesCompleteContents() throws {
-        var original = project()
-        let attachment = source(String(repeating: "(segment (start 1 2) (end 3 4) (width 0.25))\n", count: 8_000))
-        original.messages[0].attachments = [attachment]
-        let data = try ProjectStore.encode(original)
-        let payload = try ProjectZIP.decode(data)
-        XCTAssertEqual(data.prefix(4), Data([0x50, 0x4B, 0x03, 0x04]))
-        XCTAssertLessThan(data.count, payload.count / 4, "Saved projects must compress their source assets")
-        let restored = try ProjectStore.decode(data)
-        XCTAssertEqual(restored.messages, original.messages)
-        XCTAssertEqual(restored.revisions.map(\.model), original.revisions.map(\.model))
-        XCTAssertEqual(restored.selectedRevisionID, original.selectedRevisionID)
-    }
-
     func testProjectIdentitySurvivesPortableRoundtrip() throws {
         var original = project()
         let identity = UUID()
         original.projectID = identity
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertEqual(restored.projectID, identity)
         XCTAssertEqual(restored.formatVersion, 1)
         XCTAssertEqual(restored.messages, original.messages)
         XCTAssertEqual(restored.revisions.map(\.id), original.revisions.map(\.id))
         }
-
-    func testRejectsFormerInlineDocumentInsteadOfRestoringIt() throws {
-        let bytes = try JSONEncoder().encode(project())
-        XCTAssertThrowsError(try ProjectStore.decode(bytes))
-    }
 
     func testRejectsUnsupportedVersionMissingSelectionAndDuplicateIDs() throws {
         var value = project()
@@ -177,7 +169,7 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertThrowsError(try roundtrip(value))
     }
 
-    func testRejectsCorruptedEmbeddedGeometryBeforeItReachesViewport() throws {
+    func testRejectsCorruptedPreviewGeometryBeforeItReachesViewport() throws {
         let corruptions: [(inout PreviewMesh) -> Void] = [
             { $0.vertices[0] = [0, 0] },
             { $0.triangles[0] = [0, 1] },
@@ -196,27 +188,17 @@ final class ProjectStoreTests: XCTestCase {
             { $0.triangleSolids = [0] },
             { $0.triangleSolids = [0, 0, 0, 1] },
             { $0.vertices = [] },
-            { $0.triangles = [] }
-        ]
-        for (index, corrupt) in corruptions.enumerated() {
-            var value = project()
-            corrupt(&value.revisions[0].preview!)
-            XCTAssertThrowsError(try roundtrip(value), "Corruption \(index) was accepted")
-        }
-        // A built preview's coordinates are checked when it is built; a saved one's are trusted.
-        let coordinates: [(inout PreviewMesh) -> Void] = [
+            { $0.triangles = [] },
             { $0.vertices[0][0] = 2_000_000 },
             { $0.vertices[0][0] = 2 }, // outside declared bounds
-            { $0.vertices[0][0] = .nan }
+            { $0.vertices[0][0] = .nan },
+            { $0.bounds[0] = -.infinity }
         ]
-        for (index, corrupt) in coordinates.enumerated() {
+        for (index, corrupt) in corruptions.enumerated() {
             var mesh = preview()
             corrupt(&mesh)
-            XCTAssertThrowsError(try ProjectStore.validatePreview(mesh), "Coordinate corruption \(index) was accepted")
+            XCTAssertThrowsError(try ProjectStore.validatePreview(mesh), "Corruption \(index) was accepted")
         }
-        var nonfinite = project()
-        nonfinite.revisions[0].preview!.bounds[0] = -.infinity
-        XCTAssertThrowsError(try ProjectStore.encode(nonfinite))
         var excessive = preview()
         excessive.vertices = Array(repeating: [0, 0, 0], count: 1_000_001)
         XCTAssertThrowsError(try ProjectStore.validatePreview(excessive))
@@ -259,9 +241,6 @@ final class ProjectStoreTests: XCTestCase {
         var mesh = preview()
         mesh.faces = 56_156
         XCTAssertNoThrow(try ProjectStore.validatePreview(mesh))
-        var value = project()
-        value.revisions[0].preview = mesh
-        XCTAssertNoThrow(try roundtrip(value))
     }
 
     private func source(_ content: String = "FeatureScript 2500;\n// Source dimensions: 64 × 42 mm\n") -> SourceAttachment {
@@ -273,7 +252,7 @@ final class ProjectStoreTests: XCTestCase {
         var original = project()
         let attachment = source()
         original.messages[0].attachments = [attachment]
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertEqual(restored.messages, original.messages)
         XCTAssertEqual(restored.messages[0].attachments?.first?.content, attachment.content)
         XCTAssertEqual(restored.messages[0].attachments?.first?.sha256, attachment.sha256)
@@ -341,13 +320,13 @@ final class ProjectStoreTests: XCTestCase {
         for (index, badModel) in invalid.enumerated() {
             var value = project()
             value.revisions[0].model = badModel
-            XCTAssertThrowsError(try ProjectStore.encode(value), "Invalid CadQuery definition \(index) was accepted")
+            XCTAssertThrowsError(try SavedProject(value), "Invalid CadQuery definition \(index) was accepted")
         }
         var atLimit = project()
         atLimit.revisions[0].model = model(String(repeating: "#", count: 200_000))
         XCTAssertNoThrow(try roundtrip(atLimit))
         atLimit.revisions[0].model.script += "a"
-        XCTAssertThrowsError(try ProjectStore.encode(atLimit))
+        XCTAssertThrowsError(try SavedProject(atLimit))
     }
 
     func testModelProtocolRequiresProgramAndRejectsFeatureGraphFields() throws {
@@ -374,7 +353,7 @@ final class ProjectStoreTests: XCTestCase {
         refined.script = "result = imported_model.translate((0, 0, 5))"
         original.revisions[1].model = refined
 
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertEqual(restored.revisions.map(\.model), original.revisions.map(\.model))
         XCTAssertEqual(restored.revisions.map { $0.model.sourceSTEP }, [step, step])
         XCTAssertEqual(restored.revisions.map { $0.model.sourceName }, ["controller.kicad_pcb", "controller.kicad_pcb"])

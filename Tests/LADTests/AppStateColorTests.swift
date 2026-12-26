@@ -170,7 +170,7 @@ final class AppStateColorTests: XCTestCase {
         let latest = try XCTUnwrap(state.revisions.last)
         let original = LADProject(messages: [], revisions: [ProjectRevision(model: .bracket), latest],
                                   selectedRevisionID: latest.id, recentPartColors: state.recentPartColors)
-        let copy = try ProjectStore.decode(ProjectStore.encode(SaveNewProject.snapshot(from: original)))
+        let copy = try SavedProject(SaveNewProject.snapshot(from: original)).read()
         XCTAssertEqual(copy.revisions.count, 1)
         XCTAssertEqual(copy.revisions[0].partColors, ["base": red, "lid": blue])
         XCTAssertEqual(copy.recentPartColors, [blue, red])

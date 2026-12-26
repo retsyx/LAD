@@ -126,8 +126,8 @@ final class PrintLayoutTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: copy).printVersionView, true)
         XCTAssertEqual(try SaveNewProject.snapshot(from: printing).printVersionView, true)
         XCTAssertEqual(try SaveNewProject.snapshot(from: ordinary).printLayoutView, true)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(printing)).printVersionView, true)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(ordinary)).printLayoutView, true)
+        XCTAssertEqual(try SavedProject(printing).read().printVersionView, true)
+        XCTAssertEqual(try SavedProject(ordinary).read().printLayoutView, true)
     }
 
     @MainActor

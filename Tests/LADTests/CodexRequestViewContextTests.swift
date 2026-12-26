@@ -54,7 +54,7 @@ final class CodexRequestViewContextTests: XCTestCase {
         let messages = [ChatMessage(role: "user", content: "First target", requestView: selection),
                         ChatMessage(role: "user", content: "Use that target again", requestView: selection)]
         let project = LADProject(messages: messages, revisions: [revision], selectedRevisionID: revision.id)
-        let reopened = try ProjectStore.decode(ProjectStore.encode(project))
+        let reopened = try SavedProject(project).read()
         let files = try CodexFileContext.prepare(current: .bracket, history: reopened.messages, attachments: [], directory: root,
             revisionModels: Dictionary(uniqueKeysWithValues: reopened.revisions.map { ($0.id, $0.model) }))
         let manifest = try decoder.decode([CodexRequestViewHistoryReference].self,

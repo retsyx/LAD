@@ -48,7 +48,7 @@ EXPECTED_SKIPS = {
         r"^(?:LAD_ASSEMBLY_GRAB_PROFILE_PREVIEW|LAD_AUTOSAVE_PROFILE_SOURCE|LAD_EDGE_OCCLUSION_PREVIEW"
         r"|LAD_GPU_MEMORY_PROFILE|LAD_MESH_HOLDER_STL|LAD_PACKAGE_PROFILE_SOURCE|LAD_PACKAGE_ROUNDTRIP_SOURCE"
         r"|LAD_PROFILE_PROJECT|LAD_SURFACE_NORMALS_PREVIEW|LAD_TEST_NATIVE_STEP|LAD_TRANSLUCENCY_PREVIEW"
-        r"|LAD_VIEWPORT_PICKING_PROBES|LAD_VIEWPORT_PROFILE_PREVIEW)$|migrate-projects\.sh"),
+        r"|LAD_VIEWPORT_PICKING_PROBES|LAD_VIEWPORT_PROFILE_PREVIEW)$"),
     "for a signed-in agent": re.compile(r"^LAD_RUN_CODEX_(?:AGENT_)?TESTS$"),
     "for the display or foreground app": re.compile(
         r"window server|awake display|foreground application|Another application's window|\bMetal\b|needs a window"

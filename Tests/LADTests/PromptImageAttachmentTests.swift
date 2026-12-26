@@ -432,9 +432,9 @@ final class PromptImageAttachmentTests: XCTestCase {
         let attachment = try XCTUnwrap(SourceImport.load(urls: [originalURL]).first)
         let message = ChatMessage(role: "user", content: "Review this reference image.", attachments: [attachment])
         let project = LADProject(messages: [message], revisions: [], selectedRevisionID: nil, projectID: UUID())
-        let archive = try ProjectStore.encode(project)
+        let saved = try SavedProject(project)
         try FileManager.default.removeItem(at: originalURL)
-        let restored = try ProjectStore.decode(archive)
+        let restored = try saved.read()
         let image = try XCTUnwrap(restored.messages.first?.attachments?.first)
         XCTAssertFalse(FileManager.default.fileExists(atPath: image.path))
 
@@ -466,7 +466,7 @@ final class PromptImageAttachmentTests: XCTestCase {
         XCTAssertNotEqual(actualURL.standardizedFileURL, originalURL.standardizedFileURL)
         XCTAssertEqual(actualURL.deletingPathExtension().lastPathComponent, image.sha256)
         XCTAssertEqual(try Data(contentsOf: actualURL), bytes,
-                       "Quick Look must read the exact image recovered from the ZIP archive, independently of its former path.")
+                       "Quick Look must read the exact image recovered from the saved design, independently of its former path.")
         XCTAssertGreaterThan(actualPreview.frame.width, 100)
         XCTAssertGreaterThan(actualPreview.frame.height, 100)
 

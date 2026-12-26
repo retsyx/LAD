@@ -65,11 +65,12 @@ final class ProjectAssetCatalogTests: XCTestCase {
     func testAssetCountIsBoundedByHistoryLimitsNotASeparateCap() throws {
         // More distinct payloads than the former 32,768-asset limit.
         let design = project(events: 17_000)
-        let snapshot = try ProjectArchive.split(design)
-        XCTAssertGreaterThan(snapshot.assets.count, 32_768)
-        var document = try JSONDecoder().decode(ProjectArchive.Document.self, from: snapshot.metadata)
-        document.assets = try snapshot.assets.mapValues { try $0.data() }
-        XCTAssertEqual(try ProjectArchive.restore(document).taskAudits, design.taskAudits)
+        var writer = ProjectArchive.AssetWriter()
+        let tasks = try design.taskAudits?.map { try ProjectArchive.ArchivedTaskAudit($0, writer: &writer) }
+        XCTAssertGreaterThan(writer.assets.count, 32_768)
+        let restored = try ProjectArchive.restore(.init(messages: [], revisions: [], taskAudits: tasks),
+                                                  assets: writer.assets.mapValues { try $0.data() }, images: [:])
+        XCTAssertEqual(restored.taskAudits, design.taskAudits)
     }
 
     func testVersionFivePackagesOpenWithTheirHistoryAndSaveAsTheCurrentVersion() throws {

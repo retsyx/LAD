@@ -66,16 +66,16 @@ final class ProjectRequestViewTests: XCTestCase {
         let user = ChatMessage(role: "user", content: "Round this selected edge", requestView: captured)
         let queue = ProjectQueuedRequest(content: "Move the selected lid", requestView: captured)
         let project = LADProject(messages: [user], revisions: [], selectedRevisionID: nil, queuedRequests: [queue])
-        let bytes = try ProjectStore.encode(project)
-        let restored = try ProjectStore.decode(bytes)
+        let package = try SavedProject(project)
+        let restored = try package.read()
         XCTAssertEqual(restored.messages, [user])
         XCTAssertEqual(restored.queuedRequests, [queue])
         XCTAssertEqual(restored.messages[0].requestView?.revisionID, captured.revisionID,
                        "Save New may preserve a prompt whose originating revision is outside the copied history.")
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
-        XCTAssertTrue(try XCTUnwrap(manifest["assets"] as? [String: String]).isEmpty,
+        let records = try package.records()
+        XCTAssertTrue(try XCTUnwrap(records["assets"] as? [String: Data]).isEmpty,
                       "Selection intent must not introduce programs, STEP, images, meshes or topology caches.")
-        let json = String(decoding: try ProjectZIP.decode(bytes), as: UTF8.self)
+        let json = try package.text()
         for forbidden in ["polyline", "triangles", "topology", "preview", "stepPath", "brepPath"] {
             XCTAssertFalse(json.contains("\"\(forbidden)\""), "The saved selected-target anchors must stay compact.")
         }
@@ -91,7 +91,7 @@ final class ProjectRequestViewTests: XCTestCase {
                                                    selectedFeatures: [feature(.edge)])
         XCTAssertNoThrow(try selection.validate())
         let project = LADProject(messages: [ChatMessage(role: "user", content: "Flatten this edge", requestView: selection)], revisions: [], selectedRevisionID: nil)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages[0].requestView?.features[0].anchor?.center, center)
+        XCTAssertEqual(try SavedProject(project).read().messages[0].requestView?.features[0].anchor?.center, center)
         var invalid = selection
         invalid.features[0].anchor?.axis = center
         XCTAssertThrowsError(try invalid.validate())
@@ -123,9 +123,9 @@ final class ProjectRequestViewTests: XCTestCase {
         invalid.parts[0].anchor?.bounds = [4, 0, 0, 0, 1, 1]
         XCTAssertThrowsError(try invalid.validate())
         let message = ChatMessage(role: "assistant", content: "Done", requestView: original)
-        XCTAssertThrowsError(try ProjectStore.encode(LADProject(messages: [message], revisions: [], selectedRevisionID: nil)))
+        XCTAssertThrowsError(try SavedProject(LADProject(messages: [message], revisions: [], selectedRevisionID: nil)))
         let queue = ProjectQueuedRequest(content: "Apply the change", requestView: invalid)
-        XCTAssertThrowsError(try ProjectStore.encode(LADProject(messages: [], revisions: [], selectedRevisionID: nil, queuedRequests: [queue])))
+        XCTAssertThrowsError(try SavedProject(LADProject(messages: [], revisions: [], selectedRevisionID: nil, queuedRequests: [queue])))
     }
 
     private func feature(_ kind: CADFeatureKind, solid: Int = 0, local: Int = 0) -> CADFeatureID {

@@ -58,7 +58,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         XCTAssertEqual(loaded.revisions[0].model.script, model.script)
         let fresh = try SaveNewProject.snapshot(from: loaded)
         XCTAssertEqual(fresh.revisions[0].jointPositions, ["hinge": 90])
-        let zipped = try ProjectStore.decode(ProjectStore.encode(project))
+        let zipped = try SavedProject(project).read()
         XCTAssertEqual(zipped.revisions[0].jointPositions, ["hinge": 90])
     }
 

@@ -71,7 +71,7 @@ final class SaveNewProjectTests: XCTestCase {
                                   draftPrompt: "Unsent draft", draftAttachments: [laterSource], queuePaused: true)
 
         let snapshot = try SaveNewProject.snapshot(from: original, revisionID: historical.id)
-        let restored = try ProjectStore.decode(ProjectStore.encode(snapshot))
+        let restored = try SavedProject(snapshot).read()
         XCTAssertEqual(restored.revisions.count, 1)
         let saved = try XCTUnwrap(restored.revisions.first)
         XCTAssertEqual(saved.id, historical.id)
@@ -100,8 +100,8 @@ final class SaveNewProjectTests: XCTestCase {
         XCTAssertEqual(original.selectedRevisionID, latest.id)
         XCTAssertEqual(original.revisions.count, 2)
         XCTAssertEqual(original.messages.count, 4)
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(ProjectStore.encode(snapshot))) as? [String: Any])
-        let assets = try XCTUnwrap(manifest["assets"] as? [String: String])
+        let records = try SavedProject(snapshot).records()
+        let assets = try XCTUnwrap(records["assets"] as? [String: Data])
         XCTAssertNil(assets[historicalSource.sha256])
         XCTAssertNil(assets[laterSource.sha256])
         XCTAssertNil(assets[digest(Data(latest.model.script.utf8))])
@@ -116,7 +116,7 @@ final class SaveNewProjectTests: XCTestCase {
         }
     }
 
-    func testOnlyRequiredGeometrySurvivesZIPRoundtripWithoutConversationAssets() throws {
+    func testOnlyRequiredGeometrySurvivesRoundtripWithoutConversationAssets() throws {
         let oldSource = source("obsolete board", name: "old.kicad_pcb")
         let currentSource = source("current board", name: "board.kicad_pcb")
         let user = message("user", "Build an enclosure around this board", at: 10, attachments: [currentSource])
@@ -150,9 +150,8 @@ final class SaveNewProjectTests: XCTestCase {
            projectionMode: .isometric, displayMode: .translucent)
 
         let snapshot = try SaveNewProject.snapshot(from: original)
-        let bytes = try ProjectStore.encode(snapshot)
-        XCTAssertEqual(bytes.prefix(4), Data([0x50, 0x4B, 0x03, 0x04]))
-        let restored = try ProjectStore.decode(bytes)
+        let package = try SavedProject(snapshot)
+        let restored = try package.read()
         XCTAssertTrue(restored.messages.isEmpty)
         XCTAssertEqual(restored.revisions.count, 1)
         let saved = try XCTUnwrap(restored.revisions.first)
@@ -171,8 +170,8 @@ final class SaveNewProjectTests: XCTestCase {
         XCTAssertEqual(restored.displayMode, .translucent)
         XCTAssertNotEqual(restored.projectID, original.projectID)
 
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
-        let assets = try XCTUnwrap(manifest["assets"] as? [String: String])
+        let records = try package.records()
+        let assets = try XCTUnwrap(records["assets"] as? [String: Data])
         XCTAssertEqual(Set(assets.keys), Set([digest(step), digest(Data(model.script.utf8))]))
         XCTAssertNil(assets[oldSource.sha256])
         XCTAssertNil(assets[currentSource.sha256])
@@ -201,7 +200,7 @@ final class SaveNewProjectTests: XCTestCase {
         XCTAssertEqual(snapshot.revisions[0].parts, parts)
         XCTAssertEqual(snapshot.revisions[0].partLayout?.nodes, parts)
         XCTAssertEqual(snapshot.revisions[0].runtime, runtime)
-        let restored = try ProjectStore.decode(ProjectStore.encode(snapshot))
+        let restored = try SavedProject(snapshot).read()
         XCTAssertEqual(restored.revisions[0].hiddenSolids, [0])
         XCTAssertEqual(restored.revisions[0].parts, parts)
         XCTAssertNotNil(original.revisions[0].preview)

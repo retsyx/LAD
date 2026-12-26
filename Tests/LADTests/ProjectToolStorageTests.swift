@@ -19,12 +19,12 @@ final class ProjectToolStorageTests: XCTestCase {
                                      status: "completed", events: [event])
         let revisions = [ProjectRevision(model: model), ProjectRevision(model: model)]
         let project = LADProject(messages: [user], revisions: revisions, selectedRevisionID: revisions.last?.id, taskAudits: [audit])
-        let encoded = try ProjectStore.encode(project)
-        let manifest = try manifest(encoded)
-        let assets = try XCTUnwrap(manifest["assets"] as? [String: String])
-        XCTAssertEqual(assets, [digest(step): step.base64EncodedString()], "Logical file roles and repeated history must share exact bytes.")
+        let saved = try SavedProject(project)
+        let records = try saved.records()
+        let assets = try XCTUnwrap(records["assets"] as? [String: Data])
+        XCTAssertEqual(assets, [digest(step): step], "Logical file roles and repeated history must share exact bytes.")
 
-        let storedRevisions = try XCTUnwrap(manifest["revisions"] as? [[String: Any]])
+        let storedRevisions = try XCTUnwrap(records["revisions"] as? [[String: Any]])
         for revision in storedRevisions {
             let inputs = try XCTUnwrap(revision["inputAssets"] as? [[String: Any]])
             XCTAssertEqual(inputs.first?["dataAsset"] as? String, digest(step))
@@ -33,14 +33,14 @@ final class ProjectToolStorageTests: XCTestCase {
             XCTAssertNil(revision["stepData"])
             XCTAssertNil(revision["brepPath"])
         }
-        let tasks = try XCTUnwrap(manifest["taskAudits"] as? [[String: Any]])
+        let tasks = try XCTUnwrap(records["taskAudits"] as? [[String: Any]])
         let events = try XCTUnwrap(tasks.first?["events"] as? [[String: Any]])
         XCTAssertEqual(events.first?["inputAsset"] as? String, digest(step))
         XCTAssertEqual(events.first?["outputAsset"] as? String, digest(step))
         XCTAssertNil(events.first?["input"])
         XCTAssertNil(events.first?["output"])
 
-        let restored = try ProjectStore.decode(encoded)
+        let restored = try saved.read()
         XCTAssertEqual(restored.taskAudits, [audit])
         XCTAssertEqual(restored.revisions.map(\.model), revisions.map(\.model))
         XCTAssertTrue(restored.revisions.allSatisfy { $0.preview == nil })
@@ -53,7 +53,7 @@ final class ProjectToolStorageTests: XCTestCase {
             ProjectActivityEvent(id: "command-1", category: "command", title: "Run external tool", status: "completed", input: "", output: output),
             ProjectActivityEvent(id: "command-2", category: "command", title: "Inspect result", status: "completed", input: nil, output: "")
         ]
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.taskAudits, project.taskAudits)
         XCTAssertEqual(restored.taskAudits?[0].events[0].output?.utf8.count, output.utf8.count)
         XCTAssertEqual(restored.taskAudits?[0].events[0].input, "")
@@ -89,18 +89,19 @@ final class ProjectToolStorageTests: XCTestCase {
         XCTAssertNil(copy.revisions[0].userMessageID)
         XCTAssertNil(copy.revisions[0].responseMessageID)
         XCTAssertNotEqual(copy.projectID, original.projectID)
-        let restored = try ProjectStore.decode(ProjectStore.encode(copy))
+        let restored = try SavedProject(copy).read()
         XCTAssertNil(restored.taskAudits)
         XCTAssertTrue(restored.messages.isEmpty)
         XCTAssertEqual(restored.revisions[0].model.inputAssets, [input])
     }
 
-    func testOldFormatFourDocumentWithoutOptionalAuditOrImportedInputFieldsStillOpens() throws {
+    func testDesignsWithoutAuditOrImportedInputsSaveNoFieldsForThem() throws {
         let project = LADProject(messages: [], revisions: [ProjectRevision(model: .bracket)], selectedRevisionID: nil)
-        let document = try manifest(ProjectStore.encode(project))
-        XCTAssertEqual(document["formatVersion"] as? Int, 4)
-        XCTAssertNil(document["taskAudits"])
-        let restored = try ProjectStore.decode(compress(document))
+        let saved = try SavedProject(project)
+        let records = try saved.records()
+        XCTAssertNil(records["taskAudits"])
+        XCTAssertNil(try XCTUnwrap(records["revisions"] as? [[String: Any]])[0]["inputAssets"])
+        let restored = try saved.read()
         XCTAssertNil(restored.taskAudits)
         XCTAssertNil(restored.revisions[0].model.inputAssets)
     }
@@ -119,20 +120,20 @@ final class ProjectToolStorageTests: XCTestCase {
         let sources = try XCTUnwrap(project.taskAudits?[0].events[0].files)
         let second = ProjectActivityEvent(id: "tool-2", category: "tool", title: "Review the same program", status: "completed", files: [sources[0]])
         project.taskAudits?[0].events.append(second)
-        let encoded = try ProjectStore.encode(project)
-        let document = try manifest(encoded)
-        let assets = try XCTUnwrap(document["assets"] as? [String: String])
-        XCTAssertEqual(assets[digest(finalProgram)], finalProgram.base64EncodedString())
-        XCTAssertEqual(assets[digest(candidate)], candidate.base64EncodedString())
-        XCTAssertEqual(assets[digest(dependency)], dependency.base64EncodedString())
-        XCTAssertEqual(assets[digest(Data())], "")
+        let saved = try SavedProject(project)
+        let document = try saved.records()
+        let assets = try XCTUnwrap(document["assets"] as? [String: Data])
+        XCTAssertEqual(assets[digest(finalProgram)], finalProgram)
+        XCTAssertEqual(assets[digest(candidate)], candidate)
+        XCTAssertEqual(assets[digest(dependency)], dependency)
+        XCTAssertEqual(assets[digest(Data())], Data())
         let revisions = try XCTUnwrap(document["revisions"] as? [[String: Any]])
         let tasks = try XCTUnwrap(document["taskAudits"] as? [[String: Any]])
         let events = try XCTUnwrap(tasks[0]["events"] as? [[String: Any]])
         let storedFiles = try XCTUnwrap(events[0]["files"] as? [[String: Any]])
         XCTAssertEqual(revisions[0]["scriptAsset"] as? String, storedFiles[0]["dataAsset"] as? String)
         XCTAssertNil(storedFiles[0]["data"])
-        let restored = try ProjectStore.decode(encoded)
+        let restored = try saved.read()
         XCTAssertEqual(restored.taskAudits, project.taskAudits)
         XCTAssertEqual(restored.taskAudits?[0].events[0].files, sources)
     }
@@ -158,68 +159,68 @@ final class ProjectToolStorageTests: XCTestCase {
         for source in records {
             var project = fixture()
             project.taskAudits?[0].events[0].files = [source]
-            XCTAssertThrowsError(try ProjectStore.encode(project), "Must reject \(source.name)")
+            XCTAssertThrowsError(try SavedProject(project), "Must reject \(source.name)")
         }
         var project = fixture()
         let file = ProjectActivityFile(name: "program.py", path: "/workspace/program.py", data: Data("result = None".utf8))
         project.taskAudits?[0].events[0].files = [file, file]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
     }
 
     func testInlineAuditOrInputBytesAndMissingReferencesAreRejected() throws {
         var project = fixture()
         project.revisions[0].model.inputAssets = [CADInputAsset(id: "external", name: "external.step", format: "step", data: step)]
-        let valid = try manifest(ProjectStore.encode(project))
+        let valid = try SavedProject(project).records()
         var document = valid
         var tasks = try XCTUnwrap(document["taskAudits"] as? [[String: Any]])
         var events = try XCTUnwrap(tasks[0]["events"] as? [[String: Any]])
         events[0]["output"] = "Inline data must not bypass asset validation"
         tasks[0]["events"] = events; document["taskAudits"] = tasks
-        XCTAssertThrowsError(try ProjectStore.decode(compress(document)))
+        try assertRefused(document)
 
         document = valid
         tasks = try XCTUnwrap(document["taskAudits"] as? [[String: Any]])
         events = try XCTUnwrap(tasks[0]["events"] as? [[String: Any]])
         events[0]["outputAsset"] = String(repeating: "0", count: 64)
         tasks[0]["events"] = events; document["taskAudits"] = tasks
-        XCTAssertThrowsError(try ProjectStore.decode(compress(document)))
+        try assertRefused(document)
 
         document = valid
         var revisions = try XCTUnwrap(document["revisions"] as? [[String: Any]])
         var inputs = try XCTUnwrap(revisions[0]["inputAssets"] as? [[String: Any]])
         inputs[0]["data"] = step.base64EncodedString()
         revisions[0]["inputAssets"] = inputs; document["revisions"] = revisions
-        XCTAssertThrowsError(try ProjectStore.decode(compress(document)))
+        try assertRefused(document)
     }
 
     func testInvalidTaskIdentityPrivateReasoningAndInvalidInputKindsAreRejected() throws {
         var project = fixture()
         project.taskAudits?[0].userMessageID = UUID()
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project = fixture(); project.taskAudits?[0].events[0].category = "reasoning"
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project = fixture(); project.taskAudits?[0].events[0].durationSeconds = -1
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project = fixture(); project.taskAudits?[0].events[0].durationSeconds = .infinity
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project = fixture()
         let duplicate = project.taskAudits![0].events[0]
         project.taskAudits?[0].events.append(duplicate)
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project = fixture()
         let startedAt = project.taskAudits![0].startedAt
         project.taskAudits?[0].finishedAt = startedAt.addingTimeInterval(-1)
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
 
         for (name, format) in [("preview.png", "png"), ("../external.step", "step"), ("external.step", "STEP")] {
             project = fixture()
             project.revisions[0].model.inputAssets = [CADInputAsset(id: "external", name: name, format: format, data: step)]
-            XCTAssertThrowsError(try ProjectStore.encode(project))
+            XCTAssertThrowsError(try SavedProject(project))
         }
         project = fixture()
         let input = CADInputAsset(id: "same", name: "external.step", format: "step", data: step)
         project.revisions[0].model.inputAssets = [input, input]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
     }
 
     private func fixture() -> LADProject {
@@ -229,14 +230,6 @@ final class ProjectToolStorageTests: XCTestCase {
         let task = ProjectTaskAudit(userMessageID: user.id, model: "test-model", reasoningEffort: "high", status: "completed", events: [event])
         return LADProject(messages: [user], revisions: [ProjectRevision(model: .bracket)], selectedRevisionID: nil,
                           projectID: UUID(), taskAudits: [task])
-    }
-
-    private func manifest(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
-    }
-
-    private func compress(_ document: [String: Any]) throws -> Data {
-        try ProjectZIP.encode(JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]))
     }
 
     private func digest(_ data: Data) -> String { SHA256.hexDigest(data) }

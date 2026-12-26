@@ -112,11 +112,11 @@ final class CodexToolContextTests: XCTestCase {
         let context = try CodexFileContext.prepare(current: model, history: [], attachments: [], directory: first.directory)
         let oldPath = try XCTUnwrap(try manifest(context).first?["readPath"] as? String)
         let revision = ProjectRevision(model: model)
-        let portable = try ProjectStore.encode(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id))
+        let saved = try SavedProject(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id))
         first.cleanUp()
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldPath))
 
-        let reopened = try ProjectStore.decode(portable)
+        let reopened = try saved.read()
         let restoredModel = try XCTUnwrap(reopened.revisions.first?.model)
         let newContext = try CodexFileContext.prepare(current: restoredModel, history: reopened.messages, attachments: [], directory: second.directory)
         let reference = try XCTUnwrap(try manifest(newContext).first)

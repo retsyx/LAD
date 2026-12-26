@@ -74,19 +74,17 @@ final class ProjectRevisionNameTests: XCTestCase {
         XCTAssertEqual(saved.messages, [user, response])
     }
 
-    func testZIPRoundtripPreservesNamesAndOmitsDefaultLabels() throws {
+    func testRoundtripPreservesNamesAndOmitsDefaultLabels() throws {
         let project = fixture()
-        let bytes = try ProjectStore.encode(project)
-        XCTAssertEqual(bytes.prefix(4), Data([0x50, 0x4B, 0x03, 0x04]))
-        let restored = try ProjectStore.decode(bytes)
+        let saved = try SavedProject(project)
+        let restored = try saved.read()
         XCTAssertEqual(restored.revisions.map(\.name), [nil, "Initial design", "Rounded edges – 半径 2 mm"])
         XCTAssertEqual(restored.revisions.map(\.id), project.revisions.map(\.id))
         XCTAssertEqual(restored.selectedRevisionID, project.selectedRevisionID)
         XCTAssertEqual(restored.projectName, project.projectName)
         XCTAssertEqual(restored.revisions.map(\.model), project.revisions.map(\.model))
-        let manifest = try manifest(bytes)
-        XCTAssertEqual(manifest["formatVersion"] as? Int, 4)
-        let revisions = try XCTUnwrap(manifest["revisions"] as? [[String: Any]])
+        let records = try saved.records()
+        let revisions = try XCTUnwrap(records["revisions"] as? [[String: Any]])
         XCTAssertNil(revisions[0]["name"])
         XCTAssertEqual(revisions[1]["name"] as? String, "Initial design")
         XCTAssertEqual(revisions[2]["name"] as? String, "Rounded edges – 半径 2 mm")
@@ -120,13 +118,12 @@ final class ProjectRevisionNameTests: XCTestCase {
         for invalid in ["", "   ", " name", "name ", "Line\nbreak", "Null\0name", String(repeating: "a", count: 513)] {
             var changed = project
             changed.revisions[0].name = invalid
-            XCTAssertThrowsError(try ProjectStore.encode(changed), invalid)
-            var json = try manifest(ProjectStore.encode(project))
+            XCTAssertThrowsError(try SavedProject(changed), invalid)
+            var json = try SavedProject(project).records()
             var revisions = try XCTUnwrap(json["revisions"] as? [[String: Any]])
             revisions[0]["name"] = invalid
             json["revisions"] = revisions
-            let bytes = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: json))
-            XCTAssertThrowsError(try ProjectStore.decode(bytes), invalid)
+            try assertRefused(json, invalid)
         }
     }
 
@@ -139,7 +136,7 @@ final class ProjectRevisionNameTests: XCTestCase {
         XCTAssertEqual(copy.revisions.map(\.name), [latest.name])
         XCTAssertEqual(copy.selectedRevisionID, latest.id)
         XCTAssertNotEqual(copy.projectID, original.projectID)
-        let restored = try ProjectStore.decode(ProjectStore.encode(copy))
+        let restored = try SavedProject(copy).read()
         XCTAssertEqual(restored.revisions[0].name, "Rounded edges – 半径 2 mm")
         XCTAssertEqual(restored.revisions[0].model, latest.model)
         XCTAssertEqual(original.revisions.count, 3)
@@ -166,9 +163,5 @@ final class ProjectRevisionNameTests: XCTestCase {
                     bounds: [0, 0, 0, 1, 1, 1], volume: 1, area: 3, solids: 1, faces: 1,
                     buildSeconds: 0.01, threads: 1, stepPath: "/private/tmp/revision-name-preview.step",
                     brepPath: "/private/tmp/revision-name-preview.brep")
-    }
-
-    private func manifest(_ bytes: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
     }
 }

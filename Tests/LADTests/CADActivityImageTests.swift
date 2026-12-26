@@ -104,7 +104,7 @@ final class CADActivityImageTests: XCTestCase {
         let rows = try XCTUnwrap((metadata["taskAudits"] as? [[String: Any]])?.first?["events"] as? [[String: Any]])
         XCTAssertEqual(rows.map { $0["imageAsset"] as? String }, [hash, hash])
         XCTAssertTrue(rows.allSatisfy { $0["imageData"] == nil })
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).taskAudits?.first?.events.map(\.imageData), [bytes, bytes])
+        XCTAssertEqual(try SavedProject(project).read().taskAudits?.first?.events.map(\.imageData), [bytes, bytes])
     }
 
     @MainActor

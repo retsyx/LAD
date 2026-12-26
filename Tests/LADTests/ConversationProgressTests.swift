@@ -71,7 +71,7 @@ final class ConversationProgressTests: XCTestCase {
         XCTAssertEqual(messages.map(\.phase), [nil, "commentary", "final_answer"])
 
         let project = LADProject(messages: messages, revisions: [], selectedRevisionID: nil)
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.messages, messages)
     }
 

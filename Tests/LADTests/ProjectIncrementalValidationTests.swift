@@ -70,7 +70,7 @@ final class ProjectIncrementalValidationTests: XCTestCase {
         }
     }
 
-    func testChangedRevisionsStillValidateProgramsPartsAndTransientPayloads() throws {
+    func testChangedRevisionsStillValidateProgramsAndParts() throws {
         let previous = project()
         let corruptions: [(inout ProjectRevision) -> Void] = [
             { $0.model.script = "\0" },
@@ -85,10 +85,6 @@ final class ProjectIncrementalValidationTests: XCTestCase {
             corrupt(&changed.revisions[0])
             XCTAssertThrowsError(try validate(changed, after: previous))
         }
-        var changed = previous
-        changed.revisions[0].preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0,0,0,1,1,1],
-            volume: 1, area: 1, solids: 1, faces: 6, buildSeconds: 0, threads: 1, stepPath: "/temporary/model.step")
-        XCTAssertThrowsError(try validate(changed, after: previous))
     }
 
     func testChangedEventsAndTaskMetadataAreNotAuthorizedByTheirIDs() throws {

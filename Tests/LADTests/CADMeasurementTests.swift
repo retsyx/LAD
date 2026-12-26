@@ -230,12 +230,12 @@ final class CADMeasurementTests: XCTestCase {
     func testTopologyAndMeasurementsAreNeverEmbeddedInProjectArchives() throws {
         let revision = ProjectRevision(model: .bracket, preview: preview())
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())
-        let compressed = try ProjectStore.encode(project)
-        let manifest = String(decoding: try ProjectZIP.decode(compressed), as: UTF8.self)
+        let saved = try SavedProject(project)
+        let manifest = try saved.text()
         for forbidden in ["topology", "triangleFaces", "edgeFeatures", "polyline", "brepPath", "closestPoints"] {
             XCTAssertFalse(manifest.contains("\"\(forbidden)\""), forbidden)
         }
-        XCTAssertNil(try ProjectStore.decode(compressed).revisions[0].preview)
+        XCTAssertNil(try saved.read().revisions[0].preview)
     }
 
     func testDenseFacetedInputRetainsEveryNativeFaceAndMeasurement() throws {

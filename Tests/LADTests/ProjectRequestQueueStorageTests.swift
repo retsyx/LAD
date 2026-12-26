@@ -16,17 +16,17 @@ final class ProjectRequestQueueStorageTests: XCTestCase {
         project.draftPrompt = "Add clearance around /original/reference.py"
         project.draftAttachments = [input]
         project.queuePaused = true
-        let bytes = try ProjectStore.encode(project)
-        let reopened = try ProjectStore.decode(bytes)
+        let saved = try SavedProject(project)
+        let reopened = try saved.read()
         XCTAssertEqual(reopened.queuedRequests, [second, first])
         XCTAssertEqual(reopened.draftPrompt, project.draftPrompt)
         XCTAssertEqual(reopened.draftAttachments, [input])
         XCTAssertEqual(reopened.queuePaused, true)
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
-        let assets = try XCTUnwrap(manifest["assets"] as? [String: String])
+        let records = try saved.records()
+        let assets = try XCTUnwrap(records["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 1, "Sent, queued and draft references must share one exact source snapshot.")
-        XCTAssertEqual(assets[digest], Data(text.utf8).base64EncodedString())
-        let queue = try XCTUnwrap(manifest["queuedRequests"] as? [[String: Any]])
+        XCTAssertEqual(assets[digest], Data(text.utf8))
+        let queue = try XCTUnwrap(records["queuedRequests"] as? [[String: Any]])
         let attachment = try XCTUnwrap((queue[0]["attachments"] as? [[String: Any]])?.first)
         XCTAssertNil(attachment["content"])
         XCTAssertEqual(attachment["contentAsset"] as? String, digest)
@@ -36,15 +36,15 @@ final class ProjectRequestQueueStorageTests: XCTestCase {
         var project = LADProject(messages: [], revisions: [], selectedRevisionID: nil)
         let request = ProjectQueuedRequest(content: "Add a lid")
         project.queuedRequests = [request, request]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project.queuedRequests = [ProjectQueuedRequest(content: " \n")]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project.queuedRequests = [ProjectQueuedRequest(content: "Add a lid", codexSettings: CodexProjectSettings(model: "invalid\nmodel", reasoningEffort: "high"))]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
         project.queuedRequests = [ProjectQueuedRequest(content: "Add a lid", attachments: [
             SourceAttachment(name: "source.py", path: "/source.py", content: "changed source", sha256: "wrong")
         ])]
-        XCTAssertThrowsError(try ProjectStore.encode(project))
+        XCTAssertThrowsError(try SavedProject(project))
     }
 
     func testSupplementalMessagesRemainLinkedToTheirTaskAndSaveNewOmitsPendingWork() throws {
@@ -58,7 +58,7 @@ final class ProjectRequestQueueStorageTests: XCTestCase {
         project.taskAudits = [audit]
         project.queuedRequests = [ProjectQueuedRequest(content: "Add a second part")]
         project.draftPrompt = "Another draft"
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.taskAudits?.first?.additionalUserMessageIDs, [supplement.id])
         let copy = try SaveNewProject.snapshot(from: restored)
         XCTAssertTrue(copy.messages.isEmpty)
@@ -66,8 +66,8 @@ final class ProjectRequestQueueStorageTests: XCTestCase {
         XCTAssertNil(copy.draftPrompt)
         XCTAssertNil(copy.draftAttachments)
         XCTAssertNil(copy.taskAudits)
-        XCTAssertNoThrow(try ProjectStore.encode(copy))
+        XCTAssertNoThrow(try SavedProject(copy))
         project.taskAudits?[0].additionalUserMessageIDs = [response.id]
-        XCTAssertThrowsError(try ProjectStore.encode(project), "A supplemental input must reference an actual user message.")
+        XCTAssertThrowsError(try SavedProject(project), "A supplemental input must reference an actual user message.")
     }
 }

@@ -85,7 +85,7 @@ final class SaveNewLibraryOptionTests: XCTestCase {
         XCTAssertNil(copied.saveNewCopiesLibrary, "A new design starts unchecked.")
         await state.prepareToQuit()
         XCTAssertEqual(try ProjectStore.read(from: original).saveNewCopiesLibrary, true)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(ProjectStore.read(from: original))).saveNewCopiesLibrary, true,
+        XCTAssertEqual(try SavedProject(ProjectStore.read(from: original)).read().saveNewCopiesLibrary, true,
                        "A full copy keeps the choice.")
         result = try await saveNew(from: state, Answer())
         XCTAssertTrue(result.shownChecked)

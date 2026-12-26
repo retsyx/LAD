@@ -292,12 +292,12 @@ final class AppStateConversationReplyTests: XCTestCase {
         let user = ChatMessage(role: "user", content: "Can you use another lettering font?")
         let reply = ChatMessage(role: "assistant", content: "Which font style would you like?", phase: "response")
         let project = LADProject(messages: [user, reply], revisions: [], selectedRevisionID: nil)
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.messages, [user, reply])
 
         let revision = ProjectRevision(model: .bracket, userMessageID: user.id, responseMessageID: reply.id)
         let invalid = LADProject(messages: [user, reply], revisions: [revision], selectedRevisionID: revision.id)
-        XCTAssertThrowsError(try ProjectStore.encode(invalid),
+        XCTAssertThrowsError(try SavedProject(invalid),
             "A question must not be linked to a validated CAD revision as if it completed the design.")
     }
 
@@ -317,7 +317,7 @@ final class AppStateConversationReplyTests: XCTestCase {
             XCTAssertNil(copy.revisions.first?.userMessageID)
             XCTAssertNil(copy.revisions.first?.responseMessageID)
             XCTAssertEqual(copy.revisions.first?.model, model)
-            XCTAssertNoThrow(try ProjectStore.encode(copy))
+            XCTAssertNoThrow(try SavedProject(copy))
         }
     }
 

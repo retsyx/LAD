@@ -3,10 +3,9 @@ import Foundation
 
 /// The on-disk representation stores each exact file payload once, regardless
 /// of how many messages or revisions refer to it. Generated geometry is rebuilt
-/// from the saved CAD program and never belongs to the archive. Design packages
-/// store these same typed records in their sections.
+/// from the saved CAD program and is never saved. Design packages store these
+/// typed records in their sections.
 enum ProjectArchive {
-    static let formatVersion = 4
     private static let maximumAssetBytes = ProjectStore.maximumFileBytes
 
     /// What an asset key stands for. An activity image's bytes stay in its file.
@@ -40,17 +39,6 @@ enum ProjectArchive {
         return Snapshot(metadata: try encoder().encode(archive), assets: writer.assets)
     }
 
-    static func encode(_ project: LADProject) throws -> Data {
-        var writer = AssetWriter()
-        var archive = try document(project, writer: &writer)
-        archive.assets = try writer.assets.mapValues { try $0.data() }
-        let data = try encoder().encode(archive)
-        guard data.count <= ProjectStore.maximumFileBytes else {
-            throw invalid("File exceeds the 1,024 MB design limit.")
-        }
-        return data
-    }
-
     private static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -65,7 +53,7 @@ enum ProjectArchive {
         let queuedRequests = try project.queuedRequests?.map { try ArchivedQueuedRequest($0, writer: &writer) }
         let draftAttachments = try project.draftAttachments?.map { try ArchivedAttachment($0, writer: &writer) }
         let library = try project.library?.map { try ArchivedLibraryItem($0, writer: &writer) }
-        let archive = Document(formatVersion: formatVersion, messages: messages,
+        let archive = Document(messages: messages,
                                revisions: revisions, selectedRevisionID: project.selectedRevisionID,
                                projectID: project.projectID, codexSettings: project.codexSettings,
                                projectName: project.projectName, showGrid: project.showGrid,
@@ -76,25 +64,15 @@ enum ProjectArchive {
                                library: library, libraryExpandedFolderIDs: project.libraryExpandedFolderIDs,
                                saveNewCopiesLibrary: project.saveNewCopiesLibrary, taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
-                               draftAttachments: draftAttachments, queuePaused: project.queuePaused, assets: [:])
+                               draftAttachments: draftAttachments, queuePaused: project.queuePaused)
         return archive
     }
 
-    static func decode(_ data: Data) throws -> LADProject {
-        guard data.count <= ProjectStore.maximumFileBytes else {
-            throw invalid("File exceeds the 1,024 MB design limit.")
-        }
-        return try restore(JSONDecoder().decode(Document.self, from: data))
-    }
-
-    /// Restores the application model with the archive's history limits, asset
-    /// roles and reference checks. Package readers have already verified each
-    /// asset's bytes against its hash, and pass the images only activity shows
+    /// Restores the application model with the design's history limits, asset
+    /// roles and reference checks. The package reader has already verified each
+    /// asset's bytes against its hash, and passes the images only activity shows
     /// without their bytes.
-    static func restore(_ archive: Document, images: [String: ProjectActivityImage] = [:], verifiedAssets: Bool = false) throws -> LADProject {
-        guard archive.formatVersion == formatVersion else {
-            throw invalid("Unsupported format version \(archive.formatVersion).")
-        }
+    static func restore(_ archive: Document, assets: [String: Data], images: [String: ProjectActivityImage]) throws -> LADProject {
         guard archive.messages.count <= 10_000, archive.revisions.count <= 1_000,
               (archive.queuedRequests?.count ?? 0) <= 10_000,
               (archive.draftAttachments?.count ?? 0) <= SourceImport.maximumAttachmentCount,
@@ -111,18 +89,16 @@ enum ProjectArchive {
                 events += task.events.count
             }
         }
-        var reader = try AssetReader(assets: archive.assets, images: images, verified: verifiedAssets)
+        var reader = try AssetReader(assets: assets, images: images)
         let messages = try archive.messages.map { try $0.restored(reader: &reader) }
         let revisions = try archive.revisions.map { try $0.restored(reader: &reader) }
         let taskAudits = try archive.taskAudits?.map { try $0.restored(reader: &reader) }
         let queuedRequests = try archive.queuedRequests?.map { try $0.restored(reader: &reader) }
         let draftAttachments = try archive.draftAttachments?.map { try $0.restored(reader: &reader) }
         let library = try archive.library?.map { try $0.restored(reader: &reader) }
-        guard reader.usedAssets.count == archive.assets.count + images.count else {
+        guard reader.usedAssets.count == assets.count + images.count else {
             throw invalid("The design contains an unreferenced file asset.")
         }
-        // The application uses its existing in-memory model. The disk format
-        // version describes this archive, not the runtime snapshot structure.
         return LADProject(formatVersion: 1, messages: messages, revisions: revisions,
                           selectedRevisionID: archive.selectedRevisionID, projectID: archive.projectID,
                           codexSettings: archive.codexSettings, projectName: archive.projectName,
@@ -137,8 +113,7 @@ enum ProjectArchive {
                           queuePaused: archive.queuePaused, partsPaneFraction: archive.partsPaneFraction ?? 0.75)
     }
 
-    struct Document: Codable {
-        var formatVersion: Int
+    struct Document: Encodable {
         var messages: [ArchivedMessage]
         var revisions: [ArchivedRevision]
         var selectedRevisionID: UUID?
@@ -161,7 +136,6 @@ enum ProjectArchive {
         var draftPrompt: String?
         var draftAttachments: [ArchivedAttachment]?
         var queuePaused: Bool?
-        var assets: [String: Data]
     }
 
     /// A task's provenance and outcome, without its events.
@@ -198,7 +172,7 @@ enum ProjectArchive {
     }
 
     /// A task and its events, coded as one object.
-    struct ArchivedTaskAudit: Codable {
+    struct ArchivedTaskAudit: Encodable {
         var task: ArchivedTask
         var events: [ArchivedActivityEvent]
 
@@ -216,11 +190,6 @@ enum ProjectArchive {
         var textAssetKeys: [String] { task.assetKeys + events.flatMap(\.textAssetKeys) }
 
         private enum CodingKeys: String, CodingKey { case events }
-
-        init(from decoder: Decoder) throws {
-            task = try ArchivedTask(from: decoder)
-            events = try decoder.container(keyedBy: CodingKeys.self).decode([ArchivedActivityEvent].self, forKey: .events)
-        }
 
         func encode(to encoder: Encoder) throws {
             try task.encode(to: encoder)
@@ -611,7 +580,7 @@ enum ProjectArchive {
     }
 
     /// A revision's recipe, parts and optional name, coded as one object.
-    struct ArchivedRevision: Codable {
+    struct ArchivedRevision: Encodable {
         var recipe: ArchivedRecipe
         var parts: ArchivedParts
         var name: String?
@@ -629,12 +598,6 @@ enum ProjectArchive {
         }
 
         private enum CodingKeys: String, CodingKey { case name }
-
-        init(from decoder: Decoder) throws {
-            recipe = try ArchivedRecipe(from: decoder)
-            parts = try ArchivedParts(from: decoder)
-            name = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .name)
-        }
 
         func encode(to encoder: Encoder) throws {
             try recipe.encode(to: encoder)
@@ -716,12 +679,12 @@ enum ProjectArchive {
         var usedAssets: Set<String> = []
         private var decodedText: [String: String] = [:]
 
-        init(assets: [String: Data], images: [String: ProjectActivityImage] = [:], verified: Bool = false) throws {
+        init(assets: [String: Data], images: [String: ProjectActivityImage]) throws {
             var total = 0
             for image in images.values { try addBytes(image.byteCount, to: &total, limit: maximumAssetBytes) }
             for (key, bytes) in assets {
                 try addBytes(bytes.count, to: &total, limit: maximumAssetBytes)
-                guard validKey(key), verified || SHA256.hexDigest(bytes) == key else {
+                guard validKey(key) else {
                     throw invalid("A saved file asset failed its integrity check.")
                 }
             }

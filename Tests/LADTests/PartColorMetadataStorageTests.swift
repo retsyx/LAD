@@ -3,18 +3,18 @@ import XCTest
 @testable import LAD
 
 final class PartColorMetadataStorageTests: XCTestCase {
-    func testZIPRoundtripRetainsCurrentPartColorsAndNodeMetadata() throws {
+    func testRoundtripRetainsCurrentPartColorsAndNodeMetadata() throws {
         let original = project()
-        let data = try ProjectStore.encode(original)
-        let restored = try ProjectStore.decode(data)
+        let saved = try SavedProject(original)
+        let restored = try saved.read()
         XCTAssertEqual(restored.revisions[0].parts, original.revisions[0].parts)
         XCTAssertEqual(restored.revisions[0].partLayout, original.revisions[0].partLayout)
         XCTAssertEqual(restored.revisions[0].partColors, original.revisions[0].partColors)
         let body = try XCTUnwrap(restored.revisions[0].parts?.first?.children?.first)
         XCTAssertEqual(body.color, PartColor(red: 0.2, green: 0.4, blue: 0.6))
         XCTAssertEqual(restored.revisions[0].partColors?[body.id], PartColor(red: 0.7, green: 0.5, blue: 0.2))
-        let manifest = try archive(data)
-        let revisions = try XCTUnwrap(manifest["revisions"] as? [[String: Any]])
+        let records = try saved.records()
+        let revisions = try XCTUnwrap(records["revisions"] as? [[String: Any]])
         let group = try XCTUnwrap((revisions[0]["parts"] as? [[String: Any]])?.first)
         XCTAssertNil(group["color"])
         let storedBody = try XCTUnwrap((group["children"] as? [[String: Any]])?.first)
@@ -41,12 +41,12 @@ final class PartColorMetadataStorageTests: XCTestCase {
             value.revisions[0].parts = [invalid]
             value.revisions[0].partLayout = PartLayout(nodes: [invalid])
             value.revisions[0].partColors = nil
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
     }
 
     func testArchiveReaderRejectsCorruptedColorsInPartsAndUserLayout() throws {
-        let valid = try archive(ProjectStore.encode(project()))
+        let valid = try SavedProject(project()).records()
         for container in ["parts", "partLayout"] {
             var changed = valid
             var revisions = try XCTUnwrap(changed["revisions"] as? [[String: Any]])
@@ -62,13 +62,8 @@ final class PartColorMetadataStorageTests: XCTestCase {
                 revisions[0]["partLayout"] = layout
             }
             changed["revisions"] = revisions
-            let corrupt = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))
-            XCTAssertThrowsError(try ProjectStore.decode(corrupt), "Invalid color in \(container) must be rejected")
+            try assertRefused(changed, "Invalid color in \(container) must be rejected")
         }
-    }
-
-    private func archive(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
     }
 
     private func project() -> LADProject {

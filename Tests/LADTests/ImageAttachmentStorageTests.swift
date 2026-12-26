@@ -58,7 +58,7 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertEqual(images.map(\.name), photos.map(\.saved), "A name follows the format the bytes hold.")
         let project = LADProject(messages: [ChatMessage(role: "user", content: "Use these", attachments: images)],
                                  revisions: [], selectedRevisionID: nil)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages.first?.attachments, images)
+        XCTAssertEqual(try SavedProject(project).read().messages.first?.attachments, images)
     }
 
     func testTIFFAndBMPBecomeUprightPNGs() throws {
@@ -147,7 +147,7 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertThrowsError(try SourceImport.validateAttachments([image]))
     }
 
-    func testZIPArchiveDeduplicatesImageBytesAcrossChatQueueAndDraftAndReloadsWithoutOriginals() throws {
+    func testSavedDesignDeduplicatesImageBytesAcrossChatQueueAndDraftAndReloadsWithoutOriginals() throws {
         let directory = try temporaryDirectory()
         let firstURL = directory.appendingPathComponent("Reference.png")
         let secondURL = directory.appendingPathComponent("Detail.jpg")
@@ -164,13 +164,12 @@ final class ImageAttachmentStorageTests: XCTestCase {
         project.draftPrompt = "Use these next"
         project.draftAttachments = images
         project.queuePaused = true
-        let bytes = try ProjectStore.encode(project)
-        XCTAssertEqual(bytes.prefix(4), Data([0x50, 0x4B, 0x03, 0x04]))
-        let json = try manifest(bytes)
-        let assets = try XCTUnwrap(json["assets"] as? [String: String])
+        let package = try SavedProject(project)
+        let json = try package.records()
+        let assets = try XCTUnwrap(json["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 3, "Two image payloads and one source snapshot are shared across every reference.")
-        XCTAssertEqual(assets[images[0].sha256], images[0].data.base64EncodedString())
-        XCTAssertEqual(assets[images[1].sha256], images[1].data.base64EncodedString())
+        XCTAssertEqual(assets[images[0].sha256], images[0].data)
+        XCTAssertEqual(assets[images[1].sha256], images[1].data)
         let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
         let saved = try XCTUnwrap(messages[0]["attachments"] as? [[String: Any]])
         XCTAssertEqual(saved[0]["kind"] as? String, "image")
@@ -180,7 +179,7 @@ final class ImageAttachmentStorageTests: XCTestCase {
         XCTAssertNil(saved[0]["thumbnail"])
         try FileManager.default.removeItem(at: firstURL)
         try FileManager.default.removeItem(at: secondURL)
-        let restored = try ProjectStore.decode(bytes)
+        let restored = try package.read()
         XCTAssertEqual(restored.messages, project.messages)
         XCTAssertEqual(restored.queuedRequests, project.queuedRequests)
         XCTAssertEqual(restored.draftAttachments, project.draftAttachments)
@@ -191,18 +190,18 @@ final class ImageAttachmentStorageTests: XCTestCase {
         let image = try SourceImport.imageAttachment(data: imageData(type: .png))
         let project = LADProject(messages: [ChatMessage(role: "user", content: "See image", attachments: [image])],
                                  revisions: [], selectedRevisionID: nil)
-        var json = try manifest(ProjectStore.encode(project))
+        var json = try SavedProject(project).records()
         var messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
         var attachments = try XCTUnwrap(messages[0]["attachments"] as? [[String: Any]])
         attachments[0]["kind"] = "executable"
         messages[0]["attachments"] = attachments; json["messages"] = messages
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(json)))
+        try assertRefused(json)
 
-        json = try manifest(ProjectStore.encode(project))
-        var assets = try XCTUnwrap(json["assets"] as? [String: String])
-        assets[image.sha256] = Data("corrupt bytes".utf8).base64EncodedString()
+        json = try SavedProject(project).records()
+        var assets = try XCTUnwrap(json["assets"] as? [String: Data])
+        assets[image.sha256] = Data("corrupt bytes".utf8)
         json["assets"] = assets
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(json)))
+        try assertRefused(json)
     }
 
     func testMergeDeduplicatesRepeatedImageContentAndUpdatesChangedFileSnapshots() throws {
@@ -277,8 +276,4 @@ final class ImageAttachmentStorageTests: XCTestCase {
     }
 
     private func digest(_ data: Data) -> String { SHA256.hexDigest(data) }
-    private func manifest(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
-    }
-    private func compressed(_ manifest: [String: Any]) throws -> Data { try ProjectZIP.encode(JSONSerialization.data(withJSONObject: manifest)) }
 }

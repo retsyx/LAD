@@ -78,7 +78,7 @@ final class AgentCommentaryTests: XCTestCase {
         XCTAssertGreaterThan(cut.utf8.count, 999_990)
         for text in [whole, cut] {
             let project = LADProject(messages: [ChatMessage(role: "assistant", content: text, phase: "commentary")], revisions: [], selectedRevisionID: nil)
-            XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(project)).messages.map(\.content), [text])
+            XCTAssertEqual(try SavedProject(project).read().messages.map(\.content), [text])
         }
     }
 }

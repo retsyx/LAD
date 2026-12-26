@@ -3,18 +3,17 @@ import XCTest
 @testable import LAD
 
 final class ProjectCodexSettingsTests: XCTestCase {
-    func testModelReasoningAndPerModelMemoryTravelWithCompleteZIPProject() throws {
+    func testModelReasoningAndPerModelMemoryTravelWithCompleteProject() throws {
         var original = project()
         original.codexSettings = CodexProjectSettings(model: "design-model", reasoningEffort: "ultra",
                                                      reasoningByModel: ["design-model": "ultra", "quick-model": "medium"])
-        let encoded = try ProjectStore.encode(original)
-        XCTAssertEqual(encoded.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(encoded)) as? [String: Any])
-        let settings = try XCTUnwrap(manifest["codexSettings"] as? [String: Any])
+        let saved = try SavedProject(original)
+        let records = try saved.records()
+        let settings = try XCTUnwrap(records["codexSettings"] as? [String: Any])
         XCTAssertEqual(settings["model"] as? String, "design-model")
         XCTAssertEqual(settings["reasoningEffort"] as? String, "ultra")
         XCTAssertEqual(settings["reasoningByModel"] as? [String: String], original.codexSettings?.reasoningByModel)
-        let restored = try ProjectStore.decode(encoded)
+        let restored = try saved.read()
         XCTAssertEqual(restored.codexSettings, original.codexSettings)
         XCTAssertEqual(restored.projectID, original.projectID)
         XCTAssertEqual(restored.messages, original.messages)
@@ -25,12 +24,12 @@ final class ProjectCodexSettingsTests: XCTestCase {
 
     func testProjectsWithoutSavedSelectionDoNotAcquireAnotherProjectsChoice() throws {
         let original = project()
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertNil(restored.codexSettings)
         var configured = project()
         configured.codexSettings = CodexProjectSettings(model: "configured-elsewhere", reasoningEffort: "low")
-        _ = try ProjectStore.decode(ProjectStore.encode(configured))
-        XCTAssertNil(try ProjectStore.decode(ProjectStore.encode(original)).codexSettings)
+        _ = try SavedProject(configured).read()
+        XCTAssertNil(try SavedProject(original).read().codexSettings)
     }
 
     func testReasoningMemoryIsIsolatedBetweenProjectsAndPortableCopies() throws {
@@ -42,8 +41,8 @@ final class ProjectCodexSettingsTests: XCTestCase {
         first.codexSettings = CodexProjectSettings(model: "deep", reasoningEffort: "ultra", reasoningByModel: ["quick": "low"])
         var second = project()
         second.codexSettings = CodexProjectSettings(model: "deep", reasoningEffort: "low", reasoningByModel: ["quick": "high"])
-        var firstSettings = try XCTUnwrap(ProjectStore.decode(ProjectStore.encode(first)).codexSettings)
-        var secondSettings = try XCTUnwrap(ProjectStore.decode(ProjectStore.encode(second)).codexSettings)
+        var firstSettings = try XCTUnwrap(SavedProject(first).read().codexSettings)
+        var secondSettings = try XCTUnwrap(SavedProject(second).read().codexSettings)
         XCTAssertEqual(CodexModelSelection.selectModel("quick", currentModel: firstSettings.model, currentEffort: firstSettings.reasoningEffort,
                                                        models: models, configuredModelID: nil, preferences: &firstSettings.reasoningByModel), "low")
         XCTAssertEqual(CodexModelSelection.selectModel("quick", currentModel: secondSettings.model, currentEffort: secondSettings.reasoningEffort,
@@ -68,15 +67,14 @@ final class ProjectCodexSettingsTests: XCTestCase {
             CodexProjectSettings(reasoningByModel: Dictionary(uniqueKeysWithValues: (0...256).map { ("model-\($0)", "high") }))
         ]
         let original = project()
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(ProjectStore.encode(original))) as? [String: Any])
+        let records = try SavedProject(original).records()
         for settings in invalid {
             var value = original
             value.codexSettings = settings
-            XCTAssertThrowsError(try ProjectStore.encode(value))
-            var changed = manifest
+            XCTAssertThrowsError(try SavedProject(value))
+            var changed = records
             changed["codexSettings"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
-            let corrupted = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))
-            XCTAssertThrowsError(try ProjectStore.decode(corrupted))
+            try assertRefused(changed)
         }
     }
 
@@ -84,7 +82,7 @@ final class ProjectCodexSettingsTests: XCTestCase {
         var value = project()
         value.codexSettings = CodexProjectSettings(model: "provider/custom:model-v2", reasoningEffort: "adaptive_deep",
                                                   reasoningByModel: ["": "", "provider/custom:model-v2": "adaptive_deep"])
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(value)).codexSettings, value.codexSettings)
+        XCTAssertEqual(try SavedProject(value).read().codexSettings, value.codexSettings)
     }
 
     func testAutosaveRestoreAndSaveCopyKeepIndependentDocumentChoices() async throws {

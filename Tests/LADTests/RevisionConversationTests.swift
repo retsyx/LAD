@@ -5,7 +5,7 @@ import XCTest
 final class RevisionConversationTests: XCTestCase {
     func testSuccessfulTurnLinksRoundtripWithoutIncludingLaterFailedTurn() throws {
         let original = project()
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
 
         XCTAssertNil(restored.revisions[0].userMessageID)
         XCTAssertNil(restored.revisions[0].responseMessageID)
@@ -31,19 +31,18 @@ final class RevisionConversationTests: XCTestCase {
         for (index, corrupt) in corruptions.enumerated() {
             var value = original
             corrupt(&value)
-            XCTAssertThrowsError(try ProjectStore.encode(value), "Corruption \(index) must not be saved")
+            XCTAssertThrowsError(try SavedProject(value), "Corruption \(index) must not be saved")
         }
     }
 
     func testArchiveReaderRejectsDanglingConversationReferences() throws {
-        let encoded = try ProjectStore.encode(project())
-        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(encoded)) as? [String: Any])
-        var revisions = try XCTUnwrap(manifest["revisions"] as? [[String: Any]])
+        let saved = try SavedProject(project())
+        var records = try saved.records()
+        var revisions = try XCTUnwrap(records["revisions"] as? [[String: Any]])
         revisions[1]["responseMessageID"] = UUID().uuidString
-        manifest["revisions"] = revisions
-        let corrupted = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: manifest))
+        records["revisions"] = revisions
 
-        XCTAssertThrowsError(try ProjectStore.decode(corrupted))
+        try assertRefused(records)
     }
 
     private func project() -> LADProject {

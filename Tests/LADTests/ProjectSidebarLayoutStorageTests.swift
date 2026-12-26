@@ -10,29 +10,28 @@ final class ProjectSidebarLayoutStorageTests: XCTestCase {
         other.partsPaneFraction = 0.4
         XCTAssertEqual(empty.partsPaneFraction, 0.75)
         XCTAssertEqual(LADProject(messages: [], revisions: [], selectedRevisionID: nil).partsPaneFraction, 0.75)
-        var manifest = try archive(ProjectStore.encode(empty))
-        XCTAssertEqual(manifest["partsPaneFraction"] as? Double, 0.75)
-        manifest.removeValue(forKey: "partsPaneFraction")
-        let restored = try ProjectStore.decode(compressed(manifest))
+        var records = try SavedProject(empty).records()
+        XCTAssertEqual(records["partsPaneFraction"] as? Double, 0.75)
+        records.removeValue(forKey: "partsPaneFraction")
+        let restored = try SavedProject(records: records).read()
         XCTAssertEqual(restored.partsPaneFraction, 0.75)
         XCTAssertTrue(restored.revisions.isEmpty)
         XCTAssertTrue(restored.messages.isEmpty)
-        manifest["partsPaneFraction"] = NSNull()
-        XCTAssertEqual(try ProjectStore.decode(compressed(manifest)).partsPaneFraction, 0.75)
+        records["partsPaneFraction"] = NSNull()
+        XCTAssertEqual(try SavedProject(records: records).read().partsPaneFraction, 0.75)
     }
 
-    func testZIPAndSaveNewRetainPreferredPartsFractionWithoutChangingHistory() throws {
+    func testSavedDesignAndSaveNewRetainPreferredPartsFractionWithoutChangingHistory() throws {
         var original = project()
         original.partsPaneFraction = 0.62
-        let data = try ProjectStore.encode(original)
-        XCTAssertEqual(data.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
-        XCTAssertEqual(try archive(data)["partsPaneFraction"] as? Double, 0.62)
-        let fullCopy = try ProjectStore.decode(data)
+        let saved = try SavedProject(original)
+        XCTAssertEqual(try saved.records()["partsPaneFraction"] as? Double, 0.62)
+        let fullCopy = try saved.read()
         XCTAssertEqual(fullCopy.partsPaneFraction, 0.62)
         XCTAssertEqual(fullCopy.revisions.map(\.id), original.revisions.map(\.id))
         XCTAssertEqual(fullCopy.selectedRevisionID, original.selectedRevisionID)
         let newCopy = try SaveNewProject.snapshot(from: original)
-        let savedNew = try ProjectStore.decode(ProjectStore.encode(newCopy))
+        let savedNew = try SavedProject(newCopy).read()
         XCTAssertEqual(savedNew.partsPaneFraction, 0.62)
         XCTAssertEqual(savedNew.revisions.map(\.id), [original.revisions.last!.id])
         XCTAssertNotEqual(savedNew.projectID, original.projectID)
@@ -61,28 +60,20 @@ final class ProjectSidebarLayoutStorageTests: XCTestCase {
         for fraction in [Double.nan, .infinity, -.infinity, -0.01, 1.01] {
             var value = project()
             value.partsPaneFraction = fraction
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
-        let manifest = try archive(ProjectStore.encode(project()))
+        let records = try SavedProject(project()).records()
         let invalidValues: [Any] = [-0.01, 1.01, "0.75", true, [0.75], ["fraction": 0.75]]
         for invalid in invalidValues {
-            var changed = manifest
+            var changed = records
             changed["partsPaneFraction"] = invalid
-            XCTAssertThrowsError(try ProjectStore.decode(compressed(changed)))
+            try assertRefused(changed)
         }
         for fraction in [0.0, 0.1, 0.75, 0.9, 1.0] {
             var value = project()
             value.partsPaneFraction = fraction
-            XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(value)).partsPaneFraction, fraction)
+            XCTAssertEqual(try SavedProject(value).read().partsPaneFraction, fraction)
         }
-    }
-
-    private func archive(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
-    }
-
-    private func compressed(_ manifest: [String: Any]) throws -> Data {
-        try ProjectZIP.encode(JSONSerialization.data(withJSONObject: manifest))
     }
 
     private func project() -> LADProject {

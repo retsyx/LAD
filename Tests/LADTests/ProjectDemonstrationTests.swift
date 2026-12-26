@@ -649,7 +649,7 @@ final class ProjectDemonstrationTests: XCTestCase {
                                    demonstrations: [demonstration, alternative])
         var project = LADProject(messages: [ChatMessage(role: "user", content: "Which wall?"), response],
                                  revisions: [revision], selectedRevisionID: revision.id, projectID: UUID())
-        let restored = try ProjectStore.decode(ProjectStore.encode(project))
+        let restored = try SavedProject(project).read()
         XCTAssertEqual(restored.messages, project.messages)
         XCTAssertEqual(restored.messages[1].demonstrations?.first?.steps[0].jointPositions?["lid"]?.sign, .minus)
         XCTAssertEqual(restored.messages[1].demonstrations?.map(\.id), [nil, "lid"], "A response keeps its demonstrations in order.")
@@ -682,7 +682,7 @@ final class ProjectDemonstrationTests: XCTestCase {
                                                          highlight: demonstration.steps[1].highlight, ghostedPartIDs: ["lid"])
         XCTAssertNoThrow(try view.validate())
         let request = ChatMessage(role: "user", content: "Why does it bind?", requestView: view, originRevisionID: revisionID)
-        let restored = try ProjectStore.decode(ProjectStore.encode(LADProject(messages: [request], revisions: [], selectedRevisionID: nil)))
+        let restored = try SavedProject(LADProject(messages: [request], revisions: [], selectedRevisionID: nil)).read()
         XCTAssertEqual(restored.messages[0].requestView, view)
         XCTAssertEqual(restored.messages[0].requestView?.parts.map(\.partID), ["pcb"], "The user's selection stays separate.")
 

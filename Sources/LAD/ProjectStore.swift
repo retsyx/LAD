@@ -4,7 +4,7 @@ import Foundation
 /// Portable project serialization. All methods are nonisolated so callers can
 /// read, validate and encode large geometry snapshots on a background task.
 enum ProjectStore {
-    // Leave room for a maximum-size input encoded in the archive asset table.
+    /// The most a design's files take up in all, before compression.
     static let maximumFileBytes = 1_024_000_000
     static let maximumSTEPBytes = 512_000_000
     static let maximumActivityTextBytes = 256_000_000
@@ -17,8 +17,7 @@ enum ProjectStore {
     private static let maximumActivityFiles = 64
     private static let coordinateLimit = 1_000_000.0
 
-    /// Disk documents are directory packages only. The former single-file
-    /// archive codec lives with the tests and the development converter.
+    /// Disk documents are directory packages only.
     static func read(from url: URL, caching: Bool = true) throws -> LADProject {
         try ProjectPackage.read(from: url, caching: caching)
     }
@@ -50,8 +49,8 @@ enum ProjectStore {
 
     /// Checks a design's structure: counts, identities, names, sizes and
     /// links. Contents were checked when they were imported or built, so
-    /// saved attachments, library documents, inputs, previews and activity
-    /// snapshots are trusted beyond their records.
+    /// saved attachments, library documents, inputs and activity snapshots
+    /// are trusted beyond their records.
     ///
     /// A previous value may be supplied only from a fully validated package
     /// session whose authoritative manifest bytes are still unchanged. Reuse
@@ -175,8 +174,7 @@ enum ProjectStore {
                     throw invalid("A saved design contains invalid conversation references.")
                 }
             }
-            if let previous = oldRevisions[revision.id], ProjectPackage.sameRevision(revision, previous),
-               revision.preview == nil { continue }
+            if let previous = oldRevisions[revision.id], ProjectPackage.sameRevision(revision, previous) { continue }
             try validateRevision(revision)
         }
     }
@@ -199,12 +197,10 @@ enum ProjectStore {
                 PartNaming.isID($0.key) && $0.value.isFinite && abs($0.value) <= 1e9
             }) else { throw invalid("The saved assembly positions are invalid.") }
         }
-        if let preview = revision.preview { try validatePreviewStructure(preview) }
-        let parts = revision.parts ?? revision.preview?.parts
-        let indices = parts?.flatMap(\.allSolidIndices) ?? []
+        let indices = revision.parts?.flatMap(\.allSolidIndices) ?? []
         guard indices.allSatisfy({ (0..<4_096).contains($0) }) else { throw invalid("The saved parts contain invalid solid indices.") }
-        let solidCount = revision.preview?.solids ?? indices.max().map { $0 + 1 } ?? 0
-        if let parts { try validatePartHierarchy(parts, solidCount: solidCount) }
+        let solidCount = indices.max().map { $0 + 1 } ?? 0
+        if let parts = revision.parts { try validatePartHierarchy(parts, solidCount: solidCount) }
         if let layout = revision.partLayout {
             try validatePartHierarchy(layout.nodes, solidCount: solidCount)
             let folderIDs = Set(layout.nodes.flatMap(\.flattened).filter(\.isGroup).map(\.id))
@@ -224,9 +220,7 @@ enum ProjectStore {
             }
         }
         if let colors = revision.partColors {
-            let colorNodes = revision.partLayout?.nodes ?? parts ?? (0..<solidCount).map {
-                PartNode(id: "solid/\($0)", name: "Part \($0 + 1)", solidIndices: [$0])
-            }
+            let colorNodes = revision.partLayout?.nodes ?? revision.parts ?? []
             // An assembly node may own geometry in addition to children.
             // Colors address each node's own solids, never an empty folder.
             let physicalIDs = Set(colorNodes.flatMap(\.flattened).filter { !$0.solidIndices.isEmpty }.map(\.id))
@@ -235,9 +229,7 @@ enum ProjectStore {
             }
         }
         if let materials = revision.partMaterials {
-            let nodes = revision.partLayout?.nodes ?? parts ?? (0..<solidCount).map {
-                PartNode(id: "solid/\($0)", name: "Part \($0 + 1)", solidIndices: [$0])
-            }
+            let nodes = revision.partLayout?.nodes ?? revision.parts ?? []
             let physicalIDs = PartMaterialState.physicalIDs(in: nodes)
             guard materials.count <= PartMaterialState.maximumAssignments,
                   materials.allSatisfy({ physicalIDs.contains($0.key) && $0.value.isValid }) else {
@@ -269,10 +261,38 @@ enum ProjectStore {
         catch { throw invalid(error.localizedDescription) }
     }
 
-    /// Checks a preview the engine built: its structure, and that its
-    /// vertices, edges and normals fit its bounds and are finite.
+    /// Checks a preview the engine built: the counts, indices and mappings
+    /// that drawing and selecting it rely on, and that its vertices, edges and
+    /// normals fit its bounds and are finite.
     static func validatePreview(_ mesh: PreviewMesh) throws {
-        try validatePreviewStructure(mesh)
+        guard mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
+              mesh.edgePoints.count.isMultiple(of: 6),
+              (1...1_000_000).contains(mesh.vertexCount),
+              (1...1_000_000).contains(mesh.triangleCount), mesh.edgeSegmentCount <= 250_000,
+              mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
+              (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
+              (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
+              mesh.volume > 0, mesh.volume <= CADMeasurements.sizeLimit, mesh.area > 0, mesh.area <= CADMeasurements.sizeLimit,
+              (1...4_096).contains(mesh.solids), mesh.faces > 0,
+              mesh.buildSeconds.isFinite, mesh.buildSeconds >= 0, (1...256).contains(mesh.threads),
+              mesh.stepPath.utf8.count <= 16_384 else { throw invalid("Embedded preview metadata is invalid.") }
+        let vertexCount = UInt32(mesh.vertexCount)
+        guard mesh.triangleIndices.allSatisfy({ $0 < vertexCount }) else {
+            throw invalid("Embedded preview contains invalid vertices, triangles or edges.")
+        }
+        if let mapping = mesh.triangleSolids {
+            guard mapping.count == mesh.triangleCount,
+                  mapping.allSatisfy({ $0 >= 0 && $0 < mesh.solids }),
+                  Set(mapping) == Set(0..<mesh.solids) else {
+                throw invalid("Embedded preview solid selection data is invalid.")
+            }
+        }
+        let edgeOwners = mesh.edgeSolids ?? []
+        guard edgeOwners.count == mesh.edgeSegmentCount, edgeOwners.allSatisfy({ $0 >= 0 && $0 < mesh.solids }) else {
+            throw invalid("Embedded preview edge ownership is invalid.")
+        }
+        if let parts = mesh.parts { try validatePartHierarchy(parts, solidCount: mesh.solids) }
+        if let motion = mesh.assemblyMotion { try motion.validate(parts: mesh.parts ?? []) }
         let span = (0..<3).map { mesh.bounds[$0 + 3] - mesh.bounds[$0] }.max() ?? 0
         let tolerance = max(0.0001, span * 0.000001)
         // The engine rounds coordinates to Float, by more than this tolerance
@@ -294,42 +314,6 @@ enum ProjectStore {
         if mesh.vertexNormals != nil, !mesh.hasValidNormals {
             throw invalid("Preview surface normals are invalid.")
         }
-    }
-
-    /// Checks the counts, indices and mappings that drawing and selecting a
-    /// preview rely on. A saved preview's geometry was checked when it was built.
-    private static func validatePreviewStructure(_ mesh: PreviewMesh) throws {
-        guard mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
-              mesh.edgePoints.count.isMultiple(of: 6),
-              (1...1_000_000).contains(mesh.vertexCount),
-              (1...1_000_000).contains(mesh.triangleCount), mesh.edgeSegmentCount <= 250_000,
-              mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
-              (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
-              (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
-              mesh.volume > 0, mesh.volume <= CADMeasurements.sizeLimit, mesh.area > 0, mesh.area <= CADMeasurements.sizeLimit,
-              (1...4_096).contains(mesh.solids), mesh.faces > 0,
-              mesh.buildSeconds.isFinite, mesh.buildSeconds >= 0, (1...256).contains(mesh.threads),
-              mesh.stepPath.utf8.count <= 16_384 else { throw invalid("Embedded preview metadata is invalid.") }
-        let vertexCount = UInt32(mesh.vertexCount)
-        guard mesh.triangleIndices.allSatisfy({ $0 < vertexCount }) else {
-            throw invalid("Embedded preview contains invalid vertices, triangles or edges.")
-        }
-        if let normals = mesh.vertexNormals, normals.count != mesh.positions.count {
-            throw invalid("Preview surface normals are invalid.")
-        }
-        if let mapping = mesh.triangleSolids {
-            guard mapping.count == mesh.triangleCount,
-                  mapping.allSatisfy({ $0 >= 0 && $0 < mesh.solids }),
-                  Set(mapping) == Set(0..<mesh.solids) else {
-                throw invalid("Embedded preview solid selection data is invalid.")
-            }
-        }
-        let edgeOwners = mesh.edgeSolids ?? []
-        guard edgeOwners.count == mesh.edgeSegmentCount, edgeOwners.allSatisfy({ $0 >= 0 && $0 < mesh.solids }) else {
-            throw invalid("Embedded preview edge ownership is invalid.")
-        }
-        if let parts = mesh.parts { try validatePartHierarchy(parts, solidCount: mesh.solids) }
-        if let motion = mesh.assemblyMotion { try motion.validate(parts: mesh.parts ?? []) }
     }
 
     static func validatePartHierarchy(_ nodes: [PartNode], solidCount: Int) throws {

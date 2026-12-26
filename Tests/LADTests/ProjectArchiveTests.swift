@@ -8,13 +8,13 @@ final class ProjectArchiveTests: XCTestCase {
     func testValidationReceiptRoundTripsAsOneOptionalRevisionField() throws {
         var value = project(attachments: [])
         value.revisions[0].validatedHash = String(repeating: "a", count: 64)
-        let json = try archive(value)
+        let json = try SavedProject(value).records()
         let stored = try XCTUnwrap(json["revisions"] as? [[String: Any]])
         XCTAssertEqual(stored[0]["validated_hash"] as? String, value.revisions[0].validatedHash)
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.revisions[0].validatedHash, value.revisions[0].validatedHash)
         value.revisions[0].validatedHash = nil
-        XCTAssertNil(try ProjectStore.decode(ProjectStore.encode(value)).revisions[0].validatedHash)
+        XCTAssertNil(try SavedProject(value).read().revisions[0].validatedHash)
     }
 
     func testCommentaryAndValidatedFinalSummaryRemainInSavedConversation() throws {
@@ -25,10 +25,10 @@ final class ProjectArchiveTests: XCTestCase {
             ChatMessage(role: "assistant", content: "The openings are aligned; I’m checking the lid clearance.", phase: "commentary"),
             ChatMessage(role: "assistant", content: "Model ready. Added HDMI and USB access.", phase: "final_answer")
         ]
-        let encoded = try ProjectStore.encode(value)
-        let restored = try ProjectStore.decode(encoded)
+        let saved = try SavedProject(value)
+        let restored = try saved.read()
         XCTAssertEqual(restored.messages, value.messages)
-        let json = try manifest(encoded)
+        let json = try saved.records()
         let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
         XCTAssertNil(messages[0]["phase"])
         XCTAssertEqual(messages[1]["phase"] as? String, "commentary")
@@ -39,15 +39,15 @@ final class ProjectArchiveTests: XCTestCase {
         for (role, phase) in [("user", "commentary"), ("system", "final_answer"), ("assistant", "reasoning")] {
             var value = project()
             value.messages = [ChatMessage(role: role, content: "Test message", phase: phase)]
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
         var value = project()
         value.messages = [ChatMessage(role: "assistant", content: "A short update.", phase: "commentary")]
-        var json = try archive(value)
+        var json = try SavedProject(value).records()
         var messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
         messages[0]["phase"] = "reasoning"
         json["messages"] = messages
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(json)))
+        try assertRefused(json)
     }
 
     func testShippedExampleContainsCompleteInstructionsWithoutGeneratedGeometry() throws {
@@ -75,11 +75,10 @@ final class ProjectArchiveTests: XCTestCase {
             ProjectRevision(model: model, date: Date(timeIntervalSinceReferenceDate: Double(index)))
         }
         value.selectedRevisionID = value.revisions.last?.id
-        let json = try archive(value)
-        let assets = try XCTUnwrap(json["assets"] as? [String: String])
+        let json = try SavedProject(value).records()
+        let assets = try XCTUnwrap(json["assets"] as? [String: Data])
         let key = digest(step)
-        XCTAssertEqual(assets, [key: step.base64EncodedString()])
-        XCTAssertEqual(json["formatVersion"] as? Int, 4)
+        XCTAssertEqual(assets, [key: step])
         for revision in try XCTUnwrap(json["revisions"] as? [[String: Any]]) {
             XCTAssertEqual(revision["sourceSTEPAsset"] as? String, key)
             XCTAssertEqual(revision["scriptAsset"] as? String, key)
@@ -93,7 +92,7 @@ final class ProjectArchiveTests: XCTestCase {
         XCTAssertEqual(attachments[0]["contentAsset"] as? String, key)
         XCTAssertNil(attachments[0]["content"])
 
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.messages, value.messages)
         XCTAssertEqual(restored.revisions.map(\.model), value.revisions.map(\.model))
         }
@@ -106,14 +105,14 @@ final class ProjectArchiveTests: XCTestCase {
         var value = project(attachments: [first])
         value.messages.append(ChatMessage(role: "user", content: "Use this copy", attachments: [copied]))
         value.messages.append(ChatMessage(role: "user", content: "Use the revised board", attachments: [changed]))
-        let json = try archive(value)
-        let assets = try XCTUnwrap(json["assets"] as? [String: String])
+        let json = try SavedProject(value).records()
+        let assets = try XCTUnwrap(json["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 3, "Two source snapshots and one shared CAD program")
-        XCTAssertEqual(assets[first.sha256], Data(pcb.utf8).base64EncodedString())
-        XCTAssertEqual(assets[changed.sha256], Data(changed.content.utf8).base64EncodedString())
+        XCTAssertEqual(assets[first.sha256], Data(pcb.utf8))
+        XCTAssertEqual(assets[changed.sha256], Data(changed.content.utf8))
         XCTAssertNotEqual(first.id, copied.id)
         XCTAssertNotEqual(first.sha256, changed.sha256)
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.messages, value.messages)
         XCTAssertEqual(restored.messages.compactMap { $0.attachments?.first?.id }, [first.id, copied.id, changed.id])
         XCTAssertEqual(restored.messages.compactMap { $0.attachments?.first?.path }, [first.path, copied.path, changed.path])
@@ -129,28 +128,28 @@ final class ProjectArchiveTests: XCTestCase {
                            ProjectRevision(model: firstModel),
                            ProjectRevision(model: secondModel)]
         value.selectedRevisionID = value.revisions.last?.id
-        let json = try archive(value)
-        let assets = try XCTUnwrap(json["assets"] as? [String: String])
+        let json = try SavedProject(value).records()
+        let assets = try XCTUnwrap(json["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 4, "One imported STEP and three revision programs are sufficient")
-        XCTAssertEqual(assets[digest(imported)], imported.base64EncodedString())
+        XCTAssertEqual(assets[digest(imported)], imported)
         XCTAssertNil(assets[digest(output)], "No derived STEP output belongs in the project")
         let revisions = try XCTUnwrap(json["revisions"] as? [[String: Any]])
         XCTAssertEqual(revisions[1]["sourceSTEPAsset"] as? String, revisions[2]["sourceSTEPAsset"] as? String)
         XCTAssertTrue(revisions.allSatisfy { $0["stepAsset"] == nil && $0["stepData"] == nil && $0["preview"] == nil })
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.revisions.map(\.model), value.revisions.map(\.model))
         XCTAssertEqual(restored.messages, value.messages)
         }
 
-    func testRejectsFormerArchiveVersions() throws {
-        let json = try archive(project())
-        for version in [1, 2, 3, 5] {
-            XCTAssertThrowsError(try ProjectStore.decode(mutated(json) { $0["formatVersion"] = version }))
+    func testRejectsUnsupportedFormatVersions() throws {
+        let json = try SavedProject(project()).records()
+        for version in [1, 4, ProjectPackage.formatVersion + 1] {
+            try assertRefused(mutated(json) { $0["formatVersion"] = version }, "Version \(version) was accepted")
         }
     }
 
     func testEveryRevisionRequiresProgramAssetWithoutGraphMetadata() throws {
-        let json = try archive(project())
+        let json = try SavedProject(project()).records()
         let revisions = try XCTUnwrap(json["revisions"] as? [[String: Any]])
         for revision in revisions {
             XCTAssertNotNil(revision["scriptAsset"] as? String)
@@ -162,42 +161,42 @@ final class ProjectArchiveTests: XCTestCase {
         }
         let replacements: [Any?] = [nil, NSNull()]
         for replacement in replacements {
-            XCTAssertThrowsError(try ProjectStore.decode(mutated(json) { json in
+            try assertRefused(mutated(json) { json in
                 try self.updateRevision(&json) { $0["scriptAsset"] = replacement }
-            }))
+            })
         }
         for field in ["nodes", "result"] {
-            XCTAssertThrowsError(try ProjectStore.decode(mutated(json) { json in
+            try assertRefused(mutated(json) { json in
                 try self.updateRevision(&json) { revision in
                     var model = try XCTUnwrap(revision["model"] as? [String: Any])
                     model[field] = NSNull()
                     revision["model"] = model
                 }
-            }))
+            })
         }
     }
 
     func testSavedRecipeRejectsMissingImportedInputsAndPrograms() throws {
         var value = project()
         value.revisions[0].model = program("result = imported_model", sourceSTEP: step)
-        let json = try archive(value)
+        let json = try SavedProject(value).records()
         for field in ["sourceSTEPAsset", "scriptAsset"] {
             let missing = try mutated(json) { json in
                 try self.updateRevision(&json) { $0[field] = String(repeating: "0", count: 64) }
             }
-            XCTAssertThrowsError(try ProjectStore.decode(missing), "Missing \(field) was accepted")
+            try assertRefused(missing, "Missing \(field) was accepted")
         }
         let invalidSTEP = Data("This is not an imported STEP model".utf8)
         let badKey = digest(invalidSTEP)
         let corruptedSource = try mutated(json) { json in
-            var assets = try XCTUnwrap(json["assets"] as? [String: String])
+            var assets = try XCTUnwrap(json["assets"] as? [String: Data])
             assets.removeValue(forKey: self.digest(self.step))
-            assets[badKey] = invalidSTEP.base64EncodedString()
+            assets[badKey] = invalidSTEP
             json["assets"] = assets
             try self.updateRevision(&json) { $0["sourceSTEPAsset"] = badKey }
         }
         // The build that imported an input checked its contents; a saved one is trusted.
-        XCTAssertNoThrow(try ProjectStore.decode(corruptedSource))
+        XCTAssertNoThrow(try SavedProject(records: corruptedSource).read())
     }
 
     func testHistoryKeepsPartsLayoutVisibilityAndCADInstructionsWithoutGeneratedGeometry() throws {
@@ -226,16 +225,15 @@ final class ProjectArchiveTests: XCTestCase {
         var value = project()
         value.revisions = [first, second]
         value.selectedRevisionID = second.id
-        let encoded = try ProjectStore.encode(value)
-        let payload = try ProjectZIP.decode(encoded)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let saved = try SavedProject(value)
+        let json = try saved.records()
         for revision in try XCTUnwrap(json["revisions"] as? [[String: Any]]) {
             for field in ["preview", "stepData", "stepAsset", "vertices", "triangles", "edges", "bounds", "triangleSolids", "edgeSolids", "stepPath", "buildSeconds"] {
                 XCTAssertNil(revision[field], "Derived display field \(field) was saved")
             }
         }
-        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("old-display-cache"))
-        let restored = try ProjectStore.decode(encoded)
+        XCTAssertFalse(try saved.text().contains("old-display-cache"))
+        let restored = try saved.read()
         XCTAssertEqual(restored.projectID, value.projectID)
         XCTAssertEqual(restored.selectedRevisionID, value.selectedRevisionID)
         XCTAssertEqual(restored.messages, value.messages)
@@ -257,7 +255,7 @@ final class ProjectArchiveTests: XCTestCase {
         var value = project()
         value.revisions[0].preview = preview(parts: nil)
         value.revisions[0].hiddenSolids = [0]
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         let expected = [PartNode(id: "solid/0", name: "Part 1", solidIndices: [0])]
         XCTAssertNil(restored.revisions[0].preview)
         XCTAssertEqual(restored.revisions[0].parts, expected)
@@ -267,28 +265,28 @@ final class ProjectArchiveTests: XCTestCase {
 
     func testRejectsCorruptedMissingMalformedAndUnreferencedAssets() throws {
         let value = project(attachments: [source("(kicad_pcb (version 20240108))")])
-        let json = try archive(value)
+        let json = try SavedProject(value).records()
         let corruptions: [(inout [String: Any]) throws -> Void] = [
             { json in
-                var assets = try XCTUnwrap(json["assets"] as? [String: String])
+                var assets = try XCTUnwrap(json["assets"] as? [String: Data])
                 let key = try XCTUnwrap(assets.keys.first)
-                assets[key] = Data("Changed bytes".utf8).base64EncodedString()
+                assets[key] = Data("Changed bytes".utf8)
                 json["assets"] = assets
             },
-            { $0["assets"] = [String: String]() },
+            { $0["assets"] = [String: Data]() },
             { json in
                 try self.updateAttachment(&json) { $0["contentAsset"] = "not-a-digest" }
             },
             { json in
-                var assets = try XCTUnwrap(json["assets"] as? [String: String])
+                var assets = try XCTUnwrap(json["assets"] as? [String: Data])
                 let key = try XCTUnwrap(assets.keys.first)
                 assets[key.uppercased()] = assets.removeValue(forKey: key)
                 json["assets"] = assets
             },
             { json in
-                var assets = try XCTUnwrap(json["assets"] as? [String: String])
+                var assets = try XCTUnwrap(json["assets"] as? [String: Data])
                 let unused = Data("An unrelated file".utf8)
-                assets[self.digest(unused)] = unused.base64EncodedString()
+                assets[self.digest(unused)] = unused
                 json["assets"] = assets
             },
             { json in
@@ -296,32 +294,26 @@ final class ProjectArchiveTests: XCTestCase {
             }
         ]
         for (index, corrupt) in corruptions.enumerated() {
-            XCTAssertThrowsError(try ProjectStore.decode(mutated(json, corrupt)), "Asset corruption \(index) was accepted")
+            try assertRefused(mutated(json, corrupt), "Asset corruption \(index) was accepted")
         }
     }
 
     func testValidIntegrityHashDoesNotPermitInvalidUTF8InSourceOrProgram() throws {
         let bytes = Data([0xFF, 0xFE, 0x80])
-        let key = digest(bytes)
-        var sourceJSON = try archive(project(attachments: [source("valid source")]))
-        sourceJSON["assets"] = [key: bytes.base64EncodedString()]
-        try updateAttachment(&sourceJSON) {
-            $0["contentAsset"] = key
-            $0["sha256"] = key
-        }
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(sourceJSON)))
+        var sourceJSON = try SavedProject(project(attachments: [source("valid source")])).records()
+        try replaceAttachment(&sourceJSON, with: bytes)
+        try assertRefused(sourceJSON)
 
         var value = project()
         value.revisions[0].model = program("result = imported_model")
-        var programJSON = try archive(value)
-        programJSON["assets"] = [key: bytes.base64EncodedString()]
-        try updateRevision(&programJSON) { $0["scriptAsset"] = key }
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(programJSON)))
+        var programJSON = try SavedProject(value).records()
+        try replaceProgram(&programJSON, with: bytes)
+        try assertRefused(programJSON)
     }
 
     func testRejectsInlineFilePayloadsAndDerivedDisplayFields() throws {
         let value = project(attachments: [source("source text")])
-        let json = try archive(value)
+        let json = try SavedProject(value).records()
         let corruptions: [(inout [String: Any]) throws -> Void] = [
             { json in try self.updateAttachment(&json) { $0["content"] = "inline source" } },
             { json in try self.updateRevision(&json) { $0["preview"] = NSNull() } },
@@ -344,32 +336,25 @@ final class ProjectArchiveTests: XCTestCase {
             }
         ]
         for (index, corrupt) in corruptions.enumerated() {
-            XCTAssertThrowsError(try ProjectStore.decode(mutated(json, corrupt)), "Inline payload \(index) was accepted")
+            try assertRefused(mutated(json, corrupt), "Inline payload \(index) was accepted")
         }
     }
 
     func testReferencedFilesKeepTheirOwnRoleSizeLimits() throws {
         let sourceLimit = String(repeating: "a", count: SourceImport.maximumFileBytes)
-        var sourceJSON = try archive(project(attachments: [source(sourceLimit)]))
-        XCTAssertNoThrow(try ProjectStore.decode(compressed(sourceJSON)))
+        var sourceJSON = try SavedProject(project(attachments: [source(sourceLimit)])).records()
+        XCTAssertNoThrow(try SavedProject(records: sourceJSON).read())
         let oversizedSource = Data((sourceLimit + "a").utf8)
-        let sourceKey = digest(oversizedSource)
-        sourceJSON["assets"] = [sourceKey: oversizedSource.base64EncodedString()]
-        try updateAttachment(&sourceJSON) {
-            $0["contentAsset"] = sourceKey
-            $0["sha256"] = sourceKey
-        }
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(sourceJSON)))
+        try replaceAttachment(&sourceJSON, with: oversizedSource)
+        try assertRefused(sourceJSON)
 
         var value = project()
         value.revisions[0].model = program(String(repeating: "#", count: 200_000))
-        var programJSON = try archive(value)
-        XCTAssertNoThrow(try ProjectStore.decode(compressed(programJSON)))
+        var programJSON = try SavedProject(value).records()
+        XCTAssertNoThrow(try SavedProject(records: programJSON).read())
         let oversizedProgram = Data(String(repeating: "#", count: 200_001).utf8)
-        let programKey = digest(oversizedProgram)
-        programJSON["assets"] = [programKey: oversizedProgram.base64EncodedString()]
-        try updateRevision(&programJSON) { $0["scriptAsset"] = programKey }
-        XCTAssertThrowsError(try ProjectStore.decode(compressed(programJSON)))
+        try replaceProgram(&programJSON, with: oversizedProgram)
+        try assertRefused(programJSON)
     }
 
     func testLongHistorySharesImportedDataAndSourceTextWithoutArtificialReferenceQuota() throws {
@@ -390,22 +375,14 @@ final class ProjectArchiveTests: XCTestCase {
         value.messages = (0..<referenceCount).map { _ in
             ChatMessage(role: "user", content: "Use the same board", attachments: [attachment])
         }
-        let compact = try ProjectStore.encode(value)
-        XCTAssertLessThan(compact.count, 2_000_000, "Repeated imported data and text occupy one shared asset")
-        let json = try manifest(compact)
-        XCTAssertEqual((json["assets"] as? [String: String])?.count, 2)
-        let restored = try ProjectStore.decode(compact)
+        let saved = try SavedProject(value)
+        XCTAssertEqual(try assetCatalog(saved.url).count, 2, "Repeated imported data and text occupy one shared asset")
+        let restored = try saved.read()
         XCTAssertEqual(restored.revisions.count, referenceCount)
         XCTAssertEqual(restored.messages.count, referenceCount)
         XCTAssertTrue(restored.revisions.allSatisfy { $0.model.sourceSTEP == payload && $0.model.script == model.script })
         XCTAssertTrue(restored.messages.allSatisfy { $0.attachments == [attachment] })
         }
-
-    func testArchiveEnvelopeCanContainMaximumGeometryInputAndMetadata() {
-        let encodedInputBytes = ((ProjectStore.maximumSTEPBytes + 2) / 3) * 4
-        XCTAssertGreaterThanOrEqual(ProjectStore.maximumFileBytes, encodedInputBytes + 1_048_576,
-                                    "A supported imported input must fit the base64 manifest with room for its recipe and metadata.")
-    }
 
     private func project(attachments: [SourceAttachment]? = nil) -> LADProject {
         let revision = ProjectRevision(model: .bracket)
@@ -430,22 +407,10 @@ final class ProjectArchiveTests: XCTestCase {
                     triangleSolids: [0, 0, 0, 0], edgeSolids: [0], parts: parts)
     }
 
-    private func archive(_ project: LADProject) throws -> [String: Any] {
-        try manifest(ProjectStore.encode(project))
-    }
-
-    private func manifest(_ data: Data) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(data)) as? [String: Any])
-    }
-
-    private func compressed(_ json: [String: Any]) throws -> Data {
-        try ProjectZIP.encode(JSONSerialization.data(withJSONObject: json))
-    }
-
-    private func mutated(_ json: [String: Any], _ mutate: (inout [String: Any]) throws -> Void) throws -> Data {
+    private func mutated(_ json: [String: Any], _ mutate: (inout [String: Any]) throws -> Void) throws -> [String: Any] {
         var copy = json
         try mutate(&copy)
-        return try compressed(copy)
+        return copy
     }
 
     private func updateRevision(_ json: inout [String: Any], _ update: (inout [String: Any]) throws -> Void) throws {
@@ -460,6 +425,32 @@ final class ProjectArchiveTests: XCTestCase {
         try update(&attachments[0])
         messages[0]["attachments"] = attachments
         json["messages"] = messages
+    }
+
+    private func replaceAttachment(_ json: inout [String: Any], with bytes: Data) throws {
+        var replaced: String?
+        try updateAttachment(&json) {
+            replaced = $0["contentAsset"] as? String
+            $0["contentAsset"] = digest(bytes)
+            $0["sha256"] = digest(bytes)
+        }
+        try replaceAsset(&json, replaced, with: bytes)
+    }
+
+    private func replaceProgram(_ json: inout [String: Any], with bytes: Data) throws {
+        var replaced: String?
+        try updateRevision(&json) {
+            replaced = $0["scriptAsset"] as? String
+            $0["scriptAsset"] = digest(bytes)
+        }
+        try replaceAsset(&json, replaced, with: bytes)
+    }
+
+    private func replaceAsset(_ json: inout [String: Any], _ key: String?, with bytes: Data) throws {
+        var assets = try XCTUnwrap(json["assets"] as? [String: Data])
+        XCTAssertNotNil(assets.removeValue(forKey: try XCTUnwrap(key)))
+        assets[digest(bytes)] = bytes
+        json["assets"] = assets
     }
 
     private func digest(_ data: Data) -> String {

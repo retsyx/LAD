@@ -17,15 +17,14 @@ final class ProjectGridTests: XCTestCase {
         XCTAssertNil(second.saveStatus)
     }
 
-    func testGridVisibilityRoundtripsWithCompleteZIPProject() throws {
+    func testGridVisibilityRoundtripsWithCompleteProject() throws {
         for visible in [false, true] {
             var original = project()
             original.showGrid = visible
-            let encoded = try ProjectStore.encode(original)
-            XCTAssertEqual(encoded.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
-            let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(encoded)) as? [String: Any])
-            XCTAssertEqual(manifest["showGrid"] as? Bool, visible)
-            let restored = try ProjectStore.decode(encoded)
+            let saved = try SavedProject(original)
+            let records = try saved.records()
+            XCTAssertEqual(records["showGrid"] as? Bool, visible)
+            let restored = try saved.read()
             XCTAssertEqual(restored.showGrid, visible)
             XCTAssertEqual(restored.projectID, original.projectID)
             XCTAssertEqual(restored.projectName, original.projectName)
@@ -39,13 +38,13 @@ final class ProjectGridTests: XCTestCase {
 
     func testMissingGridPreferenceRemainsUnsetForOlderProjects() throws {
         let original = project()
-        let encoded = try ProjectStore.encode(original)
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(encoded)) as? [String: Any])
-        XCTAssertNil(manifest["showGrid"])
+        let saved = try SavedProject(original)
+        let records = try saved.records()
+        XCTAssertNil(records["showGrid"])
         var other = project()
         other.showGrid = false
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(other)).showGrid, false)
-        XCTAssertNil(try ProjectStore.decode(encoded).showGrid,
+        XCTAssertEqual(try SavedProject(other).read().showGrid, false)
+        XCTAssertNil(try saved.read().showGrid,
                      "A file without a preference must not inherit another project's grid choice")
     }
 
@@ -73,14 +72,13 @@ final class ProjectGridTests: XCTestCase {
     }
 
     func testNonBooleanGridPreferencesAreRejected() throws {
-        let encoded = try ProjectStore.encode(project())
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(encoded)) as? [String: Any])
+        let saved = try SavedProject(project())
+        let records = try saved.records()
         let invalidValues: [Any] = ["false", 1, [true]]
         for invalid in invalidValues {
-            var changed = manifest
+            var changed = records
             changed["showGrid"] = invalid
-            let malformed = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))
-            XCTAssertThrowsError(try ProjectStore.decode(malformed))
+            try assertRefused(changed)
         }
     }
 

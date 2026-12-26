@@ -28,6 +28,12 @@ final class ProjectSaveConflictTests: XCTestCase {
         throw ExpectedConflict.missing
     }
 
+    private func assertSaved(_ project: LADProject, at url: URL, file: StaticString = #filePath, line: UInt = #line) throws {
+        let saved = try ProjectArchive.split(ProjectStore.read(from: url)), expected = try ProjectArchive.split(project)
+        XCTAssertEqual(saved.metadata, expected.metadata, file: file, line: line)
+        XCTAssertEqual(saved.assets, expected.assets, file: file, line: line)
+    }
+
     func testExternalMetadataEditsAreDetectedWithoutChangingRemoteBytes() async throws {
         let changes: [(String, (inout LADProject) throws -> Void)] = [
             ("queued requests", { $0.queuedRequests = [ProjectQueuedRequest(content: "Make the wall taller")] }),
@@ -87,7 +93,7 @@ final class ProjectSaveConflictTests: XCTestCase {
         local.draftPrompt = "Another local change after the filename changed"
         let finalURL = try await store.write(project: local, projectID: id, title: "Case", sequence: 4, preferredURL: renamedURL)
         XCTAssertEqual(finalURL, renamedURL)
-        XCTAssertEqual(try ProjectArchive.encode(ProjectStore.read(from: finalURL)), try ProjectArchive.encode(local))
+        try assertSaved(local, at: finalURL)
     }
 
     func testStaticReadBaselineProtectsTheFirstSaveFromAnInterveningRemoteEdit() async throws {
@@ -142,7 +148,7 @@ final class ProjectSaveConflictTests: XCTestCase {
         let overwritten = try await store.write(project: local, projectID: id, title: "Case", sequence: 3,
                                                 preferredURL: url, resolving: detected)
         XCTAssertEqual(overwritten, url)
-        XCTAssertEqual(try ProjectArchive.encode(ProjectStore.read(from: url)), try ProjectArchive.encode(local))
+        try assertSaved(local, at: url)
         local.draftPrompt = "A later ordinary autosave"
         _ = try await store.write(project: local, projectID: id, title: "Case", sequence: 4, preferredURL: url)
         XCTAssertEqual(try ProjectStore.read(from: url).draftPrompt, local.draftPrompt)
@@ -173,7 +179,7 @@ final class ProjectSaveConflictTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.readArchive(from: url), latestBytes)
         _ = try await store.write(project: original, projectID: id, title: "Case", sequence: 4,
                                   preferredURL: url, resolving: second)
-        XCTAssertEqual(try ProjectArchive.encode(ProjectStore.read(from: url)), try ProjectArchive.encode(original))
+        try assertSaved(original, at: url)
     }
 
     func testReopeningUsesTheNewReadBaselineAndRejectsAnOlderAutosave() async throws {
@@ -238,13 +244,13 @@ final class ProjectSaveConflictTests: XCTestCase {
         XCTAssertEqual(try ProjectStore.read(from: url).draftPrompt, local.draftPrompt)
     }
 
-    func testFileOriginsStayOutOfPortableArchivesAndRuntimeJSON() throws {
+    func testFileOriginsStayOutOfSavedDesignsAndRuntimeJSON() throws {
         let root = try folder(), original = project()
         let url = root.appendingPathComponent("Case.lad")
         try ProjectStore.write(original, to: url)
         let loaded = try ProjectAutosaveStore.readProject(from: url)
         XCTAssertNotNil(loaded.fileOrigin)
-        XCTAssertNil(try ProjectStore.decode(ProjectStore.encode(loaded)).fileOrigin)
+        XCTAssertNil(try SavedProject(loaded).records()["fileOrigin"])
         let json = try JSONEncoder().encode(loaded)
         XCTAssertNil(try JSONDecoder().decode(LADProject.self, from: json).fileOrigin)
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])

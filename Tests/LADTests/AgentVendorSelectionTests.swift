@@ -93,11 +93,11 @@ final class AgentVendorSelectionTests: XCTestCase {
         value.codexSettings = CodexProjectSettings(vendor: .claude, model: "opus", reasoningEffort: "max",
             reasoningByModel: ["opus": "max"],
             otherAgents: ["codex": AgentModelChoice(model: "gpt-design", reasoningEffort: "low", reasoningByModel: [:])])
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.codexSettings, value.codexSettings)
         var queued = value
         queued.queuedRequests = [ProjectQueuedRequest(content: "Make it thicker", codexSettings: value.codexSettings)]
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(queued)).queuedRequests?.first?.codexSettings?.vendor, .claude)
+        XCTAssertEqual(try SavedProject(queued).read().queuedRequests?.first?.codexSettings?.vendor, .claude)
     }
 
     func testMalformedAgentMemoryIsRejected() throws {
@@ -110,7 +110,7 @@ final class AgentVendorSelectionTests: XCTestCase {
         for settings in invalid {
             var value = project()
             value.codexSettings = settings
-            XCTAssertThrowsError(try ProjectStore.encode(value))
+            XCTAssertThrowsError(try SavedProject(value))
         }
     }
 

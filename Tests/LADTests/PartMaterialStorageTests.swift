@@ -9,16 +9,16 @@ final class PartMaterialStorageTests: XCTestCase {
     override func setUp() { ProjectPackage.clearSessionCache() }
     override func tearDown() { ProjectPackage.clearSessionCache() }
 
-    func testZIPRoundtripRetainsAssignmentsAndDesignMaterials() throws {
+    func testRoundtripRetainsAssignmentsAndDesignMaterials() throws {
         var original = project()
         original.revisions[0].partMaterials = ["case": steel]
         original.revisions[1].partMaterials = ["case": steel, "lid": resin]
         original.projectMaterials = [resin]
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertEqual(restored.revisions.map(\.partMaterials), original.revisions.map(\.partMaterials))
         XCTAssertEqual(restored.projectMaterials, [resin])
 
-        let untouched = try ProjectStore.decode(ProjectStore.encode(project()))
+        let untouched = try SavedProject(project()).read()
         XCTAssertTrue(untouched.revisions.allSatisfy { $0.partMaterials == nil })
         XCTAssertNil(untouched.projectMaterials)
     }
@@ -57,22 +57,22 @@ final class PartMaterialStorageTests: XCTestCase {
                           ["lid": PartMaterial(name: "Line\nbreak", density: 1)]] {
             var value = project()
             value.revisions[0].partMaterials = materials
-            XCTAssertThrowsError(try ProjectStore.encode(value), "\(materials)")
+            XCTAssertThrowsError(try SavedProject(value), "\(materials)")
         }
         var value = project()
         value.revisions[0].partMaterials = ["case": steel]
-        XCTAssertNoThrow(try ProjectStore.encode(value), "An assembly that owns geometry can have its own material")
+        XCTAssertNoThrow(try SavedProject(value), "An assembly that owns geometry can have its own material")
         value.projectMaterials = [resin, PartMaterial(name: "TOUGH RESIN", density: 2)]
-        XCTAssertThrowsError(try ProjectStore.encode(value))
+        XCTAssertThrowsError(try SavedProject(value))
         value.projectMaterials = [PartMaterial(name: "Dense", density: 1_000)]
-        XCTAssertThrowsError(try ProjectStore.encode(value))
+        XCTAssertThrowsError(try SavedProject(value))
     }
 
     func testSaveNewRetainsAssignmentsAndDesignMaterials() throws {
         var original = project()
         original.revisions[1].partMaterials = ["lid": resin]
         original.projectMaterials = [resin]
-        let copy = try ProjectStore.decode(ProjectStore.encode(SaveNewProject.snapshot(from: original)))
+        let copy = try SavedProject(SaveNewProject.snapshot(from: original)).read()
         XCTAssertEqual(copy.revisions.count, 1)
         XCTAssertEqual(copy.revisions[0].partMaterials, ["lid": resin])
         XCTAssertEqual(copy.projectMaterials, [resin])

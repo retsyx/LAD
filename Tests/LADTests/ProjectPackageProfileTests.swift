@@ -9,29 +9,16 @@ final class ProjectPackageProfileTests: XCTestCase {
     func testProfileIncrementalSave() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let source = environment["LAD_PACKAGE_PROFILE_SOURCE"] else {
-            throw XCTSkip("Set LAD_PACKAGE_PROFILE_SOURCE to a development archive to profile incremental package saves.")
+            throw XCTSkip("Set LAD_PACKAGE_PROFILE_SOURCE to a design to profile incremental saves.")
         }
         let sourceURL = URL(fileURLWithPath: source)
-        let sourceData = try Data(contentsOf: sourceURL)
-        let sourceDigest = SHA256.hexDigest(sourceData)
-        let original = try ProjectStore.decode(sourceData)
+        let sourceRoot = try ProjectStore.readArchive(from: sourceURL), sourceDependencies = try dependencyFingerprints(sourceURL)
+        let original = try ProjectStore.read(from: sourceURL, caching: false)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-save-profile-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary); ProjectPackage.clearSessionCache() }
-        let legacyURL = temporary.appendingPathComponent("Archive.lad")
         let packageURL = temporary.appendingPathComponent("Package.lad", isDirectory: true)
         let count = min(9, max(3, Int(environment["LAD_PACKAGE_PROFILE_SAMPLES"] ?? "5") ?? 5))
-        var legacy = original
-        var legacySeconds = [Double]()
-        for index in 0..<count {
-            legacy.showGrid = !(legacy.showGrid ?? true)
-            legacy.partsPaneFraction = 0.55 + Double(index) * 0.01
-            let start = ProcessInfo.processInfo.systemUptime
-            let data = try ProjectStore.encode(legacy)
-            try coordinatedWrite(to: legacyURL) { try data.write(to: $0, options: .atomic) }
-            legacySeconds.append(ProcessInfo.processInfo.systemUptime - start)
-        }
-
         var incremental = original
         let initialStart = ProcessInfo.processInfo.systemUptime
         try coordinatedWrite(to: packageURL) { try ProjectStore.write(incremental, to: $0) }
@@ -56,27 +43,19 @@ final class ProjectPackageProfileTests: XCTestCase {
         XCTAssertEqual(restored.revisions.map(\.model), incremental.revisions.map(\.model))
         XCTAssertEqual(restored.showGrid, incremental.showGrid)
         XCTAssertEqual(restored.partsPaneFraction, incremental.partsPaneFraction)
-        let sourceAfter = SHA256.hexDigest(try Data(contentsOf: sourceURL))
-        XCTAssertEqual(sourceAfter, sourceDigest, "The profile must never modify its source archive")
+        XCTAssertEqual(try ProjectStore.readArchive(from: sourceURL), sourceRoot, "The profile must never modify its source")
+        XCTAssertEqual(try dependencyFingerprints(sourceURL), sourceDependencies, "The profile must never modify its source")
         func median(_ samples: [Double]) -> Double { samples.sorted()[samples.count / 2] }
-        let legacyMedian = median(legacySeconds), incrementalMedian = median(incrementalSeconds)
         let report: [String: Any] = [
             "project": sourceURL.lastPathComponent,
-            "sourceArchiveSHA256": sourceDigest,
-            "sourceUnchanged": sourceAfter == sourceDigest,
             "samples": count,
             "architecture": "arm64",
-            "coordination": "Both save paths coordinate the document URL through NSFileCoordinator.",
-            "legacyOperation": "Complete ProjectStore.encode validation, hashing, JSON/base64, ZIP compression and atomic archive write.",
+            "coordination": "Saves coordinate the document URL through NSFileCoordinator.",
             "incrementalOperation": "Warm grid/sidebar update, immutable dependency reuse, durable atomic project.json publication.",
             "verificationOutsideTimedSamples": "Every dependency SHA-256, inode, byte count and modification time compared after each incremental save.",
-            "legacySeconds": legacySeconds,
             "incrementalSeconds": incrementalSeconds,
-            "legacyMedianSeconds": legacyMedian,
-            "incrementalMedianSeconds": incrementalMedian,
-            "medianSpeedup": legacyMedian / incrementalMedian,
+            "incrementalMedianSeconds": median(incrementalSeconds),
             "initialPackageCreationSeconds": initialSeconds,
-            "legacyArchiveBytes": try fileSize(legacyURL),
             "rootManifestBytes": try fileSize(packageURL.appendingPathComponent("project.json")),
             "dependencyCount": dependencies.count,
             "storedDependencyBytes": dependencies.values.reduce(UInt64(0)) { $0 + $1.bytes },
@@ -94,9 +73,9 @@ final class ProjectPackageProfileTests: XCTestCase {
 
     func testDiagnoseExactMetadataRoundtrip() throws {
         guard let source = ProcessInfo.processInfo.environment["LAD_PACKAGE_ROUNDTRIP_SOURCE"] else {
-            throw XCTSkip("Set LAD_PACKAGE_ROUNDTRIP_SOURCE to inspect an exact archive/package metadata roundtrip.")
+            throw XCTSkip("Set LAD_PACKAGE_ROUNDTRIP_SOURCE to a design to inspect an exact metadata roundtrip.")
         }
-        let project = try ProjectStore.decode(Data(contentsOf: URL(fileURLWithPath: source)))
+        let project = try ProjectStore.read(from: URL(fileURLWithPath: source), caching: false)
         let expected = try ProjectArchive.split(project)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-roundtrip-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)

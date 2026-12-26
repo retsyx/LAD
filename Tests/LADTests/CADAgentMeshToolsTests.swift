@@ -380,7 +380,7 @@ final class CADAgentMeshToolsTests: XCTestCase {
         XCTAssertEqual(tools.validatedPreview(for: retained)?.brepPath, tools.validatedPreview(for: firstModel)?.brepPath)
         let retainedRevision = ProjectRevision(model: retained)
         let saved = LADProject(messages: [], revisions: [retainedRevision], selectedRevisionID: retainedRevision.id)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(saved)).revisions.first?.model.summary, retained.summary,
+        XCTAssertEqual(try SavedProject(saved).read().revisions.first?.model.summary, retained.summary,
                        "The intermediate limitation must survive portable saving")
         var modifiedInterim = firstModel
         modifiedInterim.script += "\n# A different interim recipe\n"

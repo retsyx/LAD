@@ -3,19 +3,18 @@ import XCTest
 @testable import LAD
 
 final class ProjectViewOptionsTests: XCTestCase {
-    func testEveryProjectionAndDisplayCombinationRoundtripsInsideTheZIPProject() throws {
+    func testEveryProjectionAndDisplayCombinationRoundtripsInsideTheProject() throws {
         for projection in ViewportProjectionMode.allCases {
             for display in ViewportDisplayMode.allCases {
                 var original = project()
                 original.projectionMode = projection
                 original.displayMode = display
-                let bytes = try ProjectStore.encode(original)
-                XCTAssertEqual(bytes.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
-                let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
-                XCTAssertEqual(manifest["projectionMode"] as? String, projection.rawValue)
-                XCTAssertEqual(manifest["displayMode"] as? String, display.rawValue)
+                let saved = try SavedProject(original)
+                let records = try saved.records()
+                XCTAssertEqual(records["projectionMode"] as? String, projection.rawValue)
+                XCTAssertEqual(records["displayMode"] as? String, display.rawValue)
 
-                let restored = try ProjectStore.decode(bytes)
+                let restored = try saved.read()
                 XCTAssertEqual(restored.projectionMode, projection)
                 XCTAssertEqual(restored.displayMode, display)
                 XCTAssertEqual(restored.showGrid, original.showGrid)
@@ -31,16 +30,16 @@ final class ProjectViewOptionsTests: XCTestCase {
     func testEmptyProjectRetainsViewOptionsWithoutCreatingGeometryOrHistory() throws {
         let original = LADProject(messages: [], revisions: [], selectedRevisionID: nil,
                                   showGrid: false, projectionMode: .isometric, displayMode: .translucent)
-        let bytes = try ProjectStore.encode(original)
-        let restored = try ProjectStore.decode(bytes)
+        let saved = try SavedProject(original)
+        let restored = try saved.read()
         XCTAssertEqual(restored.projectionMode, .isometric)
         XCTAssertEqual(restored.displayMode, .translucent)
         XCTAssertEqual(restored.showGrid, false)
         XCTAssertTrue(restored.messages.isEmpty)
         XCTAssertTrue(restored.revisions.isEmpty)
         XCTAssertNil(restored.selectedRevisionID)
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
-        XCTAssertEqual((manifest["assets"] as? [String: Any])?.count, 0)
+        let records = try saved.records()
+        XCTAssertEqual((records["assets"] as? [String: Any])?.count, 0)
     }
 
     func testAutosaveRestoreAndPortableCopyKeepDifferentProjectsViewOptionsSeparate() async throws {
@@ -77,28 +76,27 @@ final class ProjectViewOptionsTests: XCTestCase {
     }
 
     func testUnspecifiedViewOptionsRemainUnspecifiedAcrossIndependentFiles() throws {
-        let unspecified = try ProjectStore.encode(project())
+        let saved = try SavedProject(project())
         var other = project()
         other.projectionMode = .isometric
         other.displayMode = .translucent
-        let explicit = try ProjectStore.decode(ProjectStore.encode(other))
+        let explicit = try SavedProject(other).read()
         XCTAssertEqual(explicit.projectionMode, .isometric)
         XCTAssertEqual(explicit.displayMode, .translucent)
-        let restored = try ProjectStore.decode(unspecified)
+        let restored = try saved.read()
         XCTAssertNil(restored.projectionMode)
         XCTAssertNil(restored.displayMode)
     }
 
     func testMalformedProjectionAndDisplayValuesAreRejected() throws {
-        let bytes = try ProjectStore.encode(project())
-        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(bytes)) as? [String: Any])
+        let saved = try SavedProject(project())
+        let records = try saved.records()
         let invalidValues: [Any] = ["unknown-option", 1, false, ["isometric"]]
         for key in ["projectionMode", "displayMode"] {
             for value in invalidValues {
-                var malformed = manifest
+                var malformed = records
                 malformed[key] = value
-                let invalid = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: malformed))
-                XCTAssertThrowsError(try ProjectStore.decode(invalid), "\(key): \(value)")
+                try assertRefused(malformed, "\(key): \(value)")
             }
         }
     }

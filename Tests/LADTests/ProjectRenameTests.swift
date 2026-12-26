@@ -3,17 +3,16 @@ import XCTest
 @testable import LAD
 
 final class ProjectRenameTests: XCTestCase {
-    func testExplicitProjectNameTravelsWithCompleteZIPHistoryWithoutRenamingProjects() throws {
+    func testExplicitProjectNameTravelsWithCompleteHistoryWithoutRenamingProjects() throws {
         let original = project()
-        let before = try manifest(original)
+        let before = try SavedProject(original).records()
         var renamed = original
         renamed.projectName = "PCB enclosure v2.0 + HDMI"
-        let saved = try ProjectStore.encode(renamed)
-        XCTAssertEqual(saved.prefix(4), Data([0x50, 0x4b, 0x03, 0x04]))
-        let after = try manifest(renamed)
+        let saved = try SavedProject(renamed)
+        let after = try saved.records()
         XCTAssertEqual(after["projectName"] as? String, renamed.projectName)
-        XCTAssertEqual(after["assets"] as? [String: String], before["assets"] as? [String: String])
-        let restored = try ProjectStore.decode(saved)
+        XCTAssertEqual(after["assets"] as? [String: Data], before["assets"] as? [String: Data])
+        let restored = try saved.read()
         XCTAssertEqual(restored.projectName, renamed.projectName)
         XCTAssertEqual(restored.projectID, original.projectID)
         XCTAssertEqual(restored.codexSettings, original.codexSettings)
@@ -31,7 +30,7 @@ final class ProjectRenameTests: XCTestCase {
         var value = project()
         value.projectName = "Workshop enclosure"
         value.selectedRevisionID = value.revisions.first?.id
-        var restored = try ProjectStore.decode(ProjectStore.encode(value))
+        var restored = try SavedProject(value).read()
         XCTAssertEqual(restored.projectName, "Workshop enclosure")
         XCTAssertEqual(restored.selectedRevisionID, value.revisions.first?.id)
         var refined = ModelSpec.bracket
@@ -39,7 +38,7 @@ final class ProjectRenameTests: XCTestCase {
         let next = ProjectRevision(model: refined)
         restored.revisions.append(next)
         restored.selectedRevisionID = next.id
-        let updated = try ProjectStore.decode(ProjectStore.encode(restored))
+        let updated = try SavedProject(restored).read()
         XCTAssertEqual(updated.projectName, "Workshop enclosure")
         XCTAssertEqual(updated.revisions.last?.model.title, refined.title)
         XCTAssertEqual(updated.revisions.first?.model.title, value.revisions.first?.model.title)
@@ -47,30 +46,29 @@ final class ProjectRenameTests: XCTestCase {
 
     func testProjectsWithoutAnExplicitNameRetainGeneratedNaming() throws {
         let original = project()
-        let restored = try ProjectStore.decode(ProjectStore.encode(original))
+        let restored = try SavedProject(original).read()
         XCTAssertNil(restored.projectName)
-        XCTAssertNil(try manifest(original)["projectName"])
+        XCTAssertNil(try SavedProject(original).records()["projectName"])
         XCTAssertEqual(restored.revisions.map(\.model.title), original.revisions.map(\.model.title))
     }
 
     func testLiteralExtensionInSavedBasenameRemainsIntact() throws {
         var value = project()
         value.projectName = "Workshop.lad"
-        let restored = try ProjectStore.decode(ProjectStore.encode(value))
+        let restored = try SavedProject(value).read()
         XCTAssertEqual(restored.projectName, "Workshop.lad")
     }
 
     func testInvalidPersistedProjectNamesAreRejectedOnWriteAndRead() throws {
         let original = project()
-        let before = try manifest(original)
+        let before = try SavedProject(original).records()
         for invalid in ["", ".", "..", ".Hidden", "Not/a name", "Not:a name", "Null\u{0}name", "\nName", "Name ", String(repeating: "a", count: 221)] {
             var value = original
             value.projectName = invalid
-            XCTAssertThrowsError(try ProjectStore.encode(value), invalid)
+            XCTAssertThrowsError(try SavedProject(value), invalid)
             var changed = before
             changed["projectName"] = invalid
-            let corrupted = try ProjectZIP.encode(JSONSerialization.data(withJSONObject: changed))
-            XCTAssertThrowsError(try ProjectStore.decode(corrupted), invalid)
+            try assertRefused(changed, invalid)
         }
     }
 
@@ -93,9 +91,5 @@ final class ProjectRenameTests: XCTestCase {
                           revisions: [first, second], selectedRevisionID: second.id, projectID: UUID(),
                           codexSettings: CodexProjectSettings(model: "project-model", reasoningEffort: "ultra",
                                                               reasoningByModel: ["project-model": "ultra"]))
-    }
-
-    private func manifest(_ project: LADProject) throws -> [String: Any] {
-        try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectZIP.decode(ProjectStore.encode(project))) as? [String: Any])
     }
 }

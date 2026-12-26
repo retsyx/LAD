@@ -754,8 +754,8 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
             state.submit()
             XCTAssertNil(state.error, label.debugDescription)
             XCTAssertEqual(state.queuedRequests.last?.requestView?.demonstration?.highlight?.map(\.label), [label])
-            let saved = try ProjectStore.decode(ProjectStore.encode(LADProject(messages: [], revisions: [], selectedRevisionID: nil,
-                                                                               queuedRequests: state.queuedRequests)))
+            let saved = try SavedProject(LADProject(messages: [], revisions: [], selectedRevisionID: nil,
+                                                            queuedRequests: state.queuedRequests)).read()
             XCTAssertEqual(saved.queuedRequests?.last?.requestView, state.queuedRequests.last?.requestView)
             state.cancel()
             await state.prepareToQuit()

@@ -50,7 +50,7 @@ final class ExternalAgentAuditTests: XCTestCase {
         XCTAssertEqual(restored.taskAudits?.first?.events.first?.files, value.taskAudits?.first?.events.first?.files)
         XCTAssertNil(restored.taskAudits?.first?.model)
         XCTAssertNil(restored.taskAudits?.first?.reasoningEffort)
-        XCTAssertEqual(try ProjectStore.decode(ProjectStore.encode(restored)).taskAudits, restored.taskAudits)
+        XCTAssertEqual(try SavedProject(restored).read().taskAudits, restored.taskAudits)
     }
 
     func testExternalTaskProvenanceCannotReplaceMissingOrInvalidInitiatingRequest() throws {
