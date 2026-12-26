@@ -333,7 +333,6 @@ struct LADProject: Codable, Sendable {
     var queuedRequests: [ProjectQueuedRequest]? = nil
     var draftPrompt: String? = nil
     var draftAttachments: [SourceAttachment]? = nil
-    var queuePaused: Bool? = nil
     /// Preferred share of the sidebar height reserved for Parts, local to this project.
     var partsPaneFraction: Double = 0.75
     /// Session-only file baseline for conflict detection, including first save.
@@ -346,7 +345,7 @@ struct LADProject: Codable, Sendable {
         case formatVersion, messages, revisions, selectedRevisionID, projectID, codexSettings, projectName
         case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, library, libraryExpandedFolderIDs
         case saveNewCopiesLibrary, taskAudits, queuedRequests
-        case draftPrompt, draftAttachments, queuePaused, partsPaneFraction
+        case draftPrompt, draftAttachments, partsPaneFraction
     }
 }
 

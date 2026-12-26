@@ -64,7 +64,7 @@ enum ProjectArchive {
                                library: library, libraryExpandedFolderIDs: project.libraryExpandedFolderIDs,
                                saveNewCopiesLibrary: project.saveNewCopiesLibrary, taskAudits: taskAudits,
                                queuedRequests: queuedRequests, draftPrompt: project.draftPrompt,
-                               draftAttachments: draftAttachments, queuePaused: project.queuePaused)
+                               draftAttachments: draftAttachments)
         return archive
     }
 
@@ -110,7 +110,7 @@ enum ProjectArchive {
                           libraryExpandedFolderIDs: archive.libraryExpandedFolderIDs, saveNewCopiesLibrary: archive.saveNewCopiesLibrary,
                           taskAudits: taskAudits, queuedRequests: queuedRequests,
                           draftPrompt: archive.draftPrompt, draftAttachments: draftAttachments,
-                          queuePaused: archive.queuePaused, partsPaneFraction: archive.partsPaneFraction ?? 0.75)
+                          partsPaneFraction: archive.partsPaneFraction ?? 0.75)
     }
 
     struct Document: Encodable {
@@ -135,7 +135,6 @@ enum ProjectArchive {
         var queuedRequests: [ArchivedQueuedRequest]?
         var draftPrompt: String?
         var draftAttachments: [ArchivedAttachment]?
-        var queuePaused: Bool?
     }
 
     /// A task's provenance and outcome, without its events.

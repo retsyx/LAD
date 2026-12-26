@@ -108,7 +108,7 @@ enum ProjectPackageFixture {
                                                  codexSettings: settings, requestView: selection),
                             ProjectQueuedRequest(id: id(41), content: "Then color it", date: date(200.02), attachments: [])
                           ],
-                          draftPrompt: "Draft with -0", draftAttachments: [image], queuePaused: true,
+                          draftPrompt: "Draft with -0", draftAttachments: [image],
                           partsPaneFraction: 0.6180339887498949)
     }
 }

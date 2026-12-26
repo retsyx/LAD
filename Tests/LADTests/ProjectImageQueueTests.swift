@@ -79,7 +79,6 @@ final class ProjectImageQueueTests: XCTestCase {
         let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
         XCTAssertEqual(saved.queuedRequests?.first?.attachments?.first?.imageData, image.imageData,
                        "The queued image must remain portable after its original file is removed.")
-        XCTAssertEqual(saved.queuePaused, true)
     }
 
     /// The file may be gone when the request is sent, and no agent reads SVG.

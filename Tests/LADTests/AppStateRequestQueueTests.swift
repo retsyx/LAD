@@ -231,12 +231,10 @@ final class AppStateRequestQueueTests: XCTestCase {
         state.pendingAttachments = state.queuedRequests.first?.attachments ?? []
         await state.prepareToQuit()
         let savedURL = try XCTUnwrap(state.projectURL)
-        var saved = try ProjectStore.read(from: savedURL)
+        let saved = try ProjectStore.read(from: savedURL)
         XCTAssertEqual(saved.queuedRequests?.first?.id, requestID)
         XCTAssertEqual(saved.draftPrompt, "Unsent follow-up draft")
         XCTAssertEqual(saved.draftAttachments?.first?.content, contents)
-        saved.queuePaused = false // A saved running queue must still reopen safely.
-        try ProjectStore.write(saved, to: savedURL)
 
         let restored = fixture.state()
         restored.loadProject(try ProjectStore.read(from: savedURL), from: savedURL)
@@ -400,7 +398,7 @@ final class AppStateRequestQueueTests: XCTestCase {
             ProjectQueuedRequest(content: $0, attachments: [source], capturedSources: ["~/\(name)": other])
         }
         let file = fixture.directory.appendingPathComponent("Shared.lad", isDirectory: true)
-        try ProjectStore.write(LADProject(messages: [], revisions: [], projectID: UUID(), queuedRequests: requests, queuePaused: true), to: file)
+        try ProjectStore.write(LADProject(messages: [], revisions: [], projectID: UUID(), queuedRequests: requests), to: file)
         ProjectPackage.discardSession(at: file)
         let state = fixture.state()
         state.loadProject(try ProjectStore.read(from: file), from: file)

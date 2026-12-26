@@ -5661,7 +5661,6 @@ final class AppState {
                    queuedRequests: queuedRequests.isEmpty ? nil : queuedRequests,
                    draftPrompt: draftPrompt.isEmpty ? nil : draftPrompt,
                    draftAttachments: draftAttachments.isEmpty ? nil : draftAttachments,
-                   queuePaused: queuedRequests.isEmpty ? nil : queuePaused,
                    partsPaneFraction: partsPaneFraction, fileOrigin: projectFileOrigin,
                    thumbnailData: currentProjectThumbnailPresentation() == projectThumbnailImagePresentation ? projectThumbnailData : nil)
     }

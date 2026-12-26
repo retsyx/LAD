@@ -106,7 +106,6 @@ final class ProjectResponseViewTests: XCTestCase {
             project.draftPrompt = draft
             if queued {
                 project.queuedRequests = [ProjectQueuedRequest(content: "Add mounting holes afterward.")]
-                project.queuePaused = true
             }
             let source = directory.appendingPathComponent("Reply composer check.lad")
             try ProjectStore.write(project, to: source)

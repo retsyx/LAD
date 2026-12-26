@@ -68,7 +68,7 @@ final class SaveNewProjectTests: XCTestCase {
                                   projectID: UUID(), projectName: "Existing design", showGrid: false,
                                   projectionMode: .isometric, displayMode: .translucent, taskAudits: [audit, laterAudit],
                                   queuedRequests: [ProjectQueuedRequest(content: "Another change", attachments: [laterSource])],
-                                  draftPrompt: "Unsent draft", draftAttachments: [laterSource], queuePaused: true)
+                                  draftPrompt: "Unsent draft", draftAttachments: [laterSource])
 
         let snapshot = try SaveNewProject.snapshot(from: original, revisionID: historical.id)
         let restored = try SavedProject(snapshot).read()
@@ -92,7 +92,6 @@ final class SaveNewProjectTests: XCTestCase {
         XCTAssertNil(restored.queuedRequests)
         XCTAssertNil(restored.draftPrompt)
         XCTAssertNil(restored.draftAttachments)
-        XCTAssertNil(restored.queuePaused)
         XCTAssertEqual(restored.showGrid, false)
         XCTAssertEqual(restored.projectionMode, .isometric)
         XCTAssertEqual(restored.displayMode, .translucent)

@@ -163,7 +163,6 @@ final class ImageAttachmentStorageTests: XCTestCase {
         project.queuedRequests = [ProjectQueuedRequest(content: "Refine this corner", attachments: [renamedCopy, images[1]])]
         project.draftPrompt = "Use these next"
         project.draftAttachments = images
-        project.queuePaused = true
         let package = try SavedProject(project)
         let json = try package.records()
         let assets = try XCTUnwrap(json["assets"] as? [String: Data])

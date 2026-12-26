@@ -694,7 +694,7 @@ final class AppStateNewerFileTests: XCTestCase {
     func testAResumedQueueStartsOnTheNewestVersion() async throws {
         let codex = try FakeCodex(responseJSON: Self.reply, delay: 1)
         let fixture = try await Fixture(self, codex: codex)
-        try fixture.changeElsewhere { $0.queuedRequests = [ProjectQueuedRequest(content: "Queued")]; $0.queuePaused = true }
+        try fixture.changeElsewhere { $0.queuedRequests = [ProjectQueuedRequest(content: "Queued")] }
         let state = fixture.state
         try await fixture.waitUntil("the queued request shows") { state.queuedRequests.count == 1 }
         try fixture.changeElsewhere { $0.messages.append(ChatMessage(role: "user", content: "Asked elsewhere")) }

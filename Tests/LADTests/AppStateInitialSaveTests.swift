@@ -122,7 +122,6 @@ final class AppStateInitialSaveTests: XCTestCase {
         await state.prepareToQuit()
         let saved = try ProjectStore.read(from: XCTUnwrap(state.projectURL))
         XCTAssertEqual(saved.queuedRequests?.first?.content, "Create a queued enclosure")
-        XCTAssertEqual(saved.queuePaused, true)
     }
 
     @MainActor

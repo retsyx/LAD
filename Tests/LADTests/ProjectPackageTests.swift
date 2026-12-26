@@ -298,7 +298,6 @@ final class ProjectPackageTests: XCTestCase {
         value.displayMode = .shaded
         value.projectionMode = .isometric
         value.draftPrompt = "Continue after the queued refinements"
-        value.queuePaused = true
         value.queuedRequests![0].content = "Refine the same bracket again"
         value.queuedRequests!.append(ProjectQueuedRequest(content: "An attachment-free follow-up", attachments: []))
         value.queuedRequests!.reverse()

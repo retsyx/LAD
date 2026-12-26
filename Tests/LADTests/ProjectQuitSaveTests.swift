@@ -138,7 +138,6 @@ final class ProjectQuitSaveTests: XCTestCase {
         XCTAssertEqual(saved.revisions.map(\.name), ["Original", "With clearance"])
         XCTAssertEqual(saved.selectedRevisionID, second.id)
         XCTAssertEqual(saved.queuedRequests, queued)
-        XCTAssertEqual(saved.queuePaused, true)
         XCTAssertEqual(saved.draftPrompt, "Keep this unsent draft")
         XCTAssertEqual(saved.draftAttachments, [attachment])
         XCTAssertEqual(saved.codexSettings, state.codexSettings)

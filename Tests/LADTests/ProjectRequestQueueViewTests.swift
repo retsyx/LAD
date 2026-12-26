@@ -22,7 +22,6 @@ final class ProjectRequestQueueViewTests: XCTestCase {
                                  projectName: "Queued composer check")
         project.queuedRequests = [first, second]
         project.draftPrompt = "Keep this unsent request while I edit the queue."
-        project.queuePaused = true
         let projectURL = directory.appendingPathComponent("Queued composer check.lad")
         try ProjectStore.write(project, to: projectURL)
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)

@@ -15,13 +15,11 @@ final class ProjectRequestQueueStorageTests: XCTestCase {
         project.queuedRequests = [second, first]
         project.draftPrompt = "Add clearance around /original/reference.py"
         project.draftAttachments = [input]
-        project.queuePaused = true
         let saved = try SavedProject(project)
         let reopened = try saved.read()
         XCTAssertEqual(reopened.queuedRequests, [second, first])
         XCTAssertEqual(reopened.draftPrompt, project.draftPrompt)
         XCTAssertEqual(reopened.draftAttachments, [input])
-        XCTAssertEqual(reopened.queuePaused, true)
         let records = try saved.records()
         let assets = try XCTUnwrap(records["assets"] as? [String: Data])
         XCTAssertEqual(assets.count, 1, "Sent, queued and draft references must share one exact source snapshot.")

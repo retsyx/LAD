@@ -127,7 +127,6 @@ enum ProjectPackage {
         var queuedRequests: [ProjectArchive.ArchivedQueuedRequest]?
         var draftPrompt: String?
         var draftAttachments: [ProjectArchive.ArchivedAttachment]?
-        var queuePaused: Bool?
         var revisions: Reference
         var conversation: Reference
         var activity: Reference
@@ -510,7 +509,7 @@ enum ProjectPackage {
                                 projectMaterials: portable.projectMaterials, library: library,
                                 libraryExpandedFolderIDs: portable.libraryExpandedFolderIDs,
                                 saveNewCopiesLibrary: portable.saveNewCopiesLibrary, queuedRequests: queue, draftPrompt: portable.draftPrompt, draftAttachments: draftAttachments,
-                                queuePaused: portable.queuePaused, revisions: revisions, conversation: conversation,
+                                revisions: revisions, conversation: conversation,
                                 activity: activity, catalog: catalog, thumbnail: savedThumbnail?.reference,
                                 thumbnailIdentity: savedThumbnail == nil ? nil : identity)
         // Do not create a new commit for an identical authoritative state.
@@ -1063,7 +1062,7 @@ enum ProjectPackage {
             library: manifest.library, libraryExpandedFolderIDs: manifest.libraryExpandedFolderIDs,
             saveNewCopiesLibrary: manifest.saveNewCopiesLibrary, taskAudits: tasks.isEmpty ? nil : tasks,
             queuedRequests: manifest.queuedRequests, draftPrompt: manifest.draftPrompt,
-            draftAttachments: manifest.draftAttachments, queuePaused: manifest.queuePaused)
+            draftAttachments: manifest.draftAttachments)
         var project = try ProjectArchive.restore(document, assets: bytes, images: images)
         try ProjectStore.validate(project)
         project.fileOrigin = ProjectFileOrigin(url: url, data: data)
