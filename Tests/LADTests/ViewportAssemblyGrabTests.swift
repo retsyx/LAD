@@ -247,7 +247,7 @@ final class ViewportAssemblyGrabTests: XCTestCase {
         """)
         let preview = try await EngineService(temporaryDirectory: directory).buildPreview(model, python: EngineService.defaultPython, threads: 2)
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: EngineService.defaultPython,
-                             thumbnailRenderer: { _, _ in throw CancellationError() })
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
         defer { state.cancel() }
         state.newProjectWithSubmittedRequest()
         let revision = ProjectRevision(model: model, preview: preview, parts: preview.parts)

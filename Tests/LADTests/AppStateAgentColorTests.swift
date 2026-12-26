@@ -14,7 +14,7 @@ final class AppStateAgentColorTests: XCTestCase {
             PartNode(id: "lid", name: "Lid", solidIndices: [1])])]
         let revision = ProjectRevision(model: .bracket, parts: parts,
                                        partColors: ["lid": PartColorState.defaultFinish])
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         XCTAssertEqual(state.partColor(for: "base"), PartColorState.defaultFinish)
@@ -29,7 +29,7 @@ final class AppStateAgentColorTests: XCTestCase {
         var base = PartNode(id: "base", name: "Base", solidIndices: [0])
         base.color = blue
         let revision = ProjectRevision(model: .bracket, parts: [base])
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         XCTAssertEqual(state.solidColors, [0: blue])
@@ -48,7 +48,7 @@ final class AppStateAgentColorTests: XCTestCase {
         let parts = [PartNode(id: "base", name: "Base", solidIndices: [0])]
         let source = ProjectRevision(model: .bracket, parts: parts, partColors: ["base": blue])
         let other = ProjectRevision(model: .bracket, parts: parts, partColors: ["base": green])
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [source, other]
         state.selectedRevisionID = other.id
         try state.applyAgentPartColorChanges([CADPartColorChange(partID: "base", color: red)],
@@ -66,7 +66,7 @@ final class AppStateAgentColorTests: XCTestCase {
     func testUnknownTargetAndStaleSourceRejectCompleteBatchWithoutChangingColors() throws {
         let parts = [PartNode(id: "base", name: "Base", solidIndices: [0])]
         let source = ProjectRevision(model: .bracket, parts: parts, partColors: ["base": blue])
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [source]
         state.selectedRevisionID = source.id
         let changes = [CADPartColorChange(partID: "base", color: red), CADPartColorChange(partID: "missing", color: green)]

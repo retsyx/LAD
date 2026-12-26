@@ -8,7 +8,7 @@ final class AppStatePreviewRetentionTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-preview-retention-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         let count = AppState.retainedRevisionPreviews + 2
         let revisions = (0..<count).map { index in
             ProjectRevision(model: .bracket, preview: preview(path: "revision-\(index)"),

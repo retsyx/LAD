@@ -69,7 +69,7 @@ final class AppStateMeasurementTests: XCTestCase {
     func testCancelingQuitMeasuresAgain() async throws {
         let open = try await builtDesign(), unsaved = try await builtDesign(savesIn: "missing-parent/LAD")
         var wasMeasured = true
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             // Longer than the measurement takes.
             try? await Task.sleep(for: .seconds(1))
             wasMeasured = Self.distance(in: open) != nil

@@ -11,7 +11,7 @@ final class AppStateObservationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-observation-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         state.prompt = "First keystroke"
         XCTAssertTrue(state.hasUnsavedChanges)

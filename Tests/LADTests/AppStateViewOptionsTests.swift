@@ -7,7 +7,7 @@ final class AppStateViewOptionsTests: XCTestCase {
     func testLiveViewChoicesSaveAndReloadWithoutLeakingBetweenProjects() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let first = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let first = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         first.newProjectWithSubmittedRequest()
         first.projectionMode = .isometric
         first.displayMode = .translucent
@@ -15,7 +15,7 @@ final class AppStateViewOptionsTests: XCTestCase {
         await first.prepareToQuit()
         let firstURL = try XCTUnwrap(first.projectURL)
 
-        let second = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let second = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         second.newProjectWithSubmittedRequest()
         second.displayMode = .wireframe
         await second.prepareToQuit()
@@ -30,7 +30,7 @@ final class AppStateViewOptionsTests: XCTestCase {
         XCTAssertEqual(secondSaved.displayMode, .wireframe)
         XCTAssertEqual(secondSaved.showGrid, true)
 
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         reopened.displayMode = .shaded
         XCTAssertNil(reopened.projectURL)
         XCTAssertNil(reopened.saveStatus)
@@ -48,7 +48,7 @@ final class AppStateViewOptionsTests: XCTestCase {
     func testNewProjectResetsViewChoicesAndPreservesThePreviousFile() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         state.projectionMode = .isometric
         state.displayMode = .translucent
@@ -74,7 +74,7 @@ final class AppStateViewOptionsTests: XCTestCase {
         let project = LADProject(messages: [], revisions: [], selectedRevisionID: nil, projectID: UUID())
         let url = directory.appendingPathComponent("Plain design.lad")
         try ProjectStore.write(project, to: url)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.projectionMode = .isometric
         state.displayMode = .translucent
         state.loadProject(try ProjectStore.read(from: url), from: url)

@@ -34,7 +34,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
     @MainActor
     func testRestoredCanonicalFileRegistrationsShareStateBeforeStarting() async {
         let closed = expectation(description: "Shared document closed once")
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in closed.fulfill() })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in closed.fulfill() })
         let source = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Restored shared design.lad")
         let alias = source.deletingLastPathComponent().appendingPathComponent("unused/../Restored shared design.lad")
         let first = ProjectWindowSession(), second = ProjectWindowSession()
@@ -64,9 +64,9 @@ final class ProjectWindowRestorationTests: XCTestCase {
         let message = ChatMessage(role: "user", content: "Saved conversation shared by both views")
         let project = LADProject(messages: [message], revisions: [], selectedRevisionID: nil, projectID: UUID())
         try ProjectStore.write(project, to: source)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         let first = ProjectWindowSession(state: state), second = ProjectWindowSession()
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in XCTFail("The restored document must save to its existing local folder"); return false })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in XCTFail("The restored document must save to its existing local folder"); return false })
         let firstID = UUID(), secondID = UUID()
         let loaded = expectation(description: "Initial read completed")
         var didLoad = false
@@ -92,7 +92,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
 
     @MainActor
     func testRestoredRegistrationSharesCurrentFileAndReleasesFormerExternalPath() async {
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in })
         let original = URL(fileURLWithPath: "/tmp/Imported restored shared design.lad")
         let managed = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Restored imported copy.lad")
         let first = ProjectWindowSession(), second = ProjectWindowSession()
@@ -114,7 +114,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
 
     @MainActor
     func testRegisteringAFormerManagedFilenameAfterRenameKeepsDocumentsIndependent() async {
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in })
         let original = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Restored old filename.lad")
         let renamed = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Restored new filename.lad")
         let first = ProjectWindowSession(), second = ProjectWindowSession()
@@ -128,7 +128,7 @@ final class ProjectWindowRestorationTests: XCTestCase {
 
     @MainActor
     func testFailedInitialReadDoesNotPreventRegisteringAFreshRetry() async {
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in })
         let source = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-missing-restoration-\(UUID()).lad")
         let first = ProjectWindowSession(), retry = ProjectWindowSession()
         let failed = expectation(description: "Initial read failed")

@@ -415,7 +415,7 @@ final class ProjectLibraryTests: XCTestCase {
     @MainActor
     func testOnlyAddingADocumentStartsSavingANewProject() async throws {
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         try state.renameLibraryItem(try XCTUnwrap(try state.library.item(atPath: "Memory")?.id), to: "Notes")
         let drawings = try state.createLibraryFolder(named: "Drawings", in: nil)
@@ -431,7 +431,7 @@ final class ProjectLibraryTests: XCTestCase {
     @MainActor
     func testHidingThePaneEndsAQuestionOnIt() async throws {
         TestScreen.hold()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryDirectory()))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryDirectory()), defaults: TestPreferences().defaults)
         state.newProject()
         let controller = ProjectLibraryPanelController()
         controller.toggle(state: state, owner: nil)
@@ -574,7 +574,7 @@ final class ProjectLibraryTests: XCTestCase {
     @MainActor
     func testANewProjectStartsWithTheDefaultFoldersWithoutSaving() async throws {
         let autosaves = try temporaryDirectory().appendingPathComponent("autosaves")
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: autosaves), defaults: TestPreferences().defaults)
         state.newProject()
         XCTAssertEqual(state.library.children(of: nil).map(\.name),
                        ["Components", "Hardware", "Manufacturing", "Materials", "Memory", "References", "Requirements"])
@@ -611,7 +611,7 @@ final class ProjectLibraryTests: XCTestCase {
         let note = root.appendingPathComponent("Note.txt")
         try Data("Anodize black".utf8).write(to: note)
 
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         let refusals = await state.addLibraryFiles([source, note], to: nil)
         let added = state.library.items.filter { $0.addedBy != .lad }
@@ -639,7 +639,7 @@ final class ProjectLibraryTests: XCTestCase {
     @MainActor
     func testADocumentOpensFromAReadOnlyCopyMarkedAsReceived() async throws {
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         let file = root.appendingPathComponent("Datasheet.pdf")
         try Self.pdf.write(to: file)
@@ -747,7 +747,7 @@ final class ProjectLibraryTests: XCTestCase {
         if let preferred = choice.defaultApplication { XCTAssertEqual(choice.applications.first, preferred) }
 
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         let file = root.appendingPathComponent("Notes.txt")
         try Data("Anodize black.\n".utf8).write(to: file)
@@ -770,7 +770,7 @@ final class ProjectLibraryTests: XCTestCase {
     func testDraggingOutWritesACopyAndKeepsTheItem() async throws {
         TestScreen.hold()
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         var library = state.library
         let folder = try library.folder(atPath: ["Datasheets", "Motors"], creatingFor: .user)
@@ -852,7 +852,7 @@ final class ProjectLibraryTests: XCTestCase {
     func testThePaneListsTheLibraryAndOpensTheSelectedDocument() async throws {
         TestScreen.hold()
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         let folder = root.appendingPathComponent("Datasheets", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -952,7 +952,7 @@ final class ProjectLibraryTests: XCTestCase {
         TestScreen.hold()
         let root = try temporaryDirectory()
         let store = ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves"))
-        let state = AppState(autosaveStore: store)
+        let state = AppState(autosaveStore: store, defaults: TestPreferences().defaults)
         state.newProject()
         var library = state.library
         let motors = try XCTUnwrap(try library.folder(atPath: ["Datasheets", "Motors"], creatingFor: .user))
@@ -1007,7 +1007,7 @@ final class ProjectLibraryTests: XCTestCase {
         let url = try XCTUnwrap(state.projectURL)
         let saved = try ProjectStore.read(from: url)
         XCTAssertEqual(saved.libraryExpandedFolderIDs, [datasheets, motors])
-        let reopened = AppState(autosaveStore: store)
+        let reopened = AppState(autosaveStore: store, defaults: TestPreferences().defaults)
         reopened.loadProject(saved, from: url)
         view = try await shown(reopened)
         XCTAssertEqual(Self.row(of: driver, in: view), try XCTUnwrap(Self.row(of: datasheets, in: view)) + 2)
@@ -1032,7 +1032,7 @@ final class ProjectLibraryTests: XCTestCase {
     func testFilesAndFoldersDroppedFromFinderAreAdded() async throws {
         TestScreen.hold()
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         // An empty library shows its placeholder.
         state.removeLibraryItems(Set(state.library.items.map(\.id)))
@@ -1119,7 +1119,7 @@ final class ProjectLibraryTests: XCTestCase {
     @MainActor
     func testAddingADocumentWithATakenNameAsksAsFinderDoes() async throws {
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         var library = state.library
         let hardware = try XCTUnwrap(try library.item(atPath: "Hardware")?.id)

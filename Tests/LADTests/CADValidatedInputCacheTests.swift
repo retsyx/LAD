@@ -52,8 +52,8 @@ final class CADValidatedInputCacheTests: XCTestCase {
     /// Project, nor the next Project opened in the same window.
     @MainActor
     func testOneProjectsCopiesAreNeverStagedIntoAnotherProjectsBuild() throws {
-        let first = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("first")))
-        let second = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("second")))
+        let first = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("first")), defaults: TestPreferences().defaults)
+        let second = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("second")), defaults: TestPreferences().defaults)
         let folder = try build()
         first.inputCache.store(key("part"), from: try produce("input-000.validated.brep", bytes: 64, in: folder), in: folder)
         XCTAssertTrue(first.inputCache.stage(key("part"), to: folder.appendingPathComponent("same-project.brep")))

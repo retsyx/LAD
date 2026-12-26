@@ -55,7 +55,7 @@ final class ProjectSaveLocationTests: XCTestCase {
         try ProjectStore.write(project, to: source)
         let original = try ProjectAutosaveStore.readProject(from: source)
         let unavailableDefault = directory.appendingPathComponent("missing-parent/LAD")
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: unavailableDefault))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: unavailableDefault), defaults: TestPreferences().defaults)
         state.loadProject(original, from: source)
         state.prompt = "An unsent draft kept in the opened file"
         await state.prepareToQuit()
@@ -72,7 +72,7 @@ final class ProjectSaveLocationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
         XCTAssertEqual(try ProjectStore.read(from: renamed).projectID, identity)
 
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("another-default")))
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("another-default")), defaults: TestPreferences().defaults)
         reopened.loadProject(try ProjectAutosaveStore.readProject(from: renamed), from: renamed)
         reopened.prompt = "Later edits after reopening"
         await reopened.prepareToQuit()

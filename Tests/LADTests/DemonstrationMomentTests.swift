@@ -70,7 +70,7 @@ private final class DemonstrationPlayer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         self.projection = projection
         state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                         thumbnailRenderer: { _, _ in throw CancellationError() })
+                         thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         let elsewhere = try DemonstrationToolFixture()
         defer { elsewhere.remove() }

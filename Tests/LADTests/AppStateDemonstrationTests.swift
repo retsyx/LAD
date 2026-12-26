@@ -411,7 +411,7 @@ final class AppStateDemonstrationTests: XCTestCase {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-AppState-demonstration-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                             thumbnailRenderer: { _, _ in throw CancellationError() })
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
             let motion = AssemblyMotion(grounded: ["base"], connectors: [
                 .init(id: "a", part: "base", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0]),
                 .init(id: "b", part: "arm", origin: [0, 0, 0], xAxis: [0, 1, 0], zAxis: [1, 0, 0])], joints: [

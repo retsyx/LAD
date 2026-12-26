@@ -251,7 +251,7 @@ final class AssemblyCouplingTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-coupling-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         let motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
         var preview = PreviewMesh(vertices: [[0,0,0]], triangles: [[0,0,0]], edges: [], bounds: [-1,-1,-1,20,1,1],

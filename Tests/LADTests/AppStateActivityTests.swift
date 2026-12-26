@@ -216,7 +216,7 @@ final class AppStateActivityTests: XCTestCase {
         }
 
         @MainActor
-        func state() -> AppState { AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory)) }
+        func state() -> AppState { AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults) }
 
         func cleanUp() { try? FileManager.default.removeItem(at: directory) }
     }

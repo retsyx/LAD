@@ -307,7 +307,7 @@ final class AppStateThumbnailDependencyTests: XCTestCase {
             project.revisions[1].preview = secondPreview
             let renderer = probe
             state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory),
-                thumbnailRenderer: { try await renderer.render($0, $1) })
+                thumbnailRenderer: { try await renderer.render($0, $1) }, defaults: TestPreferences().defaults)
             state.loadProject(project, from: url)
         }
 

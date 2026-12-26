@@ -23,8 +23,8 @@ final class ProjectWindowTests: XCTestCase {
 
         let running = ProjectWindowCoordinator(defaults: defaults)
         let first = UUID(), second = UUID()
-        running.register(AppState(), id: first, sourceURL: nil)
-        running.register(AppState(), id: second, sourceURL: nil)
+        running.register(AppState(defaults: TestPreferences().defaults), id: first, sourceURL: nil)
+        running.register(AppState(defaults: TestPreferences().defaults), id: second, sourceURL: nil)
         running.windowClosed(first)
         XCTAssertTrue(ProjectWindowCoordinator(defaults: defaults).claimInitialRestore(forDefaultWindow: true),
                       "An abnormal exit with a design open restores the last design.")
@@ -39,7 +39,7 @@ final class ProjectWindowTests: XCTestCase {
         let running = ProjectWindowCoordinator(defaults: defaults, closeSession: { _ in },
                                                saveUnsavedProject: { _ in true })
         let id = UUID()
-        running.register(AppState(), id: id, sourceURL: nil)
+        running.register(AppState(defaults: TestPreferences().defaults), id: id, sourceURL: nil)
         let quit = await running.prepareToQuit()
         XCTAssertTrue(quit)
         // A window closing during termination remains one of the designs open at quit.
@@ -51,6 +51,26 @@ final class ProjectWindowTests: XCTestCase {
                        "A restored window keeps what it showed, including a new design.")
         XCTAssertFalse(restored.claimInitialRestore(forDefaultWindow: true),
                        "A window opened after the restored ones starts a new design.")
+    }
+
+    @MainActor
+    func testDesignsCreatedAndOpenedByTheCoordinatorUseItsPreferences() async throws {
+        let defaults = TestPreferences().defaults
+        defaults.set(999, forKey: "workerThreads")
+        let project = archive(prompt: "Opened design")
+        let coordinator = ProjectWindowCoordinator(defaults: defaults, readProject: { _ in project }, flushProject: { _ in })
+        coordinator.onReopenProjectWindow = { _ in }
+        XCTAssertEqual(try coordinator.createAgentProject().threads, 999)
+
+        let session = ProjectWindowSession(), id = UUID()
+        coordinator.register(session, id: id, sourceURL: nil)
+        let opened = expectation(description: "The window shows the opened design")
+        let observation = session.$state.dropFirst().prefix(1).sink { _ in opened.fulfill() }
+        coordinator.replaceProject(at: URL(fileURLWithPath: "/tmp/LAD-window-tests/Opened design.lad"), in: id)
+        await fulfillment(of: [opened], timeout: 2)
+        XCTAssertEqual(session.state.messages.first?.content, "Opened design")
+        XCTAssertEqual(session.state.threads, 999)
+        withExtendedLifetime(observation) {}
     }
 
     func testWindowRequestsHaveIndependentIdentityAndRoundtripFileLocation() throws {
@@ -66,7 +86,7 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     func testPendingAndLoadingFileRequestsDeduplicateCanonicalPaths() {
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/LAD-window-tests/Design.lad")
         let alias = URL(fileURLWithPath: "/tmp/LAD-window-tests/unused/../Design.lad")
         var requests: [ProjectWindowRequest] = []
@@ -76,7 +96,7 @@ final class ProjectWindowTests: XCTestCase {
         let request = requests[0]
         XCTAssertEqual(request.fileURL, ProjectFileOrigin.canonicalURL(source))
 
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.isWorking = true
         coordinator.register(state, id: request.id, sourceURL: source)
         coordinator.openProject(at: alias) { requests.append($0) }
@@ -86,10 +106,10 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     func testRenamingReleasesFormerPathsInDefaultAndExternalFolders() {
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let old = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Old name.lad")
         let renamed = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("New name.lad")
-        let managed = AppState()
+        let managed = AppState(defaults: TestPreferences().defaults)
         managed.projectURL = old
         let managedID = UUID()
         coordinator.register(managed, id: managedID, sourceURL: old)
@@ -100,7 +120,7 @@ final class ProjectWindowTests: XCTestCase {
         coordinator.openProject(at: old) { requests.append($0) }
         XCTAssertEqual(requests.count, 1, "A former managed path may now identify a different design")
 
-        let imported = AppState()
+        let imported = AppState(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Imported window design.lad")
         imported.projectURL = ProjectAutosaveStore.defaultDirectory.appendingPathComponent("Imported copy.lad")
         let importedID = UUID()
@@ -113,7 +133,7 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     func testClosingOneWindowCancelsOnlyItsWorkAndQuitWaitsForAllSessions() async {
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let first = state(prompt: "First design"), second = state(prompt: "Second design")
         let firstID = UUID(), secondID = UUID()
         coordinator.register(first, id: firstID, sourceURL: nil)
@@ -139,7 +159,7 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     func testClosingAnUnregisteredPendingWindowAllowsOpeningTheFileAgain() {
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Cancelled pending design.lad")
         var requests: [ProjectWindowRequest] = []
         coordinator.openProject(at: source) { requests.append($0) }
@@ -154,7 +174,7 @@ final class ProjectWindowTests: XCTestCase {
         let gate = AsyncStream<Void>.makeStream()
         let started = expectation(description: "Close save started")
         let opened = expectation(description: "Saved design reopened")
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             started.fulfill()
             for await _ in gate.stream { break }
             await state.prepareToQuit()
@@ -185,7 +205,7 @@ final class ProjectWindowTests: XCTestCase {
         let gate = AsyncStream<Void>.makeStream()
         let started = expectation(description: "Close rename started")
         let opened = expectation(description: "Renamed design reopened")
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             started.fulfill()
             for await _ in gate.stream { break }
             await state.prepareToQuit()
@@ -214,7 +234,7 @@ final class ProjectWindowTests: XCTestCase {
     func testQuitDoesNotOpenAWindowQueuedBehindAClosingSave() async {
         let gate = AsyncStream<Void>.makeStream()
         let started = expectation(description: "Close save started")
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             started.fulfill()
             for await _ in gate.stream { break }
             await state.prepareToQuit()
@@ -272,7 +292,7 @@ final class ProjectWindowTests: XCTestCase {
         let receiverID = UUID(), siblingID = UUID()
         var flushes = 0, loads = 0
         let project = archive(prompt: "Dropped history")
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in
             readStarted.fulfill()
             for await _ in readGate.stream { break }
             return project
@@ -325,11 +345,11 @@ final class ProjectWindowTests: XCTestCase {
         let originalSource = URL(fileURLWithPath: "/tmp/Current design.lad")
         let failed = expectation(description: "Invalid archive reported")
         var flushes = 0, loads = 0
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in
             throw LADError.message("Invalid ZIP archive")
         }, loadProject: { _, _ in
             loads += 1
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, flushProject: { _ in flushes += 1 })
         coordinator.register(session, id: id, sourceURL: originalSource)
         let observation = ObservationRecorder({ original.error }) { if $0 != nil { failed.fulfill() } }
@@ -350,12 +370,12 @@ final class ProjectWindowTests: XCTestCase {
     @MainActor
     func testDroppingAStillLoadingInvalidProjectDoesNotReplaceTheReceiver() async {
         let original = state(prompt: "Preserve receiving design")
-        let loading = AppState()
+        let loading = AppState(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Still loading invalid design.lad")
         let session = ProjectWindowSession(state: original)
         let receiverID = UUID(), loadingID = UUID()
         let failed = expectation(description: "Unvalidated target rejected")
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in
             throw LADError.message("Unreadable design archive")
         }, flushProject: { _ in XCTFail("Unvalidated target must not flush the receiver") })
         loading.isWorking = true
@@ -373,7 +393,7 @@ final class ProjectWindowTests: XCTestCase {
     @MainActor
     func testValidatedDropFinishesAnExistingInitialLoadBeforeSharingThatDocument() async {
         let original = state(prompt: "Receiving design")
-        let loading = AppState()
+        let loading = AppState(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Initially loading dropped design.lad")
         let receiver = ProjectWindowSession(state: original)
         let other = ProjectWindowSession(state: loading)
@@ -381,9 +401,9 @@ final class ProjectWindowTests: XCTestCase {
         let project = archive(prompt: "Validated incoming history")
         let replaced = expectation(description: "Validated document shared")
         var initializations = 0, flushes = 0
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in project }, loadProject: { _, _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in project }, loadProject: { _, _ in
             XCTFail("An existing initial load must retain one shared document state")
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, loadExistingProject: { target, validated, url in
             XCTAssertTrue(target === loading)
             XCTAssertTrue(receiver.state === original)
@@ -420,19 +440,19 @@ final class ProjectWindowTests: XCTestCase {
         let closing = expectation(description: "Initial load closing")
         let failed = expectation(description: "Invalid closing archive reported")
         let original = state(prompt: "Preserve outgoing history")
-        let loading = AppState()
+        let loading = AppState(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Closing invalid initial load.lad")
         let receiver = ProjectWindowSession(state: original)
         let receiverID = UUID(), loadingID = UUID()
         var flushes = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in
             closing.fulfill()
             for await _ in gate.stream { break }
         }, readProject: { _ in
             throw LADError.message("Corrupt closing archive")
         }, loadProject: { _, _ in
             XCTFail("A corrupt closing design cannot be loaded")
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, loadExistingProject: { _, _, _ in
             XCTFail("A corrupt closing design cannot initialize another document")
         }, flushProject: { _ in flushes += 1 })
@@ -464,7 +484,7 @@ final class ProjectWindowTests: XCTestCase {
         let closing = expectation(description: "Initial target closing")
         let replaced = expectation(description: "Validated archive loaded")
         let original = state(prompt: "Receiving history")
-        let loading = AppState()
+        let loading = AppState(defaults: TestPreferences().defaults)
         let source = URL(fileURLWithPath: "/tmp/Target closes during drop flush.lad")
         let incoming = state(prompt: "Validated incoming history")
         incoming.projectURL = source
@@ -472,7 +492,7 @@ final class ProjectWindowTests: XCTestCase {
         let receiver = ProjectWindowSession(state: original)
         let receiverID = UUID(), loadingID = UUID()
         var loads = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in
             closing.fulfill()
             for await _ in closeGate.stream { break }
         }, readProject: { _ in project }, loadProject: { validated, _ in
@@ -516,9 +536,9 @@ final class ProjectWindowTests: XCTestCase {
         let failed = expectation(description: "Outgoing save error reported")
         let project = archive(prompt: "Incoming work")
         var loads = 0
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in project }, loadProject: { _, _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in project }, loadProject: { _, _ in
             loads += 1
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, flushProject: { _ in throw LADError.message("Disk is full") })
         coordinator.register(session, id: id, sourceURL: nil)
         let observation = ObservationRecorder({ original.error }) { if $0 != nil { failed.fulfill() } }
@@ -546,7 +566,7 @@ final class ProjectWindowTests: XCTestCase {
         let replaced = expectation(description: "Open document shared")
         let closed = expectation(description: "Last document view saved")
         var flushes = 0, closes = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             XCTAssertTrue(state === target)
             closes += 1
             closed.fulfill()
@@ -590,7 +610,7 @@ final class ProjectWindowTests: XCTestCase {
         let project = archive(prompt: "Incoming design")
         let replaced = expectation(description: "One view replaced")
         var flushes = 0, closes: [ObjectIdentifier: Int] = [:]
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             closes[ObjectIdentifier(state), default: 0] += 1
         }, readProject: { _ in project }, loadProject: { _, _ in incoming }, flushProject: { _ in flushes += 1 })
         coordinator.register(receiver, id: receiverID, sourceURL: nil)
@@ -613,7 +633,7 @@ final class ProjectWindowTests: XCTestCase {
     func testQuittingSavesASharedDocumentOnlyOnce() async {
         let shared = state(prompt: "Shared document")
         var closes = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             XCTAssertTrue(state === shared)
             closes += 1
         })
@@ -643,7 +663,7 @@ final class ProjectWindowTests: XCTestCase {
         let session = ProjectWindowSession(state: original)
         let id = UUID()
         var loads: [String] = [], flushes = 0
-        let coordinator = ProjectWindowCoordinator(readProject: { url in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { url in
             if url.lastPathComponent == firstURL.lastPathComponent {
                 readStarted.fulfill()
                 for await _ in gate.stream { break }
@@ -691,7 +711,7 @@ final class ProjectWindowTests: XCTestCase {
         let project = archive(prompt: "Incoming")
         let id = UUID()
         var loads = 0, closes = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             XCTAssertTrue(state === original)
             closes += 1
             closed.fulfill()
@@ -701,7 +721,7 @@ final class ProjectWindowTests: XCTestCase {
             return project
         }, loadProject: { _, _ in
             loads += 1
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, flushProject: { _ in XCTFail("A canceled drop must not flush for replacement") })
         coordinator.register(session, id: id, sourceURL: nil)
         coordinator.replaceProject(at: source, in: id)
@@ -729,7 +749,7 @@ final class ProjectWindowTests: XCTestCase {
         target.projectURL = source
         let session = ProjectWindowSession(state: state(prompt: "Receiving design"))
         let targetID = UUID(), receiverID = UUID()
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             closeStarted.fulfill()
             for await _ in gate.stream { break }
             state.projectURL = renamed
@@ -770,9 +790,9 @@ final class ProjectWindowTests: XCTestCase {
         let replaced = expectation(description: "Both windows replaced")
         replaced.expectedFulfillmentCount = 2
         var loads = 0
-        let coordinator = ProjectWindowCoordinator(readProject: { _ in project }, loadProject: { _, url in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, readProject: { _ in project }, loadProject: { _, url in
             loads += 1
-            let incoming = AppState()
+            let incoming = AppState(defaults: TestPreferences().defaults)
             incoming.projectURL = url
             return incoming
         }, flushProject: { _ in
@@ -803,7 +823,7 @@ final class ProjectWindowTests: XCTestCase {
         let project = archive(prompt: "Incoming work")
         let id = UUID()
         var loads = 0, closes = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: { state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { state in
             XCTAssertTrue(state === original)
             closes += 1
         }, readProject: { _ in
@@ -812,7 +832,7 @@ final class ProjectWindowTests: XCTestCase {
             return project
         }, loadProject: { _, _ in
             loads += 1
-            return AppState()
+            return AppState(defaults: TestPreferences().defaults)
         }, flushProject: { _ in XCTFail("Quitting must not commit an unfinished drop") })
         coordinator.register(session, id: id, sourceURL: nil)
         coordinator.replaceProject(at: source, in: id)
@@ -840,7 +860,7 @@ final class ProjectWindowTests: XCTestCase {
 
     @MainActor
     private func state(prompt: String) -> AppState {
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.messages = [ChatMessage(role: "user", content: prompt)]
         let revision = ProjectRevision(model: .bracket)
         state.revisions = [revision]

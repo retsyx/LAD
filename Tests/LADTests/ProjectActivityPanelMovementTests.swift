@@ -211,7 +211,7 @@ final class ProjectActivityPanelMovementTests: XCTestCase {
             }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-activity-move-\(UUID())")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            let loadedState = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: folder.appendingPathComponent("Autosave")))
+            let loadedState = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: folder.appendingPathComponent("Autosave")), defaults: TestPreferences().defaults)
             let user = ChatMessage(role: "user", content: "Review the rendered view")
             let renderEvent = ProjectActivityEvent(id: "project:tool:render", category: "tool", title: "lad_render", status: "completed",
                 output: "{\"content\":[{\"type\":\"image_path\",\"path\":\"/temporary/render.png\"}]}")

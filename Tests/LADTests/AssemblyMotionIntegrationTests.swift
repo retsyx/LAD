@@ -66,7 +66,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
     func testLatestPoseWinsAndCannotLeakAcrossRevisionsOrNewDesigns() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         var preview = PreviewMesh(vertices: [[0,0,0]], triangles: [[0,0,0]], edges: [], bounds: [-10,0,0,12,4,6],
                                   volume: 56, area: 112, solids: 2, faces: 12, buildSeconds: 0, threads: 1, stepPath: "motion-fixture")
@@ -103,7 +103,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
         for (saved, shown) in [(120.00000000000001, 120.0), (120.01, 0)] {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
             state.newProjectWithSubmittedRequest()
             var limited = motion
             limited.joints[0].limits = [0, 120]
@@ -136,7 +136,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
     func testJointControlsKeepAClosedMechanismInItsConfiguration() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         let linkage = PlanarLinkage.sliderCrank(at: 30)
         var preview = PreviewMesh(vertices: [[0,0,0]], triangles: [[0,0,0]], edges: [], bounds: [-20,-20,0,80,20,1],
@@ -300,7 +300,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         try ProjectStore.write(LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id,
                                          projectID: UUID(), projectName: "Saved mechanism"), to: url)
         ProjectPackage.clearSessionCache()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: EngineService.defaultPython)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: EngineService.defaultPython, defaults: TestPreferences().defaults)
         state.loadProject(try ProjectStore.read(from: url), from: url)
         let deadline = ContinuousClock.now + .seconds(45)
         while (state.isWorking || state.isSolvingAssembly), ContinuousClock.now < deadline {
@@ -310,7 +310,7 @@ final class AssemblyMotionIntegrationTests: XCTestCase {
         XCTAssertNil(state.error); XCTAssertNil(state.assemblyMotionError)
         XCTAssertEqual(state.assemblyPose?.positions, ["hinge": 90])
         XCTAssertFalse(try XCTUnwrap(state.assemblyPose).solidTransforms.isEmpty)
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let windowID = UUID()
         coordinator.register(state, id: windowID, sourceURL: url)
         state.setJointPosition("hinge", to: 35)

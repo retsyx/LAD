@@ -30,7 +30,7 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         let build = try await {
             let state = try design()
             closed = state
-            let coordinator = ProjectWindowCoordinator(), id = UUID()
+            let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults), id = UUID()
             coordinator.register(state, id: id, sourceURL: nil)
             state.printVersionView = true
             let build = try await startedBuild()
@@ -61,7 +61,7 @@ final class AppStateClosedPrintViewTests: XCTestCase {
         weak let released = closed
         var builds = [Build]()
         let closing = AsyncStream<Void>.makeStream()
-        let coordinator = ProjectWindowCoordinator(closeSession: { [weak released] state in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { [weak released] state in
             // Quitting starts while this one is still being saved.
             if state === released { for await _ in closing.stream { break } }
             await state.prepareToQuit()

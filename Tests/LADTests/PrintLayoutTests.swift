@@ -132,7 +132,7 @@ final class PrintLayoutTests: XCTestCase {
 
     @MainActor
     func testNewDesignsStartInTheOrdinaryViewAndTogglesStayLocal() {
-        let first = AppState(), second = AppState()
+        let first = AppState(defaults: TestPreferences().defaults), second = AppState(defaults: TestPreferences().defaults)
         XCTAssertFalse(first.printVersionView)
         XCTAssertFalse(first.printLayoutView)
         first.printVersionView = true

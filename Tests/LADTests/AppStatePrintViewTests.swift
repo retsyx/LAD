@@ -30,7 +30,7 @@ final class AppStatePrintViewTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: preview.stepPath).deletingLastPathComponent()) }
         XCTAssertEqual(preview.printVersion, true)
         let parts = try XCTUnwrap(preview.parts)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         defer { state.cancel() }
         let revision = ProjectRevision(model: model, preview: preview, partLayout: PartLayout(nodes: parts), parts: parts)
         state.revisions = [revision]

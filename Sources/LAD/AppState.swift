@@ -600,7 +600,7 @@ final class AppState {
              try $0.solve(positions: $1, screenPoint: $2)
          },
          geometryCache: CADGeometryCache? = CADGeometryCache.viewport,
-         defaults: UserDefaults = .standard, permissionController: AgentPermissionController? = nil) {
+         defaults: UserDefaults, permissionController: AgentPermissionController? = nil) {
         self.autosaveStore = autosaveStore
         self.defaults = defaults
         permissions = permissionController ?? .shared

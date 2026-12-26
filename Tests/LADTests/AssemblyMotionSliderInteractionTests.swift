@@ -147,7 +147,7 @@ final class AssemblyMotionSliderInteractionTests: XCTestCase {
             preview.assemblyPose = try motion.solve(parts: parts)
             let revision = ProjectRevision(model: ModelSpec(title: "Motion slider fixture", summary: "A continuous wheel",
                 units: "mm", script: "result = cq.Workplane('XY').box(1, 1, 1)\n"), preview: preview, parts: parts)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
             state.revisions = [revision]
             state.selectedRevisionID = revision.id
             state.mesh = preview

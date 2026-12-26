@@ -63,7 +63,7 @@ private struct ProjectWindowRoot: View {
     @Binding var request: ProjectWindowRequest?
     let coordinator: ProjectWindowCoordinator
     let recentProjects: RecentProjects
-    @StateObject private var session = ProjectWindowSession()
+    @StateObject private var session = ProjectWindowSession(state: AppState(defaults: .standard))
     @Environment(\.openWindow) private var openWindow
     @SceneStorage("projectWindowID") private var storedWindowID = UUID().uuidString
     @SceneStorage("projectFilePath") private var storedFilePath = ""
@@ -250,7 +250,7 @@ private struct ProjectCommands: Commands {
 
 @MainActor
 final class LADAppDelegate: NSObject, NSApplicationDelegate {
-    let projectWindows = ProjectWindowCoordinator()
+    let projectWindows = ProjectWindowCoordinator(defaults: .standard)
     let recentProjects = RecentProjects(initialURL: AppState.recentProjectURL(defaults: .standard))
     let helpWindow = LADHelpWindowController()
     private var isTerminating = false

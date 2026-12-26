@@ -168,7 +168,7 @@ final class ProjectAutosaveProfileTests: XCTestCase {
         }
 
         let appActor = ProjectAutosaveStore(rootDirectory: managedDirectory)
-        let state = AppState(autosaveStore: appActor)
+        let state = AppState(autosaveStore: appActor, defaults: TestPreferences().defaults)
         state.loadProject(try ProjectAutosaveStore.readProject(from: packageURL), from: packageURL)
         // Cancel synchronously before the deferred CAD replay task can run.
         // Saved recipes, chat and audit history remain intact for the save path.

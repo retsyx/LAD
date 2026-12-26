@@ -403,7 +403,7 @@ final class AppStateAssemblyGrabTests: XCTestCase {
 
     @MainActor
     private func coordinator() -> ProjectWindowCoordinator {
-        ProjectWindowCoordinator(saveUnsavedProject: { state in
+        ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { state in
             XCTFail("Grab fixture could not autosave: \(state.saveStatus ?? "unknown failure")")
             return false
         })

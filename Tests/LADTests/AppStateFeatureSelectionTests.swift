@@ -373,7 +373,7 @@ final class AppStateFeatureSelectionTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-feature-state-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), defaults: TestPreferences().defaults)
         let revision = ProjectRevision(model: .bracket, preview: preview(path: "initial-preview"), parts: parts())
         state.revisions = [revision]
         state.selectedRevisionID = revision.id

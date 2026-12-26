@@ -27,7 +27,7 @@ final class SaveNewLibraryOptionTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root); ProjectPackage.clearSessionCache() }
         let store = ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves"))
-        let state = AppState(autosaveStore: store, python: Self.python)
+        let state = AppState(autosaveStore: store, python: Self.python, defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         state.addInitialRevision()
         var library = state.library
@@ -92,7 +92,7 @@ final class SaveNewLibraryOptionTests: XCTestCase {
 
         // Reopened, the design shows the choice; unchecking it and cancelling keeps that.
         let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")),
-                                python: Self.python)
+                                python: Self.python, defaults: TestPreferences().defaults)
         reopened.loadProject(try ProjectStore.read(from: original), from: original)
         let deadline = ContinuousClock.now + .seconds(30)
         while !reopened.canSaveNew, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }

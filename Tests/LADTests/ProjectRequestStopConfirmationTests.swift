@@ -10,11 +10,11 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
     func testQuittingStopsOnlyRequestsInProgressAndSavesTheCanceledNote() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let working = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let working = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         working.newProject()
-        let finished = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let finished = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         finished.newProjectWithSubmittedRequest()
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("Both designs save at quit")
             return false
         })
@@ -40,9 +40,9 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
     func testOnlyClosingTheLastWindowOfADesignStopsItsRequestAndSavesTheCanceledNote() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProject()
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("The closed design saves")
             return false
         })
@@ -72,7 +72,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
         TestScreen.hold()
         _ = NSApplication.shared
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to close a window.") }
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         var stopped: AppState? = state
         var answers = [false, true]
         var asked = 0
@@ -122,7 +122,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
         let state = fixture.state()
         var answers = [false, true]
         var asked: [(url: URL, project: AppState)] = []
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("Both designs save")
             return false
         }, loadProject: { project, url in
@@ -169,7 +169,7 @@ final class ProjectRequestStopConfirmationTests: XCTestCase {
         let state = fixture.state()
         var answers = [false, true]
         var asked = 0
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("The closed design saves")
             return false
         }, confirmClose: { project, _ in

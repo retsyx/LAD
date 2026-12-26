@@ -512,7 +512,7 @@ final class PartsSidebarScrollTests: XCTestCase {
                 CADPart(solidIndex: $0, area: 6, volume: 1, bounds: [0,0,0,1,1,1], centroid: [0.5,0.5,0.5])
             })
             let revision = ProjectRevision(model: .bracket, preview: preview, partLayout: PartLayout(nodes: parts), parts: parts)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
             state.revisions = [revision]
             state.selectedRevisionID = revision.id
             state.mesh = preview

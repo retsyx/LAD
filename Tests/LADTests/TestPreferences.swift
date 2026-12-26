@@ -13,6 +13,11 @@ final class TestPreferences {
     }
 }
 
+extension ProjectWindowSession {
+    /// A session whose design has preferences of its own.
+    convenience init() { self.init(state: AppState(defaults: TestPreferences().defaults)) }
+}
+
 /// Keeps preferences in memory. A domain of a test's own would leave a file in
 /// the user's Library for good: removing the domain only empties the file, and
 /// the system can write a deleted one again later. The other accessors go

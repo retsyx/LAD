@@ -8,10 +8,10 @@ final class ProjectWindowUnsavedTests: XCTestCase {
     func testClosingUnrequestedProjectDoesNotCreateFileOrOfferQuitRecovery() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.saveDirectory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.saveDirectory), defaults: TestPreferences().defaults)
         state.start(restoringRecent: false)
         state.prompt = "An unsent first request"
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("A design without a submitted request must not need quit recovery")
             return false
         })
@@ -36,7 +36,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let original = fixture.directory.appendingPathComponent("Original.lad")
         let renamed = fixture.directory.appendingPathComponent("Renamed.lad")
         state.projectURL = original
-        let coordinator = ProjectWindowCoordinator(closeSession: { _ in }, saveUnsavedProject: { _ in true })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: { _ in }, saveUnsavedProject: { _ in true })
         let id = UUID()
         coordinator.register(state, id: id, sourceURL: original)
         state.projectURL = renamed
@@ -54,7 +54,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let state = fixture.state()
         var shouldQuit = false
         var requests: [ProjectWindowRequest] = []
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in shouldQuit })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in shouldQuit })
         coordinator.onReopenProjectWindow = { requests.append($0) }
         let id = UUID()
         coordinator.register(state, id: id, sourceURL: nil)
@@ -80,7 +80,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         weak let retained = state
         let identity = ObjectIdentifier(try XCTUnwrap(state))
         var offered: [ObjectIdentifier] = []
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { offered.append(ObjectIdentifier($0)); return true })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { offered.append(ObjectIdentifier($0)); return true })
         let id = UUID()
         coordinator.register(try XCTUnwrap(state), id: id, sourceURL: nil)
         coordinator.windowClosed(id)
@@ -101,7 +101,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let state = fixture.state()
         var saves = 0, prompts = 0
         let closed = expectation(description: "Last view saved")
-        let coordinator = ProjectWindowCoordinator(closeSession: {
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: {
             saves += 1
             await $0.prepareToQuit()
             closed.fulfill()
@@ -127,7 +127,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let gate = AsyncStream<Void>.makeStream()
         let started = expectation(description: "Closing save started")
         var prompts = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: {
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: {
             started.fulfill()
             for await _ in gate.stream { break }
             await $0.prepareToQuit()
@@ -158,7 +158,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         state.projectURL = source
         let closed = expectation(description: "Failed closing save completed")
         var prompts = 0, saves = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: {
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: {
             await $0.prepareToQuit()
             saves += 1
             if saves == 1 { closed.fulfill() }
@@ -191,7 +191,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
                                                 withIntermediateDirectories: false)
         let state = fixture.state()
         var prompts = 0
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in prompts += 1; return true })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in prompts += 1; return true })
         coordinator.register(state, id: UUID(), sourceURL: nil)
         await coordinator.prepareToQuit()
         XCTAssertFalse(state.hasUnsavedChanges)
@@ -210,7 +210,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
         let receiver = ProjectWindowSession()
         let closed = expectation(description: "Failed closing save completed")
         var saves = 0
-        let coordinator = ProjectWindowCoordinator(closeSession: {
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, closeSession: {
             await $0.prepareToQuit()
             saves += 1
             if saves == 1 { closed.fulfill() }
@@ -249,7 +249,7 @@ final class ProjectWindowUnsavedTests: XCTestCase {
 
         @MainActor
         func state() -> AppState {
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: saveDirectory))
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: saveDirectory), defaults: TestPreferences().defaults)
             state.start(restoringRecent: false)
             state.newProjectWithSubmittedRequest()
             state.prompt = "Latest unsaved draft"

@@ -226,8 +226,8 @@ final class ProjectActivityImageViewTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-activity-pane-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
-        let other = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("other")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
+        let other = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("other")), defaults: TestPreferences().defaults)
         let owner = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1000, height: 720),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
         let otherOwner = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 720),

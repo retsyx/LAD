@@ -5,7 +5,7 @@ import XCTest
 final class ProjectGridTests: XCTestCase {
     @MainActor
     func testInitialGridChangesDoNotSaveAPlaceholderOrLeakBetweenStates() {
-        let first = AppState(), second = AppState()
+        let first = AppState(defaults: TestPreferences().defaults), second = AppState(defaults: TestPreferences().defaults)
         XCTAssertTrue(first.showGrid)
         XCTAssertTrue(second.showGrid)
         first.showGrid = false

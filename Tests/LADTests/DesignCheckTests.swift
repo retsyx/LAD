@@ -33,7 +33,7 @@ final class DesignCheckTests: XCTestCase {
         }
 
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")),
-                             geometryCache: nil)
+                             geometryCache: nil, defaults: TestPreferences().defaults)
         defer { state.cancel() }
         let revision = ProjectRevision(model: ModelSpec(title: "Plate", summary: "Design check fixture.", units: "mm",
                                                         script: Self.program))

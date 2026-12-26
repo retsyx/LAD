@@ -10,7 +10,7 @@ final class AppStateRequestViewCaptureTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                             thumbnailRenderer: { _, _ in throw CancellationError() })
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
         defer { state.cancel() }
         let parts = [PartNode(id: "base", name: "Base", solidIndices: [0]), PartNode(id: "arm", name: "Arm", solidIndices: [1])]
         let motion = AssemblyMotion(grounded: ["base"], connectors: [

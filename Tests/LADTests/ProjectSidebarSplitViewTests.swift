@@ -214,7 +214,7 @@ final class ProjectSidebarSplitViewTests: XCTestCase {
             app.finishLaunching()
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-sidebar-native-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
             if !empty {
                 let parts = [PartNode(id: "body", name: "Body", solidIndices: [0])]
                 var preview = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0,0,0,1,1,1],

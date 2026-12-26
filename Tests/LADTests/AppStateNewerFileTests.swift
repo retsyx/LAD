@@ -360,7 +360,7 @@ final class AppStateNewerFileTests: XCTestCase {
     func testReopeningAnUntouchedClosedDesignShowsTheNewerFile() async throws {
         let fixture = try await Fixture(self)
         let state = fixture.state
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in
             XCTFail("Nothing was changed here")
             return false
         })
@@ -382,7 +382,7 @@ final class AppStateNewerFileTests: XCTestCase {
         let fixture = try await Fixture(self)
         let state = fixture.state
         var answers: [ProjectSaveConflictPrompt.Choice] = [.cancel, .keepBoth]
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: {
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: {
             await ProjectQuitSave.save($0, chooseAction: { _ in XCTFail("The newer file is the only problem"); return .cancel },
                                        resolveConflict: { _ in answers.removeFirst() })
         })
@@ -413,7 +413,7 @@ final class AppStateNewerFileTests: XCTestCase {
         // Another design can't be saved, and its question is answered with Cancel.
         let other = fixture.newState(savingIn: fixture.directory.appendingPathComponent("missing/folder", isDirectory: true))
         other.newProjectWithSubmittedRequest()
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in false })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in false })
         coordinator.register(state, id: UUID(), sourceURL: fixture.url)
         coordinator.register(other, id: UUID(), sourceURL: nil)
         let version = ProjectRevision(model: try await fixture.cachedModel("second"), parts: fixture.parts)
@@ -1275,7 +1275,7 @@ final class AppStateNewerFileTests: XCTestCase {
         let fixture = try await Fixture(self)
         let state = fixture.state
         let version = ProjectRevision(model: try await fixture.cachedModel("second"), parts: fixture.parts)
-        let coordinator = ProjectWindowCoordinator(saveUnsavedProject: { _ in true })
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults, saveUnsavedProject: { _ in true })
         let id = UUID(), otherID = UUID()
         let receiver = fixture.newState(); receiver.newProject()
         coordinator.register(state, id: id, sourceURL: fixture.url)

@@ -37,7 +37,7 @@ final class ViewportAssemblyGrabProfileTests: XCTestCase {
                 counter.solved(target: target, matrix: pose.solidTransforms[body] ?? AssemblyPose.identityTransform,
                                started: started, completed: ProcessInfo.processInfo.systemUptime)
                 return pose
-            })
+            }, defaults: TestPreferences().defaults)
         defer { state.cancel() }
         let revision = ProjectRevision(model: model, preview: preview, parts: parts)
         state.revisions = [revision]; state.selectedRevisionID = revision.id

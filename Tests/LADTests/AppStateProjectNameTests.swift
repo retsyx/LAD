@@ -8,7 +8,7 @@ final class AppStateProjectNameTests: XCTestCase {
         var changed = ModelSpec.bracket
         changed.title = "Latest enclosure design"
         let last = ProjectRevision(model: changed)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [first, last]
         state.selectedRevisionID = first.id
         XCTAssertEqual(state.current?.title, first.model.title)
@@ -20,7 +20,7 @@ final class AppStateProjectNameTests: XCTestCase {
 
     @MainActor
     func testHeaderKeepsActualCollisionFilenameThroughoutOrdinaryAutosavesAndFailures() {
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [ProjectRevision(model: .bracket)]
         state.projectURL = URL(fileURLWithPath: "/tmp/Workshop bracket (2).lad")
         XCTAssertEqual(state.projectDisplayName, "Workshop bracket (2)")
@@ -34,7 +34,7 @@ final class AppStateProjectNameTests: XCTestCase {
 
     @MainActor
     func testInitialPlaceholderCannotBeRenamedOrSaved() {
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         XCTAssertFalse(state.canRenameProject)
         XCTAssertThrowsError(try state.renameProject(to: "Should not be saved"))
         XCTAssertNil(state.projectName)
@@ -44,7 +44,7 @@ final class AppStateProjectNameTests: XCTestCase {
 
     @MainActor
     func testAutosaveURLAndHistoryChangesDoNotChangeInlineEditingIdentity() {
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         let identity = state.projectEditingID
         state.projectURL = URL(fileURLWithPath: "/tmp/Before.lad")
         state.projectURL = URL(fileURLWithPath: "/tmp/After.lad")

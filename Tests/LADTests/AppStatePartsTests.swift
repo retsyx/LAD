@@ -9,7 +9,7 @@ final class AppStatePartsTests: XCTestCase {
         let closed = ProjectRevision(model: .bracket,
                                     partLayout: PartLayout(nodes: folders, collapsedNodeIDs: ["case"]), parts: folders)
         let open = ProjectRevision(model: .bracket, partLayout: PartLayout(nodes: folders), parts: folders)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [closed, open]
         state.selectedRevisionID = closed.id
         XCTAssertNil(state.mesh)
@@ -29,7 +29,7 @@ final class AppStatePartsTests: XCTestCase {
             PartNode(id: "pcb", name: "PCB", solidIndices: [], children: [
                 PartNode(id: "board", name: "Board", solidIndices: [2])])]
         let revision = ProjectRevision(model: .bracket, partLayout: PartLayout(nodes: parts))
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         state.mesh = PreviewMesh(vertices: [], triangles: [], edges: [], bounds: [0, 0, 0, 1, 1, 1],
@@ -172,7 +172,7 @@ final class AppStatePartsTests: XCTestCase {
             PartNode(id: "base", name: "Base", solidIndices: [0]),
             PartNode(id: "lid", name: "Lid", solidIndices: [1])])]
         let revision = ProjectRevision(model: .bracket, parts: parts)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
 
@@ -190,7 +190,7 @@ final class AppStatePartsTests: XCTestCase {
         let arranged = [PartNode(id: "user-folder:fixture", name: "My assembly", solidIndices: [], children: [
             PartNode(id: "base", name: "Custom base", solidIndices: [0])])]
         let revision = ProjectRevision(model: .bracket, partLayout: PartLayout(nodes: arranged), parts: defaults)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
 
@@ -215,7 +215,7 @@ final class AppStatePartsTests: XCTestCase {
                                   volume: 1, area: 1, solids: 1, faces: 6, buildSeconds: 0, threads: 1,
                                   stepPath: "", parts: parts, brepPath: "/private/tmp/session/model.brep")
         let revision = ProjectRevision(model: .bracket, preview: preview, parts: parts)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
 
@@ -242,7 +242,7 @@ final class AppStatePartsTests: XCTestCase {
                                     hiddenSolids: [0], parts: parts)
         let history = [ChatMessage(role: "user", content: "Make the shell"),
                        ChatMessage(role: "assistant", content: "Created the shell")]
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.messages = history
         state.revisions = [first, second]
         state.selectedRevisionID = second.id

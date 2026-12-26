@@ -223,7 +223,7 @@ final class ProjectLibrarySearchTests: XCTestCase {
     private func pane() async throws -> Pane {
         TestScreen.hold()
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         try state.libraryConnection().update(try library(startingFrom: state.library))
         let pane = Pane(state: state)
@@ -547,7 +547,7 @@ final class ProjectLibrarySearchTests: XCTestCase {
         NSApplication.shared.appearance = NSAppearance(named: .aqua)
         defer { NSApplication.shared.appearance = appearance }
         let root = try temporaryDirectory()
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         var model = ModelSpec.bracket
         model.title = "A design whose name is far longer than the room the library pane's header has for it at any width"

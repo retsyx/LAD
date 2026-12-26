@@ -89,7 +89,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required to check the native composer.") }
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-composer-keys-\(UUID().uuidString)", isDirectory: true)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProject()
         state.isWorking = true // Queue without starting a Codex process or CAD worker.
         state.prompt = "Add vents"
@@ -208,7 +208,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
     @MainActor
     func testQueueGrowsByOneUniformRowPerRequestUntilItScrolls() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-queue-height-\(UUID().uuidString)", isDirectory: true)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         defer { try? FileManager.default.removeItem(at: directory) }
         state.newProject()
         state.isWorking = true // Queue without starting a Codex process or CAD worker.

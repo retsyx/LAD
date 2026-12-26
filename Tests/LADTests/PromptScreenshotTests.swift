@@ -29,7 +29,7 @@ final class PromptScreenshotTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-screenshot-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         // Teardown blocks run in reverse order, so the state stops before its directory is removed, even after a failure.
         addTeardownBlock { await state.prepareToQuit() }
         state.newProject()

@@ -214,7 +214,7 @@ final class AppStateAutosaveCoalescingTests: XCTestCase {
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-autosave-coalescing-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         }
 
         func cleanUp() {

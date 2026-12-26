@@ -10,7 +10,7 @@ final class ProjectLibraryViewerTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-viewer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root); ProjectPackage.clearSessionCache() }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults)
         state.newProject()
         return (state, root)
     }

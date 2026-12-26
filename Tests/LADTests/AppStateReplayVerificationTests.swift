@@ -113,7 +113,7 @@ final class AppStateReplayVerificationTests: XCTestCase {
         }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-replay-verification-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return (AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves"))), directory)
+        return (AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("autosaves")), defaults: TestPreferences().defaults), directory)
     }
 
     @MainActor

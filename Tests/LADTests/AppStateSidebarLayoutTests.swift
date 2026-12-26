@@ -6,7 +6,7 @@ final class AppStateSidebarLayoutTests: XCTestCase {
     func testDividerChangeAutosavesAndReopensWithoutARevision() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-sidebar-state-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         await state.prepareToQuit()
         let url = try XCTUnwrap(state.projectURL)
@@ -22,7 +22,7 @@ final class AppStateSidebarLayoutTests: XCTestCase {
         XCTAssertEqual(saved.partsPaneFraction, 0.61)
         XCTAssertTrue(saved.revisions.isEmpty)
 
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         reopened.loadProject(saved, from: url)
         XCTAssertEqual(reopened.partsPaneFraction, 0.61)
         reopened.newProject()
@@ -33,7 +33,7 @@ final class AppStateSidebarLayoutTests: XCTestCase {
 
     @MainActor
     func testSidebarPreferenceIsIndependentOfHistoryAndRejectsInvalidInput() {
-        let first = AppState(), second = AppState()
+        let first = AppState(defaults: TestPreferences().defaults), second = AppState(defaults: TestPreferences().defaults)
         first.setPartsPaneFraction(0.4)
         let revisions = [ProjectRevision(model: .bracket), ProjectRevision(model: .bracket)]
         first.revisions = revisions

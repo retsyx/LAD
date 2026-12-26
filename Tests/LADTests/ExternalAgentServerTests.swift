@@ -299,10 +299,10 @@ final class ExternalAgentServerTests: XCTestCase {
 
         let savedURL = try XCTUnwrap(state.projectURL)
         let saved = try ProjectStore.read(from: savedURL)
-        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), python: "/usr/bin/true")
+        let reopened = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), python: "/usr/bin/true", defaults: TestPreferences().defaults)
         reopened.loadProject(saved, from: savedURL)
         fixture.states.append(reopened)
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         coordinator.register(ProjectWindowSession(state: reopened), id: UUID(), sourceURL: savedURL)
         let freshServer = ExternalAgentServer(defaults: fixture.defaults, coordinator: coordinator)
         defer { freshServer.stop() }
@@ -1525,7 +1525,7 @@ final class ExternalAgentServerTests: XCTestCase {
     private final class Fixture {
         let directory: URL
         let defaults = TestPreferences().defaults
-        let coordinator = ProjectWindowCoordinator()
+        let coordinator = ProjectWindowCoordinator(defaults: TestPreferences().defaults)
         let server: ExternalAgentServer
         var states: [AppState] = []
         private var windows: [ObjectIdentifier: UUID] = [:]
@@ -1538,7 +1538,7 @@ final class ExternalAgentServerTests: XCTestCase {
 
         func addProject(python: String = "/usr/bin/true", rootDirectory: URL? = nil) throws -> AppState {
             let root = rootDirectory ?? directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: python, thumbnailRenderer: { _, _ in throw CancellationError() })
+            let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: python, thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
             state.newProject()
             coordinator.register(ProjectWindowSession(state: state), id: UUID(), sourceURL: nil)
             states.append(state)
@@ -1555,7 +1555,7 @@ final class ExternalAgentServerTests: XCTestCase {
 
         func open(_ url: URL) throws -> AppState {
             let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("Default", isDirectory: true)),
-                                 python: "/usr/bin/true", thumbnailRenderer: { _, _ in throw CancellationError() })
+                                 python: "/usr/bin/true", thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
             state.loadProject(try ProjectAutosaveStore.readProject(from: url), from: url)
             let window = UUID()
             coordinator.register(ProjectWindowSession(state: state), id: window, sourceURL: url)

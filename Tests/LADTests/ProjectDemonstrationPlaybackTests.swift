@@ -890,7 +890,7 @@ final class ProjectDemonstrationPlaybackTests: XCTestCase {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-demonstration-playback-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), python: "/missing/python",
-                             thumbnailRenderer: { _, _ in throw CancellationError() })
+                             thumbnailRenderer: { _, _ in throw CancellationError() }, defaults: TestPreferences().defaults)
             state.newProjectWithSubmittedRequest()
             let parts = parts, directory = directory
             let assembly = motion ? AssemblyMotion(grounded: ["base"], connectors: [

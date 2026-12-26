@@ -7,7 +7,7 @@ final class ProjectRevisionNameTests: XCTestCase {
     func testDefaultNamesUseHistoryPositionAndResetWithoutRenumberingOtherVersions() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         state.revisions = (0..<4).map { _ in ProjectRevision(model: .bracket) }
         let ids = state.revisions.map(\.id)
@@ -27,7 +27,7 @@ final class ProjectRevisionNameTests: XCTestCase {
     func testRenamingUnselectedVersionPreservesActiveGeometryHistoryAndTitleThenAutosaves() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest("Build an enclosure")
         let preview = preview()
         var firstModel = ModelSpec.bracket
@@ -97,7 +97,7 @@ final class ProjectRevisionNameTests: XCTestCase {
     func testInvalidNameOrMissingVersionLeavesExistingNamesAndSelectionUntouched() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProjectWithSubmittedRequest()
         let first = ProjectRevision(model: .bracket, name: "Initial design")
         let last = ProjectRevision(model: .bracket)

@@ -261,7 +261,7 @@ final class PromptImageAttachmentTests: XCTestCase {
     func testReplacingTheComposerScopeCannotAttachLateImageReadsToAnotherDesign() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         state.newProject()
         let old = state.projectDocumentID
         state.attachPromptImages([PromptImagePayload(data: try png(.systemRed))])

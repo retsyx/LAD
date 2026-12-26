@@ -8,7 +8,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         await state.prepareToQuit()
@@ -32,7 +32,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         try state.renameProject(to: "Future enclosure")
@@ -52,7 +52,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         try await state.saveProjectForQuit(to: fixture.directory.appendingPathComponent("Waiting copy.lad"))
@@ -70,7 +70,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         state.addInitialRevision()
@@ -94,7 +94,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         state.addInitialRevision()
@@ -117,7 +117,7 @@ final class AppStateRecentProjectTests: XCTestCase {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let recent = RecentProjects(defaults: fixture.defaults)
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory))
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: fixture.directory), defaults: TestPreferences().defaults)
         state.onRecentProjectChanged = { recent.record($0, replacing: $1) }
         state.newProjectWithSubmittedRequest()
         state.addInitialRevision()

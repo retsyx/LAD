@@ -563,7 +563,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
             })
             let revision = ProjectRevision(model: ModelSpec(title: "Parts interaction fixture", summary: "Native row clicks",
                 units: "mm", script: "result = cq.Workplane('XY').box(1, 1, 1)\n"), preview: preview, parts: parts)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
             state.revisions = [revision]
             state.selectedRevisionID = revision.id
             state.mesh = preview

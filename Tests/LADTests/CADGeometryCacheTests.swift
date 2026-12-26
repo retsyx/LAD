@@ -193,7 +193,7 @@ final class CADGeometryCacheTests: XCTestCase {
         let cached = try preview()
         await cache.store(cached, for: spec, python: python).value
         let root = try temporaryFolder("autosaves")
-        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: python, geometryCache: cache)
+        let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: root), python: python, geometryCache: cache, defaults: TestPreferences().defaults)
         defer { state.cancel() }
         var renamed = try XCTUnwrap(cached.parts)
         renamed[0].name = "Lid"
@@ -233,7 +233,7 @@ final class CADGeometryCacheTests: XCTestCase {
 
         func session() async throws -> (design: PreviewMesh, printing: PreviewMesh) {
             let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")),
-                                 geometryCache: cache)
+                                 geometryCache: cache, defaults: TestPreferences().defaults)
             defer { state.cancel() }
             state.revisions = [revision]
             state.selectedRevisionID = revision.id
@@ -292,7 +292,7 @@ final class CADGeometryCacheTests: XCTestCase {
         // verified, so only a cached display arrives already validated.
         func session(_ cache: CADGeometryCache) async throws -> PreviewMesh {
             let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")),
-                                 geometryCache: cache)
+                                 geometryCache: cache, defaults: TestPreferences().defaults)
             defer { state.cancel() }
             let revision = ProjectRevision(model: spec)
             state.revisions = [revision]
@@ -406,7 +406,7 @@ final class CADGeometryCacheTests: XCTestCase {
             return try XCTUnwrap(state.mesh)
         }
         func session() throws -> AppState {
-            AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")), geometryCache: cache)
+            AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: try temporaryFolder("autosaves")), geometryCache: cache, defaults: TestPreferences().defaults)
         }
 
         let attacker = try session()

@@ -193,7 +193,7 @@ final class AppStateSaveConflictTests: XCTestCase {
         init() throws {
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-save-conflict-\(UUID())")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
         }
         func cleanUp() {
             state.cancel()

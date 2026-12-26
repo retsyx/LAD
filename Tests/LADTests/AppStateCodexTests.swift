@@ -55,7 +55,7 @@ final class AppStateCodexTests: XCTestCase {
 
     @MainActor
     func testIndependentProjectStateKeepsItsOwnSelectionAndPerModelMemory() {
-        let first = AppState(), second = AppState()
+        let first = AppState(defaults: TestPreferences().defaults), second = AppState(defaults: TestPreferences().defaults)
         first.selectCodexModel("project-only-a")
         first.selectCodexReasoningEffort("high")
         second.selectCodexModel("project-only-b")
@@ -79,7 +79,7 @@ final class AppStateCodexTests: XCTestCase {
 
     @MainActor
     func testCatalogNormalizationWaitsForProjectRestoreBeforeChangingOrSavingState() {
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.normalizeCodexSelection()
         XCTAssertEqual(state.codexSettings, CodexProjectSettings())
         XCTAssertNil(state.projectURL)

@@ -298,7 +298,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
             _ = NSApplication.shared
             directory = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-version-picker-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory))
+            state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: TestPreferences().defaults)
             state.revisions = (1...3).map { index in
                 ProjectRevision(model: ModelSpec(title: "Enclosure generation \(index)", summary: "Version naming fixture",
                     units: "mm", script: "result = cq.Workplane('XY').box(\(index), 4, 5)\n"))

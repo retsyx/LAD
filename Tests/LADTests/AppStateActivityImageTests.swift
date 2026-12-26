@@ -192,7 +192,7 @@ final class AppStateActivityImageTests: XCTestCase {
 
         @MainActor
         func state(_ name: String = "design") -> AppState {
-            AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent(name, isDirectory: true)))
+            AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent(name, isDirectory: true)), defaults: TestPreferences().defaults)
         }
 
         func cleanUp() { try? FileManager.default.removeItem(at: directory) }

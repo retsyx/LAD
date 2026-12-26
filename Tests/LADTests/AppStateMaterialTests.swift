@@ -130,7 +130,7 @@ final class AppStateMaterialTests: XCTestCase {
             PartNode(id: "lid", name: "Lid", solidIndices: [1])]),
             PartNode(id: "board", name: "Board", solidIndices: [2])]
         let revision = ProjectRevision(model: .bracket, partLayout: PartLayout(nodes: parts), parts: parts)
-        let state = AppState()
+        let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         return state

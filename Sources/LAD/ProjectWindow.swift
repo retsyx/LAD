@@ -28,8 +28,8 @@ final class ProjectWindowSession: ObservableObject {
     @Published var state: AppState
     @Published var sourceURL: URL?
 
-    init(state: AppState? = nil) {
-        self.state = state ?? AppState()
+    init(state: AppState) {
+        self.state = state
     }
 
     fileprivate var canReceiveInitialProject: Bool {
@@ -141,7 +141,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         guard !isQuitting, let opening = onReopenProjectWindow else {
             throw LADError.message("Open a LAD design window before creating another design.")
         }
-        let state = AppState()
+        let state = AppState(defaults: defaults)
         state.newProject()
         let request = ProjectWindowRequest()
         reopeningStates[request.id] = state
@@ -158,17 +158,13 @@ final class ProjectWindowCoordinator: ObservableObject {
 
     static let openWindowsDefaultsKey = "projectWindowsOpen"
 
-    init(defaults: UserDefaults = .standard,
+    init(defaults: UserDefaults,
          closeSession: @escaping @MainActor (AppState) async -> Void = { await $0.prepareToQuit() },
          saveUnsavedProject: @escaping @MainActor (AppState) async -> Bool = { await ProjectQuitSave.save($0) },
          readProject: @escaping @Sendable (URL) async throws -> LADProject = { url in
              try await Task.detached { try ProjectAutosaveStore.readProject(from: url) }.value
          },
-         loadProject: @escaping @MainActor (LADProject, URL) -> AppState = { project, url in
-             let state = AppState()
-             state.loadProject(project, from: url)
-             return state
-         },
+         loadProject: (@MainActor (LADProject, URL) -> AppState)? = nil,
          loadExistingProject: @escaping @MainActor (AppState, LADProject, URL) -> Void = { state, project, url in
              state.loadProject(project, from: url)
          },
@@ -181,7 +177,11 @@ final class ProjectWindowCoordinator: ObservableObject {
         self.closeSession = closeSession
         self.saveUnsavedProject = saveUnsavedProject
         self.readProject = readProject
-        self.loadProject = loadProject
+        self.loadProject = loadProject ?? { project, url in
+            let state = AppState(defaults: defaults)
+            state.loadProject(project, from: url)
+            return state
+        }
         self.loadExistingProject = loadExistingProject
         self.flushProject = flushProject
         self.confirmClose = confirmClose
