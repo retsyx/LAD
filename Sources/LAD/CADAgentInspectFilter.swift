@@ -18,10 +18,6 @@ struct CADAgentInspectFilter {
 
     static let argumentNames: Set<String> = ["partIDs", "types", "near", "direction", "radius", "area", "length"]
 
-    var isEmpty: Bool {
-        solids == nil && types == nil && near == nil && direction == nil && radius == nil && area == nil && length == nil
-    }
-
     /// Validates the filters `kind` supports. Part IDs resolve against `parts`.
     init(_ values: [String: Any], kind: String, parts: [PartNode]) throws {
         func fail(_ message: String) -> LADError { .message(message) }
