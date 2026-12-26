@@ -421,8 +421,8 @@ the app also serves MCP Streamable HTTP at `http://127.0.0.1:<port>/mcp`
 explicit design/task IDs, an isolated worker per task, binary file uploads,
 and opaque task file IDs. `lad_build.programID` refers to an uploaded program;
 other file arguments refer to opaque IDs rather than host paths. Authenticated
-downloads expose task results without a shared filesystem. See the root
-[External agents guide](../README.md#external-agents) for connection and workflow
+downloads expose task results without a shared filesystem. See the
+[External agents guide](../BUILDING.md#external-agents) for connection and workflow
 details.
 
 The iterative `lad_mesh_*` tools keep immutable reference evidence and private
@@ -496,7 +496,7 @@ External tools are user-managed. The bundled CAD baseline needs no extra install
 Before an optional download or installation, Codex calls `lad_request_permission`
 with a specific operation and reason. The tool returns a decision only; it never
 installs or executes anything. After an allowed decision, Codex performs the
-operation in an isolated temporary environment inside its task workspace. Each
+operation in an isolated environment inside its task workspace. Each
 new proposed operation must query the design's current choice, even after a
 previous always-allow or always-deny result. Saved chat/audit decisions are not
 grants. The user can change the design's choice at any time, which answers pending
@@ -505,15 +505,18 @@ commands end at once.
 Denied/canceled requests authorize nothing; do not rephrase or retry the same operation
 without new user direction. The shared runtime, global settings,
 original files and paths outside the workspace stay protected. The final CAD
-program must replay with bundled dependencies only; task environments disappear
-with the design's task workspace when the design closes. Permission requests and results use the ordinary tool audit. Codex is instructed
+program must replay with bundled dependencies only. Task environments stay in the
+workspace of the design's agent session, also after the design closes, and are
+removed once LAD drops that session, as after 30 days without use. A design
+without a file keeps its workspace only while open. Permission requests and
+results use the ordinary tool audit. Codex is instructed
 to use `lad_import` only for pre-existing external inputs and faithful conversions
 of user sources, never geometry it creates or modifies as part of the design,
 including LAD exports or newly authored SDF/mesh outputs. Generated geometry must
 remain in the complete replayable CAD program. Required reference geometry and
 provenance snapshots can be retained for portable replay and audit; native
-preview/STEP/BREP/render outputs remain temporary. See the main README for the
-optional Tool Activity pane, which is hidden by default.
+preview/STEP/BREP/render outputs remain temporary. See [BUILDING.md](../BUILDING.md)
+for the optional Tool Activity pane, which is hidden by default.
 
 OpenCascade can hide a failed shell, fillet or Boolean by raising an edge's or
 vertex's own tolerance to the size of the failure, and its checks then pass.
@@ -551,18 +554,32 @@ iterator over `Poly_Array1OfTriangle`. Both preserve the same vertices,
 face-local boundaries, oriented winding, quality tolerances, and per-solid
 ownership.
 
-The first mesh triangulates every face with Watson except large, densely trimmed
-spheres, tori and other surfaces of revolution, which Delabella meshes in the same
-native model, so edges keep one discretization. Watson triangulates a face's trim
-nodes before inserting its interior nodes, and took 1.5 s on one such sphere zone
-where Delabella took milliseconds. The symmetric grid cells of these surfaces shade
-alike under either triangulator. On twisted splines Delabella's different diagonals
-steer surface refinement elsewhere and left some cells visibly worse, so splines
-stay with Watson. Delabella never meshes planes, where it crashed, or extrusions,
+The first mesh triangulates every face with Watson except three kinds, which are
+meshed in the same native model, so edges keep one discretization: large, densely
+trimmed surfaces of revolution, large splines and planes with many trim nodes.
+
+Delabella meshes large, densely trimmed spheres, tori and other surfaces of
+revolution. Watson triangulates a face's trim nodes before inserting its interior
+nodes, and took 1.5 s on one such sphere zone where Delabella took milliseconds.
+The symmetric grid cells of these surfaces shade alike under either triangulator.
+On twisted splines Delabella's different diagonals steer surface refinement
+elsewhere and left some cells visibly worse, so it takes no splines in the first
+mesh. Nor does it take planes, on some of which it does not finish, or extrusions,
 which it leaves without triangles.
 
+Large B-spline faces trimmed by exactly their parameter rectangle get a structured
+mesh, because Watson inserts their many interior nodes one at a time. NumPy
+evaluates the surface on a grid of parameter lines inside the rectangle, and a ring
+of triangles joins the grid to the native nodes of each edge. A sheared chart that
+closes at a seam, as on a helical sweep, is meshed in strips between rows of nodes
+shifted along the shear instead, since its grid cells would be slivers. Both are
+verified against the exact surface and aim well inside the native deflection and
+angle, so that they look no worse. Watson meshes faces with fewer than 60 boundary nodes or 1,000 grid nodes,
+located instances, and faces whose structured mesh does not verify. Retries use no
+structured meshes.
+
 Planes with at least 4,000 trim nodes, such as perforated plates, are
-triangulated in NumPy instead. Watson's time grows with the square of a plane's
+triangulated in NumPy. Watson's time grows with the square of a plane's
 trim nodes and reached a minute for 1,600 holes; Delabella is fast on some hole
 layouts and does not finish on others. The NumPy triangulation is constrained
 Delaunay over the same edge discretization, takes time about proportional to the
@@ -585,8 +602,8 @@ original angle before a finer boundary angle, which multiplies the triangles of
 long curved trims. No face may
 stay coarser than the setting that passes, so a finer angle or deflection remeshes
 the whole group, but a finer angle only once the failed face passes it alone, with
-the edges its patch would give it. A face whose first mesh used Delabella then
-tries Watson alone at the original angle.
+the edges its patch would give it. A face whose first mesh used Delabella or was
+structured then tries Watson alone at the original angle.
 
 Some faces fold at every one of these settings: spheres and cones trimmed close
 to their pole or apex, and strongly twisted or waved splines. As a last attempt
