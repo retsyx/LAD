@@ -27,7 +27,7 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertEqual(restored.revisions[1].hiddenSolids, [0])
         XCTAssertEqual(restored.messages, value.messages)
         XCTAssertEqual(restored.revisions[0].partLayout?.nodes, restored.revisions[0].parts)
-        XCTAssertNil(restored.revisions[0].preview?.parts)
+        XCTAssertNil(restored.revisions[0].preview)
     }
 
     func testRejectsInvalidCollapsedFolderReferences() throws {
@@ -129,10 +129,8 @@ final class ProjectStoreTests: XCTestCase {
         XCTAssertTrue(restored.revisions.allSatisfy { $0.preview == nil })
         var withoutGeometry = original
         withoutGeometry.revisions[0].preview = nil
-        withoutGeometry.revisions[1].preview?.triangleSolids = nil
         let decoded = try roundtrip(withoutGeometry)
-        XCTAssertNil(decoded.revisions[0].preview)
-        XCTAssertNil(decoded.revisions[1].preview?.triangleSolids)
+        XCTAssertTrue(decoded.revisions.allSatisfy { $0.preview == nil })
     }
 
     func testProjectZIPCompressesSourceAssetsAndPreservesCompleteContents() throws {
