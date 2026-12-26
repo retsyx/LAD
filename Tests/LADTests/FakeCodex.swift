@@ -323,7 +323,7 @@ def run_scenario():
     leash=subprocess.Popen(['/bin/sh','-c','read -r _; kill -KILL -- "-$0"',str(child.pid)],stdin=subprocess.PIPE,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     if CONFIG['inheritOutput']:
-        subprocess.Popen(['/bin/sleep','3'],stdout=sys.stdout,stderr=sys.stderr)
+        subprocess.Popen(['/bin/sleep','10'],stdout=sys.stdout,stderr=sys.stderr)
     errors=[]
     def drain_errors():
         for chunk in iter(lambda:child.stderr.read(16384),b''):

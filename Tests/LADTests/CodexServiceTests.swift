@@ -607,13 +607,22 @@ final class CodexServiceTests: XCTestCase {
     @MainActor
     func testCancellationDoesNotWaitForDescendantPipeEOF() async throws {
         // A shell's child inherits stdout and outlives its parent. Cancellation must still return.
-        let fixture = try FakeCodex(body: "/bin/sleep 3 &\nwait")
+        // The mock app-server starts that child before it passes this message on.
+        let fixture = try FakeCodex(body: """
+        /bin/sleep 10 &
+        printf '%s\\n' \(shellLiteral(try event("item.completed", id: "ready", text: "Waiting for the design operation.")))
+        wait
+        """)
         defer { fixture.remove() }
+        let ready = expectation(description: "The child that holds the output runs")
         let service = CodexService()
         let task = Task {
-            try await service.generate(prompt: "Make a box", current: nil, history: [], executable: fixture.executable.path, model: "", onProgress: { _ in })
+            try await service.generate(prompt: "Make a box", current: nil, history: [], executable: fixture.executable.path, model: "",
+                                       onProgress: { _ in }, onMessage: { if $0.id == "ready" { ready.fulfill() } },
+                                       python: "/usr/bin/true")
         }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        defer { task.cancel() }
+        await fulfillment(of: [ready], timeout: 10)
         let start = Date()
         service.cancel()
         do {
@@ -641,7 +650,7 @@ final class CodexServiceTests: XCTestCase {
                                        executable: fixture.executable.path, model: "", onProgress: { _ in },
                                        onMessage: { message in
                 if message.id == "ready" { ready.fulfill() }
-            })
+            }, python: "/usr/bin/true")
         }
         defer { task.cancel() }
         await fulfillment(of: [ready], timeout: 3)

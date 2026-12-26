@@ -111,7 +111,8 @@ final class CodexModelCatalogTests: XCTestCase {
         let catalog = CodexModelCatalog()
         let task = Task { await catalog.refresh(executable: fake.executable.path) }
         let deadline = Date().addingTimeInterval(10)
-        while !FileManager.default.fileExists(atPath: fake.requests.path), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        while !FileManager.default.fileExists(atPath: fake.hanging.path), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fake.hanging.path))
         let start = Date()
         await catalog.refresh(executable: "/nonexistent/other-codex")
         await task.value
@@ -158,6 +159,8 @@ private struct FakeCatalog {
     let directory: URL
     let executable: URL
     let requests: URL
+    /// Exists once a program that hangs has started its child.
+    let hanging: URL
 
     init(responses: [Data], configuration: Data?, hang: Bool = false, exitEarly: Bool = false) throws {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -166,7 +169,7 @@ private struct FakeCatalog {
         if exitEarly {
             script = "exit 1\n"
         } else if hang {
-            script += "/bin/sleep 10 &\nwait\n"
+            script += "/bin/sleep 10 &\n: > \"$0.hanging\"\nwait\n"
         } else {
             script += "printf '%s\\n' '{\"id\":1,\"result\":{}}'\n" + read // initialized
             for response in responses {
@@ -185,6 +188,7 @@ private struct FakeCatalog {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         executable = directory.appendingPathComponent("codex")
         requests = directory.appendingPathComponent("codex.requests")
+        hanging = directory.appendingPathComponent("codex.hanging")
         try Data(("#!/bin/sh\n" + script).utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
     }
