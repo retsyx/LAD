@@ -29,15 +29,29 @@ final class CADRuntimeManager: ObservableObject {
         self.installationRoot = installationRoot ?? Self.defaultInstallationRoot
     }
 
-    static var bundledPayloadDirectory: URL {
+    /// The payload inside the app. Nil outside of one, as in tests.
+    private static var packagedPayloadDirectory: URL? {
         let packaged = ResourcePaths.root.appendingPathComponent("CADRuntime", isDirectory: true)
-        if FileManager.default.fileExists(atPath: packaged.appendingPathComponent("manifest.json").path) { return packaged }
-        return ResourcePaths.root.appendingPathComponent(".build/cad-runtime/\(CADRuntimePayload.hostArchitecture)", isDirectory: true)
+        return FileManager.default.fileExists(atPath: packaged.appendingPathComponent("manifest.json").path) ? packaged : nil
     }
 
+    private static var checkoutRuntimeDirectory: URL {
+        ResourcePaths.root.appendingPathComponent(".build/cad-runtime", isDirectory: true)
+    }
+
+    static var bundledPayloadDirectory: URL {
+        packagedPayloadDirectory ?? checkoutRuntimeDirectory.appendingPathComponent(CADRuntimePayload.hostArchitecture, isDirectory: true)
+    }
+
+    /// Only the app installs runtimes among the user's files. What runs from a
+    /// checkout, such as the tests, keeps its own beside the checkout's payload.
     static var defaultInstallationRoot: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("LAD/Runtimes", isDirectory: true)
+        guard packagedPayloadDirectory == nil else {
+            return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("LAD/Runtimes", isDirectory: true)
+        }
+        // A worktree can link to the payload of another checkout.
+        return checkoutRuntimeDirectory.resolvingSymlinksInPath().appendingPathComponent("installed", isDirectory: true)
     }
 
     static var defaultPythonPath: String {

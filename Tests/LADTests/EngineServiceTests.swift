@@ -3,7 +3,7 @@ import XCTest
 @testable import LAD
 
 /// Opt-in tests need the local CAD runtime and permission to start macOS's
-/// sandbox, so ordinary swift test remains independent of native dependencies.
+/// sandbox.
 final class EngineServiceTests: XCTestCase {
     @MainActor
     func testCandidateValidationSurvivesFinalMetadataAndProjectRoundtrip() async throws {

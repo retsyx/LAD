@@ -17,7 +17,8 @@ the asset into subsequent script revisions. A minimal imported model program is
 For development, `Scripts/setup.sh` prepares the pinned standalone Python and
 CAD payload under `.build/cad-runtime/arm64`. The app
 provisions its own versioned runtime under `~/Library/Application Support/LAD/Runtimes`
-from that payload and does not depend on the checkout.
+from that payload and does not depend on the checkout. Tests, and LAD started with
+`swift run`, install theirs in `.build/cad-runtime/installed` instead.
 
 Provisioning compiles every Python module of the private installed runtime to
 bytecode once, except the packages' own tests, and checks that CadQuery builds a

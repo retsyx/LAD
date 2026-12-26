@@ -73,6 +73,27 @@ final class CADRuntimeManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testOnlyThePackagedAppInstallsRuntimesAmongTheUsersFiles() throws {
+        let user = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first).path + "/"
+        XCTAssertFalse(CADRuntimeManager.defaultInstallationRoot.path.hasPrefix(user))
+        XCTAssertFalse(EngineService.defaultPython.hasPrefix(user))
+
+        let resources = try temporaryFolder()
+        let former = ProcessInfo.processInfo.environment["LAD_ROOT"]
+        setenv("LAD_ROOT", resources.path, 1)
+        defer {
+            if let former { setenv("LAD_ROOT", former, 1) } else { unsetenv("LAD_ROOT") }
+            try? FileManager.default.removeItem(at: resources)
+        }
+        XCTAssertFalse(CADRuntimeManager.defaultInstallationRoot.path.hasPrefix(user))
+        let packaged = resources.appendingPathComponent("CADRuntime", isDirectory: true)
+        try FileManager.default.createDirectory(at: packaged, withIntermediateDirectories: false)
+        try writeManifest(in: packaged)
+        XCTAssertEqual(CADRuntimeManager.bundledPayloadDirectory.path, packaged.path)
+        XCTAssertEqual(CADRuntimeManager.defaultInstallationRoot.path, user + "LAD/Runtimes")
+    }
+
+    @MainActor
     func testOfflineInstallationCoalescesAndSurvivesPayloadRemoval() async throws {
         let payload = CADRuntimeManager.bundledPayloadDirectory
         guard FileManager.default.fileExists(atPath: payload.appendingPathComponent("manifest.json").path) else {
