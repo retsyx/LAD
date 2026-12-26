@@ -4,7 +4,7 @@ import SceneKit
 import simd
 
 /// SceneKit node categories drawn by the viewport's scene passes. Hit testing
-/// queries `faces` only.
+/// queries `pickableFaces` and, while a cut is shown, `sectionCaps`.
 enum CADViewportCategory {
     static let faces = 1
     static let decorations = 2
