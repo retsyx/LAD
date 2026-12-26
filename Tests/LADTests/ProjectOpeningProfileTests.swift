@@ -44,6 +44,8 @@ final class ProjectOpeningProfileTests: XCTestCase {
         let folder = URL(fileURLWithPath: try XCTUnwrap(preview.brepPath)).deletingLastPathComponent()
         let retained = URL(fileURLWithPath: "/tmp/lad-opening-\(UUID().uuidString)")
         try FileManager.default.copyItem(at: folder, to: retained)
+        // The build deleted its request and inputs. Scripts/profile-worker.py runs them again.
+        try EngineService.stageProgram(revision.model, print: false, into: retained).write(to: retained)
         print("LAD_PROFILE_ARTIFACTS \(retained.path)")
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required.") }
         let app = NSApplication.shared

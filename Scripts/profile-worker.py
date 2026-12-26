@@ -2,6 +2,7 @@
 """Profile a retained ProjectOpeningProfileTests build using LAD's bundled Python.
 
 Usage: <managed-python> Scripts/profile-worker.py /tmp/lad-opening-<id>
+The design's program runs outside LAD's sandbox: profile only a design you trust.
 All outputs stay in that temporary build directory. Timings are nested, not additive.
 """
 import argparse

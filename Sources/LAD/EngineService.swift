@@ -473,9 +473,9 @@ final class EngineService {
     /// Stage a program's imported geometry beside a request in `folder` and
     /// return the request building it. `copy` stages a validated native copy
     /// of an input, given its bytes, format and file stem, and names it.
-    nonisolated private static func stageProgram(_ spec: ModelSpec, print: Bool, validateInputs: Bool = false,
-                                                 checking: Bool = false, into folder: URL,
-                                                 copy: (Data, String, String) -> String? = { _, _, _ in nil })
+    nonisolated static func stageProgram(_ spec: ModelSpec, print: Bool, validateInputs: Bool = false,
+                                         checking: Bool = false, into folder: URL,
+                                         copy: (Data, String, String) -> String? = { _, _, _ in nil })
         throws -> EngineWorkerRequest {
         var sourceAsset: String?, sourceCopy: String?
         if let source = spec.sourceSTEP {
