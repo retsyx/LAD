@@ -30,7 +30,7 @@ final class ProjectResponseViewTests: XCTestCase {
         fixture.state.prompt = ""
         let clearedEditor = try await composer(in: fixture.host, showing: "")
         XCTAssertTrue(clearedEditor === editor)
-        try capture(fixture.host, to: "/tmp/lad-conversation-reply-ui.png")
+        try capture(fixture.host, named: "conversation-reply-ui")
         editor.insertText("Rounded lettering, please.", replacementRange: NSRange(location: 0, length: 0))
         XCTAssertEqual(fixture.state.prompt, "Rounded lettering, please.",
             "Typing a reply must update the ordinary composer binding.")
@@ -46,7 +46,7 @@ final class ProjectResponseViewTests: XCTestCase {
         await Task.yield()
         let editor = try await composer(in: fixture.host, showing: fixture.draft)
         XCTAssertTrue(editor.isEditable)
-        try capture(fixture.host, to: "/tmp/lad-conversation-error-ui.png")
+        try capture(fixture.host, named: "conversation-error-ui")
         editor.setSelectedRange(NSRange(location: (fixture.draft as NSString).length, length: 0))
         editor.insertText(" I can retry with a simpler request.", replacementRange: editor.selectedRange())
         XCTAssertEqual(fixture.state.prompt, fixture.draft + " I can retry with a simpler request.")
@@ -54,13 +54,12 @@ final class ProjectResponseViewTests: XCTestCase {
     }
 
     @MainActor
-    private func capture(_ host: NSView, to path: String) throws {
+    private func capture(_ host: NSView, named name: String) throws {
         host.layoutSubtreeIfNeeded()
         host.window?.displayIfNeeded()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: path))
+        try TestRender.write(bitmap, named: name)
     }
 
     @MainActor

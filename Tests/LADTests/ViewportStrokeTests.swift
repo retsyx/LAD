@@ -232,14 +232,14 @@ final class ViewportStrokeTests: XCTestCase {
         view.layout()
         try await ready(view)
         let baseline = try await CADAgentRenderer.capturePNG(view: view)
-        try baseline.write(to: URL(fileURLWithPath: "/tmp/lad-edge-baseline.png"))
+        try TestRender.write(baseline, named: "edge-baseline")
         try assertCircularCoverage(baseline, radius: 14, view: view, gold: false, label: "Baseline inner edge")
 
         let position = view.projectPoint(SCNVector3(-18, 0, 0))
         view.mouseMoved(with: try mouse(.mouseMoved, at: NSPoint(x: CGFloat(position.x), y: CGFloat(position.y))))
         XCTAssertEqual(seeds(in: view).map(\.channel), [.hoveredEdge])
         let hovered = try await CADAgentRenderer.capturePNG(view: view)
-        try hovered.write(to: URL(fileURLWithPath: "/tmp/lad-edge-hover.png"))
+        try TestRender.write(hovered, named: "edge-hover")
         try assertCircularCoverage(hovered, radius: 14, view: view, gold: false, label: "Unselected inner edge during hover")
         try assertCircularCoverage(hovered, radius: 18, view: view, gold: true, label: "Hovered outer edge")
 
@@ -247,7 +247,7 @@ final class ViewportStrokeTests: XCTestCase {
                     selectedSolids: [], hiddenSolids: [], projection: .isometric, solidColors: colors,
                     selectedFeatures: [CADFeatureID(kind: .edge, solidIndex: 0, localIndex: 0)])
         let selected = try await CADAgentRenderer.capturePNG(view: view)
-        try selected.write(to: URL(fileURLWithPath: "/tmp/lad-edge-selected.png"))
+        try TestRender.write(selected, named: "edge-selected")
         try assertCircularCoverage(selected, radius: 14, view: view, gold: false, label: "Unselected inner edge during selection")
         try assertCircularCoverage(selected, radius: 18, view: view, gold: true, label: "Selected outer edge")
         XCTAssertNotEqual(baseline, hovered, "Hover must be visible in an actual native viewport capture.")

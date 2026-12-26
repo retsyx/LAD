@@ -22,7 +22,7 @@ final class CADAgentRendererTests: XCTestCase {
         let overrideCounts = dominantColors(try XCTUnwrap(NSBitmapImageRep(data: overridden)))
         XCTAssertEqual(overrideCounts.red, 0)
         XCTAssertGreaterThan(overrideCounts.green, counts.green)
-        try authored.write(to: URL(fileURLWithPath: "/private/tmp/lad-agent-part-colors.png"))
+        try TestRender.write(authored, named: "agent-part-colors")
     }
 
     @MainActor

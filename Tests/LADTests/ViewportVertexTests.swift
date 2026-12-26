@@ -29,7 +29,7 @@ final class ViewportVertexTests: XCTestCase {
         XCTAssertEqual(hovered.buffer.vertexCount, 1)
         let center = hovered.buffer
         let hover = try await CADAgentRenderer.capturePNG(view: view)
-        try hover.write(to: URL(fileURLWithPath: "/tmp/lad-vertex-hover.png"))
+        try TestRender.write(hover, named: "vertex-hover")
         XCTAssertGreaterThan(try markerPixels(hover, around: point, in: view), 35,
                              "A cloned native agent capture must contain the hovered dot, including its screen-size uniforms.")
 
@@ -39,7 +39,7 @@ final class ViewportVertexTests: XCTestCase {
         XCTAssertTrue(seeds(in: view).first?.buffer === center)
         XCTAssertEqual(seeds(in: view).map(\.channel), [.selectedVertex])
         let selected = try await CADAgentRenderer.capturePNG(view: view)
-        try selected.write(to: URL(fileURLWithPath: "/tmp/lad-vertex-selected.png"))
+        try TestRender.write(selected, named: "vertex-selected")
         XCTAssertGreaterThan(try markerPixels(selected, around: point, in: view), 45)
         XCTAssertNotEqual(hover, selected, "Hover and selection must be visually distinguishable in a rendered image.")
 

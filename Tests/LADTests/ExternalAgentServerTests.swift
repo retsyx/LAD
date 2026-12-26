@@ -1474,7 +1474,6 @@ final class ExternalAgentServerTests: XCTestCase {
         }
     }
 
-    /// With `LAD_RENDER_DIR` set, the image is written to that folder.
     @MainActor
     private func drawn(_ host: NSView, scale: CGFloat, name: String) throws -> Drawing {
         let space = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)).colorSpace
@@ -1484,9 +1483,7 @@ final class ExternalAgentServerTests: XCTestCase {
             bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: space))
         bitmap.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        if let folder = ProcessInfo.processInfo.environment["LAD_RENDER_DIR"] {
-            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("settings-\(name).png"))
-        }
+        try TestRender.write(bitmap, named: "settings-\(name)")
         XCTAssertNotNil(bitmap.bitmapData)
         return Drawing(bitmap: bitmap)
     }

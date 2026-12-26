@@ -14,8 +14,8 @@ final class ViewportSurfaceShadingTests: XCTestCase {
         // actual surface normal does not.
         let before = try await cylinderShot(exactNormals: false)
         let after = try await cylinderShot(exactNormals: true)
-        try write(before.image, to: "/tmp/lad-surface-normals-before.png")
-        try write(after.image, to: "/tmp/lad-surface-normals-after.png")
+        try TestRender.write(before.image, named: "surface-normals-before")
+        try TestRender.write(after.image, named: "surface-normals-after")
 
         let angles = stride(from: -0.7, through: 0.7, by: 0.05)
         let profiles = angles.map { angle -> (before: Double, after: Double) in
@@ -48,8 +48,8 @@ final class ViewportSurfaceShadingTests: XCTestCase {
             display: .shaded, hiddenSolids: hidden, solidColors: colors, width: 1_024, height: 768)
         let afterPNG = try await CADAgentRenderer.renderPNG(preview: preview, view: "isometric", projection: .isometric,
             display: .shaded, hiddenSolids: hidden, solidColors: colors, width: 1_024, height: 768)
-        try beforePNG.write(to: URL(fileURLWithPath: "/tmp/lad-pebble-shading-before.png"))
-        try afterPNG.write(to: URL(fileURLWithPath: "/tmp/lad-pebble-shading-after.png"))
+        try TestRender.write(beforePNG, named: "pebble-shading-before")
+        try TestRender.write(afterPNG, named: "pebble-shading-after")
         XCTAssertNotEqual(beforePNG, afterPNG, "The representative image must actually consume the newly generated lighting normals.")
     }
 
@@ -132,9 +132,5 @@ final class ViewportSurfaceShadingTests: XCTestCase {
             triangleSolids: Array(repeating: 0, count: triangles.count))
         mesh.normals = exactNormals ? normals : nil
         return mesh
-    }
-
-    private func write(_ image: NSBitmapImageRep, to path: String) throws {
-        try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
     }
 }

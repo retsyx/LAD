@@ -149,7 +149,7 @@ final class ViewportEdgeOcclusionTests: XCTestCase {
                     XCTAssertEqual(magentaPixels(in: image), 0,
                         "Interior curves 0.001–0.01 units below the cover must remain hidden (orthographic=\(orthographic), near=\(near), scale=\(scale)).")
                     if near == 0.01, scale == 2 {
-                        try write(image, to: "/tmp/lad-covered-curves-\(orthographic ? "ortho" : "perspective").png")
+                        try TestRender.write(image, named: "covered-curves-\(orthographic ? "ortho" : "perspective")")
                     }
                 }
             }
@@ -276,9 +276,5 @@ final class ViewportEdgeOcclusionTests: XCTestCase {
         guard let color = color?.usingColorSpace(.sRGB) else { return false }
         return color.redComponent > color.greenComponent + 0.18 &&
             color.blueComponent > color.greenComponent + 0.18
-    }
-
-    private func write(_ image: NSBitmapImageRep, to path: String) throws {
-        try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
     }
 }

@@ -121,7 +121,7 @@ final class ViewportCurvedEdgeTests: XCTestCase {
             for close in [false, true] {
                 let shot = try render(orthographic: orthographic, close: close, edgeSamples: 84, interiorProbe: false)
                 let label = "\(orthographic ? "ortho" : "perspective")-\(close ? "close" : "far")"
-                try write(shot.image, to: "/tmp/lad-curved-edge-\(label).png")
+                try TestRender.write(shot.image, named: "curved-edge-\(label)")
                 let top = coverage(circle(radius: 2, z: 3, count: 84), in: shot)
                 let seam = coverage(circle(radius: 2.2, z: 2.8, count: 84), in: shot, frontOnly: true)
                 XCTAssertGreaterThan(top.samples, 200)
@@ -131,7 +131,7 @@ final class ViewportCurvedEdgeTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(seam.fraction, 0.98,
                     "A circular edge shared with the rounded-face mesh must not self-occlude (\(label): \(seam.covered)/\(seam.samples)).")
                 let occlusion = try render(orthographic: orthographic, close: close, edgeSamples: 84, interiorProbe: true)
-                try write(occlusion.image, to: "/tmp/lad-curved-edge-occlusion-\(label).png")
+                try TestRender.write(occlusion.image, named: "curved-edge-occlusion-\(label)")
                 XCTAssertEqual(magentaPixels(in: occlusion.image), 0,
                     "A nearby ring inside the boss must remain hidden; edge visibility cannot come from disabling depth tests (\(label)).")
                 if orthographic && close {
@@ -149,7 +149,7 @@ final class ViewportCurvedEdgeTests: XCTestCase {
         // independently of an 84-point face boundary. This control deliberately
         // puts those chords inside the rounded mesh to detect the old mismatch.
         let shot = try render(orthographic: false, close: true, edgeSamples: 24, interiorProbe: false)
-        try write(shot.image, to: "/tmp/lad-curved-edge-independent-coarse.png")
+        try TestRender.write(shot.image, named: "curved-edge-independent-coarse")
         let aligned = try render(orthographic: false, close: true, edgeSamples: 84, interiorProbe: false)
         let probe = circle(radius: 2.2, z: 2.8, count: 84)
         let coarse = coverage(probe, in: shot, frontOnly: true)
@@ -525,9 +525,5 @@ final class ViewportCurvedEdgeTests: XCTestCase {
             }
         }
         return count
-    }
-
-    private func write(_ image: NSBitmapImageRep, to path: String) throws {
-        try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
     }
 }

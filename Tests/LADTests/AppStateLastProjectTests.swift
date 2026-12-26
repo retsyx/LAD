@@ -309,9 +309,7 @@ final class AppStateLastProjectTests: XCTestCase {
             host.displayIfNeeded()
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
-            if let name, let folder = ProcessInfo.processInfo.environment["LAD_RENDER_DIR"] {
-                try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).png"))
-            }
+            if let name { try TestRender.write(bitmap, named: name) }
             func components(_ color: Color) throws -> [CGFloat] {
                 let color = try XCTUnwrap(NSColor(color).usingColorSpace(bitmap.colorSpace))
                 return [color.redComponent, color.greenComponent, color.blueComponent]

@@ -37,7 +37,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
         let programFrame = host.convert(program.bounds, from: program)
         if host.isFlipped { XCTAssertLessThan(infoFrame.maxY, programFrame.minY) }
         else { XCTAssertGreaterThan(infoFrame.minY, programFrame.maxY) }
-        try snapshot(host, to: "/tmp/lad-combined-design-measurements.png")
+        try snapshot(host, named: "combined-design-measurements")
         let initialWindow = window.frame
         let initialHost = host.frame
         let initialProgramHeight = program.frame.height
@@ -59,7 +59,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
         XCTAssertEqual(window.frame, initialWindow)
         XCTAssertEqual(host.frame, initialHost)
         XCTAssertFalse(fixture.state.isWorking)
-        try snapshot(host, to: "/tmp/lad-combined-information-pane.png")
+        try snapshot(host, named: "combined-information-pane")
     }
 
     @MainActor
@@ -115,7 +115,7 @@ final class ProjectSidebarLayoutTests: XCTestCase {
         XCTAssertEqual(visible.maxX, document.bounds.maxX, accuracy: 3)
         if document.isFlipped { XCTAssertEqual(visible.maxY, document.bounds.maxY, accuracy: 3) }
         else { XCTAssertEqual(visible.minY, document.bounds.minY, accuracy: 3) }
-        try snapshot(host, to: "/tmp/lad-expanded-program-pane.png")
+        try snapshot(host, named: "expanded-program-pane")
     }
 
     @MainActor
@@ -162,11 +162,11 @@ final class ProjectSidebarLayoutTests: XCTestCase {
     }
 
     @MainActor
-    private func snapshot(_ view: NSView, to path: String) throws {
+    private func snapshot(_ view: NSView, named name: String) throws {
         view.displayIfNeeded()
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+        try TestRender.write(bitmap, named: name)
     }
 
     @MainActor

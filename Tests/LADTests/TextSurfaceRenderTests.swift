@@ -629,14 +629,9 @@ final class TextSurfaceRenderTests: XCTestCase {
     /// there for review. With `LAD_RENDER_REFERENCE` set to a folder another
     /// build wrote, an image that differs from its namesake fails.
     func testMarkdownFeaturesRender() throws {
-        let environment = ProcessInfo.processInfo.environment
-        let output = environment["LAD_RENDER_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-        let reference = environment["LAD_RENDER_REFERENCE"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-        if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
+        let reference = ProcessInfo.processInfo.environment["LAD_RENDER_REFERENCE"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         func review(_ name: String, _ image: NSBitmapImageRep) throws {
-            if let output {
-                try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("\(name).png"))
-            }
+            try TestRender.write(image, named: name)
             guard let reference else { return }
             let file = reference.appendingPathComponent("\(name).png")
             guard let data = try? Data(contentsOf: file), let expected = NSBitmapImageRep(data: data) else {

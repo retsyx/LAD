@@ -456,8 +456,7 @@ final class PartsSidebarInteractionTests: XCTestCase {
         let diagnostic = descendants(host).map {
             "\(String(describing: type(of: $0))) frame=\($0.frame) inHost=\(host.convert($0.bounds, from: $0)) label=\($0.accessibilityLabel() ?? "")"
         }.joined(separator: "\n")
-        try? diagnostic.write(toFile: "/private/tmp/lad-parts-sidebar-native.txt", atomically: true, encoding: .utf8)
-        throw LADError.message("The native Parts pane did not expose the expected rendered row buttons. See /private/tmp/lad-parts-sidebar-native.txt.")
+        throw LADError.message("The native Parts pane did not expose the expected rendered row buttons:\n\(diagnostic)")
     }
 
     @MainActor

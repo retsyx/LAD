@@ -22,7 +22,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
         let host = try XCTUnwrap(window.contentView)
 
         let rows = try await rowFrames(in: host)
-        try snapshot(host, to: "/tmp/lad-version-picker-rows.png")
+        try snapshot(host, named: "version-picker-rows")
         let first = fixture.state.revisions[0].id
         try click(rows[0].name, in: host)
         try await wait(in: host) { fixture.state.selectedRevisionID == first }
@@ -47,7 +47,7 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
         try click(try await rowFrames(in: host)[0].rename, in: host)
         let field = try await nameField(in: host)
         try replaceName(in: field, with: "Initial shell")
-        try snapshot(host, to: "/tmp/lad-version-picker-edit.png")
+        try snapshot(host, named: "version-picker-edit")
         try key(.returnKey, in: window)
         _ = try await rowFrames(in: host)
         try await wait(in: host) { fixture.state.revisionName(for: first) == "Initial shell" }
@@ -56,11 +56,11 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
         XCTAssertEqual(fixture.state.current?.script, activeProgram)
         XCTAssertTrue(selections.isEmpty)
         XCTAssertEqual(dismissals, 0, "An inline rename should leave the version list open.")
-        try snapshot(host, to: "/tmp/lad-version-picker-named.png")
+        try snapshot(host, named: "version-picker-named")
 
         try await rename(row: 1, to: "Ready to print", in: window)
         try await wait(in: host) { fixture.state.revisionName(for: active) == "Ready to print" }
-        try snapshot(host, to: "/tmp/lad-version-picker-active.png")
+        try snapshot(host, named: "version-picker-active")
         XCTAssertEqual(fixture.state.selectedRevisionID, active)
         XCTAssertTrue(selections.isEmpty)
         XCTAssertFalse(fixture.state.isWorking, "Changing a version name must not prepare or rebuild geometry.")
@@ -179,12 +179,11 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        try? snapshot(host, to: "/tmp/lad-version-picker-initial.png")
+        try? snapshot(host, named: "version-picker-initial")
         let native = descendants(host).map {
             "\(String(describing: type(of: $0))) frame=\($0.frame) focusable=\($0.acceptsFirstResponder)"
         }
         let diagnostic = "Version rows did not expose three name/pencil control pairs:\n" + native.joined(separator: "\n")
-        try? diagnostic.write(toFile: "/tmp/lad-version-picker-native.txt", atomically: true, encoding: .utf8)
         print(diagnostic)
         throw LADError.message("The native version list did not finish displaying its three rows.")
     }
@@ -281,13 +280,12 @@ final class ProjectRevisionPickerViewTests: XCTestCase {
     }
 
     @MainActor
-    private func snapshot(_ view: NSView, to path: String) throws {
+    private func snapshot(_ view: NSView, named name: String) throws {
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
         view.cacheDisplay(in: view.bounds, to: bitmap)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: path))
+        try TestRender.write(bitmap, named: name)
     }
 
     @MainActor

@@ -257,7 +257,7 @@ final class ConversationSearchTests: XCTestCase {
         try await waitForScroll(scroll, host: fixture.host, description: "the first match near the top") { $0 < 300 }
         XCTAssertEqual(search.matchCount, 3)
         XCTAssertTrue(search.canStep)
-        try capture(fixture.host, to: "/tmp/lad-conversation-search.png")
+        try capture(fixture.host, named: "conversation-search")
 
         // Shift-Return wraps back to the last match, at the end of a long
         // final message.
@@ -542,12 +542,12 @@ final class ConversationSearchTests: XCTestCase {
     }
 
     @MainActor
-    private func capture(_ host: NSView, to path: String) throws {
+    private func capture(_ host: NSView, named name: String) throws {
         host.layoutSubtreeIfNeeded()
         host.window?.displayIfNeeded()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+        try TestRender.write(bitmap, named: name)
     }
 
     @MainActor

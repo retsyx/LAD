@@ -21,8 +21,8 @@ final class ViewportTranslucencyRotationTests: XCTestCase {
             let reversed = try await image(view)
             let difference = maximumCenterDifference(first, reversed)
             print("Translucency solid order difference", fixtureName, projection.rawValue, difference)
-            try first.data.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-order-\(fixtureName)-\(projection.rawValue)-forward.png"))
-            try reversed.data.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-order-\(fixtureName)-\(projection.rawValue)-reverse.png"))
+            try TestRender.write(first.data, named: "translucency-order-\(fixtureName)-\(projection.rawValue)-forward")
+            try TestRender.write(reversed.data, named: "translucency-order-\(fixtureName)-\(projection.rawValue)-reverse")
             XCTAssertLessThan(difference, 0.015, "The same overlapping PBR surfaces must composite identically in either solid submission order.")
 
             for node in solids { try reverseTriangles(node) }
@@ -94,7 +94,7 @@ final class ViewportTranslucencyRotationTests: XCTestCase {
                     "The same visible ballast surfaces must not change opacity when the assembly's part submission order changes.")
                 if let previous { largestPitchDifference = max(largestPitchDifference, maximumCenterDifference(previous, forward)) }
                 previous = forward
-                try forward.data.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-assembly-\(projection.rawValue)-pitch-\(index).png"))
+                try TestRender.write(forward.data, named: "translucency-assembly-\(projection.rawValue)-pitch-\(index)")
             }
             print("Actual enclosure ballast minor-pitch difference", projection.rawValue, largestPitchDifference)
             XCTAssertLessThan(largestPitchDifference, 0.04,

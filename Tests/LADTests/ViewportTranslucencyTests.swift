@@ -14,10 +14,10 @@ final class ViewportTranslucencyTests: XCTestCase {
         while view.isPreparingResources, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(view.isPreparingResources)
         let opaque = try await CADAgentRenderer.capturePNG(view: view)
-        try opaque.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-pbr-opaque.png"))
+        try TestRender.write(opaque, named: "translucency-pbr-opaque")
         view.update(mesh: preview, mode: .translucent, grid: false, command: nil, selectedSolids: [], hiddenSolids: [])
         let translucent = try await CADAgentRenderer.capturePNG(view: view)
-        try translucent.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-pbr-translucent.png"))
+        try TestRender.write(translucent, named: "translucency-pbr-translucent")
         let before = try XCTUnwrap(NSBitmapImageRep(data: opaque)), after = try XCTUnwrap(NSBitmapImageRep(data: translucent))
         for (x, y) in [(0, 0), (before.pixelsWide - 1, 0),
                        (0, before.pixelsHigh - 1), (before.pixelsWide - 1, before.pixelsHigh - 1)] {
@@ -262,7 +262,7 @@ final class ViewportTranslucencyTests: XCTestCase {
         func centerPixel(_ name: String) async throws -> NSColor {
             try prepareColors()
             let png = try await CADAgentRenderer.capturePNG(view: view)
-            try png.write(to: URL(fileURLWithPath: "/tmp/lad-translucency-\(name).png"))
+            try TestRender.write(png, named: "translucency-\(name)")
             let image = try XCTUnwrap(NSBitmapImageRep(data: png))
             return try XCTUnwrap(image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh / 2)?.usingColorSpace(.sRGB))
         }

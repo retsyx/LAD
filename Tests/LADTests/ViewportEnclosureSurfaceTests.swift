@@ -28,7 +28,7 @@ final class ViewportEnclosureSurfaceTests: XCTestCase {
             for (index, angle) in [(-115.0, 60.0), (-90.0, 78.0), (-65.0, 88.0)].enumerated() {
                 try view.configureAgentView(named: "top", camera: .init(yawDegrees: angle.0, elevationDegrees: angle.1, rollDegrees: 35, zoom: 1.1))
                 let png = try await CADAgentRenderer.capturePNG(view: view)
-                try png.write(to: URL(fileURLWithPath: "/tmp/lad-roof-\(label)-\(projection.rawValue)-\(index).png"))
+                try TestRender.write(png, named: "roof-\(label)-\(projection.rawValue)-\(index)")
                 let image = try XCTUnwrap(NSBitmapImageRep(data: png))
                 var darkSamples = 0, samples = 0
                 // The inset roof is a continuous plane. Exclude its central

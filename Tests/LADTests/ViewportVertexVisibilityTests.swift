@@ -27,7 +27,7 @@ final class ViewportVertexVisibilityTests: XCTestCase {
                         if scale == 2, !zoomedOut {
                             let projection = orthographic ? "ortho" : "perspective"
                             let style = hover ? "hover" : "selected"
-                            try shot.png.write(to: URL(fileURLWithPath: "/tmp/lad-vertex-visible-\(projection)-\(style).png"))
+                            try TestRender.write(shot.png, named: "vertex-visible-\(projection)-\(style)")
                         }
                     }
                 }

@@ -509,8 +509,7 @@ final class PromptImageAttachmentTests: XCTestCase {
         }
         XCTAssertTrue(tileCentersAreColored(rendered, host: host),
                       "Both decoded image tiles must show their red/blue pixels, not transparent data or a loading placeholder.")
-        try XCTUnwrap(rendered.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: "/tmp/lad-prompt-image-thumbnails.png"))
+        try TestRender.write(rendered, named: "prompt-image-thumbnails")
         let buttons = leafFrames(in: host).filter { abs($0.width - 19) < 1 && abs($0.height - 19) < 1 }.sorted { $0.midX < $1.midX }
         XCTAssertEqual(buttons.count, 2)
         try click(try XCTUnwrap(buttons.last), in: host)

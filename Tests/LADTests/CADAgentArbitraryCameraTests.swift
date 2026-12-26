@@ -34,7 +34,7 @@ final class CADAgentArbitraryCameraTests: XCTestCase {
             XCTAssertNotEqual(plain.png, rolled.png, "Roll must rotate the actual asymmetric design image, not only its metadata.")
             XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: rolled.metadata))
             if projection == .isometric {
-                try rolled.png.write(to: URL(fileURLWithPath: "/tmp/lad-agent-arbitrary-camera-roll.png"))
+                try TestRender.write(rolled.png, named: "agent-arbitrary-camera-roll")
             }
         }
     }

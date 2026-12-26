@@ -40,8 +40,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
         XCTAssertGreaterThan(try matchingPixels(.blue, in: final), 1_000)
         XCTAssertEqual(try matchingPixels(.red, in: final), 0)
         XCTAssertEqual(images.images[key]?.data, blue)
-        try XCTUnwrap(final.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: "/tmp/lad-tool-activity-render-result.png"))
+        try TestRender.write(final, named: "tool-activity-render-result")
     }
 
     @MainActor
@@ -152,8 +151,7 @@ final class ProjectActivityImageViewTests: XCTestCase {
                 XCTAssertEqual(hosted.window.contentLayoutRect.height, 760, accuracy: 1)
             }
             XCTAssertEqual(images.images[key]?.data, original, "Only the displayed preview may be downsampled.")
-            try XCTUnwrap(try bitmap(hosted).representation(using: .png, properties: [:]))
-                .write(to: URL(fileURLWithPath: "/tmp/lad-tool-activity-image-view-\(orientation).png"))
+            try TestRender.write(try bitmap(hosted), named: "tool-activity-image-view-\(orientation)")
         }
     }
 

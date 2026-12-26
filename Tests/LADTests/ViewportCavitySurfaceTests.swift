@@ -52,7 +52,7 @@ final class ViewportCavitySurfaceTests: XCTestCase {
             try view.configureAgentView(named: "front", camera: .init(yawDegrees: 90, elevationDegrees: 35, zoom: 1.5))
             view.layout()
             let png = try await CADAgentRenderer.capturePNG(view: view)
-            try png.write(to: URL(fileURLWithPath: "/tmp/lad-cavity-surface-\(mode.rawValue).png"))
+            try TestRender.write(png, named: "cavity-surface-\(mode.rawValue)")
             let image = try XCTUnwrap(NSBitmapImageRep(data: png))
             // These patches lie on the spherical interior, away from the
             // cable opening and aperture rim. Inverted display triangles made
@@ -130,7 +130,7 @@ final class ViewportCavitySurfaceTests: XCTestCase {
                     let png = try await CADAgentRenderer.renderPNG(preview: preview, view: "front", projection: projection,
                         display: mode, width: 900, height: 900,
                         camera: .init(yawDegrees: yaw, elevationDegrees: elevation, zoom: 1.5))
-                    try png.write(to: URL(fileURLWithPath: "/tmp/lad-twisted-bore-\(projection.rawValue)-\(mode.rawValue)-\(label).png"))
+                    try TestRender.write(png, named: "twisted-bore-\(projection.rawValue)-\(mode.rawValue)-\(label)")
                     let image = try XCTUnwrap(NSBitmapImageRep(data: png))
                     var visibleSamples = 0
                     for y in stride(from: 0, to: image.pixelsHigh, by: 12) {

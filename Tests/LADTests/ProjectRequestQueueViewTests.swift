@@ -59,8 +59,7 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         window.displayIfNeeded()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: "/tmp/lad-queue-main-composer-edit.png"))
+        try TestRender.write(bitmap, named: "queue-main-composer-edit")
 
         let commandReturn = try returnKey(modifiers: .command, in: window)
         window.makeFirstResponder(editingComposer)

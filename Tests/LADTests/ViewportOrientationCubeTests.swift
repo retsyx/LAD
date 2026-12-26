@@ -233,21 +233,19 @@ final class ViewportOrientationCubeTests: XCTestCase {
         let inkTop = try XCTUnwrap(labelInk.map(\.y).min())
         let inkBottom = try XCTUnwrap(labelInk.map(\.y).max())
         XCTAssertEqual((inkTop + inkBottom) / 2, 92, accuracy: 8)
-        let directory = URL(fileURLWithPath: "/private/tmp/lad-orientation-cube-preview", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("top.png"))
+        try TestRender.write(bitmap, named: "orientation-cube-top")
         cube.setOrientation(right: [1, 0, 0], up: [0, 0, 1], backward: [0, -1, 0])
         let front = try capture(cube)
-        try XCTUnwrap(front.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("front.png"))
+        try TestRender.write(front, named: "orientation-cube-front")
         cube.setOrientation(right: [sqrt(0.5), sqrt(0.5), 0], up: [0, 0, 1], backward: [sqrt(0.5), -sqrt(0.5), 0])
         let diagonal = try capture(cube)
-        try XCTUnwrap(diagonal.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("upright-diagonal.png"))
+        try TestRender.write(diagonal, named: "orientation-cube-upright-diagonal")
         cube.setOrientation(right: [sqrt(0.5), sqrt(0.5), 0], up: [-1 / sqrt(6), 1 / sqrt(6), sqrt(2.0 / 3)],
                             backward: [1 / sqrt(3), -1 / sqrt(3), 1 / sqrt(3)])
         let isometric = try capture(cube)
-        try XCTUnwrap(isometric.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("isometric.png"))
+        try TestRender.write(isometric, named: "orientation-cube-isometric")
         let comparison = try comparisonStrip([front, diagonal, isometric])
-        try XCTUnwrap(comparison.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("comparison.png"))
+        try TestRender.write(comparison, named: "orientation-cube-comparison")
     }
 
     private func projection(for direction: ViewportCubeFace) -> ViewportCubeProjection {
