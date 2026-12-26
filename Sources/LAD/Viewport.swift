@@ -267,6 +267,9 @@ final class CADSceneView: NSView {
     private var cameraTransitionTask: Task<Void, Never>?
     private var cameraTransitionID: UUID?
     var isAnimatingCamera: Bool { cameraTransitionID != nil }
+    /// Whether the camera is placed at once instead of turned there. Tests
+    /// check both, whatever this Mac's setting is.
+    var reducesMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     private var loadedPath: String?
     private var loadedNativePath: String?
     private var meshBounds: [Double] = [-40, -40, 0, 40, 40, 60]
@@ -2120,7 +2123,7 @@ final class CADSceneView: NSView {
         // Activation and occlusion notifications can lag the click that
         // brings a design window forward. Do not let those bits skip motion.
         guard let window, window.isVisible, !window.isMiniaturized, !isHiddenOrHasHiddenAncestor,
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+              !reducesMotion() else {
             rig = destination
             applyCamera()
             return

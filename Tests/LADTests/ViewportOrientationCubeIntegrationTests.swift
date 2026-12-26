@@ -185,6 +185,16 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
 
     @MainActor
     func testLiveFaceFlipAndCornerClicksWakeAnIdleViewportWhileDraggingDoesNot() async throws {
+        try await checkLiveClicks(reducingMotion: false)
+    }
+
+    @MainActor
+    func testLiveClicksPlaceTheCameraAtOnceUnderReduceMotion() async throws {
+        try await checkLiveClicks(reducingMotion: true)
+    }
+
+    @MainActor
+    private func checkLiveClicks(reducingMotion: Bool) async throws {
         TestScreen.hold()
         guard !NSScreen.screens.isEmpty else { throw XCTSkip("A window server is required for live viewport drawing.") }
         let application = NSApplication.shared
@@ -193,6 +203,7 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
         defer { _ = application.setActivationPolicy(previousPolicy) }
         application.finishLaunching()
         let (view, preview) = try await readyView()
+        view.reducesMotion = { reducingMotion }
         let frames = ViewportRenderCounter(view)
         let container = NSView(frame: view.frame)
         container.addSubview(view)
@@ -262,6 +273,8 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
                 let beforeUpdates = orientationUpdates.count
                 cube.mouseDown(with: try mouse(.leftMouseDown, at: point, in: cube))
                 cube.mouseUp(with: try mouse(.leftMouseUp, at: point, in: cube))
+                XCTAssertEqual(view.isAnimatingCamera, !reducingMotion)
+                if reducingMotion { assertVectorEqual(view.cameraOrientation.backward, expectedBackward(target), accuracy: 0.00002) }
                 guard try await waitForFrame(frames, after: beforeSnap), try await waitForIdle(view, frames: frames) else { return }
                 assertVectorEqual(view.cameraOrientation.backward, expectedBackward(target), accuracy: 0.00002)
                 XCTAssertEqual(view.agentCaptureMetadata["cameraTarget"] as? [Double], [0, 0, 0])
@@ -269,7 +282,7 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
                 XCTAssertEqual(try XCTUnwrap(view.agentCaptureMetadata["orthographicScale"] as? Double), fittedScale, accuracy: 1e-8)
                 XCTAssertGreaterThan(matrixDifference(beforeCamera, try XCTUnwrap(view.pointOfView).simdTransform), 0.1)
                 XCTAssertFalse(view.hasPendingFrames, "Every cube target must leave nothing pending once drawn.")
-                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                if !reducingMotion {
                     let finalCamera = try XCTUnwrap(view.pointOfView).simdTransform
                     XCTAssertTrue(frames.poses(after: beforeSnap).contains {
                         matrixDifference($0, beforeCamera) > 0.01 && matrixDifference($0, finalCamera) > 0.01
@@ -280,7 +293,7 @@ final class ViewportOrientationCubeIntegrationTests: XCTestCase {
             }
         }
 
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard !reducingMotion else { return }
         // Retarget from the current animated pose. The old transition must
         // never snap back or overwrite the new destination after finishing.
         let beforeRetarget = try XCTUnwrap(view.pointOfView).simdTransform
