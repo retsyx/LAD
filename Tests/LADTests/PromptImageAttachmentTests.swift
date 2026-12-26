@@ -523,7 +523,8 @@ final class PromptImageAttachmentTests: XCTestCase {
     @MainActor
     func testEmptyHostedPromptKeepsItsEntireHeightEditable() async throws {
         TestScreen.hold()
-        _ = NSApplication.shared
+        let policy = NSApplication.shared.activationPolicy()
+        NSApplication.shared.setActivationPolicy(.accessory)
         let state = EditorFixtureState()
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 400, height: 130),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -531,7 +532,10 @@ final class PromptImageAttachmentTests: XCTestCase {
         let host = NSHostingView(rootView: EditorFixtureView(state: state))
         host.sizingOptions = []
         window.contentView = host
-        defer { window.orderOut(nil); window.contentView = nil; window.close() }
+        defer {
+            window.orderOut(nil); window.contentView = nil; window.close()
+            NSApplication.shared.setActivationPolicy(policy)
+        }
         NSApplication.shared.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(30))
@@ -558,19 +562,23 @@ final class PromptImageAttachmentTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(editor))
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertTrue(state.focused)
-        // XCTest's background application sometimes cannot become key even
-        // after makeKeyAndOrderFront. Check real mouse focus when it can; the
-        // native hit target and focus callback above remain verified otherwise.
-        if window.isKeyWindow {
-            window.makeFirstResponder(nil)
-            state.focused = false
-            try click(NSRect(x: pointInHost.x - 1, y: pointInHost.y - 1, width: 2, height: 2), in: host)
-            let deadline = ContinuousClock.now + .seconds(2)
-            while window.firstResponder !== editor, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertTrue(window.firstResponder === editor,
-                          "Clicking low in the active empty field must focus its native request editor.")
-            XCTAssertTrue(state.focused)
+        // Until the application is active, which takes its events, a click goes to no view.
+        let activation = ContinuousClock.now + .seconds(5)
+        while !window.isKeyWindow, ContinuousClock.now < activation {
+            while let event = NSApplication.shared.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) {
+                NSApplication.shared.sendEvent(event)
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
+        guard window.isKeyWindow else { throw XCTSkip("A click in the prompt needs a foreground application.") }
+        window.makeFirstResponder(nil)
+        state.focused = false
+        try click(NSRect(x: pointInHost.x - 1, y: pointInHost.y - 1, width: 2, height: 2), in: host)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while window.firstResponder !== editor, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(window.firstResponder === editor,
+                      "Clicking low in the active empty field must focus its native request editor.")
+        XCTAssertTrue(state.focused)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
     }
 

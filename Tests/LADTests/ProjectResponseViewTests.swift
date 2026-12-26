@@ -18,14 +18,12 @@ final class ProjectResponseViewTests: XCTestCase {
             "A Codex question must reuse the bottom composer rather than adding a response text box.")
         XCTAssertEqual(fixture.state.prompt, fixture.draft)
         XCTAssertNil(fixture.state.error, "An assistant question must remain normal conversation.")
-        if fixture.window.isKeyWindow {
-            let focusDeadline = ContinuousClock.now + .seconds(3)
-            while fixture.window.firstResponder !== editor, ContinuousClock.now < focusDeadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            XCTAssertTrue(fixture.window.firstResponder === editor,
-                "A conversational response should focus the existing reply editor.")
+        let focusDeadline = ContinuousClock.now + .seconds(3)
+        while fixture.window.firstResponder !== editor, ContinuousClock.now < focusDeadline {
+            try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertTrue(fixture.window.firstResponder === editor,
+            "A conversational response should focus the existing reply editor.")
         XCTAssertEqual(fixture.state.queuedRequests.count, 1)
         XCTAssertTrue(fixture.state.queuePaused)
 
@@ -118,7 +116,7 @@ final class ProjectResponseViewTests: XCTestCase {
             host = NSHostingView(rootView: WorkspaceView(state: state))
             host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
             host.appearance = NSAppearance(named: .darkAqua)
-            window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
+            window = KeyWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "LAD response composer integration check"
             window.isReleasedWhenClosed = false

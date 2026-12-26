@@ -27,8 +27,8 @@ final class ProjectRequestQueueViewTests: XCTestCase {
         try ProjectStore.write(project, to: projectURL)
         let state = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory), defaults: preferences.defaults)
         state.loadProject(project, from: projectURL)
-        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let window = KeyWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "LAD queued composer integration check"
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: WorkspaceView(state: state))
@@ -47,14 +47,12 @@ final class ProjectRequestQueueViewTests: XCTestCase {
 
         state.beginEditingQueuedRequest(id: first.id)
         let editingComposer = try await composer(in: host, showing: first.content)
-        if window.isKeyWindow {
-            let deadline = ContinuousClock.now + .seconds(3)
-            while window.firstResponder !== editingComposer, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            XCTAssertTrue(window.firstResponder === editingComposer,
-                          "Edit should focus the ordinary request editor rather than adding a queue-row editor.")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while window.firstResponder !== editingComposer, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
         }
+        XCTAssertTrue(window.firstResponder === editingComposer,
+                      "Edit should focus the ordinary request editor rather than adding a queue-row editor.")
         state.prompt = "Add ventilation slots with a 2 mm margin."
         _ = try await composer(in: host, showing: state.prompt)
         host.layoutSubtreeIfNeeded()
