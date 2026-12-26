@@ -58,6 +58,8 @@ class ReleaseRuntimeTests(unittest.TestCase):
             with tarfile.open(archive) as bundle:
                 self.assertEqual(bundle.extractfile("python/bin/python3").read(), b"native executable")
                 self.assertEqual(bundle.extractfile("requirements-lock.txt").read(), b"cadquery==2.8.0\n")
+                self.assertEqual({(entry.uid, entry.gid, entry.uname, entry.gname) for entry in bundle},
+                                 {(0, 0, "root", "wheel")}, "The builder's account stays out of the archive.")
 
     def test_refuses_external_symlinks_and_incomplete_payload_before_publishing(self):
         with tempfile.TemporaryDirectory() as directory:

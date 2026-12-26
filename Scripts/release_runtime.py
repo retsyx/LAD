@@ -19,6 +19,7 @@ import sys
 import tempfile
 
 from audit_runtime import MACHO, audit_runtime
+from prepare_runtime import pack_payload
 
 
 def native_images(root: Path) -> list[Path]:
@@ -157,8 +158,7 @@ def pack_runtime(expanded: Path, source_manifest: dict, destination: Path,
     # installer verifies its exact digest before extracting anything.
     with tempfile.TemporaryDirectory(prefix=".runtime-package-", dir=destination) as temporary:
         archive = Path(temporary) / "payload.tar.gz"
-        checked(["/usr/bin/tar", "-czf", str(archive), "-C", str(expanded),
-                 "python", "requirements-lock.txt", "wheel-hashes.json"])
+        pack_payload(expanded, archive)
         digest = file_hash(archive)
         manifest = dict(source_manifest)
         original_identifier = source_manifest.get("identifier", "")

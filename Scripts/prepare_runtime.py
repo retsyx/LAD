@@ -43,6 +43,12 @@ def checked(command, **kwargs):
     subprocess.run(command, check=True, stdout=sys.stderr, **kwargs)
 
 
+def pack_payload(expanded, archive):
+    """Archive a complete runtime without the account that built it."""
+    checked(["/usr/bin/tar", "-czf", str(archive), "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "wheel",
+             "-C", str(expanded), "python", "requirements-lock.txt", "wheel-hashes.json"])
+
+
 def payload_fingerprint(root, archive_name, architecture):
     """Identify the exact preparation recipes and pinned artifact manifests."""
     root = Path(root)
@@ -103,7 +109,7 @@ def prepare(root, archive, architecture):
         shutil.copy2(requirements, expanded / "requirements-lock.txt")
         (expanded / "wheel-hashes.json").write_text(json.dumps(wheel_hashes, indent=2) + "\n")
         payload = staging / "payload.tar.gz"
-        checked(["/usr/bin/tar", "-czf", str(payload), "-C", str(expanded), "python", "requirements-lock.txt", "wheel-hashes.json"])
+        pack_payload(expanded, payload)
         payload_hash = digest(payload)
         # Different built bytes never share an installation path, including
         # rebuilds by a different builder or a later runtime-packaging change.
