@@ -9,8 +9,8 @@ A successful run gets one notice with how many tests ran, how many were skipped
 and why, and its peak memory use. If a test was skipped for a reason not in
 EXPECTED_SKIPS, or the logs show no results, it gets an error instead, and this
 script fails. A failed run gets one error listing failed XCTest cases and Python tests,
-the XCTest cases whose test process died, the crash reports, new diagnostic
-reports, relevant system log lines from the first of those tests, unexpectedly
+the tests whose process died, the crash reports, new diagnostic
+reports, relevant system log lines from the first of those XCTest cases, unexpectedly
 skipped tests, memory samples and the end of the failed tests' output. The
 complete system log window goes to the job log. This script then fails too, in
 case no step did.
@@ -31,6 +31,9 @@ XCTEST_SUMMARY = re.compile(r"^(?:Test Suite '|\t Executed \d|$)")
 XCTEST_SKIP = re.compile(r"-\[(.+?)\] : Test skipped\W*(.*)$")
 # A parallel run gives each test a process of its own and names the test when that process dies.
 XCTEST_EXIT = re.compile(r"^error: Process '\S*/xctest -XCTest (\S+) .*' (exited with .*)$")
+# How the shell says that a signal ended a command of a test script, such as the
+# Python tests. It can follow the name of the running test on the same line.
+SHELL_SIGNAL = re.compile(r"(?:Scripts/test|scripts/run_engine_tests)\.sh: line \d+:\s+\d+ (\D+: \d+)\s+(.+)$")
 PYTHON_FAILURE = re.compile(r"^(?:FAIL|ERROR): \w+ \(")
 PYTHON_TEST = re.compile(r"^(\w+ \([\w.]+\))")
 PYTHON_SKIP = re.compile(r"\bskipped (['\"])(.*)\1$")
@@ -109,7 +112,7 @@ class TestResults:
 
     def __init__(self):
         self.swift, self.python_skips, self.python_count = {}, {}, 0
-        self.failed, self.ended, self.failed_output = [], {}, []
+        self.failed, self.ended, self.signals, self.failed_output = [], {}, {}, []
 
     def read(self, lines):
         # Each test process prints its test's output after the test's result.
@@ -150,6 +153,9 @@ class TestResults:
                     python_test = match[1]
                 if match := PYTHON_SKIP.search(line):
                     python_skips[python_test] = match[2]
+                if match := SHELL_SIGNAL.search(line):
+                    self.signals[python_test or match[2]] = match[1]
+                    self.failed_output.append(output)
         self.python_skips |= python_skips
         # A process that was killed leaves a test without a result, and not always a line on how it ended.
         for name in dict.fromkeys(unfinished + list(exits)):
@@ -282,12 +288,14 @@ if outcome == "success":
 report = []
 if results.failed:
     report += ["Failed tests:"] + [f"  {name}" for name in results.failed]
-if results.ended:
-    report += ["Test processes that ended during their test:"] + [f"  {name}: {exit}" for name, (exit, _) in results.ended.items()]
+deaths = {name: exit for name, (exit, _) in results.ended.items()} | results.signals
+if deaths:
+    report += ["Test processes that ended during their test:"] + [f"  {name}: {exit}" for name, exit in deaths.items()]
     since = os.stat(log_path).st_birthtime
     for path in crash_reports(since):
         report += describe_crash(path)
     report += ["New diagnostic reports:"] + new_diagnostic_reports(since)
+if results.ended:
     name, (_, output) = next(iter(results.ended.items()))
     report += [f"System log from the start of {name}:"] + system_events(output)
 if unexpected:
