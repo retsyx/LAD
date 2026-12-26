@@ -109,7 +109,6 @@ enum ProjectPackage {
     private struct Manifest: Codable, Equatable {
         var formatVersion: Int
         var commitID: UUID?
-        var parentCommitID: UUID?
         var projectID: UUID?
         var selectedRevisionID: UUID?
         var codexSettings: CodexProjectSettings?
@@ -141,7 +140,6 @@ enum ProjectPackage {
         var uncommitted: Manifest {
             var manifest = self
             manifest.commitID = nil
-            manifest.parentCommitID = nil
             return manifest
         }
     }
@@ -522,7 +520,6 @@ enum ProjectPackage {
             return previous.rootData
         }
         manifest.commitID = UUID()
-        manifest.parentCommitID = previous?.manifest.commitID
         save.metrics.rootEncodings += 1
         let data = try encode(manifest)
         guard data.count <= maximumRootBytes, save.recordBytes.values.reduce(data.count, +) <= metadataLimit else {
