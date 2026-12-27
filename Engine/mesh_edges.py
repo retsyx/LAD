@@ -196,7 +196,7 @@ class _Curve:
         return place, _unit(slope), normals
 
 
-def _curves(shape, faces, clock):
+def _curves(faces, clock):
     """The CAD edges between two faces, or where a closed face meets itself."""
     from OCP.BRep import BRep_Tool
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
@@ -327,7 +327,7 @@ class _Matching:
         self.normals = _normals(source, self.blur)
         self.edges = _MeshEdges(source, self.normals, outward, angle)
         self.faces = _Faces(shape.Faces())
-        self.curves = _curves(shape, self.faces, clock)
+        self.curves = _curves(self.faces, clock)
         self.flats, self.feet, self.seen = {}, {}, {}
         self._place_rows()
         self._match()
