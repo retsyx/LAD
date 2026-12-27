@@ -1,15 +1,13 @@
 """sRGB colors and their opacity remain semantic part metadata."""
 import copy
-import json
 import math
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import ModelError, assembly_part_color, build_shape, run, validate_parts
+from worker import ModelError, assembly_part_color, build_shape, validate_parts
 
 
 def spec(script):
@@ -115,31 +113,6 @@ result.add(cq.Solid.makeBox(1,1,1), name='Post', loc=cq.Location((0,10,0)), colo
         for color in invalid:
             with self.subTest(color=color), self.assertRaisesRegex(ModelError, 'finite sRGB'):
                 validate_parts([{**part, 'color': color}], 1)
-
-    def test_saved_exact_preview_replay_retains_colors_without_program_execution(self):
-        source = """
-result = cq.Assembly(name='Product', color=cq.Color(0.2,0.4,0.6), metadata={'lad_id':'product'})
-result.add(cq.Solid.makeBox(2,3,4), name='Body', metadata={'lad_id':'body'})
-result.add(cq.Solid.makeBox(1,2,3), name='Cap', loc=cq.Location((10,0,0)), color=cq.Color('red'), metadata={'lad_id':'cap'})
-"""
-        with tempfile.TemporaryDirectory() as directory:
-            build = Path(directory) / 'build'
-            build.mkdir()
-            request = build / 'request.json'
-            request.write_text(json.dumps(spec(source)))
-            original = run(request, build, 2)
-            replay = Path(directory) / 'replay'
-            replay.mkdir()
-            (replay / 'preview.step').write_bytes(Path(original['stepPath']).read_bytes())
-            replay_request = replay / 'request.json'
-            replay_request.write_text(json.dumps({'operation': 'preview', 'stepAsset': 'preview.step', 'parts': original['parts']}))
-            with mock.patch('worker.build_shape', side_effect=AssertionError('No program execution for exact preview replay')):
-                restored = run(replay_request, replay, 2)
-            self.assertEqual(restored['parts'], original['parts'])
-            self.assertEqual(restored['solids'], 2)
-            nodes = {node['id']: node for node in flatten(restored['parts'])}
-            self.assert_color(nodes['body'], (0.2, 0.4, 0.6))
-            self.assert_color(nodes['cap'], (1, 0, 0))
 
 
 if __name__ == '__main__':

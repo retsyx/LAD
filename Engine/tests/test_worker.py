@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from worker import ModelError, build_shape, make_preview, run, validate_spec
+from worker import ModelError, build_shape, make_preview, run, validate_parts, validate_spec
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -373,62 +373,7 @@ result.add(pcb, name='PCB', loc=cq.Location((40,0,0)))
                 for coordinate, value in zip(actual, expected):
                     self.assertAlmostEqual(coordinate, value, places=6)
 
-    def test_saved_step_regenerates_named_assembly_preview_without_building_or_exporting(self):
-        import cadquery as cq
-        source = """
-body = cq.Solid.makeBox(3,4,5)
-case = cq.Assembly(name='Case', loc=cq.Location((10,0,0)), metadata={'lad_id':'case'})
-case.add(body, name='Base', metadata={'lad_id':'base'})
-case.add(body, name='Lid', loc=cq.Location((0,0,20)), metadata={'lad_id':'lid'})
-pcb = cq.Compound.makeCompound([cq.Solid.makeBox(7,8,1), cq.Solid.makeCylinder(2,3).translate((2,3,1))])
-result = cq.Assembly(name='Product', loc=cq.Location((100,-40,15),(0,0,1),90))
-result.add(case)
-result.add(pcb, name='PCB', loc=cq.Location((40,0,0)), metadata={'lad_id':'pcb'})
-"""
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            build = folder / 'build'
-            build.mkdir()
-            request = build / 'request.json'
-            request.write_text(json.dumps(script_spec(source)))
-            original = run(request, build, 2)
-            exact_step = Path(original['stepPath']).read_bytes()
-            # Removing the complete CAD program and staging only the exact
-            # STEP plus semantic IDs must suffice, even in a fresh directory.
-            request.unlink()
-            preview_folder = folder / 'preview'
-            preview_folder.mkdir()
-            (preview_folder / 'preview.step').write_bytes(exact_step)
-            request = preview_folder / 'request.json'
-            request.write_text(json.dumps({'operation': 'preview', 'stepAsset': 'preview.step', 'parts': original['parts']}))
-            with mock.patch('worker.build_shape', side_effect=AssertionError('program was rebuilt')), \
-                    mock.patch.object(cq.exporters, 'export', side_effect=AssertionError('saved STEP was re-exported')):
-                regenerated = run(request, preview_folder, 4)
-            self.assertEqual(Path(regenerated['stepPath']).read_bytes(), exact_step)
-            self.assertEqual(regenerated['parts'], original['parts'])
-            self.assertEqual(regenerated['solids'], 4)
-            self.assertEqual(regenerated['threads'], 4)
-            self.assert_part_ownership(regenerated)
-            self.assertAlmostEqual(regenerated['volume'], original['volume'], places=6)
-            # Compare each solid owner, rather than sorted global bounds:
-            # swapping the repeated Base/Lid instances would break visibility
-            # and selection even though total geometry remained identical.
-            def owned_bounds(preview, index):
-                vertices = [preview['vertices'][vertex] for triangle, owner in
-                            zip(preview['triangles'], preview['triangleSolids']) if owner == index for vertex in triangle]
-                return [min(vertex[axis] for vertex in vertices) for axis in range(3)] + \
-                       [max(vertex[axis] for vertex in vertices) for axis in range(3)]
-            for index in range(4):
-                for actual, expected in zip(owned_bounds(regenerated, index), owned_bounds(original, index)):
-                    self.assertAlmostEqual(actual, expected, places=5)
-                original_edges = [edge for edge, owner in zip(original['edges'], original['edgeSolids']) if owner == index]
-                regenerated_edges = [edge for edge, owner in zip(regenerated['edges'], regenerated['edgeSolids']) if owner == index]
-                for axis in range(3):
-                    for extreme in (min, max):
-                        self.assertAlmostEqual(extreme(edge[pos] for edge in regenerated_edges for pos in (axis, axis + 3)),
-                                               extreme(edge[pos] for edge in original_edges for pos in (axis, axis + 3)), places=5)
-
-    def test_saved_step_preview_imports_every_transfer_root(self):
+    def test_an_imported_step_keeps_every_transfer_root(self):
         import cadquery as cq
         from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
         with tempfile.TemporaryDirectory() as directory:
@@ -436,47 +381,25 @@ result.add(pcb, name='PCB', loc=cq.Location((40,0,0)), metadata={'lad_id':'pcb'}
             writer = STEPControl_Writer()
             writer.Transfer(cq.Solid.makeBox(2,3,4).wrapped, STEPControl_AsIs)
             writer.Transfer(cq.Solid.makeBox(3,4,5).translate((30,0,0)).wrapped, STEPControl_AsIs)
-            writer.Write(str(folder / 'preview.step'))
-            exact_step = (folder / 'preview.step').read_bytes()
+            writer.Write(str(folder / 'source.step'))
             request = folder / 'request.json'
-            request.write_text(json.dumps({'operation': 'preview', 'stepAsset': 'preview.step'}))
-            preview = run(request, folder, 2)
+            request.write_text(json.dumps({**script_spec('result = imported_model'), 'sourceAsset': 'source.step'}))
+            preview = run(request, folder, 2, defer_step=True)
             self.assertEqual(preview['solids'], 2)
             self.assertAlmostEqual(preview['volume'], 84, places=6)
             self.assertAlmostEqual(preview['bounds'][3], 33, places=6)
-            self.assertEqual(Path(preview['stepPath']).read_bytes(), exact_step)
             self.assert_part_ownership(preview)
 
-            # Replaying a model must retain every imported STEP transfer root.
-            (folder / 'source.step').write_bytes(exact_step)
-            request.write_text(json.dumps({**script_spec('result = imported_model'), 'sourceAsset': 'source.step'}))
-            replayed = run(request, folder, 2, defer_step=True)
-            self.assertEqual(replayed['solids'], 2)
-            self.assertAlmostEqual(replayed['volume'], 84, places=6)
-            self.assertAlmostEqual(replayed['bounds'][3], 33, places=6)
-
-    def test_saved_step_preview_rejects_invalid_assets_and_semantic_ownership(self):
-        import cadquery as cq
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            cq.exporters.export(cq.Solid.makeBox(1,2,3), str(folder / 'preview.step'))
-            request = folder / 'request.json'
-            spec = {'operation': 'preview', 'stepAsset': 'preview.step'}
-            for parts in ([], [{'id': 'one', 'name': 'One', 'solidIndices': [1]}],
-                          [{'id': 'one', 'name': 'One', 'solidIndices': [0,0]}],
-                          [{'id': 'one', 'name': 'One', 'solidIndices': [0]},
-                           {'id': 'one', 'name': 'Two', 'solidIndices': [], 'children': []}]):
-                request.write_text(json.dumps({**spec, 'parts': parts}))
-                with self.subTest(parts=parts), self.assertRaises(ModelError):
-                    run(request, folder, 2)
-            request.write_text(json.dumps({**spec, 'stepAsset': '../unrelated.step'}))
-            with self.assertRaisesRegex(ModelError, 'private preview.step'):
-                run(request, folder, 2)
-            (folder / 'preview.step').rename(folder / 'original.step')
-            (folder / 'preview.step').symlink_to(folder / 'original.step')
-            request.write_text(json.dumps(spec))
-            with self.assertRaisesRegex(ModelError, 'regular private file'):
-                run(request, folder, 2)
+    def test_each_solid_belongs_to_one_part_with_its_own_id(self):
+        one = {'id': 'one', 'name': 'One', 'solidIndices': [0]}
+        self.assertEqual(validate_parts([one], 1), [one])
+        for parts, message in (
+                ([], 'include every solid'),
+                ([{**one, 'solidIndices': [1]}], 'exactly one part'),
+                ([{**one, 'solidIndices': [0, 0]}], 'exactly one part'),
+                ([one, {'id': 'one', 'name': 'Two', 'solidIndices': [], 'children': []}], "the ID 'one' twice")):
+            with self.subTest(parts=parts), self.assertRaisesRegex(ModelError, message):
+                validate_parts(parts, 1)
 
     def test_assembly_root_body_and_children_have_individual_leaf_rows(self):
         source = """

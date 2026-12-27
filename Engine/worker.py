@@ -339,7 +339,7 @@ def geometry_validation_error(shape, analyzer):
     failures, seen = [], set()
     omitted = 0
     stage = {"step_readback": "step_readback_validation", "input_asset": "input_validation",
-             "source_step": "input_validation", "saved_step": "input_validation"}.get(scope, "native_validation")
+             "source_step": "input_validation"}.get(scope, "native_validation")
     diagnostic = {"stage": stage,
                   "geometryScope": scope, "failures": failures, "omittedFailures": 0}
     input_asset = _validation_input.get()
@@ -9179,7 +9179,7 @@ def _join_outlines(path, cq):
     return None
 
 
-def import_step(path, cq, preview_stats=None, validate=True):
+def import_step(path, cq, validate=True):
     # A STEP can have multiple transfer roots. Workplane.val() silently keeps
     # only the first one; combine every imported root in its stored order.
     with step_precision("read"):
@@ -9189,7 +9189,7 @@ def import_step(path, cq, preview_stats=None, validate=True):
     if not _outlines_touch_soundly(values):
         values = _join_outlines(path, cq) or values
     shape = values[0] if len(values) == 1 else cq.Compound.makeCompound(values)
-    return validate_shape(shape, preview_stats=preview_stats) if validate else trusted_input(shape)
+    return validate_shape(shape) if validate else trusted_input(shape)
 
 
 def trusted_input(shape):
@@ -9462,35 +9462,6 @@ def mesh_to_solid(polygons, cq, validate=True, source=None):
         raise
     except Exception as error:
         raise ModelError("The imported mesh could not be sewn into a closed faceted solid.") from error
-
-
-def preview_step(spec, asset_directory, output, cq, threads):
-    """Tessellate exact saved geometry; never evaluate a generated program."""
-    if (set(spec) - {"operation", "stepAsset", "parts"} or spec.get("stepAsset") != "preview.step"):
-        raise ModelError("Saved previews require the private preview.step asset and optional parts hierarchy.")
-    import stat
-    source = asset_directory / "preview.step"
-    info = source.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_GEOMETRY_BYTES:
-        raise ModelError("The saved STEP must be a regular private file of at most 512 MB.")
-    data = source.read_bytes()
-    if not data[:512].lstrip().startswith(b"ISO-10303-21;") or b"END-ISO-10303-21;" not in data[-512:]:
-        raise ModelError("The saved STEP asset is incomplete.")
-    configure_threads(threads)
-    preview_stats = {}
-    with validation_scope("saved_step", {"name": source.name, "format": "step"}):
-        shape = import_step(source, cq, preview_stats=preview_stats)
-    if spec.get("parts") is not None:
-        shape._lad_parts = validate_parts(spec["parts"], len(shape.Solids()))
-    preview = make_preview(shape, preview_stats=preview_stats)
-    # Exporting again could change the exact model or its STEP entity order.
-    # This file is temporary worker IPC, and retains the saved bytes verbatim.
-    step = output / "model.step"
-    step.write_bytes(data)
-    brep = (output / "model.brep").resolve()
-    write_brep(shape, brep)
-    preview["brepPath"] = str(brep)
-    return preview
 
 
 def write_brep(shape, path):
@@ -11278,14 +11249,13 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
             (output / "mesh-result.json").write_bytes(canonical(result))
             (output / "mesh-record.json").write_bytes(canonical(result))
             return result
-    is_preview = isinstance(spec, dict) and spec.get("operation") == "preview"
     is_export = isinstance(spec, dict) and spec.get("operation") == "export"
     is_parts_export = is_export and "individualParts" in spec
     is_drawing = isinstance(spec, dict) and spec.get("operation") == "dxf"
     is_measurement = isinstance(spec, dict) and spec.get("operation") in ("measure", "clearance", "print_orient", "verify")
     is_runtime = spec == {"operation": "runtime"}
     is_remesh = isinstance(spec, dict) and spec.get("operation") == "remesh"
-    if not is_preview and not is_export and not is_drawing and not is_measurement and not is_runtime and not is_remesh:
+    if not is_export and not is_drawing and not is_measurement and not is_runtime and not is_remesh:
         if size > 2 * 1024 * 1024:
             raise ModelError("Design specification exceeds the 2 MiB size limit.")
         validate_spec(spec)
@@ -11309,8 +11279,6 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         preview = export_brep(spec, request.parent.resolve(), output, cq, threads)
     elif is_drawing:
         preview = export_face_dxf(spec, request.parent.resolve(), output, cq, threads)
-    elif is_preview:
-        preview = preview_step(spec, request.parent.resolve(), output, cq, threads)
     elif is_remesh:
         preview = remesh_brep(spec, request.parent.resolve(), output, cq, threads)
     else:
@@ -11350,14 +11318,14 @@ def run(request, output, threads, defer_step=False, validated_hash=None, native_
         finally:
             _validated_replay.reset(token)
         preview["pendingValidationHash" if deferred else "validatedHash"] = fingerprint
-    if not is_export and not is_drawing and not is_measurement and not is_preview and not is_runtime and not is_remesh:
+    if not is_export and not is_drawing and not is_measurement and not is_runtime and not is_remesh:
         # Both STEP imports and generated previews retain the identical native
         # topology so later measurements cannot be remapped by a STEP roundtrip.
         brep = (output / "model.brep").resolve()
         write_brep(shape, brep)
         preview["brepPath"] = str(brep)
     if (not is_runtime and not is_measurement and not is_drawing and not is_parts_export and not is_remesh
-            and (not defer_step or is_preview or is_export) and (not step.is_file() or step.stat().st_size < 100)):
+            and (not defer_step or is_export) and (not step.is_file() or step.stat().st_size < 100)):
         raise ModelError("STEP export did not produce a design file.")
     preview.update(buildSeconds=time.perf_counter() - started, threads=threads, runtime=runtime_info(cq))
     if not is_parts_export and not is_drawing:
