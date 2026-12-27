@@ -5846,8 +5846,8 @@ def _preview_plane_meshes(faces, planes, attach=True):
 
 
 def _preview_spline_basis(knots, degree, parameters, order, compact=False):
-    """B-spline basis functions and their derivatives up to `order` at
-    `parameters`, as dense (order + 1, parameters, poles) arrays, or with
+    """B-spline basis functions and their derivatives up to `order`, at most 2,
+    at `parameters`, as dense (order + 1, parameters, poles) arrays, or with
     `compact` as each parameter's first pole and its degree + 1 nonzero
     values, (order + 1, degree + 1, parameters).
 
@@ -5894,55 +5894,33 @@ def _preview_spline_basis(knots, degree, parameters, order, compact=False):
         ndu[j, j] = carried[j - 1]
     derivatives = np.zeros((order + 1, degree + 1, size))
     derivatives[0] = ndu[:, degree]
-    if order > 2:
-        a = np.zeros((2, degree + 1, size))
-        for r in range(degree + 1):
-            s1, s2 = 0, 1
-            a[:] = 0.0
-            a[0, 0] = 1.0
-            for k in range(1, order + 1):
-                d = np.zeros(size)
-                rk, pk = r - k, degree - k
-                if r >= k:
-                    a[s2, 0] = a[s1, 0] / ndu[pk + 1, rk]
-                    d = a[s2, 0] * ndu[rk, pk]
-                for j in range(1 if rk >= -1 else -rk, (k - 1 if r - 1 <= pk else degree - r) + 1):
-                    a[s2, j] = (a[s1, j] - a[s1, j - 1]) / ndu[pk + 1, rk + j]
-                    d = d + a[s2, j] * ndu[rk + j, pk]
-                if r <= pk:
-                    a[s2, k] = -a[s1, k - 1] / ndu[pk + 1, r]
-                    d = d + a[s2, k] * ndu[r, pk]
-                derivatives[k, r] = d
-                s1, s2 = s2, s1
-    elif order:
-        # The same recurrences for the first two orders, for every r at once:
-        # where a term is absent its operands are ignored, and a sum begun
-        # without its first term begins from zero, as DersBasisFuns' does.
-        r = np.arange(degree + 1)
+    # DersBasisFuns' derivatives of the first two orders, for every r at once:
+    # where a term is absent its operands are ignored, and a sum begun
+    # without its first term begins from zero, as DersBasisFuns' does.
+    r = np.arange(degree + 1)
 
-        def at(rows, columns, valid):
-            return ndu[np.where(valid, rows, 0), np.where(valid, columns, 0)]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ones = np.ones((degree + 1, size))
-            first = (r >= 1)[:, None]
-            last = (r <= degree - 1)[:, None]
-            a0 = np.where(first, ones / at(degree, r - 1, r >= 1), 0.0)
-            a1 = np.where(last, -ones / at(degree, r, r <= degree - 1), 0.0)
-            d = np.where(first, a0 * at(r - 1, degree - 1, r >= 1), 0.0)
-            derivatives[1] = np.where(last, d + a1 * at(r, degree - 1, r <= degree - 1), d)
-            if order == 2:
-                has = [(r >= 2)[:, None], ((r >= 1) & (r <= degree - 1))[:, None], (r <= degree - 2)[:, None]]
-                b0 = a0 / at(degree - 1, r - 2, r >= 2)
-                b1 = (a1 - a0) / at(degree - 1, r - 1, (r >= 1) & (r <= degree - 1))
-                b2 = -a1 / at(degree - 1, r, r <= degree - 2)
-                d = np.where(has[0], b0 * at(r - 2, degree - 2, r >= 2), 0.0)
-                d = np.where(has[1], d + b1 * at(r - 1, degree - 2, (r >= 1) & (r <= degree - 1)), d)
-                derivatives[2] = np.where(has[2], d + b2 * at(r, degree - 2, r <= degree - 2), d)
-    if order:
-        factor = float(degree)
-        for k in range(1, order + 1):
-            derivatives[k] *= factor
-            factor *= degree - k
+    def at(rows, columns, valid):
+        return ndu[np.where(valid, rows, 0), np.where(valid, columns, 0)]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ones = np.ones((degree + 1, size))
+        first = (r >= 1)[:, None]
+        last = (r <= degree - 1)[:, None]
+        a0 = np.where(first, ones / at(degree, r - 1, r >= 1), 0.0)
+        a1 = np.where(last, -ones / at(degree, r, r <= degree - 1), 0.0)
+        d = np.where(first, a0 * at(r - 1, degree - 1, r >= 1), 0.0)
+        derivatives[1] = np.where(last, d + a1 * at(r, degree - 1, r <= degree - 1), d)
+        if order == 2:
+            has = [(r >= 2)[:, None], ((r >= 1) & (r <= degree - 1))[:, None], (r <= degree - 2)[:, None]]
+            b0 = a0 / at(degree - 1, r - 2, r >= 2)
+            b1 = (a1 - a0) / at(degree - 1, r - 1, (r >= 1) & (r <= degree - 1))
+            b2 = -a1 / at(degree - 1, r, r <= degree - 2)
+            d = np.where(has[0], b0 * at(r - 2, degree - 2, r >= 2), 0.0)
+            d = np.where(has[1], d + b1 * at(r - 1, degree - 2, (r >= 1) & (r <= degree - 1)), d)
+            derivatives[2] = np.where(has[2], d + b2 * at(r, degree - 2, r <= degree - 2), d)
+    factor = float(degree)
+    for k in range(1, order + 1):
+        derivatives[k] *= factor
+        factor *= degree - k
     if compact:
         return span - degree, derivatives
     dense = np.zeros((order + 1, size, count))
@@ -6138,13 +6116,6 @@ class _PreviewSpline:
         result = self._rational(homogeneous)
         return result[0, 0] if order == 0 else result
 
-    def tangents(self, u, v):
-        """The cross products of the u and v derivatives at scattered parameters,
-        normal to the surface in its natural orientation."""
-        import numpy as np
-        derivatives = self.points(u, v, 1)
-        return np.cross(derivatives[1, 0], derivatives[0, 1])
-
 
 def _preview_unit(vectors):
     """Vectors scaled to unit length along the last axis; NaN where zero."""
@@ -6263,7 +6234,7 @@ def _preview_grid_plan(samples, deflection, angle, shading):
     return lines
 
 
-def _preview_grid_zipper(outer, inner, outer_keys, inner_keys, lead=False):
+def _preview_grid_zipper(outer, inner, outer_keys, inner_keys):
     """Triangles between two node chains on parallel parameter lines that run
     the same way, counterclockwise in UV when `outer` lies to the right.
 
@@ -6273,15 +6244,10 @@ def _preview_grid_zipper(outer, inner, outer_keys, inner_keys, lead=False):
     The quadrilateral of both chains is convex, so every such triangle has
     positive UV area. Also returns each triangle's first outer node's
     position on its chain and whether the triangle advances the outer chain.
-    With `lead`, the outer chain advances first, as where the inner chain's
-    first nodes lie on a line through the outer chain's first.
     """
     import numpy as np
     advance = np.concatenate((np.ones(len(outer) - 1, dtype=bool), np.zeros(len(inner) - 1, dtype=bool)))
     moves = advance[np.argsort(np.concatenate((outer_keys[1:], inner_keys[1:])), kind="stable")]
-    if lead and len(outer) > 1 and not moves[0]:
-        first = int(np.argmax(moves))
-        moves[1:first + 1], moves[0] = False, True
     i = np.concatenate(([0], np.cumsum(moves)[:-1]))
     j = np.concatenate(([0], np.cumsum(~moves)[:-1]))
     following = np.where(moves, outer[np.minimum(i + 1, len(outer) - 1)], inner[np.minimum(j + 1, len(inner) - 1)])
@@ -6445,7 +6411,9 @@ def _preview_grid_face(spline, boundary, deflection, angle, lines):
 
 
 def _preview_grid_strip_triangles(cycle, key, sizes):
-    """`_preview_grid_zipper`'s triangles, with `lead`, of every strip at once.
+    """`_preview_grid_zipper`'s triangles, of every strip at once, except that
+    the outer chain advances first, as the inner chain's first nodes can lie on
+    a line through the outer chain's first.
 
     Each strip is a convex polygon of `sizes` consecutive nodes of `cycle`,
     counterclockwise, with `key` a parameter linear over it. Its two chains
@@ -6824,12 +6792,12 @@ def _preview_grid_meshes(faces, angle):
 
     Watson spends most of a preview's native meshing time on a few large
     spline faces. B-spline faces trimmed by exactly their parameter
-    rectangle qualify, at the identity location, whose native face no other
-    model face shares: a located instance would need its own edge polygons.
-    A sheared chart with a seam on both u sides is meshed in strips
-    (`_preview_grid_strips`) instead of a grid. A face with fewer boundary
-    or mesh nodes than PREVIEW_GRID_MIN_BOUNDARY_NODES or
-    PREVIEW_GRID_MIN_NODES meshes as fast with Watson in parallel. BRepMesh
+    rectangle qualify at the identity location: a located instance would need
+    its own edge polygons. The model holds a face that placed copies share
+    once, at the location of one of them. A sheared chart with a seam on both
+    u sides is meshed in strips (`_preview_grid_strips`) instead of a grid. A
+    face with fewer boundary or mesh nodes than PREVIEW_GRID_MIN_BOUNDARY_NODES
+    or PREVIEW_GRID_MIN_NODES meshes as fast with Watson in parallel. BRepMesh
     bisects its spline grids' parameter steps until every iso-line meets its
     limits and then adds nodes wherever a triangle still deviates, so its
     meshes lie well inside its deflection and interior angle; grids and
@@ -6838,20 +6806,13 @@ def _preview_grid_meshes(faces, angle):
     deviation, silhouettes and shading are no worse. A face neither can
     mesh, or whose mesh cannot be stored, is left to Watson.
     """
-    from collections import Counter
     import numpy as np
     from OCP.GeomAbs import GeomAbs_SurfaceType
     from OCP.IMeshData import IMeshData_Failure, IMeshData_Reused
-    from OCP.TopLoc import TopLoc_Location
-    from OCP.TopTools import TopTools_IndexedMapOfShape
-    splines, natives, identity = [], TopTools_IndexedMapOfShape(), TopLoc_Location()
-    for index in np.flatnonzero(_preview_surface_kinds(faces) == int(GeomAbs_SurfaceType.GeomAbs_BSplineSurface)).tolist():
-        splines.append((index, natives.Add(faces[index].GetFace().Located(identity))))
-    shared = Counter(key for _, key in splines)
     candidates = []
-    for index, key in splines:
+    for index in np.flatnonzero(_preview_surface_kinds(faces) == int(GeomAbs_SurfaceType.GeomAbs_BSplineSurface)).tolist():
         face = faces[index]
-        if (shared[key] > 1 or face.IsSet(IMeshData_Failure) or face.IsSet(IMeshData_Reused)
+        if (face.IsSet(IMeshData_Failure) or face.IsSet(IMeshData_Reused)
                 or not face.GetFace().Location().IsIdentity() or face.WiresNb() != 1):
             continue
         wire = face.GetWire(0)
@@ -7895,10 +7856,6 @@ class _PreviewSplineSampler:
         self.dense = (self.rows * self.columns < 25 * self.terms - 200
                       and max(self.rows, self.columns) <= PREVIEW_SPLINE_DENSE_POLES)
         self.matrix = None
-
-    def __call__(self, parameters):
-        import numpy as np
-        return _preview_spline_samples([self], np.zeros(len(parameters), dtype=np.int64), parameters)
 
     def wrapped(self, parameters):
         """u and v parameters, a periodic direction's wrapped into its period."""
