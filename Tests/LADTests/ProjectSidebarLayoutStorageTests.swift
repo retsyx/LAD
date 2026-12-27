@@ -3,22 +3,14 @@ import XCTest
 @testable import LAD
 
 final class ProjectSidebarLayoutStorageTests: XCTestCase {
-    func testNewAndUnspecifiedProjectsUseIndependentThreeQuarterPartsPreference() throws {
+    func testNewProjectsUseIndependentThreeQuarterPartsPreference() throws {
         let empty = LADProject(messages: [], revisions: [], selectedRevisionID: nil)
         XCTAssertEqual(empty.partsPaneFraction, 0.75)
         var other = empty
         other.partsPaneFraction = 0.4
         XCTAssertEqual(empty.partsPaneFraction, 0.75)
         XCTAssertEqual(LADProject(messages: [], revisions: [], selectedRevisionID: nil).partsPaneFraction, 0.75)
-        var records = try SavedProject(empty).records()
-        XCTAssertEqual(records["partsPaneFraction"] as? Double, 0.75)
-        records.removeValue(forKey: "partsPaneFraction")
-        let restored = try SavedProject(records: records).read()
-        XCTAssertEqual(restored.partsPaneFraction, 0.75)
-        XCTAssertTrue(restored.revisions.isEmpty)
-        XCTAssertTrue(restored.messages.isEmpty)
-        records["partsPaneFraction"] = NSNull()
-        XCTAssertEqual(try SavedProject(records: records).read().partsPaneFraction, 0.75)
+        XCTAssertEqual(try SavedProject(empty).records()["partsPaneFraction"] as? Double, 0.75)
     }
 
     func testSavedDesignAndSaveNewRetainPreferredPartsFractionWithoutChangingHistory() throws {

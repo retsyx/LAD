@@ -64,18 +64,6 @@ struct CodexProjectSettings: Codable, Sendable, Equatable {
     }
 }
 
-extension CodexProjectSettings {
-    /// Selections saved before agent choice existed were made with Codex.
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        vendor = try values.decodeIfPresent(AgentVendor.self, forKey: .vendor) ?? .codex
-        model = try values.decode(String.self, forKey: .model)
-        reasoningEffort = try values.decode(String.self, forKey: .reasoningEffort)
-        reasoningByModel = try values.decode([String: String].self, forKey: .reasoningByModel)
-        otherAgents = try values.decodeIfPresent([String: AgentModelChoice].self, forKey: .otherAgents) ?? [:]
-    }
-}
-
 /// Selection policy for the conversation composer. Callers provide the current
 /// project's memory so switching projects cannot share or overwrite choices.
 enum CodexModelSelection {

@@ -110,7 +110,7 @@ enum ProjectArchive {
                           libraryExpandedFolderIDs: archive.libraryExpandedFolderIDs, saveNewCopiesLibrary: archive.saveNewCopiesLibrary,
                           taskAudits: taskAudits, queuedRequests: queuedRequests,
                           draftPrompt: archive.draftPrompt, draftAttachments: draftAttachments,
-                          partsPaneFraction: archive.partsPaneFraction ?? 0.75)
+                          partsPaneFraction: archive.partsPaneFraction)
     }
 
     struct Document: Encodable {
@@ -125,7 +125,7 @@ enum ProjectArchive {
         var printLayoutView: Bool?
         var projectionMode: ViewportProjectionMode?
         var displayMode: ViewportDisplayMode?
-        var partsPaneFraction: Double?
+        var partsPaneFraction: Double
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
         var library: [ArchivedLibraryItem]?

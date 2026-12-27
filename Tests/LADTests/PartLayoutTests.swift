@@ -320,7 +320,7 @@ final class PartLayoutTests: XCTestCase {
         XCTAssertTrue(layout.collapsedNodeIDs.isEmpty)
     }
 
-    func testCodableRoundTripAndDefaultsForOptionalEditingMetadata() throws {
+    func testCodableRoundTrip() throws {
         var layout = PartLayout(nodes: [part("base", 0)])
         let folder = try layout.createFolder(named: "  Printed parts  ")
         try layout.move(["base"], toParent: folder)
@@ -328,9 +328,6 @@ final class PartLayoutTests: XCTestCase {
         try layout.setExpanded(false, for: folder)
         let data = try JSONEncoder().encode(layout)
         XCTAssertEqual(try JSONDecoder().decode(PartLayout.self, from: data), layout)
-        let older = Data("{\"nodes\":[{\"id\":\"base\",\"name\":\"Base\",\"solidIndices\":[0]}]}".utf8)
-        XCTAssertEqual(try JSONDecoder().decode(PartLayout.self, from: older).movedNodeIDs, [])
-        XCTAssertEqual(try JSONDecoder().decode(PartLayout.self, from: older).collapsedNodeIDs, [])
         XCTAssertEqual(find(folder, in: layout)?.name, "Printed parts")
         XCTAssertEqual(find("base", in: layout)?.name, "Bottom")
         XCTAssertThrowsError(try layout.rename("base", to: " \n"))

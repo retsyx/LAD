@@ -47,7 +47,10 @@ final class PartHierarchyDepthTests: XCTestCase {
         XCTAssertEqual(nodes.flatMap(\.flattened).count, 33)
         XCTAssertNoThrow(try ProjectStore.validatePartHierarchy(nodes, solidCount: 1))
         XCTAssertEqual(try JSONDecoder().decode([PartNode].self, from: JSONEncoder().encode(nodes)), nodes)
-        let layout = try assertDepthHolds { try JSONDecoder().decode(PartLayout.self, from: Data(#"{"nodes":\#($0)}"#.utf8)) }
+        let layout = try assertDepthHolds {
+            try JSONDecoder().decode(PartLayout.self, from: Data(
+                #"{"nodes":\#($0),"movedNodeIDs":[],"userFolderIDs":[],"renamedNodes":{},"collapsedNodeIDs":[]}"#.utf8))
+        }
         XCTAssertEqual(layout.nodes, nodes)
     }
 

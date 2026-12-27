@@ -32,28 +32,6 @@ struct PartLayout: Codable, Sendable, Equatable {
     /// Folders are expanded unless their stable identity is listed here.
     var collapsedNodeIDs: [String] = []
 
-    init(nodes: [PartNode], movedNodeIDs: [String] = [], userFolderIDs: [String] = [],
-         renamedNodes: [String: String] = [:], collapsedNodeIDs: [String] = []) {
-        self.nodes = nodes
-        self.movedNodeIDs = movedNodeIDs
-        self.userFolderIDs = userFolderIDs
-        self.renamedNodes = renamedNodes
-        self.collapsedNodeIDs = collapsedNodeIDs
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case nodes, movedNodeIDs, userFolderIDs, renamedNodes, collapsedNodeIDs
-    }
-
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        nodes = try values.decode([PartNode].self, forKey: .nodes)
-        movedNodeIDs = try values.decodeIfPresent([String].self, forKey: .movedNodeIDs) ?? []
-        userFolderIDs = try values.decodeIfPresent([String].self, forKey: .userFolderIDs) ?? []
-        renamedNodes = try values.decodeIfPresent([String: String].self, forKey: .renamedNodes) ?? [:]
-        collapsedNodeIDs = try values.decodeIfPresent([String].self, forKey: .collapsedNodeIDs) ?? []
-    }
-
     mutating func setExpanded(_ isExpanded: Bool, for id: String) throws {
         guard let node = Self.index(nodes)[id]?.node else { throw PartLayoutError.unknownNode(id) }
         guard node.isGroup else { throw PartLayoutError.invalidGroup(id) }

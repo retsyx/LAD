@@ -68,7 +68,7 @@ final class ProjectAssetCatalogTests: XCTestCase {
         var writer = ProjectArchive.AssetWriter()
         let tasks = try design.taskAudits?.map { try ProjectArchive.ArchivedTaskAudit($0, writer: &writer) }
         XCTAssertGreaterThan(writer.assets.count, 32_768)
-        let restored = try ProjectArchive.restore(.init(messages: [], revisions: [], taskAudits: tasks),
+        let restored = try ProjectArchive.restore(.init(messages: [], revisions: [], partsPaneFraction: 0.75, taskAudits: tasks),
                                                   assets: writer.assets.mapValues { try $0.data() }, images: [:])
         XCTAssertEqual(restored.taskAudits, design.taskAudits)
     }

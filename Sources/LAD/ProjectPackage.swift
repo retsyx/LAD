@@ -112,7 +112,7 @@ enum ProjectPackage {
         var printLayoutView: Bool?
         var projectionMode: ViewportProjectionMode?
         var displayMode: ViewportDisplayMode?
-        var partsPaneFraction: Double?
+        var partsPaneFraction: Double
         var recentPartColors: [PartColor]?
         var projectMaterials: [PartMaterial]?
         var library: [ProjectArchive.ArchivedLibraryItem]?

@@ -57,15 +57,6 @@ final class AgentVendorSelectionTests: XCTestCase {
         XCTAssertTrue(AgentVendor.claude.isAvailable(defaults: preferences.defaults))
     }
 
-    func testSelectionsSavedBeforeAgentChoiceRemainCodexSelections() throws {
-        let legacy = Data(#"{"model":"gpt-design","reasoningEffort":"high","reasoningByModel":{"gpt-design":"high"}}"#.utf8)
-        let settings = try JSONDecoder().decode(CodexProjectSettings.self, from: legacy)
-        XCTAssertEqual(settings.vendor, .codex)
-        XCTAssertEqual(settings.model, "gpt-design")
-        XCTAssertEqual(settings.reasoningEffort, "high")
-        XCTAssertEqual(settings.otherAgents, [:])
-    }
-
     func testSwitchingAgentsRestoresEachAgentsLastChoiceInTheProject() throws {
         var settings = CodexProjectSettings(vendor: .codex, model: "gpt-design", reasoningEffort: "high",
                                             reasoningByModel: ["gpt-design": "high"])
