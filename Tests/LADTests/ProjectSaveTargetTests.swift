@@ -36,7 +36,7 @@ final class ProjectSaveTargetTests: XCTestCase {
         let file = try XCTUnwrap(shelf.projectURL), before = try fixture.contents(of: file), saves = bracket.startedSaves
         var refusal: String?
         bracket.runSaveAsPanel = { panel in refusal = Self.refusal(panel, file); return file }
-        bracket.saveProject(as: true)
+        bracket.saveProjectAs()
         XCTAssertEqual(refusal, Self.openElsewhere)
         XCTAssertEqual(bracket.error, Self.openElsewhere)
         XCTAssertEqual(bracket.startedSaves, saves)
@@ -202,7 +202,7 @@ final class ProjectSaveTargetTests: XCTestCase {
         var refusal: String?
         bracket.runSaveAsPanel = { panel in refusal = Self.refusal(panel, file); return file }
         let saves = bracket.startedSaves
-        bracket.saveProject(as: true)
+        bracket.saveProjectAs()
         try await fixture.waitUntil("the design is saved") { bracket.startedSaves > saves && !bracket.hasUnsavedChanges || bracket.error != nil }
         XCTAssertNil(refusal)
         XCTAssertNil(bracket.error)

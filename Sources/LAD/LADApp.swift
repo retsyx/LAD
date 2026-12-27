@@ -185,7 +185,7 @@ private struct ProjectCommands: Commands {
         CommandGroup(replacing: .saveItem) {
             Button("Save New…") { state?.saveNewProject() }.keyboardShortcut("s")
                 .disabled(state?.canSaveNew != true)
-            Button("Save Design As…") { state?.saveProject(as: true) }
+            Button("Save Design As…") { state?.saveProjectAs() }
                 .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(state?.canSaveProject != true)
             Divider()
             Button("Export STEP…") { state?.exportSTEP() }

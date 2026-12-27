@@ -129,18 +129,18 @@ final class ProjectSaveFailureTests: XCTestCase {
         state.saveRetryDelays = .seconds(3_600)...(.seconds(3_600))
         state.loadProject(try ProjectAutosaveStore.readProject(from: place.design), from: place.design)
         state.addInitialRevision()
-        state.saveProject()
+        state.autosave()
         try await waitUntil("the design is saved", state) { !state.hasUnsavedChanges }
         let filler = try TestVolume.fill(volume)
 
         state.messages.append(Place.message)
-        state.saveProject()
+        state.autosave()
         try await waitUntil("the save fails", state) { state.retriesSave }
         XCTAssertEqual(state.saveStatus, "Not saved: The disk is full.")
         XCTAssertEqual(state.agentPersistenceStatus["error"] as? String, "Not saved: The disk is full.")
 
         state.runSaveAsPanel = { _ in volume.appendingPathComponent("Copy.lad") }
-        state.saveProject(as: true)
+        state.saveProjectAs()
         try await waitUntil("the copy fails", state) { state.error != nil }
         XCTAssertEqual(state.error, "Could not save “Copy”. The disk is full.")
 

@@ -957,8 +957,7 @@ final class AppState {
                 autosavedProjectURL = source; projectURL = source
                 projectReady = true
                 if let source { rememberAutosavedProject(source) }
-                if !loadStoredRevision(), let model = current { buildExisting(model) }
-                else if current == nil { isWorking = false; activity = "Ready"; operation = nil }
+                if !loadStoredRevision() { isWorking = false; activity = "Ready"; operation = nil }
                 show(shown, warning)
                 if source == nil || saved.projectID == nil || saved.codexSettings != codexSettings { autosaveDerived() }
             } catch {
@@ -4016,9 +4015,9 @@ final class AppState {
     }
 
     func selectRevision(_ id: UUID) {
-        guard id != selectedRevisionID, let revision = revisions.first(where: { $0.id == id }) else { return }
+        guard id != selectedRevisionID, revisions.contains(where: { $0.id == id }) else { return }
         cancel(); selectedRevisionID = id
-        if !loadStoredRevision() { buildExisting(revision.model) }
+        loadStoredRevision()
         autosave()
     }
 
@@ -4200,19 +4199,9 @@ final class AppState {
         autosave()
     }
 
-    func saveProject(as newLocation: Bool = false) {
+    /// Saves a portable copy where the user chooses.
+    func saveProjectAs() {
         guard canSaveProject else { return }
-        // The regular Save command flushes the open project. Save As
-        // still offers an explicit portable copy at a user-selected location.
-        if !newLocation {
-            if saveConflict != nil {
-                presentedSaveConflict = nil
-                presentSaveConflict(in: viewportView?.window)
-                return
-            }
-            autosave()
-            return
-        }
         let panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.SaveProject")
         panel.title = "Save LAD design"
@@ -4293,7 +4282,7 @@ final class AppState {
         isWorking = false
         projectReady = true
         noteRecentProject(at: source)
-        if !loadStoredRevision(), let current { buildExisting(current) }
+        loadStoredRevision()
         if givenProjectName == nil || project.projectID == nil || project.codexSettings != codexSettings { autosaveDerived() }
         else { rememberAutosavedProject(source) }
     }
@@ -4654,7 +4643,7 @@ final class AppState {
 
     /// `retrying` tells LAD's own further attempts at a failed save from every
     /// other save. The user need not notice these, nor the ones made `quietly`.
-    private func autosave(retrying: Bool = false, quietly: Bool = false) {
+    func autosave(retrying: Bool = false, quietly: Bool = false) {
         guard canSaveProject, !isLoadingNewerFile else { return }
         saveRetryTask?.cancel(); saveRetryTask = nil
         saveRetryDelay = saveRetryDelays.lowerBound
@@ -5414,6 +5403,7 @@ final class AppState {
 
     func askAgainAboutSaveConflict() { presentedSaveConflict = nil }
 
+    /// Displays the selected version. False when the design has none.
     @discardableResult
     func loadStoredRevision() -> Bool {
         guard let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return false }

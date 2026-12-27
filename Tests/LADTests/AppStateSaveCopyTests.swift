@@ -12,7 +12,7 @@ final class AppStateSaveCopyTests: XCTestCase {
         let observation = ObservationRecorder({ state.saveStatus }) { statuses.append($0) }
         let saves = state.startedSaves
         try fixture.setCopiesWritable(false)
-        state.saveProject(as: true)
+        state.saveProjectAs()
         XCTAssertNil(state.saveStatus)
         try await fixture.waitUntil("the copy fails") { state.error != nil }
         XCTAssertTrue(state.error?.hasPrefix("Could not save “Copy”. ") == true, state.error ?? "")
@@ -73,7 +73,7 @@ final class AppStateSaveCopyTests: XCTestCase {
         let fixture = try await Fixture(self), state = fixture.state
         try await fixture.makeConflict()
         state.runSaveAsPanel = { _ in fixture.url }
-        state.saveProject(as: true)
+        state.saveProjectAs()
         try await fixture.waitUntil("the design is saved") { !state.hasUnsavedChanges || state.error != nil }
         XCTAssertNil(state.error)
         XCTAssertNil(state.saveConflict)
@@ -153,7 +153,7 @@ final class AppStateSaveCopyTests: XCTestCase {
         /// Until the copy is written or could not be.
         func saveCopy() async throws {
             state.error = nil
-            state.saveProject(as: true)
+            state.saveProjectAs()
             try await waitUntil("the copy ends") { self.state.error != nil || FileManager.default.fileExists(atPath: self.copy.path) }
             try await Task.sleep(for: .milliseconds(100))
         }

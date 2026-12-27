@@ -23,7 +23,7 @@ final class AppStateDerivedSaveTests: XCTestCase {
         XCTAssertEqual(try fixture.bytes(), bytes)
 
         state.messages.append(ChatMessage(role: "user", content: "Asked here"))
-        state.saveProject()
+        state.autosave()
         try await fixture.waitUntil("the change is reported") { state.saveStatus?.hasPrefix("Not saved: ") == true }
         XCTAssertTrue(state.hasUnsavedChanges)
         XCTAssertTrue(state.retriesSave)
@@ -69,7 +69,7 @@ final class AppStateDerivedSaveTests: XCTestCase {
             if typed { state.prompt = "Typed meanwhile" }
             else {
                 state.messages.append(ChatMessage(role: "user", content: "Asked meanwhile"))
-                state.saveProject()
+                state.autosave()
             }
             gate.open()
             try await fixture.waitUntil("the change is reported") { state.saveStatus?.hasPrefix("Not saved: ") == true }

@@ -24,8 +24,8 @@ final class AppStateInitialSaveTests: XCTestCase {
         state.selectCodexModel("initial-save-model")
         state.selectCodexReasoningEffort("high")
         try state.renameProject(to: "Future enclosure")
-        state.saveProject()
-        state.saveProject(as: true) // Must return without presenting a save panel.
+        state.autosave()
+        state.saveProjectAs() // Must return without presenting a save panel.
         do {
             try await state.saveProjectForQuit(to: fixture.directory.appendingPathComponent("Recovery.lad"))
             XCTFail("Nothing was saved.")

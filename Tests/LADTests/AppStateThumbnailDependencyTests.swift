@@ -22,7 +22,7 @@ final class AppStateThumbnailDependencyTests: XCTestCase {
         state.showGrid.toggle()
         try await waitForSave(state)
         state.messages.append(ChatMessage(role: "assistant", content: "An unrelated transcript update", phase: "commentary"))
-        state.saveProject()
+        state.autosave()
         try await waitForSave(state)
         try state.renameRevision(id: fixture.firstID, to: "Named version")
         state.setPartFolderExpanded("folder", isExpanded: false)
@@ -30,7 +30,7 @@ final class AppStateThumbnailDependencyTests: XCTestCase {
         state.revisions[0].model.title = "A presentation title"
         state.revisions[0].model.summary = "A presentation summary"
         state.revisions[0].model.sourceName = "Only provenance.step"
-        state.saveProject()
+        state.autosave()
         try await waitForSave(state)
         try await Task.sleep(for: .milliseconds(450))
         XCTAssertEqual(state.projectThumbnailWork.inputResolutions, work.inputResolutions)
@@ -147,7 +147,7 @@ final class AppStateThumbnailDependencyTests: XCTestCase {
             state.mesh = preview
         }
         @MainActor func assertWaitingForReplay(_ renders: Int) async throws {
-            state.saveProject()
+            state.autosave()
             try await waitForSave(state)
             XCTAssertNil(try ProjectStore.read(from: fixture.url).thumbnailData)
             try await Task.sleep(for: .milliseconds(400))
@@ -160,7 +160,7 @@ final class AppStateThumbnailDependencyTests: XCTestCase {
         try await waitForRender(1, fixture: fixture)
         let work = state.projectThumbnailWork
         state.revisions[0].model.inputAssets![0].name = "A provenance-only filename.step"
-        state.saveProject()
+        state.autosave()
         try await waitForSave(state)
         XCTAssertEqual(state.projectThumbnailWork.inputResolutions, work.inputResolutions)
         XCTAssertEqual(state.projectThumbnailWork.scheduledRenders, work.scheduledRenders)

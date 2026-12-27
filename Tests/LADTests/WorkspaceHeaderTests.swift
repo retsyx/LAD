@@ -165,7 +165,7 @@ final class WorkspaceHeaderTests: XCTestCase {
         guard await fixture.becomes({ !state.hasUnsavedChanges && !state.isWorking }) else { return XCTFail("The design was not saved.") }
         let missing = fixture.directory.appendingPathComponent("Missing/Copy.lad"), copy = fixture.directory.appendingPathComponent("Copy.lad")
         state.runSaveAsPanel = { _ in missing }
-        state.saveProject(as: true)
+        state.saveProjectAs()
         guard await fixture.becomes({ state.error != nil }) else { return XCTFail("The copy did not fail.") }
         try? await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(try fixture.statusPixels().accent, 0, "The design itself is saved")
@@ -184,7 +184,7 @@ final class WorkspaceHeaderTests: XCTestCase {
         guard await fixture.becomes({ state.saveConflict != nil }) else { return XCTFail("The conflict was not found.") }
         guard await fixture.becomes({ try fixture.statusPixels().underline > 100 }) else { return XCTFail("The conflict does not show.") }
         state.runSaveAsPanel = { _ in copy }
-        state.saveProject(as: true)
+        state.saveProjectAs()
         guard await fixture.becomes({ FileManager.default.fileExists(atPath: copy.path) }) else { return XCTFail("The copy was not written.") }
         try? await Task.sleep(for: .milliseconds(300))
         for scale in [1.0, 2] { XCTAssertGreaterThan(try fixture.statusPixels(scale: scale).underline, 100, "The conflict still waits at \(scale)x") }

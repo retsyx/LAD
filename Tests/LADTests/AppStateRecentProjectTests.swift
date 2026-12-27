@@ -80,7 +80,7 @@ final class AppStateRecentProjectTests: XCTestCase {
 
         recent.clear()
         state.displayMode = .translucent
-        state.saveProject()
+        state.autosave()
         await state.prepareToQuit()
         XCTAssertTrue(recent.urls.isEmpty)
         XCTAssertTrue(RecentProjects(defaults: fixture.defaults, initialURL: savedURL).urls.isEmpty)

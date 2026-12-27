@@ -258,7 +258,7 @@ final class AppStateProjectFileNameTests: XCTestCase {
             }
             var listed: URL?
             state.onRecentProjectChanged = { url, _ in listed = url }
-            state.saveProject(as: true)
+            state.saveProjectAs()
             // Open Recent lists the copy once it is written.
             try await waitUntil("the copy is saved") { listed == target || state.error != nil }
             state.onRecentProjectChanged = nil

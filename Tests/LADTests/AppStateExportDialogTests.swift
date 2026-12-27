@@ -114,7 +114,7 @@ final class AppStateExportDialogTests: XCTestCase {
             let isLong = header == e(110)
             state.saveNewProject()
             check(panel, isLong ? "\(e(107)) copy.lad" : "\(design) copy.lad")
-            state.saveProject(as: true)
+            state.saveProjectAs()
             check(panel, "\(design).lad")
             XCTAssertEqual(state.suggestedFilename(), design, "Suggested when LAD quits and can't save.")
             state.selectParts([0, 1])

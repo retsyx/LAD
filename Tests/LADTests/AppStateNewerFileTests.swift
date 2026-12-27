@@ -978,7 +978,7 @@ final class AppStateNewerFileTests: XCTestCase {
         renamed = try await fixture.rename(to: "My bracket")
         state.messages.append(ChatMessage(role: "user", content: "Asked here"))
         try fixture.changeElsewhere(at: renamed) { $0.showGrid = false }
-        state.saveProject()
+        state.autosave()
         try await fixture.waitUntil("both are saved") { !state.hasUnsavedChanges && !state.showGrid }
         XCTAssertNil(state.saveConflict)
         let saved = try ProjectStore.read(from: renamed, caching: false)

@@ -54,7 +54,7 @@ final class AppStatePermissionChoiceTests: XCTestCase {
         func saveAs() async throws {
             var listed: URL?
             state.onRecentProjectChanged = { url, _ in listed = url }
-            state.saveProject(as: true)
+            state.saveProjectAs()
             // Open Recent lists the copy once it is written.
             try await fixture.waitUntil("the copy is saved") { listed == savedAs || state.error != nil }
             XCTAssertNil(state.error)
