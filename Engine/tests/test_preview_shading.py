@@ -180,7 +180,7 @@ class PreviewShadingTests(unittest.TestCase):
     def test_refinement_ends_beside_an_outline_that_strays(self):
         shape = self.funnel(12, 28, 30)
         solids = worker._shape_entities(shape, 'Solid')
-        chunk, = (chunk for chunk in worker._preview_mesh(shape, solids, 0.08)[0]
+        chunk, = (chunk for chunk in worker._preview_mesh(solids, 0.08)[0]
                   if np.ptp(chunk.points[:, 2]) > 1)
         # The outline's chords, which never split, stray twenty times this tolerance.
         results = []
@@ -405,7 +405,7 @@ class PreviewShadingTests(unittest.TestCase):
         shape = cq.Compound.makeCompound(parts)
         solids = worker._shape_entities(shape, 'Solid')
         tolerance = 0.12
-        mesh = worker._preview_mesh(shape, solids, tolerance)
+        mesh = worker._preview_mesh(solids, tolerance)
         chunks = [chunk for solid in mesh for chunk in solid if len(chunk.triangles) > 8]
         self.assertGreater(len(chunks), 6)
         alone = [worker._refine_preview_shading_faces([chunk], tolerance, 64_000, 8_192, 512)[0][0]

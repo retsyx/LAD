@@ -35,7 +35,7 @@ class PreviewSizeLimitTests(unittest.TestCase):
                 preview = worker.make_preview(shape)
             except worker.ModelError as error:
                 preview = error
-        return preview, [call.args[2:] for call in meshed.call_args_list]
+        return preview, [call.args[1:] for call in meshed.call_args_list]
 
     def points(self, preview, kind):
         """Corners, middles of sides and centers of the triangles on the faces of a type."""
@@ -97,11 +97,11 @@ class PreviewSizeLimitTests(unittest.TestCase):
         usual, _ = self.preview(perforated())
         mesh, settings = worker._preview_mesh, []
 
-        def folding(shape, solids, tolerance, widening=1):
+        def folding(solids, tolerance, widening=1):
             settings.append(widening)
             if widening == 2:
                 raise worker.ModelError("folded")
-            return mesh(shape, solids, tolerance, widening)
+            return mesh(solids, tolerance, widening)
         for limit, reason in ((len(usual["triangles"]) // 2, None), (100, "its 38 faces need more than 100 triangles")):
             settings.clear()
             with (self.subTest(limit=limit), mock.patch.object(worker, "_preview_mesh", folding),

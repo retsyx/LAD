@@ -7139,7 +7139,7 @@ class _PreviewNativeMesh:
         return self._status
 
 
-def _preview_mesh(shape, solids, tolerance, widening=1):
+def _preview_mesh(solids, tolerance, widening=1):
     from OCP.BRep import BRep_Builder, BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh, BRepMesh_ShapeTool
     from OCP.BRepTools import BRepTools
@@ -8696,7 +8696,7 @@ def _preview_at(shape, solids, prepared, solid_bounds, bounds, tolerance, wideni
     from OCP.TopExp import TopExp
     from OCP.TopoDS import TopoDS
     from OCP.TopTools import TopTools_IndexedMapOfShape
-    mesh = _preview_mesh(shape, solids, tolerance, widening)
+    mesh = _preview_mesh(solids, tolerance, widening)
     _refine_preview_shading(mesh, tolerance)
     describe_face, describe_edge, describe_instance_face, describe_instance_edge, placed_curves = _topology_describers()
     closed = BRep_Tool.IsClosed_s

@@ -191,7 +191,7 @@ def verify_app(app, version, build_number, production):
         raise ReleaseError("The Finder thumbnail extension lacks a timestamped Developer ID Application signature.")
 
 
-def verify_installed_payload(app, work, production):
+def verify_installed_payload(app, work):
     """Rebuild from the bytes copied out of the DMG, in an unrelated path.
 
     This complements the Swift provisioning tests: signatures must survive the
@@ -275,7 +275,7 @@ def verify_dmg(dmg, work, version, build_number, production):
         if attached:
             run(["/usr/bin/hdiutil", "detach", mount], capture=True)
     verify_app(copied, version, build_number, production)
-    return verify_installed_payload(copied, work, production)
+    return verify_installed_payload(copied, work)
 
 
 def release(args):
