@@ -56,7 +56,6 @@ enum ProjectStore {
     /// session whose authoritative manifest bytes are still unchanged. Reuse
     /// record-local checks, while rechecking counts, identities and links.
     static func validate(_ project: LADProject, validatedPrevious: LADProject? = nil) throws {
-        guard project.formatVersion == 1 else { throw invalid("Unsupported format version \(project.formatVersion).") }
         guard project.partsPaneFraction.isFinite, (0...1).contains(project.partsPaneFraction) else {
             throw invalid("The saved sidebar layout is invalid.")
         }

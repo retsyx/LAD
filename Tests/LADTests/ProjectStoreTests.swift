@@ -113,7 +113,6 @@ final class ProjectStoreTests: XCTestCase {
         let saved = try SavedProject(original)
         XCTAssertFalse(try saved.text().contains("previous-machine"))
         let restored = try saved.read()
-        XCTAssertEqual(restored.formatVersion, 1)
         XCTAssertEqual(restored.messages, original.messages)
         XCTAssertEqual(restored.selectedRevisionID, original.selectedRevisionID)
         XCTAssertEqual(restored.revisions.map(\.id), original.revisions.map(\.id))
@@ -152,16 +151,12 @@ final class ProjectStoreTests: XCTestCase {
         original.projectID = identity
         let restored = try SavedProject(original).read()
         XCTAssertEqual(restored.projectID, identity)
-        XCTAssertEqual(restored.formatVersion, 1)
         XCTAssertEqual(restored.messages, original.messages)
         XCTAssertEqual(restored.revisions.map(\.id), original.revisions.map(\.id))
         }
 
-    func testRejectsUnsupportedVersionMissingSelectionAndDuplicateIDs() throws {
-        var value = project()
-        value.formatVersion = 999
-        XCTAssertThrowsError(try roundtrip(value))
-        value = project(); value.selectedRevisionID = UUID()
+    func testRejectsMissingSelectionAndDuplicateIDs() throws {
+        var value = project(); value.selectedRevisionID = UUID()
         XCTAssertThrowsError(try roundtrip(value))
         value = project(); value.revisions[1].id = value.revisions[0].id
         XCTAssertThrowsError(try roundtrip(value))

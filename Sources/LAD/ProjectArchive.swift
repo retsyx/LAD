@@ -99,7 +99,7 @@ enum ProjectArchive {
         guard reader.usedAssets.count == assets.count + images.count else {
             throw invalid("The design contains an unreferenced file asset.")
         }
-        return LADProject(formatVersion: 1, messages: messages, revisions: revisions,
+        return LADProject(messages: messages, revisions: revisions,
                           selectedRevisionID: archive.selectedRevisionID, projectID: archive.projectID,
                           codexSettings: archive.codexSettings, projectName: archive.projectName,
                           showGrid: archive.showGrid,

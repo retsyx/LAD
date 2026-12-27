@@ -298,7 +298,6 @@ enum ProjectRevisionNaming {
 }
 
 struct LADProject: Codable, Sendable {
-    var formatVersion = 1
     var messages: [ChatMessage]
     var revisions: [ProjectRevision]
     var selectedRevisionID: UUID?
@@ -342,7 +341,7 @@ struct LADProject: Codable, Sendable {
     var thumbnailData: Data? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case formatVersion, messages, revisions, selectedRevisionID, projectID, codexSettings, projectName
+        case messages, revisions, selectedRevisionID, projectID, codexSettings, projectName
         case showGrid, printVersionView, printLayoutView, projectionMode, displayMode, recentPartColors, projectMaterials, library, libraryExpandedFolderIDs
         case saveNewCopiesLibrary, taskAudits, queuedRequests
         case draftPrompt, draftAttachments, partsPaneFraction
