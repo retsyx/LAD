@@ -517,7 +517,8 @@ final class ExternalAgentServerTests: XCTestCase {
         XCTAssertTrue(state.hasUnsavedChanges)
 
         try FileManager.default.removeItem(at: blockedDirectory)
-        try FileManager.default.createDirectory(at: blockedDirectory, withIntermediateDirectories: false)
+        // A save of LAD's own can create the folder first.
+        try FileManager.default.createDirectory(at: blockedDirectory, withIntermediateDirectories: true)
         let retried = try metadata(try await fixture.server.call(name: "lad_commit", arguments: arguments, client: issued.client))
         XCTAssertEqual(retried["committed"] as? Bool, true)
         XCTAssertEqual(retried["revisionID"] as? String, revisionID.uuidString)
