@@ -55,7 +55,7 @@ final class ProjectArchiveTests: XCTestCase {
         let file = root.appendingPathComponent("Examples/Mounting Bracket.lad")
         XCTAssertTrue(try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectStore.readArchive(from: file)) as? [String: Any])
-        XCTAssertEqual(json["formatVersion"] as? Int, 5)
+        XCTAssertEqual(json["formatVersion"] as? Int, ProjectPackage.formatVersion)
         let example = try ProjectStore.read(from: file)
         XCTAssertEqual(example.revisions.count, 2)
         XCTAssertEqual(example.messages.count, 4)
