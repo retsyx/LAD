@@ -79,7 +79,7 @@ final class ExternalAgentWindowTests: XCTestCase {
             let task = try await rig.begin(state), foreignTask = try await rig.begin(other)
             // LAD's own request in the design asks in the same way.
             let own = try CADAgentTools(directory: rig.directory.appendingPathComponent("own"), python: "/usr/bin/true", threads: 1, current: nil,
-                                        currentPreview: nil, engine: EngineService(), permissionController: rig.permissions, permissionDesign: state.permissionDesign)
+                                        currentPreview: nil, engine: EngineService(), permissionController: rig.permissions, permissionProject: state.permissionProject)
             func ask(_ operation: String, _ call: @escaping @MainActor ([String: Any]) async throws -> [String: Any]) -> Task<Bool?, Error> {
                 Task { try await call(["operation": operation, "reason": "To analyze it"])["allowed"] as? Bool }
             }

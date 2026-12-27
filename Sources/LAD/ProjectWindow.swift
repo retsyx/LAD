@@ -821,7 +821,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         let activeState = activeID.flatMap { entries[$0]?.state }
         for state in uniqueStates() {
             state.setActiveProject(state === activeState)
-            state.permissionDesign.windows = { [weak self, weak state] in state.flatMap { self?.windows(showing: $0) } ?? [] }
+            state.permissionProject.windows = { [weak self, weak state] in state.flatMap { self?.windows(showing: $0) } ?? [] }
             state.saveTargetRefusal = { [weak self, weak state] url in state.flatMap { self?.refusal(toSave: $0, over: url) } }
         }
     }

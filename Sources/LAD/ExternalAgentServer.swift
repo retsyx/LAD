@@ -506,7 +506,7 @@ final class ExternalAgentServer: ObservableObject {
                     current: snapshot.current, currentPreview: snapshot.preview, versions: snapshot.versions,
                     partLayout: snapshot.partLayout, partColors: snapshot.partColors, materials: snapshot.materials,
                     liveView: { [weak state] in state?.capturedAgentView() },
-                    permissionController: state.permissions, permissionDesign: state.permissionDesign, hiddenSolids: snapshot.hiddenSolids, solidColors: snapshot.solidColors,
+                    permissionController: state.permissions, permissionProject: state.permissionProject, hiddenSolids: snapshot.hiddenSolids, solidColors: snapshot.solidColors,
                     inputCache: state.inputCache,
                     onActivity: { [weak state] event in MainActor.assumeIsolated { state?.recordTaskEvent(event, taskID: id) } })
                 tasks[id] = AgentTask(session: session, snapshot: snapshot, clientID: current.id, state: state)

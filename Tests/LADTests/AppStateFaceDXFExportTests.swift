@@ -11,13 +11,13 @@ final class AppStateFaceDXFExportTests: XCTestCase {
         XCTAssertEqual(FaceDXFExport.partName(for: 1, in: tree), "Lid")
         XCTAssertEqual(FaceDXFExport.partName(for: 0, in: tree), "Base")
         XCTAssertEqual(FaceDXFExport.partName(for: 4, in: tree), "Part 5")
-        XCTAssertEqual(FaceDXFExport.fileName(design: "Tentacle PCB Case", part: "Lid"), "Tentacle PCB Case - Lid.dxf")
-        XCTAssertEqual(FaceDXFExport.fileName(design: "Étagère", part: "Shelf (left)"), "Étagère - Shelf (left).dxf")
-        XCTAssertEqual(FaceDXFExport.fileName(design: ".Rack", part: "Rail 2/3: top"), "Rack - Rail 2 3  top.dxf",
+        XCTAssertEqual(FaceDXFExport.fileName(project: "Tentacle PCB Case", part: "Lid"), "Tentacle PCB Case - Lid.dxf")
+        XCTAssertEqual(FaceDXFExport.fileName(project: "Étagère", part: "Shelf (left)"), "Étagère - Shelf (left).dxf")
+        XCTAssertEqual(FaceDXFExport.fileName(project: ".Rack", part: "Rail 2/3: top"), "Rack - Rail 2 3  top.dxf",
                        "Path separators and hidden-file prefixes never reach the save dialog.")
-        XCTAssertEqual(FaceDXFExport.fileName(design: String(repeating: "n", count: 220), part: "Lid.step"),
+        XCTAssertEqual(FaceDXFExport.fileName(project: String(repeating: "n", count: 220), part: "Lid.step"),
                        String(repeating: "n", count: 214) + " - Lid.dxf", "A long design name leaves room for the part's.")
-        XCTAssertEqual(FaceDXFExport.fileName(design: "Rack", part: String(repeating: "n", count: 300)), "Design - " + String(repeating: "n", count: 220) + ".dxf")
+        XCTAssertEqual(FaceDXFExport.fileName(project: "Rack", part: String(repeating: "n", count: 300)), "Design - " + String(repeating: "n", count: 220) + ".dxf")
     }
 
     func testDXFValidationRequiresACompleteDrawing() throws {

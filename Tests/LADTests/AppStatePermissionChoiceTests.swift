@@ -173,8 +173,8 @@ final class AppStatePermissionChoiceTests: XCTestCase {
             XCTAssertFalse(state.hasUnsavedChanges, state.saveStatus ?? "")
         }
 
-        func choose(_ choice: AgentPermissionPolicy, in state: AppState) { state.permissions.choose(choice, for: state.permissionDesign) }
-        func choice(in state: AppState) -> AgentPermissionPolicy { state.permissions.choice(for: state.permissionDesign) }
+        func choose(_ choice: AgentPermissionPolicy, in state: AppState) { state.permissions.choose(choice, for: state.permissionProject) }
+        func choice(in state: AppState) -> AgentPermissionPolicy { state.permissions.choice(for: state.permissionProject) }
 
         /// Neither the saved design nor its files mention a choice.
         func assertNothingSaved(in design: URL) throws {

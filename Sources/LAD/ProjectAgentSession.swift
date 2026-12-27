@@ -65,7 +65,7 @@ final class ProjectAgentSession {
          versions: ProjectVersionContext = .empty, partLayout: PartLayout? = nil,
          partColors: [String: PartColor] = [:], materials: CADPartMaterialContext = CADPartMaterialContext(),
          liveView: (@MainActor () -> CADAgentTools.SeenView?)? = nil,
-         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
+         permissionController: AgentPermissionController? = nil, permissionProject: AgentPermissionProject? = nil,
          hiddenSolids: Set<Int> = [], solidColors: [Int: PartColor] = [:], inputCache: CADValidatedInputCache = CADValidatedInputCache(),
          storageLimit: Int = maximumStoredBytes,
          onActivity: @escaping @Sendable (ProjectActivityEvent) -> Void = { _ in }) throws {
@@ -82,7 +82,7 @@ final class ProjectAgentSession {
                 current: current, currentPreview: currentPreview, engine: EngineService(inputCache: inputCache), liveView: liveView,
                 hiddenSolids: hiddenSolids, solidColors: solidColors, versions: versions,
                 partLayout: partLayout, partColors: partColors, materials: materials,
-                permissionController: permissionController, permissionDesign: permissionDesign)
+                permissionController: permissionController, permissionProject: permissionProject)
             tools.helpWording = ExternalAgentText.translated
         } catch {
             try? FileManager.default.removeItem(at: folder)

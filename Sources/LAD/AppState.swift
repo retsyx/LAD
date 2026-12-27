@@ -17,7 +17,7 @@ final class AppState {
     @ObservationIgnored private let viewports = NSHashTable<CADSceneView>.weakObjects()
     var revisions: [ProjectRevision] = [] {
         didSet {
-            if !ProjectReconciliation.sameDesign(oldValue, revisions) { agentStateGeneration &+= 1 }
+            if !ProjectReconciliation.sameRevisions(oldValue, revisions) { agentStateGeneration &+= 1 }
             projectThumbnailRevisionsChanged(from: oldValue)
         }
     }
@@ -395,7 +395,7 @@ final class AppState {
     private let codex = CodexService()
     @ObservationIgnored private var agentPreferenceSubscription: AnyCancellable?
     /// A new design uses the agent for new designs until one is chosen for it.
-    @ObservationIgnored private var agentFollowsNewDesignPreference = false
+    @ObservationIgnored private var agentFollowsNewProjectPreference = false
     let engine = EngineService()
     /// Validated copies of this Project's imported inputs, which its engines
     /// and agent tasks share.
@@ -466,11 +466,11 @@ final class AppState {
     static let retainedRevisionPreviews = 4
     private var recentPreviewRevisionIDs: [UUID] = []
     private var projectSessionID = UUID() {
-        didSet { startInputCache(); startsProject = true; permissionDesign = AgentPermissionDesign(windows: permissionDesign.windows) }
+        didSet { startInputCache(); startsProject = true; permissionProject = AgentPermissionProject(windows: permissionProject.windows) }
     }
     /// What the design's permission choice belongs to. Its agents, and external
     /// ones working in it, follow the choice.
-    private(set) var permissionDesign = AgentPermissionDesign()
+    private(set) var permissionProject = AgentPermissionProject()
     /// While a window turns to another design, its identity and file are those
     /// of neither.
     private var startsProject = true
@@ -636,7 +636,7 @@ final class AppState {
     /// first-launch choice or in Settings. Only a design that has never sent a
     /// request and has no agent chosen for it follows; others keep their own.
     private func adoptPreferredAgentIfUnused() {
-        guard agentFollowsNewDesignPreference, projectReady, !projectSavingEnabled, messages.isEmpty, revisions.isEmpty,
+        guard agentFollowsNewProjectPreference, projectReady, !projectSavingEnabled, messages.isEmpty, revisions.isEmpty,
               queuedRequests.isEmpty, !isWorking, editingQueuedRequestID == nil else { return }
         switchAgentVendor(to: AgentVendorPreference.defaultVendor(defaults: defaults))
     }
@@ -824,7 +824,7 @@ final class AppState {
     /// installed configuration.
     func selectAgentVendor(_ vendor: AgentVendor) {
         guard acceptsInput else { return }
-        agentFollowsNewDesignPreference = false
+        agentFollowsNewProjectPreference = false
         switchAgentVendor(to: vendor)
     }
 
@@ -1205,7 +1205,7 @@ final class AppState {
         projectionMode = .perspective
         displayMode = .edges
         codexSettings = normalizedCodexSettings(CodexProjectSettings(vendor: AgentVendorPreference.defaultVendor(defaults: defaults)))
-        agentFollowsNewDesignPreference = true
+        agentFollowsNewProjectPreference = true
         messages = []; revisions = []; selectedRevisionID = nil; recentPreviewRevisionIDs = []
         conversationFocus = nil; pendingRequestSelection = nil
         projectActivity.restore()
@@ -1770,7 +1770,7 @@ final class AppState {
                         self.setSteeringAvailable(available)
                     }
                 }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                   permissionController: permissions, permissionDesign: permissionDesign, networkAccess: networkAccess,
+                   permissionController: permissions, permissionProject: permissionProject, networkAccess: networkAccess,
                    onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                    library: libraryConnection(), onAnswer: showAnswer)
                 // Take the single-use validated geometry before any early exit,
@@ -1866,7 +1866,7 @@ final class AppState {
                             self.setSteeringAvailable(available)
                         }
                     }, requestView: request.requestView, requestViewModel: requestViewModel, revisionModels: revisionModels, versions: versions,
-                       permissionController: permissions, permissionDesign: permissionDesign, networkAccess: networkAccess,
+                       permissionController: permissions, permissionProject: permissionProject, networkAccess: networkAccess,
                        onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) },
                        library: libraryConnection(), attachedImages: earlierImages,
                        stagedColors: stagedColors, stagedMaterials: stagedMaterials, onAnswer: { [weak self] answer in
@@ -3538,7 +3538,7 @@ final class AppState {
 
     /// Materials this design defines or the selected version assigns, whether
     /// or not the installation's library also has them.
-    var designMaterials: [PartMaterial] {
+    var availableProjectMaterials: [PartMaterial] {
         var seen = Set<PartMaterial>()
         return (projectMaterials + partMaterials.values.sorted(by: PartMaterial.alphabetical)).filter { seen.insert($0).inserted }
     }
@@ -3569,7 +3569,7 @@ final class AppState {
 
     /// The material state a new agent task starts from.
     var agentMaterialContext: CADPartMaterialContext {
-        CADPartMaterialContext(assignments: partMaterials, design: projectMaterials,
+        CADPartMaterialContext(assignments: partMaterials, project: projectMaterials,
                                library: PartMaterialLibrary.shared.materials)
     }
 
@@ -4247,7 +4247,7 @@ final class AppState {
             do {
                 let origin = try await autosaveStore.writeCopy(snapshot, to: target)
                 let copy = AgentConversationKey(path: ProjectFileOrigin.canonicalURL(target).path, projectID: snapshot.projectID ?? projectID)
-                if copy != permissionDesign.file { permissions.forget(copy) }
+                if copy != permissionProject.file { permissions.forget(copy) }
                 if !snapshot.revisions.isEmpty { onRecentProjectChanged?(target, nil) }
                 guard projectSessionID == sessionID, isOwnFile(target) else { return }
                 // The user replaced the design's own file, whatever it held.
@@ -4321,7 +4321,7 @@ final class AppState {
 
     /// What an export would write. The dialog keeps LAD running, so an agent's
     /// commit, a file from another Mac or a queued request can change it.
-    private struct ExportedDesign: Equatable {
+    private struct ExportedProject: Equatable {
         let sessionID: UUID
         let revisionID: UUID?
         let geometry: String?
@@ -4331,11 +4331,11 @@ final class AppState {
 
     /// Asks where to export the design the user chose to, which must still be
     /// the same afterwards.
-    private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedDesign, now design: () -> ExportedDesign,
+    private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedProject, now project: () -> ExportedProject,
                                    asFolder: @escaping () -> Bool = { false }) -> URL? {
         let presentation = SavePanelPresentation(panel: panel) { try ExportTarget.check($0, asFolder: asFolder()) }
         guard let url = withExtendedLifetime(presentation, { runExportPanel(panel) }), projectSessionID == chosen.sessionID else { return nil }
-        if design() != chosen { error = Self.changedDuringExport(url) }
+        if project() != chosen { error = Self.changedDuringExport(url) }
         else if !canExport {
             error = "“\(url.lastPathComponent)” was not exported because LAD started working on the design. Export it again when the work is done."
         } else { return url }
@@ -4346,25 +4346,25 @@ final class AppState {
         "“\(url.lastPathComponent)” was not exported because the design changed in the meantime. Export it again to save the design as it is now."
     }
 
-    private func designForSTEP() -> ExportedDesign {
-        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: mesh?.stepPath,
+    private func projectForSTEP() -> ExportedProject {
+        ExportedProject(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: mesh?.stepPath,
                        parts: partTree, colors: solidColors)
     }
 
-    private func designForDXF() -> ExportedDesign {
-        ExportedDesign(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: displayedMesh?.stepPath)
+    private func projectForDXF() -> ExportedProject {
+        ExportedProject(sessionID: projectSessionID, revisionID: selectedRevisionID, geometry: displayedMesh?.stepPath)
     }
 
     func exportSTEP() {
         guard canExport else { return }
-        let design = designForSTEP(), panel = NSSavePanel()
+        let project = projectForSTEP(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSTEP")
         panel.title = "Export design"
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = "\(SuggestedFilename.stem(projectDisplayName)).step"
         let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
-        guard let url = exportDestination(panel, of: design, now: designForSTEP, asFolder: { options.exportIndividualParts }) else { return }
+        guard let url = exportDestination(panel, of: project, now: projectForSTEP, asFolder: { options.exportIndividualParts }) else { return }
         exportSTEP(to: url, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4383,14 +4383,14 @@ final class AppState {
         let solids = solids.intersection(Set(0..<solidCount))
         guard canExport, !solids.isEmpty else { return }
         let parts = STEPIndividualExport.parts(in: partTree, selected: solids, solidCount: solidCount)
-        let design = designForSTEP(), panel = NSSavePanel()
+        let project = projectForSTEP(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportSelectedPartsSTEP")
         panel.title = panelTitle
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         panel.nameFieldStringValue = parts.count == 1 ? parts[0].fileName : "\(name).step"
         let options = STEPExportOptionsView(panel: panel, projectName: SuggestedFilename.stem(projectDisplayName), defaults: defaults)
         panel.accessoryView = options
-        guard let url = exportDestination(panel, of: design, now: designForSTEP, asFolder: { options.exportIndividualParts }) else { return }
+        guard let url = exportDestination(panel, of: project, now: projectForSTEP, asFolder: { options.exportIndividualParts }) else { return }
         exportSTEP(to: url, solidIndices: solids, for3DPrinting: options.for3DPrinting,
                    exportIndividualParts: options.exportIndividualParts, replaceExisting: true)
     }
@@ -4484,7 +4484,7 @@ final class AppState {
                                   python: String, threads: Int) async throws -> (files: [Data], parts: [STEPIndividualExport.Part]) {
         var source = preview
         var transforms: [Int: [Double]] = [:]
-        let names = STEPItem(design: name, parts: nodes)
+        let names = STEPItem(project: name, parts: nodes)
         // Exports for 3D printing always use both the printing version and its
         // plate layout, as the two 3D printing views together show them.
         if for3DPrinting {
@@ -4511,14 +4511,14 @@ final class AppState {
 
     func exportFaceDXF(_ face: CADFeatureID) {
         guard canExportFaceDXF(face) else { return }
-        let design = designForDXF(), panel = NSSavePanel()
+        let project = projectForDXF(), panel = NSSavePanel()
         panel.identifier = NSUserInterfaceItemIdentifier("LAD.ExportFaceDXF")
         panel.title = "Export face as DXF"
         panel.allowedContentTypes = [UTType(filenameExtension: "dxf") ?? .data]
-        panel.nameFieldStringValue = FaceDXFExport.fileName(design: projectDisplayName,
+        panel.nameFieldStringValue = FaceDXFExport.fileName(project: projectDisplayName,
                                                             part: FaceDXFExport.partName(for: face.solidIndex, in: partTree))
         // Face indices belong to the displayed geometry; never apply them to a replacement.
-        guard let url = exportDestination(panel, of: design, now: designForDXF) else { return }
+        guard let url = exportDestination(panel, of: project, now: projectForDXF) else { return }
         exportFaceDXF(face, to: url)
     }
 
@@ -4549,7 +4549,7 @@ final class AppState {
     }
 
     private func followProjectFileForPermissions() {
-        if !startsProject { permissions.follow(agentConversationKey, for: permissionDesign) }
+        if !startsProject { permissions.follow(agentConversationKey, for: permissionProject) }
     }
 
     private func rememberAutosavedProject(_ url: URL) {
@@ -4632,7 +4632,7 @@ final class AppState {
         projectionMode = project.projectionMode ?? .perspective
         displayMode = project.displayMode ?? .edges
         codexSettings = normalizedCodexSettings(project.codexSettings ?? CodexProjectSettings())
-        agentFollowsNewDesignPreference = false
+        agentFollowsNewProjectPreference = false
         messages = project.messages; revisions = project.revisions; recentPreviewRevisionIDs = []
         conversationFocus = nil; pendingRequestSelection = nil
         selectedRevisionID = project.selectedRevisionID ?? revisions.last?.id
@@ -5149,7 +5149,7 @@ final class AppState {
                 else { show(merge, of: file, givenName: nil, displaying: displaying); fileNameIsNew = true }
             } else if let origin = file.fileOrigin {
                 hasUnsavedChanges = true
-                recordSaveFailure(ProjectSaveConflict(file: origin, content: file.projectID == projectID ? .newerVersion : .anotherDesign))
+                recordSaveFailure(ProjectSaveConflict(file: origin, content: file.projectID == projectID ? .newerVersion : .anotherProject))
             }
             return true
         }
@@ -5819,7 +5819,7 @@ extension AppState {
     private var versionContext: ProjectVersionContext {
         // A design without versions gets its name from the first one.
         ProjectVersionContext(revisions: revisions, selectedRevisionID: selectedRevisionID,
-                              designName: revisions.isEmpty ? projectName : projectDisplayName)
+                              projectName: revisions.isEmpty ? projectName : projectDisplayName)
     }
 
     func agentSnapshot() -> ProjectAgentSnapshot {

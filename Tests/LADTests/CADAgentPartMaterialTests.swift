@@ -14,7 +14,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
         defer { fixture.cleanUp() }
         let custom = PartMaterial(name: "Carbon fiber", density: 1.6)
         let tools = try fixture.tools(includePreview: false, materials: CADPartMaterialContext(
-            assignments: ["lid": oldABS], design: [resin], library: PartMaterial.standard + [custom]))
+            assignments: ["lid": oldABS], project: [resin], library: PartMaterial.standard + [custom]))
         let page = try await materials(tools)
         XCTAssertEqual(page["total"] as? Int, 4)
         XCTAssertEqual(page["densityUnit"] as? String, "g/cm³")
@@ -67,7 +67,7 @@ final class CADAgentPartMaterialTests: XCTestCase {
     func testDefinedMaterialsStayWithTheDesignAndRejectConflictingNames() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
-        let tools = try fixture.tools(includePreview: false, materials: CADPartMaterialContext(design: [resin]))
+        let tools = try fixture.tools(includePreview: false, materials: CADPartMaterialContext(project: [resin]))
         let glass = PartMaterial(name: "Glass-filled nylon", density: 1.36)
         let result = try await set(tools, ["materials": [["name": " Glass-filled nylon ", "density": 1.36]],
                                            "changes": [["partID": "lid", "material": "GLASS-FILLED NYLON"]]])

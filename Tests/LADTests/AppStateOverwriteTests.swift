@@ -72,9 +72,9 @@ final class AppStateOverwriteTests: XCTestCase {
     }
 
     func testAnythingElseInTheFilesPlaceIsAskedAboutAgain() async throws {
-        await check([(Damage.newerVersion, Damage.anotherDesign), (.newerVersion, .plainFile), (.lockedManifest, .hugeManifest),
+        await check([(Damage.newerVersion, Damage.anotherProject), (.newerVersion, .plainFile), (.lockedManifest, .hugeManifest),
                      (.plainFile, .emptyFolder), (.emptyManifest, .cutOffManifest), (.emptyFolder, .newerVersion),
-                     (.linkToNothing, .anotherDesign), (.linkToADesign, .plainFile), (.gone, .plainFile)]) { asked, arrived in
+                     (.linkToNothing, .anotherProject), (.linkToADesign, .plainFile), (.gone, .plainFile)]) { asked, arrived in
             let fixture = try await Fixture(self), state = fixture.state, name = "\(asked), then \(arrived)"
             try await fixture.askAbout(asked)
             try fixture.replace(with: arrived)
@@ -90,7 +90,7 @@ final class AppStateOverwriteTests: XCTestCase {
     }
 
     func testAnItemThatArrivesWhileTheDesignIsWrittenIsNotReplaced() async throws {
-        await check([Damage.noManifest, .anotherDesign, .plainFile, .linkToNothing]) { damage in
+        await check([Damage.noManifest, .anotherProject, .plainFile, .linkToNothing]) { damage in
             let arrive = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
             let fixture = try await Fixture(self, didReach: { step, _ in
                 if step == .checked { arrive.withLock { action in defer { action = nil }; return action }?() }
@@ -111,7 +111,7 @@ final class AppStateOverwriteTests: XCTestCase {
     }
 
     func testAFolderThatCannotBeChangedKeepsTheFileWhole() async throws {
-        await check([Damage.emptyManifest, .anotherDesign, .plainFile, .linkToADesign, .lockedPackage]) { damage in
+        await check([Damage.emptyManifest, .anotherProject, .plainFile, .linkToADesign, .lockedPackage]) { damage in
             let fixture = try await Fixture(self, outside: true), state = fixture.state
             try await fixture.askAbout(damage)
             let there = try fixture.contents(fixture.url), folder = fixture.url.deletingLastPathComponent().path
@@ -131,7 +131,7 @@ final class AppStateOverwriteTests: XCTestCase {
 
     func testAFullDiskKeepsTheFileWhole() async throws {
         let disk = try TestVolume.mount("APFS", in: self)
-        for damage in [Damage.newerVersion, .emptyManifest, .anotherDesign, .lockedPackage] {
+        for damage in [Damage.newerVersion, .emptyManifest, .anotherProject, .lockedPackage] {
             let fixture = try await Fixture(self, in: disk), state = fixture.state
             try await fixture.askAbout(damage)
             let there = try fixture.contents(fixture.url), filler = try TestVolume.fill(disk)
@@ -151,7 +151,7 @@ final class AppStateOverwriteTests: XCTestCase {
     /// Images live in LAD's own files while a design is open.
     func testOverwriteWithoutItsImagesKeepsTheFileWhole() async throws {
         let fixture = try await Fixture(self), state = fixture.state
-        try await fixture.askAbout(.anotherDesign)
+        try await fixture.askAbout(.anotherProject)
         let there = try fixture.contents(fixture.url), folder = try XCTUnwrap(ProjectActivityImageFolder.shared?.url)
         for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) { try FileManager.default.removeItem(at: file) }
         do { try await state.resolveSaveConflict(.overwrite); XCTFail("The design would name images it doesn't hold") }
@@ -193,7 +193,7 @@ final class AppStateOverwriteTests: XCTestCase {
         XCTAssertEqual(texts(.laterLAD), ["“Design” was also changed in a later version of LAD.",
             "Keep Both saves your version as a copy and leaves the newer version as it is. Overwrite replaces the newer version with yours.",
             "Keep Both", "Use Newer Version", "Overwrite", "Cancel"])
-        XCTAssertEqual(texts(.anotherDesign), ["Another design is in the place of “Design”.",
+        XCTAssertEqual(texts(.anotherProject), ["Another design is in the place of “Design”.",
             "Keep Both saves your design as a copy and opens the other one. Overwrite deletes the other design.",
             "Keep Both", "Use Other Design", "Overwrite", "Cancel"])
         XCTAssertEqual(texts(.unreadable), ["“Design” can’t be read.",
@@ -219,15 +219,15 @@ final class AppStateOverwriteTests: XCTestCase {
         case emptyManifest, cutOffManifest, manifestIsNotJSON, manifestIsNoDesign, hugeManifest, lockedManifest
         case manifestIsAFolder, manifestIsALink, noManifest
         case noRecord, damagedRecord, noAsset, damagedAsset
-        case anotherDesign, olderCopy, plainFile, emptyFolder, linkToADesign, linkToNothing, lockedPackage, gone
+        case anotherProject, olderCopy, plainFile, emptyFolder, linkToADesign, linkToNothing, lockedPackage, gone
 
         /// One of each kind that takes its own way through a save.
-        static let unusual: [Damage] = [.newerVersion, .lockedManifest, .anotherDesign, .linkToADesign, .lockedPackage, .gone]
+        static let unusual: [Damage] = [.newerVersion, .lockedManifest, .anotherProject, .linkToADesign, .lockedPackage, .gone]
 
         var content: ProjectSaveConflict.Content {
             switch self {
             case .newerVersion, .olderCopy, .gone: .newerVersion
-            case .anotherDesign: .anotherDesign
+            case .anotherProject: .anotherProject
             default: .unreadable
             }
         }
@@ -336,7 +336,7 @@ final class AppStateOverwriteTests: XCTestCase {
             case .damagedRecord: try change("Asked elsewhere"); try Data("[]".utf8).write(to: file("conversation/messages-"))
             case .noAsset: try change("Asked elsewhere"); try manager.removeItem(at: file("assets/"))
             case .damagedAsset: try change("Asked elsewhere"); try Data("?".utf8).write(to: file("assets/"))
-            case .anotherDesign: try replace { $0.projectID = UUID(); $0.messages = [ChatMessage(role: "user", content: "Another design")] }
+            case .anotherProject: try replace { $0.projectID = UUID(); $0.messages = [ChatMessage(role: "user", content: "Another design")] }
             case .olderCopy: try replace { $0.messages = [ChatMessage(role: "user", content: "From a copy")]; $0.taskAudits = nil }
             case .plainFile: try manager.removeItem(at: url); try Data("Not a design".utf8).write(to: url)
             case .emptyFolder: try manager.removeItem(at: url); try manager.createDirectory(at: url, withIntermediateDirectories: false)

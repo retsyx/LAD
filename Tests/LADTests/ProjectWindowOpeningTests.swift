@@ -203,7 +203,7 @@ private struct Input: Equatable {
         attachments = state.pendingAttachments.map(\.name)
         requests = state.queuedRequests.map(\.content)
         settings = state.codexSettings
-        permissions = state.permissions.choice(for: state.permissionDesign)
+        permissions = state.permissions.choice(for: state.permissionProject)
         showGrid = state.showGrid; printVersion = state.printVersionView; printLayout = state.printLayoutView
         projection = state.projectionMode; display = state.displayMode
         partsPane = state.partsPaneFraction

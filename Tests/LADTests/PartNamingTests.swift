@@ -158,7 +158,7 @@ final class PartNamingTests: XCTestCase {
         let files = STEPIndividualExport.parts(in: try XCTUnwrap(preview.parts), solidCount: preview.solids)
         XCTAssertEqual(files.map(\.fileName), ["\(persian).step", "\(hindi).step"])
         let data = try await engine.exportSTEPParts(preview, parts: files.map(\.solidIndices),
-                                                    names: STEPItem(design: emoji, parts: try XCTUnwrap(preview.parts)),
+                                                    names: STEPItem(project: emoji, parts: try XCTUnwrap(preview.parts)),
                                                     python: EngineService.defaultPython, threads: 2)
         XCTAssertEqual([persian, hindi].map { name in data.map { holds(name, $0) } }, [[true, false], [false, true]])
         let folder = root.appendingPathComponent(emoji)

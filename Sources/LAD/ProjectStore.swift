@@ -99,7 +99,7 @@ enum ProjectStore {
             }
         }
         if let materials = project.projectMaterials {
-            do { try PartMaterialState.validateDesignMaterials(materials) }
+            do { try PartMaterialState.validateProjectMaterials(materials) }
             catch { throw invalid("The saved design materials are invalid.") }
         }
         if let library = project.library, validatedPrevious == nil || library != validatedPrevious?.library {

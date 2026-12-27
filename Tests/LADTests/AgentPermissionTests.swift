@@ -10,12 +10,12 @@ final class AgentPermissionTests: XCTestCase {
         XCTAssertEqual(fixture.choice, .ask)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.record.path))
         fixture.choice = .alwaysDeny
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .alwaysDeny)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .alwaysDeny)
         let attributes = try FileManager.default.attributesOfItem(atPath: fixture.record.path)
         XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
         fixture.choice = .ask
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.record.path), "Asking each time needs no record.")
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .ask)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .ask)
     }
 
     func testAMissingUnreadableOrUnknownRecordAsks() throws {
@@ -25,7 +25,7 @@ final class AgentPermissionTests: XCTestCase {
         let entry = try XCTUnwrap((JSONSerialization.jsonObject(with: saved) as? [[String: Any]])?.first)
         func choice(_ record: Any) throws -> AgentPermissionPolicy {
             try JSONSerialization.data(withJSONObject: record).write(to: fixture.record)
-            return fixture.reopened().choice(for: fixture.design)
+            return fixture.reopened().choice(for: fixture.project)
         }
         XCTAssertEqual(try choice([entry]), .alwaysAllow)
         XCTAssertEqual(try choice([entry.merging(["choice": "unknown"]) { $1 }]), .ask)
@@ -35,13 +35,13 @@ final class AgentPermissionTests: XCTestCase {
         XCTAssertEqual(try choice([entry.merging(["choice": "unknown"]) { $1 }, "text", 1, entry]), .alwaysAllow)
         for data in [Data(), Data("[{".utf8), saved.prefix(saved.count / 2)] {
             try data.write(to: fixture.record)
-            XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .ask)
+            XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .ask)
         }
         try saved.write(to: fixture.record)
         try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: fixture.record.path)
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .ask)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .ask)
         try manager.removeItem(at: fixture.record)
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .ask)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .ask)
     }
 
     func testAChoiceThatCannotBeRecordedDoesNotLeaveAnOlderOne() throws {
@@ -53,7 +53,7 @@ final class AgentPermissionTests: XCTestCase {
         fixture.choice = .alwaysDeny
         XCTAssertEqual(fixture.choice, .alwaysDeny, "The open design keeps the choice.")
         XCTAssertFalse(manager.fileExists(atPath: fixture.record.path))
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .ask)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .ask)
     }
 
     func testAlwaysPoliciesReturnWithoutPresenting() async throws {
@@ -78,7 +78,7 @@ final class AgentPermissionTests: XCTestCase {
                 let remembered: AgentPermissionPolicy? = remember ? (allowed ? .alwaysAllow : .alwaysDeny) : nil
                 XCTAssertEqual(decision, AgentPermissionDecision(allowed: allowed, source: .user, rememberedPolicy: remembered))
                 XCTAssertEqual(fixture.choice, remembered ?? .ask)
-                XCTAssertEqual(fixture.reopened().choice(for: fixture.design), remembered ?? .ask)
+                XCTAssertEqual(fixture.reopened().choice(for: fixture.project), remembered ?? .ask)
                 XCTAssertEqual(fixture.presenter.dismissed, [0])
             }
         }
@@ -116,7 +116,7 @@ final class AgentPermissionTests: XCTestCase {
         XCTAssertEqual(fixture.presenter.prompts.count, 1)
         fixture.presenter.respond(at: 0, .decision(allowed: true, remember: true))
         XCTAssertEqual(fixture.choice, .alwaysDeny)
-        XCTAssertEqual(fixture.reopened().choice(for: fixture.design), .alwaysDeny)
+        XCTAssertEqual(fixture.reopened().choice(for: fixture.project), .alwaysDeny)
     }
 
     func testCancelActiveRequestAdvancesQueueAndLateResponseCannotGrant() async throws {
@@ -251,7 +251,7 @@ final class AgentPermissionTests: XCTestCase {
         // A copy beside it, and a design that took the file's place.
         let copy = fixture.window(PermissionFixture.file("Bracket copy", id)), replaced = fixture.window(PermissionFixture.file("Bracket"))
         fixture.controller.choose(.alwaysAllow, for: first)
-        XCTAssertEqual([first, second, copy, replaced, fixture.design].map(fixture.controller.choice(for:)), [.alwaysAllow, .alwaysAllow, .ask, .ask, .ask])
+        XCTAssertEqual([first, second, copy, replaced, fixture.project].map(fixture.controller.choice(for:)), [.alwaysAllow, .alwaysAllow, .ask, .ask, .ask])
         XCTAssertEqual(fixture.reopened().choice(for: first), .alwaysAllow)
         fixture.controller.choose(.ask, for: second)
         XCTAssertEqual(fixture.controller.choice(for: first), .ask)
@@ -346,11 +346,11 @@ final class AgentPermissionTests: XCTestCase {
             let fixture = PermissionFixture()
             let first = fixture.window(PermissionFixture.file("Bracket", id)), second = fixture.window(PermissionFixture.file("Bracket", id))
             var log: [String] = []
-            func ask(_ name: String, _ design: AgentPermissionDesign, answer: Bool = true, task: UUID = UUID()) async throws {
+            func ask(_ name: String, _ project: AgentPermissionProject, answer: Bool = true, task: UUID = UUID()) async throws {
                 let access = AgentPermissionAccess(task: task, grant: { log.append("+\(name)") }, revoke: { log.append("-\(name)") })
                 let shown = fixture.presenter.prompts.count
-                let asked = Task { try await fixture.request(operation: name, reason: "Reason", of: design, access: access, window: nil) }
-                if fixture.controller.choice(for: design) == .ask {
+                let asked = Task { try await fixture.request(operation: name, reason: "Reason", of: project, access: access, window: nil) }
+                if fixture.controller.choice(for: project) == .ask {
                     try await waitUntil { fixture.presenter.prompts.count == shown + 1 }
                     fixture.presenter.respond(at: shown, .decision(allowed: answer, remember: false))
                 }
@@ -361,7 +361,7 @@ final class AgentPermissionTests: XCTestCase {
             try await ask("first", first)
             try await ask("second", second)
             try await ask("finished", first, task: finished)
-            try await ask("other", fixture.design)
+            try await ask("other", fixture.project)
             if allowedBy == .ask { try await ask("denied", first, answer: false) }
             fixture.controller.endAccess(of: finished)
             XCTAssertEqual(log, ["+first", "+second", "+finished", "+other"])
@@ -421,16 +421,16 @@ private final class PermissionFixture {
     let presenter = PermissionTestPresenter()
     let controller: AgentPermissionController
     /// An open design with a file.
-    let design: AgentPermissionDesign
+    let project: AgentPermissionProject
     var choice: AgentPermissionPolicy {
-        get { controller.choice(for: design) }
-        set { controller.choose(newValue, for: design) }
+        get { controller.choice(for: project) }
+        set { controller.choose(newValue, for: project) }
     }
 
     init() {
         controller = AgentPermissionController(choices: AgentPermissionChoices(url: record), presenter: presenter)
-        design = AgentPermissionDesign()
-        controller.follow(Self.file("Bracket"), for: design)
+        project = AgentPermissionProject()
+        controller.follow(Self.file("Bracket"), for: project)
     }
 
     static func file(_ name: String, _ projectID: UUID = UUID()) -> AgentConversationKey {
@@ -438,10 +438,10 @@ private final class PermissionFixture {
     }
 
     /// Another open window with this file, or without one.
-    func window(_ file: AgentConversationKey?) -> AgentPermissionDesign {
-        let design = AgentPermissionDesign()
-        controller.follow(file, for: design)
-        return design
+    func window(_ file: AgentConversationKey?) -> AgentPermissionProject {
+        let project = AgentPermissionProject()
+        controller.follow(file, for: project)
+        return project
     }
 
     /// As LAD's next launch reads the record.
@@ -449,9 +449,9 @@ private final class PermissionFixture {
         AgentPermissionController(choices: AgentPermissionChoices(url: record), presenter: presenter)
     }
 
-    func request(operation: String, reason: String, of design: AgentPermissionDesign? = nil, access: AgentPermissionAccess? = nil,
+    func request(operation: String, reason: String, of project: AgentPermissionProject? = nil, access: AgentPermissionAccess? = nil,
                  window: NSWindow?) async throws -> AgentPermissionDecision {
-        try await controller.request(operation: operation, reason: reason, design: design ?? self.design, access: access, window: window)
+        try await controller.request(operation: operation, reason: reason, project: project ?? self.project, access: access, window: window)
     }
 }
 

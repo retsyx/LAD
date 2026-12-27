@@ -34,7 +34,7 @@ final class CADAgentBridge {
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
-         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil, library: ProjectLibraryConnection? = nil,
+         permissionController: AgentPermissionController? = nil, permissionProject: AgentPermissionProject? = nil, library: ProjectLibraryConnection? = nil,
          attachedImages: [SourceAttachment] = [],
          stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         self.workspace = try EngineArtifact.canonicalDirectory(workspace)
@@ -68,7 +68,7 @@ final class CADAgentBridge {
                                       currentPreview: currentPreview, engine: engine, requestViews: requestViews,
                                       hiddenSolids: hiddenSolids, solidColors: solidColors,
                                       referenceAssets: referenceAssets, versions: versions, partLayout: partLayout, partColors: partColors, materials: materials,
-                                      permissionController: permissionController, permissionDesign: permissionDesign, library: library, attachedImages: attachedImages,
+                                      permissionController: permissionController, permissionProject: permissionProject, library: library, attachedImages: attachedImages,
                                       stagedColors: stagedColors, stagedMaterials: stagedMaterials)
         } catch {
             Darwin.close(controlFD); Darwin.close(responseFD); Darwin.close(eventFD)

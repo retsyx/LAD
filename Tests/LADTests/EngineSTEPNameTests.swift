@@ -19,7 +19,7 @@ final class EngineSTEPNameTests: XCTestCase {
                        ("Lantern", [lid, pin], "Lantern{Lid, Pin}")]
         var files: [(whole: Data, parts: [Data])] = []
         for (name, nodes, tree) in designs {
-            let names = STEPItem(design: name, parts: nodes)
+            let names = STEPItem(project: name, parts: nodes)
             let whole = try await service.exportSTEP(preview, names: names, python: EngineService.defaultPython, threads: 2)
             let parts = try await service.exportSTEPParts(preview, parts: [[1], [0]], names: names,
                                                           python: EngineService.defaultPython, threads: 2)
@@ -33,14 +33,14 @@ final class EngineSTEPNameTests: XCTestCase {
         try FileManager.default.removeItem(at: native)
         // The cache keeps the last eight exports, two for each design here.
         for ((name, nodes, _), file) in zip(designs, files).suffix(4) {
-            let names = STEPItem(design: name, parts: nodes)
+            let names = STEPItem(project: name, parts: nodes)
             let whole = try await service.exportSTEP(preview, names: names, python: "/missing/python", threads: 1)
             let parts = try await service.exportSTEPParts(preview, parts: [[1], [0]], names: names, python: "/missing/python", threads: 1)
             XCTAssertEqual(whole, file.whole, "An export under the same names must not be made again.")
             XCTAssertEqual(parts, file.parts)
         }
         do {
-            _ = try await service.exportSTEP(preview, names: STEPItem(design: "Lamp", parts: [lid, part("Axle", 1)]),
+            _ = try await service.exportSTEP(preview, names: STEPItem(project: "Lamp", parts: [lid, part("Axle", 1)]),
                                              python: "/missing/python", threads: 1)
             XCTFail("An export must not have the names of another.")
         } catch EngineExportError.nativeArtifactUnavailable {}

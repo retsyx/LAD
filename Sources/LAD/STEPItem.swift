@@ -6,7 +6,7 @@ struct STEPItem: Encodable, Hashable, Sendable {
     var children: [STEPItem]?
 
     /// A design with its folders and parts as the parts list shows them.
-    init(design name: String, parts: [PartNode]) {
+    init(project name: String, parts: [PartNode]) {
         self.name = name
         solidIndices = []
         children = parts.map(Self.init)

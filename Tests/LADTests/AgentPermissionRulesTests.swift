@@ -78,7 +78,7 @@ final class AgentPermissionRulesTests: XCTestCase {
                 XCTAssertEqual(run.lifecycle.map(\.output), allowed ? ["This operation was allowed: Install gmsh"] : [], run.name)
 
                 // An answer lasts until its request ends, and the choice is as it was.
-                XCTAssertEqual(run.permissions.choice(for: run.design), choice)
+                XCTAssertEqual(run.permissions.choice(for: run.project), choice)
                 try run.forgetNotes()
                 let next = run.generate()
                 if let answer {
@@ -96,8 +96,8 @@ final class AgentPermissionRulesTests: XCTestCase {
     func testTakingPermissionBackEndsItsCommandsAndTheAgentAsksAgain() async throws {
         try Sandbox.require()
         let changes: [(name: String, allowed: AgentPermissionPolicy, after: AgentPermissionPolicy, change: @MainActor (Run) -> Void)] = [
-            ("Ask each time", .alwaysAllow, .ask, { $0.permissions.choose(.ask, for: $0.design) }),
-            ("Always deny", .ask, .alwaysDeny, { $0.permissions.choose(.alwaysDeny, for: $0.design) }),
+            ("Ask each time", .alwaysAllow, .ask, { $0.permissions.choose(.ask, for: $0.project) }),
+            ("Always deny", .ask, .alwaysDeny, { $0.permissions.choose(.alwaysDeny, for: $0.project) }),
             ("reset", .ask, .ask, { $0.permissions.resetAll() }),
         ]
         for vendor in AgentVendor.allCases {
@@ -166,7 +166,7 @@ final class AgentPermissionRulesTests: XCTestCase {
                 XCTAssertEqual(run.presenter.prompts.count, shown + (after == .ask ? 1 : 0), place)
                 XCTAssertEqual(run.lifecycle.map(\.title), ["Network access enabled", "Network access turned off"] + (after == .ask ? ["Network access enabled"] : []), place)
                 XCTAssertEqual(run.lifecycle[1].output, "This request’s permission was taken back. Its commands were stopped, and the agent continues without network access.")
-                XCTAssertEqual(run.permissions.choice(for: run.design), after, place)
+                XCTAssertEqual(run.permissions.choice(for: run.project), after, place)
             }
         }
     }
@@ -304,8 +304,8 @@ final class AgentPermissionRulesTests: XCTestCase {
     func testAllowedAccessIsTakenBackFromACorrection() async throws {
         try Sandbox.require()
         let changes: [(name: String, allowed: AgentPermissionPolicy, after: AgentPermissionPolicy, change: @MainActor (Run) -> Void)] = [
-            ("Ask each time", .alwaysAllow, .ask, { $0.permissions.choose(.ask, for: $0.design) }),
-            ("Always deny", .ask, .alwaysDeny, { $0.permissions.choose(.alwaysDeny, for: $0.design) }),
+            ("Ask each time", .alwaysAllow, .ask, { $0.permissions.choose(.ask, for: $0.project) }),
+            ("Always deny", .ask, .alwaysDeny, { $0.permissions.choose(.alwaysDeny, for: $0.project) }),
             ("reset", .ask, .ask, { $0.permissions.resetAll() }),
         ]
         for vendor in AgentVendor.allCases {
@@ -415,7 +415,7 @@ final class AgentPermissionRulesTests: XCTestCase {
             try await run.waitUntil("the agent connects") { try run.notes() == ["connected: True"] }
             try await other.generate().value
             XCTAssertEqual(try other.notes(), ["connected: False"], vendor.rawValue)
-            run.permissions.choose(.alwaysDeny, for: other.design)
+            run.permissions.choose(.alwaysDeny, for: other.project)
             XCTAssertEqual(run.permissions.accesses.count, 1, vendor.rawValue)
             try run.signal("go")
             try await task.value
@@ -492,7 +492,7 @@ final class AgentPermissionRulesTests: XCTestCase {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             defer { try? FileManager.default.removeItem(at: folder) }
             let external = try CADAgentTools(directory: folder, python: "/usr/bin/true", threads: 1, current: nil, currentPreview: nil,
-                                             engine: EngineService(), permissionController: run.permissions, permissionDesign: run.design)
+                                             engine: EngineService(), permissionController: run.permissions, permissionProject: run.project)
             func ask(_ prompt: Int) async throws -> String {
                 let answer = Task { try await external.handle(name: "lad_request_permission", arguments: ["operation": "Install a helper", "reason": "Needed"]) }
                 try await run.waitUntil("LAD asks for the external agent") { run.presenter.prompts.count == prompt + 1 }
@@ -529,7 +529,7 @@ final class AgentPermissionRulesTests: XCTestCase {
         finish()
         """, codex: "")
         defer { run.close() }
-        let other = AgentPermissionDesign()
+        let other = AgentPermissionProject()
         run.permissions.choose(.alwaysAllow, for: other)
         let task = run.generate()
         try await run.waitUntil("the commands run") { try run.notes().last == "working" }
@@ -542,7 +542,7 @@ final class AgentPermissionRulesTests: XCTestCase {
         try await task.value
         // What was allowed ends with the request, also for a command that detached itself.
         XCTAssertEqual(commands.filter { kill($0, 0) == 0 }, [])
-        XCTAssertFalse(run.permissions.accesses.values.contains { $0.design === run.design })
+        XCTAssertFalse(run.permissions.accesses.values.contains { $0.project === run.project })
     }
 
     func testOnlyATasksOwnCommandsEnd() async throws {
@@ -583,7 +583,7 @@ final class AgentPermissionRulesTests: XCTestCase {
         let service = CodexService(sessions: nil)
         let presenter: Presenter
         let permissions: AgentPermissionController
-        let design = AgentPermissionDesign()
+        let project = AgentPermissionProject()
         private let vendor: AgentVendor
         private let claude: FakeClaude?
         private let codex: AppServerFixture?
@@ -598,7 +598,7 @@ final class AgentPermissionRulesTests: XCTestCase {
             name = "\(vendor.rawValue), \(choice.title)"
             presenter = other?.presenter ?? Presenter()
             permissions = other?.permissions ?? AgentPermissionController(presenter: presenter)
-            permissions.choose(choice, for: design)
+            permissions.choose(choice, for: project)
             // An answer LAD cannot accept, and a session that takes no more.
             claude = vendor == .claude ? try FakeClaude(startup: Self.count + startup, scenario: """
             def reject(): finish(' ')
@@ -654,7 +654,7 @@ final class AgentPermissionRulesTests: XCTestCase {
             Task {
                 let result = try await service.generate(vendor: vendor, prompt: "Design a bracket", current: nil, history: [],
                     executable: try XCTUnwrap(claude?.executable ?? codex?.executable).path, model: "", onProgress: { _ in },
-                    onActivity: { [activity] in activity.append($0) }, python: "/usr/bin/true", permissionController: permissions, permissionDesign: design,
+                    onActivity: { [activity] in activity.append($0) }, python: "/usr/bin/true", permissionController: permissions, permissionProject: project,
                     networkAccess: access)
                 XCTAssertEqual(result, .response("Done."))
             }

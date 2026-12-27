@@ -311,7 +311,7 @@ private struct PartTreeItem: View {
     }
 
     private var materialPicker: some View {
-        PartMaterialPicker(assignment: state.partMaterial(for: node.id), designMaterials: state.designMaterials,
+        PartMaterialPicker(assignment: state.partMaterial(for: node.id), availableProjectMaterials: state.availableProjectMaterials,
                            library: .shared,
                            onApply: { material in
                                if materialRevisionID == state.selectedRevisionID, materialProjectID == state.projectEditingID {

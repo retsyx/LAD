@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PartMaterialPicker: View {
     let assignment: PartMaterialAssignment
-    let designMaterials: [PartMaterial]
+    let availableProjectMaterials: [PartMaterial]
     let library: PartMaterialLibrary
     let onApply: (PartMaterial?) -> Void
     let onCancel: () -> Void
@@ -19,7 +19,7 @@ struct PartMaterialPicker: View {
     private enum Field { case search, name, density }
 
     private struct Entry: Identifiable {
-        enum Origin { case standard, custom, design }
+        enum Origin { case standard, custom, project }
         let material: PartMaterial
         let origin: Origin
         var id: String { "\(origin):\(material.name):\(material.density)" }
@@ -30,9 +30,9 @@ struct PartMaterialPicker: View {
     private var entries: [Entry] {
         let library = library.materials.map { Entry(material: $0, origin: self.library.isCustom($0) ? .custom : .standard) }
         var seen = Set<PartMaterial>()
-        let design = designMaterials.filter { !self.library.contains($0) && seen.insert($0).inserted }
-            .map { Entry(material: $0, origin: .design) }
-        let all = (library + design).sorted { PartMaterial.alphabetical($0.material, $1.material) }
+        let project = availableProjectMaterials.filter { !self.library.contains($0) && seen.insert($0).inserted }
+            .map { Entry(material: $0, origin: .project) }
+        let all = (library + project).sorted { PartMaterial.alphabetical($0.material, $1.material) }
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return search.isEmpty ? all : all.filter { $0.material.name.localizedStandardContains(search) }
     }
@@ -126,7 +126,7 @@ struct PartMaterialPicker: View {
                         .frame(width: 12)
                     Text(name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(isCurrent ? Palette.accent : origin == nil ? Palette.muted : Color.white.opacity(0.88))
-                    if origin == .design {
+                    if origin == .project {
                         Text("Design").font(.system(size: 8, weight: .semibold)).tracking(0.4)
                             .foregroundStyle(Palette.accent)
                             .padding(.horizontal, 5).padding(.vertical, 1.5)
@@ -141,12 +141,12 @@ struct PartMaterialPicker: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(name), \(Self.densityLabel(density))\(origin == .design ? ", this design only" : "")")
+            .accessibilityLabel("\(name), \(Self.densityLabel(density))\(origin == .project ? ", this design only" : "")")
             .accessibilityAddTraits(isCurrent ? .isSelected : [])
 
             Group {
                 switch origin {
-                case .design:
+                case .project:
                     let conflict = library.material(named: name)
                     Button { importMaterial(material) } label: { Image(systemName: "square.and.arrow.down") }
                         .disabled(conflict != nil)

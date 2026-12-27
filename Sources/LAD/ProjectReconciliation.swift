@@ -130,7 +130,7 @@ enum ProjectReconciliation {
 
     /// Whether the versions differ at most in what LAD works out again, such
     /// as previews, and in which folders are open.
-    static func sameDesign(_ lhs: [ProjectRevision], _ rhs: [ProjectRevision]) -> Bool {
+    static func sameRevisions(_ lhs: [ProjectRevision], _ rhs: [ProjectRevision]) -> Bool {
         lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
             sameContents($0, $1) && ($0.hiddenSolids ?? []) == ($1.hiddenSolids ?? []) && ($0.jointPositions ?? [:]) == ($1.jointPositions ?? [:])
         }

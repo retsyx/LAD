@@ -1057,7 +1057,7 @@ final class ExternalAgentServerTests: XCTestCase {
             tasks.append(try XCTUnwrap(task["taskID"]))
         }
         for choices in [[AgentPermissionPolicy.alwaysAllow, .alwaysDeny], [.alwaysDeny, .alwaysAllow]] {
-            for (state, choice) in zip(states, choices) { state.permissions.choose(choice, for: state.permissionDesign) }
+            for (state, choice) in zip(states, choices) { state.permissions.choose(choice, for: state.permissionProject) }
             for (task, choice) in zip(tasks, choices) {
                 let decision = try metadata(try await agent.call("lad_request_permission", ["taskID": task, "operation": "Use a helper", "reason": "Analyze this design"], patience: .seconds(20)))
                 XCTAssertEqual(decision["allowed"] as? Bool, choice == .alwaysAllow)

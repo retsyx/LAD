@@ -24,13 +24,13 @@ struct ProjectVersionContext: Sendable {
     let versions: [Version]
     let selectedRevisionID: UUID?
     /// The design's name as its window shows it, once it has one.
-    let designName: String?
+    let projectName: String?
 
     static let empty = ProjectVersionContext(revisions: [], selectedRevisionID: nil)
 
-    init(revisions: [ProjectRevision], selectedRevisionID: UUID?, designName: String? = nil) {
+    init(revisions: [ProjectRevision], selectedRevisionID: UUID?, projectName: String? = nil) {
         self.selectedRevisionID = selectedRevisionID
-        self.designName = designName
+        self.projectName = projectName
         versions = revisions.enumerated().map { index, revision in
             Version(id: revision.id, number: index + 1, name: revision.name, date: revision.date,
                     model: revision.model, runtime: revision.runtime ?? revision.preview?.runtime,

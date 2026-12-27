@@ -37,7 +37,7 @@ struct LADSettingsView: View {
         })
     }
 
-    private var newDesignAgent: AgentVendor {
+    private var newProjectAgent: AgentVendor {
         AgentVendorPreference.defaultVendor(stored: AgentVendor(rawValue: storedAgent),
                                             available: availableAgents ?? [])
     }
@@ -45,7 +45,7 @@ struct LADSettingsView: View {
     /// The chosen agent remains listed after it is uninstalled; other
     /// unavailable agents cannot be chosen.
     private func canChooseAgent(_ agent: AgentVendor) -> Bool {
-        agent == newDesignAgent || availableAgents?.contains(agent) != false
+        agent == newProjectAgent || availableAgents?.contains(agent) != false
     }
 
     private func refreshAvailableAgents() async {
@@ -80,7 +80,7 @@ struct LADSettingsView: View {
                 }
             }
             Section("Agent") {
-                Picker("New designs", selection: Binding(get: { newDesignAgent },
+                Picker("New designs", selection: Binding(get: { newProjectAgent },
                                                          set: { AgentVendorPreference.choose($0, defaults: .standard) })) {
                     ForEach(AgentVendor.allCases) { agent in
                         Text(agent.displayName).tag(agent).disabled(!canChooseAgent(agent))
@@ -138,7 +138,7 @@ struct AgentPermissionMenu: View {
         permissions = state.permissions
     }
 
-    private var choice: AgentPermissionPolicy { permissions.choice(for: state.permissionDesign) }
+    private var choice: AgentPermissionPolicy { permissions.choice(for: state.permissionProject) }
 
     /// A symbol stands for the choice where its title has no room.
     var body: some View {
@@ -154,7 +154,7 @@ struct AgentPermissionMenu: View {
         Menu {
             Section("Agent permissions") {
                 Picker("Agent permissions", selection: Binding(get: { choice },
-                                                               set: { if state.acceptsInput { permissions.choose($0, for: state.permissionDesign) } })) {
+                                                               set: { if state.acceptsInput { permissions.choose($0, for: state.permissionProject) } })) {
                     ForEach(AgentPermissionPolicy.allCases, id: \.self) { Text($0.title).tag($0) }
                 }.pickerStyle(.inline).labelsHidden()
             }

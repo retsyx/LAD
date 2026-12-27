@@ -30,7 +30,7 @@ enum AgentPermissionPolicy: String, Codable, CaseIterable, Sendable {
 /// means asking each time.
 struct AgentPermissionChoices {
     private struct Entry: Codable {
-        var design: AgentConversationKey
+        var project: AgentConversationKey
         var choice: AgentPermissionPolicy
     }
 
@@ -51,15 +51,15 @@ struct AgentPermissionChoices {
             // One entry that cannot be read does not cost the others.
             guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value),
                   let entry = try? JSONDecoder().decode(Entry.self, from: data), entry.choice != .ask else { continue }
-            choices[entry.design] = entry.choice
+            choices[entry.project] = entry.choice
         }
     }
 
-    subscript(design: AgentConversationKey) -> AgentPermissionPolicy {
-        get { choices[design] ?? .ask }
+    subscript(project: AgentConversationKey) -> AgentPermissionPolicy {
+        get { choices[project] ?? .ask }
         set {
-            guard newValue != self[design] else { return }
-            choices[design] = newValue == .ask ? nil : newValue
+            guard newValue != self[project] else { return }
+            choices[project] = newValue == .ask ? nil : newValue
             save()
         }
     }
@@ -74,7 +74,7 @@ struct AgentPermissionChoices {
         let manager = FileManager.default
         do {
             guard !choices.isEmpty else { throw CocoaError(.fileNoSuchFile) }
-            let entries = choices.map { Entry(design: $0.key, choice: $0.value) }.sorted { ($0.design.path, $0.design.projectID.uuidString) < ($1.design.path, $1.design.projectID.uuidString) }
+            let entries = choices.map { Entry(project: $0.key, choice: $0.value) }.sorted { ($0.project.path, $0.project.projectID.uuidString) < ($1.project.path, $1.project.projectID.uuidString) }
             try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(entries).write(to: url, options: .atomic)
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -89,7 +89,7 @@ struct AgentPermissionChoices {
 /// design's file. Windows that show the same file share its choice; a design
 /// without a file keeps its own until it has one.
 @MainActor
-final class AgentPermissionDesign {
+final class AgentPermissionProject {
     fileprivate(set) var file: AgentConversationKey?
     fileprivate var choiceWithoutFile = AgentPermissionPolicy.ask
     fileprivate var onEnd: (@Sendable () -> Void)?
@@ -103,21 +103,21 @@ final class AgentPermissionDesign {
 
     deinit { onEnd?() }
 
-    fileprivate func isSame(as other: AgentPermissionDesign) -> Bool { self === other || file != nil && file == other.file }
+    fileprivate func isSame(as other: AgentPermissionProject) -> Bool { self === other || file != nil && file == other.file }
 }
 
 extension AgentPermissionController {
-    func choice(for design: AgentPermissionDesign) -> AgentPermissionPolicy {
-        design.file.map { choices[$0] } ?? design.choiceWithoutFile
+    func choice(for project: AgentPermissionProject) -> AgentPermissionPolicy {
+        project.file.map { choices[$0] } ?? project.choiceWithoutFile
     }
 
     /// Waiting requests of the design are answered by the new choice, or keep
     /// waiting. Unless it allows, a running task loses its network access.
-    func choose(_ choice: AgentPermissionPolicy, for design: AgentPermissionDesign) {
-        guard choice != self.choice(for: design) else { return }
+    func choose(_ choice: AgentPermissionPolicy, for project: AgentPermissionProject) {
+        guard choice != self.choice(for: project) else { return }
         objectWillChange.send()
-        store(choice, for: design)
-        if choice != .alwaysAllow { revokeAccess { $0.isSame(as: design) } }
+        store(choice, for: project)
+        if choice != .alwaysAllow { revokeAccess { $0.isSame(as: project) } }
         answerByChoice()
     }
 
@@ -126,46 +126,46 @@ extension AgentPermissionController {
     func resetAll() {
         objectWillChange.send()
         choices.removeAll()
-        for design in designs.allObjects { design.choiceWithoutFile = .ask }
+        for project in projects.allObjects { project.choiceWithoutFile = .ask }
         revokeAccess { _ in true }
     }
 
     var canReset: Bool {
-        !choices.isEmpty || !accesses.isEmpty || designs.allObjects.contains { $0.choiceWithoutFile != .ask }
+        !choices.isEmpty || !accesses.isEmpty || projects.allObjects.contains { $0.choiceWithoutFile != .ask }
     }
 
     /// The design has this file now. Its first one takes the choice made before,
     /// and a renamed or moved one keeps its choice. When the window goes on with
     /// another design, that design's own choice applies.
-    func follow(_ file: AgentConversationKey?, for design: AgentPermissionDesign) {
-        let former = design.file
+    func follow(_ file: AgentConversationKey?, for project: AgentPermissionProject) {
+        let former = project.file
         guard former != file else { return }
         objectWillChange.send()
-        let choice = self.choice(for: design)
+        let choice = self.choice(for: project)
         // Another window of the design may have followed the file already.
-        let isFollowed = designs.allObjects.contains { $0 !== design && $0.file != nil && $0.file == file }
-        design.file = file
-        design.choiceWithoutFile = .ask
+        let isFollowed = projects.allObjects.contains { $0 !== project && $0.file != nil && $0.file == file }
+        project.file = file
+        project.choiceWithoutFile = .ask
         if let file, !isFollowed, former == nil ? choice != .ask : former?.projectID == file.projectID {
             if let former { choices[former] = .ask }
             choices[file] = choice
         }
-        designs.add(design)
-        if choice == .alwaysAllow, self.choice(for: design) != .alwaysAllow { revokeAccess { $0 === design } }
+        projects.add(project)
+        if choice == .alwaysAllow, self.choice(for: project) != .alwaysAllow { revokeAccess { $0 === project } }
         answerByChoice()
     }
 
     /// A design saved over this file is another copy, which has no choice yet.
     func forget(_ file: AgentConversationKey) {
-        let design = AgentPermissionDesign()
-        design.file = file
-        choose(.ask, for: design)
+        let project = AgentPermissionProject()
+        project.file = file
+        choose(.ask, for: project)
     }
 
-    private func store(_ choice: AgentPermissionPolicy, for design: AgentPermissionDesign) {
-        if let file = design.file { choices[file] = choice; return }
-        design.choiceWithoutFile = choice
-        designs.add(design)
-        design.onEnd = { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+    private func store(_ choice: AgentPermissionPolicy, for project: AgentPermissionProject) {
+        if let file = project.file { choices[file] = choice; return }
+        project.choiceWithoutFile = choice
+        projects.add(project)
+        project.onEnd = { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
     }
 }

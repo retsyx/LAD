@@ -77,6 +77,6 @@ final class ExternalAgentDescriptionTests: XCTestCase {
             preview?.brepPath = native.path
         }
         return try ProjectAgentSession(python: current == nil ? EngineService.defaultPython : "/missing/python", threads: 2, current: current,
-            currentPreview: preview, versions: ProjectVersionContext(revisions: versions, selectedRevisionID: nil, designName: nil))
+            currentPreview: preview, versions: ProjectVersionContext(revisions: versions, selectedRevisionID: nil, projectName: nil))
     }
 }

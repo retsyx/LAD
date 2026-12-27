@@ -13,7 +13,7 @@ final class AgentPermissionMenuTests: XCTestCase {
         for width in [340.0, 520] {
             var drawings: [Data] = []
             for choice in AgentPermissionPolicy.allCases {
-                fixture.permissions.choose(choice, for: fixture.state.permissionDesign)
+                fixture.permissions.choose(choice, for: fixture.state.permissionProject)
                 try await fixture.setConversationWidth(width)
                 let menus = try fixture.composerMenus(), image = try fixture.image()
                 guard menus.count == 2 else { return XCTFail("\(menus.count) menus at \(width) points") }
@@ -44,7 +44,7 @@ final class AgentPermissionMenuTests: XCTestCase {
         defer { used.close(); fresh.close() }
         for (fixture, choices) in [(used, [AgentPermissionPolicy.ask, .alwaysDeny]), (fresh, [.alwaysDeny])] {
             for choice in choices {
-                fixture.permissions.choose(choice, for: fixture.state.permissionDesign)
+                fixture.permissions.choose(choice, for: fixture.state.permissionProject)
                 try await fixture.setConversationWidth(520)
             }
         }
@@ -58,13 +58,13 @@ final class AgentPermissionMenuTests: XCTestCase {
         defer { fixture.close(); other.close() }
         try await fixture.setConversationWidth(390)
         for choice in [AgentPermissionPolicy.alwaysDeny, .alwaysAllow, .ask] {
-            let former = permissions.choice(for: fixture.state.permissionDesign)
+            let former = permissions.choice(for: fixture.state.permissionProject)
             let menu = try fixture.permissionMenu()
             XCTAssertEqual(menu.items.map(\.title).filter { !$0.isEmpty }, ["Agent permissions", "Ask each time", "Always allow", "Always deny"])
             XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.title), [former.title])
             menu.performActionForItem(at: menu.indexOfItem(withTitle: choice.title))
-            XCTAssertEqual(permissions.choice(for: fixture.state.permissionDesign), choice)
-            XCTAssertEqual(permissions.choice(for: other.state.permissionDesign), .ask)
+            XCTAssertEqual(permissions.choice(for: fixture.state.permissionProject), choice)
+            XCTAssertEqual(permissions.choice(for: other.state.permissionProject), .ask)
             try await fixture.settle()
         }
         XCTAssertFalse(permissions.canReset)
@@ -92,7 +92,7 @@ final class AgentPermissionMenuTests: XCTestCase {
             return image
         }
         let off = try await image()
-        let open = AgentPermissionDesign(), unsaved = AgentPermissionDesign(), closed = AgentConversationKey(path: "/Designs/Closed.lad", projectID: UUID())
+        let open = AgentPermissionProject(), unsaved = AgentPermissionProject(), closed = AgentConversationKey(path: "/Designs/Closed.lad", projectID: UUID())
         permissions.follow(AgentConversationKey(path: "/Designs/Open.lad", projectID: UUID()), for: open)
         permissions.choices[closed] = .alwaysAllow
         permissions.choose(.alwaysAllow, for: open)

@@ -102,7 +102,7 @@ struct CADPartMaterialContext: Sendable {
     /// Current assignments by stable physical part ID.
     var assignments: [String: PartMaterial] = [:]
     /// Materials defined for this design.
-    var design: [PartMaterial] = []
+    var project: [PartMaterial] = []
     /// This installation's material library.
     var library: [PartMaterial] = PartMaterial.standard
 }
@@ -128,7 +128,7 @@ struct PartMaterialAssignment: Equatable {
 
 enum PartMaterialState {
     static let maximumAssignments = 4_096
-    static let maximumDesignMaterials = 1_024
+    static let maximumProjectMaterials = 1_024
 
     static func physicalIDs(in nodes: [PartNode]) -> Set<String> {
         Set(nodes.flatMap(\.flattened).filter { !$0.solidIndices.isEmpty }.map(\.id))
@@ -228,17 +228,17 @@ enum PartMaterialState {
     }
 
     /// Add new definitions to a design's materials, keeping existing names.
-    static func merging(_ definitions: [PartMaterial], into design: [PartMaterial]) -> [PartMaterial] {
-        var result = design
-        var names = Set(design.map(\.key))
-        for material in definitions where material.isValid && result.count < maximumDesignMaterials {
+    static func merging(_ definitions: [PartMaterial], into project: [PartMaterial]) -> [PartMaterial] {
+        var result = project
+        var names = Set(project.map(\.key))
+        for material in definitions where material.isValid && result.count < maximumProjectMaterials {
             if names.insert(material.key).inserted { result.append(material) }
         }
         return result
     }
 
-    static func validateDesignMaterials(_ materials: [PartMaterial]) throws {
-        guard materials.count <= maximumDesignMaterials, materials.allSatisfy(\.isValid),
+    static func validateProjectMaterials(_ materials: [PartMaterial]) throws {
+        guard materials.count <= maximumProjectMaterials, materials.allSatisfy(\.isValid),
               Set(materials.map(\.key)).count == materials.count else {
             throw LADError.message("The design's materials are invalid.")
         }

@@ -44,9 +44,9 @@ final class AppStateMaterialTests: XCTestCase {
         state.setPartMaterial(abs, for: "base")
         state.addProjectMaterials([resin, PartMaterial(name: "tough RESIN", density: 9)])
         XCTAssertEqual(state.projectMaterials, [resin])
-        XCTAssertEqual(state.designMaterials, [resin, abs])
+        XCTAssertEqual(state.availableProjectMaterials, [resin, abs])
         XCTAssertEqual(state.agentMaterialContext.assignments, ["base": abs])
-        XCTAssertEqual(state.agentMaterialContext.design, [resin])
+        XCTAssertEqual(state.agentMaterialContext.project, [resin])
     }
 
     @MainActor

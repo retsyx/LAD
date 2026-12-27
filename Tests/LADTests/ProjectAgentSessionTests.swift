@@ -151,7 +151,7 @@ final class ProjectAgentSessionTests: XCTestCase {
             units: "mm", script: String(decoding: source, as: UTF8.self)))
         let task = try ProjectAgentSession(python: ProcessInfo.processInfo.environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython,
             threads: 2, current: nil, currentPreview: nil,
-            versions: ProjectVersionContext(revisions: [historical], selectedRevisionID: nil, designName: "Lamp"))
+            versions: ProjectVersionContext(revisions: [historical], selectedRevisionID: nil, projectName: "Lamp"))
         defer { task.cancel() }
         let uploaded = try await task.uploadFile(data: source, name: "box.py")
         let fileID = try XCTUnwrap(uploaded["fileID"] as? String)

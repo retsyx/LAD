@@ -200,7 +200,7 @@ final class CodexService {
         onSteeringAvailability: @escaping @Sendable (Bool) -> Void = { _ in },
         requestView: ProjectRequestView? = nil, requestViewModel: ModelSpec? = nil,
         revisionModels: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
-        permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
+        permissionController: AgentPermissionController? = nil, permissionProject: AgentPermissionProject? = nil,
         /// What the user allowed for the request, if that lasts longer than this call.
         networkAccess given: AgentNetworkAccess? = nil,
         onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in },
@@ -271,7 +271,7 @@ final class CodexService {
                     hiddenSolids: hiddenSolids, solidColors: solidColors, onActivity: onActivity,
                     referenceAssets: requestViewModel?.inputAssets ?? [], versions: versions,
                     partLayout: partLayout, partColors: partColors, materials: materials,
-                    permissionController: permissionController, permissionDesign: permissionDesign,
+                    permissionController: permissionController, permissionProject: permissionProject,
                     library: library, attachedImages: attachedImages, stagedColors: stagedColors, stagedMaterials: stagedMaterials)
             } catch {
                 // Never leave a design with a workspace that cannot host its tasks.

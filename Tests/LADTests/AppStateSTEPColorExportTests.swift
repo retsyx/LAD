@@ -125,7 +125,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         XCTAssertEqual(later, "Größe 2{Parts{Later}}")
 
         // The agents working on the design export it under the same names.
-        XCTAssertEqual(state.agentSnapshot().versions.designName, name)
+        XCTAssertEqual(state.agentSnapshot().versions.projectName, name)
     }
 
     @MainActor

@@ -83,10 +83,10 @@ final class ExternalAgentTextTests: XCTestCase {
                                   buildSeconds: 0, threads: 1, stepPath: "/temporary/box.step", parts: parts)
         let model = ModelSpec(title: "Box", summary: "A box.", units: "mm", script: program)
         let revision = ProjectRevision(model: model, preview: preview, parts: parts, name: "Before the final response")
-        let permissions = AgentPermissionController(), design = AgentPermissionDesign()
+        let permissions = AgentPermissionController(), project = AgentPermissionProject()
         let session = try ProjectAgentSession(python: "/usr/bin/true", threads: 1, current: model, currentPreview: preview,
                                               versions: ProjectVersionContext(revisions: [revision], selectedRevisionID: revision.id),
-                                              permissionController: permissions, permissionDesign: design)
+                                              permissionController: permissions, permissionProject: project)
         defer { session.cancel() }
         func call(_ name: String, _ arguments: [String: Any]) async throws -> [String: Any] {
             try await session.call(name: name, arguments: arguments).result.metadata
@@ -96,7 +96,7 @@ final class ExternalAgentTextTests: XCTestCase {
         var results: [[String: Any]] = []
         let request = ["operation": "Install gmsh", "reason": "To mesh the box"]
         for choice in [AgentPermissionPolicy.alwaysAllow, .alwaysDeny] {
-            permissions.choose(choice, for: design)
+            permissions.choose(choice, for: project)
             results.append(try await call("lad_request_permission", request))
         }
         XCTAssertNil(results[0]["scope"])

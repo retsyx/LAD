@@ -285,7 +285,7 @@ actor ProjectAutosaveStore {
         guard let projectID else { throw missing }
         for directory in directories {
             if directory == managedDirectory, (try? prepareDirectory(directory, creating: true)) == nil { continue }
-            for url in try Self.designs(in: directory) {
+            for url in try Self.projects(in: directory) {
                 // Compare identities from the manifest before loading a
                 // complete history that would only be discarded. A known
                 // identity must never be replaced by an unrelated project
@@ -303,7 +303,7 @@ actor ProjectAutosaveStore {
     private func newestProject() -> RestoredProject? {
         guard (try? prepareDirectory(managedDirectory, creating: true)) != nil else { return nil }
         let deadline = Date.now + 2 * readingLimit
-        for url in (try? Self.designs(in: managedDirectory)) ?? [] where Date.now < deadline && Self.downloadingStatus(url) != .notDownloaded {
+        for url in (try? Self.projects(in: managedDirectory)) ?? [] where Date.now < deadline && Self.downloadingStatus(url) != .notDownloaded {
             if let snapshot = try? Self.readSnapshot(from: url, within: readingLimit) { return restored(snapshot, from: url) }
         }
         return nil
@@ -316,7 +316,7 @@ actor ProjectAutosaveStore {
     }
 
     /// The designs in a folder, the last changed one first.
-    private nonisolated static func designs(in folder: URL) throws -> [URL] {
+    private nonisolated static func projects(in folder: URL) throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
         return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
             .compactMap { url -> (url: URL, changed: Date)? in
@@ -338,8 +338,8 @@ actor ProjectAutosaveStore {
     }
 
     nonisolated static func projectFile(numbered number: UInt64, in folder: URL) -> URL? {
-        let designs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return designs.first { isProjectFile($0) && packageInode($0) == number }
+        let projects = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return projects.first { isProjectFile($0) && packageInode($0) == number }
     }
 
     nonisolated static func readProject(from url: URL) throws -> LADProject {
@@ -488,11 +488,11 @@ actor ProjectAutosaveStore {
         }
         let inode = Self.packageInode(url), isThere = inode != nil || FileManager.default.fileExists(atPath: url.path)
         let folder = url.deletingLastPathComponent()
-        func holdsAnotherDesign(_ url: URL) -> Bool {
+        func holdsAnotherProject(_ url: URL) -> Bool {
             guard let found = try? ProjectStore.projectID(at: url) else { return false }
             return found != projectID
         }
-        if !isThere, let moved, isManaged(moved, directory: folder), FileManager.default.fileExists(atPath: moved.path), !holdsAnotherDesign(moved) {
+        if !isThere, let moved, isManaged(moved, directory: folder), FileManager.default.fileExists(atPath: moved.path), !holdsAnotherProject(moved) {
             return ProjectFileOrigin.documentURL(moved)
         }
         let former = isThere ? url : nil
@@ -503,7 +503,7 @@ actor ProjectAutosaveStore {
               (known.url.lastPathComponent == url.lastPathComponent && (isManaged(known.url, directory: folder) || isManaged(known.url, directory: formerFolder))) ||
                 saved[projectID].map({ $0.sequence > savedSequence && $0.url == known.url }) == true else { return former }
         guard let renamed = Self.projectFile(numbered: known.fingerprint.inode, in: folder),
-              !holdsAnotherDesign(renamed) else { return former }
+              !holdsAnotherProject(renamed) else { return former }
         let place = ProjectFileOrigin.documentURL(renamed)
         observe(place, fingerprint: known.fingerprint, projectID: projectID)
         return place
@@ -512,7 +512,7 @@ actor ProjectAutosaveStore {
     /// The question to ask about what is in the design's place, whatever it is.
     func fileConflict(at url: URL, projectID: UUID) -> ProjectSaveConflict {
         let content: ProjectSaveConflict.Content
-        do { content = try ProjectStore.read(from: url, caching: false).projectID == projectID ? .newerVersion : .anotherDesign }
+        do { content = try ProjectStore.read(from: url, caching: false).projectID == projectID ? .newerVersion : .anotherProject }
         catch { content = Self.isUnsupported(url) ? .laterLAD : .unreadable }
         return ProjectSaveConflict(file: Self.observed(url), content: content)
     }

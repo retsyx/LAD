@@ -28,7 +28,7 @@ final class ComposerRowTests: XCTestCase {
             try await row.setWidth(520)
             let expected = try row.ends()
             for (vendor, model, choice) in [(AgentVendor.claude, Self.longModel, AgentPermissionPolicy.alwaysAllow), (.codex, "gpt-5.6", .ask)] {
-                fixture.state.permissions.choose(choice, for: fixture.state.permissionDesign)
+                fixture.state.permissions.choose(choice, for: fixture.state.permissionProject)
                 fixture.state.selectAgentVendor(vendor)
                 fixture.state.selectCodexModel(model)
                 fixture.state.selectCodexReasoningEffort("xhigh")

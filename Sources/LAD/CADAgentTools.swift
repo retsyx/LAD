@@ -46,7 +46,7 @@ final class CADAgentTools {
     private let threads: Int
     private let engine: EngineService
     private let permissionController: AgentPermissionController
-    private let permissionDesign: AgentPermissionDesign
+    private let permissionProject: AgentPermissionProject
     private let current: ModelSpec?
     private let versions: ProjectVersionContext
     /// What the user saw and selected with each request, by request view ID.
@@ -114,7 +114,7 @@ final class CADAgentTools {
          referenceAssets: [CADInputAsset] = [], versions: ProjectVersionContext = .empty,
          partLayout: PartLayout? = nil, partColors: [String: PartColor] = [:],
          materials: CADPartMaterialContext = CADPartMaterialContext(),
-         permissionController: AgentPermissionController? = nil, permissionDesign: AgentPermissionDesign? = nil,
+         permissionController: AgentPermissionController? = nil, permissionProject: AgentPermissionProject? = nil,
          library: ProjectLibraryConnection? = nil, attachedImages: [SourceAttachment] = [],
          stagedColors: [CADPartColorChange] = [], stagedMaterials: CADPartMaterialPatch = CADPartMaterialPatch()) throws {
         workspace = try CADAgentWorkspace(directory: directory)
@@ -129,7 +129,7 @@ final class CADAgentTools {
         self.versions = versions
         self.engine = engine
         self.permissionController = permissionController ?? .shared
-        self.permissionDesign = permissionDesign ?? AgentPermissionDesign()
+        self.permissionProject = permissionProject ?? AgentPermissionProject()
         self.requestViews = Dictionary(requestViews.map { ($0.id, $0) }) { _, latest in latest }
         latestRequestViewID = requestViews.last?.id
         self.liveView = liveView
@@ -153,7 +153,7 @@ final class CADAgentTools {
             }
         }
         self.initialPartColors = currentColors
-        try PartMaterialState.validateDesignMaterials(materials.design)
+        try PartMaterialState.validateProjectMaterials(materials.project)
         guard materials.library.count <= PartMaterialLibrary.maximumCustomCount + PartMaterial.standard.count,
               materials.library.allSatisfy(\.isValid),
               materials.assignments.count <= PartMaterialState.maximumAssignments,
@@ -161,7 +161,7 @@ final class CADAgentTools {
             throw LADError.message("The current design has invalid part materials.")
         }
         initialPartMaterials = materials.assignments
-        projectMaterials = materials.design
+        projectMaterials = materials.project
         materialLibrary = materials.library.sorted(by: PartMaterial.alphabetical)
         runtime = currentPreview?.runtime
         for asset in current?.inputAssets ?? [] {
@@ -491,12 +491,12 @@ final class CADAgentTools {
             let id = UUID()
             let access = networkAccess?.access(for: operation, by: controller)
             let consequence = access != nil ? "Allowing also enables network access for the rest of this design task." : nil
-            let design = permissionDesign
+            let project = permissionProject
             let request = Task {
-                let windows = design.windows?()
+                let windows = project.windows?()
                 // Never ask in another design's window, or outside any.
                 guard windows?.isEmpty != true else { throw CancellationError() }
-                return try await controller.request(operation: operation, reason: reason, consequence: consequence, design: design,
+                return try await controller.request(operation: operation, reason: reason, consequence: consequence, project: project,
                                                     access: access, window: windows?.first)
             }
             permissionRequest = (id, request)
@@ -675,7 +675,7 @@ final class CADAgentTools {
             var info: [String: Any]
             if arguments["changes"] != nil {
                 var artifact = try materialArtifact(arguments)
-                let changes = try materialChanges(arguments, known: designMaterials(for: artifact) + definitions)
+                let changes = try materialChanges(arguments, known: availableProjectMaterials(for: artifact) + definitions)
                 let normalized = try PartMaterialState.normalized(changes: changes, in: artifact.parts)
                 artifact.partMaterials = try PartMaterialState.applyingPhysical(changes: normalized, to: artifact.partMaterials,
                                                                                in: artifact.parts)
@@ -1304,7 +1304,7 @@ final class CADAgentTools {
     }
 
     /// Design materials take precedence over library materials of the same name.
-    private func designMaterials(for artifact: Artifact?) -> [PartMaterial] {
+    private func availableProjectMaterials(for artifact: Artifact?) -> [PartMaterial] {
         var seen = Set<PartMaterial>()
         let assigned = (artifact?.partMaterials.values.map { $0 } ?? []) + initialPartMaterials.values
         return (definedMaterials + projectMaterials + assigned.sorted(by: PartMaterial.alphabetical)).filter { seen.insert($0).inserted }
@@ -1315,7 +1315,7 @@ final class CADAgentTools {
         guard let values = raw as? [[String: Any]], !values.isEmpty, values.count <= 64 else {
             throw LADError.message("Define between 1 and 64 materials at once.")
         }
-        let existing = designMaterials(for: nil) + artifacts.values.flatMap { $0.partMaterials.values }
+        let existing = availableProjectMaterials(for: nil) + artifacts.values.flatMap { $0.partMaterials.values }
         var result: [PartMaterial] = []
         for value in values {
             try allowed(value, ["name", "density"])
@@ -1338,7 +1338,7 @@ final class CADAgentTools {
             }
             result.append(material)
         }
-        guard projectMaterials.count + definedMaterials.count + result.count <= PartMaterialState.maximumDesignMaterials else {
+        guard projectMaterials.count + definedMaterials.count + result.count <= PartMaterialState.maximumProjectMaterials else {
             throw LADError.message("The design has too many materials.")
         }
         return result
@@ -1359,11 +1359,11 @@ final class CADAgentTools {
                 throw LADError.message("Assign a material by name, or null to leave the part unassigned.")
             }
             let key = PartMaterial.key(try PartMaterial.validatedName(name))
-            let design = Set(known.filter { $0.key == key })
-            guard design.count <= 1 else {
+            let matches = Set(known.filter { $0.key == key })
+            guard matches.count <= 1 else {
                 throw LADError.message("Several design materials are named ‘\(name)’. Define a material with a distinct name.")
             }
-            guard let material = design.first ?? materialLibrary.first(where: { $0.key == key }) else {
+            guard let material = matches.first ?? materialLibrary.first(where: { $0.key == key }) else {
                 throw LADError.message("No design or library material is named ‘\(name)’. Define it with materials first.")
             }
             return CADPartMaterialChange(partID: id, material: material)
@@ -1376,7 +1376,7 @@ final class CADAgentTools {
             materials.map { ["name": $0.name, "density": $0.density] }
         }
         return ["densityUnit": PartMaterial.densityUnit, "massUnit": "g",
-                "designMaterials": entries(designMaterials(for: artifact).filter { !library.contains($0) }),
+                "designMaterials": entries(availableProjectMaterials(for: artifact).filter { !library.contains($0) }),
                 "libraryMaterials": entries(materialLibrary)]
     }
 
@@ -1418,7 +1418,7 @@ final class CADAgentTools {
     }
 
     private func stepNames(for artifact: Artifact) -> STEPItem {
-        STEPItem(design: versions.designName ?? artifact.model.title, parts: artifact.parts)
+        STEPItem(project: versions.projectName ?? artifact.model.title, parts: artifact.parts)
     }
 
     private func artifact(_ arguments: [String: Any]) async throws -> Artifact {

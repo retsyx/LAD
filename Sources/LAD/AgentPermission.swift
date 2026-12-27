@@ -117,9 +117,9 @@ final class AgentPermissionController: ObservableObject {
 
     var choices: AgentPermissionChoices
     /// The open designs, as far as they had a choice or a file.
-    let designs = NSHashTable<AgentPermissionDesign>.weakObjects()
+    let projects = NSHashTable<AgentPermissionProject>.weakObjects()
     /// What allowed requests turned on for the tasks still running, by task.
-    private(set) var accesses: [UUID: (design: AgentPermissionDesign, access: AgentPermissionAccess)] = [:]
+    private(set) var accesses: [UUID: (project: AgentPermissionProject, access: AgentPermissionAccess)] = [:]
     private let presenter: any AgentPermissionPresenting
     private var pending: [UUID: Request] = [:]
     private var queue: [UUID] = []
@@ -134,7 +134,7 @@ final class AgentPermissionController: ObservableObject {
         NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
     }
 
-    func request(operation: String, reason: String, consequence: String? = nil, design: AgentPermissionDesign,
+    func request(operation: String, reason: String, consequence: String? = nil, project: AgentPermissionProject,
                  access: AgentPermissionAccess? = nil, window: NSWindow?) async throws -> AgentPermissionDecision {
         try Task.checkCancellation()
         guard !operation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -148,7 +148,7 @@ final class AgentPermissionController: ObservableObject {
         let result = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AgentPermissionDecision, Error>) in
-                let request = Request(operation: operation, reason: reason, consequence: consequence, design: design,
+                let request = Request(operation: operation, reason: reason, consequence: consequence, project: project,
                                       access: access, window: window, continuation: continuation, cancellation: cancellation)
                 pending[id] = request
                 queue.append(id)
@@ -170,8 +170,8 @@ final class AgentPermissionController: ObservableObject {
         accesses[task] = nil
     }
 
-    func revokeAccess(where isAffected: (AgentPermissionDesign) -> Bool) {
-        let affected = accesses.values.filter { isAffected($0.design) }
+    func revokeAccess(where isAffected: (AgentPermissionProject) -> Bool) {
+        let affected = accesses.values.filter { isAffected($0.project) }
         for (_, access) in affected { accesses[access.task] = nil }
         for (_, access) in affected { access.revoke() }
     }
@@ -181,7 +181,7 @@ final class AgentPermissionController: ObservableObject {
         // Drain a snapshot without presenting another sheet between results.
         for id in queue {
             guard let request = pending[id] else { continue }
-            let choice = choice(for: request.design)
+            let choice = choice(for: request.project)
             guard choice != .ask else { continue }
             let decision = AgentPermissionDecision(allowed: choice == .alwaysAllow, source: .policy, rememberedPolicy: choice)
             finish(id, result: isCancelledOrOrphaned(request) ? .failure(CancellationError()) : .success(decision), advanceQueue: false)
@@ -219,7 +219,7 @@ final class AgentPermissionController: ObservableObject {
             let remembered: AgentPermissionPolicy? = remember ? (allowed ? .alwaysAllow : .alwaysDeny) : nil
             let decision = AgentPermissionDecision(allowed: allowed, source: .user, rememberedPolicy: remembered)
             finish(id, result: .success(decision), advanceQueue: !remember)
-            if let remembered { choose(remembered, for: request.design); advance() }
+            if let remembered { choose(remembered, for: request.project); advance() }
         }
     }
 
@@ -247,7 +247,7 @@ final class AgentPermissionController: ObservableObject {
         // cannot briefly present another sheet on the window while it closes.
         for id in queue {
             guard let request = pending[id], request.prompt.window === window else { continue }
-            guard let other = request.design.windows?().first(where: { $0 !== window }) else {
+            guard let other = request.project.windows?().first(where: { $0 !== window }) else {
                 finish(id, result: .failure(CancellationError()), advanceQueue: false)
                 continue
             }
@@ -273,7 +273,7 @@ final class AgentPermissionController: ObservableObject {
         if let access = request.access, case .success(let decision) = result, decision.allowed {
             // A change of the choice from here on finds it and takes it back.
             objectWillChange.send()
-            accesses[access.task] = (request.design, access)
+            accesses[access.task] = (request.project, access)
             access.grant()
         }
         request.continuation.resume(with: result)
@@ -283,15 +283,15 @@ final class AgentPermissionController: ObservableObject {
     @MainActor
     private final class Request {
         let prompt: AgentPermissionPrompt
-        let design: AgentPermissionDesign
+        let project: AgentPermissionProject
         let access: AgentPermissionAccess?
         let hadOwner: Bool
         let continuation: CheckedContinuation<AgentPermissionDecision, Error>
         let cancellation: AgentPermissionCancellation
 
-        init(operation: String, reason: String, consequence: String?, design: AgentPermissionDesign, access: AgentPermissionAccess?,
+        init(operation: String, reason: String, consequence: String?, project: AgentPermissionProject, access: AgentPermissionAccess?,
              window: NSWindow?, continuation: CheckedContinuation<AgentPermissionDecision, Error>, cancellation: AgentPermissionCancellation) {
-            self.design = design
+            self.project = project
             self.access = access
             prompt = AgentPermissionPrompt(operation: operation, reason: reason, consequence: consequence, window: window)
             hadOwner = window != nil

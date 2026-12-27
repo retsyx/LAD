@@ -84,9 +84,9 @@ final class PartMaterialTests: XCTestCase {
         let merged = PartMaterialState.merging([custom, PartMaterial(name: "GLASS-FILLED NYLON", density: 2), abs,
                                                 PartMaterial(name: "Invalid", density: 0)], into: [abs])
         XCTAssertEqual(merged, [abs, custom])
-        XCTAssertNoThrow(try PartMaterialState.validateDesignMaterials(merged))
-        XCTAssertThrowsError(try PartMaterialState.validateDesignMaterials([abs, PartMaterial(name: "abs", density: 1.2)]))
-        XCTAssertThrowsError(try PartMaterialState.validateDesignMaterials([PartMaterial(name: "Bad", density: -1)]))
+        XCTAssertNoThrow(try PartMaterialState.validateProjectMaterials(merged))
+        XCTAssertThrowsError(try PartMaterialState.validateProjectMaterials([abs, PartMaterial(name: "abs", density: 1.2)]))
+        XCTAssertThrowsError(try PartMaterialState.validateProjectMaterials([PartMaterial(name: "Bad", density: -1)]))
     }
 
     func testPartMeasurementsReportMassIncludingUnassignedZeroMass() throws {
