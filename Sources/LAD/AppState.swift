@@ -747,7 +747,6 @@ final class AppState {
         scheduleDebouncedAutosave()
     }
     var selectedPartSolids: Set<Int> { selectedSolids.union(featureSelectedSolids) }
-    var canExportSelectedParts: Bool { canExport && !selectedPartSolids.isEmpty }
     var hasMeasurementSelection: Bool { !selectedSolids.isEmpty || !selectedFeatures.isEmpty }
     var canSaveProject: Bool { projectReady && projectSavingEnabled }
     var canSaveNew: Bool { canSaveProject && !revisions.isEmpty && !isWorking }
@@ -3427,15 +3426,6 @@ final class AppState {
         return nodes.filter { !$0.solidIndices.isEmpty && !Set($0.solidIndices).isDisjoint(with: targets) }
     }
 
-    func partColor(for nodeID: String) -> PartColor? {
-        guard let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return nil }
-        let targets = physicalPartTargets(for: nodeID)
-        let colors = Self.completePartColors(in: partTree, stored: revision.partColors ?? [:])
-        guard let first = targets.first, let color = colors[first.id],
-              targets.allSatisfy({ colors[$0.id] == color }) else { return nil }
-        return color
-    }
-
     /// The hue and opacity the context menu's target parts share.
     func partColorSelection(for nodeID: String) -> PartColorSelection {
         guard let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return PartColorSelection() }
@@ -3443,19 +3433,8 @@ final class AppState {
         return PartColorSelection(physicalPartTargets(for: nodeID).compactMap { colors[$0.id] })
     }
 
-    /// Replaces the target parts' complete colors. A nil color selects the
-    /// opaque neutral finish.
-    func setPartColor(_ color: PartColor?, for nodeID: String) {
-        guard color?.isValid != false else { return }
-        setPartColor(PartColorChoice(hue: color ?? PartColorState.defaultFinish, opacity: color?.alpha ?? 1), for: nodeID)
-    }
-
     /// Applies a color picker choice to every target part, keeping each part's
     /// current value of a channel the choice leaves unchanged.
-    func setPartColor(_ choice: PartColorChoice, for nodeID: String) {
-        setPartColor(choice, targets: physicalPartTargets(for: nodeID))
-    }
-
     private func setPartColor(_ choice: PartColorChoice, targets: [PartNode]) {
         guard choice.isValid, let index = revisions.firstIndex(where: { $0.id == selectedRevisionID }) else { return }
         guard !targets.isEmpty else { return }

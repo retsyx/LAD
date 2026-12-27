@@ -126,7 +126,6 @@ final class CodexAppServerJobTests: XCTestCase {
         defer { job.cancel() }
         let task = Task { try await job.run(input: Data("initial request".utf8)) }
         try await waitUntil { job.canSteer }
-        XCTAssertEqual(job.currentTurnID, "turn-1")
         let accepted = try await job.steer(text: "Make the wall 3 mm")
         XCTAssertEqual(accepted, "turn-1")
         let response = try await task.value
@@ -151,7 +150,6 @@ final class CodexAppServerJobTests: XCTestCase {
         XCTAssertEqual(steer["expectedTurnId"] as? String, "turn-1")
         XCTAssertEqual(steer["threadId"] as? String, "thread-1")
         XCTAssertFalse(job.canSteer)
-        XCTAssertNil(job.currentTurnID)
         XCTAssertEqual(capture.availability.first, true)
         XCTAssertEqual(capture.availability.last, false)
     }
@@ -256,7 +254,7 @@ final class CodexAppServerJobTests: XCTestCase {
             _ = try await job.steer(text: "too late")
             XCTFail("Completed turns cannot receive a new message")
         } catch let error as CodexSteeringError {
-            XCTAssertFalse(error.mayHaveBeenAccepted)
+            guard case .unavailable = error else { return XCTFail("\(error)") }
         }
         XCTAssertEqual(try fixture.requests().filter { $0["method"] as? String == "turn/start" }.count, 1)
     }
@@ -322,8 +320,11 @@ final class CodexAppServerJobTests: XCTestCase {
                 _ = try await job.steer(text: "extra")
                 XCTFail("Missing/rejected acknowledgement must fail")
             } catch let error as CodexSteeringError {
-                XCTAssertEqual(error.mayHaveBeenAccepted, losesAcknowledgement,
-                    "Uncertain acceptance must pause automatic queue replay")
+                switch error {
+                case .uncertain: XCTAssertTrue(losesAcknowledgement, "The task refused it.")
+                case .rejected: XCTAssertFalse(losesAcknowledgement, "The task may have taken it.")
+                case .unavailable: XCTFail("The task could still take it.")
+                }
             }
             let response = try await task.value
             XCTAssertFalse(response.isEmpty)

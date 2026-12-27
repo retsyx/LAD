@@ -153,18 +153,17 @@ final class CodexImageInputTests: XCTestCase {
         }
         defer { generation.cancel() }
         try await waitUntil { service.canSteer }
-        let turn = try XCTUnwrap(service.currentTurnID)
         let first = try image("Connector detail.png", red: 30)
         let second = try image("Lid detail.png", red: 220)
         let accepted = try await service.steer(prompt: "Use these additional views", attachments: [first, second])
-        XCTAssertEqual(accepted, turn)
+        XCTAssertEqual(accepted, "turn")
         _ = try await generation.value
 
         let requests = try fixture.rpcRequests()
         XCTAssertEqual(requests.filter { $0["method"] as? String == "thread/start" }.count, 1)
         XCTAssertEqual(requests.filter { $0["method"] as? String == "turn/start" }.count, 1)
         let params = try XCTUnwrap(requests.first { $0["method"] as? String == "turn/steer" }?["params"] as? [String: Any])
-        XCTAssertEqual(params["expectedTurnId"] as? String, turn)
+        XCTAssertEqual(params["expectedTurnId"] as? String, "turn")
         let input = try userInput(params)
         XCTAssertEqual(input.compactMap { $0["type"] as? String }, ["text", "localImage", "localImage"])
         let text = try XCTUnwrap(input[0]["text"] as? String)

@@ -8,11 +8,10 @@ final class ViewportOrientationCubeTests: XCTestCase {
         for direction in ViewportCubeFace.allCases {
             let projection = projection(for: direction)
             XCTAssertEqual(projection.faces.map(\.direction), [direction])
-            XCTAssertEqual(projection.face(at: NSPoint(x: 46, y: 46)), direction)
             XCTAssertEqual(projection.hitTarget(at: NSPoint(x: 46, y: 46)), .face(direction))
             XCTAssertNil(projection.hitTarget(at: .zero))
             let face = projection.faces[0]
-            XCTAssertEqual(face.frame.width, 84 / sqrt(3), accuracy: 1e-8)
+            XCTAssertEqual(width(of: face), 84 / sqrt(3), accuracy: 1e-8)
             XCTAssertEqual(face.horizontal.dx, 1, accuracy: 1e-8)
             XCTAssertEqual(face.horizontal.dy, 0, accuracy: 1e-8)
             XCTAssertEqual(face.vertical.dx, 0, accuracy: 1e-8)
@@ -66,8 +65,8 @@ final class ViewportOrientationCubeTests: XCTestCase {
         // Both the old bounding-box fit and equal-area sizing changed its height.
         XCTAssertEqual(height(front), height(diagonalFront), accuracy: 1e-8)
         XCTAssertEqual(height(front), 84 / sqrt(3), accuracy: 1e-8)
-        XCTAssertGreaterThan(diagonalFront.frame.width, 0)
-        XCTAssertLessThan(diagonalFront.frame.width, front.frame.width,
+        XCTAssertGreaterThan(width(of: diagonalFront), 0)
+        XCTAssertLessThan(width(of: diagonalFront), width(of: front),
                           "Foreshortening is natural; it must not trigger compensating scale changes.")
     }
 
@@ -246,6 +245,11 @@ final class ViewportOrientationCubeTests: XCTestCase {
         try TestRender.write(isometric, named: "orientation-cube-isometric")
         let comparison = try comparisonStrip([front, diagonal, isometric])
         try TestRender.write(comparison, named: "orientation-cube-comparison")
+    }
+
+    private func width(of face: ViewportCubeProjection.Face) -> Double {
+        let xs = face.points.map(\.x)
+        return (xs.max() ?? 0) - (xs.min() ?? 0)
     }
 
     private func projection(for direction: ViewportCubeFace) -> ViewportCubeProjection {

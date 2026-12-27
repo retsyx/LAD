@@ -285,11 +285,6 @@ struct CameraRig: Equatable {
         angle.remainder(dividingBy: 2 * .pi)
     }
 
-    /// Pixel coordinates with a bottom-left origin, used to verify anchored zoom.
-    func project(_ point: SIMD3<Double>, width: Double, height: Double) -> SIMD2<Double> {
-        projection(width: width, height: height).project(point).screen
-    }
-
     /// Snapshot of this pose's projection. Evaluating the trigonometric basis
     /// once keeps repeated projection of many points cheap. A camera that
     /// magnifies a parallel projection passes its own scale.

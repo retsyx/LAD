@@ -261,11 +261,6 @@ final class ProjectWindowCoordinator: ObservableObject {
         return shouldStart
     }
 
-    @discardableResult
-    func register(_ state: AppState, id: UUID, sourceURL: URL?) -> Bool {
-        register(ProjectWindowSession(state: state), id: id, sourceURL: sourceURL)
-    }
-
     /// Returns the window that shows, or will show, the design.
     @discardableResult
     func openProject(at url: URL, createWindow: @escaping (ProjectWindowRequest) -> Void) -> UUID? {

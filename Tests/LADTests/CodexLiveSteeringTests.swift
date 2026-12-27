@@ -11,7 +11,7 @@ final class CodexLiveSteeringTests: XCTestCase {
         guard environment["LAD_RUN_CODEX_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_CODEX_TESTS=1 to run the signed-in Codex integration test.")
         }
-        let configured = environment["LAD_CODEX_EXECUTABLE"] ?? CodexService.findExecutable() ?? ""
+        let configured = environment["LAD_CODEX_EXECUTABLE"] ?? CodexExecutable.find() ?? ""
         let executable = try XCTUnwrap(CodexService.resolveExecutable(configured), "A signed-in Codex CLI is required")
         let python = environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: python), "The configured CAD runtime must be installed")
@@ -42,12 +42,10 @@ final class CodexLiveSteeringTests: XCTestCase {
             service.cancel()
             throw LiveSteeringFailure.notReady
         }
-        let activeTurn = try XCTUnwrap(service.currentTurnID)
-        let acceptedTurn = try await service.steer(prompt: "Set X to 7 mm instead of 5 mm. Keep Y exactly 2 mm and Z exactly 3 mm. No holes or extras. Rebuild, validate and render this updated box before the final response.")
-        XCTAssertEqual(acceptedTurn, activeTurn, "Supplemental information must be acknowledged by the same active turn")
+        _ = try await service.steer(prompt: "Set X to 7 mm instead of 5 mm. Keep Y exactly 2 mm and Z exactly 3 mm. No holes or extras. Rebuild, validate and render this updated box before the final response.")
         let result = try await generation.value
         guard case .ready(let specification) = result else { return XCTFail("Expected a completed CAD design.") }
-        let preview = try XCTUnwrap(service.validatedPreview(for: specification),
+        let preview = try XCTUnwrap(service.validatedPreviews(for: specification).design,
             "Final geometry must reuse the agent's matching native MCP build. \(capture.failureSummary)")
         XCTAssertEqual(preview.solids, 1)
         XCTAssertEqual(preview.volume, 42, accuracy: 1e-8)
@@ -60,7 +58,6 @@ final class CodexLiveSteeringTests: XCTestCase {
             XCTAssertTrue(successfulTools.contains(name), "Missing successful native \(name) audit. \(capture.failureSummary)")
         }
         XCTAssertFalse(service.canSteer)
-        XCTAssertNil(service.currentTurnID)
     }
 }
 

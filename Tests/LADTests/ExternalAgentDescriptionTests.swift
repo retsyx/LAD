@@ -12,7 +12,7 @@ final class ExternalAgentDescriptionTests: XCTestCase {
         let old = ProjectRevision(model: ModelSpec(title: "First bracket", summary: "Holds a shelf of 100 mm.", units: "mm", script: bracket.script))
         let session = try session(current: bracket, versions: [old])
         defer { session.cancel() }
-        let uploaded = try session.upload(data: Data(bracket.script.utf8), name: "bracket.py")
+        let uploaded = try await session.uploadFile(data: Data(bracket.script.utf8), name: "bracket.py")
         let program = try XCTUnwrap(uploaded["fileID"] as? String)
         let long = String(repeating: "a", count: 161)
         // What lad_build and lad_commit are given, and what the user reads.

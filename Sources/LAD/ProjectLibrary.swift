@@ -278,12 +278,6 @@ struct ProjectLibrary: Sendable {
         return item.id
     }
 
-    @discardableResult
-    mutating func addDocument(named name: String, data: Data, in folderID: UUID?, by contributor: ProjectLibraryContributor,
-                              at date: Date = Date(), replacing: Bool = false) throws -> UUID {
-        try addDocument(ProjectLibraryDocument(name: name, data: data), in: folderID, by: contributor, at: date, replacing: replacing)
-    }
-
     mutating func rename(_ id: UUID, to name: String, at date: Date = Date()) throws {
         guard let item = item(id) else { throw Self.missing }
         try move(id, to: item.parentID, named: name, at: date)

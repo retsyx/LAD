@@ -108,13 +108,6 @@ final class CADGeometryCache: @unchecked Sendable {
         }.value
     }
 
-    /// The validated geometry a build of `spec` would display, if this engine
-    /// displayed it.
-    func preview(for spec: ModelSpec, print: Bool = false, python: String) async -> PreviewMesh? {
-        guard case let .display(preview) = await entry(for: spec, print: print, python: python) else { return nil }
-        return preview
-    }
-
     /// Keep a newly built and validated version's geometry, replacing any
     /// entry for the same build, so an explicit rebuild refreshes it. Writing
     /// happens in the background; the returned task finishes with it. Every

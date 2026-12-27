@@ -15,11 +15,6 @@ struct AssemblyGrabProjection: Sendable, Equatable {
         }
     }
 
-    func project(_ point: [Double]) -> [Double]? {
-        guard point.count == 3, let screen = screen(SIMD3(point[0], point[1], point[2])) else { return nil }
-        return [screen.x, screen.y]
-    }
-
     func screen(_ point: SIMD3<Double>) -> SIMD2<Double>? {
         guard worldToClip.count == 16, viewportSize.count == 2 else { return nil }
         let clipped = clip(point)

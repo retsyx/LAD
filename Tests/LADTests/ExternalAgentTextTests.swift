@@ -91,7 +91,10 @@ final class ExternalAgentTextTests: XCTestCase {
         func call(_ name: String, _ arguments: [String: Any]) async throws -> [String: Any] {
             try await session.call(name: name, arguments: arguments).result.metadata
         }
-        func file(_ text: String, _ name: String) throws -> Any { try XCTUnwrap(try session.upload(data: Data(text.utf8), name: name)["fileID"]) }
+        func file(_ text: String, _ name: String) async throws -> Any {
+            let uploaded = try await session.uploadFile(data: Data(text.utf8), name: name)
+            return try XCTUnwrap(uploaded["fileID"])
+        }
 
         var results: [[String: Any]] = []
         let request = ["operation": "Install gmsh", "reason": "To mesh the box"]
@@ -118,12 +121,12 @@ final class ExternalAgentTextTests: XCTestCase {
             for text in texts(in: result) where text != "Workspace response" { XCTAssertEqual(wordsOfOwnAgent(in: text), [], text) }
         }
 
-        let list = try file("[]", "list.json"), code = try file(program, "box.py")
+        let list = try await file("[]", "list.json"), code = try await file(program, "box.py")
         for (name, arguments) in [
             ("lad_screenshot", ["requestView": UUID().uuidString]),
             ("lad_import", ["path": code, "format": "step"]),
             ("lad_mesh_inspect", ["contextID": "context", "revisionID": "", "queryPath": list]),
-            ("lad_mesh_try_edit", ["contextID": "context", "revisionID": "", "editPath": try file(#"{"program":"x"}"#, "edit.json")])
+            ("lad_mesh_try_edit", ["contextID": "context", "revisionID": "", "editPath": try await file(#"{"program":"x"}"#, "edit.json")])
         ] as [(String, [String: Any])] {
             do { _ = try await call(name, arguments); XCTFail("\(name) must be refused.") }
             catch { XCTAssertEqual(wordsOfOwnAgent(in: error.localizedDescription), [], "\(name): \(error.localizedDescription)") }

@@ -92,21 +92,7 @@ final class ProjectAgentSession {
 
     deinit { try? FileManager.default.removeItem(at: workspaceURL) }
 
-    func upload(data: Data, name: String) throws -> [String: Any] {
-        try checkAvailable()
-        guard !data.isEmpty, data.count <= Self.maximumUploadBytes else {
-            throw LADError.message("Upload a nonempty task file of at most 64 MB.")
-        }
-        let name = try Self.filename(name)
-        try checkStorage(adding: data.count)
-        let identity = UUID().uuidString
-        let url = try workspace.write(data, path: "uploads/\(identity)/\(name)")
-        let digest = Self.geometryDigest(data, name: name)
-        return descriptor(try register(url.path, uploaded: true, identity: identity, contentDigest: digest))
-    }
-
-    /// HTTP transfers perform large writes and hashing away from AppKit. Keep
-    /// synchronous counterparts for small in-process callers and test fixtures.
+    /// HTTP transfers perform large writes and hashing away from AppKit.
     func uploadFile(data: Data, name: String) async throws -> [String: Any] {
         try checkAvailable()
         guard !data.isEmpty, data.count <= Self.maximumUploadBytes else {
@@ -138,23 +124,6 @@ final class ProjectAgentSession {
         return result
     }
 
-    func download(fileID: String) throws -> (data: Data, name: String) {
-        try checkAvailable()
-        let file = try file(fileID)
-        var data = try workspace.read(file.path, maximumBytes: Self.maximumFileBytes, allowEmpty: true)
-        if !file.uploaded, file.isGeometry, !file.path.hasPrefix(workspace.root.path + "/context/versions/inputs/") {
-            generatedGeometryDigests.insert(SHA256.hexDigest(data))
-        }
-        // Native metadata files contain local references. Present their JSON
-        // through the same opaque handles as tool metadata. Original uploads
-        // and programs are always downloaded byte-for-byte.
-        if !file.uploaded, URL(fileURLWithPath: file.path).pathExtension == "json", data.count <= 2_000_000,
-           let object = try? JSONSerialization.jsonObject(with: data) {
-            data = try JSONSerialization.data(withJSONObject: externalized(object), options: [.sortedKeys, .withoutEscapingSlashes])
-        }
-        return (data, file.name)
-    }
-
     func downloadFile(fileID: String) async throws -> (data: Data, name: String) {
         try checkAvailable()
         let file = try file(fileID), workspace = workspace
@@ -170,6 +139,9 @@ final class ProjectAgentSession {
         } onCancel: { prepared.cancel() }
         try checkAvailable()
         if let digest { generatedGeometryDigests.insert(digest) }
+        // Native metadata files contain local references. Present their JSON
+        // through the same opaque handles as tool metadata. Original uploads
+        // and programs are always downloaded byte-for-byte.
         if !file.uploaded, URL(fileURLWithPath: file.path).pathExtension == "json", bytes.count <= 2_000_000,
            let object = try? JSONSerialization.jsonObject(with: bytes) {
             bytes = try JSONSerialization.data(withJSONObject: externalized(object), options: [.sortedKeys, .withoutEscapingSlashes])

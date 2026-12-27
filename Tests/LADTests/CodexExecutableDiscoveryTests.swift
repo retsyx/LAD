@@ -191,7 +191,7 @@ final class CodexExecutableDiscoveryTests: XCTestCase {
         }
 
         func discover() -> String? {
-            CodexService.findExecutable(applicationBundles: [
+            CodexExecutable.find(applicationBundles: [
                 root.appendingPathComponent("Applications/Codex.app"),
                 root.appendingPathComponent("UserApplications/Codex.app"),
                 root.appendingPathComponent("Applications/ChatGPT.app"),

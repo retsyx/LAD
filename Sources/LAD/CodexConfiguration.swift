@@ -86,10 +86,6 @@ enum CodexModelSelection {
         return models.first { $0.isDefault }
     }
 
-    static func supportedEfforts(id: String, models: [CodexModelDescriptor], configuredModelID: String?) -> [CodexReasoningOption] {
-        effectiveModel(id: id, models: models, configuredModelID: configuredModelID)?.reasoningEfforts ?? []
-    }
-
     /// Return a catalog-supported value, or the model's advertised default. The
     /// agent's own default level is kept only where the catalog offers it. A
     /// model with no reasoning capability needs no override.

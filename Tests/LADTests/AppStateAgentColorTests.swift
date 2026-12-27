@@ -17,11 +17,11 @@ final class AppStateAgentColorTests: XCTestCase {
         let state = AppState(defaults: TestPreferences().defaults)
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
-        XCTAssertEqual(state.partColor(for: "base"), PartColorState.defaultFinish)
-        XCTAssertEqual(state.partColor(for: "lid"), PartColorState.defaultFinish)
-        XCTAssertEqual(state.partColor(for: "case"), PartColorState.defaultFinish)
+        XCTAssertEqual(state.partColorSelection(for: "base"), PartColorSelection([PartColorState.defaultFinish]))
+        XCTAssertEqual(state.partColorSelection(for: "lid"), PartColorSelection([PartColorState.defaultFinish]))
+        XCTAssertEqual(state.partColorSelection(for: "case"), PartColorSelection([PartColorState.defaultFinish]))
         state.setPartColor(blue, for: "lid")
-        XCTAssertNil(state.partColor(for: "case"), "Only different current RGB values should produce a mixed selection.")
+        XCTAssertNil(state.partColorSelection(for: "case").hue, "Only different current RGB values should produce a mixed selection.")
     }
 
     @MainActor
@@ -33,14 +33,14 @@ final class AppStateAgentColorTests: XCTestCase {
         state.revisions = [revision]
         state.selectedRevisionID = revision.id
         XCTAssertEqual(state.solidColors, [0: blue])
-        XCTAssertEqual(state.partColor(for: "base"), blue)
+        XCTAssertEqual(state.partColorSelection(for: "base"), PartColorSelection([blue]))
         state.setPartColor(red, for: "base")
         XCTAssertEqual(state.solidColors, [0: red])
-        XCTAssertEqual(state.partColor(for: "base"), red)
+        XCTAssertEqual(state.partColorSelection(for: "base"), PartColorSelection([red]))
         state.setPartColor(nil, for: "base")
         XCTAssertEqual(state.revisions[0].partColors, ["base": PartColorState.defaultFinish])
         XCTAssertEqual(state.solidColors, [0: PartColorState.defaultFinish])
-        XCTAssertEqual(state.partColor(for: "base"), PartColorState.defaultFinish)
+        XCTAssertEqual(state.partColorSelection(for: "base"), PartColorSelection([PartColorState.defaultFinish]))
     }
 
     @MainActor

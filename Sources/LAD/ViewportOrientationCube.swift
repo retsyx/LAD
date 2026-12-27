@@ -159,13 +159,6 @@ struct ViewportCubeProjection {
         let facing: Double
         let scale: Double
 
-        var frame: NSRect {
-            let xs = points.map(\.x), ys = points.map(\.y)
-            return NSRect(x: xs.min() ?? 0, y: ys.min() ?? 0,
-                          width: (xs.max() ?? 0) - (xs.min() ?? 0),
-                          height: (ys.max() ?? 0) - (ys.min() ?? 0))
-        }
-
         func point(at local: NSPoint) -> NSPoint {
             NSPoint(x: center.x + scale * (horizontal.dx * local.x + vertical.dx * local.y),
                     y: center.y + scale * (horizontal.dy * local.x + vertical.dy * local.y))
@@ -177,11 +170,6 @@ struct ViewportCubeProjection {
             let x = (point.x - center.x) / scale, y = (point.y - center.y) / scale
             return NSPoint(x: (vertical.dy * x - vertical.dx * y) / determinant,
                            y: (horizontal.dx * y - horizontal.dy * x) / determinant)
-        }
-
-        func contains(_ point: NSPoint) -> Bool {
-            guard let local = localPoint(at: point) else { return false }
-            return abs(local.x) <= 1 + 1e-8 && abs(local.y) <= 1 + 1e-8
         }
     }
 
@@ -220,10 +208,6 @@ struct ViewportCubeProjection {
             }
         }
         projectedTargetCenters = centers
-    }
-
-    func face(at point: NSPoint) -> ViewportCubeFace? {
-        faces.reversed().first { $0.contains(point) }?.direction
     }
 
     func hitTarget(at point: NSPoint) -> ViewportCubeTarget? {

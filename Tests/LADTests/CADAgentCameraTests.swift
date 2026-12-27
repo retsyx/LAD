@@ -21,12 +21,12 @@ final class CADAgentCameraTests: XCTestCase {
                 let actual = try resolve(CADAgentCamera(), view: name, orthographic: orthographic)
                 XCTAssertEqual(actual.rig.yaw, expected.yaw)
                 XCTAssertEqual(actual.rig.elevation, expected.elevation)
-                XCTAssertEqual(actual.target, expected.target)
+                XCTAssertEqual(actual.rig.target, expected.target)
                 XCTAssertEqual(actual.position, expected.position)
                 XCTAssertEqual(actual.right, expected.right)
                 XCTAssertEqual(actual.up, expected.up)
                 XCTAssertEqual(actual.backward, expected.backward)
-                XCTAssertEqual(actual.distance, expected.distance)
+                XCTAssertEqual(actual.rig.distance, expected.distance)
                 XCTAssertEqual(actual.orthographicScale, expected.orthographicScale)
                 try assertBasis(actual)
             }
@@ -44,9 +44,9 @@ final class CADAgentCameraTests: XCTestCase {
         XCTAssertEqual(elevated.backward.z, 0.5, accuracy: 1e-12)
         let arbitrary = try resolve(CADAgentCamera(yawDegrees: 127.5, elevationDegrees: -23.4,
             target: [100, -20, 12], zoom: 2))
-        XCTAssertEqual(arbitrary.target, SIMD3(100, -20, 12))
-        XCTAssertEqual(arbitrary.distance, arbitrary.automaticDistance / 2)
-        XCTAssertEqual(simd_length(arbitrary.position - arbitrary.target), arbitrary.distance, accuracy: 1e-10)
+        XCTAssertEqual(arbitrary.rig.target, SIMD3(100, -20, 12))
+        XCTAssertEqual(arbitrary.rig.distance, arbitrary.automaticDistance / 2)
+        XCTAssertEqual(simd_length(arbitrary.position - arbitrary.rig.target), arbitrary.rig.distance, accuracy: 1e-10)
         try assertBasis(arbitrary)
     }
 
@@ -57,9 +57,9 @@ final class CADAgentCameraTests: XCTestCase {
             let actual = try resolve(CADAgentCamera(position: [eye.x, eye.y, eye.z],
                 target: [target.x, target.y, target.z], zoom: zoom))
             let expected = target + (eye - target) / zoom
-            XCTAssertEqual(actual.target, target)
+            XCTAssertEqual(actual.rig.target, target)
             XCTAssertEqual(simd_length(actual.position - expected), 0, accuracy: 1e-12)
-            XCTAssertEqual(actual.distance, simd_length(eye - target) / zoom, accuracy: 1e-12)
+            XCTAssertEqual(actual.rig.distance, simd_length(eye - target) / zoom, accuracy: 1e-12)
             XCTAssertEqual(simd_dot(actual.backward, simd_normalize(eye - target)), 1, accuracy: 1e-12)
             try assertBasis(actual)
         }
@@ -69,7 +69,7 @@ final class CADAgentCameraTests: XCTestCase {
         let fitted = try resolve(CADAgentCamera(), orthographic: true)
         let magnified = try resolve(CADAgentCamera(zoom: 20), orthographic: true)
         XCTAssertEqual(magnified.position, fitted.position)
-        XCTAssertEqual(magnified.distance, fitted.distance)
+        XCTAssertEqual(magnified.rig.distance, fitted.rig.distance)
         XCTAssertEqual(magnified.orthographicScale, fitted.orthographicScale / 20, accuracy: 1e-12)
         let positioned = try resolve(CADAgentCamera(position: [30, -20, 10], target: [0, 0, 0], zoom: 4), orthographic: true)
         XCTAssertEqual(simd_length(positioned.position - SIMD3(30, -20, 10)), 0, accuracy: 1e-12)
@@ -128,7 +128,7 @@ final class CADAgentCameraTests: XCTestCase {
         XCTAssertThrowsError(try resolve(CADAgentCamera(position: [1_000_000, 0, 0], target: [999_999.99, 0, 0])))
         XCTAssertThrowsError(try resolve(CADAgentCamera(position: [1_000_000, 0, 0], target: [999_999, 0, 0], zoom: 1_000_000)))
         let target = try resolve(CADAgentCamera(position: [30, 20, 10]))
-        XCTAssertEqual(target.target, SIMD3(0, 0, 0))
+        XCTAssertEqual(target.rig.target, SIMD3(0, 0, 0))
     }
 
     func testReproducingAViewportRigRestoresItsViewInBothProjections() throws {
@@ -154,7 +154,7 @@ final class CADAgentCameraTests: XCTestCase {
                     XCTAssertLessThan(simd_distance(value, wanted), 1e-9)
                 }
                 XCTAssertLessThan(simd_distance(actual.position, expected.position), 1e-9)
-                XCTAssertLessThan(simd_distance(actual.target, expected.target), 1e-9)
+                XCTAssertLessThan(simd_distance(actual.rig.target, expected.target), 1e-9)
                 XCTAssertEqual(actual.orthographicScale, expected.orthographicScale, accuracy: 1e-9)
             }
         }

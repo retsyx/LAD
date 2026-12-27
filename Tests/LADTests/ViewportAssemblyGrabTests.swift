@@ -34,9 +34,9 @@ final class ViewportAssemblyGrabTests: XCTestCase {
                 let samples: [[Double]] = [[4, 3, 0], [8, 7, 0], [-2, -1, 2]]
                 for point in samples {
                     let expected = self.projected(point, in: view)
-                    let actual = snapshot.project(point)
-                    XCTAssertEqual(actual?[0] ?? .nan, Double(expected.x), accuracy: 0.0001)
-                    XCTAssertEqual(actual?[1] ?? .nan, Double(expected.y), accuracy: 0.0001)
+                    let actual = snapshot.screen(SIMD3(point))
+                    XCTAssertEqual(actual?.x ?? .nan, Double(expected.x), accuracy: 0.0001)
+                    XCTAssertEqual(actual?.y ?? .nan, Double(expected.y), accuracy: 0.0001)
                 }
                 return true
             }

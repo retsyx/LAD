@@ -120,9 +120,6 @@ struct PartMaterialAssignment: Equatable {
     /// At least one target part has no material.
     var includesUnassigned = false
 
-    static let unassigned = PartMaterialAssignment(includesUnassigned: true)
-    static func material(_ material: PartMaterial) -> PartMaterialAssignment { PartMaterialAssignment(materials: [material]) }
-
     func contains(_ material: PartMaterial?) -> Bool { material.map(materials.contains) ?? includesUnassigned }
 }
 

@@ -530,7 +530,7 @@ final class CodexConversationContinuityTests: XCTestCase {
             executable: fixture.codex.executable.path, model: "", onProgress: { _ in }, onActivity: { capture.append($0) })
         guard case .ready(let delivered) = result else { return XCTFail("Expected the corrected design.") }
         XCTAssertEqual(delivered.script, ModelSpec.bracket.script)
-        XCTAssertNotNil(service.validatedPreview(for: delivered), "The correction delivers a build from the same turn's tools.")
+        XCTAssertNotNil(service.validatedPreviews(for: delivered).design, "The correction delivers a build from the same turn's tools.")
         XCTAssertEqual(try threadMethods(fixture.codex), ["thread/start", "thread/resume"],
                        "The correction resumes the session that gave the rejected response.")
         XCTAssertEqual(try fixture.codex.rpcRequests().filter { $0["method"] as? String == "turn/start" }.count, 2)

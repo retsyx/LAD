@@ -126,17 +126,11 @@ final class CADAgentArbitraryCameraTests: XCTestCase {
             XCTAssertEqual(try pixels(fitted.png).redCount, 0)
             XCTAssertGreaterThan(try pixels(zoomed.png).count, try pixels(fitted.png).count)
         }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-camera-file-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: folder) }
         let camera = CADAgentCamera(yawDegrees: 12, elevationDegrees: 41, rollDegrees: 19, zoom: 1.3)
         let direct = try await CADAgentRenderer.renderPNG(preview: preview, display: .shaded, solidColors: colors,
             width: 160, height: 120, camera: camera)
-        let file = try await CADAgentRenderer.render(preview: preview, to: folder.appendingPathComponent("angle.png"),
-            display: .shaded, solidColors: colors, width: 160, height: 120, camera: camera)
-        XCTAssertEqual(try Data(contentsOf: file), direct)
         let preset = try await CADAgentRenderer.renderPNG(preview: preview, display: .shaded, solidColors: colors, width: 160, height: 120)
-        XCTAssertNotEqual(direct, preset, "Both file and data wrappers must forward the arbitrary camera controls.")
+        XCTAssertNotEqual(direct, preset, "The data wrapper must forward the arbitrary camera controls.")
     }
 
     @MainActor

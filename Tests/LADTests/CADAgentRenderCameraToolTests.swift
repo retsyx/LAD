@@ -46,7 +46,7 @@ final class CADAgentRenderCameraToolTests: XCTestCase {
             .resolved(view: "front", bounds: box().bounds, width: 320, height: 256, orthographic: false)
         let position = try XCTUnwrap(metadata["cameraPosition"] as? [Double])
         for axis in 0..<3 { XCTAssertEqual(position[axis], expected.position[axis], accuracy: 0.00001) }
-        XCTAssertEqual(try XCTUnwrap(metadata["cameraDistance"] as? Double), expected.distance, accuracy: 1e-10)
+        XCTAssertEqual(try XCTUnwrap(metadata["cameraDistance"] as? Double), expected.rig.distance, accuracy: 1e-10)
         XCTAssertEqual(metadata["cameraTarget"] as? [Double], [0, 0, 0])
         let path = try XCTUnwrap(metadata["path"] as? String)
         let png = try Data(contentsOf: URL(fileURLWithPath: path))

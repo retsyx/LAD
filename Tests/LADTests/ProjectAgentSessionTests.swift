@@ -13,21 +13,22 @@ final class ProjectAgentSessionTests: XCTestCase {
         let identity = try XCTUnwrap(descriptor["fileID"] as? String)
         let downloaded = try await first.downloadFile(fileID: identity)
         XCTAssertEqual(downloaded.data, original)
-        XCTAssertThrowsError(try second.download(fileID: identity))
-        XCTAssertThrowsError(try first.download(fileID: "/etc/passwd"))
-        XCTAssertThrowsError(try first.upload(data: original, name: "../program.py"))
-        XCTAssertThrowsError(try first.upload(data: original, name: "bad\\program.py"))
-        XCTAssertThrowsError(try first.upload(data: original, name: "bad\nprogram.py"))
-        XCTAssertThrowsError(try first.upload(data: Data(), name: "empty.py"))
+        await assertFails { _ = try await second.downloadFile(fileID: identity) }
+        await assertFails { _ = try await first.downloadFile(fileID: "/etc/passwd") }
+        for name in ["../program.py", "bad\\program.py", "bad\nprogram.py"] {
+            await assertFails { _ = try await first.uploadFile(data: original, name: name) }
+        }
+        await assertFails { _ = try await first.uploadFile(data: Data(), name: "empty.py") }
         do {
             _ = try await first.call(name: "lad_build", arguments: ["programID": "/etc/passwd"])
             XCTFail("An external tool must accept only known task file IDs.")
         } catch { XCTAssertFalse(error.localizedDescription.contains("Python runtime")) }
-        XCTAssertEqual(try first.download(fileID: identity).data, original)
+        let unchanged = try await first.downloadFile(fileID: identity)
+        XCTAssertEqual(unchanged.data, original)
         let folder = first.workspaceURL
         first.cancel()
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
-        XCTAssertThrowsError(try first.download(fileID: identity))
+        await assertFails { _ = try await first.downloadFile(fileID: identity) }
         do {
             _ = try await first.candidate(artifactID: "current")
             XCTFail("A canceled task must not provide a commit candidate.")
@@ -50,9 +51,10 @@ final class ProjectAgentSessionTests: XCTestCase {
         let programID = try XCTUnwrap(values["programID"] as? String)
         XCTAssertNil(values["programPath"])
         XCTAssertNotNil(UUID(uuidString: programID))
-        XCTAssertEqual(try task.download(fileID: programID).data, Data(model.script.utf8))
+        let program = try await task.downloadFile(fileID: programID)
+        XCTAssertEqual(program.data, Data(model.script.utf8))
         let metadataID = try XCTUnwrap(values["metadataPath"] as? String)
-        let bytes = try task.download(fileID: metadataID).data
+        let bytes = try await task.downloadFile(fileID: metadataID).data
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains(task.workspaceURL.path))
         let currentCandidate = try await task.candidate(artifactID: "current")
         XCTAssertEqual(currentCandidate.model, model)
@@ -97,7 +99,7 @@ final class ProjectAgentSessionTests: XCTestCase {
             stepPath: native.deletingPathExtension().appendingPathExtension("step").path, parts: parts, brepPath: native.path)
         let task = try ProjectAgentSession(python: "/missing/python", threads: 1, current: model, currentPreview: preview)
         defer { task.cancel() }
-        let program = try task.upload(data: Data(model.script.utf8), name: "same-program.py")
+        let program = try await task.uploadFile(data: Data(model.script.utf8), name: "same-program.py")
         let programID = try XCTUnwrap(program["fileID"] as? String)
         let first = try metadata(try await task.call(name: "lad_build", arguments: ["programID": programID, "title": "First"]))
         let second = try metadata(try await task.call(name: "lad_build", arguments: ["programID": programID, "title": "Second"]))
@@ -203,14 +205,15 @@ final class ProjectAgentSessionTests: XCTestCase {
         let task = try ProjectAgentSession(python: ProcessInfo.processInfo.environment["LAD_CAD_PYTHON"] ?? EngineService.defaultPython,
             threads: 2, current: nil, currentPreview: nil, storageLimit: 14_000)
         defer { task.cancel() }
-        func upload(_ value: Any, _ name: String) throws -> String {
-            try XCTUnwrap(task.upload(data: JSONSerialization.data(withJSONObject: value), name: name)["fileID"] as? String)
+        func upload(_ value: Any, _ name: String) async throws -> String {
+            let uploaded = try await task.uploadFile(data: JSONSerialization.data(withJSONObject: value), name: name)
+            return try XCTUnwrap(uploaded["fileID"] as? String)
         }
-        let mesh = try upload(["vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
+        let mesh = try await upload(["vertices": [[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,4],[2,0,4],[2,3,4],[0,3,4]],
                                "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]]], "box.json")
         let opened = try metadata(try await task.call(name: "lad_mesh_open_reference", arguments: ["path": mesh, "units": "mm", "maxDeviation": 0.03]))
         func inspect(_ height: Int) async throws -> String {
-            let query = try upload(["kind": "section", "scope": "all", "plane": ["origin": [0, 0, height], "normal": [0, 0, 1]]], "query.json")
+            let query = try await upload(["kind": "section", "scope": "all", "plane": ["origin": [0, 0, height], "normal": [0, 0, 1]]], "query.json")
             let values = try metadata(try await task.call(name: "lad_mesh_inspect", arguments: [
                 "contextID": XCTUnwrap(opened["contextID"]), "revisionID": XCTUnwrap(opened["revisionID"]), "queryPath": query]))
             return try XCTUnwrap(values["recordPath"] as? String)
@@ -253,6 +256,12 @@ final class ProjectAgentSessionTests: XCTestCase {
                 XCTFail("The edit was accepted")
             } catch { XCTAssertEqual(error.localizedDescription, reason) }
         }
+    }
+
+    @MainActor
+    private func assertFails(_ work: () async throws -> Void, line: UInt = #line) async {
+        do { try await work() } catch { return }
+        XCTFail("This must fail.", line: line)
     }
 
     @MainActor

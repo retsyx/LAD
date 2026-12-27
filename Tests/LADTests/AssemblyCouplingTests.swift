@@ -208,10 +208,9 @@ final class AssemblyCouplingTests: XCTestCase {
 
     func testDraggingAFollowerPartMovesItsDriver() throws {
         let motion = gears(.linear(id: "mesh", driver: "a", follower: "b", ratio: -0.5))
-        XCTAssertTrue(motion.canGrab(solidIndex: 2, parts: parts))
         let context = try XCTUnwrap(motion.prepareGrab(parts: parts, solidIndex: 2, point: [15, 0, 0], projection: orthographic))
-        let goal = try XCTUnwrap(orthographic.project([10 + 5 * cos(-.pi / 6), 5 * sin(-.pi / 6), 0]))
-        let pose = try context.solve(screenPoint: goal)
+        let goal = try XCTUnwrap(orthographic.screen([10 + 5 * cos(-.pi / 6), 5 * sin(-.pi / 6), 0]))
+        let pose = try context.solve(screenPoint: [goal.x, goal.y])
         XCTAssertEqual(pose.positions["b"]!, -30, accuracy: 0.2)
         XCTAssertEqual(pose.positions["a"]!, -2 * pose.positions["b"]!, accuracy: 1e-9)
     }
@@ -220,8 +219,8 @@ final class AssemblyCouplingTests: XCTestCase {
         let motion = gears(.table(id: "index", driver: "a", follower: "b",
                                   samples: [[0, 0], [120, 0], [240, -60]], period: 360, advance: -60))
         let context = try XCTUnwrap(motion.prepareGrab(parts: parts, solidIndex: 2, point: [15, 0, 0], projection: orthographic))
-        let goal = try XCTUnwrap(orthographic.project([10 + 5 * cos(-.pi / 6), 5 * sin(-.pi / 6), 0]))
-        let pose = try context.solve(screenPoint: goal)
+        let goal = try XCTUnwrap(orthographic.screen([10 + 5 * cos(-.pi / 6), 5 * sin(-.pi / 6), 0]))
+        let pose = try context.solve(screenPoint: [goal.x, goal.y])
         XCTAssertEqual(pose.positions["b"]!, 0, accuracy: 1e-12)
         XCTAssertNil(pose.solidTransforms[2])
     }

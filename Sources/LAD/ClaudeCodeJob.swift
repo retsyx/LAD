@@ -176,11 +176,6 @@ final class ClaudeCodeJob: AgentTaskJob, @unchecked Sendable {
         return !cancelled && !finished && !inputClosed && result == nil && sessionID != nil
     }
 
-    var currentTurnID: String? {
-        lock.lock(); defer { lock.unlock() }
-        return !cancelled && !finished && result == nil ? sessionID : nil
-    }
-
     var conversationID: String? {
         lock.lock(); defer { lock.unlock() }
         return establishedSessionID

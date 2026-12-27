@@ -37,7 +37,6 @@ final class CodexModelSelectionTests: XCTestCase {
         XCTAssertEqual(CodexModelSelection.effectiveModel(id: deep.id, models: models, configuredModelID: quick.id), deep)
         XCTAssertNil(CodexModelSelection.effectiveModel(id: "custom-model", models: models, configuredModelID: deep.id))
         XCTAssertNil(CodexModelSelection.effectiveModel(id: "", models: models, configuredModelID: "configured-custom-model"))
-        XCTAssertTrue(CodexModelSelection.supportedEfforts(id: "custom-model", models: models, configuredModelID: nil).isEmpty)
     }
 
     func testSwitchingModelsReplacesUnsupportedEffortAndRestoresEachModelsLastChoice() throws {

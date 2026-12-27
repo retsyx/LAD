@@ -9,7 +9,6 @@ final class ConversationProgressTests: XCTestCase {
         let original = messages
         feedback.enqueue(ProjectActivityEvent(id: "inspect", category: "tool", title: "lad_inspect", status: "completed"), scope: "project")
         let update = feedback.apply(to: &messages)
-        XCTAssertTrue(update.changed)
         XCTAssertFalse(update.messagesChanged)
         XCTAssertEqual(update.events.map(\.id), ["project:inspect"])
         XCTAssertEqual(messages, original)
@@ -20,20 +19,20 @@ final class ConversationProgressTests: XCTestCase {
         let feedback = CodexConversationFeedback()
         var messages = [ChatMessage(role: "user", content: "Create an enclosure")]
         feedback.enqueue(CodexProgressMessage(id: "plan", text: "I’ll inspect the PCB and design a fitted enclosure."), scope: "project")
-        XCTAssertTrue(feedback.apply(to: &messages).changed)
+        XCTAssertTrue(feedback.apply(to: &messages).messagesChanged)
         let original = messages[1]
         XCTAssertEqual(original.role, "assistant")
         XCTAssertEqual(original.phase, "commentary")
 
         let complete = "I’ll inspect the PCB and design a fitted enclosure with aligned connector openings."
         feedback.enqueue(CodexProgressMessage(id: "plan", text: complete), scope: "project")
-        XCTAssertTrue(feedback.apply(to: &messages).changed)
+        XCTAssertTrue(feedback.apply(to: &messages).messagesChanged)
         XCTAssertEqual(messages.count, 2)
         XCTAssertEqual(messages[1].content, complete)
         XCTAssertEqual(messages[1].id, original.id)
         XCTAssertEqual(messages[1].date, original.date)
         feedback.enqueue(CodexProgressMessage(id: "plan", text: complete), scope: "project")
-        XCTAssertFalse(feedback.apply(to: &messages).changed)
+        XCTAssertFalse(feedback.apply(to: &messages).messagesChanged)
     }
 
     @MainActor
@@ -65,7 +64,8 @@ final class ConversationProgressTests: XCTestCase {
         feedback.enqueue(CodexProgressMessage(id: "late", text: "An outdated update."), scope: "project")
         feedback.enqueueActivity("An outdated activity")
         let late = feedback.apply(to: &messages)
-        XCTAssertFalse(late.changed)
+        XCTAssertFalse(late.messagesChanged)
+        XCTAssertTrue(late.events.isEmpty)
         XCTAssertNil(late.activity)
         XCTAssertEqual(messages.count, 3)
         XCTAssertEqual(messages.map(\.phase), [nil, "commentary", "final_answer"])

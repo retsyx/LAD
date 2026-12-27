@@ -279,14 +279,9 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
-    func testImageFileAndDataAPIsAgreeAndRejectInvalidRequests() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-render-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let url = folder.appendingPathComponent("design.png")
-        let written = try await CADAgentRenderer.render(preview: box(), to: url, width: 128, height: 96)
-        XCTAssertEqual(written, url)
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
+    func testImagesHaveTheRequestedSizeAndInvalidRequestsAreRejected() async throws {
+        let png = try await CADAgentRenderer.renderPNG(preview: box(), width: 128, height: 96)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
         XCTAssertEqual(bitmap.pixelsWide, 128)
         XCTAssertEqual(bitmap.pixelsHigh, 96)
         for dimensions in [(0, 128), (128, 0), (2_049, 128), (128, 2_049)] {
@@ -308,14 +303,11 @@ final class CADAgentRendererTests: XCTestCase {
     }
 
     @MainActor
-    func testCanceledRenderDoesNotWriteAnImage() async throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("LAD-canceled-render-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: url) }
-        let task = Task { try await CADAgentRenderer.render(preview: box(), to: url, width: 128, height: 96) }
+    func testCanceledRenderReturnsNoImage() async throws {
+        let task = Task { try await CADAgentRenderer.renderPNG(preview: box(), width: 128, height: 96) }
         task.cancel()
-        do { _ = try await task.value; XCTFail("Canceled rendering must stop before writing an image.") }
+        do { _ = try await task.value; XCTFail("Canceled rendering must stop before returning an image.") }
         catch is CancellationError { }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
     @MainActor

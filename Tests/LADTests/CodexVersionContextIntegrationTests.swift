@@ -59,7 +59,7 @@ final class CodexVersionContextIntegrationTests: XCTestCase {
         XCTAssertTrue(completed.last?.output?.contains(revisions[2].id.uuidString) == true)
         XCTAssertTrue(completed.allSatisfy { $0.durationSeconds != nil })
         XCTAssertFalse(completed.contains { $0.output?.contains("HISTORICAL_RECIPE_PRIVATE_MARKER") == true })
-        XCTAssertNil(service.validatedPreview(for: selected.model))
+        XCTAssertNil(service.validatedPreviews(for: selected.model).design)
         XCTAssertFalse(FileManager.default.fileExists(atPath: harness.runtimeMarker.path), "A lookup must not launch the CAD worker.")
         try harness.codex.assertJobWasCleanedUp(ending: service)
     }

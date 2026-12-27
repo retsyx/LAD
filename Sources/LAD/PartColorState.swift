@@ -105,11 +105,6 @@ enum PartColorState {
         return result.values.sorted { $0.partID < $1.partID }
     }
 
-    static func applying(changes: [CADPartColorChange], to overrides: [String: PartColor],
-                         in nodes: [PartNode]) throws -> [String: PartColor] {
-        try applyingPhysical(changes: normalized(changes: changes, in: nodes), to: overrides, in: nodes)
-    }
-
     /// A staged patch already addresses individual physical owners. A folder
     /// can own solids too, so expanding these IDs again would recolor children.
     static func applyingPhysical(changes: [CADPartColorChange], to colors: [String: PartColor],

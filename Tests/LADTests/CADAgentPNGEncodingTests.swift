@@ -11,7 +11,7 @@ final class CADAgentPNGEncodingTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for background in [NSColor(srgbRed: 0.2, green: 0.3, blue: 0.4, alpha: 1), NSColor.clear] {
             let image = snapshot(device: device, background: background, width: 321, height: 243)
-            let encoded = try CADAgentRenderer.encodePNG(image)
+            let encoded = try CADAgentRenderer.encodePNG(XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil)))
             let legacy = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation))?
                 .representation(using: .png, properties: [:]))
             XCTAssertEqual(Array(encoded.prefix(8)), [137, 80, 78, 71, 13, 10, 26, 10])

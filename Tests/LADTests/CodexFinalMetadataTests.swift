@@ -52,10 +52,10 @@ final class CodexFinalMetadataTests: XCTestCase {
 
         guard case .ready(let accepted) = result else { return XCTFail("Valid metadata must produce a ready design.") }
         XCTAssertEqual(accepted, candidate)
-        let reused = try XCTUnwrap(service.validatedPreview(for: accepted), "Metadata edits must retain validated geometry reuse.")
+        let reused = try XCTUnwrap(service.validatedPreviews(for: accepted).design, "Metadata edits must retain validated geometry reuse.")
         XCTAssertEqual(reused.brepPath, fixture.preview.brepPath)
         XCTAssertEqual(reused.stepPath, fixture.preview.stepPath)
-        XCTAssertNil(service.validatedPreview(for: accepted), "The validated geometry handoff is single use.")
+        XCTAssertNil(service.validatedPreviews(for: accepted).design, "The validated geometry handoff is single use.")
         let revision = ProjectRevision(model: accepted)
         let project = LADProject(messages: [], revisions: [revision], selectedRevisionID: revision.id)
         let restored = try SavedProject(project).read()
@@ -78,7 +78,7 @@ final class CodexFinalMetadataTests: XCTestCase {
                 return XCTFail("Expected invalid final design metadata, received \(error).", file: file, line: line)
             }
         }
-        XCTAssertNil(service.validatedPreview(for: candidate), "Rejected final metadata must not expose a reusable candidate.",
+        XCTAssertNil(service.validatedPreviews(for: candidate).design, "Rejected final metadata must not expose a reusable candidate.",
                      file: file, line: line)
         try codex.assertJobWasCleanedUp(ending: service, file: file, line: line)
     }

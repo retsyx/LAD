@@ -24,17 +24,6 @@ enum CADAgentRenderer {
         return (side(width), side(height))
     }
 
-    static func render(preview: PreviewMesh, to url: URL, view: String = "isometric",
-                       projection: ViewportProjectionMode = .isometric,
-                       display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
-                       solidColors: [Int: PartColor] = [:], width: Int = 1_024, height: Int = 768,
-                       camera: CADAgentCamera = .init()) async throws -> URL {
-        let data = try await renderPNG(preview: preview, view: view, projection: projection, display: display,
-                                       hiddenSolids: hiddenSolids, solidColors: solidColors, width: width, height: height,
-                                       camera: camera)
-        return try await write(data, to: url)
-    }
-
     static func renderPNG(preview: PreviewMesh, view: String = "isometric",
                           projection: ViewportProjectionMode = .isometric,
                           display: ViewportDisplayMode = .edges, hiddenSolids: Set<Int> = [],
@@ -145,37 +134,8 @@ enum CADAgentRenderer {
         return surface
     }
 
-    static func capturePNG(view: CADSceneView) async throws -> Data {
-        let captured = try await captureWithMetadata(view: view)
-        return captured.png
-    }
-
-    /// Camera/visibility facts are captured in the same main-actor operation
-    /// as the scene clone, before background rendering can overlap user input.
-    static func captureWithMetadata(view: CADSceneView) async throws -> (png: Data, metadata: [String: Any]) {
-        guard view.bounds.width.isFinite, view.bounds.height.isFinite,
-              view.bounds.width >= 1, view.bounds.height >= 1 else {
-            throw LADError.message("The design viewport is not ready for capture.")
-        }
-        try await waitForPreparation(view)
-        let scale = view.window?.backingScaleFactor ?? 1
-        let requestedWidth = view.bounds.width * scale
-        let requestedHeight = view.bounds.height * scale
-        let factor = min(1, CGFloat(maximumDimension) / max(requestedWidth, requestedHeight))
-        let width = max(1, Int((requestedWidth * factor).rounded()))
-        let height = max(1, Int((requestedHeight * factor).rounded()))
-        return try await snapshotWithMetadata(of: view, width: width, height: height)
-    }
-
-    /// Encode the image's own CGImage. A TIFF round trip through
-    /// NSBitmapImageRep produces the same pixels with two more full copies.
-    nonisolated static func encodePNG(_ image: NSImage) throws -> Data {
-        guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            throw LADError.message("LAD could not encode the design image.")
-        }
-        return try encodePNG(pixels)
-    }
-
+    /// A TIFF round trip through NSBitmapImageRep produces the same pixels
+    /// with two more full copies.
     nonisolated static func encodePNG(_ pixels: CGImage) throws -> Data {
         let encoded = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil) else {
@@ -200,7 +160,7 @@ enum CADAgentRenderer {
         }
     }
 
-    private static func snapshotWithMetadata(of view: CADSceneView, width: Int, height: Int) async throws -> (png: Data, metadata: [String: Any]) {
+    static func snapshotWithMetadata(of view: CADSceneView, width: Int, height: Int) async throws -> (png: Data, metadata: [String: Any]) {
         try Task.checkCancellation()
         let metadata = view.agentCaptureMetadata
         let capture = try CADViewportCapture(view: view, width: width, height: height)
@@ -211,14 +171,5 @@ enum CADAgentRenderer {
             try await writing.value
         } onCancel: { writing.cancel() }
         return (png, metadata)
-    }
-
-    private static func write(_ data: Data, to url: URL) async throws -> URL {
-        let writing = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            try data.write(to: url, options: .atomic)
-            return url
-        }
-        return try await withTaskCancellationHandler { try await writing.value } onCancel: { writing.cancel() }
     }
 }

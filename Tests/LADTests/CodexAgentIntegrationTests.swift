@@ -10,7 +10,7 @@ final class CodexAgentIntegrationTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["LAD_RUN_CODEX_AGENT_TESTS"] == "1" else {
             throw XCTSkip("Set LAD_RUN_CODEX_AGENT_TESTS=1 for the signed-in Codex/MCP/native CAD workflow.")
         }
-        let executable = ProcessInfo.processInfo.environment["LAD_TEST_CODEX_PATH"] ?? CodexService.findExecutable() ?? ""
+        let executable = ProcessInfo.processInfo.environment["LAD_TEST_CODEX_PATH"] ?? CodexExecutable.find() ?? ""
         guard !executable.isEmpty else { throw XCTSkip("Install and sign in to Codex before running this integration check.") }
         let model = ProcessInfo.processInfo.environment["LAD_TEST_CODEX_MODEL"] ?? ""
         let capture = AgentIntegrationCapture()
@@ -29,7 +29,7 @@ final class CodexAgentIntegrationTests: XCTestCase {
             onProgress: { _ in }, onMessage: { _ in }, onActivity: { capture.append($0) },
             python: EngineService.defaultPython, threads: 4)
         guard case .ready(let spec) = result else { return XCTFail("Expected a completed CAD design.") }
-        let preview = try XCTUnwrap(service.validatedPreview(for: spec), "The final recipe must reuse geometry validated during the agent turn.")
+        let preview = try XCTUnwrap(service.validatedPreviews(for: spec).design, "The final recipe must reuse geometry validated during the agent turn.")
         XCTAssertEqual(preview.solids, 1)
         XCTAssertEqual(preview.volume, 184 * .pi, accuracy: 1e-5)
         let completed = Set(capture.events.filter { $0.category == "tool" && $0.status == "completed" }.map(\.title))

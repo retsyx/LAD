@@ -6,7 +6,6 @@ import Foundation
 final class CodexConversationFeedback: @unchecked Sendable {
     struct Update {
         var messagesChanged: Bool
-        var changed: Bool { messagesChanged || !events.isEmpty }
         var activity: String?
         var events: [ProjectActivityEvent]
     }

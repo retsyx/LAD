@@ -18,13 +18,6 @@ enum ProjectArchive {
             case .image(let image): return image.byteCount
             }
         }
-
-        func data() throws -> Data {
-            switch self {
-            case .data(let data): return data
-            case .image(let image): return try image.data()
-            }
-        }
     }
 
     struct Snapshot {

@@ -196,7 +196,7 @@ final class CodexServiceTests: XCTestCase {
         guard case .ready(let delivered) = result else { return XCTFail("Expected the delivered build.") }
         XCTAssertEqual(delivered.script, ModelSpec.bracket.script, "LAD saves the named build's exact program.")
         XCTAssertEqual(delivered.title, ModelSpec.bracket.title)
-        XCTAssertNotNil(service.validatedPreview(for: delivered), "The delivered build's geometry is reused.")
+        XCTAssertNotNil(service.validatedPreviews(for: delivered).design, "The delivered build's geometry is reused.")
         let schema = try XCTUnwrap(try fixture.turnRequest()["outputSchema"] as? [String: Any])
         XCTAssertEqual(Set(try XCTUnwrap(schema["properties"] as? [String: Any]).keys), ["status", "message", "model"])
         let definitions = try XCTUnwrap(schema["$defs"] as? [String: Any])
@@ -374,7 +374,7 @@ final class CodexServiceTests: XCTestCase {
             let result = try await service.generate(prompt: "Can we use a different font?", current: .bracket,
                 history: [], executable: fixture.executable.path, model: "", onProgress: { _ in })
             XCTAssertEqual(result, .response(reply))
-            XCTAssertNil(service.validatedPreview(for: .bracket), "A conversation reply must not supply replacement geometry.")
+            XCTAssertNil(service.validatedPreviews(for: .bracket).design, "A conversation reply must not supply replacement geometry.")
             let instructions = try XCTUnwrap(try fixture.threadRequest()["developerInstructions"] as? String)
             XCTAssertTrue(instructions.contains("using status message for an answer or clarification that does not change geometry"))
             XCTAssertTrue(instructions.contains("Do not create or change geometry merely to answer a question."))

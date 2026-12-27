@@ -233,18 +233,17 @@ final class CodexRequestViewContextTests: XCTestCase {
         var second = first
         second.features[0].id.localIndex = 8
         second.features[0].anchor?.center = [8, 9, 10]
-        let turn = try XCTUnwrap(service.currentTurnID)
         let firstAccepted = try await service.steer(prompt: "This edge", requestView: first, requestViewModel: originModel())
         let secondAccepted = try await service.steer(prompt: "Also this face", requestView: second, requestViewModel: .bracket)
-        XCTAssertEqual(firstAccepted, turn)
-        XCTAssertEqual(secondAccepted, turn)
+        XCTAssertEqual(firstAccepted, "turn")
+        XCTAssertEqual(secondAccepted, "turn")
         _ = try await generation.value
         let calls = try fixture.rpcRequests().filter { $0["method"] as? String == "turn/steer" }
         XCTAssertEqual(calls.count, 2)
         var paths: [String] = []
         for (call, expected) in zip(calls, [first, second]) {
             let params = try XCTUnwrap(call["params"] as? [String: Any])
-            XCTAssertEqual(params["expectedTurnId"] as? String, turn)
+            XCTAssertEqual(params["expectedTurnId"] as? String, "turn")
             let request = try text(params)
             let path = try reference("REQUEST VIEW FILE:", in: request)
             paths.append(path)

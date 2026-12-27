@@ -144,8 +144,6 @@ struct CADAgentCameraPose: Sendable {
     var baseDistance: Double
     var orthographicScale: Double
 
-    var target: SIMD3<Double> { rig.target }
-    var distance: Double { rig.distance }
     var right: SIMD3<Double> { rig.right }
     var up: SIMD3<Double> { rig.up }
 }

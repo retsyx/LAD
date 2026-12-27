@@ -510,9 +510,6 @@ final class ExternalAgentServer: ObservableObject {
                     inputCache: state.inputCache,
                     onActivity: { [weak state] event in MainActor.assumeIsolated { state?.recordTaskEvent(event, taskID: id) } })
                 tasks[id] = AgentTask(session: session, snapshot: snapshot, clientID: current.id, state: state)
-                state.onProjectAgentInvalidated = { [weak self, weak state] in
-                    guard let state else { return }; self?.cancelTasks(for: state)
-                }
                 return Self.toolResult(taskInfo(tasks[id]!))
             } catch {
                 state.finishExternalAgentAudit(id: id, status: error is CancellationError ? "canceled" : "failed")

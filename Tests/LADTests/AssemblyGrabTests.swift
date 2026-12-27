@@ -4,9 +4,9 @@ import XCTest
 final class AssemblyGrabTests: XCTestCase {
     func testHingeGrabTracksTheProjectedBuiltPointAndCannotMoveTheGround() throws {
         let motion = hinge(), parts = pair
-        XCTAssertFalse(motion.canGrab(solidIndex: 0, parts: parts))
-        XCTAssertFalse(motion.canGrab(solidIndex: 99, parts: parts))
-        XCTAssertTrue(motion.canGrab(solidIndex: 1, parts: parts))
+        for solid in [0, 99] {
+            XCTAssertNil(try motion.prepareGrab(parts: parts, solidIndex: solid, point: [10, 0, 0], projection: orthographic))
+        }
         let context = try XCTUnwrap(motion.prepareGrab(parts: parts, solidIndex: 1, point: [10, 0, 0], projection: orthographic))
         let goal = try screen([5, sqrt(75), 0], using: orthographic)
         let pose = try context.solve(screenPoint: goal)
@@ -109,7 +109,7 @@ final class AssemblyGrabTests: XCTestCase {
         let slider = try XCTUnwrap(endOn.prepareGrab(parts: pair, solidIndex: 1, point: [1, 0, 0], projection: orthographic))
         XCTAssertEqual(try slider.solve(screenPoint: [700, 500]).positions["hinge"], 0)
         var fixed = motion; fixed.joints[0].type = .fixed; fixed.joints[0].limits = nil
-        XCTAssertFalse(fixed.canGrab(solidIndex: 1, parts: pair))
+        XCTAssertNil(try fixed.prepareGrab(parts: pair, solidIndex: 1, point: [1, 0, 0], projection: orthographic))
     }
 
     func testProjectedTurningPointCanStillMoveTowardAReachableTarget() throws {
@@ -165,12 +165,11 @@ final class AssemblyGrabTests: XCTestCase {
         let motion = hinge()
         let projection = perspective
         var doubled = projection; doubled.viewportSize = projection.viewportSize.map { $0 * 2 }
-        let point = [10.0, 0, 0], goal = [5.0, sqrt(75), 0]
-        let standard = try motion.solveGrab(parts: pair, solidIndex: 1, point: point,
-            screenPoint: screen(goal, using: projection), projection: projection)
-        let retina = try motion.solveGrab(parts: pair, solidIndex: 1, point: point,
-            screenPoint: screen(goal, using: doubled), projection: doubled)
-        XCTAssertEqual(standard.positions["hinge"]!, retina.positions["hinge"]!, accuracy: 0.01)
+        func angle(using projection: AssemblyGrabProjection) throws -> Double {
+            let context = try XCTUnwrap(motion.prepareGrab(parts: pair, solidIndex: 1, point: [10, 0, 0], projection: projection))
+            return try XCTUnwrap(context.solve(screenPoint: screen([5, sqrt(75), 0], using: projection)).positions["hinge"])
+        }
+        XCTAssertEqual(try angle(using: projection), try angle(using: doubled), accuracy: 0.01)
     }
 
     func testCancelledGrabNeverPublishesAReplacementPose() async throws {
@@ -230,7 +229,8 @@ final class AssemblyGrabTests: XCTestCase {
     }
 
     private func screen(_ point: [Double], using projection: AssemblyGrabProjection) throws -> [Double] {
-        try XCTUnwrap(projection.project(point))
+        let shown = try XCTUnwrap(projection.screen(SIMD3(point)))
+        return [shown.x, shown.y]
     }
 
     private func transform(_ point: [Double], solid: Int, pose: AssemblyPose) -> [Double] {
@@ -240,7 +240,7 @@ final class AssemblyGrabTests: XCTestCase {
 
     private func assertScreen(point: [Double], solid: Int, pose: AssemblyPose, goal: [Double], projection: AssemblyGrabProjection,
                               file: StaticString = #filePath, line: UInt = #line) {
-        let actual = projection.project(transform(point, solid: solid, pose: pose)) ?? [.infinity, .infinity]
+        let actual = projection.screen(SIMD3(transform(point, solid: solid, pose: pose))).map { [$0.x, $0.y] } ?? [.infinity, .infinity]
         for (actual, goal) in zip(actual, goal) { XCTAssertEqual(actual, goal, accuracy: 0.2, file: file, line: line) }
     }
 

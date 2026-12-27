@@ -426,7 +426,7 @@ final class AppStateSTEPColorExportTests: XCTestCase {
         exported = try await readParts(neutral)
         try assertPart(at: [1, 1.5, 2], volume: 24, bounds: [0, 0, 0, 2, 3, 4],
                        color: PartColorState.defaultFinish, in: exported)
-        XCTAssertEqual(fixture.state.partColor(for: "first"), PartColorState.defaultFinish)
+        XCTAssertEqual(fixture.state.partColorSelection(for: "first"), PartColorSelection([PartColorState.defaultFinish]))
 
         let second = try XCTUnwrap(fixture.state.partTree.flatMap(\.flattened).first { $0.id == "second" })
         let subset = fixture.directory.appendingPathComponent("selected.step")

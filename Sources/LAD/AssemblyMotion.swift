@@ -123,15 +123,6 @@ struct AssemblyCoupling: Codable, Sendable, Equatable, Identifiable {
     /// A periodic table repeats every `period` driver units, adding `advance`.
     var period: Double? = nil
     var advance: Double? = nil
-
-    static func linear(id: String, driver: String, follower: String, ratio: Double, offset: Double = 0) -> Self {
-        Self(id: id, type: .linear, driver: driver, follower: follower, ratio: ratio, offset: offset)
-    }
-
-    static func table(id: String, driver: String, follower: String, samples: [[Double]],
-                      period: Double? = nil, advance: Double? = nil) -> Self {
-        Self(id: id, type: .table, driver: driver, follower: follower, samples: samples, period: period, advance: advance)
-    }
 }
 
 /// Validated evaluation form of the worker's `coupled_position`, which derives
@@ -429,11 +420,6 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         return AssemblyPose(positions: coordinates(values), solidTransforms: transforms)
     }
 
-    func canGrab(solidIndex: Int, parts: [PartNode]) -> Bool {
-        guard let graph = try? graph(parts: parts) else { return false }
-        return grabCoordinates(graph: graph, solidIndex: solidIndex) != nil
-    }
-
     /// Cache native identities, ancestor paths and closure dependencies once at
     /// mouse-down. The point stays in the original replayed geometry's space.
     func prepareGrab(parts: [PartNode], positions: [String: Double] = [:], solidIndex: Int,
@@ -454,15 +440,6 @@ struct AssemblyMotion: Codable, Sendable, Equatable {
         return AssemblyGrabContext(point: point, projection: projection,
             motion: self, graph: graph, part: coordinates.part, coordinates: coordinates.indices,
             initialPositions: pose.positions)
-    }
-
-    func solveGrab(parts: [PartNode], positions: [String: Double] = [:], solidIndex: Int,
-                   point: [Double], screenPoint: [Double], projection: AssemblyGrabProjection) throws -> AssemblyPose {
-        guard let context = try prepareGrab(parts: parts, positions: positions, solidIndex: solidIndex,
-                                            point: point, projection: projection) else {
-            return try solve(parts: parts, positions: positions)
-        }
-        return try context.solve(positions: positions, screenPoint: screenPoint)
     }
 
     private func grabCoordinates(graph: Graph, solidIndex: Int) -> (part: String, indices: [Int])? {

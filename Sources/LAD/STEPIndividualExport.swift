@@ -6,17 +6,6 @@ enum STEPIndividualExport {
         let name: String
         let solidIndices: [Int]
         let fileName: String
-
-        init(name: String, solidIndices: [Int]) {
-            self.init(name: name, solidIndices: solidIndices,
-                      fileName: "\(SuggestedFilename.stem(name, fallback: "Part")).step")
-        }
-
-        fileprivate init(name: String, solidIndices: [Int], fileName: String) {
-            self.name = name
-            self.solidIndices = solidIndices
-            self.fileName = fileName
-        }
     }
 
     /// Use physical ownership, rather than folder descendants, so each solid

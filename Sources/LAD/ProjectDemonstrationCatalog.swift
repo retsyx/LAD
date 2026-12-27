@@ -31,8 +31,6 @@ struct ProjectDemonstrationCatalog: Equatable, Sendable {
 
     var versions: [Version] = []
 
-    init() {}
-
     init(messages: [ChatMessage], revisions: [ProjectRevision]) {
         var entries = [UUID: [Entry]]()
         for message in messages where message.role == "assistant" {

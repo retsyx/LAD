@@ -9,10 +9,6 @@ enum CodexSteeringError: LocalizedError {
     case rejected(String)
     case uncertain(String)
 
-    var mayHaveBeenAccepted: Bool {
-        if case .uncertain = self { return true }
-        return false
-    }
     var errorDescription: String? {
         switch self {
         case .unavailable: return "The running task ended before it received this request. It remains queued."
@@ -153,10 +149,6 @@ final class CodexAppServerJob: @unchecked Sendable {
     var canSteer: Bool {
         lock.lock(); defer { lock.unlock() }
         return !cancelled && !finished && !inputClosed && terminal == nil && threadID != nil && turnID != nil
-    }
-    var currentTurnID: String? {
-        lock.lock(); defer { lock.unlock() }
-        return !cancelled && !finished && terminal == nil ? turnID : nil
     }
     var conversationID: String? {
         lock.lock(); defer { lock.unlock() }

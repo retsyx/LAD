@@ -124,7 +124,6 @@ struct AgentTaskResponse: Sendable, Equatable {
 /// input joins that same task only after the agent acknowledges it.
 protocol AgentTaskJob: AnyObject, Sendable {
     var canSteer: Bool { get }
-    var currentTurnID: String? { get }
     /// The agent's own thread or session once the task has started or resumed
     /// it. It stays readable after the task ends so the design's next request
     /// can continue that conversation.

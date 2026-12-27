@@ -9,7 +9,7 @@ final class AppStateMaterialTests: XCTestCase {
     @MainActor
     func testContextMaterialUsesSelectedPartsFoldersAndUnassignment() {
         let state = state()
-        XCTAssertEqual(state.partMaterial(for: "base"), .unassigned)
+        XCTAssertEqual(state.partMaterial(for: "base"), PartMaterialAssignment(includesUnassigned: true))
         state.setPartMaterial(aluminum, for: "base")
         state.selectPartNodes(["base", "board"])
         XCTAssertEqual(state.partMaterial(for: "board"), PartMaterialAssignment(materials: [aluminum], includesUnassigned: true))
@@ -19,7 +19,7 @@ final class AppStateMaterialTests: XCTestCase {
         state.selectPartNodes(["base", "board"])
         state.setPartMaterial(abs, for: "board")
         XCTAssertEqual(state.partMaterials, ["base": abs, "lid": resin, "board": abs])
-        XCTAssertEqual(state.partMaterial(for: "base"), .material(abs))
+        XCTAssertEqual(state.partMaterial(for: "base"), PartMaterialAssignment(materials: [abs]))
 
         state.clearSelections()
         state.setPartMaterial(aluminum, for: "case")
@@ -27,10 +27,10 @@ final class AppStateMaterialTests: XCTestCase {
                        "A folder assigns its own geometry and descendants")
         state.setPartMaterial(nil, for: "lid")
         XCTAssertEqual(state.partMaterials, ["case": aluminum, "base": aluminum, "board": abs])
-        XCTAssertEqual(state.partMaterial(for: "lid"), .unassigned)
+        XCTAssertEqual(state.partMaterial(for: "lid"), PartMaterialAssignment(includesUnassigned: true))
         state.renamePartNode("base", to: "Printed base")
         state.movePartNodes(["base"], toParent: nil)
-        XCTAssertEqual(state.partMaterial(for: "base"), .material(aluminum), "Organization keeps stable assignments")
+        XCTAssertEqual(state.partMaterial(for: "base"), PartMaterialAssignment(materials: [aluminum]), "Organization keeps stable assignments")
 
         let before = state.partMaterials
         state.setPartMaterial(PartMaterial(name: "Air", density: 0), for: "lid")

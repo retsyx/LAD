@@ -57,7 +57,6 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         XCTAssertEqual(catalog.entries.map(\.index), [1], "An entry keeps its place among its response's demonstrations.")
         XCTAssertTrue(ProjectDemonstrationCatalog(messages: [messages[0]], revisions: []).isEmpty)
         XCTAssertTrue(ProjectDemonstrationCatalog(messages: [], revisions: [kept]).isEmpty)
-        XCTAssertTrue(ProjectDemonstrationCatalog().isEmpty)
     }
 
     func testSearchFindsTheListedTitlesInListOrder() {
@@ -79,7 +78,7 @@ final class ConversationDemonstrationFilterTests: XCTestCase {
         XCTAssertEqual(matches.map(\.range), [NSRange(location: 0, length: 5), NSRange(location: 9, length: 5),
                                               NSRange(location: 17, length: 5), NSRange(location: 8, length: 5)])
         XCTAssertTrue(ConversationSearch.matches(in: catalog, for: " ").isEmpty)
-        XCTAssertTrue(ConversationSearch.matches(in: ProjectDemonstrationCatalog(), for: "latch").isEmpty)
+        XCTAssertTrue(ConversationSearch.matches(in: ProjectDemonstrationCatalog(messages: [], revisions: []), for: "latch").isEmpty)
 
         let highlights = ConversationSearchHighlights.byEntry(matches, current: matches[1])
         XCTAssertEqual(highlights[.init(responseMessageID: made, index: 1)],

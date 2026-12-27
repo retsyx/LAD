@@ -110,7 +110,6 @@ final class CodexService {
     init(sessions: AgentSessionCache?) { self.sessions = sessions }
 
     var canSteer: Bool { activeJob?.canSteer ?? false }
-    var currentTurnID: String? { activeJob?.currentTurnID }
     private var activeBridge: CADAgentBridge?
     /// The network access of the request that runs, or of the last one.
     private weak var networkAccess: AgentNetworkAccess?
@@ -158,15 +157,10 @@ final class CodexService {
     /// Takes in what the active job completed so far.
     private var takeEarlierResponses: (@MainActor () -> Void)?
 
-    /// Hands the final request's validated geometry to its caller once. The
-    /// service keeps no geometry after that handoff; callers take it as soon
-    /// as `generate` returns, so it cannot outlive a canceled request.
-    func validatedPreview(for model: ModelSpec) -> PreviewMesh? {
-        validatedPreviews(for: model).design
-    }
-
-    /// The same single-use handoff, with any matching 3D printing version
-    /// the agent built during the request.
+    /// Hands the final request's validated geometry to its caller once, with
+    /// any matching 3D printing version the agent built during the request.
+    /// The service keeps no geometry after that handoff; callers take it as
+    /// soon as `generate` returns, so it cannot outlive a canceled request.
     func validatedPreviews(for model: ModelSpec) -> (design: PreviewMesh?, print: PreviewMesh?) {
         defer { delivery.model = nil; delivery.mesh = nil; delivery.printMesh = nil }
         guard let built = delivery.model, built.script == model.script, built.units == model.units,
@@ -962,18 +956,6 @@ final class CodexService {
         activeJob?.cancel()
         activeJob = nil
         activeWorkspace = nil
-    }
-
-    nonisolated static func findExecutable() -> String? {
-        CodexExecutable.find()
-    }
-
-    /// Keep discovery independent of this Mac's installed applications so its
-    /// priorities can be checked with local fixtures.
-    nonisolated static func findExecutable(applicationBundles: [URL], searchDirectories: [URL],
-                                          extensionDirectories: [URL]) -> String? {
-        CodexExecutable.find(applicationBundles: applicationBundles, searchDirectories: searchDirectories,
-                             extensionDirectories: extensionDirectories)
     }
 
     nonisolated static func resolveExecutable(_ requested: String) -> URL? {

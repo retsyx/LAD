@@ -280,7 +280,9 @@ final class ClaudeCodeJobTests: XCTestCase {
             do {
                 _ = try await job.steer(text: "One more change")
                 XCTFail("Information can no longer reach the task.")
-            } catch let error as CodexSteeringError { XCTAssertFalse(error.mayHaveBeenAccepted) }
+            } catch let error as CodexSteeringError {
+                guard case .unavailable = error else { return XCTFail("\(error)") }
+            }
             try Data().write(to: fixture.directory.appendingPathComponent("go"))
             let last = try await message(AgentTaskResponse(data: task.value, additions: 0))
             XCTAssertEqual(last, "Done.")
@@ -414,19 +416,17 @@ final class ClaudeCodeJobTests: XCTestCase {
         defer { job.cancel() }
         let task = Task { try await job.run(input: Data("initial request".utf8)) }
         try await waitUntil { job.canSteer }
-        XCTAssertEqual(job.currentTurnID, "session-1")
         let accepted = try await job.steer(text: "Make the wall 3 mm")
         XCTAssertEqual(accepted, "session-1")
         let data = try await task.value
         let response = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(response["message"] as? String, "Make the wall 3 mm")
         XCTAssertFalse(job.canSteer)
-        XCTAssertNil(job.currentTurnID)
         do {
             _ = try await job.steer(text: "too late")
             XCTFail("A finished task cannot receive a new message")
         } catch let error as CodexSteeringError {
-            XCTAssertFalse(error.mayHaveBeenAccepted)
+            guard case .unavailable = error else { return XCTFail("\(error)") }
         }
     }
 

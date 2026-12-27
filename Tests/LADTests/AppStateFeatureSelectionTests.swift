@@ -159,14 +159,13 @@ final class AppStateFeatureSelectionTests: XCTestCase {
         XCTAssertTrue(state.selectedSolids.isEmpty, "A vertex must not highlight its entire owner")
         XCTAssertTrue(state.selectedPartNodeIDs.isEmpty, "A feature selection must not look like a whole tree row selection")
         XCTAssertEqual(state.selectedPartSolids, [0])
-        XCTAssertTrue(state.canExportSelectedParts)
 
         let color = PartColor(red: 0.2, green: 0.5, blue: 0.8)
         state.setPartColor(color, for: "base")
         XCTAssertEqual(state.solidColors, [0: color])
         XCTAssertEqual(state.selectedFeatures, [feature(.vertex, 0, 0)], "Color changes retain the exact selected feature")
         state.clearSelections()
-        XCTAssertFalse(state.canExportSelectedParts)
+        XCTAssertTrue(state.selectedPartSolids.isEmpty)
     }
 
     @MainActor
