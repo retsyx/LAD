@@ -281,14 +281,14 @@ def _dependencies(record,context,revision):
     validate({"based_on_revision":record.get("based_on_revision"),"cad_revision":record.get("cad_revision")})
 
 
-def _compact(value,depth=0):
+def _compact(value):
     large={"vertices","original_vertices","triangles","triangle_ids","source_members","samples","source_samples","residuals","points","segments","loops",
            "recognition_unknown_triangle_ids","supporting_triangle_ids"}
     if isinstance(value,dict):
-        return {key:({"count":len(item),"available_in":"recordPath"} if key in large and isinstance(item,(list,dict)) else _compact(item,depth+1))
+        return {key:({"count":len(item),"available_in":"recordPath"} if key in large and isinstance(item,(list,dict)) else _compact(item))
                 for key,item in value.items() if key not in {"script","program","authored_program","_shape","shape"}}
     if isinstance(value,list):
-        result=[_compact(item,depth+1) for item in value[:24]]
+        result=[_compact(item) for item in value[:24]]
         if len(value)>24:result.append({"omitted_count":len(value)-24,"available_in":"recordPath"})
         return result
     return value
