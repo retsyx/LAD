@@ -22,8 +22,6 @@ final class ProjectAutosaveProfileTests: XCTestCase {
             let packageURL = temporary.appendingPathComponent(operation + ".lad", isDirectory: true)
             try FileManager.default.copyItem(at: sourceURL, to: packageURL)
             var project = try ProjectAutosaveStore.readProject(from: packageURL)
-            // The first save of an earlier format version rewrites every record.
-            try ProjectPackage.write(project, to: packageURL, thumbnail: project.thumbnailData)
             let initialRevisions = project.revisions.map(\.model)
             let projectID = try XCTUnwrap(project.projectID)
             guard !project.revisions.isEmpty, !project.messages.isEmpty, project.taskAudits?.isEmpty == false else {
@@ -123,8 +121,6 @@ final class ProjectAutosaveProfileTests: XCTestCase {
         let packageURL = temporary.appendingPathComponent(sourceURL.lastPathComponent, isDirectory: true)
         try FileManager.default.copyItem(at: sourceURL, to: packageURL)
         var project = try ProjectAutosaveStore.readProject(from: packageURL)
-        // The first save of an earlier format version rewrites every record.
-        try ProjectPackage.write(project, to: packageURL, thumbnail: project.thumbnailData)
         XCTAssertFalse(project.revisions.isEmpty, "Profile a saved design with real revision history")
         let projectID = try XCTUnwrap(project.projectID)
         let samples = min(9, max(3, Int(environment["LAD_AUTOSAVE_PROFILE_SAMPLES"] ?? "5") ?? 5))

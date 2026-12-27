@@ -48,7 +48,7 @@ func fixturePackage(in output: URL, name: String, png: Data) throws -> URL {
     let image = package.appendingPathComponent(path)
     try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
     try png.write(to: image, options: .atomic)
-    let root: [String: Any] = ["formatVersion": 5, "projectID": UUID().uuidString,
+    let root: [String: Any] = ["formatVersion": 7, "projectID": UUID().uuidString,
                                "thumbnail": ["path": path, "sha256": hash]]
     try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
         .write(to: package.appendingPathComponent("project.json"), options: .atomic)

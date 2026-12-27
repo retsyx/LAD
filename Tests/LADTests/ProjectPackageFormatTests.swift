@@ -2,13 +2,8 @@ import XCTest
 @testable import LAD
 
 /// Every package section is a typed record encoded once by one sorted-key
-/// encoder. Earlier format versions open with their complete history and are
-/// rewritten in the current encoding by their next save.
+/// encoder.
 final class ProjectPackageFormatTests: XCTestCase {
-    /// Written by the format 6 code, before sections became typed records.
-    private static let formatSixFixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent("Fixtures/Format 6.lad", isDirectory: true)
-
     private var folder: URL!
 
     override func setUpWithError() throws {
@@ -22,22 +17,12 @@ final class ProjectPackageFormatTests: XCTestCase {
         ProjectPackage.clearSessionCache()
     }
 
-    private struct StoredFile: Equatable {
-        var bytes: Data
-        var inode: UInt64
-        var modified: Date
-    }
-
-    private func files(_ url: URL) throws -> [String: StoredFile] {
+    private func files(_ url: URL) throws -> [String: Data] {
         let resolved = url.resolvingSymlinksInPath()
         let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: resolved, includingPropertiesForKeys: [.isRegularFileKey]))
-        var result = [String: StoredFile]()
+        var result = [String: Data]()
         for case let file as URL in enumerator where try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
-            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-            result[String(file.resolvingSymlinksInPath().path.dropFirst(resolved.path.count + 1))] = StoredFile(
-                bytes: try Data(contentsOf: file),
-                inode: try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value,
-                modified: try XCTUnwrap(attributes[.modificationDate] as? Date))
+            result[String(file.resolvingSymlinksInPath().path.dropFirst(resolved.path.count + 1))] = try Data(contentsOf: file)
         }
         return result
     }
@@ -46,105 +31,11 @@ final class ProjectPackageFormatTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectStore.readArchive(from: url)) as? [String: Any])
     }
 
-    /// Content-addressed dependencies by path, and each section's committed
-    /// index. The inactive index slot is left out.
-    private func committedFiles(_ url: URL) throws -> [String: Data] {
-        var result = try files(url).filter { path, _ in
-            path != "project.json" && !path.hasSuffix("/index-1.json") && !path.hasSuffix("/index-2.json")
-        }.mapValues(\.bytes)
-        let root = try manifest(url)
-        for section in ["revisions", "conversation", "activity", "catalog"] {
-            let reference = try XCTUnwrap(root[section] as? [String: Any], section)
-            result["\(section)/index"] = try Data(contentsOf: url.appendingPathComponent(try XCTUnwrap(reference["path"] as? String)))
-        }
-        return result
-    }
-
     private func assertSameHistory(_ actual: LADProject, _ expected: LADProject, file: StaticString = #filePath, line: UInt = #line) throws {
         let actualArchive = try ProjectArchive.split(actual), expectedArchive = try ProjectArchive.split(expected)
         XCTAssertEqual(String(decoding: actualArchive.metadata, as: UTF8.self), String(decoding: expectedArchive.metadata, as: UTF8.self),
                        file: file, line: line)
         XCTAssertEqual(actualArchive.assets, expectedArchive.assets, file: file, line: line)
-    }
-
-    /// A disposable copy of the format 6 fixture, or the same records in the
-    /// format 5 layout, whose manifest lists the asset catalog inline.
-    private func legacyPackage(version: Int) throws -> URL {
-        let url = folder.appendingPathComponent("Format \(version).lad", isDirectory: true)
-        try FileManager.default.copyItem(at: Self.formatSixFixture, to: url)
-        guard version == 5 else { return url }
-        let catalog = try XCTUnwrap(manifest(url)["catalog"] as? [String: Any])
-        let index = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent(
-            XCTUnwrap(catalog["path"] as? String)))) as? [String: Any])
-        var assets = [String: Any]()
-        for case let bucket as [String: Any] in (index["buckets"] as? [String: Any] ?? [:]).values {
-            let entries = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent(XCTUnwrap(bucket["path"] as? String))))
-            assets.merge(try XCTUnwrap(entries as? [String: Any])) { $1 }
-        }
-        // Edit the manifest text so its other values keep their exact legacy bytes.
-        var text = String(decoding: try ProjectStore.readArchive(from: url), as: UTF8.self)
-        let reference = try XCTUnwrap(text.range(of: #""catalog":\{[^}]*\},"#, options: .regularExpression))
-        text.removeSubrange(reference)
-        text = text.replacingOccurrences(of: "\"formatVersion\":6", with: "\"formatVersion\":5")
-        let inline = String(decoding: try JSONSerialization.data(withJSONObject: assets, options: [.sortedKeys]), as: UTF8.self)
-        text.insert(contentsOf: "\"assets\":\(inline),", at: text.index(after: text.startIndex))
-        try Data(text.utf8).write(to: url.appendingPathComponent("project.json"))
-        try FileManager.default.removeItem(at: url.appendingPathComponent("catalog"))
-        return url
-    }
-
-    func testEarlierFormatsOpenWithFullHistoryAndTheNextSaveRewritesEveryRecord() throws {
-        for version in [6, 5] {
-            let url = try legacyPackage(version: version)
-            XCTAssertEqual(try manifest(url)["formatVersion"] as? Int, version)
-            let expected = ProjectPackageFixture.project()
-            let original = try files(url)
-            XCTAssertEqual(try ProjectStore.projectID(at: url), expected.projectID)
-            let opened = try ProjectStore.read(from: url)
-            try assertSameHistory(opened, expected)
-            let normal = try XCTUnwrap(opened.messages[3].requestView?.features[0].anchor?.normal)
-            XCTAssertEqual(normal.map(\.sign), [.minus, .minus, .minus])
-            XCTAssertEqual(opened.revisions[1].jointPositions?["hinge"]?.sign, .minus)
-            XCTAssertEqual(opened.thumbnailData, ProjectPackageFixture.png, "The saved thumbnail still matches its presentation")
-            XCTAssertEqual(try files(url), original, "Opening never writes")
-
-            var edited = opened
-            edited.showGrid = true
-            struct Interrupted: Error {}
-            XCTAssertThrowsError(try ProjectPackage.write(edited, to: url, beforePublication: { throw Interrupted() }))
-            ProjectPackage.clearSessionCache()
-            XCTAssertEqual(try manifest(url)["formatVersion"] as? Int, version)
-            try assertSameHistory(try ProjectStore.read(from: url), expected)
-
-            // The thumbnail's presentation is unchanged, so the save keeps it.
-            try ProjectPackage.write(edited, to: url)
-            XCTAssertEqual(try manifest(url)["formatVersion"] as? Int, ProjectPackage.formatVersion)
-            XCTAssertNil(try manifest(url)["assets"])
-            let upgraded = try files(url)
-            for (path, file) in original where path.hasPrefix("assets/") {
-                XCTAssertEqual(upgraded[path], file, "Payload files are kept as they are: \(path)")
-            }
-            ProjectPackage.clearSessionCache()
-            let reopened = try ProjectStore.read(from: url)
-            try assertSameHistory(reopened, edited)
-            XCTAssertEqual(reopened.showGrid, true)
-            XCTAssertEqual(reopened.thumbnailData, ProjectPackageFixture.png)
-
-            // The upgraded package holds exactly the files a new package of the
-            // same design would: no record keeps its earlier encoding.
-            let fresh = folder.appendingPathComponent("Fresh \(version).lad", isDirectory: true)
-            try ProjectPackage.write(reopened, to: fresh, thumbnail: reopened.thumbnailData)
-            XCTAssertEqual(try committedFiles(url), try committedFiles(fresh))
-
-            var moved = reopened
-            moved.partsPaneFraction = 0.5
-            var metrics = ProjectPackage.WriteMetrics()
-            try ProjectPackage.write(moved, to: url, thumbnail: reopened.thumbnailData, didFinish: { metrics = $0 })
-            XCTAssertEqual(metrics.historySnapshots, 0)
-            let after = try files(url)
-            XCTAssertEqual(Set(after.keys), Set(upgraded.keys))
-            for (path, file) in upgraded where path != "project.json" { XCTAssertEqual(after[path], file, path) }
-        }
     }
 
     func testEverySectionRoundTripsThroughTypedRecordsWithStableBytes() throws {
@@ -173,12 +64,12 @@ final class ProjectPackageFormatTests: XCTestCase {
         try ProjectPackage.write(restored, to: second, thumbnail: restored.thumbnailData)
         let copy = try files(second)
         XCTAssertEqual(Set(copy.keys), Set(stored.keys))
-        for (path, file) in stored where path != "project.json" { XCTAssertEqual(copy[path]?.bytes, file.bytes, path) }
+        for (path, file) in stored where path != "project.json" { XCTAssertEqual(copy[path], file, path) }
         let commit = try XCTUnwrap(root["commitID"] as? String)
         let copiedCommit = try XCTUnwrap(try manifest(second)["commitID"] as? String)
-        XCTAssertEqual(String(decoding: try XCTUnwrap(stored["project.json"]).bytes, as: UTF8.self)
+        XCTAssertEqual(String(decoding: try XCTUnwrap(stored["project.json"]), as: UTF8.self)
                         .replacingOccurrences(of: commit, with: copiedCommit),
-                       String(decoding: try XCTUnwrap(copy["project.json"]).bytes, as: UTF8.self))
+                       String(decoding: try XCTUnwrap(copy["project.json"]), as: UTF8.self))
     }
 
     /// Tests change one record of a saved design and expect LAD to refuse it,

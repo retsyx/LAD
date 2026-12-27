@@ -143,7 +143,7 @@ final class ProjectArchiveTests: XCTestCase {
 
     func testRejectsUnsupportedFormatVersions() throws {
         let json = try SavedProject(project()).records()
-        for version in [1, 4, ProjectPackage.formatVersion + 1] {
+        for version in [1, ProjectPackage.formatVersion - 1, ProjectPackage.formatVersion + 1] {
             try assertRefused(mutated(json) { $0["formatVersion"] = version }, "Version \(version) was accepted")
         }
     }

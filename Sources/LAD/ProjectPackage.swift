@@ -12,14 +12,8 @@ import zlib
 enum ProjectPackage {
     /// The `.lad` package type exported in Info.plist.
     static let contentType = UTType(exportedAs: "studio.lad.project", conformingTo: .package)
-    /// Version 7 encodes every section as typed records through one sorted-key
-    /// JSONEncoder. Versions 5 and 6 contain the same records written by
-    /// JSONSerialization; version 5 also inlines its asset catalog in
-    /// project.json. Both open with their full history, and their next save
-    /// rewrites every record and index in the current encoding.
+    /// Every section is typed records encoded by one sorted-key JSONEncoder.
     static let formatVersion = 7
-    private static let readableFormatVersions = 5...formatVersion
-    private static let inlineCatalogFormatVersion = 5
     static let maximumRootBytes = 32_000_000
     static let maximumChunkBytes = 512_000
     static let maximumMetadataRecordBytes = 32_000_000
@@ -130,9 +124,7 @@ enum ProjectPackage {
         var revisions: Reference
         var conversation: Reference
         var activity: Reference
-        var catalog: Reference?
-        /// Version 5 lists its asset descriptors here instead of a catalog section.
-        var assets: [String: AssetDescriptor]?
+        var catalog: Reference
         var thumbnail: Thumbnail?
         var thumbnailIdentity: String?
 
@@ -241,23 +233,6 @@ enum ProjectPackage {
         var digest: String {
             get throws { SHA256.hexDigest(try ProjectPackage.encode(self)) }
         }
-
-        /// Versions 5 and 6 hashed the same fields as JSONSerialization output.
-        var legacyDigest: String {
-            get throws {
-                var object = [String: Any]()
-                object["id"] = id?.uuidString
-                object["scriptAsset"] = scriptAsset
-                object["sourceSTEPAsset"] = sourceSTEPAsset
-                object["inputAssets"] = inputAssets?.map { ["id": $0.id, "name": $0.name, "format": $0.format, "dataAsset": $0.dataAsset] }
-                object["hiddenSolids"] = hiddenSolids
-                object["partColors"] = partColors?.mapValues { ["red": $0.red, "green": $0.green, "blue": $0.blue] }
-                object["jointPositions"] = jointPositions
-                object["displayMode"] = displayMode?.rawValue
-                object["projectionMode"] = projectionMode?.rawValue
-                return SHA256.hexDigest(try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
-            }
-        }
     }
 
     // MARK: - Cached sections
@@ -275,14 +250,14 @@ enum ProjectPackage {
 
     private struct RevisionRecords {
         var recipe: ProjectArchive.ArchivedRecipe
-        var recipeFile: Reference?
+        var recipeFile: Reference
         var parts: ProjectArchive.ArchivedParts
-        var partsFile: Reference?
+        var partsFile: Reference
     }
 
     private struct TaskRecords {
         var task: ProjectArchive.ArchivedTask
-        var file: Reference?
+        var file: Reference
         var events: [String: Encoded<ProjectArchive.ArchivedActivityEvent>]
         var chunks: [Chunk]
     }
@@ -299,20 +274,6 @@ enum ProjectPackage {
         /// two-character hash prefix. A save rewrites only changed prefixes.
         var catalog = [String: AssetDescriptor]()
         var catalogBuckets = [String: Reference]()
-
-        /// Keeps the records but none of their files, so a save rewrites them.
-        mutating func forgetFiles() {
-            for id in revisions.keys {
-                revisions[id]?.recipeFile = nil
-                revisions[id]?.partsFile = nil
-            }
-            conversation = []
-            for id in tasks.keys {
-                tasks[id]?.file = nil
-                tasks[id]?.chunks = []
-            }
-            catalogBuckets = [:]
-        }
 
         /// Every payload the sections refer to.
         var assetKeys: Set<String> {
@@ -336,7 +297,7 @@ enum ProjectPackage {
         /// The size of each record file.
         var recordBytes: [String: Int]
         var sections: Sections
-        /// The current-encoding identity of the retained thumbnail.
+        /// What the retained thumbnail depicts.
         var thumbnailIdentity: String?
     }
 
@@ -361,17 +322,17 @@ enum ProjectPackage {
             var projectID: UUID?
         }
         let identity = try decode(Identity.self, from: rootData(from: url))
-        guard readableFormatVersions.contains(identity.formatVersion) else {
+        guard identity.formatVersion == formatVersion else {
             throw invalid("Unsupported design package format.")
         }
         return identity.projectID
     }
 
-    /// Whether the package is in a format this version of LAD can't read.
+    /// Whether a later version of LAD wrote the package.
     static func isUnsupported(at url: URL) -> Bool {
         struct Format: Decodable { var formatVersion: Int }
         guard let format = try? decode(Format.self, from: rootData(from: url)) else { return false }
-        return !readableFormatVersions.contains(format.formatVersion)
+        return format.formatVersion > formatVersion
     }
 
     /// Renames a package without replacing an existing file, keeping its
@@ -472,10 +433,9 @@ enum ProjectPackage {
         let library = try save.library(portable.library)
         let revisions: Reference, conversation: Reference, activity: Reference, catalog: Reference
         let assets: [String: ProjectArchive.Asset]
-        if let previous, save.current, !historyChanged,
+        if let previous, !historyChanged,
            sameQueuedAttachments(portable.queuedRequests, previous.project.queuedRequests),
-           portable.draftAttachments == previous.project.draftAttachments, portable.library == previous.project.library,
-           let previousCatalog = previous.manifest.catalog {
+           portable.draftAttachments == previous.project.draftAttachments, portable.library == previous.project.library {
             // Unchanged history and attachments keep every section and payload.
             save.sections = previous.sections
             save.files = previous.files
@@ -483,7 +443,7 @@ enum ProjectPackage {
             revisions = previous.manifest.revisions
             conversation = previous.manifest.conversation
             activity = previous.manifest.activity
-            catalog = previousCatalog
+            catalog = previous.manifest.catalog
             assets = previous.assets
         } else {
             save.metrics.historySnapshots += 1
@@ -556,8 +516,6 @@ enum ProjectPackage {
     private final class Save {
         let url: URL
         private(set) var previous: Session?
-        /// Whether the previous commit's files use the current encoding.
-        private(set) var current = false
         /// The previous sections, whose unchanged records and files are reused.
         private(set) var old = Sections()
         var sections = Sections()
@@ -571,13 +529,9 @@ enum ProjectPackage {
 
         init(url: URL) { self.url = url }
 
-        /// Records of an earlier format version are reused, but their files are
-        /// rewritten in the current encoding.
         func prepare(previous: Session?) {
             self.previous = previous
-            current = previous?.manifest.formatVersion == formatVersion
             old = previous?.sections ?? Sections()
-            if !current { old.forgetFiles() }
             // A first save that fails removes the whole package.
             additions = (previous?.project.fileOrigin).map { ProjectPackageAdditions(to: url, version: $0.sha256) }
         }
@@ -690,7 +644,7 @@ enum ProjectPackage {
         }
 
         func revisions(_ revisions: [ProjectRevision]) throws -> Reference {
-            if let previous, current, sameRevisions(revisions, previous.project.revisions) {
+            if let previous, sameRevisions(revisions, previous.project.revisions) {
                 sections.revisions = old.revisions
                 keepFiles(prefix: "revisions/")
                 return previous.manifest.revisions
@@ -724,7 +678,7 @@ enum ProjectPackage {
         }
 
         func conversation(_ messages: [ChatMessage]) throws -> Reference {
-            if let previous, current, messages == previous.project.messages {
+            if let previous, messages == previous.project.messages {
                 sections.messages = old.messages
                 sections.conversation = old.conversation
                 keepFiles(prefix: "conversation/")
@@ -753,7 +707,7 @@ enum ProjectPackage {
         }
 
         func activity(_ tasks: [ProjectTaskAudit]?) throws -> Reference {
-            if let previous, current, tasks == previous.project.taskAudits {
+            if let previous, tasks == previous.project.taskAudits {
                 sections.tasks = old.tasks
                 keepFiles(prefix: "activity/")
                 return previous.manifest.activity
@@ -762,9 +716,9 @@ enum ProjectPackage {
             var references = [Reference]()
             for task in tasks ?? [] {
                 let oldTask = oldTasks[task.id], cached = old.tasks[task.id]
-                if let cached, let file = cached.file, oldTask == task {
+                if let cached, oldTask == task {
                     sections.tasks[task.id] = cached
-                    references.append(keep(file))
+                    references.append(keep(cached.file))
                     for chunk in cached.chunks { _ = keep(chunk.reference) }
                     continue
                 }
@@ -952,7 +906,7 @@ enum ProjectPackage {
         try requirePackage(url)
         let data = try readFile("project.json", in: url, limit: maximumRootBytes)
         let manifest = try decode(Manifest.self, from: data)
-        guard readableFormatVersions.contains(manifest.formatVersion), manifest.commitID != nil else {
+        guard manifest.formatVersion == formatVersion, manifest.commitID != nil else {
             throw invalid("Unsupported design package format.")
         }
         var reader = SectionReader(url: url, metadataBytes: data.count)
@@ -990,26 +944,18 @@ enum ProjectPackage {
             sections.tasks[task.task.id] = TaskRecords(task: task.task, file: reference, events: [:], chunks: events.chunks)
         }
 
-        let descriptors: [String: AssetDescriptor]
-        if manifest.formatVersion == inlineCatalogFormatVersion {
-            guard manifest.catalog == nil, let inline = manifest.assets else { throw invalid("The asset catalog is invalid.") }
-            descriptors = inline
-        } else {
-            guard manifest.assets == nil, let catalog = manifest.catalog else { throw invalid("The asset catalog is invalid.") }
-            let index = try reader.record(CatalogIndex.self, catalog, prefix: "catalog/index-")
-            guard index.buckets.count <= 256 else { throw invalid("The asset catalog is invalid.") }
-            var merged = [String: AssetDescriptor]()
-            for (bucket, reference) in index.buckets {
-                guard bucket.utf8.count == 2, bucket.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-                    throw invalid("The asset catalog is invalid.")
-                }
-                for (hash, descriptor) in try reader.record([String: AssetDescriptor].self, reference, prefix: "catalog/assets-\(bucket)-") {
-                    guard hash.hasPrefix(bucket), merged[hash] == nil else { throw invalid("The asset catalog is invalid.") }
-                    merged[hash] = descriptor
-                }
-                sections.catalogBuckets[bucket] = reference
+        let index = try reader.record(CatalogIndex.self, manifest.catalog, prefix: "catalog/index-")
+        guard index.buckets.count <= 256 else { throw invalid("The asset catalog is invalid.") }
+        var descriptors = [String: AssetDescriptor]()
+        for (bucket, reference) in index.buckets {
+            guard bucket.utf8.count == 2, bucket.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw invalid("The asset catalog is invalid.")
             }
-            descriptors = merged
+            for (hash, descriptor) in try reader.record([String: AssetDescriptor].self, reference, prefix: "catalog/assets-\(bucket)-") {
+                guard hash.hasPrefix(bucket), descriptors[hash] == nil else { throw invalid("The asset catalog is invalid.") }
+                descriptors[hash] = descriptor
+            }
+            sections.catalogBuckets[bucket] = reference
         }
         // The images that only activity shows stay on disk, in files that a
         // session of this design may already have.
@@ -1076,15 +1022,14 @@ enum ProjectPackage {
 
         var thumbnailIdentity: String?
         if let thumbnail = manifest.thumbnail, validHash(thumbnail.sha256), thumbnail.path == assetPath(thumbnail.sha256) {
-            let identity = ThumbnailIdentity(manifest.selectedRevisionID.flatMap { sections.revisions[$0] },
-                                             displayMode: manifest.displayMode, projectionMode: manifest.projectionMode)
-            let stored = try? (manifest.formatVersion == formatVersion ? identity.digest : identity.legacyDigest)
-            if stored != nil, manifest.thumbnailIdentity == stored,
+            let identity = try? ThumbnailIdentity(manifest.selectedRevisionID.flatMap { sections.revisions[$0] },
+                                                  displayMode: manifest.displayMode, projectionMode: manifest.projectionMode).digest
+            if let identity, manifest.thumbnailIdentity == identity,
                let bytes = try? readFile(thumbnail.path, in: url, limit: 8_000_000),
                validThumbnail(bytes), SHA256.hexDigest(bytes) == thumbnail.sha256 {
                 project.thumbnailData = bytes
                 reader.files.insert(thumbnail.path)
-                thumbnailIdentity = try identity.digest
+                thumbnailIdentity = identity
             }
         }
         let session = Session(project: project, manifest: manifest, rootData: data, assets: assets, files: reader.files,

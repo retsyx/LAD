@@ -72,31 +72,4 @@ final class ProjectAssetCatalogTests: XCTestCase {
                                                   assets: writer.assets.mapValues { try $0.data() }, images: [:])
         XCTAssertEqual(restored.taskAudits, design.taskAudits)
     }
-
-    func testVersionFivePackagesOpenWithTheirHistoryAndSaveAsTheCurrentVersion() throws {
-        let url = folder.appendingPathComponent("Legacy.lad", isDirectory: true)
-        var design = project(events: 40)
-        _ = try save(design, to: url)
-        // Rewrite the manifest in the version 5 layout, with the catalog inline.
-        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectStore.readArchive(from: url)) as? [String: Any])
-        manifest["assets"] = try assetCatalog(url)
-        manifest.removeValue(forKey: "catalog")
-        manifest["formatVersion"] = 5
-        try FileManager.default.removeItem(at: url.appendingPathComponent("catalog"))
-        try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys]).write(to: url.appendingPathComponent("project.json"))
-        ProjectPackage.clearSessionCache()
-
-        XCTAssertEqual(try ProjectStore.projectID(at: url), design.projectID)
-        let opened = try ProjectStore.read(from: url)
-        XCTAssertEqual(opened.taskAudits, design.taskAudits)
-        XCTAssertEqual(opened.messages, design.messages)
-        design.draftPrompt = "Saved after opening"
-        _ = try ProjectStore.write(design, to: url)
-        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: ProjectStore.readArchive(from: url)) as? [String: Any])
-        XCTAssertEqual(saved["formatVersion"] as? Int, ProjectPackage.formatVersion)
-        XCTAssertNil(saved["assets"])
-        XCTAssertNotNil(saved["catalog"])
-        ProjectPackage.clearSessionCache()
-        XCTAssertEqual(try ProjectStore.read(from: url).taskAudits, design.taskAudits)
-    }
 }

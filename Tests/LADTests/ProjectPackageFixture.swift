@@ -2,8 +2,7 @@ import CryptoKit
 import Foundation
 @testable import LAD
 
-/// A design that fills every package section, built from fixed values so a
-/// package written by an earlier format version can be compared exactly.
+/// A design that fills every package section, built from fixed values.
 enum ProjectPackageFixture {
     /// A 4 × 3 sRGB PNG, used for an image attachment, a saved render and the
     /// Finder thumbnail.
@@ -100,7 +99,7 @@ enum ProjectPackageFixture {
         var settings = CodexProjectSettings(vendor: .claude, model: "opus", reasoningEffort: "xhigh", reasoningByModel: ["opus": "xhigh"])
         settings.otherAgents = ["codex": AgentModelChoice(model: "gpt-5", reasoningEffort: "high", reasoningByModel: ["gpt-5": "high"])]
         return LADProject(messages: messages, revisions: [revisionA, revisionB], selectedRevisionID: second, projectID: id(99),
-                          codexSettings: settings, projectName: "Legacy bracket", showGrid: false, projectionMode: .isometric,
+                          codexSettings: settings, projectName: "Bracket", showGrid: false, projectionMode: .isometric,
                           displayMode: .shaded, recentPartColors: [PartColor(red: 0.1, green: 0.2, blue: 0.3)],
                           taskAudits: [codex, external],
                           queuedRequests: [
