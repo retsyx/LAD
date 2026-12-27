@@ -1173,7 +1173,8 @@ private struct WorkspaceStatusBar: View {
 
     private var statusText: String? {
         if let name = state.incomingProjectName { return "Opening “\(name)”…" }
-        if let notice = state.notice, !notice.isEmpty { return notice }
+        // Work shows its progress. What LAD reports meanwhile follows once it ends.
+        if !state.isWorking, let notice = state.notice, !notice.isEmpty { return notice }
         return state.activity.isEmpty || state.activity == "Ready" ? nil : state.activityStatus
     }
 

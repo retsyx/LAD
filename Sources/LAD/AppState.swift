@@ -240,6 +240,7 @@ final class AppState {
     /// Changes could not be saved for a reason that may pass, such as a
     /// disconnected disk, so LAD tries again.
     private(set) var retriesSave = false
+    /// What LAD last did, until the user starts an export, a rebuild, a request or another version.
     var notice: String?
     /// The design about to take this one's place, once that takes long.
     var incomingProjectName: String?
@@ -4016,7 +4017,7 @@ final class AppState {
 
     func selectRevision(_ id: UUID) {
         guard id != selectedRevisionID, revisions.contains(where: { $0.id == id }) else { return }
-        cancel(); selectedRevisionID = id
+        cancel(); notice = nil; selectedRevisionID = id
         loadStoredRevision()
         autosave()
     }
@@ -4112,7 +4113,7 @@ final class AppState {
         let revisionID = selectedRevisionID, runtime = python, cores = threads
         let validatedHash = revisions.first(where: { $0.id == revisionID })?.validatedHash
         let previousLayout = selectedPartLayout, previouslyHidden = hiddenSolids
-        isWorking = true; activity = "Building solid geometry…"; error = nil
+        isWorking = true; activity = "Building solid geometry…"; error = nil; notice = nil
         operation = Task {
             do {
                 let preview = try await engine.buildPreview(spec, python: runtime, threads: cores, validatedHash: validatedHash,
@@ -4302,7 +4303,10 @@ final class AppState {
     private func exportDestination(_ panel: NSSavePanel, of chosen: ExportedProject, now project: () -> ExportedProject,
                                    asFolder: @escaping () -> Bool = { false }) -> URL? {
         let presentation = SavePanelPresentation(panel: panel) { try ExportTarget.check($0, asFolder: asFolder()) }
+        let shown = notice
         guard let url = withExtendedLifetime(presentation, { runExportPanel(panel) }), projectSessionID == chosen.sessionID else { return nil }
+        // What was reported while the panel was open still stands.
+        if notice == shown { notice = nil }
         if project() != chosen { error = Self.changedDuringExport(url) }
         else if !canExport {
             error = "“\(url.lastPathComponent)” was not exported because LAD started working on the design. Export it again when the work is done."
@@ -4417,6 +4421,7 @@ final class AppState {
     /// and it ends without a word only when the user stops it or closes the design.
     private func export(_ format: String, to url: URL, asFolder: Bool = false,
                         preparing: @escaping @MainActor () async throws -> @Sendable () throws -> Void) {
+        notice = nil
         do { try ExportTarget.check(url, asFolder: asFolder) }
         catch { self.error = "Export failed. \(error.localizedDescription)"; return }
         let token = UUID(), sessionID = projectSessionID
