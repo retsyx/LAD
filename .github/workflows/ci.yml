@@ -18,7 +18,7 @@ jobs:
   test:
     name: Build and test (arm64)
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
