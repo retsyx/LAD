@@ -157,20 +157,27 @@ final class AppStateAddToRequestTests: XCTestCase {
     func testInformationForATaskThatEndedIsNotReportedAsACancellation() async throws {
         let fixture = try AddToRequestFixture(.codex)
         defer { fixture.remove() }
-        let service = CodexService(sessions: nil)
+        let staging = AsyncStream<Void>.makeStream(), ended = AsyncStream<Void>.makeStream()
+        let service = CodexService(sessions: nil, beforeStagingAddition: {
+            staging.continuation.yield()
+            for await _ in ended.stream {}
+        })
         let task = Task {
             try await service.generate(prompt: "Explain", current: nil, history: [], executable: XCTUnwrap(fixture.codex).executable.path,
                                        model: "", onProgress: { _ in })
         }
         try await fixture.wait("The task takes information.") { service.canSteer }
-        // The main actor runs these in order. The second is already waiting
-        // when the first gives way to the staging, so the task ends before LAD
-        // can learn that the information is staged, however fast that is.
-        let sending = Task { try await service.steer(prompt: "Wider.") }
-        let ending = Task { service.cancel() }
+        let sending = Task {
+            defer { staging.continuation.finish() }
+            return try await service.steer(prompt: "Wider.")
+        }
+        var stagings = staging.stream.makeAsyncIterator()
+        let began: Void? = await stagings.next()
+        XCTAssertNotNil(began, "The information was never staged.")
+        service.cancel()
+        ended.continuation.finish()
         do { _ = try await sending.value; XCTFail("The task has ended.") }
         catch { XCTAssertTrue(error is CodexSteeringError, "\(error)") }
-        await ending.value
         _ = await task.result
         XCTAssertEqual(try fixture.added(), [])
     }

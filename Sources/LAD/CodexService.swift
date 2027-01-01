@@ -103,11 +103,16 @@ final class CodexService {
     /// Additions still on their way to the task, and the waits for them.
     private var unsettledAdditions = 0
     private var additionWaits: [CheckedContinuation<Void, Never>] = []
+    /// Runs off the main actor before the files of an addition are staged.
+    private let beforeStagingAddition: @Sendable () async -> Void
     private enum TaskOutcome { case completed, failed, stopped }
 
-    init() { sessions = AgentSessionCache.shared }
+    convenience init() { self.init(sessions: AgentSessionCache.shared) }
 
-    init(sessions: AgentSessionCache?) { self.sessions = sessions }
+    init(sessions: AgentSessionCache?, beforeStagingAddition: @escaping @Sendable () async -> Void = {}) {
+        self.sessions = sessions
+        self.beforeStagingAddition = beforeStagingAddition
+    }
 
     var canSteer: Bool { activeJob?.canSteer ?? false }
     private var activeBridge: CADAgentBridge?
@@ -858,9 +863,10 @@ final class CodexService {
         }
         try activeBridge?.tools.registerReferenceAssets(requestViewModel?.inputAssets ?? [])
         if let requestView { activeBridge?.tools.registerRequestView(requestView, on: requestViewVersion) }
-        let request = try await Task.detached(priority: .userInitiated) {
-            try Self.makeSteeringRequest(prompt: prompt, attachments: attachments, directory: directory,
-                                         requestView: requestView, requestViewModel: requestViewModel)
+        let request = try await Task.detached(priority: .userInitiated) { [beforeStagingAddition] in
+            await beforeStagingAddition()
+            return try Self.makeSteeringRequest(prompt: prompt, attachments: attachments, directory: directory,
+                                                requestView: requestView, requestViewModel: requestViewModel)
         }.value
         guard activeJob === job else { throw CodexSteeringError.unavailable }
         job.addWebPages(namedIn: prompt)
