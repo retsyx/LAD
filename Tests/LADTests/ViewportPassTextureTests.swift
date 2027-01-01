@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import os
 import QuartzCore
 import SceneKit
 import XCTest
@@ -52,15 +53,19 @@ final class ViewportPassTextureTests: XCTestCase {
     /// A view that keeps moving, such as in a demonstration, gives back what it no longer uses.
     @MainActor
     func testTexturesFramesNoLongerUseAreReleasedWhileOthersAreDrawn() throws {
-        let fixture = try Fixture(width: width, height: height, lifetime: 0.2)
+        // Drawing a frame can take longer than any short lifetime, so the test keeps the time.
+        let time = OSAllocatedUnfairLock(initialState: TimeInterval(0))
+        let fixture = try Fixture(width: width, height: height, lifetime: 5, now: { time.withLock { $0 } })
         try fixture.draw([try fixture.square(at: 0, size: 0.6)], translucent: true)
-        XCTAssertEqual(fixture.identities.count, 6)
+        let all = fixture.identities
+        XCTAssertEqual(all.count, 6)
         let translucent = fixture.identities(of: [CADViewportPasses.colorFormat, .r16Float])
-        let deadline = ContinuousClock.now + .seconds(20)
-        while fixture.identities.count > 3, ContinuousClock.now < deadline {
-            try fixture.draw([], translucent: true)
-            _ = fixture.passes.releaseUnusedTextures()
-        }
+        time.withLock { $0 = 4 }
+        try fixture.draw([], translucent: true)
+        XCTAssertEqual(fixture.passes.releaseUnusedTextures(), 1, "The highlight's textures are due next.")
+        XCTAssertEqual(fixture.identities, all)
+        time.withLock { $0 = 6 }
+        XCTAssertEqual(fixture.passes.releaseUnusedTextures(), 3, "The translucent parts' textures are due next.")
         XCTAssertEqual(fixture.identities.count, 3, "Only the translucent parts' textures are still in use.")
         XCTAssertTrue(fixture.identities.isSuperset(of: translucent))
         // Small highlights then start with small textures again.
@@ -114,10 +119,11 @@ final class ViewportPassTextureTests: XCTestCase {
         private let target: any MTLTexture
         private let renderer: SCNRenderer
 
-        init(width: Int, height: Int, lifetime: TimeInterval) throws {
+        init(width: Int, height: Int, lifetime: TimeInterval,
+             now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal is required to draw.") }
             self.device = device
-            passes = try CADViewportPasses(device: device, textureLifetime: lifetime)
+            passes = try CADViewportPasses(device: device, textureLifetime: lifetime, now: now)
             queue = try XCTUnwrap(device.makeCommandQueue())
             renderer = SCNRenderer(device: device, options: nil)
             camera.camera = SCNCamera()

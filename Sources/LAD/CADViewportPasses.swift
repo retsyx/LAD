@@ -421,13 +421,16 @@ final class CADViewportPasses: @unchecked Sendable {
     let device: any MTLDevice
     private let pipelines: Pipelines
     private let textureLifetime: TimeInterval
+    private let now: @Sendable () -> TimeInterval
     private var targets: Targets?
     /// The textures that hold memory between frames.
     var textures: [any MTLTexture] { targets?.textures ?? [] }
 
-    init(device: any MTLDevice, textureLifetime: TimeInterval = 5) throws {
+    init(device: any MTLDevice, textureLifetime: TimeInterval = 5,
+         now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
         self.device = device
         self.textureLifetime = textureLifetime
+        self.now = now
         pipelines = try Pipelines.shared(for: device)
     }
 
@@ -782,7 +785,7 @@ final class CADViewportPasses: @unchecked Sendable {
 
     private func targets(width: Int, height: Int) -> Targets? {
         if let targets, targets.width == width, targets.height == height { return targets }
-        targets = Targets(device: device, width: width, height: height)
+        targets = Targets(device: device, width: width, height: height, now: now)
         return targets
     }
 
@@ -793,6 +796,7 @@ final class CADViewportPasses: @unchecked Sendable {
         let multisampleColor: any MTLTexture
         let multisampleDepth: any MTLTexture
         private let device: any MTLDevice
+        private let now: @Sendable () -> TimeInterval
         private var cache: [String: (texture: any MTLTexture, used: TimeInterval)] = [:]
         private static let highlightPrefix = "highlight."
         /// Whether highlights have outgrown a quarter of the frame's width or height.
@@ -800,10 +804,11 @@ final class CADViewportPasses: @unchecked Sendable {
 
         var textures: [any MTLTexture] { cache.values.map(\.texture).filter { $0.storageMode != .memoryless } }
 
-        init?(device: any MTLDevice, width: Int, height: Int) {
+        init?(device: any MTLDevice, width: Int, height: Int, now: @escaping @Sendable () -> TimeInterval) {
             guard let color = Self.make(device, CADViewportPasses.colorFormat, width, height, multisample: true),
                   let depth = Self.make(device, .depth32Float, width, height, multisample: true) else { return nil }
             self.device = device
+            self.now = now
             self.width = width
             self.height = height
             multisampleColor = color
@@ -854,12 +859,12 @@ final class CADViewportPasses: @unchecked Sendable {
         private func texture(_ key: String, _ format: MTLPixelFormat, width: Int, height: Int,
                              multisample: Bool) -> (any MTLTexture)? {
             guard let texture = cache[key]?.texture ?? Self.make(device, format, width, height, multisample: multisample) else { return nil }
-            cache[key] = (texture, ProcessInfo.processInfo.systemUptime)
+            cache[key] = (texture, now())
             return texture
         }
 
         func releaseTextures(unusedFor lifetime: TimeInterval) -> TimeInterval? {
-            let expired = ProcessInfo.processInfo.systemUptime - lifetime
+            let expired = now() - lifetime
             cache = cache.filter { $0.value.used > expired }
             if !cache.keys.contains(where: { $0.hasPrefix(Self.highlightPrefix) }) { highlightsFillFrame = false }
             return cache.values.map(\.used).min().map { $0 - expired }
