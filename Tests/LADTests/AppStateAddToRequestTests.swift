@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Foundation
 import SwiftUI
 import XCTest
@@ -156,26 +155,24 @@ final class AppStateAddToRequestTests: XCTestCase {
     /// The task ends while LAD stages the information for it.
     @MainActor
     func testInformationForATaskThatEndedIsNotReportedAsACancellation() async throws {
-        let attachments = (0..<4).map { index in
-            let text = String(repeating: "width = \(index)\n", count: 50_000)
-            return SourceAttachment(name: "\(index).py", path: "/tmp/\(index).py", content: text, sha256: SHA256.hexDigest(Data(text.utf8)))
+        let fixture = try AddToRequestFixture(.codex)
+        defer { fixture.remove() }
+        let service = CodexService(sessions: nil)
+        let task = Task {
+            try await service.generate(prompt: "Explain", current: nil, history: [], executable: XCTUnwrap(fixture.codex).executable.path,
+                                       model: "", onProgress: { _ in })
         }
-        for _ in 0..<5 {
-            let fixture = try AddToRequestFixture(.codex)
-            defer { fixture.remove() }
-            let service = CodexService(sessions: nil)
-            let task = Task {
-                try await service.generate(prompt: "Explain", current: nil, history: [], executable: XCTUnwrap(fixture.codex).executable.path,
-                                           model: "", onProgress: { _ in })
-            }
-            try await fixture.wait("The task takes information.") { service.canSteer }
-            let sending = Task { try await service.steer(prompt: "Wider.", attachments: attachments) }
-            await Task.yield()
-            service.cancel()
-            do { _ = try await sending.value; XCTFail("The task has ended.") }
-            catch { XCTAssertTrue(error is CodexSteeringError, "\(error)") }
-            _ = await task.result
-        }
+        try await fixture.wait("The task takes information.") { service.canSteer }
+        // The main actor runs these in order. The second is already waiting
+        // when the first gives way to the staging, so the task ends before LAD
+        // can learn that the information is staged, however fast that is.
+        let sending = Task { try await service.steer(prompt: "Wider.") }
+        let ending = Task { service.cancel() }
+        do { _ = try await sending.value; XCTFail("The task has ended.") }
+        catch { XCTAssertTrue(error is CodexSteeringError, "\(error)") }
+        await ending.value
+        _ = await task.result
+        XCTAssertEqual(try fixture.added(), [])
     }
 }
 
