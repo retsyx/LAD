@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import XCTest
 
 final class TestProcessTests: XCTestCase {
@@ -31,6 +32,16 @@ final class TestProcessTests: XCTestCase {
         while manager.fileExists(atPath: folder), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertFalse(manager.fileExists(atPath: folder))
         XCTAssertTrue(manager.fileExists(atPath: own.path))
+    }
+
+    /// Processes that share Metal's shader cache can crash each other.
+    func testATestProcessKeepsItsShadersToItself() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal is unavailable.") }
+        let name = "shader_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_"))"
+        _ = try device.makeLibrary(source: "kernel void \(name)(device float *a [[buffer(0)]]) { a[0] = 1; }", options: nil)
+        let shaders = FileManager.default.temporaryDirectory.appendingPathComponent("Shaders", isDirectory: true)
+        let files = FileManager.default.enumerator(at: shaders, includingPropertiesForKeys: nil)?.compactMap { ($0 as? URL)?.lastPathComponent }
+        XCTAssertTrue(files?.contains("libraries.data") == true, "\(files ?? [])")
     }
 
     private func crashWithLockedFiles(reportingTo report: String) throws {

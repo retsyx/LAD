@@ -1,7 +1,9 @@
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 #import <fcntl.h>
 #import <objc/runtime.h>
 #import <spawn.h>
+#import <sys/stat.h>
 #import <sys/wait.h>
 
 // Every test process has a temporary folder of its own, removed when the
@@ -58,6 +60,14 @@ __attribute__((constructor)) static void prepareTestProcess(void) {
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 
         folder = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+        // Metal keeps compiled shaders on disk for all processes of one name.
+        // One that starts to use them can empty a file that another is reading,
+        // which ends the reader with a bus error.
+        NSURL *shaders = [folder URLByAppendingPathComponent:@"Shaders" isDirectory:YES];
+        void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+        void (*setShaderCachePath)(NSString *) = metal ? dlsym(metal, "MTLSetShaderCachePath") : NULL;
+        if (setShaderCachePath && mkdir(shaders.fileSystemRepresentation, 0700) == 0) { setShaderCachePath(shaders.path); }
+
         method_exchangeImplementations(class_getInstanceMethod(NSFileManager.class, @selector(temporaryDirectory)),
                                        class_getInstanceMethod(NSFileManager.class, @selector(ladTestProcess_temporaryDirectory)));
     }

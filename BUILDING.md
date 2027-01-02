@@ -14,7 +14,7 @@ You can also open `Package.swift` in Xcode to work on the native target. `LAD_BU
 
 Only one LAD runs at a time for a macOS user. Another one, also from a different path, hands its designs to the running LAD, brings it to the front and quits. While the running LAD is quitting, the other waits and then runs.
 
-`Scripts/test.sh` runs the Swift tests in parallel, each test in a process of its own. A test therefore keeps the preferences it sets in memory (`TestPreferences`, handed to `AppState(defaults:)`) rather than in the standard domain the processes share. Each process also has a temporary folder of its own (`LADTestProcess`), deleted when it ends. A test that shows windows on screen first calls `TestScreen.hold()`, so that one test process at a time activates itself and makes its windows key. With `LAD_RENDER_DIR` set to a folder, tests that draw images for review write them there (`TestRender`).
+`Scripts/test.sh` runs the Swift tests in parallel, each test in a process of its own. A test therefore keeps the preferences it sets in memory (`TestPreferences`, handed to `AppState(defaults:)`) rather than in the standard domain the processes share. Each process also has a temporary folder of its own (`LADTestProcess`), deleted when it ends. Metal's shader cache is in it, because processes that share one can crash each other. A test that shows windows on screen first calls `TestScreen.hold()`, so that one test process at a time activates itself and makes its windows key. With `LAD_RENDER_DIR` set to a folder, tests that draw images for review write them there (`TestRender`).
 
 ## Downloadable releases
 
